@@ -246,6 +246,15 @@ Some distinctions aren't structural. In OCaml a match arm whose `->` **dangles**
 
 Each value is a whitespace-separated list of tokens (compared to the line's last whitespace-delimited token, so `main` never matches `in`). `indent-after` only ever *raises* the indent — it never reduces a deeper structural result — and `align-after` pins to the current line's column. They're per-language options (see [Per-mode options](/docs/configuration#per-mode-options)); the bundled set lives in `scheme/indent.scm`.
 
+`indent-after` also takes two **line rules**, for languages whose blocks end in a keyword:
+
+```scheme
+;; ^word: a line STARTING with word opens a block; ~word: a line CONTAINING it does.
+(set-option "indent-after:lua" "then do else repeat ~function")
+```
+
+These matter while a file is being typed top-down. Until the outer `def`/`if`/`do` blocks get their `end`, the parse is one long error and the tree can't say how deep a line is, so the editor places each new line relative to the one above it, reading that line on its own: one that opens a block puts the next line a step in, and <kbd>TAB</kbd> on a line starting with a dedenting token (`end`, `else`) takes it a step out. A rule never fires on a line that also ends its block (`if a then return end`).
+
 This is the same layered approach Neovim's per-language indent scripts take, for the cases pure tree-sitter can't express. When in doubt, keep the structural query simple and reach for a token rule only for a genuinely ambiguous keyword.
 
 ### Adding an indent query

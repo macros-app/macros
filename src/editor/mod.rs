@@ -114,7 +114,10 @@ pub use helm::HelmView;
 use helm::{HelmAction, HelmSession, HelmSource, helm_sources_from_specs, wrap_index};
 use input::UargState;
 use isearch::IsearchState;
-use lisp_indent::{LispIndent, LispIndentRules, is_lisp_language, lisp_indent_for};
+use lisp_indent::{
+    LispIndent, LispIndentRules, is_clojure_language, is_lisp_language, lisp_indent_for,
+    lisp_indent_for_dialect,
+};
 use minibuffer::MinibufferHistory;
 use modeline::{MlSeg, default_mode_line_format, parse_mode_line_format};
 use overlays::{Overlays, shift_line_map};
@@ -2772,9 +2775,20 @@ impl Editor {
             let tab = self.structural_indent_width(cx);
             // Inside a multi-line string the new line is string content: no
             // indentation is added to it.
+            let clojure = self
+                .active_language()
+                .as_deref()
+                .is_some_and(is_clojure_language);
             let indent = self
                 .lisp_indent_context(p)
-                .map(|text| " ".repeat(lisp_indent_for(&text, tab, &self.lisp_indent_rules)))
+                .map(|text| {
+                    " ".repeat(lisp_indent_for_dialect(
+                        &text,
+                        tab,
+                        &self.lisp_indent_rules,
+                        clojure,
+                    ))
+                })
                 .unwrap_or_default();
             self.insert_text(&format!("\n{indent}"), cx);
             return;
@@ -2817,20 +2831,35 @@ impl Editor {
                 cx.notify();
                 return;
             }
-            // Structural indent — but a plain RET must never fall to column 0
-            // when the current line is itself indented: that only happens when
-            // the query couldn't place us (e.g. `match … with` before its first
-            // `|` arm exists, whose bodyless node can't attach to the enclosing
-            // binding). Inherit the current line's indent so the caret lands at
-            // the construct's column. Only rescues the level-0 case, so a genuine
-            // structural dedent (a line that closed brackets → level ≥ 1) is
-            // untouched.
+            // Structural indent. Two cases where the tree's absolute depth
+            // can't be taken at face value:
+            //  - The parse is broken somewhere (the normal state mid-edit, and
+            //    permanent while typing top-down a language whose blocks end
+            //    in a keyword). Depths are then only meaningful relative to
+            //    each other, so offset the current line's real indentation by
+            //    the tree's depth CHANGE between it and the new line. When the
+            //    tree sees no change at all (`flat`), the line-reading
+            //    fallback below gets to decide.
+            //  - A clean parse that still couldn't place us (`match … with`
+            //    before its first arm exists) reads 0: a plain RET must never
+            //    fall to column 0 from an indented line, so inherit its indent.
+            let cur = self.line_leading_width(p, tab);
             let mut indent = level * step;
-            if level == 0 {
-                let cur = self.line_leading_width(p, tab);
-                if cur > 0 {
-                    indent = cur;
-                }
+            let mut flat = false;
+            let own = self
+                .parse_broken()
+                .then(|| self.line_tree_level(target_row - 1))
+                .flatten();
+            if let Some(own) = own {
+                indent = (cur + level * step).saturating_sub(own * step);
+                flat = level == own && self.parse_gave_up(anchor);
+            } else if self.parse_broken() {
+                // RET on a blank line of a broken parse: there is no line to
+                // measure the change against, and the column it already sits
+                // at came from the line above — keep it.
+                indent = indent.max(cur);
+            } else if level == 0 && cur > 0 {
+                indent = cur;
             }
             // Just after an opening bracket, the body goes one step past the
             // opener's line. The tree normally says so already, but not while the
@@ -2852,7 +2881,6 @@ impl Editor {
             // satisfied one. A line ending in an `align-after` token (`in`/`with`)
             // keeps the next line at the current column. `max`/exact-set so they
             // compose with the structural result instead of double-counting.
-            let cur = self.line_leading_width(p, tab);
             let lang = self.active_language();
             let (indent_after, align_after) = {
                 let s = cx.global::<crate::settings::Settings>();
@@ -2864,6 +2892,18 @@ impl Editor {
             if let Some(tok) = self.trailing_token(p) {
                 indent = apply_trailing_rule(indent, cur, step, &tok, &indent_after, &align_after);
             }
+            // Where the parser gave up (a file typed top-down, its outer
+            // `def`/`if`/`do` blocks not yet closed), the tree has no nesting
+            // to offer and the result above is just the current column. Read
+            // the line on its own instead: one that opens a block puts the next
+            // line a step past it.
+            let before = self
+                .active
+                .buffer
+                .slice_to_string(self.active.buffer.line_range_at(p).start..p);
+            if self.line_opens_block(&before, flat, &indent_after) {
+                indent = indent.max(cur + step);
+            }
             self.insert_text(&format!("\n{}", " ".repeat(indent)), cx);
             return;
         }
@@ -2871,14 +2911,46 @@ impl Editor {
         // Fallback (no indent query): copy the current line's leading whitespace
         // up to point, so splitting inside the indentation never adds extra.
         let line = self.active.buffer.line_range_at(p);
-        let indent: String = self
-            .active
-            .buffer
-            .slice_to_string(line.start..p)
+        let before = self.active.buffer.slice_to_string(line.start..p);
+        let indent: String = before
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
+        // A code language with no indent query (TOML, SQL, PowerShell, …)
+        // still gets the one rule every bracketed syntax shares: RET after an
+        // opening bracket indents the body a step, and pushes a closer sitting
+        // right at point down to its own line at the opener's indent.
+        if self.bracket_indent_fallback() && before.trim_end().ends_with(['{', '[', '(']) {
+            let body = format!("{indent}{}", " ".repeat(step));
+            let next = self
+                .active
+                .buffer
+                .slice_to_string(p..self.active.buffer.next_grapheme(p));
+            if matches!(next.as_str(), "}" | ")" | "]") {
+                self.edit(
+                    self.active.selected_range.clone(),
+                    &format!("\n{body}\n{indent}"),
+                );
+                self.collapse_to(p + 1 + body.len());
+                self.ensure_cursor_visible();
+                cx.notify();
+            } else {
+                self.insert_text(&format!("\n{body}"), cx);
+            }
+            return;
+        }
         self.insert_text(&format!("\n{indent}"), cx);
+    }
+
+    /// Whether the copy-previous-line fallback may add bracket indentation:
+    /// the buffer has a grammar (it is code, not plain text) and is not prose
+    /// markup, where a line ending in `(` or `[` is just a sentence wrapping.
+    fn bracket_indent_fallback(&self) -> bool {
+        self.active.highlighter.is_some()
+            && self
+                .active_language()
+                .as_deref()
+                .is_some_and(|l| !matches!(l, "markdown" | "org" | "latex"))
     }
 
     /// The structural indent depth (in `tab_width` steps) for a line, via the
@@ -3088,6 +3160,94 @@ impl Editor {
             .tab_width_for(lang.as_deref())
     }
 
+    /// Whether `line` leaves a block open for the line after it, judged from
+    /// the line alone. True when an `indent-after` line rule matches (`^word`:
+    /// the line starts with it; `~word`: it contains it), or — when `flat`:
+    /// the parse is broken and the tree saw no depth change across the line —
+    /// when the line parsed in isolation leaves a scope open
+    /// ([`Highlighter::line_shape`]) or ends in an opening bracket or a plain
+    /// `indent-after` token. A line that ends with a terminator (`… end`)
+    /// opens nothing.
+    ///
+    /// [`Highlighter::line_shape`]: crate::highlight::Highlighter::line_shape
+    fn line_opens_block(&self, line: &str, flat: bool, indent_after: &str) -> bool {
+        let Some(h) = self.active.highlighter.as_ref() else {
+            return false;
+        };
+        let (Some(first), Some(last)) = (
+            line.split_whitespace().next(),
+            line.split_whitespace().next_back(),
+        ) else {
+            return false;
+        };
+        let word = |t: &str| -> String {
+            t.chars()
+                .skip_while(|c| !c.is_alphanumeric())
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect()
+        };
+        let closed = line.split_whitespace().count() > 1 && h.is_outdent_token(&word(last));
+        if !closed
+            && indent_after.split_whitespace().any(|rule| {
+                if let Some(w) = rule.strip_prefix('^') {
+                    word(first) == w
+                } else if let Some(w) = rule.strip_prefix('~') {
+                    line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|t| t == w)
+                } else {
+                    false
+                }
+            })
+        {
+            return true;
+        }
+        if !flat {
+            return false;
+        }
+        // A lone opening tag (`<div class="a">`, or `<Foo` with its attributes
+        // still to come) — markup the parser can't nest until it is closed.
+        let text = line.trim();
+        let tag = text.starts_with('<')
+            && text[1..].starts_with(|c: char| c.is_alphabetic())
+            && !text.contains("</")
+            && !text.ends_with("/>");
+        tag || text.ends_with(['{', '[', '('])
+            || h.line_shape(line).is_some_and(|(opens, _)| opens)
+            || (!closed && indent_after.split_whitespace().any(|rule| rule == last))
+    }
+
+    /// Whether `byte` sits in a stretch the parser gave up on (see
+    /// [`crate::highlight::Highlighter::in_error`]).
+    fn parse_gave_up(&self, byte: usize) -> bool {
+        self.active
+            .highlighter
+            .as_ref()
+            .is_some_and(|h| h.in_error(byte))
+    }
+
+    /// Whether the active buffer's parse contains an error anywhere.
+    fn parse_broken(&self) -> bool {
+        self.active
+            .highlighter
+            .as_ref()
+            .and_then(|h| h.tree())
+            .is_some_and(|t| t.root_node().has_error())
+    }
+
+    /// The tree's structural depth for existing line `row`, anchored on its
+    /// first non-blank (the reindent view). `None` for a blank line or
+    /// without an indent query.
+    fn line_tree_level(&self, row: usize) -> Option<usize> {
+        let line = self.active.buffer.line_range(row);
+        let text = self.active.buffer.slice_to_string(line.clone());
+        let lead = text.len() - text.trim_start().len();
+        if lead == text.len() {
+            return None;
+        }
+        let at = line.start + lead;
+        self.tree_indent(at, at, row, Some(at))
+    }
+
     /// The last whitespace-delimited token on the line containing `byte`, up to
     /// `byte` (so a mid-line split sees the token before the cursor). `None` if
     /// the line is blank before the point. Powers the trailing-token indent rules
@@ -3178,11 +3338,12 @@ impl Editor {
                 .active_language()
                 .as_deref()
                 .is_some_and(is_lisp_language)
-            || !self
+            || !(self
                 .active
                 .highlighter
                 .as_ref()
                 .is_some_and(|h| h.has_indent_query())
+                || self.bracket_indent_fallback())
         {
             return;
         }
@@ -3245,6 +3406,23 @@ impl Editor {
         if electric && !self.has_extra_cursors() && self.structural_reindent_line(step, cx) {
             return;
         }
+        // No indent query, but still code: TAB on a line opening with a
+        // closing bracket lines it up with its opener's line, as typing the
+        // closer does.
+        if electric && !self.has_extra_cursors() && self.bracket_indent_fallback() {
+            let line = self.active.buffer.line_range_at(self.point());
+            let text = self.active.buffer.slice_to_string(line.clone());
+            let lead = text.len() - text.trim_start().len();
+            if text[lead..].starts_with(['}', ']', ')'])
+                && let Some(open) = self.opener_by_text(line.start + lead)
+                && open < line.start
+            {
+                let tab = cx.global::<crate::settings::Settings>().tab_width();
+                let target = self.line_leading_width(open, tab);
+                self.reindent_current_line(target, cx);
+                return;
+            }
+        }
         self.insert_text(&" ".repeat(step), cx);
     }
 
@@ -3276,12 +3454,86 @@ impl Editor {
                 line.start
             };
             let target_row = self.active.buffer.byte_to_position(line.start).0;
+            // A line opening with a closing bracket while the parse is broken
+            // (an outer bracket still unclosed, mid-edit): the tree can't place
+            // it and would say column 0. Line it up with its opener's line by
+            // text instead — what typing the closer itself does.
+            let has_query = self
+                .active
+                .highlighter
+                .as_ref()
+                .is_some_and(|h| h.has_indent_query());
+            let broken = self
+                .active
+                .highlighter
+                .as_ref()
+                .and_then(|h| h.tree())
+                .is_some_and(|t| t.root_node().has_error());
+            if has_query
+                && broken
+                && matches!(
+                    line_text[lead_bytes..].chars().next(),
+                    Some('}' | ']' | ')')
+                )
+                && let Some(open) = self.opener_by_text(ref_byte)
+                && open < line.start
+            {
+                let tab = cx.global::<crate::settings::Settings>().tab_width();
+                let target = self.line_leading_width(open, tab);
+                self.reindent_current_line(target, cx);
+                return true;
+            }
             // Reindent anchors on the line's own content (no scan back), so a
             // line that belongs outside an enclosing block isn't pulled into it.
             // Column alignment (`@align`/`@anchor`) wins over the step model, the
             // same precedence the newline path uses.
             if let Some(col) = self.tree_align(ref_byte, ref_byte, target_row) {
                 self.reindent_current_line(col, cx);
+                return true;
+            }
+            // With the parse broken somewhere, depths are only meaningful
+            // relative to each other (see `newline`): place the line off the
+            // one above by the tree's depth change between them. Where the
+            // tree sees none — a stretch it gave up on reads flat — the lines
+            // themselves decide: a step in if the one above opens a block, a
+            // step out if this one starts with a dedenting token (`end`,
+            // `else`).
+            if broken
+                && let Some(own) = self.tree_indent(ref_byte, ref_byte, target_row, Some(ref_byte))
+                && let Some(prev_row) = (0..target_row).rev().find(|r| {
+                    !self
+                        .active
+                        .buffer
+                        .slice_to_string(self.active.buffer.line_range(*r))
+                        .trim()
+                        .is_empty()
+                })
+                && let Some(prev_level) = self.line_tree_level(prev_row)
+            {
+                let tab = cx.global::<crate::settings::Settings>().tab_width();
+                let prev = self.active.buffer.line_range(prev_row);
+                let prev_text = self.active.buffer.slice_to_string(prev.clone());
+                let mut target = (self.line_leading_width(prev.start, tab) + own * step)
+                    .saturating_sub(prev_level * step);
+                if own == prev_level && self.parse_gave_up(ref_byte) {
+                    let lang = self.active_language();
+                    let indent_after = cx
+                        .global::<crate::settings::Settings>()
+                        .indent_after(lang.as_deref());
+                    if self.line_opens_block(&prev_text, true, &indent_after) {
+                        target += step;
+                    }
+                    let closes = self
+                        .active
+                        .highlighter
+                        .as_ref()
+                        .and_then(|h| h.line_shape(&line_text))
+                        .is_some_and(|(_, closes)| closes);
+                    if closes {
+                        target = target.saturating_sub(step);
+                    }
+                }
+                self.reindent_current_line(target, cx);
                 return true;
             }
             if let Some(level) = self.tree_indent(ref_byte, ref_byte, target_row, Some(ref_byte)) {
@@ -5239,9 +5491,14 @@ fn apply_trailing_rule(
     indent_after: &str,
     align_after: &str,
 ) -> usize {
-    if indent_after.split_whitespace().any(|t| t == tok) {
+    // A word rule must be the whole token (`main` is not `in`); a punctuation
+    // rule also matches glued to the end of one (YAML's `key:`, `x->`).
+    let hit = |rule: &str| {
+        rule == tok || (tok.ends_with(rule) && !rule.chars().any(char::is_alphanumeric))
+    };
+    if indent_after.split_whitespace().any(hit) {
         structural.max(cur + step)
-    } else if align_after.split_whitespace().any(|t| t == tok) {
+    } else if align_after.split_whitespace().any(hit) {
         cur
     } else {
         structural
@@ -6045,6 +6302,9 @@ mod tests {
         assert_eq!(apply_trailing_rule(4, 2, step, "main", ia, aa), 4);
         // No rules configured (another language): structural is returned as-is.
         assert_eq!(apply_trailing_rule(4, 2, step, "->", "", ""), 4);
+        // A punctuation rule also matches at the end of a token (YAML `key:`).
+        assert_eq!(apply_trailing_rule(0, 2, step, "key:", ":", ""), 4);
+        assert_eq!(apply_trailing_rule(2, 2, step, "x->", ia, aa), 4);
     }
 
     #[test]

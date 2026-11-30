@@ -51,6 +51,7 @@
 (set-option "tab-width:lua" 2)
 (set-option "tab-width:r" 2)          ; tidyverse style
 (set-option "tab-width:bash" 2)       ; Google shell style
+(set-option "tab-width:typst" 2)
 
 ;; --- 4-space ---------------------------------------------------------------
 ;; These match the global default, but are stated explicitly so each language's
@@ -80,6 +81,23 @@
 ;; way, so it lands at the current column too — a save reformats it.)
 (set-option "indent-after:ocaml" "->")
 (set-option "align-after:ocaml" "in with")
+;; Line rules, for blocks that end in a keyword. While such a file is being
+;; typed top-down its outer blocks are still unclosed, the parse is one long
+;; error, and the tree can't say how deep a line is — so these read the line
+;; itself. `^word`: a line STARTING with word opens a block; `~word`: a line
+;; CONTAINING it does. Neither fires on a line that also ends its block
+;; (`… end`).
+(set-option "indent-after:ruby"
+            "else ensure begin ^def ^class ^module ^if ^unless ^while ^until ^for ^case ^elsif ^when ^rescue ~do")
+(set-option "indent-after:lua" "then do else repeat ~function")
+(set-option "indent-after:bash" "then do else")
+(set-option "indent-after:go" "^case ^default")
+(set-option "indent-after:cpp" "^public ^private ^protected")
+(set-option "indent-after:elixir" "do else rescue catch after ->")
+;; YAML: a key with nothing after its colon opens a nested block.
+(set-option "indent-after:yaml" ":")
+;; Haskell: layout keywords and a dangling `=` / `->` open an indented body.
+(set-option "indent-after:haskell" "= do of where ->")
 ;; --- JSON ------------------------------------------------------------------
 ;; C-c C-f pretty-prints the buffer (json-mode's beautify key); `M-x
 ;; json-pretty-print` does just the region. Both keep key order, number

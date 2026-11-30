@@ -103,6 +103,42 @@ fn column(text: &str, pos: usize) -> usize {
 /// languages use). Strings, comments and char literals are skipped by the
 /// reader ([`crate::sexp`]), so their parens never count.
 pub(super) fn lisp_indent_for(text: &str, tab_width: usize, rules: &LispIndentRules) -> usize {
+    lisp_indent_for_dialect(text, tab_width, rules, false)
+}
+
+/// Whether `lang` follows Clojure's indentation conventions rather than
+/// Scheme's / Emacs Lisp's.
+pub(super) fn is_clojure_language(lang: &str) -> bool {
+    matches!(lang, "clojure" | "clojurescript")
+}
+
+/// Clojure's conventions where they differ from [`builtin_rule`] (after
+/// `clojure-mode` / cljfmt): `if` and friends take a two-space body instead of
+/// aligning their branches, `do` is a plain body (not Scheme's `do` loop), and
+/// the binding/test macros have one distinguished argument.
+fn clojure_rule(head: &str) -> Option<LispIndent> {
+    use LispIndent::*;
+    Some(match head {
+        "do" | "try" | "finally" | "comment" | "go" | "thread" | "future" | "dosync" | "cond" => {
+            Body
+        }
+        "ns" | "if" | "if-not" | "if-let" | "if-some" | "when-not" | "when-let" | "when-some"
+        | "when-first" | "fn" | "loop" | "doseq" | "dotimes" | "binding" | "locking" | "doto"
+        | "testing" | "extend-type" | "extend-protocol" | "letfn" | "cond->" | "cond->>"
+        | "go-loop" | "some->" | "some->>" => Special(1),
+        "catch" | "condp" | "as->" => Special(2),
+        _ => return None,
+    })
+}
+
+/// [`lisp_indent_for`], with Clojure's conventions layered between the user's
+/// rules and the built-in (Scheme / Emacs Lisp) ones when `clojure` is set.
+pub(super) fn lisp_indent_for_dialect(
+    text: &str,
+    tab_width: usize,
+    rules: &LispIndentRules,
+    clojure: bool,
+) -> usize {
     let parsed = crate::sexp::parse(text);
     let mut list = None;
     let mut nodes = &parsed.nodes;
@@ -132,6 +168,7 @@ pub(super) fn lisp_indent_for(text: &str, tab_width: usize, rules: &LispIndentRu
     let rule = rules
         .get(head)
         .copied()
+        .or_else(|| clojure.then(|| clojure_rule(head)).flatten())
         .unwrap_or_else(|| builtin_rule(head));
     let same_line = |pos: usize| !text[first.end..pos].contains('\n');
     match rule {
@@ -216,7 +253,11 @@ impl Editor {
         let tab = self.structural_indent_width(cx);
         let line = self.active.buffer.line_range_at(self.point());
         if let Some(text) = self.lisp_indent_context(line.start) {
-            let target = lisp_indent_for(&text, tab, &self.lisp_indent_rules);
+            let clojure = self
+                .active_language()
+                .as_deref()
+                .is_some_and(is_clojure_language);
+            let target = lisp_indent_for_dialect(&text, tab, &self.lisp_indent_rules, clojure);
             self.reindent_current_line(target, cx);
         }
     }
@@ -308,6 +349,22 @@ mod tests {
         assert_eq!(ind("(foo\n bar\n"), 1);
         // A string holding a paren on a continuation line.
         assert_eq!(ind("(foo \"a)\"\n"), 5);
+    }
+
+    #[test]
+    fn clojure_conventions_differ_from_scheme() {
+        let clj =
+            |text: &str| super::lisp_indent_for_dialect(text, 2, &LispIndentRules::new(), true);
+        // `if` takes a body step in Clojure; Scheme aligns the branches.
+        assert_eq!(clj("(if (> x 0)\n"), 2);
+        assert_eq!(lisp_indent_for("(if (> x 0)\n", 2), 4);
+        // `ns`, `fn` and `do` are body forms.
+        assert_eq!(clj("(ns a.b\n"), 2);
+        assert_eq!(clj("(map (fn [y]\n"), 7);
+        assert_eq!(clj("(do (a)\n"), 2);
+        // Shared rules still apply: `let` bindings align in a vector.
+        assert_eq!(clj("(let [a 1\n"), 6);
+        assert_eq!(clj("(defn f [x]\n"), 2);
     }
 
     #[test]

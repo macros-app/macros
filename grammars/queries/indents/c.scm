@@ -9,3 +9,6 @@
 ] @indent
 
 ["}" ")" "]"] @outdent
+
+; `case x:` / `default:` bodies (@extend: see javascript.scm).
+(case_statement) @extend

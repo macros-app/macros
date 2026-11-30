@@ -26,3 +26,6 @@
 ] @indent
 
 ["}" "]" ")" "end"] @outdent
+
+; Continuation keywords sit at their construct's own column.
+["elsif" "else" "when" "rescue" "ensure"] @outdent

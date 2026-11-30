@@ -9,3 +9,6 @@
 ] @indent
 
 ["}" ")" "]"] @outdent
+
+; `case x =>` bodies (@extend: nothing delimits them).
+(case_clause) @extend

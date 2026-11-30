@@ -13,3 +13,6 @@
 ] @indent
 
 ["}" ")" "]"] @outdent
+
+; `case x:` / `default:` bodies (@extend: see javascript.scm).
+(switch_block_statement_group) @extend

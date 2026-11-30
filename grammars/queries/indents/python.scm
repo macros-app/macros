@@ -26,3 +26,7 @@
 ] @indent
 
 [")" "]" "}"] @outdent
+
+; Clause keywords sit at their statement's own column.
+["elif" "else" "except" "finally"] @outdent
+(case_clause) @extend

@@ -555,6 +555,42 @@ struct IndentQuery {
     /// Helix-style column alignment — `None` when the query uses neither.
     align_idx: Option<u32>,
     anchor_idx: Option<u32>,
+    /// The literal tokens the query marks `@outdent` (`}`, `end`, `else`), for
+    /// recognizing a dedenting line by its text where the tree can't (see
+    /// [`Highlighter::line_shape`]).
+    outdent_tokens: Vec<String>,
+}
+
+/// The quoted token literals a query source captures as `@outdent`: either a
+/// lone `"tok" @outdent` or every string of a `[ … ] @outdent` alternation.
+fn outdent_literals(src: &str) -> Vec<String> {
+    let strings = |s: &str| -> Vec<String> {
+        s.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    };
+    let mut out = Vec::new();
+    // Comments can't hide a capture name: drop them first.
+    let code: String = src
+        .lines()
+        .map(|l| l.split(';').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (at, _) in code.match_indices("@outdent") {
+        let before = code[..at].trim_end();
+        if before.ends_with(']') {
+            if let Some(open) = before.rfind('[') {
+                out.extend(strings(&before[open..]));
+            }
+        } else if before.ends_with('"')
+            && let Some(open) = before[..before.len() - 1].rfind('"')
+        {
+            out.push(before[open + 1..before.len() - 1].to_string());
+        }
+    }
+    out
 }
 
 /// Detection + sub-highlighter cache for language injection.
@@ -722,7 +758,64 @@ fn build_indent(language: &Language, src: &str) -> Option<IndentQuery> {
         kinds,
         align_idx,
         anchor_idx,
+        outdent_tokens: outdent_literals(src),
     })
+}
+
+/// Whether `n`'s final token is a MISSING one the parser supplied.
+fn ends_missing(n: Node) -> bool {
+    let mut last = n;
+    while let Some(c) = last.child(last.child_count().wrapping_sub(1)) {
+        last = c;
+    }
+    last != n && last.is_missing()
+}
+
+/// Whether the `@extend` scope `n` is already terminated before `ref_byte`:
+/// an `@outdent` keyword (`end`, `until`) that ends at or before it closes it —
+/// as its final token (Ruby's `while` keeps its `end` inside a nested `do`
+/// node) or as its last keyword child. Scopes with no such terminator (a Python
+/// `def`, a `case x:` label) never close this way.
+fn extend_closed(n: Node, ref_byte: usize, outdent_starts: &[usize]) -> bool {
+    // Keyword terminators only: a bracket closer that happens to be the last
+    // token so far (the `)` of a bash `pattern)`) ends nothing. A MISSING one
+    // is the parser's guess at an unfinished block (`def f` ⏎): nothing has
+    // closed.
+    let terminates = |t: Node| {
+        !t.is_named()
+            && t.kind().starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && !t.is_missing()
+            && t.end_byte() <= ref_byte
+            && outdent_starts.contains(&t.start_byte())
+    };
+    // The scope's final token (`… end`)…
+    let mut last = n;
+    while let Some(c) = last.child(last.child_count().wrapping_sub(1)) {
+        last = c;
+    }
+    if last != n && terminates(last) {
+        return true;
+    }
+    // …or a closing NODE as its last child (HTML's `</div>` end tag)…
+    if let Some(c) = n.child(n.child_count().wrapping_sub(1))
+        && c.is_named()
+        && c.end_byte() <= ref_byte
+        && outdent_starts.contains(&c.start_byte())
+    {
+        return true;
+    }
+    // …or its last keyword child, when an expression trails it
+    // (`repeat … until cond`).
+    let mut i = n.child_count();
+    while i > 0 {
+        i -= 1;
+        if let Some(c) = n.child(i)
+            && !c.is_named()
+        {
+            return terminates(c);
+        }
+    }
+    false
 }
 
 /// Map a fenced-block info-string tag (`rust`, `rs`, `py`, `c++`, …) to a
@@ -994,8 +1087,85 @@ impl Highlighter {
         target_row: usize,
         outdent_byte: Option<usize>,
     ) -> Option<usize> {
+        self.indent_level_in(
+            self.tree.as_ref()?,
+            rope,
+            anchor,
+            ref_byte,
+            target_row,
+            outdent_byte,
+        )
+    }
+
+    /// Whether `byte` sits in a stretch the parser gave up on (an `ERROR`
+    /// ancestor). There the tree is a flat run of tokens with no block
+    /// structure, so [`indent_level`](Self::indent_level) reads 0 however
+    /// deeply nested the code is — which is the normal state of a file being
+    /// typed top-down in a language whose blocks end in a keyword, since every
+    /// enclosing `def`/`if`/`do` is still waiting for its `end`.
+    pub fn in_error(&self, byte: usize) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        let mut node = tree.root_node().descendant_for_byte_range(byte, byte);
+        while let Some(n) = node {
+            if n.is_error() {
+                return true;
+            }
+            node = n.parent();
+        }
+        false
+    }
+
+    /// How one line reads on its own, parsed in isolation: `(opens, closes)`.
+    /// `opens` — it leaves a scope open for the next line (`def f(x)`,
+    /// `if a then`, `foo(`); `closes` — it starts with one of the query's
+    /// literal `@outdent` tokens (`end`, `else`, `}`). The line-relative fallback for
+    /// [`in_error`](Self::in_error) regions: the previous line's indentation
+    /// plus these two bits places a line without needing the enclosing
+    /// structure. `None` without an indent query.
+    pub fn line_shape(&self, line: &str) -> Option<(bool, bool)> {
         let iq = self.indent.as_ref()?;
-        let tree = self.tree.as_ref()?;
+        let text = line.trim();
+        if text.is_empty() {
+            return Some((false, false));
+        }
+        let mut parser = Parser::new();
+        parser.set_language(&self.tree.as_ref()?.language()).ok()?;
+        let tree = parser.parse(text, None)?;
+        let rope = Rope::from_str(text);
+        let opens = self
+            .indent_level_in(&tree, &rope, text.len() - 1, text.len(), 1, None)
+            .is_some_and(|l| l > 0);
+        // By text, not by tree: out of context a lone `end` / `else` lexes as
+        // an identifier, so no capture would find it.
+        let closes = iq.outdent_tokens.iter().any(|tok| {
+            text.strip_prefix(tok.as_str()).is_some_and(|rest| {
+                !tok.ends_with(|c: char| c.is_alphanumeric())
+                    || !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        });
+        Some((opens, closes))
+    }
+
+    /// Whether `word` is one of the indent query's literal `@outdent` tokens.
+    pub fn is_outdent_token(&self, word: &str) -> bool {
+        self.indent
+            .as_ref()
+            .is_some_and(|iq| iq.outdent_tokens.iter().any(|t| t == word))
+    }
+
+    /// [`indent_level`](Self::indent_level) over an explicit tree.
+    fn indent_level_in(
+        &self,
+        tree: &Tree,
+        rope: &Rope,
+        anchor: usize,
+        ref_byte: usize,
+        target_row: usize,
+        outdent_byte: Option<usize>,
+    ) -> Option<usize> {
+        let iq = self.indent.as_ref()?;
         let root = tree.root_node();
 
         // Bound the query to the enclosing top-level node so cost is one form's
@@ -1021,6 +1191,12 @@ impl Highlighter {
                     continue;
                 };
                 if kind == IndentKind::Outdent {
+                    // A MISSING terminator is the parser's placeholder for a
+                    // block still being typed (`def f` ⏎ gets a zero-width
+                    // `end` right at point): it must not dedent the new line.
+                    if cap.node.is_missing() {
+                        continue;
+                    }
                     outdent_starts.push(cap.node.start_byte());
                 } else {
                     // Prefer Extend if a node carries both (empty-body case).
@@ -1038,10 +1214,21 @@ impl Highlighter {
         while let Some(n) = node {
             if let Some(kind) = kinds.get(&n.id()).copied() {
                 let srow = n.start_position().row;
-                let open_past = n.start_byte() < ref_byte && n.end_byte() > ref_byte;
+                // Open past the line's start — or ending right at it on a
+                // MISSING closer, the parser's stand-in for one not typed yet
+                // (`for x; do` ⏎ at the end of the text).
+                let open_past = n.start_byte() < ref_byte
+                    && (n.end_byte() > ref_byte || (n.end_byte() == ref_byte && ends_missing(n)));
                 let qualifies = match kind {
                     IndentKind::Indent | IndentKind::IndentAlways => srow < target_row && open_past,
-                    IndentKind::Extend => srow < target_row,
+                    // An `@extend` scope holds its body open with no closing
+                    // delimiter (Python) — but a keyword-terminated one
+                    // (`def … end`, `repeat … until`) is over once its
+                    // terminator lies behind the line: RET after `end` must
+                    // not indent as if still inside.
+                    IndentKind::Extend => {
+                        srow < target_row && !extend_closed(n, ref_byte, &outdent_starts)
+                    }
                     IndentKind::Outdent => false,
                 };
                 if qualifies && (kind == IndentKind::IndentAlways || !used_rows.contains(&srow)) {
@@ -1627,6 +1814,796 @@ mod tests {
         assert_eq!(injection_lang_id("C++"), Some("cpp"));
         assert_eq!(injection_lang_id(" shell "), Some("bash"));
         assert_eq!(injection_lang_id("markdown"), None, "no recursion");
+    }
+
+    /// Reindenting a conventionally-formatted program must leave it alone:
+    /// every non-blank line's structural level × the language's step equals
+    /// the indentation it already has. One program per indent query, covering
+    /// the constructs that used to come out flat or over-indented — case
+    /// bodies, `else`/`elsif`/`rescue` lines, method chains, JSX, TypeScript
+    /// interfaces, Zig containers, nested YAML.
+    #[test]
+    fn canonical_programs_reindent_to_themselves() {
+        let cases: &[(&str, usize, &str)] = &[
+            (
+                "rust",
+                4,
+                r#"fn main() {
+    let v = vec![
+        1,
+        2,
+    ];
+    if v.len() > 1 {
+        println!("hi");
+    } else {
+        foo(
+            a,
+            b,
+        );
+    }
+    match x {
+        Some(y) => {
+            y
+        }
+        None => 0,
+    }
+}
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+impl Point {
+    fn new() -> Self {
+        Self { x: 0, y: 0 }
+    }
+}"#,
+            ),
+            (
+                "rust",
+                4,
+                r#"fn f<T>(x: T) -> T
+where
+    T: Clone,
+{
+    let y = x
+        .clone()
+        .clone();
+    y
+}"#,
+            ),
+            (
+                "python",
+                4,
+                r#"def foo(a, b):
+    if a:
+        return b
+    for i in range(3):
+        print(i)
+    return None
+
+class A:
+    def m(self):
+        x = [
+            1,
+            2,
+        ]
+        return x"#,
+            ),
+            (
+                "python",
+                4,
+                r#"try:
+    with open(f) as g:
+        pass
+except E:
+    raise
+else:
+    x = 1
+finally:
+    y = 2
+while True:
+    if a:
+        b()
+    elif c:
+        d()
+    else:
+        e()"#,
+            ),
+            (
+                "javascript",
+                2,
+                r#"function foo(a, b) {
+  if (a) {
+    return b;
+  } else {
+    bar(
+      a,
+      b,
+    );
+  }
+  const o = {
+    x: 1,
+    y: [
+      1,
+      2,
+    ],
+  };
+  switch (a) {
+    case 1:
+      break;
+    default:
+      break;
+  }
+  return o;
+}
+
+class A {
+  m() {
+    return items.map((x) => {
+      return x;
+    });
+  }
+}"#,
+            ),
+            (
+                "typescript",
+                2,
+                r#"interface P {
+  x: number;
+  y: string;
+}
+
+enum E {
+  A,
+  B,
+}
+
+function foo(a: number): number {
+  if (a) {
+    return a;
+  }
+  const o: P = {
+    x: 1,
+    y: "s",
+  };
+  return o.x;
+}
+
+type T = {
+  a: number;
+};"#,
+            ),
+            (
+                "tsx",
+                2,
+                r#"function App() {
+  const x = 1;
+  return (
+    <div>
+      <span>
+        hi
+      </span>
+      <Foo
+        a={1}
+      />
+    </div>
+  );
+}"#,
+            ),
+            (
+                "json",
+                2,
+                r#"{
+  "a": 1,
+  "b": {
+    "c": [
+      1,
+      2
+    ],
+    "d": {}
+  }
+}"#,
+            ),
+            (
+                "c",
+                4,
+                r#"#include <stdio.h>
+
+struct p {
+    int x;
+    int y;
+};
+
+int main(int argc, char **argv) {
+    int a[] = {
+        1,
+        2,
+    };
+    if (argc > 1) {
+        printf("hi");
+    } else {
+        foo(
+            a,
+            b
+        );
+    }
+    for (int i = 0; i < 3; i++) {
+        a[i] = i;
+    }
+    switch (argc) {
+        case 1:
+            break;
+        default:
+            break;
+    }
+    while (1) {
+        do {
+            x++;
+        } while (x < 3);
+    }
+    return 0;
+}"#,
+            ),
+            (
+                "cpp",
+                4,
+                r#"namespace n {
+    class A {
+    public:
+        A() {
+            x = 1;
+        }
+        int f(int a) {
+            if (a) {
+                return a;
+            }
+            auto l = [](int y) {
+                return y;
+            };
+            return l(a);
+        }
+    private:
+        int x;
+    };
+}
+
+template <typename T>
+T g(T a) {
+    std::vector<int> v = {
+        1,
+        2,
+    };
+    return a;
+}"#,
+            ),
+            (
+                "go",
+                4,
+                r#"package main
+
+import (
+    "fmt"
+    "os"
+)
+
+type P struct {
+    X int
+    Y int
+}
+
+func main() {
+    v := []int{
+        1,
+        2,
+    }
+    if len(v) > 1 {
+        fmt.Println("hi")
+    } else {
+        foo(
+            a,
+            b,
+        )
+    }
+    for i := range v {
+        fmt.Println(i)
+    }
+    switch x {
+    case 1:
+        foo()
+    default:
+        bar()
+    }
+}"#,
+            ),
+            (
+                "html",
+                2,
+                r#"<html>
+  <head>
+    <title>t</title>
+  </head>
+  <body>
+    <div class="a">
+      <p>
+        text
+      </p>
+      <ul>
+        <li>a</li>
+        <li>b</li>
+      </ul>
+    </div>
+  </body>
+</html>"#,
+            ),
+            (
+                "css",
+                2,
+                r#"a {
+  color: red;
+  margin: 0;
+}
+
+@media (min-width: 1px) {
+  .b {
+    color: blue;
+  }
+}"#,
+            ),
+            (
+                "bash",
+                2,
+                r#"#!/bin/bash
+foo() {
+  echo hi
+  if [ -n "$1" ]; then
+    echo a
+  elif [ -n "$2" ]; then
+    echo b
+  else
+    echo c
+  fi
+  for i in 1 2 3; do
+    echo "$i"
+  done
+  while true; do
+    break
+  done
+  case "$1" in
+    a)
+      echo a
+      ;;
+    *)
+      echo other
+      ;;
+  esac
+}"#,
+            ),
+            (
+                "java",
+                4,
+                r#"package a;
+
+public class A {
+    private int x;
+
+    public A() {
+        x = 1;
+    }
+
+    public int f(int a) {
+        if (a > 0) {
+            return a;
+        } else {
+            foo(
+                a,
+                b
+            );
+        }
+        for (int i = 0; i < 3; i++) {
+            x += i;
+        }
+        switch (a) {
+            case 1:
+                break;
+            default:
+                break;
+        }
+        try {
+            g();
+        } catch (Exception e) {
+            h();
+        } finally {
+            k();
+        }
+        int[] v = {
+            1,
+            2,
+        };
+        return x;
+    }
+}"#,
+            ),
+            (
+                "ruby",
+                2,
+                r#"module M
+  class A
+    def initialize(a)
+      @a = a
+    end
+
+    def f(x)
+      if x
+        g
+      elsif y
+        h
+      else
+        k
+      end
+      [1, 2].each do |i|
+        puts i
+      end
+      v = [
+        1,
+        2,
+      ]
+      h = {
+        a: 1,
+        b: 2,
+      }
+      case x
+      when 1
+        a
+      else
+        b
+      end
+      begin
+        z
+      rescue E
+        w
+      ensure
+        q
+      end
+      while x
+        y
+      end
+      v.map { |i|
+        i
+      }
+    end
+  end
+end"#,
+            ),
+            (
+                "lua",
+                2,
+                r#"local function foo(a, b)
+  if a then
+    return b
+  elseif b then
+    return a
+  else
+    return nil
+  end
+  for i = 1, 3 do
+    print(i)
+  end
+  while true do
+    break
+  end
+  local t = {
+    a = 1,
+    b = {
+      1,
+      2,
+    },
+  }
+  repeat
+    a = a + 1
+  until a > 3
+  return t
+end
+
+function M.bar()
+  foo(
+    1,
+    2
+  )
+end"#,
+            ),
+            (
+                "yaml",
+                2,
+                r#"a:
+  b: 1
+  c:
+    - x
+    - y
+  d:
+    e: f
+list:
+  - name: a
+    value: 1
+  - name: b
+    value: 2"#,
+            ),
+            (
+                "zig",
+                4,
+                r#"const std = @import("std");
+
+const P = struct {
+    x: i32,
+    y: i32,
+};
+
+pub fn main() !void {
+    const v = [_]i32{
+        1,
+        2,
+    };
+    if (v.len > 1) {
+        foo();
+    } else {
+        bar(
+            a,
+            b,
+        );
+    }
+    for (v) |i| {
+        _ = i;
+    }
+    while (true) {
+        break;
+    }
+    switch (x) {
+        1 => {
+            foo();
+        },
+        else => {},
+    }
+}"#,
+            ),
+            (
+                "r",
+                2,
+                r#"foo <- function(a, b) {
+  if (a) {
+    b
+  } else {
+    bar(
+      a,
+      b
+    )
+  }
+  for (i in 1:3) {
+    print(i)
+  }
+  while (TRUE) {
+    break
+  }
+  x <- c(
+    1,
+    2
+  )
+  x
+}"#,
+            ),
+            (
+                "ocaml",
+                2,
+                r#"let f x =
+  let y = x + 1 in
+  match y with
+  | 0 -> "zero"
+  | 1 ->
+    "one"
+  | _ -> "many"
+
+type t = {
+  a : int;
+  b : string;
+}
+
+module M = struct
+  let g x =
+    if x then
+      1
+    else
+      2
+end
+
+let l = [
+  1;
+  2;
+]"#,
+            ),
+            (
+                "haskell",
+                2,
+                r#"module Main where
+
+data T = T
+  { a :: Int
+  , b :: String
+  }
+
+f :: Int -> Int
+f x =
+  case x of
+    0 -> 1
+    _ -> x
+
+main :: IO ()
+main = do
+  let y = 1
+  print y
+  where
+  z = 2"#,
+            ),
+            (
+                "scala",
+                2,
+                r#"package a
+
+object Main {
+  def main(args: Array[String]): Unit = {
+    val v = List(
+      1,
+      2
+    )
+    if (v.size > 1) {
+      println("hi")
+    } else {
+      foo(
+        a,
+        b
+      )
+    }
+    for (i <- v) {
+      println(i)
+    }
+    x match {
+      case 1 =>
+        foo()
+      case _ =>
+        bar()
+    }
+  }
+}
+
+class A(x: Int) {
+  def f: Int = x
+}
+
+trait T {
+  def g: Int
+}"#,
+            ),
+            (
+                "elixir",
+                2,
+                r#"defmodule M do
+  def f(a, b) do
+    if a do
+      b
+    else
+      a
+    end
+
+    case a do
+      1 ->
+        :one
+
+      _ ->
+        :other
+    end
+
+    v = [
+      1,
+      2
+    ]
+
+    m = %{
+      a: 1,
+      b: 2
+    }
+
+    Enum.map(v, fn x ->
+      x
+    end)
+  end
+
+  defp g(x) do
+    x
+  end
+end"#,
+            ),
+        ];
+        for (lang, step, src) in cases {
+            let rope = Rope::from_str(src);
+            let mut h = Highlighter::for_language(lang).unwrap();
+            h.set_text(&rope);
+            let mut byte = 0;
+            for (row, line) in src.split('\n').enumerate() {
+                let lead = line.len() - line.trim_start().len();
+                if !line.trim().is_empty() {
+                    let at = byte + lead;
+                    assert_eq!(
+                        h.indent_level(&rope, at, at, row, Some(at))
+                            .map(|l| l * step),
+                        Some(lead),
+                        "{lang} line {}: {line:?}",
+                        row + 1
+                    );
+                }
+                byte += line.len() + 1;
+            }
+        }
+    }
+
+    /// RET at the end of a line (anchor = its last byte, ref = just past it).
+    #[test]
+    fn newline_levels_after_terminators_and_labels() {
+        let level = |lang: &str, src: &str, after: &str| {
+            let rope = Rope::from_str(src);
+            let mut h = Highlighter::for_language(lang).unwrap();
+            h.set_text(&rope);
+            let p = src.find(after).unwrap() + after.len();
+            let row = src[..p].matches('\n').count() + 1;
+            h.indent_level(&rope, p - 1, p, row, Some(p))
+        };
+        // A keyword-terminated @extend scope is over after its terminator.
+        assert_eq!(
+            level("ruby", "def f\n  if x\n    y\n  end\nend\n", "  end"),
+            Some(1)
+        );
+        assert_eq!(level("ruby", "def f\n  x\nend\n", "end"), Some(0));
+        assert_eq!(
+            level("lua", "repeat\n  a()\nuntil a > 3\n", "a > 3"),
+            Some(0)
+        );
+        assert_eq!(level("ruby", "while x\n  y\nend\n", "end"), Some(0));
+        // …but still open before it, body or no body.
+        assert_eq!(level("ruby", "def f\n  x\nend\n", "x"), Some(1));
+        assert_eq!(level("ruby", "def f\n", "def f"), Some(1));
+        // A case label opens its body before any body exists.
+        assert_eq!(
+            level(
+                "c",
+                "void f() {\n    switch (a) {\n        case 1:\n    }\n}\n",
+                "case 1:"
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            level("javascript", "switch (a) {\n  case 1:\n}\n", "case 1:"),
+            Some(2)
+        );
+        assert_eq!(level("bash", "case $1 in\n  a)\nesac\n", "a)"), Some(2));
+        // A line on its own: does it open a scope / start with a dedent?
+        let shape = |lang: &str, line: &str| {
+            let mut h = Highlighter::for_language(lang).unwrap();
+            h.set_text(&Rope::from_str(""));
+            h.line_shape(line).unwrap()
+        };
+        assert_eq!(shape("ruby", "  def initialize(a)"), (true, false));
+        assert_eq!(shape("ruby", "  @a = a"), (false, false));
+        assert_eq!(shape("ruby", "[1, 2].each do |i|"), (true, false));
+        assert_eq!(shape("ruby", "end"), (false, true));
+        assert_eq!(shape("ruby", "else"), (false, true));
+        assert_eq!(shape("ruby", "ending = 1"), (false, false));
+        assert_eq!(shape("lua", "if a then return end"), (false, false));
+        assert_eq!(shape("lua", "until a > 3"), (false, true));
+        assert_eq!(shape("python", "if a:"), (true, false));
+        assert!(shape("python", "else:").1);
+        assert_eq!(shape("bash", "for i in 1 2 3; do"), (true, false));
+        assert_eq!(shape("bash", "done"), (false, true));
+        assert_eq!(shape("rust", "}"), (false, true));
+        // YAML: a scalar pair keeps its level; the root mapping adds none.
+        assert_eq!(level("yaml", "a:\n  b: 1\n  c: 2\n", "b: 1"), Some(1));
     }
 
     /// Rust: a brace block indents its body one step and dedents on the closer.

@@ -8,6 +8,7 @@
   (array_expression)
   (parenthesized_expression)
   (record_declaration)
+  (match_case)
 ] @indent
 
 ; NOTE: `match_expression` / `try_expression` / `match_case` are deliberately

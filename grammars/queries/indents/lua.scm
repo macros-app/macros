@@ -17,3 +17,6 @@
 ] @indent
 
 ["}" ")" "]" "end"] @outdent
+
+; Continuation keywords sit at their statement's own column.
+["elseif" "else" "until"] @outdent

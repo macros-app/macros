@@ -11,3 +11,6 @@
 ] @indent
 
 ["}" ")" "then" "do" "else" "elif" "fi" "done" "esac"] @outdent
+
+; `pattern)` bodies of a case statement, through the closing `;;`.
+(case_item) @extend

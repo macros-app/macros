@@ -12,3 +12,9 @@
 ] @indent
 
 ["}" ")" "]"] @outdent
+
+; `case x:` / `default:` bodies (@extend: see javascript.scm).
+(case_statement) @extend
+
+; `public:` / `private:` sit at the class's own column.
+(access_specifier ["public" "private" "protected"] @outdent)

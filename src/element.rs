@@ -971,6 +971,23 @@ fn layout_gutter(
     // column is the clickable/hover region, which is reported back so a click
     // toggles the fold.
     let marker = cfg.fold_markers.then(|| editor.fold_marker_at(i)).flatten();
+    // Worst diagnostic severity on this line (error > warning > info/hint).
+    // A diagnostic's end is exclusive, so one that stops at this line's first
+    // byte (a whole-line range ending at the next line's column 0) belongs to
+    // the line above only — unless it is empty and sits right here.
+    let worst = cfg
+        .diag_gutter
+        .then(|| {
+            diagnostics
+                .iter()
+                .filter(|d| {
+                    d.range.start <= line.range.end
+                        && (d.range.end > line.range.start || d.range.start >= line.range.start)
+                })
+                .map(|d| d.severity)
+                .min()
+        })
+        .flatten();
     if let Some(open) = marker {
         let glyph = Bounds::new(
             point(
@@ -987,7 +1004,11 @@ fn layout_gutter(
         acc.fold_chevrons.push((
             glyph,
             SharedString::from(format!("icons/{name}.svg")),
-            cfg.number_color,
+            // The chevron sits in the diagnostic dot's column, so on a
+            // foldable line (a `fn …(` / `if … {` header — where syntax
+            // errors usually land) it carries the severity color instead of
+            // hiding the diagnostic from the gutter.
+            worst.map_or(cfg.number_color, |s| cfg.diag_colors.for_severity(s)),
         ));
         let hit = Bounds::new(
             point(bounds.left(), bounds.top() + line.top),
@@ -1016,21 +1037,16 @@ fn layout_gutter(
     // Diagnostic gutter dot: a colored circle on the far-left of the gutter
     // for any line carrying a diagnostic, colored by the worst severity
     // present (error > warning > info/hint).
-    else if cfg.diag_gutter && marker.is_none() {
-        let worst = diagnostics
-            .iter()
-            .filter(|d| d.range.start <= line.range.end && d.range.end >= line.range.start)
-            .map(|d| d.severity)
-            .min();
-        if let Some(severity) = worst {
-            let color = cfg.diag_colors.for_severity(severity);
-            let dot = px(DIAG_DOT);
-            let dx = bounds.left() + px(3.);
-            let dy = bounds.top() + line.top + px((f32::from(line.line_h) - DIAG_DOT) / 2.0);
-            let mut quad = fill(Bounds::new(point(dx, dy), size(dot, dot)), color);
-            quad.corner_radii = Corners::all(dot / 2.0);
-            acc.diagnostics.push(quad);
-        }
+    else if marker.is_none()
+        && let Some(severity) = worst
+    {
+        let color = cfg.diag_colors.for_severity(severity);
+        let dot = px(DIAG_DOT);
+        let dx = bounds.left() + px(3.);
+        let dy = bounds.top() + line.top + px((f32::from(line.line_h) - DIAG_DOT) / 2.0);
+        let mut quad = fill(Bounds::new(point(dx, dy), size(dot, dot)), color);
+        quad.corner_radii = Corners::all(dot / 2.0);
+        acc.diagnostics.push(quad);
     }
 
     // git-gutter (diff-hl): a full-height change bar at the gutter's left edge
