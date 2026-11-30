@@ -3184,6 +3184,8 @@ mod magit_tests {
             "fill-paragraph",
             "set-fill-column",
             "licenses",
+            "skim",
+            "skim-browse-url",
         ] {
             let q = format!(r#"(if (member "{cmd}" *interactive-commands*) "y" "n")"#);
             assert_eq!(
@@ -3192,6 +3194,59 @@ mod magit_tests {
                 "{cmd} is not registered for M-x"
             );
         }
+    }
+
+    /// The bundled skim browser parses, styles and lays out a page with no
+    /// network and no editor behind it: HTML → DOM, `<style>` through the
+    /// cascade (`display:none`), then block/list/table layout into text lines
+    /// with the page's links collected.
+    #[test]
+    fn skim_lays_out_a_page() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::startup_scripts() {
+            engine.eval(src).expect("a startup script failed to load");
+        }
+        let out = engine
+            .eval(
+                r##"
+(let* ((html (string-append
+               "<html><head><title>T</title><style>.gone{display:none}</style></head><body>"
+               "<h1>Hello</h1><p>One <b>two</b> <a href='/next'>three</a></p>"
+               "<p class='gone'>hidden</p>"
+               "<ul><li>alpha<li>beta</ul>"
+               "<table border=1><tr><th>k</th><th>v</th></tr><tr><td>x</td><td>42</td></tr></table>"
+               "</body></html>"))
+       (parsed (skim--parse-html html))
+       (sheet (foldl (lambda (css sh) (skim--parse-css sh css 1 #t))
+                     (skim--ua-sheet) (cadr parsed)))
+       (L (skim--layout (car parsed) sheet "https://example.com/" 60 (hash)))
+       (text (apply string-append
+                    (map (lambda (l) (string-append (skim--line-text l) "\n"))
+                         (hash-try-get L 'lines)))))
+  (string-append (number->string (vector-length (hash-try-get L 'links))) "|" text))
+"##,
+            )
+            .expect("skim layout failed")
+            .value
+            .unwrap();
+        let (links, text) = out.trim_matches('"').split_once('|').unwrap();
+        assert_eq!(links, "1", "{text}");
+        for want in ["Hello", "One two three", "alpha", "beta", "42"] {
+            assert!(text.contains(want), "missing {want:?} in:\n{text}");
+        }
+        assert!(
+            !text.contains("hidden"),
+            "display:none text was laid out:\n{text}"
+        );
+        // The bordered table is box-drawn, with both cells on one row.
+        assert!(
+            // The value is a printed string, so line breaks arrive escaped.
+            text.split("\\n").any(|l| l.contains('x')
+                && l.contains("42")
+                && l.contains('│')
+                && !l.contains('k')),
+            "{text}"
+        );
     }
 
     /// END-TO-END over the real startup load: switching perspectives (as the
