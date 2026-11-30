@@ -71,6 +71,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { slug: "grid-formulas", label: "Grid formulas", blurb: "Excel-compatible formulas, 150 functions, and functions in Scheme" },
       { slug: "hex", label: "Hex editor", blurb: "Binary files as bytes: hex and text columns, search, inspector, byte-exact saves" },
       { slug: "skim", label: "Web browser (skim)", blurb: "A text web browser: real CSS layout, tables, forms, inline images, no JavaScript" },
+      { slug: "feeds", label: "Feed reader (feeds)", blurb: "An elfeed-style RSS/Atom reader: filters, tags, read/unread state, background fetch" },
       { slug: "org-mode", label: "Org mode", blurb: "Headings, TODOs, agenda, tables, babel" },
       { slug: "helm", label: "Helm", blurb: "The selection / narrowing framework" },
     ],

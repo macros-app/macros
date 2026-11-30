@@ -3186,6 +3186,8 @@ mod magit_tests {
             "licenses",
             "skim",
             "skim-browse-url",
+            "feeds",
+            "feeds-update",
         ] {
             let q = format!(r#"(if (member "{cmd}" *interactive-commands*) "y" "n")"#);
             assert_eq!(
@@ -3247,6 +3249,69 @@ mod magit_tests {
                 && !l.contains('k')),
             "{text}"
         );
+    }
+
+    /// The bundled feed reader parses RSS and Atom, reads the `"feeds"` option
+    /// format, and applies elfeed-style filters, with no network or editor.
+    #[test]
+    fn feeds_parses_rss_and_atom_and_filters() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::startup_scripts() {
+            engine.eval(src).expect("a startup script failed to load");
+        }
+        let v = |q: &str| {
+            engine
+                .eval(q)
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .value
+                .unwrap()
+        };
+        let titles = |xml: &str| {
+            v(&format!(
+                r##"(let ((p (ef--parse-feed "{xml}")))
+                      (string-append (car p) "|"
+                        (apply string-append
+                          (map (lambda (e) (string-append (hash-try-get e 'title) "@"
+                                                          (hash-try-get e 'link) ";"))
+                               (cdr p)))))"##
+            ))
+        };
+        assert_eq!(
+            titles(
+                "<rss><channel><title>Chan</title>\
+                 <item><title>One &amp; two</title><link>https://e.com/1</link>\
+                 <pubDate>Mon, 02 Nov 2026 10:00:00 GMT</pubDate></item>\
+                 <item><title><![CDATA[Three]]></title><link>https://e.com/3</link></item>\
+                 </channel></rss>"
+            ),
+            r#""Chan|One & two@https://e.com/1;Three@https://e.com/3;""#
+        );
+        assert_eq!(
+            titles(
+                "<feed><title>Atom</title><entry><title>A</title>\
+                 <link href='https://e.com/a'/><id>urn:a</id>\
+                 <updated>2026-11-02T10:00:00Z</updated></entry></feed>"
+            ),
+            r#""Atom|A@https://e.com/a;""#
+        );
+        // "url|tag,tag url" → ((url tag tag) (url)).
+        assert_eq!(
+            v(r#"(ef--parse-feeds-option "https://a/rss|dev,news   https://b/atom")"#),
+            r#"(("https://a/rss" "dev" "news") ("https://b/atom"))"#
+        );
+        // A filter is a conjunction: +tag must be present, -tag absent.
+        let visible = |tags: &str, flt: &str| {
+            v(&format!(
+                r#"(if (ef--entry-visible?
+                         (hash 'title "Rust 2.0" 'feed-title "Blog" 'tags '({tags}) 'date 0)
+                         (ef--parse-filter "{flt}"))
+                       "y" "n")"#
+            ))
+        };
+        assert_eq!(visible(r#""unread" "dev""#, "+unread +dev rust"), "\"y\"");
+        assert_eq!(visible(r#""dev""#, "+unread"), "\"n\"");
+        assert_eq!(visible(r#""unread" "dev""#, "-dev"), "\"n\"");
+        assert_eq!(visible(r#""unread""#, "!rust"), "\"n\"");
     }
 
     /// END-TO-END over the real startup load: switching perspectives (as the
