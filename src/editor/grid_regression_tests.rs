@@ -1,6 +1,7 @@
 //! Audit probes.
 use super::grid::SHEET;
 use super::*;
+use crate::element::LineX;
 use gpui::{Entity, Keystroke, TestAppContext, VisualTestContext};
 use std::path::PathBuf;
 
@@ -497,7 +498,7 @@ fn regression_formula_bar_click_caret(cx: &mut TestAppContext) {
         f32::from(
             window
                 .text_system()
-                .shape_line("0".into(), size, &[run], None)
+                .shape_line("0".into(), size, &[run])
                 .x_for_index(1),
         )
     });

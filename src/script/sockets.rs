@@ -166,7 +166,9 @@ pub(crate) fn tls_client_config() -> Arc<rustls::ClientConfig> {
     }
     let loaded = !roots.is_empty();
     let config = Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(crate::net::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );

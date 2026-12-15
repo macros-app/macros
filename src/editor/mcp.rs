@@ -491,7 +491,7 @@ fn load_or_create_token() -> Result<String, String> {
         }
     }
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
     let token = hex::encode(bytes);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     write_private(&path, &token).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -604,7 +604,7 @@ impl Editor {
     }
 
     fn mcp_log_line(&mut self, line: String) {
-        let stamped = format!("{} {line}", jiff::Zoned::now().strftime("%H:%M:%S"));
+        let stamped = format!("{} {line}", jiff::ZonedDateTime::now().strftime("%H:%M:%S"));
         self.mcp_log.push(stamped.clone());
         self.append_to_log_buffer("*mcp-server*", &stamped);
     }

@@ -183,7 +183,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
             cx.spawn_in(window, async move |_workspace, cx| {
                 cx.background_executor().timer(WATCHDOG).await;
                 if !guard.swap(true, Ordering::SeqCst) {
-                    cx.update(|window, _| window.activate_window()).ok();
+                    cx.update(|window, _| window.activate()).ok();
                 }
             })
             .detach();
@@ -255,7 +255,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 // Theme is applied — reveal the styled window (unless the
                 // watchdog already did).
                 if !guard.swap(true, Ordering::SeqCst) {
-                    cx.update(|window, _| window.activate_window()).ok();
+                    cx.update(|window, _| window.activate()).ok();
                 }
 
                 // Only now run the initial buffer's mode hooks (steel-mode's
@@ -354,9 +354,9 @@ fn main() {
     // arrive as open-URL events — possibly before the first window exists, so
     // they're forwarded into the app through a channel (see src/launch.rs).
     launch::queue(launch::args());
-    let (open_tx, mut open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
+    let (open_tx, open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
     // Edit-server requests (`macros --client`), from the server's threads.
-    let (client_tx, mut client_rx) = futures::channel::mpsc::unbounded::<server::Incoming>();
+    let (client_tx, client_rx) = futures::channel::mpsc::unbounded::<server::Incoming>();
     server::set_dispatch(Arc::new(move |incoming| {
         client_tx.unbounded_send(incoming).ok();
     }));
@@ -387,93 +387,111 @@ fn main() {
     });
 
     app.run(|cx: &mut App| {
-        // gpui ships no usable default font for the text system — fonts must be
-        // loaded explicitly or glyphs won't rasterize. Bundle Lilex (a mono,
-        // ideal for a code editor), plus the text-chart glyph font.
-        cx.text_system()
-            .add_fonts(vec![
-                Cow::Borrowed(LILEX_REGULAR),
-                Cow::Borrowed(MACROS_PLOT_REGULAR),
-            ])
-            .expect("bundled fonts should load");
-
-        // The color theme lives as a gpui global, but its palette is defined in
-        // Scheme (scheme/themes/*.scm, applied by `(load-theme …)` in init.scm).
-        // Rust installs an empty palette as a bootstrap; faces fall back to
-        // sane defaults for the first frame until the runtime loads.
-        cx.set_global(theme::Theme::default());
-
-        // Tunable options (font size, tab width, completion style, …) are also a
-        // gpui global; defaults live in Rust, overrides come from Scheme
-        // `(set-option …)` in init.scm.
-        cx.set_global(settings::Settings::default());
-
-        // OS-special keys are captured as GPUI actions and delegated to the
-        // same commands. The `Ctrl-`/`Alt-`/prefix keymap lives in Scheme
-        // (FUNDAMENTAL_KEYMAP) and is dispatched inside the editor.
-        cx.bind_keys(editor::key_bindings());
-        cx.bind_keys([
-            // App-level shortcuts (no context → dispatched regardless of
-            // focus). These also become the key equivalents the menu bar
-            // displays next to `New Window` / `Quit Macros`.
-            KeyBinding::new("cmd-n", NewWindow, None),
-            KeyBinding::new("cmd-q", Quit, None),
-        ]);
-
-        // Native menu bar + dock (macOS; no-ops elsewhere). Both `New Window`
-        // entries dispatch the same `NewWindow` action.
-        cx.set_menus(app_menus());
-        cx.set_dock_menu(vec![MenuItem::action("New Window", NewWindow)]);
-
-        cx.on_action::<NewWindow>(|_, cx| {
-            open_workspace_window(cx, false);
-        });
-        cx.on_action::<Quit>(|_, cx| {
-            // Route through the focused window so unsaved buffers still
-            // prompt, matching the title-bar close button and C-x C-c; the
-            // quit flow then visits every other window with unsaved buffers
-            // before quitting. No active window → start that flow directly.
-            if let Some(window) = cx.active_window().and_then(|w| w.downcast::<Workspace>()) {
-                window
-                    .update(cx, |workspace, _window, cx| workspace.confirm_quit(cx))
-                    .ok();
-            } else {
-                workspace::begin_app_quit(false, cx);
-                workspace::continue_app_quit(cx);
-            }
-        });
-
-        open_workspace_window(cx, true);
-
-        // Open-file events: queued until the first window's startup drains
-        // them; afterwards, opened in the frontmost window (or a new one).
-        // gpui-ce's `AsyncApp::update` panics once the app is released, and
-        // offers no fallible variant or liveness check — so the update is
-        // routed through this anchor's weak handle instead: its `upgrade()`
-        // fails first (returning Err) when the app is gone, which keeps an
-        // open-files event arriving during shutdown from panicking.
-        struct OpenFilesAnchor;
-        let open_files_anchor = cx.new(|_| OpenFilesAnchor).downgrade();
-        cx.spawn(async move |cx| {
-            while let Some(paths) = open_rx.next().await {
-                open_files_anchor
-                    .update(cx, |_, cx| open_paths(launch::queue(paths), cx))
-                    .ok();
-            }
-        })
-        .detach();
-        let client_anchor = cx.new(|_| OpenFilesAnchor).downgrade();
-        cx.spawn(async move |cx| {
-            while let Some(incoming) = client_rx.next().await {
-                client_anchor
-                    .update(cx, |_, cx| serve_client(incoming, cx))
-                    .ok();
-            }
-        })
-        .detach();
-
-        cx.activate(true);
+        // gpui-ce-macos 0.3.0 runs this callback from `did_finish_launching`
+        // while still holding its platform mutex (the guard is a temporary of
+        // the `if let` scrutinee that invokes us), so the first platform call
+        // that locks it (`set_menus` in `start_app`) deadlocks the app at launch.
+        // Do the real startup on a foreground task instead: it runs on the
+        // next main-loop turn, after the callback has returned and the lock
+        // is released. Remove once gpui-ce drops the guard before the call.
+        cx.spawn(async move |cx| cx.update(move |cx: &mut App| start_app(cx, open_rx, client_rx)))
+            .detach();
     });
+}
+
+/// Application startup: fonts, globals, key bindings, menus and the first
+/// window. Runs on the main thread just after launch (see `main`).
+fn start_app(
+    cx: &mut App,
+    mut open_rx: futures::channel::mpsc::UnboundedReceiver<Vec<PathBuf>>,
+    mut client_rx: futures::channel::mpsc::UnboundedReceiver<server::Incoming>,
+) {
+    // gpui ships no usable default font for the text system — fonts must be
+    // loaded explicitly or glyphs won't rasterize. Bundle Lilex (a mono,
+    // ideal for a code editor), plus the text-chart glyph font.
+    cx.text_system()
+        .add_fonts(vec![
+            Cow::Borrowed(LILEX_REGULAR),
+            Cow::Borrowed(MACROS_PLOT_REGULAR),
+        ])
+        .expect("bundled fonts should load");
+
+    // The color theme lives as a gpui global, but its palette is defined in
+    // Scheme (scheme/themes/*.scm, applied by `(load-theme …)` in init.scm).
+    // Rust installs an empty palette as a bootstrap; faces fall back to
+    // sane defaults for the first frame until the runtime loads.
+    cx.set_global(theme::Theme::default());
+
+    // Tunable options (font size, tab width, completion style, …) are also a
+    // gpui global; defaults live in Rust, overrides come from Scheme
+    // `(set-option …)` in init.scm.
+    cx.set_global(settings::Settings::default());
+
+    // OS-special keys are captured as GPUI actions and delegated to the
+    // same commands. The `Ctrl-`/`Alt-`/prefix keymap lives in Scheme
+    // (FUNDAMENTAL_KEYMAP) and is dispatched inside the editor.
+    cx.bind_keys(editor::key_bindings());
+    cx.bind_keys([
+        // App-level shortcuts (no context → dispatched regardless of
+        // focus). These also become the key equivalents the menu bar
+        // displays next to `New Window` / `Quit Macros`.
+        KeyBinding::new("cmd-n", NewWindow, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+
+    // Native menu bar + dock (macOS; no-ops elsewhere). Both `New Window`
+    // entries dispatch the same `NewWindow` action.
+    cx.set_menus(app_menus());
+    cx.set_dock_menu(vec![MenuItem::action("New Window", NewWindow)]);
+
+    cx.on_action::<NewWindow>(|_, cx| {
+        open_workspace_window(cx, false);
+    });
+    cx.on_action::<Quit>(|_, cx| {
+        // Route through the focused window so unsaved buffers still
+        // prompt, matching the title-bar close button and C-x C-c; the
+        // quit flow then visits every other window with unsaved buffers
+        // before quitting. No active window → start that flow directly.
+        if let Some(window) = cx.active_window().and_then(|w| w.downcast::<Workspace>()) {
+            window
+                .update(cx, |workspace, _window, cx| workspace.confirm_quit(cx))
+                .ok();
+        } else {
+            workspace::begin_app_quit(false, cx);
+            workspace::continue_app_quit(cx);
+        }
+    });
+
+    open_workspace_window(cx, true);
+
+    // Open-file events: queued until the first window's startup drains
+    // them; afterwards, opened in the frontmost window (or a new one).
+    // gpui-ce's `AsyncApp::update` panics once the app is released, and
+    // offers no fallible variant or liveness check — so the update is
+    // routed through this anchor's weak handle instead: its `upgrade()`
+    // fails first (returning Err) when the app is gone, which keeps an
+    // open-files event arriving during shutdown from panicking.
+    struct OpenFilesAnchor;
+    let open_files_anchor = cx.new(|_| OpenFilesAnchor).downgrade();
+    cx.spawn(async move |cx| {
+        while let Some(paths) = open_rx.next().await {
+            open_files_anchor
+                .update(cx, |_, cx| open_paths(launch::queue(paths), cx))
+                .ok();
+        }
+    })
+    .detach();
+    let client_anchor = cx.new(|_| OpenFilesAnchor).downgrade();
+    cx.spawn(async move |cx| {
+        while let Some(incoming) = client_rx.next().await {
+            client_anchor
+                .update(cx, |_, cx| serve_client(incoming, cx))
+                .ok();
+        }
+    })
+    .detach();
+
+    cx.activate(true);
 }
 
 /// Hand an edit-server request to the active Macros window (as for
@@ -487,7 +505,7 @@ fn serve_client(incoming: server::Incoming, cx: &mut App) {
     window
         .update(cx, |workspace, window, cx| {
             workspace.serve_client(incoming, cx);
-            window.activate_window();
+            window.activate();
         })
         .ok();
     cx.activate(true);
@@ -508,7 +526,7 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     window
         .update(cx, |workspace, window, cx| {
             workspace.visit_files(&paths, cx);
-            window.activate_window();
+            window.activate();
         })
         .ok();
     cx.activate(true);

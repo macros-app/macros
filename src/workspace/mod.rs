@@ -799,7 +799,7 @@ impl Workspace {
                 .left_0()
                 .child(panel),
         )
-        .with_priority(1)
+        .priority(1)
         .into_any_element()
     }
 }

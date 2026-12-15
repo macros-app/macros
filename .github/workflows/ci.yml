@@ -42,7 +42,7 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (rustfmt)
         run: |
@@ -78,9 +78,9 @@ jobs:
     # compile needed, so this job is light — just cargo metadata + cargo-deny.
     runs-on: ubuntu-latest
     env:
-      CARGO_DENY_VERSION: "0.20.2"
+      CARGO_DENY_VERSION: "0.22.3"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (cargo)
         run: |
@@ -103,7 +103,7 @@ jobs:
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system deps
         run: |
@@ -122,7 +122,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -139,7 +139,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system deps
         run: |
@@ -158,7 +158,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -181,7 +181,7 @@ jobs:
     # leave headroom above that; a normal run takes 10-20 min.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (clippy)
         run: |
@@ -196,7 +196,7 @@ jobs:
         run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -218,7 +218,7 @@ jobs:
     # winresource icon embedding) from rotting between releases.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # rustup is preinstalled on GitHub's Windows images; this installs the
       # toolchain pinned in rust-toolchain.toml.
@@ -227,7 +227,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index

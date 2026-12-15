@@ -9,21 +9,23 @@ license = "MIT"
 
 [dependencies]
 # GPUI – Community Edition: core crate (aliased as `gpui` so imports don't
-# change). 0.2.2 has NO platform backends — those live in gpui-ce-platform
-# (gpui_platform), added below. This replaces the previously vendored upstream
-# gpui 0.2.2 (whose local fixes are documented in the swap commit message).
-gpui = { version = "0.2.2", package = "gpui-ce" }
+# change). The core crate has NO platform backends — those live in
+# gpui-ce-platform (gpui_platform), added below. This replaced the previously
+# vendored upstream gpui 0.2.2 (whose local fixes are documented in the swap
+# commit message). 0.3 moved text layout onto a platform layout model
+# (ShapedText / caret queries); src/element/wrapped.rs adapts it for the editor.
+gpui = { version = "0.3.0", package = "gpui-ce" }
 # Platform backends for gpui-ce: windowing/text per OS. `font-kit` is REQUIRED
 # on macOS — without it the text system is a placeholder that lays out but
 # renders no glyphs. wayland/x11 cover Linux (and FreeBSD); Windows needs none.
-gpui-platform = { version = "0.1.0", package = "gpui_ce_platform", features = [
+gpui-platform = { version = "0.3.0", package = "gpui_ce_platform", features = [
     "font-kit",
     "wayland",
     "x11",
 ] }
 # Steel: an embeddable Scheme, used here as the extension ("elisp") language.
 # The crate is published as `steel-core` but its library is named `steel`.
-steel = { package = "steel-core", version = "0.8.2" }
+steel = { package = "steel-core", version = "0.8.3" }
 # Grapheme-aware cursor movement.
 unicode-segmentation = "1"
 # Display widths (wide CJK / emoji = 2 columns) for rectangle columns.
@@ -51,7 +53,7 @@ ropey = { version = "1.6", default-features = false, features = ["simd"] }
 # We drive tree-sitter directly (not tree-sitter-highlight) for incremental
 # reparsing. `streaming-iterator` is needed to iterate QueryCursor matches.
 tree-sitter = "0.27"
-tree-sitter-scheme = "=0.24.7-1"
+tree-sitter-scheme = "0.25"
 streaming-iterator = "0.1"
 # Regex engine for evil-mode `/` search and `:%s` substitute.
 regex = "1"
@@ -70,7 +72,7 @@ grep-searcher = "0.1"
 # `-mini` coalesces the OS event storm into a debounced batch on its own thread;
 # we forward each batch onto the GPUI foreground (see `Editor::on_fs_events`).
 # It re-exports `notify` as `notify_debouncer_mini::notify`, so no separate dep.
-notify-debouncer-mini = "0.7"
+notify-debouncer-mini = "0.8"
 nucleo-matcher = "0.3.1"
 tree-sitter-language = "0.1.7"
 tree-sitter-rust = "0.24.2"
@@ -135,14 +137,20 @@ image = { version = "0.25", default-features = false, features = [
 # transitively (gpui, gix); promoted to direct deps for the Scheme primitives.
 # jiff also formats git dates.
 uuid = { version = "1", features = ["v4"] }
-jiff = "0.2"
+jiff = "1"
 # Self-update (src/update.rs). `ureq` is a small blocking HTTP/1.1 client with
 # rustls TLS baked in — no tokio runtime required, so it slots cleanly into
 # gpui's background executor for the one-shot manifest fetch + artifact
-# download. `semver` compares the manifest version against this build's
+# download. Built with `rustls-no-provider` (not the default `rustls`, which
+# since ureq 3.6 pulls aws-lc-rs): every agent is handed the same *ring*
+# provider explicitly (`net::crypto_provider`). `semver` compares the manifest version against this build's
 # CARGO_PKG_VERSION; `sha2`/`hex` verify the downloaded artifact's digest
 # (fetched as a `.sha256` sidecar next to the artifact on R2).
-ureq = "3"
+ureq = { version = "3.6", default-features = false, features = [
+    "gzip",
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+] }
 semver = "1"
 sha2 = "0.11"
 hex = "0.4"
@@ -151,8 +159,8 @@ hex = "0.4"
 # login flow. `base64` does URL-safe/no-pad; `getrandom` reads the OS CSPRNG.
 # Both are already in the tree transitively (via gpui/uuid), so these are direct
 # promotions, not new builds.
-base64 = "0.22"
-getrandom = "0.2"
+base64 = "0.23"
+getrandom = "0.4"
 # Charset decoding for the `decode-charset` Scheme primitive: legacy-encoded
 # bytes (hex interchange) → UTF-8 string, by WHATWG label ("windows-1252",
 # "iso-8859-1", "shift_jis", …). Already in the tree transitively; a promotion.
@@ -169,13 +177,13 @@ rustc-hash = "2"
 # from the arena on demand, so each distinct cell string is stored once (std's
 # HashMap would need the string — a second copy — as its key). Same version is
 # already in the tree; no default hasher needed since we bring FxHash.
-hashbrown = { version = "0.15", default-features = false }
+hashbrown = { version = "0.17", default-features = false }
 # Blocking TLS client sockets for the `tls-*` Scheme primitives (IMAP/SMTP
 # protocol code in Steel — macros-email-client). Both already in the tree via
 # ureq; direct promotions, same major versions.
-# default-features off: the default provider is aws-lc-rs, but the rest of the
-# tree (ureq) builds rustls with ring — enabling both makes the process-level
-# CryptoProvider ambiguous and rustls panics at handshake. Mirror ureq's set.
+# default-features off: the default provider is aws-lc-rs; we use ring for
+# everything (see `net::crypto_provider`). Enabling both makes the process-level
+# CryptoProvider ambiguous and rustls panics at handshake.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8"
 # WebSocket protocol for the `ws-*` Scheme primitives. default-features off and
@@ -187,7 +195,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # macros-email-client; also usable by any package wanting a real database). The
 # `bundled` feature compiles SQLite from source — no system libsqlite3 — and
 # includes FTS5, the full-text search engine those primitives expose.
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # Cross-platform cache dir (`~/Library/Caches` / `~/.cache` / `%LOCALAPPDATA%`)
 # for staging update downloads and compiled user grammars (src/grammar.rs).
 dirs = "7"
@@ -207,19 +215,15 @@ libloading = "0.9"
 # fails to compile). `max-performance` (renamed from `max-performance-safe` in
 # 0.90, when zlib-rs became unconditional) pulls the pure-Rust `zlib-rs`
 # inflate — fast, and no system zlib/C toolchain required.
-gix = { version = "0.90.0", default-features = false, features = ["blame", "revision", "sha1", "blob-diff", "mailmap", "max-performance"] }
+gix = { version = "0.91.0", default-features = false, features = ["blame", "revision", "sha1", "blob-diff", "mailmap", "max-performance"] }
 
 # All unix: `libc::kill` for the process-group kill in `kill-process`. On
 # macOS additionally `libc::statfs` to detect a read-only volume (DMG / App
 # Translocation) and `renamex_np` for the atomic in-place bundle swap (the
-# self-update path).
-#
-# Capped at 0.2.186 (the last version verified): 0.2.190 drops `libc::ENOATTR`
-# on Linux, which `xattr` 0.2.3 (gpui -> gpui_http_client -> zed-async-tar)
-# still references, so the Linux build fails. Lift the cap once gpui moves off
-# xattr 0.2.
+# self-update path). (The old <0.2.187 cap for `xattr` 0.2 is gone: gpui-ce
+# 0.3 no longer depends on it.)
 [target.'cfg(unix)'.dependencies]
-libc = ">=0.2, <0.2.187"
+libc = "0.2"
 
 # macOS-only: NSSpellChecker bindings for the native spellcheck backend
 # (src/spell.rs, driving scheme/spell.scm). All three crates are already in
@@ -271,8 +275,8 @@ cc = "1"
 
 # Headless gpui (TestAppContext) for end-to-end editor tests.
 [dev-dependencies]
-gpui = { version = "0.2.2", package = "gpui-ce", features = ["test-support"] }
-gpui-platform = { version = "0.1.0", package = "gpui_ce_platform", features = [
+gpui = { version = "0.3.0", package = "gpui-ce", features = ["test-support"] }
+gpui-platform = { version = "0.3.0", package = "gpui_ce_platform", features = [
     "test-support",
 ] }
 # Reference CSV reader for the grid parser's tests: generated inputs go through

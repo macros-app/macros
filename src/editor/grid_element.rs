@@ -8,13 +8,14 @@
 //! column, scrolling a few rows) don't re-shape; the element just keeps every
 //! string it shapes short (truncated to what the cell can show).
 
+use crate::element::LineX;
 use std::collections::HashMap;
 
 use gpui::{
     App, Bounds, ContentMask, CursorStyle, Element, ElementId, ElementInputHandler, Entity, Font,
     FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
-    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, fill,
-    font, point, prelude::*, px, relative, size,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, font,
+    point, prelude::*, px, relative, size,
 };
 
 use crate::color_compat::{rgb, rgba};
@@ -353,50 +354,59 @@ impl Element for GridElement {
         let Some(p) = prepaint.as_mut() else {
             return;
         };
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_quad(p.background.clone());
-            for layer in &mut p.layers {
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds,
+                ..Default::default()
+            }),
+            |window| {
+                window.paint_quad(p.background.clone());
+                for layer in &mut p.layers {
+                    window.with_content_mask(
+                        Some(ContentMask {
+                            bounds: layer.bounds,
+                            ..Default::default()
+                        }),
+                        |window| {
+                            for q in layer.under.drain(..) {
+                                window.paint_quad(q);
+                            }
+                            for t in layer.texts.drain(..) {
+                                paint_text(t, window, cx);
+                            }
+                        },
+                    );
+                }
                 window.with_content_mask(
                     Some(ContentMask {
-                        bounds: layer.bounds,
+                        bounds: p.cells_bounds,
+                        ..Default::default()
                     }),
                     |window| {
-                        for q in layer.under.drain(..) {
+                        for q in p.lines.drain(..) {
                             window.paint_quad(q);
-                        }
-                        for t in layer.texts.drain(..) {
-                            paint_text(t, window, cx);
                         }
                     },
                 );
-            }
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: p.cells_bounds,
-                }),
-                |window| {
-                    for q in p.lines.drain(..) {
-                        window.paint_quad(q);
-                    }
-                },
-            );
-            for q in p.over.drain(..) {
-                window.paint_quad(q);
-            }
-            for t in p.over_text.drain(..) {
-                paint_text(t, window, cx);
-            }
-            window.with_content_mask(
-                Some(ContentMask {
-                    bounds: p.outline_bounds,
-                }),
-                |window| {
-                    for q in p.outlines.drain(..) {
-                        window.paint_quad(q);
-                    }
-                },
-            );
-        });
+                for q in p.over.drain(..) {
+                    window.paint_quad(q);
+                }
+                for t in p.over_text.drain(..) {
+                    paint_text(t, window, cx);
+                }
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: p.outline_bounds,
+                        ..Default::default()
+                    }),
+                    |window| {
+                        for q in p.outlines.drain(..) {
+                            window.paint_quad(q);
+                        }
+                    },
+                );
+            },
+        );
         if let Some(popup) = p.popup.take() {
             // Over everything, unclipped by the cells area.
             for quad in popup.quads {
@@ -472,10 +482,9 @@ impl GridElement {
 
 /// One `0`'s advance in `font` at `size`: the grid's character width.
 fn char_advance(window: &mut Window, font: &Font, size: Pixels) -> f32 {
-    let zero =
-        window
-            .text_system()
-            .shape_line("0".into(), size, &[run(1, font, Hsla::default())], None);
+    let zero = window
+        .text_system()
+        .shape_line("0".into(), size, &[run(1, font, Hsla::default())]);
     f32::from(zero.x_for_index(1)).max(1.0)
 }
 
@@ -684,7 +693,7 @@ impl<'a> Frame<'a> {
         // The frozen panes cover what scrolls under them.
         let layer = |bounds: Bounds<Pixels>, opaque: bool| Layer {
             under: if opaque {
-                vec![fill(bounds, self.pal.bg)]
+                vec![PaintQuad::new(bounds).background(self.pal.bg)]
             } else {
                 Vec::new()
             },
@@ -711,7 +720,7 @@ impl<'a> Frame<'a> {
             cells_bounds: rect(ox, oy, cw, ch),
             hitboxes: Vec::new(),
             popup: None,
-            background: fill(self.bounds, self.pal.bg),
+            background: PaintQuad::new(self.bounds).background(self.pal.bg),
         }
     }
 
@@ -765,7 +774,7 @@ impl<'a> Frame<'a> {
                 {
                     p.layers[layer_index(line.frozen, frozen_col)]
                         .under
-                        .push(fill(rect(self.ox, y, self.cw, h - 1.0), bg));
+                        .push(PaintQuad::new(rect(self.ox, y, self.cw, h - 1.0)).background(bg));
                 }
             }
             let row = RowAt {
@@ -786,13 +795,15 @@ impl<'a> Frame<'a> {
                     CellFmt::default()
                 };
                 if let Some(i) = fmt.fill {
-                    layer.under.push(fill(
-                        rect(x, y, w - 1.0, h - 1.0),
-                        palette_fill(self.theme, i),
-                    ));
+                    layer.under.push(
+                        PaintQuad::new(rect(x, y, w - 1.0, h - 1.0))
+                            .background(palette_fill(self.theme, i)),
+                    );
                 }
                 if self.has_range && self.sel.contains(r, c) {
-                    layer.under.push(fill(rect(x, y, w, h), self.pal.selection));
+                    layer
+                        .under
+                        .push(PaintQuad::new(rect(x, y, w, h)).background(self.pal.selection));
                 }
                 if i < skip_until || r >= self.used_rows || c >= self.used_cols {
                     continue;
@@ -846,7 +857,9 @@ impl<'a> Frame<'a> {
             None
         };
         if let Some(bg) = face.and_then(|f| theme.background_of(f)) {
-            layer.under.push(fill(rect(x, y, w - 1.0, h - 1.0), bg));
+            layer
+                .under
+                .push(PaintQuad::new(rect(x, y, w - 1.0, h - 1.0)).background(bg));
         }
         if value.is_empty() {
             return None;
@@ -860,9 +873,9 @@ impl<'a> Frame<'a> {
         };
         let value = formatted.as_deref().unwrap_or(value);
         if self.blocks {
-            layer
-                .under
-                .push(fill(rect(x + 1.0, y + 1.0, w - 2.0, h - 2.0), pal.block));
+            layer.under.push(
+                PaintQuad::new(rect(x + 1.0, y + 1.0, w - 2.0, h - 2.0)).background(pal.block),
+            );
             return None;
         }
         let pad = CELL_PAD * zoom;
@@ -963,7 +976,6 @@ impl<'a> Frame<'a> {
             SharedString::from(shown.clone()),
             self.font_size,
             &[run(shown.len(), cell_font, color)],
-            None,
         );
         let tw = f32::from(line.width);
         let tx = if right {
@@ -1028,7 +1040,6 @@ impl<'a> Frame<'a> {
                 SharedString::from(text.to_string()),
                 self.font_size,
                 &[run(text.len(), font, color)],
-                None,
             );
             let tw = f32::from(line.width);
             let tx = if right {
@@ -1060,12 +1071,16 @@ impl<'a> Frame<'a> {
         let (ox, oy, cw, ch) = (self.ox, self.oy, self.cw, self.ch);
         if self.zoom >= 0.25 {
             for l in &self.cols {
-                p.lines
-                    .push(fill(rect(l.pos + l.size - 1.0, oy, 1.0, ch), self.pal.line));
+                p.lines.push(
+                    PaintQuad::new(rect(l.pos + l.size - 1.0, oy, 1.0, ch))
+                        .background(self.pal.line),
+                );
             }
             for l in &self.rows {
-                p.lines
-                    .push(fill(rect(ox, l.pos + l.size - 1.0, cw, 1.0), self.pal.line));
+                p.lines.push(
+                    PaintQuad::new(rect(ox, l.pos + l.size - 1.0, cw, 1.0))
+                        .background(self.pal.line),
+                );
             }
         }
         let edge = Hsla {
@@ -1074,11 +1089,11 @@ impl<'a> Frame<'a> {
         };
         if self.frozen_h > 0.0 && self.frozen_h < ch {
             p.over
-                .push(fill(rect(ox, oy + self.frozen_h - 1.0, cw, 2.0), edge));
+                .push(PaintQuad::new(rect(ox, oy + self.frozen_h - 1.0, cw, 2.0)).background(edge));
         }
         if self.frozen_w > 0.0 && self.frozen_w < cw {
             p.over
-                .push(fill(rect(ox + self.frozen_w - 1.0, oy, 2.0, ch), edge));
+                .push(PaintQuad::new(rect(ox + self.frozen_w - 1.0, oy, 2.0, ch)).background(edge));
         }
     }
 
@@ -1156,14 +1171,14 @@ impl<'a> Frame<'a> {
             SharedString::from(shown.clone()),
             self.font_size,
             &runs,
-            None,
         );
         let pad = CELL_PAD * self.zoom;
         // The editor grows to the right to fit its text, like Excel.
         let ew = (f32::from(line.width) + 2.0 * pad + self.char_w)
             .max(w)
             .min(self.ox + self.cw - x);
-        p.over.push(fill(rect(x, y, ew, h), pal.bg));
+        p.over
+            .push(PaintQuad::new(rect(x, y, ew, h)).background(pal.bg));
         push_border(
             &mut p.outlines,
             x - 1.0,
@@ -1176,7 +1191,7 @@ impl<'a> Frame<'a> {
         let caret_x = x + pad + f32::from(line.x_for_index(caret_disp));
         if !e.in_bar {
             p.over
-                .push(fill(rect(caret_x, y + 2.0, 1.5, h - 4.0), pal.cursor));
+                .push(PaintQuad::new(rect(caret_x, y + 2.0, 1.5, h - 4.0)).background(pal.cursor));
         }
         // The function-name dropdown hangs below the caret.
         if let Some(view) = Editor::grid_completion_view(self.g) {
@@ -1265,14 +1280,14 @@ impl<'a> Frame<'a> {
                 continue;
             };
             if let Some(text) = self.spread.get(&(r, c)) {
-                p.over.push(fill(rect(x, y, w, h), self.pal.bg));
+                p.over
+                    .push(PaintQuad::new(rect(x, y, w, h)).background(self.pal.bg));
                 let max_chars = ((w - 2.0 * pad) / self.char_w).ceil().max(1.0) as usize + 1;
                 let shown = display_text(text, max_chars);
                 let line = window.text_system().shape_line(
                     SharedString::from(shown.clone()),
                     self.font_size,
                     &[run(shown.len(), &self.regular, self.pal.fg)],
-                    None,
                 );
                 p.over_text.push(Text {
                     line,
@@ -1337,12 +1352,14 @@ impl<'a> Frame<'a> {
             (self.left, self.oy, self.width, self.header_w, self.header_h);
         let (pal, ch, ox) = (&self.pal, self.ch, self.ox);
         let hy = self.top + self.bar_h;
-        p.over.push(fill(rect(left, hy, width, header_h), pal.bg));
         p.over
-            .push(fill(rect(left, hy, width, header_h), pal.header_bg));
-        p.over.push(fill(rect(left, oy, header_w, ch), pal.bg));
+            .push(PaintQuad::new(rect(left, hy, width, header_h)).background(pal.bg));
         p.over
-            .push(fill(rect(left, oy, header_w, ch), pal.header_bg));
+            .push(PaintQuad::new(rect(left, hy, width, header_h)).background(pal.header_bg));
+        p.over
+            .push(PaintQuad::new(rect(left, oy, header_w, ch)).background(pal.bg));
+        p.over
+            .push(PaintQuad::new(rect(left, oy, header_w, ch)).background(pal.header_bg));
         let header_font_size = px((self.base_size * self.zoom * 0.8).max(3.0));
         let (cr, cc) = self.v.cursor;
         let sel = self.sel;
@@ -1361,7 +1378,6 @@ impl<'a> Frame<'a> {
                 SharedString::from(text.to_string()),
                 header_font_size,
                 &[run(text.len(), &self.regular, color)],
-                None,
             )
         };
         for &VisibleLine {
@@ -1374,7 +1390,7 @@ impl<'a> Frame<'a> {
             let active = (active_cols.0..=active_cols.1).contains(&c);
             if active {
                 p.over
-                    .push(fill(rect(x, hy, w, header_h), pal.header_active));
+                    .push(PaintQuad::new(rect(x, hy, w, header_h)).background(pal.header_active));
             }
             if !self.blocks || c % 5 == 0 {
                 let color = if active {
@@ -1406,7 +1422,7 @@ impl<'a> Frame<'a> {
             let active = (active_rows.0..=active_rows.1).contains(&r);
             if active {
                 p.over
-                    .push(fill(rect(left, y, header_w, h), pal.header_active));
+                    .push(PaintQuad::new(rect(left, y, header_w, h)).background(pal.header_active));
             }
             if !self.blocks || r % 10 == 0 {
                 let problem = self.g.wb.problems(SHEET).binary_search(&r).is_ok();
@@ -1434,11 +1450,10 @@ impl<'a> Frame<'a> {
         }
         // Header separators: the same hairline as the gridlines.
         p.over
-            .push(fill(rect(left, oy - 1.0, width, 1.0), pal.line));
-        p.over.push(fill(
-            rect(ox - 1.0, hy, 1.0, self.height - self.bar_h),
-            pal.line,
-        ));
+            .push(PaintQuad::new(rect(left, oy - 1.0, width, 1.0)).background(pal.line));
+        p.over.push(
+            PaintQuad::new(rect(ox - 1.0, hy, 1.0, self.height - self.bar_h)).background(pal.line),
+        );
     }
 
     /// The scrollbars along the cells area's right and bottom edges
@@ -1526,11 +1541,13 @@ impl<'a> Frame<'a> {
                 }
             };
             if hot.is_some() {
-                p.over
-                    .push(fill(along(b.track_start, b.track_len), self.pal.bar_track));
+                p.over.push(
+                    PaintQuad::new(along(b.track_start, b.track_len))
+                        .background(self.pal.bar_track),
+                );
             }
             p.over
-                .push(fill(along(b.thumb_start(), b.thumb_len()), thumb));
+                .push(PaintQuad::new(along(b.thumb_start(), b.thumb_len())).background(thumb));
         }
     }
 
@@ -1547,7 +1564,8 @@ impl<'a> Frame<'a> {
         } else {
             rect(self.left, self.oy + at - 1.0, self.width, 2.0)
         };
-        p.over.push(fill(guide, self.pal.cursor));
+        p.over
+            .push(PaintQuad::new(guide).background(self.pal.cursor));
         let whole = window.insert_hitbox(self.bounds, HitboxBehavior::Normal);
         let style = if is_col {
             CursorStyle::ResizeLeftRight
@@ -1575,13 +1593,14 @@ impl<'a> Frame<'a> {
         let (font_size, char_w) = (self.chrome_size, self.chrome_char_w);
         let (left, top, width) = (self.left, self.top, self.width);
         let h = BAR_HEIGHT;
-        p.over.push(fill(rect(left, top, width, h), pal.bg));
         p.over
-            .push(fill(rect(left, top + h - 1.0, width, 1.0), pal.line));
-        p.over.push(fill(
-            rect(left + NAME_BOX_WIDTH, top + 4.0, 1.0, h - 8.0),
-            pal.line,
-        ));
+            .push(PaintQuad::new(rect(left, top, width, h)).background(pal.bg));
+        p.over
+            .push(PaintQuad::new(rect(left, top + h - 1.0, width, 1.0)).background(pal.line));
+        p.over.push(
+            PaintQuad::new(rect(left + NAME_BOX_WIDTH, top + 4.0, 1.0, h - 8.0))
+                .background(pal.line),
+        );
         let (name, content) = g.bar_text();
         // Another cell's formula (the cursor is on a spilled value) greyed.
         let content_color = if g.bar_ghost() { pal.dim } else { pal.fg };
@@ -1591,7 +1610,6 @@ impl<'a> Frame<'a> {
                 SharedString::from(s.to_string()),
                 font_size,
                 &[run(s.len(), regular, color)],
-                None,
             )
         };
         let name_line = shape(window, &name, pal.fg);
@@ -1655,7 +1673,6 @@ impl<'a> Frame<'a> {
                     SharedString::from(shown.clone()),
                     font_size,
                     &coloured_runs(&shown, &spans, regular, pal.fg),
-                    None,
                 )
             }
             None => shape(window, &shown, content_color),
@@ -1682,26 +1699,26 @@ impl<'a> Frame<'a> {
             let x1 = text_x - shift + f32::from(line.x_for_index(sel.1));
             let (x0, x1) = (x0.max(text_x), x1.min(text_x + avail_text));
             if x1 > x0 {
-                p.over
-                    .push(fill(rect(x0, top + 4.0, x1 - x0, h - 8.0), pal.selection));
+                p.over.push(
+                    PaintQuad::new(rect(x0, top + 4.0, x1 - x0, h - 8.0)).background(pal.selection),
+                );
             }
         }
         if let (Some(x), Some(e)) = (caret_x, editing)
             && e.in_bar
         {
-            p.over.push(fill(
-                rect(text_x + x - shift, top + 4.0, 1.5, h - 8.0),
-                pal.cursor,
-            ));
+            p.over.push(
+                PaintQuad::new(rect(text_x + x - shift, top + 4.0, 1.5, h - 8.0))
+                    .background(pal.cursor),
+            );
         }
         if let Some(e) = editing
             && !e.in_bar
         {
             // A subtle marker that the cell is being edited.
-            p.over.push(fill(
-                rect(text_x - 6.0, top + 6.0, 2.0, h - 12.0),
-                pal.cursor,
-            ));
+            p.over.push(
+                PaintQuad::new(rect(text_x - 6.0, top + 6.0, 2.0, h - 12.0)).background(pal.cursor),
+            );
         }
         p.over_text.push(Text {
             line,
@@ -1787,18 +1804,24 @@ fn coloured_runs(text: &str, spans: &[RefSpan], font: &Font, default: Hsla) -> V
 
 /// Four quads forming a rectangle outline `t` px thick.
 fn push_border(out: &mut Vec<PaintQuad>, x: f32, y: f32, w: f32, h: f32, t: f32, color: Hsla) {
-    out.push(fill(rect(x, y, w, t), color));
-    out.push(fill(rect(x, y + h - t, w, t), color));
-    out.push(fill(rect(x, y, t, h), color));
-    out.push(fill(rect(x + w - t, y, t, h), color));
+    out.push(PaintQuad::new(rect(x, y, w, t)).background(color));
+    out.push(PaintQuad::new(rect(x, y + h - t, w, t)).background(color));
+    out.push(PaintQuad::new(rect(x, y, t, h)).background(color));
+    out.push(PaintQuad::new(rect(x + w - t, y, t, h)).background(color));
 }
 
 fn paint_text(t: Text, window: &mut Window, cx: &mut App) {
-    window.with_content_mask(Some(ContentMask { bounds: t.clip }), |window| {
-        t.line
-            .paint(t.origin, t.line_height, TextAlign::Left, None, window, cx)
-            .ok();
-    });
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: t.clip,
+            ..Default::default()
+        }),
+        |window| {
+            t.line
+                .paint(t.origin, t.line_height, TextAlign::Left, None, window, cx)
+                .ok();
+        },
+    );
 }
 
 #[cfg(test)]

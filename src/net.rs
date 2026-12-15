@@ -262,6 +262,34 @@ pub fn http_request_blocking(
     }
 }
 
+/// The rustls crypto provider for every TLS connection Macros makes: *ring*.
+///
+/// Only rustls's `ring` feature is enabled (see Cargo.toml), and ureq is built
+/// with `rustls-no-provider`, so ureq's own default (aws-lc-rs since ureq 3.6)
+/// is never compiled. Each agent and the raw `tls-*` sockets get this provider
+/// explicitly rather than relying on a process-wide default.
+///
+/// rustls 0.23.49 deprecates `ring::default_provider` because *ring* has no
+/// post-quantum key exchange. Moving to aws-lc-rs would add a C/CMake build to
+/// every target (including the cross-compiled release builds), so that switch
+/// is left as its own change.
+#[allow(deprecated)] // ring provider: see above
+pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    PROVIDER
+        .get_or_init(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
+}
+
+/// ureq's TLS settings: rustls with the [`crypto_provider`] and the bundled
+/// webpki roots.
+fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(crypto_provider())
+        .build()
+}
+
 /// The agent behind `http-request` / `make-http-stream`. No read timeout: a
 /// model stream can pause between tokens; a connect timeout still bounds the
 /// initial handshake. Non-2xx statuses come back as ordinary responses (not
@@ -269,6 +297,7 @@ pub fn http_request_blocking(
 /// (`PROPFIND`, …) is accepted.
 pub fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(tls_config())
         .timeout_connect(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
@@ -283,6 +312,7 @@ pub fn http_agent() -> ureq::Agent {
 /// body, which would cut off a large artifact on a slow link).
 pub fn download_agent(user_agent: &str) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(tls_config())
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .user_agent(user_agent)

@@ -100,4 +100,6 @@
 
 ;; --- Structural delimiters -----------------------------------------------
 ;; Last so nothing overrides them; mapped to the dim `bracket` face.
-["(" ")" "[" "]" "{" "}"] @punctuation.bracket
+;; (tree-sitter-scheme 0.25 parses only round and square lists, so `{`/`}`
+;; are no longer grammar tokens.)
+["(" ")" "[" "]"] @punctuation.bracket

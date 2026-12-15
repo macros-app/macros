@@ -14,6 +14,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     // node filename, `(current-time "%Y-%m-%d")` for an agenda date. An invalid
     // format yields "" rather than an error.
     reg.register_fn("current-time", |fmt: String| -> String {
-        jiff::fmt::strtime::format(&fmt, &jiff::Zoned::now()).unwrap_or_default()
+        jiff::fmt::strtime::format(&fmt, &jiff::ZonedDateTime::now()).unwrap_or_default()
     });
 }

@@ -92,10 +92,9 @@ pub(crate) fn build_popup(
             .chars()
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
             .collect();
-        let line =
-            window
-                .text_system()
-                .shape_line(SharedString::from(text), font_size, &runs, None);
+        let line = window
+            .text_system()
+            .shape_line(SharedString::from(text), font_size, &runs);
         let width = line.x_for_index(length);
         if width > max_width {
             max_width = width;
@@ -131,24 +130,30 @@ pub(crate) fn build_popup(
 
     let mut quads = Vec::new();
     // Border, then the background inset by 1px.
-    quads.push(fill(
-        Bounds::from_corners(
+    quads.push(
+        PaintQuad::new(Bounds::from_corners(
             point(left - px(1.), top - px(1.)),
             point(left + width + px(1.), top + height + px(1.)),
-        ),
-        border,
-    ));
-    quads.push(fill(
-        Bounds::from_corners(point(left, top), point(left + width, top + height)),
-        bg,
-    ));
+        ))
+        .background(border),
+    );
+    quads.push(
+        PaintQuad::new(Bounds::from_corners(
+            point(left, top),
+            point(left + width, top + height),
+        ))
+        .background(bg),
+    );
     // Selected-row highlight.
     let selected_row = view.selected - start;
     let sy = top + line_height * selected_row as f32;
-    quads.push(fill(
-        Bounds::from_corners(point(left, sy), point(left + width, sy + line_height)),
-        selected_bg,
-    ));
+    quads.push(
+        PaintQuad::new(Bounds::from_corners(
+            point(left, sy),
+            point(left + width, sy + line_height),
+        ))
+        .background(selected_bg),
+    );
 
     let hit = crate::editor::PopupHit {
         bounds: Bounds::from_corners(point(left, top), point(left + width, top + height)),
@@ -209,7 +214,6 @@ pub(crate) fn build_popup(
                     SharedString::from(dl.clone()),
                     font_size,
                     &[run(dl.len(), doc_fg)],
-                    None,
                 );
                 let w = line.x_for_index(dl.len());
                 if w > doc_w {
@@ -225,20 +229,20 @@ pub(crate) fn build_popup(
             } else {
                 (left, top + height + gap)
             };
-            quads.push(fill(
-                Bounds::from_corners(
+            quads.push(
+                PaintQuad::new(Bounds::from_corners(
                     point(dleft - px(1.), dtop - px(1.)),
                     point(dleft + doc_width + px(1.), dtop + doc_height + px(1.)),
-                ),
-                border,
-            ));
-            quads.push(fill(
-                Bounds::from_corners(
+                ))
+                .background(border),
+            );
+            quads.push(
+                PaintQuad::new(Bounds::from_corners(
                     point(dleft, dtop),
                     point(dleft + doc_width, dtop + doc_height),
-                ),
-                doc_bg,
-            ));
+                ))
+                .background(doc_bg),
+            );
             for (i, line) in shaped_doc.into_iter().enumerate() {
                 labels.push((line, point(dleft + padding, dtop + line_height * i as f32)));
             }

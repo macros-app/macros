@@ -796,6 +796,15 @@ impl Editor {
     /// lives under a watched directory, schedule that dir's `directory-changed-hook`
     /// (deduped so a 50-file change refreshes dired-sidebar/dired once, not 50 times).
     pub(super) fn on_fs_events(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // An empty batch is a rescan request (the OS watcher missed events):
+        // re-check everything we watch.
+        let paths = if paths.is_empty() {
+            let mut all: Vec<PathBuf> = self.fs.watched.iter().cloned().collect();
+            all.extend(self.fs.trees.iter().cloned());
+            all
+        } else {
+            paths
+        };
         let auto_revert = cx.global::<crate::settings::Settings>().auto_revert();
         let mut changed_dirs: Vec<PathBuf> = Vec::new();
         for path in &paths {

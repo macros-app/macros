@@ -95,7 +95,7 @@ pub fn continue_app_quit(cx: &mut App) {
     if let Some(pending) = pending {
         pending
             .update(cx, |ws, window, cx| {
-                window.activate_window();
+                window.activate();
                 ws.editor
                     .update(cx, |editor, cx| editor.prompt_quit_save(relaunch, cx));
             })

@@ -11,7 +11,7 @@ use gpui::{
     actions, div, point, prelude::*, px,
 };
 use notify_debouncer_mini::notify::RecommendedWatcher;
-use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
 use unicode_segmentation::UnicodeSegmentation;
@@ -5628,11 +5628,19 @@ fn new_fs_debouncer(
     new_debouncer(
         Duration::from_millis(400),
         move |res: DebounceEventResult| {
-            if let Ok(events) = res {
-                let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
-                if !paths.is_empty() {
-                    let _ = fs_tx.unbounded_send(paths);
+            match res {
+                Ok(DebouncedEventBatch::Events(events)) => {
+                    let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
+                    if !paths.is_empty() {
+                        let _ = fs_tx.unbounded_send(paths);
+                    }
                 }
+                // The backend dropped events: an empty batch asks
+                // `on_fs_events` to treat every watched path as changed.
+                Ok(DebouncedEventBatch::Rescan) => {
+                    let _ = fs_tx.unbounded_send(Vec::new());
+                }
+                Ok(_) | Err(_) => {}
             }
         },
     )

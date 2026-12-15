@@ -138,12 +138,7 @@ impl Element for TerminalElement {
         // One monospace cell advance.
         let em = window
             .text_system()
-            .shape_line(
-                SharedString::from("0"),
-                font_size,
-                &[mk_run(1, default_fg)],
-                None,
-            )
+            .shape_line(SharedString::from("0"), font_size, &[mk_run(1, default_fg)])
             .x_for_index(1);
 
         // Cell grid that fits the viewport, and re-fit the backend to it.
@@ -169,7 +164,7 @@ impl Element for TerminalElement {
         });
 
         let snapshot = self.editor.read(cx).terminal_snapshot(id, dfg, dbg, &ansi);
-        let background = fill(bounds, default_bg);
+        let background = PaintQuad::new(bounds).background(default_bg);
         let mut cell_backgrounds = Vec::new();
         let mut selection: Vec<PaintQuad> = Vec::new();
         let mut shaped_rows = Vec::new();
@@ -198,10 +193,10 @@ impl Element for TerminalElement {
                     {
                         let x = bounds.left() + em * c as f32;
                         let w = if cell.wide { em * 2. } else { em };
-                        cell_backgrounds.push(fill(
-                            Bounds::new(point(x, y), size(w, line_height)),
-                            Hsla::from(rgb(bg)),
-                        ));
+                        cell_backgrounds.push(
+                            PaintQuad::new(Bounds::new(point(x, y), size(w, line_height)))
+                                .background(Hsla::from(rgb(bg))),
+                        );
                     }
                 }
                 // Build the row as grid-anchored segments of styled runs. A
@@ -255,19 +250,16 @@ impl Element for TerminalElement {
                             SharedString::from(std::mem::take(&mut text)),
                             font_size,
                             &std::mem::take(&mut runs),
-                            None,
                         );
                         shaped_rows.push((shaped, point(bounds.left() + em * seg_col as f32, y)));
                         skip_spacer = true;
                     }
                 }
                 if !text.is_empty() {
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(text),
-                        font_size,
-                        &runs,
-                        None,
-                    );
+                    let shaped =
+                        window
+                            .text_system()
+                            .shape_line(SharedString::from(text), font_size, &runs);
                     shaped_rows.push((shaped, point(bounds.left() + em * seg_col as f32, y)));
                 }
             }
@@ -278,10 +270,13 @@ impl Element for TerminalElement {
                     let x0 = bounds.left() + em * c0 as f32;
                     let x1 = bounds.left() + em * (c1 + 1) as f32;
                     let y = bounds.top() + line_height * r as f32;
-                    selection.push(fill(
-                        Bounds::from_corners(point(x0, y), point(x1, y + line_height)),
-                        selection_color,
-                    ));
+                    selection.push(
+                        PaintQuad::new(Bounds::from_corners(
+                            point(x0, y),
+                            point(x1, y + line_height),
+                        ))
+                        .background(selection_color),
+                    );
                 }
             }
 
@@ -297,7 +292,10 @@ impl Element for TerminalElement {
                 if cur.block {
                     color.alpha *= BLOCK_CURSOR_ALPHA;
                 }
-                cursor = Some(fill(Bounds::new(point(x, y), size(w, line_height)), color));
+                cursor = Some(
+                    PaintQuad::new(Bounds::new(point(x, y), size(w, line_height)))
+                        .background(color),
+                );
             }
         }
 
@@ -351,24 +349,30 @@ impl Element for TerminalElement {
         }
 
         let line_height = window.line_height();
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_quad(prepaint.background.clone());
-            for quad in prepaint.cell_backgrounds.drain(..) {
-                window.paint_quad(quad);
-            }
-            for quad in prepaint.selection.drain(..) {
-                window.paint_quad(quad);
-            }
-            if focus_handle.is_focused(window)
-                && let Some(cursor) = prepaint.cursor.take()
-            {
-                window.paint_quad(cursor);
-            }
-            for (line, origin) in prepaint.rows.drain(..) {
-                line.paint(origin, line_height, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-        });
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds,
+                ..Default::default()
+            }),
+            |window| {
+                window.paint_quad(prepaint.background.clone());
+                for quad in prepaint.cell_backgrounds.drain(..) {
+                    window.paint_quad(quad);
+                }
+                for quad in prepaint.selection.drain(..) {
+                    window.paint_quad(quad);
+                }
+                if focus_handle.is_focused(window)
+                    && let Some(cursor) = prepaint.cursor.take()
+                {
+                    window.paint_quad(cursor);
+                }
+                for (line, origin) in prepaint.rows.drain(..) {
+                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+            },
+        );
         // Report bounds so click-to-focus routes to this pane like any other.
         let pane = self.pane;
         self.editor.update(cx, |editor, _| {

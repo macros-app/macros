@@ -20,7 +20,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             return String::new();
         }
         let mut buf = vec![0u8; n];
-        match getrandom::getrandom(&mut buf) {
+        match getrandom::fill(&mut buf) {
             Ok(()) => hex::encode(&buf),
             Err(_) => String::new(),
         }

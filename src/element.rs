@@ -5,8 +5,8 @@ use gpui::{
     App, Bounds, ContentMask, Corners, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, LayoutId, PaintQuad, Pixels, Point, RenderImage, ShapedLine, SharedString,
-    Style, TextAlign, TextRun, TransformationMatrix, UnderlineStyle, Window, WrappedLine, fill,
-    font, point, prelude::*, px, relative, size,
+    Style, TextAlign, TextRun, TransformationMatrix, UnderlineStyle, Window, font, point,
+    prelude::*, px, relative, size,
 };
 
 use crate::color_compat::{rgb, rgba};
@@ -18,6 +18,9 @@ use crate::theme::{Theme, Underline};
 
 mod popup;
 mod terminal;
+mod wrapped;
+
+pub(crate) use wrapped::{LineX, WrappedLine};
 
 pub(crate) use popup::{PopupLayout, build_popup};
 pub use terminal::TerminalElement;
@@ -690,7 +693,7 @@ impl FrameCtx<'_> {
             line_wrap_width,
             None,
         );
-        let wrapped = wrapped.ok().and_then(|mut v| v.pop()).unwrap_or_default();
+        let wrapped = wrapped.map(WrappedLine::from).unwrap_or_default();
         // A scaled line occupies the whole reserved block (its claimed rows ×
         // line height) so `y` advances by the rows it reserved above; an
         // unscaled line is just its shaped (possibly wrapped) height.
@@ -749,10 +752,10 @@ impl FrameCtx<'_> {
         {
             // Span the full pane width (gutter included), one line tall.
             let origin = point(self.bounds.left(), self.bounds.top() + top);
-            acc.hl_line = Some(fill(
-                Bounds::new(origin, size(self.bounds.size.width, line_h)),
-                self.colors.hl_line,
-            ));
+            acc.hl_line = Some(
+                PaintQuad::new(Bounds::new(origin, size(self.bounds.size.width, line_h)))
+                    .background(self.colors.hl_line),
+            );
         }
 
         // Cursors: the primary caret (also the completion-popup anchor,
@@ -874,7 +877,6 @@ impl FrameCtx<'_> {
                         SharedString::from(t.to_string()),
                         self.font_size,
                         &[ghost_run(t.len(), &self.font, self.ghost_color)],
-                        None,
                     );
                     acc.virtual_text
                         .push((shaped, point(lx, self.bounds.top() + *y)));
@@ -961,7 +963,6 @@ fn layout_gutter(
         label,
         cfg.font_size,
         &[plain_run(n, cfg.font.clone(), cfg.number_color)],
-        None,
     );
     let nx = bounds.left() + cfg.gutter_width - cfg.gutter_pad - shaped_num.x_for_index(n);
     acc.gutter.push((shaped_num, point(nx, line.line_origin.y)));
@@ -1030,7 +1031,7 @@ fn layout_gutter(
         let dot = px(DIAG_DOT);
         let dx = bounds.left() + px(3.);
         let dy = bounds.top() + line.top + px((f32::from(line.line_h) - DIAG_DOT) / 2.0);
-        let mut quad = fill(Bounds::new(point(dx, dy), size(dot, dot)), color);
+        let mut quad = PaintQuad::new(Bounds::new(point(dx, dy), size(dot, dot))).background(color);
         quad.corner_radii = Corners::all(dot / 2.0);
         acc.diagnostics.push(quad);
     }
@@ -1044,7 +1045,7 @@ fn layout_gutter(
         let dot = px(DIAG_DOT);
         let dx = bounds.left() + px(3.);
         let dy = bounds.top() + line.top + px((f32::from(line.line_h) - DIAG_DOT) / 2.0);
-        let mut quad = fill(Bounds::new(point(dx, dy), size(dot, dot)), color);
+        let mut quad = PaintQuad::new(Bounds::new(point(dx, dy), size(dot, dot))).background(color);
         quad.corner_radii = Corners::all(dot / 2.0);
         acc.diagnostics.push(quad);
     }
@@ -1061,7 +1062,8 @@ fn layout_gutter(
             Some(DiffMark::Removed) if cfg.git_gutter_del => {
                 let w = (cfg.git_gutter_w * 2.0).min(px(8.));
                 let bar = Bounds::new(point(gx, gy), size(w, px(2.)));
-                acc.git_gutter.push(fill(bar, cfg.gg_removed));
+                acc.git_gutter
+                    .push(PaintQuad::new(bar).background(cfg.gg_removed));
             }
             Some(mark @ (DiffMark::Added | DiffMark::Modified)) => {
                 let color = if *mark == DiffMark::Added {
@@ -1070,7 +1072,7 @@ fn layout_gutter(
                     cfg.gg_modified
                 };
                 let bar = Bounds::new(point(gx, gy), size(cfg.git_gutter_w, line.line_h));
-                acc.git_gutter.push(fill(bar, color));
+                acc.git_gutter.push(PaintQuad::new(bar).background(color));
             }
             // A deletion mark with the deleted-wedge option off, or no mark.
             Some(DiffMark::Removed) | None => {}
@@ -1120,9 +1122,9 @@ fn layout_cursor(
     } else {
         (cfg.width, cfg.color)
     };
-    let quad = cfg
-        .shown
-        .then(|| fill(Bounds::new(origin, size(width, line.line_height)), color));
+    let quad = cfg.shown.then(|| {
+        PaintQuad::new(Bounds::new(origin, size(width, line.line_height))).background(color)
+    });
     Some((origin, quad))
 }
 
@@ -1141,10 +1143,10 @@ fn layout_extra_cursors(
                 .position_for_index(line.disp(ec), line.line_height)
                 .unwrap_or_default();
             let origin = point(line.line_origin.x + cpos.x, line.line_origin.y + cpos.y);
-            out.push(fill(
-                Bounds::new(origin, size(cfg.width, line.line_height)),
-                cfg.secondary_color,
-            ));
+            out.push(
+                PaintQuad::new(Bounds::new(origin, size(cfg.width, line.line_height)))
+                    .background(cfg.secondary_color),
+            );
         }
     }
 }
@@ -1209,13 +1211,13 @@ fn layout_decorations(
             // Keep only the bottom 2px of each row's quad.
             for quad in bars {
                 let b = quad.bounds;
-                acc.diagnostics.push(fill(
-                    Bounds::from_corners(
+                acc.diagnostics.push(
+                    PaintQuad::new(Bounds::from_corners(
                         point(b.left(), b.bottom() - px(2.)),
                         point(b.right(), b.bottom()),
-                    ),
-                    color,
-                ));
+                    ))
+                    .background(color),
+                );
             }
         }
     }
@@ -1232,12 +1234,10 @@ fn layout_decorations(
         };
         let label = SharedString::from(format!("  {suffix}"));
         let n = label.len();
-        let shaped_suffix = window.text_system().shape_line(
-            label,
-            font_size,
-            &[plain_run(n, font.clone(), color)],
-            None,
-        );
+        let shaped_suffix =
+            window
+                .text_system()
+                .shape_line(label, font_size, &[plain_run(n, font.clone(), color)]);
         let epos = line
             .wrapped
             .position_for_index(line.disp_end(), line.line_height)
@@ -1264,10 +1264,10 @@ fn layout_decorations(
                     label.clone(),
                     font_size,
                     &[plain_run(label.len(), font.clone(), hint_fg)],
-                    None,
                 );
                 let w = shaped.width.max(em);
-                let bg = fill(Bounds::new(origin, size(w, line.line_height)), hint_bg);
+                let bg = PaintQuad::new(Bounds::new(origin, size(w, line.line_height)))
+                    .background(hint_bg);
                 acc.avy.push((bg, shaped, origin));
             }
         }
@@ -1374,12 +1374,7 @@ impl Element for EditorElement {
         let mk_run = |len: usize, color: Hsla| plain_run(len, editor_font.clone(), color);
         let em = window
             .text_system()
-            .shape_line(
-                SharedString::from("0"),
-                font_size,
-                &[mk_run(1, text_color)],
-                None,
-            )
+            .shape_line(SharedString::from("0"), font_size, &[mk_run(1, text_color)])
             .x_for_index(1);
         let char_advance = if block_cursor { em } else { px(0.) };
 
@@ -1734,7 +1729,7 @@ impl Element for EditorElement {
                 .lines
                 .iter()
                 .map(|l| {
-                    let extra = l.wrapped.wrap_boundaries().len() as f32 * lh;
+                    let extra = (l.wrapped.row_count() - 1) as f32 * lh;
                     (f32::from(l.top), f32::from(l.height), extra)
                 })
                 .collect();
@@ -1745,19 +1740,22 @@ impl Element for EditorElement {
                 let x1 = bounds.right();
                 let x0 = x1 - sb_w;
                 let track_color = theme.color("scroll-bar-track", rgba(0x88888822));
-                scrollbar.push(fill(
-                    Bounds::from_corners(
+                scrollbar.push(
+                    PaintQuad::new(Bounds::from_corners(
                         point(x0, bounds.top()),
                         point(x1, bounds.top() + px(viewport_h)),
-                    ),
-                    track_color,
-                ));
+                    ))
+                    .background(track_color),
+                );
                 let thumb_top = bounds.top() + px(thumb_y);
                 let thumb_color = theme.color("scroll-bar", rgba(0x888888aa));
-                scrollbar.push(fill(
-                    Bounds::from_corners(point(x0, thumb_top), point(x1, thumb_top + px(thumb_h))),
-                    thumb_color,
-                ));
+                scrollbar.push(
+                    PaintQuad::new(Bounds::from_corners(
+                        point(x0, thumb_top),
+                        point(x1, thumb_top + px(thumb_h)),
+                    ))
+                    .background(thumb_color),
+                );
             }
         }
 
@@ -1820,131 +1818,145 @@ impl Element for EditorElement {
         // don't bleed past the editor (e.g. into the status line).
         let text_left = prepaint.text_left;
         let line_x = prepaint.line_x;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            // hl-line band sits behind everything else on its row.
-            if let Some(quad) = prepaint.hl_line.take() {
-                window.paint_quad(quad);
-            }
-            // Face backgrounds (`set-face-background` overlay faces) sit just
-            // above the hl-line band, under search/paren/selection highlights.
-            // `paint` doesn't draw run backgrounds — they need this pass.
-            for line in &prepaint.lines {
-                let origin = point(
-                    line_x + line.indent,
-                    bounds.top() + line.top + line.content_dy,
-                );
-                line.wrapped
-                    .paint_background(origin, line_height, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-            // Search highlights sit behind the selection and the text.
-            for quad in prepaint.search.drain(..) {
-                window.paint_quad(quad);
-            }
-            // Matching-delimiter highlights, likewise behind selection and text.
-            for quad in prepaint.paren.drain(..) {
-                window.paint_quad(quad);
-            }
-            for quad in prepaint.selections.drain(..) {
-                window.paint_quad(quad);
-            }
-            // Line-number gutter labels.
-            for (label, origin) in prepaint.gutter.drain(..) {
-                label
-                    .paint(origin, line_height, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-            for line in &prepaint.lines {
-                let origin = point(
-                    line_x + line.indent,
-                    bounds.top() + line.top + line.content_dy,
-                );
-                line.wrapped
-                    .paint(origin, line_height, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-            // Virtual suffix text (inlay/blame), after the line content.
-            for (label, origin) in prepaint.virtual_text.drain(..) {
-                label
-                    .paint(origin, line_height, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-            for quad in prepaint.diagnostics.drain(..) {
-                window.paint_quad(quad);
-            }
-            // git-gutter change bars + deletion marks, in the gutter's left edge.
-            for quad in prepaint.git_gutter.drain(..) {
-                window.paint_quad(quad);
-            }
-            // Scroll bar sits above the text on the right edge.
-            for quad in prepaint.scrollbar.drain(..) {
-                window.paint_quad(quad);
-            }
-            // File-tree icons (monochrome SVGs tinted by the line color).
-            for (icon_bounds, path, color) in prepaint.icons.drain(..) {
-                window
-                    .paint_svg(
-                        icon_bounds,
-                        path,
-                        None,
-                        TransformationMatrix::unit(),
-                        color,
-                        cx,
-                    )
-                    .ok();
-            }
-            // Fold chevrons in the gutter (monochrome SVGs, tinted like numbers).
-            for (chevron_bounds, path, color) in prepaint.fold_chevrons.drain(..) {
-                window
-                    .paint_svg(
-                        chevron_bounds,
-                        path,
-                        None,
-                        TransformationMatrix::unit(),
-                        color,
-                        cx,
-                    )
-                    .ok();
-            }
-            // A hand pointer over each chevron (overrides the editor's IBeam).
-            for hitbox in &prepaint.fold_cursors {
-                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
-            }
-            // Inline raster images (Org inline images / LaTeX previews), painted
-            // in the rows reserved below their line.
-            for (img_bounds, data) in prepaint.images.drain(..) {
-                window
-                    .paint_image(img_bounds, img_bounds, Corners::default(), data, 0, false)
-                    .ok();
-            }
-            if focus_handle.is_focused(window)
-                && let Some(cursor) = prepaint.cursor.take()
-            {
-                window.paint_quad(cursor);
-            }
-            if let Some(popup) = prepaint.popup.take() {
-                for quad in popup.quads {
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds,
+                ..Default::default()
+            }),
+            |window| {
+                // hl-line band sits behind everything else on its row.
+                if let Some(quad) = prepaint.hl_line.take() {
                     window.paint_quad(quad);
                 }
-                for (line, origin) in popup.labels {
-                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                // Face backgrounds (`set-face-background` overlay faces) sit just
+                // above the hl-line band, under search/paren/selection highlights.
+                // `paint` doesn't draw run backgrounds — they need this pass.
+                for line in &prepaint.lines {
+                    let origin = point(
+                        line_x + line.indent,
+                        bounds.top() + line.top + line.content_dy,
+                    );
+                    line.wrapped
+                        .paint_background(origin, line_height, TextAlign::Left, None, window, cx)
                         .ok();
                 }
-            }
-            // Secondary cursors (multiple-cursors), drawn whenever focused.
-            if focus_handle.is_focused(window) {
-                for caret in prepaint.extra_cursors.drain(..) {
-                    window.paint_quad(caret);
+                // Search highlights sit behind the selection and the text.
+                for quad in prepaint.search.drain(..) {
+                    window.paint_quad(quad);
                 }
-            }
-            // avy hints sit on top of everything (text, cursor, popup).
-            for (bg, label, origin) in prepaint.avy.drain(..) {
-                window.paint_quad(bg);
-                label
-                    .paint(origin, line_height, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-        });
+                // Matching-delimiter highlights, likewise behind selection and text.
+                for quad in prepaint.paren.drain(..) {
+                    window.paint_quad(quad);
+                }
+                for quad in prepaint.selections.drain(..) {
+                    window.paint_quad(quad);
+                }
+                // Line-number gutter labels.
+                for (label, origin) in prepaint.gutter.drain(..) {
+                    label
+                        .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+                for line in &prepaint.lines {
+                    let origin = point(
+                        line_x + line.indent,
+                        bounds.top() + line.top + line.content_dy,
+                    );
+                    line.wrapped
+                        .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+                // Virtual suffix text (inlay/blame), after the line content.
+                for (label, origin) in prepaint.virtual_text.drain(..) {
+                    label
+                        .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+                for quad in prepaint.diagnostics.drain(..) {
+                    window.paint_quad(quad);
+                }
+                // git-gutter change bars + deletion marks, in the gutter's left edge.
+                for quad in prepaint.git_gutter.drain(..) {
+                    window.paint_quad(quad);
+                }
+                // Scroll bar sits above the text on the right edge.
+                for quad in prepaint.scrollbar.drain(..) {
+                    window.paint_quad(quad);
+                }
+                // File-tree icons (monochrome SVGs tinted by the line color).
+                for (icon_bounds, path, color) in prepaint.icons.drain(..) {
+                    window
+                        .paint_svg(
+                            icon_bounds,
+                            path,
+                            None,
+                            TransformationMatrix::unit(),
+                            color,
+                            cx,
+                        )
+                        .ok();
+                }
+                // Fold chevrons in the gutter (monochrome SVGs, tinted like numbers).
+                for (chevron_bounds, path, color) in prepaint.fold_chevrons.drain(..) {
+                    window
+                        .paint_svg(
+                            chevron_bounds,
+                            path,
+                            None,
+                            TransformationMatrix::unit(),
+                            color,
+                            cx,
+                        )
+                        .ok();
+                }
+                // A hand pointer over each chevron (overrides the editor's IBeam).
+                for hitbox in &prepaint.fold_cursors {
+                    window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+                }
+                // Inline raster images (Org inline images / LaTeX previews), painted
+                // in the rows reserved below their line.
+                for (img_bounds, data) in prepaint.images.drain(..) {
+                    window
+                        .paint_image(
+                            img_bounds,
+                            img_bounds,
+                            Corners::default(),
+                            0.0,
+                            data,
+                            0,
+                            false,
+                        )
+                        .ok();
+                }
+                if focus_handle.is_focused(window)
+                    && let Some(cursor) = prepaint.cursor.take()
+                {
+                    window.paint_quad(cursor);
+                }
+                if let Some(popup) = prepaint.popup.take() {
+                    for quad in popup.quads {
+                        window.paint_quad(quad);
+                    }
+                    for (line, origin) in popup.labels {
+                        line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                            .ok();
+                    }
+                }
+                // Secondary cursors (multiple-cursors), drawn whenever focused.
+                if focus_handle.is_focused(window) {
+                    for caret in prepaint.extra_cursors.drain(..) {
+                        window.paint_quad(caret);
+                    }
+                }
+                // avy hints sit on top of everything (text, cursor, popup).
+                for (bg, label, origin) in prepaint.avy.drain(..) {
+                    window.paint_quad(bg);
+                    label
+                        .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+            },
+        );
 
         // Report this pane's bounds for click-to-focus, and (for the selected
         // pane only) hand back the visible layout for hit-testing / IME / cursor.
@@ -2022,31 +2034,28 @@ fn push_range_quads(
     let local_e = disp_end;
     let len = wrapped.len();
     // Byte index where each visual row (after the first) begins.
-    let boundaries: Vec<usize> = wrapped
-        .wrap_boundaries()
-        .iter()
-        .map(|wb| wrapped.unwrapped_layout.runs[wb.run_ix].glyphs[wb.glyph_ix].index)
-        .collect();
+    let boundaries = wrapped.row_starts();
     let mut row_start = 0usize;
     for row in 0..=boundaries.len() {
         let row_end = boundaries.get(row).copied().unwrap_or(len);
         let a = local_s.max(row_start);
         let b = local_e.min(row_end);
         if b > a {
-            let row_x0 = wrapped.unwrapped_layout.x_for_index(row_start);
-            let x0 = wrapped.unwrapped_layout.x_for_index(a) - row_x0;
-            let mut x1 = wrapped.unwrapped_layout.x_for_index(b) - row_x0;
+            // Row-local x: `a` attaches downstream (start of its row), `b`
+            // upstream, so an end on a wrap boundary stays on this row.
+            let x0 = wrapped.caret_x(a, false, line_height);
+            let mut x1 = wrapped.caret_x(b, true, line_height);
             if x1 - x0 < min_width {
                 x1 = x0 + min_width;
             }
             let y = origin.y + px(row as f32 * f32::from(line_height));
-            out.push(fill(
-                Bounds::from_corners(
+            out.push(
+                PaintQuad::new(Bounds::from_corners(
                     point(origin.x + x0, y),
                     point(origin.x + x1, y + line_height),
-                ),
-                color,
-            ));
+                ))
+                .background(color),
+            );
         }
         row_start = row_end;
     }

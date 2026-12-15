@@ -212,7 +212,7 @@ pub(super) fn client_frame(
         .when(!tiling.right, |d| d.border_r_1())
         .when(!tiling.is_tiled(), |d| {
             d.shadow(vec![gpui::BoxShadow {
-                color: gpui::black().opacity(0.4),
+                color: gpui::black().opacity(0.4).into(),
                 blur_radius: RESIZE_BORDER / 2.,
                 spread_radius: px(0.),
                 offset: gpui::point(px(0.), px(0.)),

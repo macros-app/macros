@@ -27,7 +27,7 @@ fn git_date(time: gix::date::Time, fmt: &str) -> String {
     ) else {
         return String::new();
     };
-    let zoned = ts.to_zoned(jiff::tz::TimeZone::fixed(off));
+    let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::fixed(off));
     jiff::fmt::strtime::format(fmt, &zoned).unwrap_or_default()
 }
 

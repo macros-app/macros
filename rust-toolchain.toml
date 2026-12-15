@@ -10,6 +10,6 @@
 # Cross-compilation targets are not listed: the release workflow adds the one
 # it needs with `rustup target add`, so other machines don't download them.
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]

@@ -3,11 +3,11 @@
 //! in both columns, and the data inspector strip at the bottom. Only the rows
 //! on screen are shaped, so a frame costs the same for any file size.
 
+use crate::element::LineX;
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextAlign, TextRun, Window, fill, font, point, prelude::*, px, relative,
-    size,
+    SharedString, Style, TextAlign, TextRun, Window, font, point, prelude::*, px, relative, size,
 };
 
 use crate::color_compat::rgb;
@@ -155,17 +155,16 @@ impl<'a> Line<'a> {
         Some(
             window
                 .text_system()
-                .shape_line(SharedString::from(self.text), size, &self.runs, None),
+                .shape_line(SharedString::from(self.text), size, &self.runs),
         )
     }
 }
 
 /// One `0`'s advance in `font` at `size`.
 fn char_advance(window: &mut Window, font: &Font, size: Pixels) -> f32 {
-    let zero =
-        window
-            .text_system()
-            .shape_line("0".into(), size, &[run(1, font, Hsla::default())], None);
+    let zero = window
+        .text_system()
+        .shape_line("0".into(), size, &[run(1, font, Hsla::default())]);
     f32::from(zero.x_for_index(1)).max(1.0)
 }
 
@@ -178,10 +177,10 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
 
 fn outline(out: &mut Vec<PaintQuad>, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
     let t = 1.0;
-    out.push(fill(rect(x, y, w, t), color));
-    out.push(fill(rect(x, y + h - t, w, t), color));
-    out.push(fill(rect(x, y, t, h), color));
-    out.push(fill(rect(x + w - t, y, t, h), color));
+    out.push(PaintQuad::new(rect(x, y, w, t)).background(color));
+    out.push(PaintQuad::new(rect(x, y + h - t, w, t)).background(color));
+    out.push(PaintQuad::new(rect(x, y, t, h)).background(color));
+    out.push(PaintQuad::new(rect(x + w - t, y, t, h)).background(color));
 }
 
 /// Gap between columns, in characters.
@@ -272,7 +271,7 @@ impl Element for HexElement {
         let rows_y = header_h;
 
         let mut p = HexPrepaint {
-            background: fill(bounds, pal.bg),
+            background: PaintQuad::new(bounds).background(pal.bg),
             under: Vec::new(),
             texts: Vec::new(),
             over: Vec::new(),
@@ -303,7 +302,7 @@ impl Element for HexElement {
                 });
             }
             p.over
-                .push(fill(rect(x0, y0 + header_h - 1.0, bw, 1.0), pal.rule));
+                .push(PaintQuad::new(rect(x0, y0 + header_h - 1.0, bw, 1.0)).background(pal.rule));
         }
 
         let sel = v.selection(len);
@@ -317,7 +316,8 @@ impl Element for HexElement {
             let start = row * w;
             let y = y0 + rows_y + r as f32 * lh;
             if row == cursor_row && selected {
-                p.under.push(fill(rect(x0, y, bw, lh), pal.row));
+                p.under
+                    .push(PaintQuad::new(rect(x0, y, bw, lh)).background(pal.row));
             }
             let end = (start + w).min(len);
             let bytes = &data[start.min(len)..end];
@@ -330,12 +330,13 @@ impl Element for HexElement {
                     let (ia, ib) = (a - start, b - 1 - start);
                     let hx = x0 + hex_x + hex_char_x(ia, group) as f32 * cw;
                     let hw = (hex_char_x(ib, group) + 2 - hex_char_x(ia, group)) as f32 * cw;
-                    p.under.push(fill(rect(hx, y, hw, lh), pal.selection));
+                    p.under
+                        .push(PaintQuad::new(rect(hx, y, hw, lh)).background(pal.selection));
                     let ax = x0 + ascii_x + ia as f32 * cw;
-                    p.under.push(fill(
-                        rect(ax, y, (ib - ia + 1) as f32 * cw, lh),
-                        pal.selection,
-                    ));
+                    p.under.push(
+                        PaintQuad::new(rect(ax, y, (ib - ia + 1) as f32 * cw, lh))
+                            .background(pal.selection),
+                    );
                 }
             }
 
@@ -355,7 +356,8 @@ impl Element for HexElement {
                     ..pal.cursor
                 };
                 if v.ascii {
-                    p.under.push(fill(rect(ax, y, cw, lh), solid));
+                    p.under
+                        .push(PaintQuad::new(rect(ax, y, cw, lh)).background(solid));
                     outline(&mut p.under, hx, y, 2.0 * cw, lh, faint);
                 } else {
                     let (nx, nw) = if v.low_nibble {
@@ -365,7 +367,8 @@ impl Element for HexElement {
                     } else {
                         (hx, 2.0 * cw)
                     };
-                    p.under.push(fill(rect(nx, y, nw, lh), solid));
+                    p.under
+                        .push(PaintQuad::new(rect(nx, y, nw, lh)).background(solid));
                     outline(&mut p.under, ax, y, cw, lh, faint);
                 }
             }
@@ -432,14 +435,16 @@ impl Element for HexElement {
         let rule_h = (bh - header_h - footer_h).max(0.0);
         for x in [hex_x - cw, ascii_x - cw] {
             p.over
-                .push(fill(rect(x0 + x, rule_top, 1.0, rule_h), pal.rule));
+                .push(PaintQuad::new(rect(x0 + x, rule_top, 1.0, rule_h)).background(pal.rule));
         }
 
         // Footer: position, mode, then the inspector.
         {
             let fy = y0 + bh - footer_h;
-            p.over.push(fill(rect(x0, fy, bw, footer_h), pal.footer_bg));
-            p.over.push(fill(rect(x0, fy, bw, 1.0), pal.rule));
+            p.over
+                .push(PaintQuad::new(rect(x0, fy, bw, footer_h)).background(pal.footer_bg));
+            p.over
+                .push(PaintQuad::new(rect(x0, fy, bw, 1.0)).background(pal.rule));
             let mut l1 = Line::new(&mono);
             l1.push(&format!("0x{:0digits$x}", v.cursor), pal.fg);
             l1.push(&format!(" ({})", v.cursor), pal.dim);
@@ -552,25 +557,31 @@ impl Element for HexElement {
             return;
         };
         let lh = p.line_height;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.paint_quad(p.background.clone());
-            for q in p.under.drain(..) {
-                window.paint_quad(q);
-            }
-            for t in p.texts.drain(..) {
-                t.line
-                    .paint(t.origin, lh, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-            for q in p.over.drain(..) {
-                window.paint_quad(q);
-            }
-            for t in p.footer.drain(..) {
-                t.line
-                    .paint(t.origin, lh, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-        });
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds,
+                ..Default::default()
+            }),
+            |window| {
+                window.paint_quad(p.background.clone());
+                for q in p.under.drain(..) {
+                    window.paint_quad(q);
+                }
+                for t in p.texts.drain(..) {
+                    t.line
+                        .paint(t.origin, lh, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+                for q in p.over.drain(..) {
+                    window.paint_quad(q);
+                }
+                for t in p.footer.drain(..) {
+                    t.line
+                        .paint(t.origin, lh, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+            },
+        );
         let pane = self.pane;
         self.editor.update(cx, |editor, _| {
             editor.report_pane_bounds(pane, bounds);
