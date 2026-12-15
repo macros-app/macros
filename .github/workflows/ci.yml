@@ -176,6 +176,10 @@ jobs:
     # The primary platform: clippy and the test suite against the AppKit/Metal
     # backend, which the Linux jobs never compile.
     runs-on: macos-latest
+    # Cap a hung test well short of GitHub's 6-hour default. A cold cache
+    # (any Cargo.lock change) plus a busy macOS runner has taken ~60 min, so
+    # leave headroom above that; a normal run takes 10-20 min.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
