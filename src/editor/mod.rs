@@ -5961,7 +5961,7 @@ impl Render for Editor {
         let settings = cx.global::<crate::settings::Settings>();
         let font_size = settings.font_size() * self.global_text_scale_factor();
         let line_height = settings.line_height() * self.global_text_scale_factor();
-        let font_family = settings.font_family().to_string();
+        let font = settings.font();
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
@@ -5970,7 +5970,7 @@ impl Render for Editor {
             .p(px(8.))
             .bg(background)
             .text_color(foreground)
-            .font_family(font_family)
+            .font(font)
             .text_size(px(font_size))
             .line_height(px(line_height))
             .on_action(cx.listener(Self::act_backspace))

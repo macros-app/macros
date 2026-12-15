@@ -133,7 +133,7 @@ impl Element for TerminalElement {
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let term_font = font(settings.font_family().to_string());
+        let term_font = settings.font();
         let mk_run = |len: usize, color: Hsla| plain_run(len, term_font.clone(), color);
         // One monospace cell advance.
         let em = window

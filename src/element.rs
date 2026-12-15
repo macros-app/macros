@@ -5,8 +5,8 @@ use gpui::{
     App, Bounds, ContentMask, Corners, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, LayoutId, PaintQuad, Pixels, Point, RenderImage, ShapedLine, SharedString,
-    Style, TextAlign, TextRun, TransformationMatrix, UnderlineStyle, Window, font, point,
-    prelude::*, px, relative, size,
+    Style, TextAlign, TextRun, TransformationMatrix, UnderlineStyle, Window, point, prelude::*, px,
+    relative, size,
 };
 
 use crate::color_compat::{rgb, rgba};
@@ -1362,7 +1362,7 @@ impl Element for EditorElement {
         // renders as plain asterisks instead of ligating into one vertically-
         // shifted glyph.
         let editor_font = {
-            let mut f = font(settings.font_family().to_string());
+            let mut f = settings.font();
             if editor.is_org() {
                 f.features = gpui::FontFeatures::disable_ligatures();
             }
@@ -2287,6 +2287,7 @@ fn scrollbar_thumb(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::font;
 
     #[test]
     fn scrollbar_thumb_unwrapped_matches_row_fraction() {

@@ -2,6 +2,29 @@ use std::collections::HashMap;
 
 use gpui::Global;
 
+/// Families tried after the editor font for characters it lacks.
+///
+/// gpui-ce 0.3's Parley text stack picks a last-resort face for many symbols
+/// the bundled Lilex doesn't cover (`▾ ▸ ✕ ❯ ↵ ␟ ⇒` render as boxes) and an
+/// emoji face for others (`▶ ⏸`), where CoreText used to find a monospace or
+/// symbol font. Naming symbol-rich system families first restores that; a
+/// family that isn't installed is skipped, and the platform fallback still
+/// handles everything else (CJK, emoji).
+pub fn symbol_fallbacks() -> gpui::FontFallbacks {
+    let families: &[&str] = if cfg!(target_os = "macos") {
+        &["Menlo", "Apple Symbols"]
+    } else if cfg!(windows) {
+        &["Cascadia Mono", "Consolas", "Segoe UI Symbol"]
+    } else {
+        &[
+            "DejaVu Sans Mono",
+            "Noto Sans Symbols 2",
+            "Noto Sans Symbols",
+        ]
+    };
+    gpui::FontFallbacks::from_fonts(families.iter().map(|f| f.to_string()).collect())
+}
+
 /// Parse a string as a boolean. The single source of truth for which spellings
 /// count as "true" (mirrors common Emacs truthiness). Used when a boolean option
 /// is set from a *string* value, e.g. `(set-option "completion-auto" "true")`.
@@ -478,6 +501,14 @@ impl Settings {
     /// named font must be installed or GPUI falls back to its own default.
     pub fn font_family(&self) -> &str {
         self.str_of(const { spec("font-family") })
+    }
+
+    /// The editor font: [`Self::font_family`] plus [`symbol_fallbacks`]. Build
+    /// every editor/UI font from this rather than `gpui::font(family)`.
+    pub fn font(&self) -> gpui::Font {
+        let mut font = gpui::font(self.font_family().to_string());
+        font.fallbacks = Some(symbol_fallbacks());
+        font
     }
 
     /// Editor font size in pixels.

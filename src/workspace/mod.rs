@@ -806,10 +806,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let font_family = cx
-            .global::<crate::settings::Settings>()
-            .font_family()
-            .to_string();
+        let font = cx.global::<crate::settings::Settings>().font();
         let theme = cx.global::<Theme>();
         let background = theme.background();
         let colors = Colors {
@@ -982,7 +979,7 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .bg(background)
-            .font_family(font_family)
+            .font(font)
             .when(!system_title_bar || title_bar_has_content, |root| {
                 root.child(title_bar)
             })

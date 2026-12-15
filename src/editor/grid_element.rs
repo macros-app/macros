@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use gpui::{
     App, Bounds, ContentMask, CursorStyle, Element, ElementId, ElementInputHandler, Entity, Font,
     FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
-    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, font,
-    point, prelude::*, px, relative, size,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, point,
+    prelude::*, px, relative, size,
 };
 
 use crate::color_compat::{rgb, rgba};
@@ -456,7 +456,7 @@ impl GridElement {
         };
         let settings = cx.global::<crate::settings::Settings>();
         let base_size = settings.font_size();
-        let regular = font(settings.font_family().to_string());
+        let regular = settings.font();
         let char_w = char_advance(window, &regular, px((base_size * zoom).max(3.0)));
         let m = wrap::Metrics {
             char_px: (char_w / zoom) as f64,
@@ -589,7 +589,7 @@ impl<'a> Frame<'a> {
         let zoom = v.zoom.max(0.1);
         let font_size = px((base_size * zoom).max(3.0));
         let chrome_size = px(base_size.min(14.0) * 0.92);
-        let regular = font(settings.font_family().to_string());
+        let regular = settings.font();
         let bold = Font {
             weight: FontWeight::BOLD,
             ..regular.clone()

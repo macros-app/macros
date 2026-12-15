@@ -7,7 +7,7 @@ use crate::element::LineX;
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextAlign, TextRun, Window, font, point, prelude::*, px, relative, size,
+    SharedString, Style, TextAlign, TextRun, Window, point, prelude::*, px, relative, size,
 };
 
 use crate::color_compat::rgb;
@@ -233,7 +233,7 @@ impl Element for HexElement {
         let theme = cx.global::<Theme>();
         let settings = cx.global::<crate::settings::Settings>();
         let pal = Palette::new(theme);
-        let mono = font(settings.font_family().to_string());
+        let mono = settings.font();
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
