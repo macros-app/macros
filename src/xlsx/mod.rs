@@ -31,11 +31,10 @@ pub mod zip;
 
 use std::fmt;
 
-// The entry points, re-exported for the grid integration (not yet wired).
-#[allow(unused_imports)]
 pub use read::read;
-#[allow(unused_imports)]
-pub use write::{WriteCell, write, write_book, write_book_rows};
+pub use write::{WriteCell, write_book_rows};
+#[cfg(test)]
+pub use write::{write, write_book};
 
 /// A cell's value — for a formula cell, the result cached in the file.
 #[derive(Clone, Debug, PartialEq)]

@@ -297,7 +297,7 @@ enum Key {
 fn key(v: &Value) -> Key {
     match v {
         Value::Number(n) => Key::Num(if *n == 0.0 { 0 } else { n.to_bits() }),
-        Value::Text(s) => Key::Text(s.to_lowercase()),
+        Value::Text(s) => Key::Text(s.chars().map(crate::formula::criteria::fold).collect()),
         Value::Bool(b) => Key::Bool(*b),
         Value::Error(e) => Key::Error(e.code()),
         Value::Empty => Key::Empty,

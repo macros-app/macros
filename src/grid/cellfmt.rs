@@ -150,31 +150,7 @@ pub fn step_decimals(code: &str, up: bool) -> Option<String> {
     changed.then_some(out)
 }
 
-/// A format code's sections (`pos;neg;zero;text`), splitting on `;` outside
-/// quotes and brackets.
-fn split_sections(code: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quote, mut bracket, mut escape) = (0, false, false, false);
-    for (i, ch) in code.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match ch {
-            '\\' if !quote => escape = true,
-            '"' if !bracket => quote = !quote,
-            '[' if !quote => bracket = true,
-            ']' if !quote => bracket = false,
-            ';' if !quote && !bracket => {
-                out.push(&code[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&code[start..]);
-    out
-}
+use crate::formula::textfmt::split_sections;
 
 /// One section with a decimal place more or fewer; `None` when it holds no
 /// digit placeholders (or is a date/time section, whose `0`s are seconds).

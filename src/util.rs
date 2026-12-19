@@ -69,9 +69,119 @@ pub(crate) fn single_line(s: &str) -> String {
     out
 }
 
+/// Fast non-cryptographic content fingerprint (auto-revert, sidecar names).
+pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(bytes);
+    h.write_usize(bytes.len());
+    h.finish()
+}
+
+/// Constant-time string comparison (no early exit on the first differing byte).
+pub(crate) fn constant_time_eq(given: &str, expected: &str) -> bool {
+    given.len() == expected.len()
+        && given
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// Create `dir` (and parents) and ensure it is private to the current user
+/// (Unix: owned by our uid and mode `0700`, refusing a directory created by
+/// another user in a shared `/tmp`).
+pub(crate) fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let meta = std::fs::symlink_metadata(dir)?;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not a directory owned by the current user",
+                    dir.display()
+                ),
+            ));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode `%XX` escapes in `s` (RFC 3986; `+` stays literal). Malformed
+/// escapes pass through literally; decoded bytes are reassembled as lossy UTF-8.
+pub(crate) fn percent_decode_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex_nibble),
+                bytes.get(i + 2).copied().and_then(hex_nibble),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strict percent-decoding: returns `None` on malformed `%XX` escapes or
+/// invalid UTF-8.
+pub(crate) fn percent_decode_strict(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes.get(i + 1).copied().and_then(hex_nibble)?;
+            let lo = bytes.get(i + 2).copied().and_then(hex_nibble)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{expand_tilde, single_line};
+    use super::{
+        constant_time_eq, content_hash, expand_tilde, percent_decode_lossy, percent_decode_strict,
+        single_line,
+    };
+
+    #[test]
+    fn util_helpers() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "ab"));
+        assert_eq!(content_hash(b"hello"), content_hash(b"hello"));
+        assert_ne!(content_hash(b"hello"), content_hash(b"world"));
+        assert_eq!(percent_decode_lossy("a%20b%2Fc%ZZ"), "a b/c%ZZ");
+        assert_eq!(percent_decode_strict("a%20b%2Fc").as_deref(), Some("a b/c"));
+        assert_eq!(percent_decode_strict("a%ZZ"), None);
+    }
 
     #[test]
     fn single_line_collapses_and_trims() {
@@ -147,7 +257,7 @@ pub fn executable_find(name: &str) -> Option<std::path::PathBuf> {
         let p = PathBuf::from(name);
         return runnable(&p).then_some(p);
     }
-    let path = std::env::var_os("PATH")?;
+    let path = crate::process::getenv("PATH")?;
     std::env::split_paths(&path)
         .flat_map(|dir| candidates(&dir))
         .find(|p| runnable(p))

@@ -90,7 +90,7 @@ pub(super) fn changed_on_disk_failure(name: &str) -> String {
 }
 
 /// Whether `doc` visits the file `identity` (a [`file_identity`]).
-fn visits_identity(doc: &Document, identity: &Path) -> bool {
+pub(super) fn visits_identity(doc: &Document, identity: &Path) -> bool {
     doc.path
         .as_deref()
         .is_some_and(|p| file_identity(p) == identity)
@@ -1076,10 +1076,7 @@ impl Editor {
             self.write_active_to_disk(cx);
             return;
         }
-        if self
-            .active_uri()
-            .is_some_and(|uri| self.formatting_for_save.contains_key(&uri))
-        {
+        if self.formatting_for_save.contains_key(&self.active_uri()) {
             // The format's response (or its timeout) writes this buffer.
             self.echo("Save pending (waiting on formatting)", cx);
             return;
@@ -1290,13 +1287,7 @@ impl Editor {
                     .and_then(|b| crate::save::write_now(&path, &b))
                 {
                     Ok(()) => {
-                        if let Some(g) = doc.grid.as_deref_mut() {
-                            g.saved_externally();
-                        }
-                        if let Some(h) = doc.hex.as_deref_mut() {
-                            h.saved();
-                        }
-                        doc.modified = false;
+                        doc.mark_saved();
                         saved += 1;
                         saved_uris.push(document_uri(doc));
                         written.push(path);
@@ -1440,9 +1431,7 @@ impl Editor {
         if !self.lsp_format_on_save.contains(&language) {
             return false;
         }
-        let Some(uri) = self.active_uri() else {
-            return false;
-        };
+        let uri = self.active_uri();
         let ready = self
             .servers
             .get(&language)
@@ -1623,33 +1612,7 @@ impl Editor {
                 ));
             }
         }
-        if self.active.modified
-            && let Some(path) = self.active.path.clone()
-            && conflicts(&path)
-        {
-            failed.push(changed_on_disk_failure(&self.active.name));
-        } else if self.active.modified
-            && let Some(path) = self.active.path.clone()
-        {
-            self.grid_commit_pending(cx);
-            match self
-                .active
-                .save_bytes()
-                .and_then(|b| crate::save::write_now(&path, &b))
-            {
-                Ok(()) => {
-                    if let Some(g) = self.active.grid.as_deref_mut() {
-                        g.saved_externally();
-                    }
-                    if let Some(h) = self.active.hex.as_deref_mut() {
-                        h.saved();
-                    }
-                    self.active.modified = false;
-                }
-                Err(err) => failed.push(format!("{}: {err}", self.active.name)),
-            }
-        }
-        for doc in &mut self.inactive {
+        for doc in std::iter::once(&mut self.active).chain(self.inactive.iter_mut()) {
             if doc.modified
                 && let Some(path) = doc.path.clone()
             {
@@ -1661,15 +1624,7 @@ impl Editor {
                     .save_bytes()
                     .and_then(|b| crate::save::write_now(&path, &b))
                 {
-                    Ok(()) => {
-                        if let Some(g) = doc.grid.as_deref_mut() {
-                            g.saved_externally();
-                        }
-                        if let Some(h) = doc.hex.as_deref_mut() {
-                            h.saved();
-                        }
-                        doc.modified = false;
-                    }
+                    Ok(()) => doc.mark_saved(),
                     Err(err) => failed.push(format!("{}: {err}", doc.name)),
                 }
             }
@@ -1725,13 +1680,7 @@ impl Editor {
             .and_then(|b| crate::save::write_now(&path, &b))
         {
             Ok(()) => {
-                if let Some(g) = self.active.grid.as_deref_mut() {
-                    g.saved_externally();
-                }
-                if let Some(h) = self.active.hex.as_deref_mut() {
-                    h.saved();
-                }
-                self.active.modified = false;
+                self.active.mark_saved();
                 self.echo(format!("Wrote {}", self.active.name), cx);
                 let uri = document_uri(&self.active);
                 self.lsp_did_save(&uri);

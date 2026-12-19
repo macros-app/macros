@@ -78,11 +78,6 @@
 (define (minor-mode--on? name) (minor-mode-active? name))
 
 ;; --- helpers used by the macro expansion --------------------------------------
-(define (minor-mode--kwval kws key default)
-  (cond ((null? kws) default)
-        ((eq? (caar kws) key) (cadar kws))
-        (else (minor-mode--kwval (cdr kws) key default))))
-
 ;; The user-visible hook name for a mode (the editor fires it on enable and
 ;; disable; keys NAME, "NAME-hook" and "NAME-mode-hook" all run).
 (define (minor-mode-hook-name name)

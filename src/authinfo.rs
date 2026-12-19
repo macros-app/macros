@@ -502,12 +502,7 @@ fn primitive_gnupg_home() -> Option<PathBuf> {
     #[cfg(test)]
     {
         let home = PathBuf::from("/tmp/macros-test-gnupg");
-        let _ = std::fs::create_dir_all(&home);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700));
-        }
+        let _ = crate::util::ensure_private_dir(&home);
         Some(home)
     }
     #[cfg(not(test))]

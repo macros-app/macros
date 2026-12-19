@@ -176,9 +176,8 @@ function r2Client(S3Client) {
   });
 }
 
-async function uploadToR2(filePath, key, contentType, contentLength) {
-  const { S3Client, PutObjectCommand } = await import("@aws-sdk/client-s3");
-  const client = r2Client(S3Client);
+async function uploadAndVerifyR2(r2, filePath, key, contentType, expectedSize, label) {
+  const { client, PutObjectCommand, HeadObjectCommand } = r2;
   // Pass ContentLength so the body goes up as a single known-length PUT (no
   // `aws-chunked` streaming, which R2 mishandles — see r2Client).
   await client.send(
@@ -186,28 +185,25 @@ async function uploadToR2(filePath, key, contentType, contentLength) {
       Bucket: process.env.R2_BUCKET,
       Key: key,
       Body: fs.createReadStream(filePath),
-      ContentLength: contentLength,
+      ContentLength: expectedSize,
       ContentType: contentType,
     }),
   );
-}
-
-// Authoritative size straight from R2's S3 API (HeadObject) — bypasses the
-// public CDN, so it tells us what actually landed in the bucket regardless of
-// any cache/propagation lag on the public URL.
-async function r2HeadSize(key) {
+  // Authoritative check straight from R2 (no CDN): proves the bytes landed.
+  let storedSize = null;
   try {
-    const { S3Client, HeadObjectCommand } = await import("@aws-sdk/client-s3");
-    const client = r2Client(S3Client);
     const resp = await client.send(
       new HeadObjectCommand({ Bucket: process.env.R2_BUCKET, Key: key }),
     );
-    return Number(resp.ContentLength);
+    storedSize = Number(resp.ContentLength);
   } catch (e) {
     // Don't let a read-permission quirk on the API token fail a good upload —
-    // degrade to the public-URL check. Returns null = "couldn't confirm".
+    // degrade to the public-URL check.
     console.warn(`  warning: HeadObject(${key}) failed (${e.name ?? e.message ?? e}); skipping authoritative size check`);
-    return null;
+  }
+  console.log(`  ${label} uploaded. R2 stored ${storedSize ?? "?"} bytes`);
+  if (storedSize !== null && storedSize !== expectedSize) {
+    throw new Error(`R2 stored ${label} as ${storedSize} bytes, expected ${expectedSize}`);
   }
 }
 
@@ -274,6 +270,9 @@ async function main() {
 
   console.log(`Found ${files.length} artifact(s) under ${dir}`);
 
+  const { S3Client, PutObjectCommand, HeadObjectCommand } = await import("@aws-sdk/client-s3");
+  const r2 = { client: r2Client(S3Client), PutObjectCommand, HeadObjectCommand };
+
   // Process artifacts independently so one CDN hiccup doesn't skip the rest.
   const failures = [];
   for (const file of files) {
@@ -298,13 +297,7 @@ async function main() {
       console.log(`  url:    ${publicUrl}`);
 
       console.log(`  uploading…`);
-      await uploadToR2(file, r2Key, contentType, stat.size);
-      // Authoritative check straight from R2 (no CDN): proves the bytes landed.
-      const storedSize = await r2HeadSize(r2Key);
-      console.log(`  uploaded. R2 stored ${storedSize ?? "?"} bytes`);
-      if (storedSize !== null && storedSize !== stat.size) {
-        throw new Error(`R2 stored artifact as ${storedSize} bytes, expected ${stat.size}`);
-      }
+      await uploadAndVerifyR2(r2, file, r2Key, contentType, stat.size, "artifact");
 
       console.log(`  verifying public URL…`);
       await headWithRetry(publicUrl, stat.size);
@@ -321,14 +314,14 @@ async function main() {
       fs.writeFileSync(sidecarPath, `${shaHex}  ${filename}\n`);
       const sidecarSize = fs.statSync(sidecarPath).size;
       console.log(`  uploading sidecar ${sidecarKey} (${sidecarSize} bytes)…`);
-      await uploadToR2(sidecarPath, sidecarKey, "text/plain; charset=utf-8", sidecarSize);
-      // Authoritative R2 check first — distinguishes a bad upload (0 bytes here)
-      // from mere public-CDN propagation lag.
-      const sidecarStored = await r2HeadSize(sidecarKey);
-      console.log(`  sidecar uploaded. R2 stored ${sidecarStored ?? "?"} bytes`);
-      if (sidecarStored !== null && sidecarStored !== sidecarSize) {
-        throw new Error(`R2 stored sidecar as ${sidecarStored} bytes, expected ${sidecarSize}`);
-      }
+      await uploadAndVerifyR2(
+        r2,
+        sidecarPath,
+        sidecarKey,
+        "text/plain; charset=utf-8",
+        sidecarSize,
+        "sidecar",
+      );
       // R2 already confirmed the object is correct, so the public-URL check is
       // best-effort: a tiny sidecar lagging the CDN shouldn't fail the release.
       try {

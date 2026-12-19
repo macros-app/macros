@@ -339,15 +339,7 @@ fn is_local_host(host: &str) -> bool {
     matches!(name, "localhost" | "127.0.0.1" | "::1")
 }
 
-/// Constant-time token comparison (no early exit on the first differing byte).
-fn token_matches(given: &str, expected: &str) -> bool {
-    given.len() == expected.len()
-        && given
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
-}
+use crate::util::constant_time_eq as token_matches;
 
 /// Why an HTTP request is refused before it reaches the protocol, if it is.
 fn reject(req: &Request, token: &str) -> Option<(&'static str, &'static str)> {
@@ -765,7 +757,7 @@ fn describe_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     let Some(name) = parse_args::<DescribeArgs>(args).name else {
         return missing("name");
     };
-    let s = scheme_string(&name);
+    let s = crate::script::steel_quote(&name);
     reply(scheme_text(
         backend,
         &format!(
@@ -793,8 +785,8 @@ fn api_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
         backend,
         &format!(
             "(api-reference {} {})",
-            scheme_string(args.category.as_deref().unwrap_or("")),
-            scheme_string(args.search.as_deref().unwrap_or(""))
+            crate::script::steel_quote(args.category.as_deref().unwrap_or("")),
+            crate::script::steel_quote(args.search.as_deref().unwrap_or(""))
         ),
     ))
 }
@@ -813,7 +805,7 @@ fn apropos_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
         backend,
         &format!(
             "(let ((m (apropos-matches {}))) (if (null? m) \"no matches\" (join-lines (map apropos-row m))))",
-            scheme_string(&pattern)
+            crate::script::steel_quote(&pattern)
         ),
     ))
 }
@@ -848,11 +840,6 @@ fn format_eval(report: &EvalReport) -> (String, bool) {
         }
     }
     (out, report.error.is_some())
-}
-
-/// A Scheme string literal for `s` (see [`crate::script::steel_quote`]).
-fn scheme_string(s: &str) -> String {
-    crate::script::steel_quote(s)
 }
 
 /// The inverse of Steel's printed string form (`"a\nb"` → `a` newline `b`);
@@ -1110,7 +1097,7 @@ mod tests {
     #[test]
     fn scheme_strings_round_trip() {
         let s = "say \"hi\"\\\n\tok";
-        assert_eq!(unquote(&scheme_string(s)), s);
+        assert_eq!(unquote(&crate::script::steel_quote(s)), s);
         assert_eq!(unquote("42"), "42");
     }
 

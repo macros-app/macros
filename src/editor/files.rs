@@ -68,11 +68,10 @@ impl Editor {
             .as_deref()
             .is_some_and(|p| file_identity(p) == identity);
         if !own
-            && let Some(other) = self.inactive.iter().find(|d| {
-                d.path
-                    .as_deref()
-                    .is_some_and(|p| file_identity(p) == identity)
-            })
+            && let Some(other) = self
+                .inactive
+                .iter()
+                .find(|d| super::buffers::visits_identity(d, &identity))
         {
             let message = format!("{} is already visited by {}", target.display(), other.name);
             self.echo(message, cx);

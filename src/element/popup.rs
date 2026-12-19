@@ -129,21 +129,7 @@ pub(crate) fn build_popup(
     }
 
     let mut quads = Vec::new();
-    // Border, then the background inset by 1px.
-    quads.push(
-        PaintQuad::new(Bounds::from_corners(
-            point(left - px(1.), top - px(1.)),
-            point(left + width + px(1.), top + height + px(1.)),
-        ))
-        .background(border),
-    );
-    quads.push(
-        PaintQuad::new(Bounds::from_corners(
-            point(left, top),
-            point(left + width, top + height),
-        ))
-        .background(bg),
-    );
+    push_bordered_box(&mut quads, left, top, width, height, border, bg);
     // Selected-row highlight.
     let selected_row = view.selected - start;
     let sy = top + line_height * selected_row as f32;
@@ -229,19 +215,8 @@ pub(crate) fn build_popup(
             } else {
                 (left, top + height + gap)
             };
-            quads.push(
-                PaintQuad::new(Bounds::from_corners(
-                    point(dleft - px(1.), dtop - px(1.)),
-                    point(dleft + doc_width + px(1.), dtop + doc_height + px(1.)),
-                ))
-                .background(border),
-            );
-            quads.push(
-                PaintQuad::new(Bounds::from_corners(
-                    point(dleft, dtop),
-                    point(dleft + doc_width, dtop + doc_height),
-                ))
-                .background(doc_bg),
+            push_bordered_box(
+                &mut quads, dleft, dtop, doc_width, doc_height, border, doc_bg,
             );
             for (i, line) in shaped_doc.into_iter().enumerate() {
                 labels.push((line, point(dleft + padding, dtop + line_height * i as f32)));
@@ -250,4 +225,30 @@ pub(crate) fn build_popup(
     }
 
     PopupLayout { quads, labels, hit }
+}
+
+/// Push a 1px border quad and its inset background quad.
+fn push_bordered_box(
+    quads: &mut Vec<PaintQuad>,
+    left: Pixels,
+    top: Pixels,
+    width: Pixels,
+    height: Pixels,
+    border: Hsla,
+    bg: Hsla,
+) {
+    quads.push(
+        PaintQuad::new(Bounds::from_corners(
+            point(left - px(1.), top - px(1.)),
+            point(left + width + px(1.), top + height + px(1.)),
+        ))
+        .background(border),
+    );
+    quads.push(
+        PaintQuad::new(Bounds::from_corners(
+            point(left, top),
+            point(left + width, top + height),
+        ))
+        .background(bg),
+    );
 }

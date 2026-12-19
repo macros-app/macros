@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::formula::engine::SheetValues;
-use crate::formula::value::{ErrorKind, Value, general_format};
+use crate::formula::value::{ErrorKind, Value};
 use crate::grid::cellfmt::{self, CellFmt, NumCode};
 use crate::grid::model::Workbook;
 use crate::xlsx::{self, WriteCell, XFormula, XRow, XStyle, XValue};
@@ -445,17 +445,7 @@ fn sheet_data(
     }
 }
 
-/// A number from the file as cell text: as Excel shows it (15 significant
-/// digits) when that is exactly the stored value, else the shortest text
-/// that reads back as it — so a save never changes a number.
-fn number_text(n: f64) -> String {
-    let shown = general_format(n);
-    if shown.parse::<f64>() == Ok(n) {
-        shown
-    } else {
-        format!("{n}")
-    }
-}
+use super::grid_formula::exact_number as number_text;
 
 /// How a plain (non-formula) cell's text is written: as a number only when
 /// it is exactly a number's text (`12`, `3.5`), so `007`, `1e5` and

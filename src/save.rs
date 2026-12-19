@@ -323,13 +323,7 @@ fn synced() -> &'static Mutex<HashMap<PathBuf, Option<Synced>>> {
     SYNCED.get_or_init(Default::default)
 }
 
-fn content_hash(bytes: &[u8]) -> u64 {
-    use std::hash::Hasher;
-    let mut h = rustc_hash::FxHasher::default();
-    h.write(bytes);
-    h.write_usize(bytes.len());
-    h.finish()
-}
+use crate::util::content_hash;
 
 /// `path`'s current [`DiskStamp`], or `None` if it doesn't exist (or can't be
 /// read). Take it *before* reading the file, so a write racing the read shows

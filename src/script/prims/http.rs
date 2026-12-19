@@ -142,23 +142,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // reassembled as UTF-8 (lossy), so a percent-encoded multibyte character
     // round-trips. A malformed escape is kept literally.
     reg.register_fn("url-decode", |s: String| -> String {
-        let bytes = s.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            let hex = |b: u8| (b as char).to_digit(16);
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-            {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
+        crate::util::percent_decode_lossy(&s)
     });
     reg.register_fn("open-url", |url: String| -> bool {
         crate::update::open_url(&url).is_ok()

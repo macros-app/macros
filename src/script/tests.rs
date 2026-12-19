@@ -1484,7 +1484,7 @@ mod engine_tests {
     fn emacs_editing_extras_commands() {
         let (engine, _rx) = ScriptEngine::new();
         load_with_deps(&engine, "editing-extras");
-        load_with_deps(&engine, "help-extras");
+        load_with_deps(&engine, "help");
         let set_in = |text: &str, point: usize, language: &str| {
             engine.set_snapshot(EditorSnapshot {
                 text: Rope::from_str(text),
@@ -6358,7 +6358,9 @@ mod magit_tests {
     fn edit_lib_helpers() {
         let (engine, _rx) = ScriptEngine::new();
         engine.eval(include_str!("../../scheme/core.scm")).unwrap();
-        engine.eval(include_str!("../../scheme/edit.scm")).unwrap();
+        engine
+            .eval(include_str!("../../scheme/editing.scm"))
+            .unwrap();
         // uncomment-line strips the first comment prefix.
         assert_eq!(
             engine
@@ -6383,7 +6385,9 @@ mod magit_tests {
         use EditorCommand as C;
         let (engine, _rx) = ScriptEngine::new();
         engine.eval(include_str!("../../scheme/core.scm")).unwrap();
-        engine.eval(include_str!("../../scheme/edit.scm")).unwrap();
+        engine
+            .eval(include_str!("../../scheme/editing.scm"))
+            .unwrap();
         let set = |lang: &str, text: &str, point: usize| {
             engine.set_snapshot(EditorSnapshot {
                 text: Rope::from_str(text),
@@ -14892,7 +14896,7 @@ mod minor_mode_lib {
     #[test]
     fn describe_variable_renders_hook_keys_not_bare_mode_names() {
         let engine = engine();
-        load_with_deps(&engine, "help-extras");
+        load_with_deps(&engine, "help");
         // A hook KEY renders its registered functions.
         engine.set_snapshot(EditorSnapshot {
             hooks: vec![("rust-mode-hook".into(), vec!["my-setup".into()])],

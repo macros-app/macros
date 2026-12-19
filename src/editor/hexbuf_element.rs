@@ -10,9 +10,9 @@ use gpui::{
     SharedString, Style, TextAlign, TextRun, Window, point, prelude::*, px, relative, size,
 };
 
-use crate::color_compat::rgb;
 use crate::hexview::{self, ByteClass, inspect};
 use crate::theme::Theme;
+use crate::theme::rgb;
 
 use super::Editor;
 use super::hexbuf::{HexDoc, HexGeom, hex_char_x, hex_chars, human_size, offset_digits};

@@ -452,7 +452,3 @@ export function heatStrip(seed: number, n: number): Row {
   for (let i = 0; i < n; i++) push(row, "▀", lvl(a[i]), lvl(b[i]));
   return row;
 }
-
-export function rowsText(rows: Row[]): string {
-  return rows.map((r) => r.map((s) => s.t).join("")).join("\n");
-}

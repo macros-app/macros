@@ -1661,7 +1661,7 @@ fn lisp_completion_keeps_hyphenated_prefix(cx: &mut TestAppContext) {
     // and has the buffer open.
     let ready = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
         ed.read_with(cx, |e, _| {
-            let uri = e.active_uri().unwrap();
+            let uri = e.active_uri();
             e.servers
                 .get("macros-scheme")
                 .is_some_and(|s| s.ready && s.open.contains(&uri))

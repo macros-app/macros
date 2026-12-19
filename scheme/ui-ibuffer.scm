@@ -25,17 +25,13 @@
   (map (lambda (n) (list n (list n (ibuffer-type n))))
        (filter (lambda (n) (not (member n *ibuffer-killed*))) (buffer-names))))
 
-;; (Re)draw the *Ibuffer* list and (idempotently) install its keys.
+;; (Re)draw the *Ibuffer* list.
 (define (ibuffer-refresh)
   (tabulated-render
     "*Ibuffer*" "ibuffer-mode"
     (list (list "Buffer" 56) (list "Type" #f))
     (ibuffer-rows)
-    (lambda (id) (switch-to-buffer id)))
-  (tabulated-setup-keys "ibuffer-mode")
-  (define-key "ibuffer-mode" "d" 'ibuffer-kill)
-  (define-key "ibuffer-mode" "x" 'ibuffer-kill)
-  (define-key "ibuffer-mode" "g" 'ibuffer-revert))
+    (lambda (id) (switch-to-buffer id))))
 
 ;; g : forget optimistic kills (the snapshot has caught up by now) and redraw.
 (define (ibuffer-revert)
@@ -55,5 +51,9 @@
   (set! *ibuffer-killed* '())
   (ibuffer-refresh))
 
+(tabulated-setup-keys "ibuffer-mode")
+(define-key "ibuffer-mode" "d" 'ibuffer-kill)
+(define-key "ibuffer-mode" "x" 'ibuffer-kill)
+(define-key "ibuffer-mode" "g" 'ibuffer-revert)
 (define-key "fundamental" "ctrl-x ctrl-b" 'ibuffer)
 (register-command 'ibuffer)

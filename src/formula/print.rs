@@ -199,7 +199,7 @@ fn write_col(col: Coord, out: &mut String) {
     if col.abs {
         out.push('$');
     }
-    out.push_str(&crate::grid::view::col_name(col.index));
+    out.push_str(&crate::a1::col_name(col.index));
 }
 
 fn write_row(row: Coord, out: &mut String) {

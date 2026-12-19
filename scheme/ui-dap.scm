@@ -1,4 +1,4 @@
-;; requires: core dap lib-section lib-transient modeline
+;; requires: core dap lib-section modeline
 
 ;; ui-dap.scm — the debugger's UI, on top of the dap.scm protocol core: the
 ;; *dap* panel (a lib-section buffer with threads / stack / scopes / watches /

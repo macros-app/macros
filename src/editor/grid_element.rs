@@ -18,7 +18,7 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 
-use crate::color_compat::{rgb, rgba};
+use crate::theme::{rgb, rgba};
 
 use super::Editor;
 use super::grid::{BAR_HEIGHT, GridDoc, GridDrag, GridGeom, NAME_BOX_WIDTH, SHEET};
@@ -316,7 +316,7 @@ impl Element for GridElement {
                 .geom
                 .get(&self.pane)
                 .map_or(0.0, |g| g.bar_shift);
-            f.formula_bar(prev_shift, &mut p, window)
+            f.formula_bar(prev_shift, &ref_spans, &mut p, window)
         } else {
             (0.0, 0.0, 0.0)
         };
@@ -901,7 +901,12 @@ impl<'a> Frame<'a> {
             &self.regular
         };
         let cell_font = if fmt.bold { &self.bold } else { row_font };
-        if fmt.wrap && !g.wrap_text(r, c, fmt).1 {
+        let is_numeric = match (&by_cell, result) {
+            (Some((_, numeric)), _) => *numeric,
+            (None, Some(v)) => matches!(v, crate::formula::value::Value::Number(_)),
+            (None, None) => crate::grid::infer::cell_number(value).is_some(),
+        } && !header_row;
+        if fmt.wrap && !is_numeric {
             let lines = wrap::wrap_lines(value, self.wrap.chars(self.v.cols.size(c)));
             let align = (right, center);
             self.wrapped_lines(
@@ -1117,36 +1122,49 @@ impl<'a> Frame<'a> {
             .then_some((x, y, w, h))
     }
 
+    /// Outline a cell range, clipped to the viewport and (when starting
+    /// outside frozen panes) to the frozen band edge.
+    fn push_range_outline(&self, a: CellRange, thickness: f32, color: Hsla, p: &mut GridPrepaint) {
+        let (ox, oy, cw, ch, v) = (self.ox, self.oy, self.cw, self.ch, self.v);
+        let left_limit = if a.c0 >= v.frozen_cols {
+            ox + self.frozen_w + 1.0
+        } else {
+            ox - 2.0
+        };
+        let x0 = (ox + v.col_x(a.c0) as f32).max(left_limit);
+        let top_limit = if a.r0 >= v.frozen_rows {
+            oy + self.frozen_h + 1.0
+        } else {
+            oy - 2.0
+        };
+        let y0 = (oy + v.row_y(a.r0) as f32).max(top_limit);
+        let x1 = (ox + (v.col_x(a.c1) + v.col_px(a.c1)) as f32).min(ox + cw + 2.0);
+        let y1 = (oy + (v.row_y(a.r1) + v.row_px(a.r1)) as f32).min(oy + ch + 2.0);
+        if x1 > x0 && y1 > y0 {
+            push_border(
+                &mut p.outlines,
+                x0 - 1.0,
+                y0 - 1.0,
+                x1 - x0 + 1.0,
+                y1 - y0 + 1.0,
+                thickness,
+                color,
+            );
+        }
+    }
+
     /// Outlines around each reference of the formula being edited, and
     /// around the cells `grid-trace-*` found.
     fn ref_outlines(&self, ref_spans: &[RefSpan], p: &mut GridPrepaint) {
-        let v = self.v;
-        let mut outline = |a: CellRange, color: Hsla| {
-            let x0 = self.ox + v.col_x(a.c0) as f32;
-            let y0 = self.oy + v.row_y(a.r0) as f32;
-            let x1 = self.ox + (v.col_x(a.c1) + v.col_px(a.c1)) as f32;
-            let y1 = self.oy + (v.row_y(a.r1) + v.row_px(a.r1)) as f32;
-            if x1 > x0 && y1 > y0 {
-                push_border(
-                    &mut p.outlines,
-                    x0 - 1.0,
-                    y0 - 1.0,
-                    x1 - x0 + 1.0,
-                    y1 - y0 + 1.0,
-                    1.5,
-                    color,
-                );
-            }
-        };
         for rs in ref_spans {
             // Whole rows/columns stop at the data.
             let mut a = rs.area;
             a.r1 = a.r1.min(self.used_rows.max(a.r0 + 1) - 1);
             a.c1 = a.c1.min(self.used_cols.max(a.c0 + 1) - 1);
-            outline(a, rs.color);
+            self.push_range_outline(a, 1.5, rs.color, p);
         }
-        for &a in &v.trace {
-            outline(a, self.pal.trace);
+        for &a in &self.v.trace {
+            self.push_range_outline(a, 1.5, self.pal.trace, p);
         }
     }
 
@@ -1165,7 +1183,7 @@ impl<'a> Frame<'a> {
         };
         let pal = &self.pal;
         let shown = e.text.replace('\n', "↵");
-        let caret_disp = e.caret + 2 * e.text[..e.caret].matches('\n').count();
+        let caret_disp = shown_newline_offset(&e.text, e.caret);
         let runs = coloured_runs(&shown, ref_spans, &self.regular, pal.fg);
         let line = window.text_system().shape_line(
             SharedString::from(shown.clone()),
@@ -1246,24 +1264,8 @@ impl<'a> Frame<'a> {
         if self.has_range {
             return;
         }
-        let Some(a) = self.g.cursor_spill() else {
-            return;
-        };
-        let (ox, oy, cw, ch, v) = (self.ox, self.oy, self.cw, self.ch, self.v);
-        let x0 = (ox + v.col_x(a.c0) as f32).max(ox - 2.0);
-        let y0 = (oy + v.row_y(a.r0) as f32).max(oy - 2.0);
-        let x1 = (ox + (v.col_x(a.c1) + v.col_px(a.c1)) as f32).min(ox + cw + 2.0);
-        let y1 = (oy + (v.row_y(a.r1) + v.row_px(a.r1)) as f32).min(oy + ch + 2.0);
-        if x1 > x0 && y1 > y0 {
-            push_border(
-                &mut p.outlines,
-                x0 - 1.0,
-                y0 - 1.0,
-                x1 - x0 + 1.0,
-                y1 - y0 + 1.0,
-                1.0,
-                self.pal.cursor,
-            );
+        if let Some(a) = self.g.cursor_spill() {
+            self.push_range_outline(a, 1.0, self.pal.cursor, p);
         }
     }
 
@@ -1310,37 +1312,8 @@ impl<'a> Frame<'a> {
 
     /// Outline the whole selected range (clamped to the view).
     fn range_outline(&self, p: &mut GridPrepaint) {
-        if !self.has_range {
-            return;
-        }
-        let (ox, oy, cw, ch, v, sel) = (self.ox, self.oy, self.cw, self.ch, self.v, self.sel);
-        // A range right of the frozen columns, or below the frozen rows,
-        // scrolled under them, stops at the frozen band's edge rather than
-        // drawing across it.
-        let left_limit = if sel.c0 >= v.frozen_cols {
-            ox + self.frozen_w + 1.0
-        } else {
-            ox - 2.0
-        };
-        let x0 = (ox + v.col_x(sel.c0) as f32).max(left_limit);
-        let top_limit = if sel.r0 >= v.frozen_rows {
-            oy + self.frozen_h + 1.0
-        } else {
-            oy - 2.0
-        };
-        let y0 = (oy + v.row_y(sel.r0) as f32).max(top_limit);
-        let x1 = (ox + (v.col_x(sel.c1) + v.col_px(sel.c1)) as f32).min(ox + cw + 2.0);
-        let y1 = (oy + (v.row_y(sel.r1) + v.row_px(sel.r1)) as f32).min(oy + ch + 2.0);
-        if x1 > x0 && y1 > y0 {
-            push_border(
-                &mut p.outlines,
-                x0 - 1.0,
-                y0 - 1.0,
-                x1 - x0 + 1.0,
-                y1 - y0 + 1.0,
-                CURSOR_BORDER,
-                self.pal.cursor,
-            );
+        if self.has_range {
+            self.push_range_outline(self.sel, CURSOR_BORDER, self.pal.cursor, p);
         }
     }
 
@@ -1586,6 +1559,7 @@ impl<'a> Frame<'a> {
     fn formula_bar(
         &self,
         prev_shift: f32,
+        ref_spans: &[RefSpan],
         p: &mut GridPrepaint,
         window: &mut Window,
     ) -> (f32, f32, f32) {
@@ -1650,8 +1624,7 @@ impl<'a> Frame<'a> {
         }
         let editing = g.view.edit.as_ref();
         let max_chars = (avail_text / char_w) as usize + 2;
-        // `↵` is two bytes longer than the `\n` it stands for.
-        let shown_index = |e: &CellEdit, i: usize| i + 2 * e.text[..i].matches('\n').count();
+        let shown_index = |e: &CellEdit, i: usize| shown_newline_offset(&e.text, i);
         let (shown, caret) = match editing {
             Some(e) => {
                 let shown = e.text.replace('\n', "↵");
@@ -1667,14 +1640,11 @@ impl<'a> Frame<'a> {
             }
         };
         let line = match editing {
-            Some(e) => {
-                let spans = formula_refs(&e.text, pal);
-                window.text_system().shape_line(
-                    SharedString::from(shown.clone()),
-                    font_size,
-                    &coloured_runs(&shown, &spans, regular, pal.fg),
-                )
-            }
+            Some(_) => window.text_system().shape_line(
+                SharedString::from(shown.clone()),
+                font_size,
+                &coloured_runs(&shown, ref_spans, regular, pal.fg),
+            ),
             None => shape(window, &shown, content_color),
         };
         // Keep the caret in view when the edited text is wider than the bar,
@@ -1731,6 +1701,12 @@ impl<'a> Frame<'a> {
 }
 
 /// The rectangle at `(x, y)` of size `w × h`, in screen px.
+/// Byte index in `text.replace('\n', "↵")` corresponding to byte index `i` in `text`.
+/// (`↵` is 3 UTF-8 bytes vs 1 byte for `\n`, so each prior newline adds 2 bytes.)
+fn shown_newline_offset(text: &str, i: usize) -> usize {
+    i + 2 * text[..i].matches('\n').count()
+}
+
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
     Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
 }

@@ -1302,15 +1302,6 @@ impl Editor {
             McMarkNext => self.mc_mark_next(cx),
             McClear => self.mc_clear(cx),
             SetSelections(sels) => self.set_selections(sels, cx),
-            // Back-compat sugar over the generic slot mechanism.
-            SetModelineProject(name) => {
-                self.set_mode_line_slot("project".into(), name);
-                cx.notify();
-            }
-            SetModelineGit(branch) => {
-                self.set_mode_line_slot("git".into(), branch);
-                cx.notify();
-            }
             SetModeLineSlot(key, value) => {
                 self.set_mode_line_slot(key, value);
                 cx.notify();
@@ -1397,9 +1388,8 @@ impl Editor {
                 // doesn't know the editor API) already published for this buffer, so
                 // its "unknown function" warnings clear immediately; the now-active
                 // `macros-scheme` server republishes via the mode hook below.
-                if let Some(uri) = self.active_uri() {
-                    self.diagnostics.remove(&uri);
-                }
+                let uri = self.active_uri();
+                self.diagnostics.remove(&uri);
                 self.active.modes = scheme_mode_stack(true);
                 // `macros-scheme` has no grammar of its own; it shares Scheme's,
                 // exactly as `make_document` wires it for auto-detected files.

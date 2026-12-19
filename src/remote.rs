@@ -411,6 +411,7 @@ pub fn ssh_command(host: &Host, remote_command: &str) -> Command {
     // `--` ends ssh's options, so no host can be read as one (parse also
     // rejects a leading `-`).
     cmd.arg("--").arg(&host.host).arg(remote_command);
+    crate::process::apply_global(&mut cmd);
     cmd
 }
 
@@ -438,17 +439,13 @@ fn control_path(host: &Host) -> Option<PathBuf> {
 fn control_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         // SAFETY: `getuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
         // `/tmp`, not `$TMPDIR`: macOS's per-user temp dir is long enough to
         // push the socket path past the limit.
         let dir = PathBuf::from(format!("/tmp/macros-ssh-{uid}"));
-        let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
-        // A shared /tmp: only use a directory that is ours and private.
-        let meta = std::fs::symlink_metadata(&dir).ok()?;
-        let private = meta.is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0;
-        private.then_some(dir)
+        crate::util::ensure_private_dir(&dir).ok()?;
+        Some(dir)
     })
     .clone()
 }
@@ -721,13 +718,7 @@ fn baselines() -> &'static Mutex<HashMap<String, Baseline>> {
     BASE.get_or_init(Default::default)
 }
 
-fn content_hash(bytes: &[u8]) -> u64 {
-    use std::hash::Hasher;
-    let mut h = rustc_hash::FxHasher::default();
-    h.write(bytes);
-    h.write_usize(bytes.len());
-    h.finish()
-}
+use crate::util::content_hash;
 
 /// A buffer now holds `contents`, which is what `remote` held at `stamp`
 /// (`None`: it didn't exist). The next checked save refuses to overwrite a

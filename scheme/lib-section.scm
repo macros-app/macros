@@ -33,10 +33,34 @@
 (define *section-stack* '())    ; sections currently open (being built)
 
 ;; --- persistent fold state (survives re-renders) ----------------------------
-;; Ids the user has toggled away from the default. A section renders folded when
-;; (xor default-collapsed (toggled? id)).
+;; Per-buffer saved state: alist of (buffer-name . (records accents toggled default-collapsed)),
+;; so rendering *plot-demo* or *magit* cannot clobber *dap*'s folds/accents.
+(define *section-buffers* '())
+
+;; Ids the user has toggled away from the default in the current/fallback view.
+;; A section renders folded when (xor default-collapsed (toggled? id)).
 (define *section-toggled* '())
 (define *section-default-collapsed* #f)
+
+(define (section--buf-entry)
+  (let ((name (current-buffer)))
+    (and name (not (equal? name "")) (alist-ref *section-buffers* name))))
+
+(define (section--active-records)
+  (let ((e (section--buf-entry)))
+    (if e (nth e 0) *section-records*)))
+
+(define (section--active-accents)
+  (let ((e (section--buf-entry)))
+    (if e (nth e 1) *section-accents*)))
+
+(define (section--active-toggled)
+  (let ((e (section--buf-entry)))
+    (if e (nth e 2) *section-toggled*)))
+
+(define (section--active-default-collapsed)
+  (let ((e (section--buf-entry)))
+    (if e (nth e 3) *section-default-collapsed*)))
 
 ;; Whether new sections collapse by default. Set before rendering.
 (define (section-default-collapsed! flag)
@@ -110,17 +134,16 @@
 
 ;; --- rendering --------------------------------------------------------------
 (define (section-folded? id)
-  (let ((toggled (member id *section-toggled*)))
-    (if toggled (not *section-default-collapsed*) *section-default-collapsed*)))
+  (let ((toggled (member id (section--active-toggled)))
+        (def (section--active-default-collapsed)))
+    (if toggled (not def) def)))
 
 ;; Paint the accumulated sub-line accents onto the CURRENT buffer. Shared by
 ;; section-apply-overlays and by consumers with their own fold model (magit).
 ;; One batched overlay-set-faces call — a big build carries thousands of
 ;; accents, and per-accent overlay-set-face calls dominated the re-apply.
-;; NOTE: like all the build state, accents belong to the LAST build — callers
-;; that re-apply later (fold toggles) assume no other section build ran since.
 (define (section-apply-accents)
-  (overlay-set-faces (reverse *section-accents*)))
+  (overlay-set-faces (reverse (section--active-accents))))
 
 ;; Re-apply accents + folds to the CURRENT buffer (after a render, or after a
 ;; toggle that didn't rebuild the text). clear-overlays first so stale folds and
@@ -132,23 +155,42 @@
               (when (and (section-folded? (section-id sec))
                          (> (section-body-end sec) (section-body-start sec)))
                 (fold-lines (section-body-start sec) (section-body-end sec))))
-            *section-records*))
+            (section--active-records)))
 
 ;; Draw the accumulated lines into read-only buffer `name` with major mode
 ;; `mode`, then apply folds/accents. Any sections left open are auto-closed.
+;; Snapshots the buffer's records/accents into `*section-buffers*` (preserving
+;; any existing fold toggles for `name`) so other section buffers can render
+;; without clobbering this one.
 (define (section-render name mode)
   (let loop () (when (not (null? *section-stack*)) (section-close) (loop)))
+  (let* ((prev (alist-ref *section-buffers* name))
+         (toggled (if prev (nth prev 2) *section-toggled*)))
+    (set! *section-buffers*
+          (alist-set *section-buffers* name
+                     (list *section-records* *section-accents* toggled *section-default-collapsed*))))
   (render-buffer name mode
                  (join-lines (reverse *section-lines*))
                  (reverse *section-faces*))
-  (section-apply-overlays))
+  ;; Apply overlays directly from the freshly built state (the queued
+  ;; render-buffer hasn't changed the snapshot's buffer-name yet).
+  (clear-overlays)
+  (overlay-set-faces (reverse *section-accents*))
+  (let* ((e (alist-ref *section-buffers* name))
+         (toggled (nth e 2))
+         (def (nth e 3)))
+    (for-each (lambda (sec)
+                (let ((folded (if (member (section-id sec) toggled) (not def) def)))
+                  (when (and folded (> (section-body-end sec) (section-body-start sec)))
+                    (fold-lines (section-body-start sec) (section-body-end sec)))))
+              *section-records*)))
 
 ;; --- navigation / interaction -----------------------------------------------
 ;; The innermost section whose heading or body contains `line`, or #f. "Innermost"
 ;; = the matching section with the greatest heading line (nested sections open
 ;; after their parent, so they have larger heading numbers).
 (define (section-at-line line)
-  (let loop ((recs *section-records*) (best #f))
+  (let loop ((recs (section--active-records)) (best #f))
     (cond
       ((null? recs) best)
       (else
@@ -168,9 +210,13 @@
 (define (section-toggle-at-point)
   (let ((s (section-current)))
     (when s
-      (let ((id (section-id s)))
-        (set! *section-toggled*
-              (if (member id *section-toggled*)
-                  (remove-equal id *section-toggled*)
-                  (cons id *section-toggled*))))
+      (let* ((id (section-id s))
+             (cur (section--active-toggled))
+             (next (if (member id cur) (remove-equal id cur) (cons id cur)))
+             (e (section--buf-entry)))
+        (set! *section-toggled* next)
+        (when e
+          (set! *section-buffers*
+                (alist-set *section-buffers* (current-buffer)
+                           (list (nth e 0) (nth e 1) next (nth e 3))))))
       (section-apply-overlays))))

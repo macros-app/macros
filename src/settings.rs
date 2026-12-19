@@ -429,17 +429,8 @@ impl Settings {
     fn usize_of(&self, spec: &OptionSpec) -> usize {
         self.values
             .get(spec.name)
-            .and_then(Self::stored_usize)
+            .and_then(OptionValue::as_usize)
             .unwrap_or_else(|| spec_usize(spec))
-    }
-
-    /// A stored number as a `usize` (coercion stores numbers natively).
-    fn stored_usize(v: &OptionValue) -> Option<usize> {
-        match v {
-            OptionValue::Int(i) if *i >= 0 => Some(*i as usize),
-            OptionValue::Float(f) if *f >= 0.0 => Some(*f as usize),
-            _ => None,
-        }
     }
 
     fn bool_of(&self, spec: &OptionSpec) -> bool {

@@ -210,27 +210,11 @@ pub fn read_frames<R: BufRead>(mut reader: R, tx: &UnboundedSender<Value>) {
 /// SIGPIPE/EPIPE. Once `f` returns `false` (nobody's listening) the pipe is
 /// still drained, just without forwarding.
 pub fn for_each_stderr_line<R: std::io::Read>(reader: R, mut f: impl FnMut(String) -> bool) {
-    let mut reader = BufReader::new(reader);
-    let mut buf = Vec::new();
     let mut forwarding = true;
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+    for line in crate::process::lossy_lines(BufReader::new(reader)) {
+        if forwarding {
+            forwarding = f(line);
         }
-        if !forwarding {
-            continue;
-        }
-        if buf.last() == Some(&b'\n') {
-            buf.pop();
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-        }
-        forwarding = f(String::from_utf8_lossy(&buf).into_owned());
     }
 }
 

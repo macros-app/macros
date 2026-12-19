@@ -1,38 +1,16 @@
-/* ── Spectrum: dark-only, viridis-driven homepage candidate ───────────── */
+/* ── Spectrum: homepage styles (inherits viridis & ink palette from globals.css) ─ */
 
 .root {
-  /* local palette */
-  --ink: #0b0a10;
-  --ink2: #13111b;
-  --ink3: #1b1826;
-  --line: rgba(242, 239, 247, 0.09);
-  --line2: rgba(242, 239, 247, 0.16);
-  --fg: #f2eff7;
-  --fg2: #b9b2c8;
-  --fg3: #8f88a0;
-  --v0: #440154;
-  --v1: #46327e;
-  --v2: #365c8d;
-  --v3: #277f8e;
-  --v4: #1fa187;
-  --v5: #4ac16d;
-  --v6: #a0da39;
-  --v7: #fde725;
+  --ink: var(--bg);
+  --ink2: var(--surface);
+  --ink3: var(--card);
+  --line: var(--border);
+  --line2: var(--border2);
+  --fg: var(--text);
+  --fg2: var(--text2);
+  --fg3: var(--text3);
   --mono: "IBM Plex Mono", ui-monospace, monospace;
   --plot: var(--font-plot), "IBM Plex Mono", ui-monospace, monospace;
-
-  /* re-skin the shared site tokens so the reused <Footer> matches */
-  --bg: var(--ink);
-  --surface: var(--ink2);
-  --card: var(--ink3);
-  --card-hover: #232031;
-  --border: var(--line);
-  --border2: var(--line2);
-  --border3: rgba(242, 239, 247, 0.3);
-  --text: var(--fg);
-  --text2: var(--fg2);
-  --text3: var(--fg3);
-  --accent: var(--v7);
 
   background: var(--ink);
   color: var(--fg);

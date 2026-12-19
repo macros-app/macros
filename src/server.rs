@@ -203,21 +203,7 @@ fn prepare_dir(path: &Path) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
     };
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let meta = std::fs::metadata(dir)?;
-        // SAFETY: getuid has no preconditions and cannot fail.
-        if meta.uid() != unsafe { libc::getuid() } {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is owned by another user", dir.display()),
-            ));
-        }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    crate::util::ensure_private_dir(dir)
 }
 
 #[cfg(unix)]
@@ -286,15 +272,7 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(contents.as_bytes())
 }
 
-/// Constant-time token comparison.
-fn token_matches(given: &str, expected: &str) -> bool {
-    given.len() == expected.len()
-        && given
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
-}
+use crate::util::constant_time_eq as token_matches;
 
 // ── Server ──────────────────────────────────────────────────────────────────
 

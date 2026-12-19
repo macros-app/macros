@@ -9,12 +9,10 @@ use gpui::{
     relative, size,
 };
 
-use crate::color_compat::{rgb, rgba};
-
 use crate::editor::{BlockSel, CompletionView, Editor};
-use crate::highlight::{HlSpan, face_name};
+use crate::highlight::HlSpan;
 use crate::lsp::Severity;
-use crate::theme::{Theme, Underline};
+use crate::theme::{Theme, Underline, rgb, rgba};
 
 mod popup;
 mod terminal;
@@ -1023,25 +1021,19 @@ fn layout_gutter(
             .push(window.insert_hitbox(hit, HitboxBehavior::Normal));
     }
 
-    // Breakpoint gutter dot (`set-gutter-dot`, dap.scm): same shape and spot
-    // as the diagnostic dot, and it wins when both are present — the user put
-    // it there, and a diagnostic still shows via its text-area underline.
-    if let Some(face) = gutter_dots.get(&i) {
-        let color = theme.color(face, cfg.gg_removed);
-        let dot = px(DIAG_DOT);
-        let dx = bounds.left() + px(3.);
-        let dy = bounds.top() + line.top + px((f32::from(line.line_h) - DIAG_DOT) / 2.0);
-        let mut quad = PaintQuad::new(Bounds::new(point(dx, dy), size(dot, dot))).background(color);
-        quad.corner_radii = Corners::all(dot / 2.0);
-        acc.diagnostics.push(quad);
-    }
-    // Diagnostic gutter dot: a colored circle on the far-left of the gutter
-    // for any line carrying a diagnostic, colored by the worst severity
-    // present (error > warning > info/hint).
-    else if marker.is_none()
-        && let Some(severity) = worst
-    {
-        let color = cfg.diag_colors.for_severity(severity);
+    // Breakpoint gutter dot (`set-gutter-dot`, dap.scm) wins over a diagnostic
+    // gutter dot on the same line (the diagnostic still shows via underline).
+    let dot_color = gutter_dots
+        .get(&i)
+        .map(|face| theme.color(face, cfg.gg_removed))
+        .or_else(|| {
+            marker
+                .is_none()
+                .then_some(worst)
+                .flatten()
+                .map(|severity| cfg.diag_colors.for_severity(severity))
+        });
+    if let Some(color) = dot_color {
         let dot = px(DIAG_DOT);
         let dx = bounds.left() + px(3.);
         let dy = bounds.top() + line.top + px((f32::from(line.line_h) - DIAG_DOT) / 2.0);
@@ -2132,7 +2124,7 @@ fn line_runs(
         }
         let mut seg = Seg::plain(start, end, default, default_bold);
         if let Some(i) = span.face {
-            let name = face_name(i);
+            let name = i.name();
             seg.color = theme.color(name, default);
             seg.underline = theme.underline(name).map(|style| (style, seg.color));
             seg.bold = theme.is_bold(name);

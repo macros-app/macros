@@ -288,10 +288,6 @@
 ;; ===========================================================================
 ;; Following links (id: / file: / http)
 ;; ===========================================================================
-(define (org-roam--current-line)
-  (let ((ls (buffer-lines)) (i (buffer-line)))
-    (if (< i (length ls)) (nth ls i) "")))
-
 ;; (prefix . target) for the link on the current line, or #f. `prefix` is one of
 ;; "id:", "file:", "http://", "https://", or "".
 (define *org-roam-link-re* "\\[\\[(id:|file:|https?://)?([^]]+?)\\](\\[[^]]*\\])?\\]")

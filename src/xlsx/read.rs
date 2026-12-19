@@ -977,43 +977,9 @@ fn formula_of(
     })
 }
 
-/// A number as SpreadsheetML writes one (xsd:double without INF/NaN):
-/// `[+-]digits[.digits][(e|E)[+-]digits]`. Rust's parser alone would also
-/// take "inf", "NaN" and "infinity".
+/// A number as SpreadsheetML writes one (xsd:double without INF/NaN).
 fn parse_number(s: &str) -> Option<f64> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let digits = |i: &mut usize| {
-        let start = *i;
-        while *i < b.len() && b[*i].is_ascii_digit() {
-            *i += 1;
-        }
-        *i - start
-    };
-    if matches!(b.first(), Some(b'+' | b'-')) {
-        i += 1;
-    }
-    let mut mantissa = digits(&mut i);
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        mantissa += digits(&mut i);
-    }
-    if mantissa == 0 {
-        return None;
-    }
-    if matches!(b.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(b.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        if digits(&mut i) == 0 {
-            return None;
-        }
-    }
-    if i != b.len() {
-        return None;
-    }
-    s.parse().ok().filter(|f: &f64| f.is_finite())
+    crate::formula::value::parse_finite_number(s, false)
 }
 
 /// Why a package part would be lost on a rewrite, or `None` if it's one we

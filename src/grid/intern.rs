@@ -80,7 +80,7 @@ impl StringPool {
     }
 
     /// The id of `s` if it has been interned, without adding it.
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
+    #[cfg(test)]
     pub fn lookup(&self, s: &str) -> Option<u32> {
         let (arena, starts) = (&self.arena, &self.starts);
         self.table
@@ -98,13 +98,8 @@ impl StringPool {
         self.starts.len().saturating_sub(1)
     }
 
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Total bytes of string data held (the arena size).
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.arena.len()
     }

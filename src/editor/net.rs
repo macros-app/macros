@@ -374,8 +374,6 @@ impl Editor {
 
     /// Close WebSocket `id` (`ws-close`).
     pub(super) fn ws_close(&mut self, id: u64) {
-        if let Some(tx) = self.async_sockets.get(&id) {
-            let _ = tx.send(crate::net::SockCmd::Close);
-        }
+        self.socket_async_close(id);
     }
 }

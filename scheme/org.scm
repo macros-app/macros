@@ -263,7 +263,6 @@
 (define org--tags-capture-re (string-append "(:" org--tag-chars ":)[ \t]*$")) ; capture with colons
 (define org--tag-strip-re (string-append "[ \t]*:" org--tag-chars ":[ \t]*$"))
 (define org--priority-re "\\[#[A-Z]\\]")
-(define org--priority-capture-re "\\[#([A-Z])\\]")
 
 ;; The first whitespace-delimited token of `s` if it is a known TODO keyword.
 ;; A keyword may carry digits, `_` and `-` after its first letter, so custom

@@ -584,12 +584,9 @@ pub fn config_directory() -> PathBuf {
 /// absolute paths.) Built on Steel's native `load`, which evaluates the file in
 /// the current engine so its definitions land in the global scope.
 pub fn include_prelude(dir: &Path) -> String {
-    let escaped = dir
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let quoted = crate::script::steel_quote(&dir.to_string_lossy());
     format!(
-        "(define *config-directory* \"{escaped}\")\n\
+        "(define *config-directory* {quoted})\n\
          (define (include path) (load (string-append *config-directory* \"/\" path)))\n"
     )
 }

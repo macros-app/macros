@@ -35,6 +35,53 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_binary(reg, queue, "set-face-bold", EditorCommand::SetFaceBold);
     register_binary(reg, queue, "set-face-wavy", EditorCommand::SetFaceWavy);
     {
+        // `(theme-set-plot-shared-faces)` — install the theme-invariant viridis
+        // heatmap ramp (`plot-heat-0..7` + `-bg`) and bind the bundled
+        // "Macros Plot" font onto every chart glyph face.
+        let q = queue.clone();
+        reg.register_fn("theme-set-plot-shared-faces", move || {
+            const RAMP: &[(&str, &str)] = &[
+                ("plot-heat-0", "#440154"),
+                ("plot-heat-1", "#46327e"),
+                ("plot-heat-2", "#365c8d"),
+                ("plot-heat-3", "#277f8e"),
+                ("plot-heat-4", "#1fa187"),
+                ("plot-heat-5", "#4ac16d"),
+                ("plot-heat-6", "#a0da39"),
+                ("plot-heat-7", "#fde725"),
+            ];
+            for &(name, color) in RAMP {
+                q.push(EditorCommand::SetFace(name.into(), color.into()));
+                q.push(EditorCommand::SetFaceBackground(
+                    format!("{name}-bg"),
+                    color.into(),
+                ));
+            }
+            for name in [
+                "plot-series-0",
+                "plot-series-1",
+                "plot-series-2",
+                "plot-series-3",
+                "plot-series-4",
+                "plot-series-5",
+                "plot-shade",
+                "plot-heat-0",
+                "plot-heat-1",
+                "plot-heat-2",
+                "plot-heat-3",
+                "plot-heat-4",
+                "plot-heat-5",
+                "plot-heat-6",
+                "plot-heat-7",
+            ] {
+                q.push(EditorCommand::SetFaceFont(
+                    name.into(),
+                    "Macros Plot".into(),
+                ));
+            }
+        });
+    }
+    {
         // `load-theme-impl` accepts a string or a symbol — `(load-theme "x")` and
         // `(load-theme 'x)` both reach here via the core.scm wrapper. Any other
         // value is stringified, so a bad arg echoes "No theme named …" rather than

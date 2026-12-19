@@ -194,22 +194,6 @@
                (if target (lsp-goto target 0 0) (message "Link has no target"))))
             (else (loop (cdr ls)))))))
 
-;; --- worked example: definition via the bridge (for your own commands) ------
-;; This reimplements go-to-definition purely in Scheme. The built-in
-;; `lsp-find-definition` (Rust) is bound by default, but you can rebind M-. to
-;; this — or copy it as a template for custom navigation.
-(define (lsp-definition-scheme)
-  (lsp-request "textDocument/definition" "position" "" 'lsp--definition-go))
-(define (lsp--definition-go json)
-  (let* ((r (string->jsexpr json))
-         (loc (cond ((list? r) (if (null? r) #f (car r))) ((hash? r) r) (else #f))))
-    (if (not loc)
-        (message "No definition found")
-        (let ((uri (or (jget loc 'uri) (jget loc 'targetUri)))
-              (rng (or (jget loc 'range) (jget loc 'targetSelectionRange) (jget loc 'targetRange))))
-          (lsp-goto uri (range-start-line rng)
-                    (lsp-int (jget (jget rng 'start) 'character)))))))
-
 ;; --- semantic tokens --------------------------------------------------------
 ;; Color the buffer from the server's semantic tokens (overlays, face
 ;; "lsp-sem-<type>", e.g. lsp-sem-function). Layers over tree-sitter; opt-in.

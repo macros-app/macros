@@ -916,10 +916,6 @@ pub enum EditorCommand {
     McAddAbove,
     McMarkNext,
     McClear,
-    /// Set the mode-line project register (back-compat sugar for slot "project").
-    SetModelineProject(String),
-    /// Set the mode-line git register (back-compat sugar for slot "git").
-    SetModelineGit(String),
     /// Write/clear a named mode-line register: `(key, value)`, empty value clears.
     SetModeLineSlot(String, String),
     /// Replace the mode-line format with tab-encoded segment tokens (see
@@ -1294,6 +1290,10 @@ impl EditorCommand {
                 | SetSpecialMode(_)
                 | RestoreFileBuffers(_)
                 | SetWindowLayout(_)
+                | AppendToBuffer { .. }
+                | AnvilReplOpen
+                | MakeTerminal { .. }
+                | HexFindFile(_)
         ) || matches!(self, RenderBuffer { quiet: false, .. })
     }
 }

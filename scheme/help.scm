@@ -192,7 +192,7 @@
     (if (member name (option-list))
         (describe-option name)
         (let ((doc (function-doc name)))
-          (render-buffer "*help*" "help-mode"
+          (render-buffer "*Help*" "help-mode"
                          (string-append name "\n\n"
                                         (if (equal? doc "") "(no documentation)" doc))
                          '())))))
@@ -209,7 +209,7 @@
 ;; and how to set it. (`get-option` returns #false for an option left at its
 ;; built-in default.)
 (define (describe-option name)
-  (render-buffer "*help*" "help-mode"
+  (render-buffer "*Help*" "help-mode"
                  (string-append
                   name "\n\n"
                   "Editor option.\n\n"
@@ -289,6 +289,123 @@
                  (join-lines (map help--binding-section (active-keymaps)))
                  '()))
 
+;; --- describe-variable (C-h v) ------------------------------------------------
+(define (help--hook-name? name)
+  (ends-with? name "-hook"))
+
+(define (variable-list)
+  (sort-strings
+   (dedup (append (filter help--variable-name? (function-list))
+                  (option-list)
+                  (filter help--hook-name? (hook-names))))))
+
+(define (help--value-text v)
+  (cond ((string? v) (string-append "\"" v "\""))
+        ((boolean? v) (if v "#t" "#f"))
+        (else (to-string v))))
+
+(define (describe-variable)
+  (helm (list (list "Variables"
+                    (map apropos-pair (variable-list))
+                    (list (list "Describe" 'describe-variable-show))))))
+(define (describe-variable-show name)
+  (cond
+    ((equal? name "") #f)
+    ((member name (option-list)) (describe-option name))
+    ((and (help--hook-name? name)
+          (not (null? (hook-registered-functions name))))
+     (let* ((fns (hook-registered-functions name))
+            (mode (if (ends-with? name "-mode-hook")
+                      (substring name 0 (- (string-length name) 5))
+                      #f)))
+       (render-buffer "*Help*" "help-mode"
+                      (string-append
+                       (if mode
+                           (string-append name " is the hook of mode " mode ".\n\n")
+                           (string-append name " is a hook.\n\n"))
+                       "Registered functions:\n"
+                       (join-lines (map (lambda (f) (string-append "  " f)) fns))
+                       "\n\nAdd with: (add-hook '" name " 'fn)\n"
+                       (if mode
+                           (string-append
+                            "\nThis hook belongs to " mode " — see the mode itself with\n"
+                            "M-x describe-function (" mode "), and its bindings with C-h m.\n")
+                           ""))
+                      '())))
+    ((not (member name (function-list)))
+     (message (string-append "No variable named " name)))
+    (else
+     (let ((doc (function-doc name)))
+       (render-buffer "*Help*" "help-mode"
+                      (string-append
+                       name " is a Scheme global.\n\n"
+                       "Value: " (help--value-text (eval-string name)) "\n\n"
+                       (if (equal? doc "") "(no documentation)" doc) "\n\n"
+                       "Set it from your config or M-: with\n"
+                       "  (set! " name " <value>)")
+                      '())))))
+
+;; --- describe-mode (C-h m) ----------------------------------------------------
+(define *describe-minor-modes* '())   ; ((name . on?-thunk) …)
+(define (register-minor-mode name on?)
+  (set! *describe-minor-modes* (alist-set *describe-minor-modes* name on?)))
+(register-minor-mode "evil-mode" (lambda () (and (evil-enabled?) (not (helix-enabled?)))))
+(register-minor-mode "helix-mode" (lambda () (helix-enabled?)))
+
+(define (enabled-minor-modes)
+  (sort-strings
+   (dedup (append (let ((s (active-minor-modes)))
+                    (if (equal? s "") '() (split-many s " ")))
+                  (map car (filter (lambda (m) ((cdr m))) *describe-minor-modes*))))))
+
+(define (help--keymap-rows km)
+  (let ((rows (help--binding-rows km)))
+    (if (null? rows)
+        "  (no bindings of its own)"
+        (join-lines (map (lambda (l) (string-append "  " l)) rows)))))
+
+(define (help--mode-key-sections major)
+  (let* ((modal (current-modal-keymap))
+         (modes (filter (lambda (km)
+                          (not (or (string-contains? km ":")
+                                   (equal? km "fundamental")
+                                   (equal? km modal))))
+                        (active-keymaps))))
+    (foldr (lambda (km acc)
+             (if (or (equal? km major)
+                     (not (null? (keys-with-prefix km ""))))
+                 (append (list (string-append "Key bindings (" km "):")
+                               (help--keymap-rows km)
+                               "")
+                         acc)
+                 acc))
+           '()
+           (if (member major modes) modes (cons major modes)))))
+
+(define (describe-mode-text)
+  (let* ((major (major-mode))
+         (major (if (equal? major "") "fundamental" major))
+         (lang (buffer-language))
+         (doc (function-doc (string-append major "-mode")))
+         (minors (enabled-minor-modes))
+         (modal (current-modal-keymap)))
+    (join-lines
+     (append
+      (list (string-append "Major mode: " major (if (equal? lang "") "" (string-append "  (language: " lang ")")))
+            "")
+      (if (equal? doc "") '() (list doc ""))
+      (help--mode-key-sections major)
+      (list "Enabled minor modes:"
+            (if (null? minors) "  (none)" (join-lines (map (lambda (m) (string-append "  " m)) minors)))
+            "")
+      (if modal
+          (list (string-append "Modal key bindings (" modal "):") (help--keymap-rows modal) "")
+          '())
+      (list "Global bindings: C-h B (describe-bindings).")))))
+
+(define (describe-mode)
+  (render-buffer "*Help*" "help-mode" (describe-mode-text) '()))
+
 (define-key "help-mode" "q" 'kill-buffer)
 (define-key "help-mode" "n" 'next-line)
 (define-key "help-mode" "p" 'previous-line)
@@ -296,6 +413,8 @@
 ;; C-h help prefix.
 (define-key "fundamental" "ctrl-h k" 'describe-key)
 (define-key "fundamental" "ctrl-h f" 'describe-function)
+(define-key "fundamental" "ctrl-h v" 'describe-variable)
+(define-key "fundamental" "ctrl-h m" 'describe-mode)
 (define-key "fundamental" "ctrl-h a" 'apropos)
 ;; `C-h B`, NOT `C-h b` — which-key.scm binds that (and loads later, so this was
 ;; dead). `C-h b` stays the which-key browser; `C-h B` is the plain dump.
@@ -306,6 +425,8 @@
 
 (register-command 'describe-key)
 (register-command 'describe-function)
+(register-command 'describe-variable)
+(register-command 'describe-mode)
 (register-command 'apropos)
 (register-command 'helm-apropos)
 (register-command 'describe-bindings)

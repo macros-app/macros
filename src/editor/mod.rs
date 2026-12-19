@@ -368,6 +368,17 @@ impl Document {
     ///
     /// A CSV grid holding formulas or formatting can't be written — CSV
     /// stores neither — so it's an error naming the fix (save it as `.xlsx`).
+    /// Mark this document cleanly saved after writing its bytes to disk.
+    pub(super) fn mark_saved(&mut self) {
+        if let Some(g) = self.grid.as_deref_mut() {
+            g.saved_externally();
+        }
+        if let Some(h) = self.hex.as_deref_mut() {
+            h.saved();
+        }
+        self.modified = false;
+    }
+
     fn save_bytes(&self) -> std::io::Result<Vec<u8>> {
         if let Some(h) = &self.hex {
             return Ok(h.data.bytes().to_vec());
@@ -3593,16 +3604,8 @@ impl Editor {
         // must not indent that line, so anchor on the last byte inside it.
         let last_byte = region.end.saturating_sub(1).max(region.start);
         let last = self.active.buffer.line_index_at_byte(last_byte);
-        let pad = " ".repeat(step);
         self.begin_undo_group();
-        // Bottom-up, so an earlier line's insertion can't shift the offsets of
-        // the lines still to come.
-        for line in (first..=last).rev() {
-            let lr = self.active.buffer.line_range(line);
-            if lr.end > lr.start {
-                self.edit(lr.start..lr.start, &pad);
-            }
-        }
+        self.shift_line_range(first, last, 1, step);
         self.end_undo_group();
         self.active.selected_range =
             self.active.buffer.line_range(first).start..self.active.buffer.line_range(last).end;
@@ -4207,14 +4210,18 @@ impl Editor {
     }
 
     /// Whether the active buffer has a ready, opened LSP server (for the Scheme
-    /// `(lsp-server-ready?)` guard).
-    fn active_lsp_ready(&self) -> bool {
-        let (Some(language), Some(uri)) = (self.active_language(), self.active_uri()) else {
-            return false;
-        };
+    /// The ready language server currently tracking the active buffer, if any.
+    fn active_lsp_server(&self) -> Option<&LspServer> {
+        let language = self.active_language()?;
+        let uri = self.active_uri();
         self.servers
             .get(&language)
-            .is_some_and(|s| s.ready && s.open.contains(&uri))
+            .filter(|s| s.ready && s.open.contains(&uri))
+    }
+
+    /// `(lsp-server-ready?)` guard).
+    pub(super) fn active_lsp_ready(&self) -> bool {
+        self.active_lsp_server().is_some()
     }
 
     /// Names of the LSP servers that are running and ready, for the mode-line
@@ -4660,8 +4667,8 @@ impl Editor {
             .is_some_and(crate::remote::is_remote)
     }
 
-    fn active_uri(&self) -> Option<String> {
-        Some(document_uri(&self.active))
+    fn active_uri(&self) -> String {
+        document_uri(&self.active)
     }
 
     /// The LSP language id for the active buffer: the Scheme-configured mapping
@@ -4901,9 +4908,7 @@ impl Editor {
 
     /// Diagnostics for the active buffer, mapped to byte offsets.
     pub fn active_diagnostics(&self) -> Vec<Diagnostic> {
-        let Some(uri) = self.active_uri() else {
-            return Vec::new();
-        };
+        let uri = self.active_uri();
         let Some(raw) = self.diagnostics.get(&uri) else {
             return Vec::new();
         };
@@ -4929,9 +4934,7 @@ impl Editor {
 
     /// `E:n W:n` summary for the mode line, or `None` if clean.
     pub fn diagnostic_summary(&self) -> Option<String> {
-        let raw = self
-            .active_uri()
-            .and_then(|uri| self.diagnostics.get(&uri))?;
+        let raw = self.diagnostics.get(&self.active_uri())?;
         if raw.is_empty() {
             return None;
         }
@@ -5012,7 +5015,7 @@ impl Editor {
         // the pending text first, or it completes against the line as it was
         // before the last keystrokes (wrong prefix, wrong scope).
         self.flush_lsp_fullsync();
-        let (Some(language), Some(uri)) = (self.active_language(), self.active_uri()) else {
+        let Some(language) = self.active_language() else {
             // Same contract as the !sent path below: drop the auto flag (or it
             // jams auto-completion for the session) and only echo for explicit
             // requests.
@@ -5021,6 +5024,7 @@ impl Editor {
             }
             return;
         };
+        let uri = self.active_uri();
         let point = self.point();
         let (line, character) = self.active.buffer.byte_to_position(point);
         // The range becomes the popup anchor AND the live filter prefix, so it
@@ -5450,17 +5454,7 @@ impl Editor {
     // --- Key handling -----------------------------------------------------
 }
 
-/// The byte offset in `s` of UTF-16 offset `u16` (clamped to `s`'s end).
-fn utf16_to_byte_in(s: &str, u16: usize) -> usize {
-    let mut units = 0;
-    for (i, c) in s.char_indices() {
-        if units >= u16 {
-            return i;
-        }
-        units += c.len_utf16();
-    }
-    s.len()
-}
+use crate::buffer::utf16_to_byte_in;
 
 /// The grapheme boundary immediately before `cursor` in `s`.
 fn prev_grapheme(s: &str, cursor: usize) -> usize {

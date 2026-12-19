@@ -43,9 +43,10 @@
           (join-lines
             (cons (string-append "Bindings under \"" prefix "\" (" mode "):")
                   (cons "" lines))))
-      (list (list 0 "tabulated-header")))
-    (set-option "line-numbers:which-key-mode" "false")
-    (define-key "which-key-mode" "q" 'kill-buffer)))
+      (list (list 0 "tabulated-header")))))
+
+(set-option "line-numbers:which-key-mode" "false")
+(define-key "which-key-mode" "q" 'kill-buffer)
 
 ;; M-x which-key : prompt for a prefix, then list its bindings.
 (define (which-key)

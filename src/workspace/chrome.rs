@@ -40,7 +40,7 @@ pub(super) fn caption_buttons(window: &Window, fg: gpui::Hsla) -> impl IntoEleme
             .child(glyph)
     };
     let hover = fg.opacity(0.12);
-    let close_red: gpui::Hsla = crate::color_compat::rgb(0xc42b1c);
+    let close_red: gpui::Hsla = crate::theme::rgb(0xc42b1c);
     div()
         .occlude()
         .absolute()
@@ -134,7 +134,7 @@ pub(super) fn linux_caption_buttons(
         button(
             "caption-close",
             "icons/x.svg",
-            crate::color_compat::rgb(0xc42b1c),
+            crate::theme::rgb(0xc42b1c),
             gpui::white(),
         )
         .on_click(cx.listener(|this, _, window, cx| {

@@ -203,7 +203,20 @@
       (set! *fill-column* n)
       (message (string-append "Fill column set to " (number->string n))))))
 
+;; M-; — toggle a line comment on the current line (at its indentation). A
+;; blank line gets a fresh comment leader.
+(define (comment-dwim)
+  (let* ((b (line-bounds))
+         (s (car b))
+         (e (cadr b))
+         (line (buffer-substring s e)))
+    (if (equal? (string-trim line) "")
+        (let ((cs (comment-string)))
+          (replace-region s e (string-append line cs (comment-closer cs))))
+        (comment-lines s e))))
+
 ;; --- keymap + M-x registration ----------------------------------------------
+(define-key "fundamental" "alt-;" 'comment-dwim)
 (define-key "fundamental" "alt-g g" 'goto-line-cmd)
 (define-key "fundamental" "alt-^" 'join-line)
 (define-key "fundamental" "alt-z" 'zap-to-char)
@@ -220,6 +233,7 @@
 (define-key "fundamental" "alt-space" 'just-one-space)
 (define-key "fundamental" "ctrl-x ctrl-o" 'delete-blank-lines)
 
+(register-command 'comment-dwim)
 (register-command 'sort-lines)
 (register-command 'upcase-region)
 (register-command 'downcase-region)

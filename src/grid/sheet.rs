@@ -148,7 +148,6 @@ impl RowMeta {
 /// One sheet (tab) of a workbook. A CSV workbook has exactly one.
 #[derive(Clone)]
 pub struct Sheet {
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
     pub name: String,
     /// The text the Span cells point into: the file as loaded, BOM stripped
     /// and transcoded to UTF-8. Never modified (edits are interned), so a
@@ -259,15 +258,6 @@ impl<'a> RowView<'a> {
     pub fn cell(&self, col: usize) -> &'a str {
         self.cell_ref(col)
             .map_or("", |c| c.get(&self.sheet.source, self.pool))
-    }
-
-    /// Whether every cell in the row is empty.
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
-    pub fn is_empty(&self) -> bool {
-        self.sheet
-            .columns
-            .iter()
-            .all(|c| c[self.ci][self.off].is_empty())
     }
 }
 

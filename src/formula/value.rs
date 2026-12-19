@@ -336,9 +336,19 @@ pub fn parse_typed_number(s: &str, current_year: Option<i64>, date1904: bool) ->
 /// (dividing by 100). No thousands separators, no surrounding spaces, and no
 /// `inf`/`nan` (which `f64::from_str` would otherwise accept).
 pub fn parse_number(s: &str) -> Option<f64> {
-    let (body, percent) = match s.strip_suffix('%') {
-        Some(b) => (b, true),
-        None => (s, false),
+    parse_finite_number(s, true)
+}
+
+/// Strict finite number parser: `[+-]digits[.digits][(e|E)[+-]digits]` with
+/// optional trailing `%` when `allow_percent` is true. Rejects `inf`/`NaN`.
+pub(crate) fn parse_finite_number(s: &str, allow_percent: bool) -> Option<f64> {
+    let (body, percent) = if allow_percent {
+        match s.strip_suffix('%') {
+            Some(b) => (b, true),
+            None => (s, false),
+        }
+    } else {
+        (s, false)
     };
     let bytes = body.as_bytes();
     let mut i = 0;

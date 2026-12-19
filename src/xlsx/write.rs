@@ -73,7 +73,7 @@ const NS_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/rela
 
 /// A complete `.xlsx` file holding one sheet named `sheet_name` (sanitized
 /// to what Excel accepts) with `cells`.
-#[allow(dead_code)] // the one-sheet shorthand, used by tests
+#[cfg(test)]
 pub fn write<'a>(
     sheet_name: &str,
     cells: impl IntoIterator<Item = WriteCell<'a>>,
@@ -85,6 +85,7 @@ pub fn write<'a>(
 /// A complete `.xlsx` file holding `sheets` in tab order, each a name
 /// (sanitized to what Excel accepts; keeping them distinct is the caller's
 /// job) and its cells. The cell formats of every sheet share one stylesheet.
+#[cfg(test)]
 pub fn write_book<'a, I>(sheets: Vec<(&str, I)>, date1904: bool) -> Vec<u8>
 where
     I: IntoIterator<Item = WriteCell<'a>>,

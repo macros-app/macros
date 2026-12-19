@@ -871,15 +871,7 @@ mod macos {
     /// against our real uid/gid, so a root-owned bundle with the owner-write
     /// bit set no longer looks writable to a regular user.
     fn writable_by_me(path: &Path) -> bool {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let can_write = |p: &Path| {
-            CString::new(p.as_os_str().as_bytes())
-                // SAFETY: a valid NUL-terminated path; `access` only reads it.
-                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
-        };
-        path.parent().is_some_and(can_write) && can_write(path)
+        path.parent().is_some_and(crate::save::writable) && crate::save::writable(path)
     }
 
     /// True if the filesystem holding `path` is mounted read-only. Mode bits on

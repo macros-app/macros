@@ -18,6 +18,7 @@ Usage:               python3 scripts/gen-plot-font.py
 
 import math
 import pathlib
+import shutil
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
@@ -28,7 +29,9 @@ ASCENT = 1025
 DESCENT = -275
 HEIGHT = ASCENT - DESCENT  # 1300: the whole cell, top to bottom
 
-OUT = pathlib.Path(__file__).resolve().parent.parent / "assets/fonts/MacrosPlot-Regular.ttf"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "assets/fonts/MacrosPlot-Regular.ttf"
+WEB_OUT = ROOT / "web/app/_spectrum/MacrosPlot-Regular.ttf"
 
 
 def rect(pen, x0, y0, x1, y1):
@@ -148,4 +151,6 @@ fb.setupOS2(
 )
 fb.setupPost(isFixedPitch=1)
 fb.save(str(OUT))
+if WEB_OUT.parent.exists():
+    shutil.copyfile(OUT, WEB_OUT)
 print(f"wrote {OUT} ({len(cmap)} chars)")

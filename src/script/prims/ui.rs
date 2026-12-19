@@ -5,18 +5,12 @@ use super::*;
 pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     let EngineShared { queue, .. } = ctx;
     reg.section(Section::Ui);
-    register_unary(
-        reg,
-        queue,
-        "set-modeline-project",
-        EditorCommand::SetModelineProject,
-    );
-    register_unary(
-        reg,
-        queue,
-        "set-modeline-git",
-        EditorCommand::SetModelineGit,
-    );
+    register_unary(reg, queue, "set-modeline-project", |name| {
+        EditorCommand::SetModeLineSlot("project".into(), name)
+    });
+    register_unary(reg, queue, "set-modeline-git", |branch| {
+        EditorCommand::SetModeLineSlot("git".into(), branch)
+    });
     // `(set-mode-line-slot key value)` → write/clear a named mode-line register
     // (empty value clears). The general form behind project/git indicators.
     register_binary(

@@ -765,6 +765,22 @@ impl GridDoc {
     }
 
     /// Record the data and the formatting as saved.
+    /// Apply loaded per-cell formats and explicit row heights, then snapshot
+    /// `save.formats` so unmodified saves know the baseline.
+    pub(super) fn apply_cell_layout(
+        &mut self,
+        formats: impl IntoIterator<Item = ((usize, usize), crate::grid::cellfmt::CellFmt)>,
+        rows: impl IntoIterator<Item = (usize, f64)>,
+    ) {
+        for ((r, c), f) in formats {
+            self.formats.set(r, c, f);
+        }
+        for (r, h) in rows {
+            self.view.rows.set(r, h);
+        }
+        self.save.formats = self.formats.clone();
+    }
+
     pub fn mark_saved(&mut self) {
         self.wb.mark_saved();
         self.save.formats = self.formats.clone();
@@ -2209,13 +2225,7 @@ impl Editor {
         grid.xlsx.other_sheets = other_sheets;
         grid.xlsx.text = xlsx_text;
         grid.xlsx.book = book;
-        for ((r, c), f) in xlsx_formats {
-            grid.formats.set(r, c, f);
-        }
-        for (r, h) in xlsx_rows {
-            grid.view.rows.set(r, h);
-        }
-        grid.save.formats = grid.formats.clone();
+        grid.apply_cell_layout(xlsx_formats, xlsx_rows);
         if grid.is_xlsx() {
             grid.rebuild_formulas();
         }
@@ -4002,13 +4012,7 @@ impl Editor {
         }
         g.replaced_workbook(&opts);
         // After `replaced_workbook`, which drops the old formatting.
-        for ((r, c), f) in formats {
-            g.formats.set(r, c, f);
-        }
-        for (r, h) in rows {
-            g.view.rows.set(r, h);
-        }
-        g.save.formats = g.formats.clone();
+        g.apply_cell_layout(formats, rows);
         g.apply_filters();
         doc.modified = false;
         if let Some((cancel, progress)) = background {

@@ -308,11 +308,7 @@ impl Editor {
             // "Already open" by canonical identity, as `find_file` decides it —
             // a symlinked / relative spelling must not open a second buffer.
             let identity = super::buffers::file_identity(&path);
-            let visits = |d: &Document| {
-                d.path
-                    .as_deref()
-                    .is_some_and(|p| super::buffers::file_identity(p) == identity)
-            };
+            let visits = |d: &Document| super::buffers::visits_identity(d, &identity);
             if visits(&self.active) {
                 if let Some(h) = self.active.hex.as_deref_mut() {
                     let len = h.data.len();

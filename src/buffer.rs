@@ -3,6 +3,37 @@ use std::ops::Range;
 use ropey::Rope;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Byte offset of a 0-based `(line, utf16_col)` LSP position in `rope`.
+/// Clamps past the last line to buffer end, and past a line's end to its
+/// terminating `\n` (or buffer end on the last line).
+pub fn rope_utf16_to_byte(rope: &Rope, line: usize, utf16_col: usize) -> usize {
+    if line >= rope.len_lines() {
+        return rope.len_bytes();
+    }
+    let mut byte = rope.line_to_byte(line);
+    let mut col = 0usize;
+    for c in rope.line(line).chars() {
+        if col >= utf16_col || c == '\n' {
+            return byte;
+        }
+        col += c.len_utf16();
+        byte += c.len_utf8();
+    }
+    byte
+}
+
+/// Convert a UTF-16 code-unit offset inside `s` to a byte offset.
+pub fn utf16_to_byte_in(s: &str, utf16_col: usize) -> usize {
+    let mut col = 0usize;
+    for (byte, c) in s.char_indices() {
+        if col >= utf16_col {
+            return byte;
+        }
+        col += c.len_utf16();
+    }
+    s.len()
+}
+
 /// A "word" character for word-motion purposes: alphanumerics plus underscore.
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -90,11 +121,6 @@ impl Buffer {
     /// Total length in bytes.
     pub fn len(&self) -> usize {
         self.rope.len_bytes()
-    }
-
-    #[allow(dead_code)] // part of the buffer API.
-    pub fn is_empty(&self) -> bool {
-        self.rope.len_bytes() == 0
     }
 
     /// Number of lines (line breaks + 1; a trailing `\n` yields a final empty
@@ -245,7 +271,6 @@ impl Buffer {
     }
 
     /// The entire buffer as an owned string.
-    #[allow(dead_code)] // handy for debugging / future serialization.
     pub fn full_text(&self) -> String {
         self.rope.to_string()
     }

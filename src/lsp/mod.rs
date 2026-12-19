@@ -1476,7 +1476,7 @@ pub fn uri_to_path(uri: &str) -> String {
     let Some(rest) = uri.strip_prefix("file://") else {
         return uri.to_string();
     };
-    let path = percent_decode(rest);
+    let path = crate::util::percent_decode_lossy(rest);
     // Windows drive form: `file:///C:/…` → `C:/…`.
     #[cfg(windows)]
     if let Some(drive) = path.strip_prefix('/') {
@@ -1488,37 +1488,6 @@ pub fn uri_to_path(uri: &str) -> String {
         }
     }
     path
-}
-
-/// Percent-decode `%XX` escapes in `s`; malformed escapes pass through
-/// literally. Decoded bytes are reassembled as (lossy) UTF-8.
-fn percent_decode(s: &str) -> String {
-    fn hex(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let (Some(hi), Some(lo)) = (
-                bytes.get(i + 1).copied().and_then(hex),
-                bytes.get(i + 2).copied().and_then(hex),
-            )
-        {
-            out.push(hi << 4 | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Drop for LspClient {

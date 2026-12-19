@@ -1171,6 +1171,30 @@ impl EngineCtx<'_> {
         sheet.is_none_or(|s| s.eq_ignore_ascii_case(self.src.sheet_name()))
     }
 
+    /// Read a formula slot: evaluate `on_clean` if Clean, record a cycle if
+    /// Evaluating, or enqueue `fid` as pending if Dirty/Waiting.
+    fn read_slot<T>(
+        &self,
+        fid: Fid,
+        missing: ErrorKind,
+        on_clean: impl FnOnce(&Slot) -> Result<T, ErrorKind>,
+    ) -> Result<T, ErrorKind> {
+        let Some(slot) = self.engine.slot(fid) else {
+            return Err(missing);
+        };
+        match slot.state {
+            State::Clean => on_clean(slot),
+            State::Evaluating => {
+                self.circular.set(true);
+                Err(ErrorKind::Circ)
+            }
+            State::Dirty | State::Waiting => {
+                self.pending.borrow_mut().push(fid);
+                Err(ErrorKind::Calc)
+            }
+        }
+    }
+
     /// A cell's value; a formula cell gives its result if computed, and an
     /// empty cell what's spilled into it.
     fn value_of(&self, row: usize, col: usize, text: &str) -> Value {
@@ -1186,40 +1210,21 @@ impl EngineCtx<'_> {
         let Some(&fid) = self.engine.by_pos.get(&(row, col)) else {
             return Value::Error(ErrorKind::Calc);
         };
-        let Some(slot) = self.engine.slot(fid) else {
-            return Value::Error(ErrorKind::Calc);
-        };
-        match slot.state {
-            State::Clean => slot.result.clone(),
-            State::Evaluating => {
-                self.circular.set(true);
-                Value::Error(ErrorKind::Circ)
-            }
-            State::Dirty | State::Waiting => {
-                self.pending.borrow_mut().push(fid);
-                Value::Error(ErrorKind::Calc)
-            }
-        }
+        self.read_slot(fid, ErrorKind::Calc, |slot| Ok(slot.result.clone()))
+            .unwrap_or_else(Value::Error)
     }
 
     /// The value formula `fid` spills into `(row, col)`, once computed.
     fn spilled(&self, fid: Fid, row: usize, col: usize) -> Value {
-        let Some(slot) = self.engine.slot(fid) else {
+        if self.engine.slot(fid).is_none() {
             return Value::Empty;
-        };
-        match slot.state {
-            State::Clean => slot.spill.as_ref().map_or(Value::Empty, |sp| {
-                sp.values[sp.index(slot.pos, row, col)].clone()
-            }),
-            State::Evaluating => {
-                self.circular.set(true);
-                Value::Error(ErrorKind::Circ)
-            }
-            State::Dirty | State::Waiting => {
-                self.pending.borrow_mut().push(fid);
-                Value::Error(ErrorKind::Calc)
-            }
         }
+        self.read_slot(fid, ErrorKind::Calc, |slot| {
+            Ok(slot.spill.as_ref().map_or(Value::Empty, |sp| {
+                sp.values[sp.index(slot.pos, row, col)].clone()
+            }))
+        })
+        .unwrap_or_else(Value::Error)
     }
 
     /// The spills covering any of `range`'s cells: `(fid, rect)`.
@@ -1306,53 +1311,16 @@ impl Ctx for EngineCtx<'_> {
         }
         let (rows, _) = self.src.extent();
         let spills = self.spills_in(range);
-        if !spills.is_empty() {
-            // Spilled cells have no text: read the stored ones, then lay
-            // the spilled values over the empty cells they cover.
-            let bottom = spills.iter().map(|s| s.1.2 + 1).max().unwrap_or(0);
-            let row_end = range
-                .r1
-                .saturating_add(1)
-                .min(rows.max(bottom))
-                .max(range.r0);
-            let width = range.cols();
-            let height = row_end - range.r0;
-            if crate::formula::func::dense_cells(width, height).is_ok() {
-                let mut grid = vec![Value::Empty; width * height];
-                for (i, col) in (range.c0..=range.c1).enumerate() {
-                    self.src
-                        .for_each_in_column(col, range.r0..row_end, &mut |row, text| {
-                            grid[(row - range.r0) * width + i] = self.value_of(row, col, text);
-                        });
-                }
-                for &(fid, (r0, c0, r1, c1)) in &spills {
-                    let at = (r0, c0);
-                    for r in r0.max(range.r0)..=r1.min(row_end - 1) {
-                        for c in c0.max(range.c0)..=c1.min(range.c1) {
-                            if (r, c) != at && self.src.text(r, c).is_empty() {
-                                grid[(r - range.r0) * width + (c - range.c0)] =
-                                    self.spilled(fid, r, c);
-                            }
-                        }
-                    }
-                }
-                for (k, v) in grid.into_iter().enumerate() {
-                    f(range.r0 + k / width, range.c0 + k % width, v);
-                }
-                if range.r1 != usize::MAX {
-                    for row in row_end..range.r1 + 1 {
-                        for col in range.c0..=range.c1 {
-                            f(row, col, Value::Empty);
-                        }
-                    }
-                }
-                return;
-            }
-        }
-        // Stored rows end at the data; anything past it in the range is empty.
-        let row_end = range.r1.saturating_add(1).min(rows).max(range.r0);
+        let bottom = spills.iter().map(|s| s.1.2 + 1).max().unwrap_or(0);
+        // Stored (and spilled) rows end at the data; anything past it in the
+        // range is empty and never allocated.
+        let row_end = range
+            .r1
+            .saturating_add(1)
+            .min(rows.max(bottom))
+            .max(range.r0);
         let tail = (range.r1 != usize::MAX).then(|| row_end..range.r1 + 1);
-        if range.c0 == range.c1 {
+        if range.c0 == range.c1 && spills.is_empty() {
             let col = range.c0;
             self.src
                 .for_each_in_column(col, range.r0..row_end, &mut |row, text| {
@@ -1363,20 +1331,38 @@ impl Ctx for EngineCtx<'_> {
             }
             return;
         }
-        // Several columns: gather each over the stored rows only, then emit
-        // row-major (the tail past the data is all empty — never allocated,
-        // so `A1:Z99999999` costs its data, not 2.6e9 cells).
+        // Gather stored rows column-by-column into a row-major grid, overlay
+        // any spills onto empty cells, then emit row-major plus any empty tail.
         let width = range.cols();
         let height = row_end - range.r0;
-        let mut grid = vec![Value::Empty; width.saturating_mul(height)];
-        for (i, col) in (range.c0..=range.c1).enumerate() {
-            self.src
-                .for_each_in_column(col, range.r0..row_end, &mut |row, text| {
-                    grid[(row - range.r0) * width + i] = self.value_of(row, col, text);
-                });
-        }
-        for (k, v) in grid.into_iter().enumerate() {
-            f(range.r0 + k / width, range.c0 + k % width, v);
+        if crate::formula::func::dense_cells(width, height).is_ok() {
+            let mut grid = vec![Value::Empty; width * height];
+            for (i, col) in (range.c0..=range.c1).enumerate() {
+                self.src
+                    .for_each_in_column(col, range.r0..row_end, &mut |row, text| {
+                        grid[(row - range.r0) * width + i] = self.value_of(row, col, text);
+                    });
+            }
+            for &(fid, (r0, c0, r1, c1)) in &spills {
+                let at = (r0, c0);
+                for r in r0.max(range.r0)..=r1.min(row_end - 1) {
+                    for c in c0.max(range.c0)..=c1.min(range.c1) {
+                        if (r, c) != at && self.src.text(r, c).is_empty() {
+                            grid[(r - range.r0) * width + (c - range.c0)] = self.spilled(fid, r, c);
+                        }
+                    }
+                }
+            }
+            for (k, v) in grid.into_iter().enumerate() {
+                f(range.r0 + k / width, range.c0 + k % width, v);
+            }
+        } else {
+            for row in range.r0..row_end {
+                for col in range.c0..=range.c1 {
+                    let text = self.src.text(row, col);
+                    f(row, col, self.value_of(row, col, text));
+                }
+            }
         }
         for row in tail.into_iter().flatten() {
             for col in range.c0..=range.c1 {
@@ -1421,22 +1407,13 @@ impl Ctx for EngineCtx<'_> {
             return Err(ErrorKind::Ref);
         }
         let fid = *self.engine.by_pos.get(&(row, col)).ok_or(ErrorKind::Calc)?;
-        let slot = self.engine.slot(fid).ok_or(ErrorKind::Calc)?;
-        let (r1, c1) = match slot.state {
-            State::Clean => match (&slot.spill, &slot.result) {
-                (Some(sp), _) => (row + sp.rows - 1, col + sp.cols - 1),
-                (None, Value::Error(e)) => return Err(*e),
-                (None, _) => (row, col),
-            },
-            State::Evaluating => {
-                self.circular.set(true);
-                return Err(ErrorKind::Circ);
+        let (r1, c1) = self.read_slot(fid, ErrorKind::Calc, |slot| {
+            match (&slot.spill, &slot.result) {
+                (Some(sp), _) => Ok((row + sp.rows - 1, col + sp.cols - 1)),
+                (None, Value::Error(e)) => Err(*e),
+                (None, _) => Ok((row, col)),
             }
-            State::Dirty | State::Waiting => {
-                self.pending.borrow_mut().push(fid);
-                return Err(ErrorKind::Calc);
-            }
-        };
+        })?;
         Ok(RangeRef {
             sheet: None,
             r0: row,

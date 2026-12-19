@@ -656,9 +656,8 @@ impl SteelServer {
         path: Option<&Path>,
         err: &steel::rerrs::SteelErr,
     ) -> Value {
-        // SteelErr's Display is "Error: Kind: message"; drop the "Error: " prefix.
-        let message = err.to_string();
-        let message = message.strip_prefix("Error: ").unwrap_or(&message);
+        let message = crate::script::steel_error_string(err);
+        let message = message.as_str();
         let buf = crate::buffer::Buffer::new(text);
         let elsewhere = err.span().and_then(|span| {
             let other = self.engine.get_path_for_source_id(&span.source_id?)?;

@@ -16,11 +16,6 @@
 
 (define-key "fundamental" "ctrl-?" 'redo)
 
-;; C-r is vim's redo. (evil.scm binds this too — same command, so the duplicate
-;; is harmless; it lives here as well so undo-tree is self-contained.) Helix
-;; redoes with `U`, bound in helix.scm.
-(define-key "evil-normal" "ctrl-r" 'redo)
-
 ;; --- vundo: draw the branch structure --------------------------------------
 (define (vundo) (undo-tree-dump "vundo--render"))
 
@@ -48,10 +43,11 @@
                        "(empty history)"
                        (join-lines (cons "Undo tree (C-/ undo, C-? redo in the buffer):"
                                          (cons "" lines))))
-                   '())
-    (set-option "line-numbers:vundo-mode" "false")
-    (define-key "vundo-mode" "q" 'kill-buffer)
-    (define-key "vundo-mode" "g" 'vundo)))
+                   '())))
+
+(set-option "line-numbers:vundo-mode" "false")
+(define-key "vundo-mode" "q" 'kill-buffer)
+(define-key "vundo-mode" "g" 'vundo)
 
 (register-command 'redo)
 (register-command 'vundo)

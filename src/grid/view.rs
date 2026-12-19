@@ -81,6 +81,13 @@ pub struct Only {
     pub end: usize,
 }
 
+impl Only {
+    /// Whether index `i` is visible under this filter.
+    pub fn contains(&self, i: usize) -> bool {
+        i >= self.end || self.shown.binary_search(&i).is_ok()
+    }
+}
+
 impl Axis {
     pub fn new(default: f64) -> Self {
         Self {
@@ -1112,9 +1119,7 @@ impl GridView {
     }
 }
 
-// Column letters and A1 names, shared with the .xlsx code (which keeps them,
-// being a self-contained module).
-pub use crate::xlsx::{cell_name, col_name, parse_col_name};
+pub use crate::a1::{cell_name, col_name, parse_col_name};
 
 /// Parse `C7` / `c7` / `$C$7` into `(row, col)`. Unlike [`crate::xlsx::parse_ref`]
 /// this is not capped at Excel's limits: a CSV grid can hold far more than

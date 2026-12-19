@@ -233,16 +233,6 @@ impl Editor {
         }
     }
 
-    /// Whether a language server is ready and tracking the active buffer.
-    pub(super) fn has_ready_lsp(&self) -> bool {
-        let (Some(language), Some(uri)) = (self.active_language(), self.active_uri()) else {
-            return false;
-        };
-        self.servers
-            .get(&language)
-            .is_some_and(|s| s.ready && s.open.contains(&uri))
-    }
-
     /// Whether `c` is a completion trigger character (e.g. `.` for member access)
     /// for the active buffer — either advertised by its ready language server or
     /// configured via `completion-trigger-chars` (`extra`, resolved by the caller
@@ -250,17 +240,12 @@ impl Editor {
     /// `Module.member` case. The `extra` fallback covers servers that under-
     /// advertise (ocamllsp lists no trigger characters, so `.` never fires without it).
     pub(super) fn lsp_trigger_char(&self, c: char, extra: &str) -> bool {
-        let (Some(language), Some(uri)) = (self.active_language(), self.active_uri()) else {
-            return false;
-        };
-        self.servers.get(&language).is_some_and(|s| {
-            s.ready
-                && s.open.contains(&uri)
-                && (extra.contains(c)
-                    || s.caps
-                        .completion_triggers
-                        .iter()
-                        .any(|t| t.starts_with(c) && t.chars().count() == 1))
+        self.active_lsp_server().is_some_and(|s| {
+            extra.contains(c)
+                || s.caps
+                    .completion_triggers
+                    .iter()
+                    .any(|t| t.starts_with(c) && t.chars().count() == 1)
         })
     }
 
@@ -298,7 +283,7 @@ impl Editor {
         // buffers). CAPFs run on the engine thread, so even a buffer-scanning CAPF
         // never blocks the UI. Without either source there's nothing to complete.
         let can_capf = capf_enabled && !self.capf_functions.is_empty();
-        if !self.has_ready_lsp() && !can_capf {
+        if !self.active_lsp_ready() && !can_capf {
             return;
         }
         self.completion_auto_pending = true;

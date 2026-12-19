@@ -11,9 +11,6 @@
 ;; sources that offer more than one action.
 (define-key "helm" "alt-a" 'helm-actions)
 
-;; Make M-x go through Helm (built-in source over all commands).
-(define-key "fundamental" "alt-x" 'helm-M-x)
-
 ;; Candidate annotations (marginalia): a candidate may be a bare string, or a
 ;; `(candidate annotation)` pair. The annotation renders dimmed and right-aligned
 ;; in the Helm panel; only the candidate string is matched on and passed to the

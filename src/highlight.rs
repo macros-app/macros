@@ -101,11 +101,6 @@ impl Face {
     }
 }
 
-/// The theme face name for a highlight face.
-pub fn face_name(face: Face) -> &'static str {
-    face.name()
-}
-
 /// Everything bundled for one language, in one place: the grammar, its
 /// highlight query, its optional indent query, the file extensions that map to
 /// it, and the fenced-code-block tags that inject it. All the per-language
@@ -663,10 +658,7 @@ impl Highlighter {
 
     /// Build a Scheme highlighter, or `None` if the grammar/query won't load.
     pub fn scheme() -> Option<Self> {
-        Self::new(
-            tree_sitter_scheme::LANGUAGE,
-            include_str!("../grammars/queries/scheme.scm"),
-        )
+        Self::for_language("scheme")
     }
 
     /// A highlighter for a language id, or `None` when nothing provides it.
@@ -1612,7 +1604,10 @@ mod tests {
     use super::*;
 
     fn faces(spans: &[HlSpan]) -> Vec<&str> {
-        spans.iter().filter_map(|s| s.face.map(face_name)).collect()
+        spans
+            .iter()
+            .filter_map(|s| s.face.map(Face::name))
+            .collect()
     }
 
     /// Every bundled grammar's parser AND highlight query must load — a query
@@ -1638,7 +1633,7 @@ mod tests {
         h.spans_in(rope, 0..src.len())
             .iter()
             .find(|s| s.range.contains(&at))
-            .and_then(|s| s.face.map(face_name))
+            .and_then(|s| s.face.map(Face::name))
     }
 
     /// TypeScript uses a vendored combined query: the crate's stock
@@ -2986,27 +2981,27 @@ end"#,
     #[test]
     fn markup_captures_alias_to_faces() {
         assert_eq!(
-            face_for_capture("markup.heading.1").map(face_name),
+            face_for_capture("markup.heading.1").map(Face::name),
             Some("keyword")
         );
         assert_eq!(
-            face_for_capture("markup.strong").map(face_name),
+            face_for_capture("markup.strong").map(Face::name),
             Some("keyword")
         );
         assert_eq!(
-            face_for_capture("markup.italic").map(face_name),
+            face_for_capture("markup.italic").map(Face::name),
             Some("type")
         );
         assert_eq!(
-            face_for_capture("markup.raw.block").map(face_name),
+            face_for_capture("markup.raw.block").map(Face::name),
             Some("string")
         );
         assert_eq!(
-            face_for_capture("markup.link.url").map(face_name),
+            face_for_capture("markup.link.url").map(Face::name),
             Some("constant")
         );
         assert_eq!(
-            face_for_capture("markup.link.label").map(face_name),
+            face_for_capture("markup.link.label").map(Face::name),
             Some("variable")
         );
     }
@@ -3168,7 +3163,7 @@ end"#,
         let code_start = src.find("fn main").unwrap();
         let keyword_in_code = spans
             .iter()
-            .any(|s| s.face.map(face_name) == Some("keyword") && s.range.start >= code_start);
+            .any(|s| s.face.map(Face::name) == Some("keyword") && s.range.start >= code_start);
         assert!(
             keyword_in_code,
             "expected Rust keyword highlighting inside the fenced block, got {:?}",
@@ -3201,7 +3196,7 @@ end"#,
         assert!(
             spans
                 .iter()
-                .any(|s| s.face.map(face_name) == Some("keyword") && s.range.start == in_block),
+                .any(|s| s.face.map(Face::name) == Some("keyword") && s.range.start == in_block),
             "edited block must be re-highlighted, got {:?}",
             shape(&spans)
         );
@@ -3228,25 +3223,25 @@ end"#,
     #[test]
     fn markdown_text_captures_alias_to_faces() {
         assert_eq!(
-            face_for_capture("text.title").map(face_name),
+            face_for_capture("text.title").map(Face::name),
             Some("keyword")
         );
         assert_eq!(
-            face_for_capture("text.literal").map(face_name),
+            face_for_capture("text.literal").map(Face::name),
             Some("string")
         );
         assert_eq!(
-            face_for_capture("text.uri").map(face_name),
+            face_for_capture("text.uri").map(Face::name),
             Some("constant")
         );
         assert_eq!(
-            face_for_capture("text.reference").map(face_name),
+            face_for_capture("text.reference").map(Face::name),
             Some("variable")
         );
         assert_eq!(face_for_capture("none"), None);
         // Existing dotted captures still resolve by prefix.
         assert_eq!(
-            face_for_capture("punctuation.special").map(face_name),
+            face_for_capture("punctuation.special").map(Face::name),
             Some("punctuation")
         );
     }
@@ -3297,7 +3292,7 @@ end"#,
             spans
                 .iter()
                 .find(|s| s.range.contains(&at))
-                .and_then(|s| s.face.map(face_name))
+                .and_then(|s| s.face.map(Face::name))
         };
 
         assert_eq!(face_at("require"), Some("keyword"), "Steel special form");
@@ -3325,7 +3320,7 @@ end"#,
             spans
                 .iter()
                 .find(|s| s.range.contains(&at))
-                .and_then(|s| s.face.map(face_name))
+                .and_then(|s| s.face.map(Face::name))
         };
 
         assert_eq!(face_at("racket"), Some("keyword"), "#lang name");

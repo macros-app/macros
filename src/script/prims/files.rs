@@ -185,21 +185,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // (`write-file` with two arguments calls this; with one or none it is
     // Emacs's save-the-buffer-as command — see files.scm).
     reg.register_fn("write-file-text", |path: String, text: String| -> bool {
-        let path = crate::util::expand_tilde(&path);
-        // Create parent directories first (Emacs's `make-directory ... t` before
-        // writing). Without this, the very first write to a fresh config dir like
-        // ~/.config/macros/ fails silently and persistence (recent projects,
-        // recentf, saveplace) never takes hold.
-        if let Some(parent) = std::path::Path::new(&path).parent()
-            && !parent.as_os_str().is_empty()
-            && !crate::remote::is_remote(parent)
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Atomic (remote paths too, over ssh) (temp file + rename), so a crash or full disk mid-write
-        // leaves the old file rather than a truncated one — these are the
-        // user's org files, bookmarks and desktop state.
-        crate::save::atomic_write(std::path::Path::new(&path), text.as_bytes()).is_ok()
+        atomic_write_path(&path, text.as_bytes())
     });
     // `(delete-file path)` → #t if the file was removed (or already absent),
     // #f on a real error (permission, path is a non-empty directory). Emacs's
@@ -225,16 +211,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         std::fs::read(&path).map(hex::encode).unwrap_or_default()
     });
     reg.register_fn("write-file-hex", |path: String, hex_str: String| -> bool {
-        let path = crate::util::expand_tilde(&path);
         let Ok(bytes) = hex::decode(hex_str.trim()) else {
             return false;
         };
-        if let Some(parent) = std::path::Path::new(&path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        crate::save::atomic_write(std::path::Path::new(&path), &bytes).is_ok()
+        atomic_write_path(&path, &bytes)
     });
     // `(file-remote? path)` → whether `path` is a `/ssh:host:/…` path (see
     // src/remote.rs). Lets a package skip local-only work for remote files.
@@ -255,6 +235,19 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             }
         },
     );
+}
+
+/// Expand `~`, create local parent directories (skipping `/ssh:` remote paths),
+/// and write `bytes` atomically.
+fn atomic_write_path(path: &str, bytes: &[u8]) -> bool {
+    let path = crate::util::expand_tilde(path);
+    if let Some(parent) = std::path::Path::new(&path).parent()
+        && !parent.as_os_str().is_empty()
+        && !crate::remote::is_remote(parent)
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    crate::save::atomic_write(std::path::Path::new(&path), bytes).is_ok()
 }
 
 /// A remote path's kind, `None` (and the reason echoed) when it couldn't be

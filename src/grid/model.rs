@@ -11,7 +11,6 @@
 //! back to the last save clears [`Workbook::is_modified`], as for text buffers.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
 
 use rustc_hash::FxHashSet;
@@ -22,9 +21,14 @@ use super::infer::{ColType, infer_column};
 use super::intern::StringPool;
 use super::sheet::{Chunks, RowMeta, RowView, Sheet};
 
-/// Formula text by `(sheet, row, col)`, kept apart from the cells so that
-/// non-formula cells stay 8 bytes. Always empty in v1.
-pub type FormulaTable = HashMap<(usize, usize, usize), u32>;
+/// Invert a 0-based permutation over indices `start..start+perm.len()`.
+pub(crate) fn invert_perm(start: usize, perm: &[usize]) -> Vec<usize> {
+    let mut inverse = vec![0; perm.len()];
+    for (i, &p) in perm.iter().enumerate() {
+        inverse[p - start] = start + i;
+    }
+    inverse
+}
 
 /// Most cells (rows × columns of the used rectangle) an edit may stretch a
 /// sheet to. Cells are stored densely over that rectangle, 8 bytes each, so
@@ -261,13 +265,12 @@ pub struct Workbook {
     pub format: Format,
     pool: StringPool,
     sheets: Vec<Sheet>,
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
-    pub formulas: FormulaTable,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     next_id: u64,
     /// Id of the undo-stack top when last saved (0: the empty stack).
     saved_id: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     complete: bool,
     /// Bumped by every applied edit, undo and redo (anything that can change
     /// what a cell reads as) — for caches of derived data.
@@ -352,17 +355,6 @@ impl CellsSnapshot {
 }
 
 impl Workbook {
-    /// A new, empty one-sheet workbook (a file that doesn't exist yet).
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
-    pub fn new(format: Format) -> Workbook {
-        Workbook::from_parts(
-            format,
-            StringPool::new(),
-            vec![Sheet::new("Sheet1", "".into())],
-            true,
-        )
-    }
-
     pub(super) fn from_parts(
         format: Format,
         pool: StringPool,
@@ -373,7 +365,6 @@ impl Workbook {
             format,
             pool,
             sheets,
-            formulas: FormulaTable::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             next_id: 0,
@@ -450,7 +441,7 @@ impl Workbook {
         &self.pool
     }
 
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
+    #[cfg(test)]
     pub fn sheets(&self) -> &[Sheet] {
         &self.sheets
     }
@@ -473,7 +464,7 @@ impl Workbook {
 
     /// False for a [`parse_prefix`](super::parse::parse_prefix) preview, which holds
     /// only the first rows and must not be saved.
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         self.complete
     }
@@ -938,10 +929,7 @@ impl Workbook {
                     (*cells, *metas) = s.remove_rows(tail, rows.len());
                 } else {
                     s.insert_rows(tail, Some(std::mem::take(cells)), std::mem::take(metas));
-                    let mut inverse = vec![0; perm.len()];
-                    for (i, &p) in perm.iter().enumerate() {
-                        inverse[p - start] = start + i;
-                    }
+                    let inverse = invert_perm(start, &perm);
                     s.permute_rows(start, &inverse);
                 }
                 pos(start, 0)
@@ -994,10 +982,7 @@ impl Workbook {
                 if forward {
                     s.permute_rows(*start, perm);
                 } else {
-                    let mut inverse = vec![0; perm.len()];
-                    for (i, &p) in perm.iter().enumerate() {
-                        inverse[p - *start] = *start + i;
-                    }
+                    let inverse = invert_perm(*start, perm);
                     s.permute_rows(*start, &inverse);
                 }
                 pos(*start, *col)
@@ -1068,14 +1053,9 @@ impl Workbook {
         self.changes.push(change);
     }
 
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
+    #[cfg(test)]
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
-    }
-
-    #[allow(dead_code)] // model API kept for multi-sheet / `.xlsx`
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
     }
 
     /// Whether the workbook differs from its last save (or load). Undoing or

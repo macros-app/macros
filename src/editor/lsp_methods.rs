@@ -159,9 +159,7 @@ impl Editor {
         if self.active_is_remote() {
             return;
         }
-        let Some(uri) = self.active_uri() else {
-            return;
-        };
+        let uri = self.active_uri();
         let text = self.active.buffer.full_text();
         // The server is keyed by `language` (e.g. "typescript"), but the wire
         // `languageId` must reflect the actual file kind (e.g. "typescriptreact"
@@ -206,9 +204,7 @@ impl Editor {
             end,
         } = change;
         let language = language.as_str();
-        let Some(uri) = self.active_uri() else {
-            return;
-        };
+        let uri = self.active_uri();
         let Some((sync_kind, open)) = self
             .servers
             .get(language)
@@ -254,7 +250,7 @@ impl Editor {
             return;
         };
         // Belt and braces: never ship one buffer's text under another's URI.
-        if self.active_uri().as_deref() != Some(uri.as_str()) {
+        if self.active_uri() != uri {
             return;
         }
         let full = self.active.buffer.full_text();
@@ -356,8 +352,8 @@ impl Editor {
                 // buffer, accept diagnostics only from its CURRENT language server;
                 // a stale server's are dropped. (Background buffers — a different
                 // URI — are unaffected.)
-                let stale_for_active = self.active_uri().as_deref() == Some(&uri)
-                    && self.active_language().as_deref() != Some(language);
+                let stale_for_active =
+                    self.active_uri() == uri && self.active_language().as_deref() != Some(language);
                 if !stale_for_active {
                     self.diagnostics.insert(uri, diagnostics);
                     cx.notify();
@@ -875,7 +871,7 @@ impl Editor {
 
     /// `semanticTokens/full` — whole document; caches data for later deltas.
     pub(super) fn lsp_semantic_tokens(&mut self, callback: String, cx: &mut Context<Self>) {
-        let Some(uri) = self.active_uri() else { return };
+        let uri = self.active_uri();
         let params = json!({ "textDocument": { "uri": uri } });
         self.semantic_send(
             "textDocument/semanticTokens/full",
@@ -888,7 +884,7 @@ impl Editor {
 
     /// `semanticTokens/range` — only a window around point (cheap on big files).
     pub(super) fn lsp_semantic_tokens_range(&mut self, callback: String, cx: &mut Context<Self>) {
-        let Some(uri) = self.active_uri() else { return };
+        let uri = self.active_uri();
         let point_line = self.active.buffer.line_index_at_byte(self.point());
         let last = self.active.buffer.line_count().saturating_sub(1);
         let start = point_line.saturating_sub(200);
@@ -912,7 +908,7 @@ impl Editor {
     /// `semanticTokens/full/delta` when we have a cached resultId, else a full
     /// request — the efficient live-refresh path.
     pub(super) fn lsp_semantic_tokens_delta(&mut self, callback: String, cx: &mut Context<Self>) {
-        let Some(uri) = self.active_uri() else { return };
+        let uri = self.active_uri();
         let prev_id = self
             .active_language()
             .and_then(|l| self.servers.get(&l))
@@ -1131,9 +1127,10 @@ impl Editor {
     ) -> bool {
         // The server must have every edit before it answers this request.
         self.flush_lsp_fullsync();
-        let (Some(language), Some(uri)) = (self.active_language(), self.active_uri()) else {
+        let Some(language) = self.active_language() else {
             return false;
         };
+        let uri = self.active_uri();
         let target = RequestTarget {
             uri: uri.clone(),
             tick: self.active.buffer.tick(),
@@ -1188,10 +1185,7 @@ impl Editor {
         build: impl FnOnce(&str, usize, usize) -> Value,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(uri) = self.active_uri() else {
-            self.echo(NO_LSP_FOR_BUFFER, cx);
-            return false;
-        };
+        let uri = self.active_uri();
         let (line, character) = self.active.buffer.byte_to_position(self.point());
         let params = build(&uri, line, character);
         let sent = self.lsp_dispatch(method, params, kind);
@@ -1331,8 +1325,8 @@ impl Editor {
         // re-serialized range+message would drop.
         let buffer = &self.active.buffer;
         let context_diags: Vec<Value> = self
-            .active_uri()
-            .and_then(|uri| self.diagnostics.get(&uri))
+            .diagnostics
+            .get(&self.active_uri())
             .into_iter()
             .flatten()
             .filter(|d| {
@@ -1532,13 +1526,19 @@ impl Editor {
     /// The active buffer's LSP language id + URI, or `None` (with an echo) when
     /// there's no server-eligible buffer.
     pub(super) fn lsp_language_uri(&self) -> Option<(String, String)> {
-        Some((self.active_language()?, self.active_uri()?))
+        Some((self.active_language()?, self.active_uri()))
     }
 
     /// Base request params for `kind`, with the active buffer's URI/position/
     /// range filled in. `extra` (a JSON object) is merged over the base; for
     /// [`ParamsKind::Raw`] the base is empty and `extra` is used verbatim.
-    pub(super) fn lsp_build_params(&self, kind: ParamsKind, extra: Value, uri: &str) -> Value {
+    pub(super) fn lsp_build_params(
+        &self,
+        kind: ParamsKind,
+        extra: Value,
+        uri: &str,
+        tab_size: usize,
+    ) -> Value {
         let buffer = &self.active.buffer;
         let range_json = |start: usize, end: usize| {
             let (sl, sc) = buffer.byte_to_position(start);
@@ -1564,7 +1564,7 @@ impl Editor {
                 json!({
                     "textDocument": { "uri": uri },
                     "range": range_json(region.start, region.end),
-                    "options": { "tabSize": 4, "insertSpaces": true }
+                    "options": { "tabSize": tab_size, "insertSpaces": true }
                 })
             }
             ParamsKind::Positions => {
@@ -1598,7 +1598,8 @@ impl Editor {
             return;
         };
         let extra: Value = serde_json::from_str(&params_json).unwrap_or(Value::Null);
-        let params = self.lsp_build_params(kind, extra, &uri);
+        let tab_size = cx.global::<crate::settings::Settings>().tab_width();
+        let params = self.lsp_build_params(kind, extra, &uri, tab_size);
         if !self.lsp_dispatch(&method, params, PendingRequest::Script(callback)) {
             self.echo(NO_LSP_FOR_BUFFER, cx);
         }
@@ -1774,11 +1775,7 @@ impl Editor {
             // buffer opened via a symlink / relative path / `/tmp` alias must be
             // edited in place, not bypassed by a disk write it would then clobber.
             let identity = super::buffers::file_identity(&path);
-            let visits = |d: &Document| {
-                d.path
-                    .as_deref()
-                    .is_some_and(|p| super::buffers::file_identity(p) == identity)
-            };
+            let visits = |d: &Document| super::buffers::visits_identity(d, &identity);
             if visits(&self.active) {
                 // Active buffer: edit in place so it's undoable + reparsed.
                 let current = self.active.buffer.full_text();

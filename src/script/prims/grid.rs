@@ -555,10 +555,7 @@ fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsh
             let (Some(g), Some(r)) = (snap.grid.as_ref(), steel_index(&row)) else {
                 return false;
             };
-            match &g.filter {
-                Some(o) => r >= o.end || o.shown.binary_search(&r).is_ok(),
-                None => true,
-            }
+            g.filter.as_ref().is_none_or(|o| o.contains(r))
         });
     }
     // --- completion --------------------------------------------------------
@@ -665,10 +662,7 @@ fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsh
                     Err(e) => return err(e),
                 };
                 let filter = snap.grid.as_ref().and_then(|g| g.filter.clone());
-                let shown = |r: usize| match &filter {
-                    Some(o) => r >= o.end || o.shown.binary_search(&r).is_ok(),
-                    None => true,
-                };
+                let shown = |r: usize| filter.as_ref().is_none_or(|o| o.contains(r));
                 if cells.rows() == 0 || cells.cols() == 0 {
                     return SteelVal::ListV(Vec::new().into());
                 }

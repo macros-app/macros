@@ -2,7 +2,15 @@ use std::collections::HashMap;
 
 use gpui::{Global, Hsla};
 
-use crate::color_compat::{rgb, rgba};
+/// Hex `0xRRGGBB` → [`Hsla`], wrapping `gpui::rgb_to_hsla(gpui::rgb(hex))`.
+pub fn rgb(hex: u32) -> Hsla {
+    gpui::rgb_to_hsla(gpui::rgb(hex))
+}
+
+/// Hex `0xRRGGBBAA` → [`Hsla`], wrapping `gpui::rgb_to_hsla(gpui::rgba(hex))`.
+pub fn rgba(hex: u32) -> Hsla {
+    gpui::rgb_to_hsla(gpui::rgba(hex))
+}
 
 /// A color theme: a palette mapping face names to their display attributes.
 ///

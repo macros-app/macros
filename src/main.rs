@@ -11,7 +11,6 @@ mod anvil;
 mod assets;
 mod authinfo;
 mod buffer;
-mod color_compat;
 mod dap;
 mod editor;
 mod element;
@@ -494,9 +493,9 @@ fn start_app(
     cx.activate(true);
 }
 
-/// Hand an edit-server request to the active Macros window (as for
-/// [`open_paths`]) and bring it forward.
-fn serve_client(incoming: server::Incoming, cx: &mut App) {
+/// Run `f` against the active Macros window (falling back to the first open
+/// window, or opening a fresh one when macOS has none), then bring it forward.
+fn with_active_workspace(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Context<Workspace>)) {
     let window = cx
         .active_window()
         .and_then(|w| w.downcast::<Workspace>())
@@ -504,11 +503,17 @@ fn serve_client(incoming: server::Incoming, cx: &mut App) {
         .unwrap_or_else(|| open_workspace_window(cx, false));
     window
         .update(cx, |workspace, window, cx| {
-            workspace.serve_client(incoming, cx);
+            f(workspace, cx);
             window.activate();
         })
         .ok();
     cx.activate(true);
+}
+
+/// Hand an edit-server request to the active Macros window (as for
+/// [`open_paths`]) and bring it forward.
+fn serve_client(incoming: server::Incoming, cx: &mut App) {
+    with_active_workspace(cx, |workspace, cx| workspace.serve_client(incoming, cx));
 }
 
 /// Open `paths` in the active Macros window — the first one when none is
@@ -518,18 +523,7 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     if paths.is_empty() {
         return;
     }
-    let window = cx
-        .active_window()
-        .and_then(|w| w.downcast::<Workspace>())
-        .or_else(|| cx.windows().iter().find_map(|w| w.downcast::<Workspace>()))
-        .unwrap_or_else(|| open_workspace_window(cx, false));
-    window
-        .update(cx, |workspace, window, cx| {
-            workspace.visit_files(&paths, cx);
-            window.activate();
-        })
-        .ok();
-    cx.activate(true);
+    with_active_workspace(cx, |workspace, cx| workspace.visit_files(&paths, cx));
 }
 
 /// Update lifecycle, spawned once at startup: on macOS, offer to relocate a

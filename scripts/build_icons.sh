@@ -40,7 +40,9 @@ done
 # ─── macOS .icns ────────────────────────────────────────────────────────────
 if command -v iconutil >/dev/null 2>&1; then
     echo "==> building $OUT/icon.icns"
-    ICONSET="$(mktemp -d)/icon.iconset"
+    TMP_ICONSET_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_ICONSET_DIR"' EXIT
+    ICONSET="$TMP_ICONSET_DIR/icon.iconset"
     mkdir -p "$ICONSET"
     # iconutil expects this naming scheme.
     cp "$OUT/icon_16x16.png"     "$ICONSET/icon_16x16.png"
@@ -59,25 +61,20 @@ else
 fi
 
 # ─── Windows .ico ───────────────────────────────────────────────────────────
+ICO_PNGS=(
+    "$OUT/icon_16x16.png"
+    "$OUT/icon_32x32.png"
+    "$OUT/icon_48x48.png"
+    "$OUT/icon_64x64.png"
+    "$OUT/icon_128x128.png"
+    "$OUT/icon_256x256.png"
+)
 if command -v png2ico >/dev/null 2>&1; then
     echo "==> building $OUT/icon.ico via png2ico"
-    png2ico "$OUT/icon.ico" \
-        "$OUT/icon_16x16.png" \
-        "$OUT/icon_32x32.png" \
-        "$OUT/icon_48x48.png" \
-        "$OUT/icon_64x64.png" \
-        "$OUT/icon_128x128.png" \
-        "$OUT/icon_256x256.png"
+    png2ico "$OUT/icon.ico" "${ICO_PNGS[@]}"
 elif command -v magick >/dev/null 2>&1; then
     echo "==> building $OUT/icon.ico via ImageMagick"
-    magick \
-        "$OUT/icon_16x16.png" \
-        "$OUT/icon_32x32.png" \
-        "$OUT/icon_48x48.png" \
-        "$OUT/icon_64x64.png" \
-        "$OUT/icon_128x128.png" \
-        "$OUT/icon_256x256.png" \
-        "$OUT/icon.ico"
+    magick "${ICO_PNGS[@]}" "$OUT/icon.ico"
 else
     echo "Skipping icon.ico (neither png2ico nor ImageMagick found)" >&2
 fi

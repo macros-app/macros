@@ -53,23 +53,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             "position->byte",
             move |NonNeg(line): NonNeg, NonNeg(character): NonNeg| -> usize {
                 let rope = shared.load().text.clone();
-                // A line past the end clamps to the end of the buffer.
-                if line >= rope.len_lines() {
-                    return rope.len_bytes();
-                }
-                // Jump straight to the line (O(log n)), then walk only its
-                // chars to resolve the UTF-16 column: stop at the column, at
-                // the line's newline, or (last line) at end of buffer.
-                let mut byte = rope.line_to_byte(line);
-                let mut col = 0usize;
-                for c in rope.line(line).chars() {
-                    if col >= character || c == '\n' {
-                        return byte;
-                    }
-                    col += c.len_utf16();
-                    byte += c.len_utf8();
-                }
-                byte
+                crate::buffer::rope_utf16_to_byte(&rope, line, character)
             },
         );
     }

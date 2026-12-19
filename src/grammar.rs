@@ -710,7 +710,7 @@ mod tests {
         let spans = h.spans_in(&rope, 0..rope.len_bytes());
         let has_keyword = spans
             .iter()
-            .filter_map(|s| s.face.map(crate::highlight::face_name))
+            .filter_map(|s| s.face.map(crate::highlight::Face::name))
             .any(|f| f == "keyword");
         assert!(has_keyword, "registered grammar should color keywords");
     }
@@ -777,7 +777,7 @@ mod tests {
         let spans = h.spans_in(&rope, 0..rope.len_bytes());
         let faces: Vec<&str> = spans
             .iter()
-            .filter_map(|s| s.face.map(crate::highlight::face_name))
+            .filter_map(|s| s.face.map(crate::highlight::Face::name))
             .collect();
         assert!(
             !faces.is_empty(),

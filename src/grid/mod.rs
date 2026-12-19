@@ -49,12 +49,4 @@ pub mod view;
 pub mod wrap;
 pub mod write;
 
-/// A fast content fingerprint (auto-revert, sidecar names; not a security
-/// hash).
-pub fn bytes_hash(bytes: &[u8]) -> u64 {
-    use std::hash::Hasher;
-    let mut h = rustc_hash::FxHasher::default();
-    h.write(bytes);
-    h.write_usize(bytes.len());
-    h.finish()
-}
+pub(crate) use crate::util::content_hash as bytes_hash;

@@ -250,9 +250,6 @@ export default function SpectrumHome() {
 
   return (
     <div className={s.root}>
-      {/* This candidate is dark-only; keep overscroll from flashing paper. */}
-      <style>{`html,body{background:#0b0a10;color-scheme:dark}`}</style>
-
       <SpectrumHero />
 
       <main>

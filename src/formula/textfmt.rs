@@ -98,7 +98,7 @@ impl Section {
     }
 }
 
-fn split_sections(code: &str) -> Vec<&str> {
+pub(crate) fn split_sections(code: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let b = code.as_bytes();
     let (mut i, mut start) = (0, 0);

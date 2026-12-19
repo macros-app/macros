@@ -398,17 +398,21 @@ impl Drop for ProcessGroup {
 pub fn lossy_lines<R: std::io::BufRead>(mut reader: R) -> impl Iterator<Item = String> {
     let mut buf = Vec::new();
     std::iter::from_fn(move || {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => {
-                if buf.last() == Some(&b'\n') {
-                    buf.pop();
-                    if buf.last() == Some(&b'\r') {
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    if buf.last() == Some(&b'\n') {
                         buf.pop();
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
                     }
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
                 }
-                Some(String::from_utf8_lossy(&buf).into_owned())
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
             }
         }
     })

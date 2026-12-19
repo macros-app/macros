@@ -37,7 +37,7 @@ pub(super) struct HexDoc {
 impl HexDoc {
     pub fn new(bytes: Vec<u8>) -> Self {
         Self {
-            disk_hash: crate::grid::bytes_hash(&bytes),
+            disk_hash: crate::util::content_hash(&bytes),
             data: HexData::new(bytes),
             view: HexView::default(),
         }
@@ -46,7 +46,7 @@ impl HexDoc {
     /// The bytes were just written to the file.
     pub fn saved(&mut self) {
         self.data.mark_saved();
-        self.disk_hash = crate::grid::bytes_hash(self.data.bytes());
+        self.disk_hash = crate::util::content_hash(self.data.bytes());
     }
 
     pub fn snapshot(&self) -> crate::script::HexSnapshot {
@@ -639,7 +639,7 @@ impl Editor {
         if modified {
             hex.data.forget_saved();
             if let Some(disk) = path.as_deref().and_then(|p| std::fs::read(p).ok()) {
-                hex.disk_hash = crate::grid::bytes_hash(&disk);
+                hex.disk_hash = crate::util::content_hash(&disk);
             }
         }
         self.install_hex_doc(name, path, hex, false, cx);
@@ -750,7 +750,7 @@ impl Editor {
         let Ok(bytes) = std::fs::read(path) else {
             return true;
         };
-        let hash = crate::grid::bytes_hash(&bytes);
+        let hash = crate::util::content_hash(&bytes);
         let mut kept = false;
         let mut reverted = Vec::new();
         for doc in self.docs_mut().filter(|d| shows(d)) {
@@ -1395,7 +1395,7 @@ pub(super) fn hex_document(name: String, path: PathBuf, bytes: Vec<u8>, cursor: 
 
 /// Replace `h`'s bytes with the file's (revert), keeping point in range.
 fn reload(h: &mut HexDoc, bytes: Vec<u8>) {
-    h.disk_hash = crate::grid::bytes_hash(&bytes);
+    h.disk_hash = crate::util::content_hash(&bytes);
     h.data.reset(bytes);
     h.view.mark = None;
     let len = h.data.len();
