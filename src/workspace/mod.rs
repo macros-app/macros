@@ -349,8 +349,13 @@ impl Workspace {
                     .flex_row()
                     .items_center()
                     .child(
+                        // `flex()` bypasses `Div`'s inline-paragraph layout, whose
+                        // Parley `Layout::width()` drops trailing whitespace and
+                        // then soft-wraps the trailing space onto a second line.
                         div()
+                            .flex()
                             .flex_none()
+                            .whitespace_nowrap()
                             .text_color(prompt_color)
                             .child(SharedString::from(helm.prompt)),
                     )
@@ -482,10 +487,22 @@ impl Workspace {
             .flex()
             .flex_row()
             .items_center()
-            .child(div().text_color(prompt_color).child(mb.prompt))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(
+                // `flex()` keeps the prompt on GPUI's `TextLayout` path instead of
+                // `Div`'s inline-paragraph path: Parley's `Layout::width()` strips
+                // trailing spaces, which both glued the caret to the prompt's `:`
+                // and caused the trailing space to wrap onto a second line.
+                div()
+                    .flex()
+                    .flex_none()
+                    .text_color(prompt_color)
+                    .child(mb.prompt),
+            )
             .child(mb.before)
             // A thin caret between the two halves of the input.
-            .child(div().w(px(2.)).h(px(15.)).bg(cursor_color))
+            .child(div().flex_none().w(px(2.)).h(px(15.)).bg(cursor_color))
             .child(mb.after);
         let mut col = div()
             .w_full()
@@ -526,6 +543,8 @@ impl Workspace {
             .flex()
             .flex_row()
             .items_center()
+            .whitespace_nowrap()
+            .overflow_hidden()
             .bg(colors.mode_line_bg)
             .text_color(colors.mode_line_fg)
             .text_size(px(13.));
@@ -534,7 +553,7 @@ impl Workspace {
                 .as_ref()
                 .map(|f| theme.color(f, colors.mode_line_fg))
                 .unwrap_or(colors.mode_line_fg);
-            mode_line = mode_line.child(div().text_color(color).child(text));
+            mode_line = mode_line.child(div().flex().flex_none().text_color(color).child(text));
         }
         // The echo row is always present so the layout never shifts when a
         // pending-chord hint (or any status message) appears and clears. A live
@@ -682,6 +701,8 @@ impl Workspace {
                 let label: SharedString = ch.to_string().into();
                 search_row = search_row.child(
                     div()
+                        .flex()
+                        .flex_none()
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |this, _ev, _window, cx| {
