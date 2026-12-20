@@ -1588,11 +1588,17 @@ impl Editor {
             let status = host.status();
             let (state, url, auth_url, tailnet_ip, bind_addr_opt, fqdn, fingerprint) = match status
             {
-                crate::mux::transport::TransportStatus::Disconnected => {
-                    ("stopped", None, None, None, None, None, None)
-                }
+                crate::mux::transport::TransportStatus::Disconnected => (
+                    "connecting",
+                    Some("connecting to Tailscale control plane…".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
                 crate::mux::transport::TransportStatus::ProvisioningCert { fqdn } => (
-                    "starting",
+                    "provisioning",
                     Some(format!("provisioning HTTPS cert for {fqdn}")),
                     None,
                     None,
@@ -1650,6 +1656,13 @@ impl Editor {
             snap.host_bind_addr = bind_addr_opt.unwrap_or_default();
             snap.host_fqdn = fqdn.unwrap_or_default();
             snap.host_fingerprint = fingerprint.unwrap_or_default();
+            snap.host_owner_login = match &*host.server.auth_handle().lock().unwrap() {
+                crate::mux::transport::AuthPolicy::OwnerOnly {
+                    owner_login: Some(login),
+                    ..
+                } => login.clone(),
+                _ => String::new(),
+            };
             snap.host_clients = host
                 .connected_clients()
                 .into_iter()

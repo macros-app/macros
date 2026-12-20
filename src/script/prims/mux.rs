@@ -81,6 +81,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     pair("bind-addr", s(&st.host_bind_addr)),
                     pair("fqdn", s(&st.host_fqdn)),
                     pair("fingerprint", s(&st.host_fingerprint)),
+                    pair("owner-login", s(&st.host_owner_login)),
                     pair("clients", SteelVal::ListV(clients.into())),
                     pair("pairing-code", s(&st.pairing_code)),
                     pair("pairing-uri", s(&st.pairing_uri)),

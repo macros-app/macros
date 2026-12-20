@@ -331,6 +331,8 @@ pub struct MapRequest {
     #[serde(default)]
     pub endpoints: Vec<String>,
     pub stream: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_peers: bool,
     pub hostinfo: Hostinfo,
     #[serde(default)]
     pub compress: String,
@@ -343,9 +345,9 @@ pub struct MapRequest {
 pub struct UserProfile {
     #[serde(rename = "ID", default)]
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub login_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub display_name: String,
 }
 
@@ -356,17 +358,21 @@ pub struct WireNode {
     pub id: u64,
     #[serde(default)]
     pub user: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disco_key: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub addresses: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub endpoints: Vec<String>,
-    #[serde(rename = "DERP", default)]
+    #[serde(
+        rename = "DERP",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub derp: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
@@ -389,13 +395,17 @@ pub struct PeerChange {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DerpNode {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(rename = "RegionID", default)]
     pub region_id: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_name: String,
-    #[serde(rename = "IPv4", default)]
+    #[serde(
+        rename = "IPv4",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub ipv4: String,
     #[serde(rename = "DERPPort", default)]
     pub derp_port: u16,
@@ -406,9 +416,9 @@ pub struct DerpNode {
 pub struct DerpRegion {
     #[serde(rename = "RegionID", default)]
     pub region_id: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub region_code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub region_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nodes: Vec<DerpNode>,
@@ -417,7 +427,7 @@ pub struct DerpRegion {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DerpMap {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regions: HashMap<String, DerpRegion>,
 }
 
@@ -447,7 +457,7 @@ pub struct MapResponse {
     pub user_profiles: Vec<UserProfile>,
     #[serde(rename = "DERPMap", default)]
     pub derp_map: Option<DerpMap>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub domain: String,
     #[serde(rename = "DNSConfig", default)]
     pub dns_config: Option<DnsConfig>,
@@ -930,15 +940,15 @@ where
         return Err(format!("control register error: {}", resp.error));
     }
     let mut last_auth_url = String::new();
-    while !resp.machine_authorized {
+    // Tailscale considers registration complete once `AuthURL` is empty (and
+    // no error / expired key was reported); `MachineAuthorized` may still be
+    // false on tailnets with admin device approval or on the followup reply.
+    while !resp.machine_authorized && !resp.auth_url.is_empty() {
         if stop.load(Ordering::Relaxed) {
             return Err("Tailscale registration cancelled".into());
         }
         if resp.node_key_expired {
             return Err("node key expired — re-authentication required".into());
-        }
-        if resp.auth_url.is_empty() {
-            return Err("control server returned unauthorized without AuthURL".into());
         }
         if resp.auth_url != last_auth_url {
             last_auth_url = resp.auth_url.clone();
@@ -947,15 +957,58 @@ where
         let mut follow = req.clone();
         follow.auth = None;
         follow.followup = Some(last_auth_url.clone());
-        resp = client.post_json("/machine/register", &follow)?;
-        if !resp.error.is_empty() {
-            return Err(format!("control register followup error: {}", resp.error));
+        match client.post_json::<_, RegisterResponse>("/machine/register", &follow) {
+            Ok(next) => {
+                if !next.error.is_empty() {
+                    return Err(format!("control register followup error: {}", next.error));
+                }
+                resp = next;
+            }
+            Err(e) if e.contains("HTTP 410") || e.contains("auth path not found") => {
+                // Tailscale deletes the ephemeral auth path as soon as the user
+                // clicks Connect in the browser (or when the URL expires).
+                // Re-query `/machine/register` without `Followup`: if approved,
+                // Tailscale immediately returns `AuthURL == ""` / `MachineAuthorized == true`.
+                let mut check = req.clone();
+                check.auth = None;
+                check.followup = None;
+                let next: RegisterResponse = client.post_json("/machine/register", &check)?;
+                if !next.error.is_empty() {
+                    return Err(format!("control register error: {}", next.error));
+                }
+                resp = next;
+            }
+            Err(e) => return Err(e),
         }
     }
     if resp.node_key_expired {
         return Err("node key expired — re-authentication required".into());
     }
     Ok(resp)
+}
+
+/// Publish our `Hostinfo` (including `NetInfo.PreferredDERP`) via a non-streaming
+/// `POST /machine/map` (`Stream: false, OmitPeers: true`). Tailscale's control
+/// plane treats streaming `/machine/map` requests with `Version >= 68` as
+/// read-only and ignores `Hostinfo` on them.
+pub fn publish_preferred_derp(
+    client: &Ts2021H2Client,
+    profile: &TailnetProfile,
+    netmap: &Arc<RwLock<NetmapState>>,
+    preferred_derp: u16,
+) -> Result<(), String> {
+    let req = MapRequest {
+        capability_version: TS2021_CAP_VER,
+        node_key: profile.node_key_str(),
+        disco_key: profile.disco_key_str(),
+        endpoints: Vec::new(),
+        stream: false,
+        omit_peers: true,
+        hostinfo: profile.hostinfo(preferred_derp),
+        compress: "zstd".to_string(),
+        keep_alive: false,
+    };
+    client.stream_map(&req, netmap, Some(1))
 }
 
 /// Stream length-prefixed `MapResponse` frames from HTTP/2 `POST /machine/map`,
@@ -973,6 +1026,7 @@ pub fn fetch_and_apply_map_stream(
         disco_key: profile.disco_key_str(),
         endpoints: Vec::new(),
         stream: true,
+        omit_peers: false,
         hostinfo: profile.hostinfo(preferred_derp),
         compress: "zstd".to_string(),
         keep_alive: true,

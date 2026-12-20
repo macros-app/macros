@@ -36,7 +36,7 @@ use acme::{
 };
 use control::{
     NetmapState, TailnetProfile, Ts2021H2Client, fetch_and_apply_map_stream,
-    fetch_control_public_key, publish_acme_txt, register_device,
+    fetch_control_public_key, publish_acme_txt, publish_preferred_derp, register_device,
 };
 use dataplane::{DerpClient, TailnetDataPlane};
 
@@ -482,6 +482,10 @@ fn run_tailnet_lifecycle(
 
     let (local_v4, local_v6, preferred_derp, derp_url, derp_region) =
         select_local_addrs_and_derp(&cfg, &netmap);
+
+    // Publish our chosen `PreferredDERP` via a non-streaming `/machine/map`
+    // update (Tailscale ignores `Hostinfo` on streaming map requests >= v68).
+    let _ = publish_preferred_derp(&control_client, &profile, &netmap, preferred_derp);
 
     spawn_map_watcher(
         &cfg,

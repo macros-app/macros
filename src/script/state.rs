@@ -458,6 +458,7 @@ pub struct MuxUiSnapshot {
     pub host_bind_addr: String,
     pub host_fqdn: String,
     pub host_fingerprint: String,
+    pub host_owner_login: String,
     pub host_clients: Vec<MuxClientInfoSnap>,
     pub pairing_code: String,
     pub pairing_uri: String,
