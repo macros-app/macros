@@ -20,22 +20,36 @@ use super::{MuxConn, MuxStream, MuxTransport, PeerIdentity, TransportStatus};
 use crate::mux::constant_time_eq;
 
 /// TLS-wrapped blocking TCP stream implementing [`MuxStream`].
+/// Completes the TLS handshake lazily on the per-connection thread so slow
+/// clients never stall the transport accept loop.
 pub struct LocalTlsStream {
     inner: StreamOwned<rustls::ServerConnection, TcpStream>,
 }
 
+impl LocalTlsStream {
+    fn ensure_handshaken(&mut self) -> io::Result<()> {
+        while self.inner.conn.is_handshaking() {
+            self.inner.conn.complete_io(&mut self.inner.sock)?;
+        }
+        Ok(())
+    }
+}
+
 impl Read for LocalTlsStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.ensure_handshaken()?;
         self.inner.read(buf)
     }
 }
 
 impl Write for LocalTlsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.ensure_handshaken()?;
         self.inner.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.ensure_handshaken()?;
         self.inner.flush()
     }
 }
@@ -170,21 +184,8 @@ impl MuxTransport for LocalHttpsTransport {
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let mut conn = rustls::ServerConnection::new(self.tls_config.clone())
+        let conn = rustls::ServerConnection::new(self.tls_config.clone())
             .map_err(|e| io::Error::other(format!("rustls ServerConnection: {e}")))?;
-        let mut tls_stream = StreamOwned::new(conn, tcp);
-        // Complete TLS handshake eagerly so bad handshakes never stall HTTP parsing.
-        tls_stream
-            .conn
-            .complete_io(&mut tls_stream.sock)
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    format!("TLS handshake: {e}"),
-                )
-            })?;
-        conn = tls_stream.conn;
-        let tcp = tls_stream.sock;
 
         Ok(MuxConn {
             stream: Box::new(LocalTlsStream {

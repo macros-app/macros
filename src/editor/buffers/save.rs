@@ -425,6 +425,18 @@ impl Editor {
     /// [`save_buffer`](Self::save_buffer); with `check_disk`, first ask before
     /// overwriting a file something else changed since the buffer read it.
     pub(in crate::editor) fn save_buffer_ex(&mut self, check_disk: bool, cx: &mut Context<Self>) {
+        if let Some(remote) = self.active.remote.clone() {
+            if let Some(conn) = self.mux_clients.connections.get(&remote.host_alias) {
+                conn.handle
+                    .send(crate::mux::protocol::ClientMsg::SaveBuffer {
+                        buf_id: remote.remote_buf_id,
+                    });
+                self.echo(format!("mux: saving {}…", self.active.name), cx);
+            } else {
+                self.echo(format!("mux: not connected to '{}'", remote.host_alias), cx);
+            }
+            return;
+        }
         if !check_disk && let Some(path) = self.active_save_target() {
             crate::save::allow_overwrite(&path);
         }
@@ -1155,22 +1167,18 @@ impl Editor {
         super::server::server_buffer_killed(self.active.path.as_deref());
         self.mux_host_on_buffer_removed(killed_id);
         if let Some(remote) = killed_active_remote {
-            if let Some(conn) = self.mux_clients.connections.get(&remote.host_alias) {
-                conn.handle
-                    .send(crate::mux::protocol::ClientMsg::Unsubscribe {
-                        buf_id: remote.remote_buf_id,
-                    });
-            }
-            self.mux_clients
-                .remote_terminals
-                .remove(&(mux_client::REMOTE_TERM_ID_BIT | killed_id));
-            self.publish_mux_ui_snapshot();
+            self.mux_client_cleanup_remote(killed_id, &remote);
         }
+        let created_scratch = self.inactive.is_empty();
         let replacement = self
             .inactive
             .pop()
             .unwrap_or_else(|| make_document("*scratch*".to_string(), None, ""));
+        let replacement_id = replacement.id;
         self.install_active(replacement);
+        if created_scratch {
+            self.mux_host_on_buffer_added(replacement_id);
+        }
         // `install_active` re-pointed only the selected window; every other
         // window that showed the killed buffer follows it to the replacement
         // instead of keeping a dangling name (which selecting it would later

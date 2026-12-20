@@ -23,8 +23,14 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 /// Tailscale TS2021 Noise protocol name.
 pub const TS2021_PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
-/// Tailscale TS2021 prologue prefix (version 1).
-pub const TS2021_PROLOGUE: &[u8] = b"Tailscale Control Protocol v1";
+/// Tailscale TS2021 prologue prefix (version number is appended as decimal ASCII).
+pub const TS2021_PROLOGUE_PREFIX: &str = "Tailscale Control Protocol v";
+
+/// Build the exact TS2021 Noise prologue bytes for `protocol_version`
+/// (e.g. `"Tailscale Control Protocol v106"`).
+pub fn ts2021_prologue(protocol_version: u16) -> Vec<u8> {
+    format!("{TS2021_PROLOGUE_PREFIX}{protocol_version}").into_bytes()
+}
 
 /// WireGuard Noise protocol name & construction identifier.
 pub const WG_CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
@@ -134,9 +140,9 @@ fn hmac_blake2s(key: &[u8], data: &[u8]) -> [u8; 32] {
 fn hkdf2(chaining_key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
     let temp = hmac_blake2s(chaining_key, input);
     let t1 = hmac_blake2s(&temp, &[0x01]);
-    let mut b2 = Vec::with_capacity(33);
-    b2.extend_from_slice(&t1);
-    b2.push(0x02);
+    let mut b2 = [0u8; 33];
+    b2[..32].copy_from_slice(&t1);
+    b2[32] = 0x02;
     let t2 = hmac_blake2s(&temp, &b2);
     (t1, t2)
 }
@@ -144,13 +150,13 @@ fn hkdf2(chaining_key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
 fn hkdf3(chaining_key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
     let temp = hmac_blake2s(chaining_key, input);
     let t1 = hmac_blake2s(&temp, &[0x01]);
-    let mut b2 = Vec::with_capacity(33);
-    b2.extend_from_slice(&t1);
-    b2.push(0x02);
+    let mut b2 = [0u8; 33];
+    b2[..32].copy_from_slice(&t1);
+    b2[32] = 0x02;
     let t2 = hmac_blake2s(&temp, &b2);
-    let mut b3 = Vec::with_capacity(33);
-    b3.extend_from_slice(&t2);
-    b3.push(0x03);
+    let mut b3 = [0u8; 33];
+    b3[..32].copy_from_slice(&t2);
+    b3[32] = 0x03;
     let t3 = hmac_blake2s(&temp, &b3);
     (t1, t2, t3)
 }
@@ -372,46 +378,113 @@ pub struct Ts2021NoiseStream<S> {
     read_pos: usize,
 }
 
-/// TS2021 frame type byte for handshake initiation / response / transport data.
+/// TS2021 frame type byte for handshake initiation / response / error / transport data.
 pub const TS2021_FRAME_INIT: u8 = 1;
 pub const TS2021_FRAME_RESP: u8 = 2;
+pub const TS2021_FRAME_ERROR: u8 = 3;
 pub const TS2021_FRAME_MSG: u8 = 4;
 const MAX_NOISE_CHUNK: usize = 4096;
 
-impl<S: Read + Write> Ts2021NoiseStream<S> {
-    /// Perform client-side TS2021 Noise_IK handshake over an already-upgraded stream.
-    pub fn connect(
-        mut inner: S,
-        local_static: Keypair,
-        server_static: [u8; 32],
-    ) -> Result<Self, String> {
-        let (init, msg1) =
-            NoiseInitiator::initiate(local_static, server_static, TS2021_PROLOGUE, &[])?;
-        write_ts2021_frame(&mut inner, TS2021_FRAME_INIT, &msg1)
-            .map_err(|e| format!("write TS2021 init: {e}"))?;
-        let (ftype, msg2) =
+/// Deferred TS2021 client handshake state (returned alongside the exact 101-byte
+/// `initiationMessage` to embed in `X-Tailscale-Handshake`).
+pub struct Ts2021PendingClient {
+    init: NoiseInitiator,
+}
+
+impl Ts2021PendingClient {
+    /// Complete the TS2021 handshake after receiving `HTTP/1.1 101` by reading
+    /// the server's 51-byte `responseMessage` (or `msgTypeError` frame).
+    pub fn finish<S: Read + Write>(self, mut inner: S) -> Result<Ts2021NoiseStream<S>, String> {
+        let (ftype, payload) =
             read_ts2021_frame(&mut inner).map_err(|e| format!("read TS2021 resp: {e}"))?;
+        if ftype == TS2021_FRAME_ERROR {
+            let msg = String::from_utf8_lossy(&payload);
+            return Err(format!("TS2021 server rejected handshake: {msg}"));
+        }
         if ftype != TS2021_FRAME_RESP {
             return Err(format!("unexpected TS2021 frame type {ftype}, expected 2"));
         }
-        let (transport, _) = init.finish(&msg2)?;
-        Ok(Self {
+        let (transport, _) = self.init.finish(&payload)?;
+        Ok(Ts2021NoiseStream {
             inner,
             transport,
             read_buf: Vec::new(),
             read_pos: 0,
         })
     }
+}
 
-    /// Perform server-side TS2021 Noise_IK handshake (used by tests/mock control server).
-    pub fn accept(mut inner: S, server_static: &Keypair) -> Result<Self, String> {
-        let (ftype, msg1) =
-            read_ts2021_frame(&mut inner).map_err(|e| format!("read TS2021 init: {e}"))?;
-        if ftype != TS2021_FRAME_INIT {
-            return Err(format!("unexpected TS2021 frame type {ftype}, expected 1"));
+impl<S: Read + Write> Ts2021NoiseStream<S> {
+    /// Build the exact Tailscale TS2021 101-byte `initiationMessage`:
+    /// `[protocol_version: u16 BE][0x01][0x00, 0x60][e_pub: 32][enc_s: 48][tag: 16]`.
+    pub fn start_deferred(
+        local_static: Keypair,
+        server_static: [u8; 32],
+        protocol_version: u16,
+    ) -> Result<(Vec<u8>, Ts2021PendingClient), String> {
+        let prologue = ts2021_prologue(protocol_version);
+        let (init, msg1) = NoiseInitiator::initiate(local_static, server_static, &prologue, &[])?;
+        debug_assert_eq!(msg1.len(), 96);
+        let mut frame = Vec::with_capacity(5 + msg1.len());
+        frame.extend_from_slice(&protocol_version.to_be_bytes());
+        frame.push(TS2021_FRAME_INIT);
+        frame.extend_from_slice(&(msg1.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&msg1);
+        Ok((frame, Ts2021PendingClient { init }))
+    }
+
+    /// Perform client-side TS2021 Noise_IK handshake over an already-upgraded stream.
+    pub fn connect(
+        mut inner: S,
+        local_static: Keypair,
+        server_static: [u8; 32],
+        protocol_version: u16,
+    ) -> Result<Self, String> {
+        let (init_frame, pending) =
+            Self::start_deferred(local_static, server_static, protocol_version)?;
+        inner
+            .write_all(&init_frame)
+            .and_then(|_| inner.flush())
+            .map_err(|e| format!("write TS2021 init: {e}"))?;
+        pending.finish(inner)
+    }
+
+    /// Perform server-side TS2021 Noise_IK handshake, optionally using the
+    /// 101-byte `initiationMessage` carried in `X-Tailscale-Handshake`.
+    pub fn accept_with_init(
+        mut inner: S,
+        server_static: &Keypair,
+        optional_init: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        let owned;
+        let init_bytes = if let Some(b) = optional_init {
+            b
+        } else {
+            let mut hdr = [0u8; 5];
+            inner
+                .read_exact(&mut hdr)
+                .map_err(|e| format!("read TS2021 init hdr: {e}"))?;
+            let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut buf = Vec::with_capacity(5 + len);
+            buf.extend_from_slice(&hdr);
+            buf.resize(5 + len, 0);
+            inner
+                .read_exact(&mut buf[5..])
+                .map_err(|e| format!("read TS2021 init body: {e}"))?;
+            owned = buf;
+            &owned
+        };
+        if init_bytes.len() < 5 + 96 || init_bytes[2] != TS2021_FRAME_INIT {
+            return Err("invalid TS2021 initiationMessage".into());
         }
+        let version = u16::from_be_bytes([init_bytes[0], init_bytes[1]]);
+        let len = u16::from_be_bytes([init_bytes[3], init_bytes[4]]) as usize;
+        if init_bytes.len() < 5 + len {
+            return Err("truncated TS2021 initiationMessage".into());
+        }
+        let prologue = ts2021_prologue(version);
         let (transport, _payload, msg2) =
-            NoiseResponder::accept(server_static, TS2021_PROLOGUE, &msg1, &[])?;
+            NoiseResponder::accept(server_static, &prologue, &init_bytes[5..5 + len], &[])?;
         write_ts2021_frame(&mut inner, TS2021_FRAME_RESP, &msg2)
             .map_err(|e| format!("write TS2021 resp: {e}"))?;
         Ok(Self {
@@ -426,9 +499,84 @@ impl<S: Read + Write> Ts2021NoiseStream<S> {
         self.transport.remote_static
     }
 
+    pub fn inner_ref(&self) -> &S {
+        &self.inner
+    }
+
     pub fn into_inner(self) -> S {
         self.inner
     }
+}
+
+/// Bridge a blocking [`Ts2021NoiseStream`] into a Tokio `DuplexStream` so `h2`
+/// (HTTP/2 client or server) can speak full multiplexed HTTP/2 over the Noise tunnel!
+pub fn bridge_noise_to_tokio<S: Read + Write + Send + 'static>(
+    mut noise: Ts2021NoiseStream<S>,
+    rt: &tokio::runtime::Handle,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::io::DuplexStream {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (h2_side, bridge_side) = tokio::io::duplex(256 * 1024);
+    let (mut from_h2, mut to_h2) = tokio::io::split(bridge_side);
+
+    let (tx_out, rx_out) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (tx_in, mut rx_in) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    rt.spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n) = from_h2.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if tx_out.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    rt.spawn(async move {
+        while let Some(chunk) = rx_in.recv().await {
+            if to_h2.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = to_h2.shutdown().await;
+    });
+
+    let _ = std::thread::Builder::new()
+        .name("mux-ts2021-pump".into())
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            while !shutdown.load(Ordering::Relaxed) {
+                loop {
+                    match rx_out.try_recv() {
+                        Ok(data) => {
+                            if noise.write_all(&data).is_err() || noise.flush().is_err() {
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                match noise.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        if tx_in.send(buf[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+    h2_side
 }
 
 pub fn write_ts2021_frame<W: Write>(w: &mut W, frame_type: u8, payload: &[u8]) -> io::Result<()> {
@@ -446,15 +594,33 @@ pub fn write_ts2021_frame<W: Write>(w: &mut W, frame_type: u8, payload: &[u8]) -
 
 pub fn read_ts2021_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 3];
-    r.read_exact(&mut hdr)?;
+    match r.read(&mut hdr[..1])? {
+        0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TS2021 EOF")),
+        1 => {}
+        _ => unreachable!(),
+    }
+    crate::mux::http::read_exact_retrying(
+        r,
+        &mut hdr[1..],
+        std::time::Duration::from_secs(10),
+        "TS2021",
+    )?;
     let len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
     let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
+    crate::mux::http::read_exact_retrying(
+        r,
+        &mut buf,
+        std::time::Duration::from_secs(10),
+        "TS2021",
+    )?;
     Ok((hdr[0], buf))
 }
 
 impl<S: Read + Write> Read for Ts2021NoiseStream<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         if self.read_pos < self.read_buf.len() {
             let n = (self.read_buf.len() - self.read_pos).min(out.len());
             out[..n].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
@@ -465,25 +631,31 @@ impl<S: Read + Write> Read for Ts2021NoiseStream<S> {
             }
             return Ok(n);
         }
-        let (ftype, ct) = read_ts2021_frame(&mut self.inner)?;
-        if ftype != TS2021_FRAME_MSG {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected TS2021 transport frame type {ftype}"),
-            ));
+        loop {
+            let (ftype, ct) = read_ts2021_frame(&mut self.inner)?;
+            if ftype != TS2021_FRAME_MSG {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected TS2021 transport frame type {ftype}"),
+                ));
+            }
+            let pt = self
+                .transport
+                .recv
+                .decrypt(&ct)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if pt.is_empty() {
+                // Never report an empty Noise record as EOF.
+                continue;
+            }
+            let n = pt.len().min(out.len());
+            out[..n].copy_from_slice(&pt[..n]);
+            if n < pt.len() {
+                self.read_buf = pt[n..].to_vec();
+                self.read_pos = 0;
+            }
+            return Ok(n);
         }
-        let pt = self
-            .transport
-            .recv
-            .decrypt(&ct)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let n = pt.len().min(out.len());
-        out[..n].copy_from_slice(&pt[..n]);
-        if n < pt.len() {
-            self.read_buf = pt[n..].to_vec();
-            self.read_pos = 0;
-        }
-        Ok(n)
     }
 }
 
@@ -755,6 +927,21 @@ pub fn wg_respond(
     local_index: u32,
     init_pkt: &[u8],
 ) -> Result<([u8; 32], WgSession, Vec<u8>), String> {
+    let (peer_static, _ts, session, resp) =
+        wg_respond_with_ts(local_static, local_index, init_pkt)?;
+    Ok((peer_static, session, resp))
+}
+
+/// Result tuple from [`wg_respond_with_ts`]: `(peer_static, tai64n_ts, session, response_pkt)`.
+pub type WgRespondOutput = ([u8; 32], [u8; 12], WgSession, Vec<u8>);
+
+/// Like [`wg_respond`], also returning the decrypted 12-byte TAI64N timestamp
+/// so callers can enforce strict anti-replay monotonicity per peer.
+pub fn wg_respond_with_ts(
+    local_static: &Keypair,
+    local_index: u32,
+    init_pkt: &[u8],
+) -> Result<WgRespondOutput, String> {
     if init_pkt.len() != 148 || init_pkt[0] != WG_MSG_INITIATION {
         return Err("invalid WireGuard initiation packet".into());
     }
@@ -782,7 +969,12 @@ pub fn wg_respond(
     h = blake2s_hash2(&h, enc_static);
 
     let (ck, k2) = hkdf2(&ck, &local_static.dh(&peer_static));
-    let _ts = aead_decrypt(&k2, 0, &h, enc_ts)?;
+    let ts_vec = aead_decrypt(&k2, 0, &h, enc_ts)?;
+    if ts_vec.len() != 12 {
+        return Err("invalid WireGuard TAI64N timestamp length".into());
+    }
+    let mut ts = [0u8; 12];
+    ts.copy_from_slice(&ts_vec);
     h = blake2s_hash2(&h, enc_ts);
 
     // Build Type 2 Handshake Response (92 bytes).
@@ -818,7 +1010,7 @@ pub fn wg_respond(
         send_counter: 0,
         replay: ReplayWindow::default(),
     };
-    Ok((peer_static, session, resp))
+    Ok((peer_static, ts, session, resp))
 }
 
 /// Complete the initiator side of a WireGuard handshake upon receiving Type 2 (92 bytes).
@@ -869,11 +1061,11 @@ mod tests {
     fn noise_ik_and_ts2021_stream_round_trip() {
         let client_k = Keypair::generate().unwrap();
         let server_k = Keypair::generate().unwrap();
+        let prologue = ts2021_prologue(106);
         let (init, msg1) =
-            NoiseInitiator::initiate(client_k.clone(), server_k.public, TS2021_PROLOGUE, b"hi")
-                .unwrap();
+            NoiseInitiator::initiate(client_k.clone(), server_k.public, &prologue, b"hi").unwrap();
         let (mut srv, client_pl, msg2) =
-            NoiseResponder::accept(&server_k, TS2021_PROLOGUE, &msg1, b"ok").unwrap();
+            NoiseResponder::accept(&server_k, &prologue, &msg1, b"ok").unwrap();
         assert_eq!(client_pl, b"hi");
         assert_eq!(srv.remote_static, client_k.public);
         let (mut cli, srv_pl) = init.finish(&msg2).unwrap();

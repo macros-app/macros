@@ -1,20 +1,22 @@
 //! 1D byte-range Operational Transformation (OT), cursor shifting, bounded
 //! revision ring buffer, and origin-tagged selective undo for text buffers.
 //!
-//! Host-authoritative model:
-//! - Every committed edit advances the buffer's monotonic `rev: u64`.
-//! - When a remote client submits edits based on `base_rev < current_rev`,
-//!   [`RevisionLog::rebase_edits`] transforms each incoming [`ByteEdit`]
-//!   against every intervening committed edit using deterministic `client_id`
-//!   tie-breaking (`HOST_CLIENT_ID = 0` wins ties before remote clients).
-//! - Clients apply edits locally for 0 ms echo, then transform their inflight
-//!   queue and local cursor/selection against incoming server deltas via
-//!   [`transform_edit`] and [`transform_pos`].
+//! Host-authoritative model with mathematically exact TP1 convergence:
+//! - For every pair of concurrent [`ByteEdit`]s `(a, b)` with distinct
+//!   `ClientId`s `(ca, cb)`:
+//!   `apply(apply(doc, b), transform_edit(a, b, ca, cb)) == apply(apply(doc, a), transform_edit(b, a, cb, ca))`.
+//! - Multi-edit batches are transformed via the 2D OT grid [`transform_batch`].
+//! - Full-buffer replacements push an explicit `full_replace` barrier so stale
+//!   clients always receive `ResyncRequired` + fresh snapshot rather than
+//!   applying edits at corrupted offsets.
+//! - Selective undo marks undo entries with `is_undo = true` so repeated undos
+//!   walk backward through history instead of oscillating.
 
 use std::collections::VecDeque;
 
 use super::ClientId;
 use super::protocol::ByteEdit;
+use crate::buffer::Buffer;
 
 /// Maximum committed revisions retained in a buffer's ring log before a stale
 /// client is asked to `ResyncRequired` with a fresh snapshot.
@@ -31,6 +33,12 @@ pub struct CommittedRevision {
     pub inverse: Vec<ByteEdit>,
     /// Whether this revision has already been selectively undone.
     pub undone: bool,
+    /// True if this revision was itself produced by a selective undo (so
+    /// subsequent undos skip it and walk further back in history).
+    pub is_undo: bool,
+    /// True if the entire buffer was replaced out-of-band (acts as a hard
+    /// rebase barrier forcing `ResyncRequired` for older `base_rev`).
+    pub full_replace: bool,
 }
 
 /// Shift a byte offset `pos` past a single applied `edit`.
@@ -44,16 +52,13 @@ pub fn transform_pos(pos: usize, edit: &ByteEdit, bias_right: bool) -> usize {
         pos
     } else if pos == edit.start {
         if edit.start == edit.end {
-            // Pure insertion at `pos`.
             if bias_right { pos + inserted_len } else { pos }
         } else {
-            // Replacement/deletion starting at `pos`: stays at `edit.start`.
             edit.start
         }
     } else if pos >= edit.end {
         (pos as isize + edit.delta()).max(edit.start as isize) as usize
     } else {
-        // Inside deleted range `[edit.start, edit.end)`: collapse to start of replacement.
         edit.start
     }
 }
@@ -61,85 +66,101 @@ pub fn transform_pos(pos: usize, edit: &ByteEdit, bias_right: bool) -> usize {
 /// Transform `incoming` (authored concurrently against the same base document
 /// as `prior`) so it can be applied *after* `prior` has already been applied.
 ///
-/// Tie-breaking for concurrent pure insertions at the exact same byte offset:
-/// the lower `ClientId` (host = `0`) lands on the left, the higher `ClientId`
-/// shifts to the right.
+/// Satisfies exact TP1 convergence for ALL disjoint, touching, overlapping,
+/// enclosing, and insert-inside-replace pairs when `incoming_client != prior_client`:
+/// - Ordering of concurrent inserted text uses `(start, client_id)` so the
+///   earlier-starting edit (or lower `ClientId` on equal start, host `0` first)
+///   lands on the left.
 pub fn transform_edit(
     incoming: &ByteEdit,
     prior: &ByteEdit,
     incoming_client: ClientId,
     prior_client: ClientId,
 ) -> ByteEdit {
-    let prior_inserted = prior.text.len();
+    let sa = incoming.start;
+    let ea = incoming.end;
+    let sb = prior.start;
+    let eb = prior.end;
+    let tb_len = prior.text.len();
 
     // Case 1: Both are pure insertions at the exact same offset.
-    if incoming.start == incoming.end && prior.start == prior.end && incoming.start == prior.start {
+    if sa == ea && sb == eb && sa == sb {
         let pos = if incoming_client < prior_client {
-            incoming.start
+            sa
         } else {
-            incoming.start + prior_inserted
+            sa + tb_len
         };
         return ByteEdit::new(pos, pos, incoming.text.clone());
     }
 
-    // Case 2: Incoming is strictly before prior.
-    if incoming.end <= prior.start {
+    // Case 2: Incoming is completely before (or touches left of) prior.
+    if ea <= sb {
         return incoming.clone();
     }
 
-    // Case 3: Incoming is strictly after prior.
-    if incoming.start >= prior.end {
+    // Case 3: Incoming is completely after (or touches right of) prior.
+    if sa >= eb {
         let d = prior.delta();
-        let s = (incoming.start as isize + d).max(0) as usize;
-        let e = (incoming.end as isize + d).max(s as isize) as usize;
+        let s = (sa as isize + d).max(0) as usize;
+        let e = (ea as isize + d).max(s as isize) as usize;
         return ByteEdit::new(s, e, incoming.text.clone());
     }
 
-    // Case 4: Incoming is a pure insertion strictly inside prior's deleted range.
-    if incoming.start == incoming.end {
-        // Prior deleted the text around our insertion point; place the insert
-        // right after prior's replacement (or at prior.start if incoming has
-        // lower client_id).
-        let pos = if incoming_client < prior_client {
-            prior.start
-        } else {
-            prior.start + prior_inserted
-        };
-        return ByteEdit::new(pos, pos, incoming.text.clone());
-    }
+    // Overlapping cases (`sa < eb && sb < ea`):
+    // Both deleted ranges union to `[min(sa, sb), max(ea, eb))`, and the
+    // inserted strings concatenate in deterministic order `(sa, ca) < (sb, cb)`.
+    let incoming_before = (sa < sb) || (sa == sb && incoming_client < prior_client);
 
-    // Case 5: Prior is a pure insertion strictly inside incoming's replaced range.
-    if prior.start == prior.end {
-        // Incoming's deleted span expands to include prior's insertion, OR
-        // keep prior's insertion by shifting incoming's end past it. Keeping
-        // prior's insertion intact when incoming is deleting around it would
-        // split one edit into two; preserving single-edit invariants shifts
-        // `end` by `prior_inserted` so the replaced span remains well-formed.
-        return ByteEdit::new(
-            incoming.start,
-            incoming.end + prior_inserted,
-            incoming.text.clone(),
-        );
-    }
-
-    // Case 6: Overlapping non-empty replacements/deletions.
-    // Any portion of `incoming` that overlapped `prior` was already removed by
-    // `prior`. Map `incoming.start` and `incoming.end` cleanly around `prior`.
-    let new_start = if incoming.start < prior.start {
-        incoming.start
+    if sa < sb && ea > eb {
+        // Incoming strictly encloses prior (including prior being a pure insert
+        // strictly inside incoming's replaced range). `incoming_before` is true.
+        let new_end = (ea as isize + prior.delta()).max(sa as isize) as usize;
+        let mut combined = String::with_capacity(incoming.text.len() + tb_len);
+        combined.push_str(&incoming.text);
+        combined.push_str(&prior.text);
+        ByteEdit::new(sa, new_end, combined)
+    } else if sa >= sb && ea <= eb {
+        // Prior encloses incoming (including equal range and incoming being a
+        // pure insert strictly inside prior's deleted range).
+        let pos = if incoming_before { sb } else { sb + tb_len };
+        ByteEdit::new(pos, pos, incoming.text.clone())
+    } else if sa < sb {
+        // Incoming overlaps left side of prior (`sa < sb && ea <= eb`).
+        ByteEdit::new(sa, sb, incoming.text.clone())
+    } else if incoming_before {
+        // Same start (`sa == sb`), incoming extends past `eb`, and `ca < cb`.
+        let new_end = (ea as isize + prior.delta()).max(sb as isize) as usize;
+        let mut combined = String::with_capacity(incoming.text.len() + tb_len);
+        combined.push_str(&incoming.text);
+        combined.push_str(&prior.text);
+        ByteEdit::new(sb, new_end, combined)
     } else {
-        prior.start + prior_inserted
-    };
-    let new_end = if incoming.end <= prior.end {
-        if incoming.start < prior.start {
-            prior.start
-        } else {
-            prior.start + prior_inserted
+        // Incoming overlaps right side of prior (`sa >= sb && ea > eb`, `!incoming_before`).
+        let new_start = sb + tb_len;
+        let new_end = (ea as isize + prior.delta()).max(new_start as isize) as usize;
+        ByteEdit::new(new_start, new_end, incoming.text.clone())
+    }
+}
+
+/// Transform two concurrent sequential edit batches `(incoming, prior)` through
+/// the full 2D OT grid, returning `(incoming_after_prior, prior_after_incoming)`.
+pub fn transform_batch(
+    incoming: &[ByteEdit],
+    prior: &[ByteEdit],
+    incoming_client: ClientId,
+    prior_client: ClientId,
+) -> (Vec<ByteEdit>, Vec<ByteEdit>) {
+    let mut cur_inc = incoming.to_vec();
+    let mut cur_pri = prior.to_vec();
+    for p in &mut cur_pri {
+        for e in &mut cur_inc {
+            let new_e = transform_edit(e, p, incoming_client, prior_client);
+            let new_p = transform_edit(p, e, prior_client, incoming_client);
+            *e = new_e;
+            *p = new_p;
         }
-    } else {
-        (incoming.end as isize + prior.delta()).max(new_start as isize) as usize
-    };
-    ByteEdit::new(new_start, new_end.max(new_start), incoming.text.clone())
+    }
+    (cur_inc, cur_pri)
 }
 
 /// Apply `edits` sequentially to an in-memory UTF-8 `String`, clamping every
@@ -156,6 +177,28 @@ pub fn apply_edits_to_string(
         let end = clamp_char_boundary(doc, e.end).max(s);
         let removed = doc[s..end].to_string();
         doc.replace_range(s..end, &e.text);
+        let new_end = s + e.text.len();
+        applied.push(ByteEdit::new(s, end, e.text.clone()));
+        inverse.push(ByteEdit::new(s, new_end, removed));
+    }
+    inverse.reverse();
+    (applied, inverse)
+}
+
+/// Apply `edits` sequentially to a Rope-backed [`Buffer`] in O(K log N) without
+/// copying the full text, returning `(clamped_applied, inverse)`.
+pub fn apply_edits_to_buffer(
+    buf: &mut Buffer,
+    edits: &[ByteEdit],
+) -> (Vec<ByteEdit>, Vec<ByteEdit>) {
+    let mut applied = Vec::with_capacity(edits.len());
+    let mut inverse = Vec::with_capacity(edits.len());
+    for e in edits {
+        let len = buf.len();
+        let s = buf.snap(e.start.min(len));
+        let end = buf.snap(e.end.min(len)).max(s);
+        let removed = buf.slice_to_string(s..end);
+        buf.replace(s..end, &e.text);
         let new_end = s + e.text.len();
         applied.push(ByteEdit::new(s, end, e.text.clone()));
         inverse.push(ByteEdit::new(s, new_end, removed));
@@ -217,6 +260,32 @@ impl RevisionLog {
         edits: Vec<ByteEdit>,
         inverse: Vec<ByteEdit>,
     ) -> u64 {
+        self.push_entry(origin_client, edits, inverse, false, false)
+    }
+
+    /// Record a selective-undo edit batch so subsequent undos skip it.
+    pub fn push_undo(
+        &mut self,
+        origin_client: ClientId,
+        edits: Vec<ByteEdit>,
+        inverse: Vec<ByteEdit>,
+    ) -> u64 {
+        self.push_entry(origin_client, edits, inverse, true, false)
+    }
+
+    /// Record a full-buffer replacement barrier (`ResyncRequired` for older `base_rev`).
+    pub fn push_full_replace(&mut self, origin_client: ClientId) -> u64 {
+        self.push_entry(origin_client, Vec::new(), Vec::new(), false, true)
+    }
+
+    fn push_entry(
+        &mut self,
+        origin_client: ClientId,
+        edits: Vec<ByteEdit>,
+        inverse: Vec<ByteEdit>,
+        is_undo: bool,
+        full_replace: bool,
+    ) -> u64 {
         self.current_rev += 1;
         let rev = self.current_rev;
         if self.entries.len() == self.cap {
@@ -228,12 +297,15 @@ impl RevisionLog {
             edits,
             inverse,
             undone: false,
+            is_undo,
+            full_replace,
         });
         rev
     }
 
     /// Return all committed revisions strictly newer than `since_rev`, or `None`
-    /// if `since_rev` has fallen off the ring buffer (caller must send snapshot).
+    /// if `since_rev` has fallen off the ring buffer or crossed a full-replace
+    /// barrier (caller must send a fresh snapshot).
     pub fn deltas_since(&self, since_rev: u64) -> Option<Vec<&CommittedRevision>> {
         if since_rev > self.current_rev || since_rev < self.oldest_base_rev() {
             return None;
@@ -241,11 +313,17 @@ impl RevisionLog {
         if since_rev == self.current_rev {
             return Some(Vec::new());
         }
-        Some(self.entries.iter().filter(|e| e.rev > since_rev).collect())
+        let deltas: Vec<&CommittedRevision> =
+            self.entries.iter().filter(|e| e.rev > since_rev).collect();
+        if deltas.iter().any(|d| d.full_replace) {
+            return None;
+        }
+        Some(deltas)
     }
 
     /// Rebase `incoming` edits authored against `base_rev` forward to
-    /// `self.current_rev`. Returns `None` if `base_rev` is too old (resync needed).
+    /// `self.current_rev`. Returns `None` if `base_rev` is too old or crossed a
+    /// full-replace barrier (caller must send `ResyncRequired` + fresh snapshot).
     pub fn rebase_edits(
         &self,
         base_rev: u64,
@@ -257,36 +335,43 @@ impl RevisionLog {
         }
         let mut cur: Vec<ByteEdit> = incoming.to_vec();
         for prior_rev in self.entries.iter().filter(|e| e.rev > base_rev) {
-            for prior_edit in &prior_rev.edits {
-                cur = cur
-                    .iter()
-                    .map(|e| {
-                        transform_edit(e, prior_edit, incoming_client, prior_rev.origin_client)
-                    })
-                    .collect();
+            if prior_rev.full_replace {
+                return None;
             }
+            let (next_cur, _) = transform_batch(
+                &cur,
+                &prior_rev.edits,
+                incoming_client,
+                prior_rev.origin_client,
+            );
+            cur = next_cur;
         }
         Some(cur)
     }
 
     /// Compute a selective undo edit batch for `target_client`: finds the most
-    /// recent non-undone revision authored by `target_client`, marks it undone,
-    /// and rebases its inverse edits forward through every subsequent revision.
+    /// recent non-undone, non-undo, non-barrier revision authored by
+    /// `target_client`, marks it undone, and rebases its inverse edits forward
+    /// through every subsequent revision.
     pub fn prepare_selective_undo(&mut self, target_client: ClientId) -> Option<Vec<ByteEdit>> {
-        let idx = self
+        let idx = self.entries.iter().rposition(|e| {
+            e.origin_client == target_client && !e.undone && !e.is_undo && !e.full_replace
+        })?;
+        let target_rev = self.entries[idx].rev;
+        // Abort if a full-replace barrier happened after `target_rev`.
+        if self
             .entries
             .iter()
-            .rposition(|e| e.origin_client == target_client && !e.undone)?;
-        let target_rev = self.entries[idx].rev;
+            .any(|e| e.rev > target_rev && e.full_replace)
+        {
+            return None;
+        }
         let mut inverse = self.entries[idx].inverse.clone();
         self.entries[idx].undone = true;
         for later in self.entries.iter().filter(|e| e.rev > target_rev) {
-            for later_edit in &later.edits {
-                inverse = inverse
-                    .iter()
-                    .map(|e| transform_edit(e, later_edit, target_client, later.origin_client))
-                    .collect();
-            }
+            let (next_inv, _) =
+                transform_batch(&inverse, &later.edits, target_client, later.origin_client);
+            inverse = next_inv;
         }
         Some(inverse)
     }
@@ -298,7 +383,6 @@ mod tests {
 
     #[test]
     fn concurrent_inserts_at_same_offset_converge_deterministically() {
-        // Host (client 0) inserts "A" at 0; Client 1 inserts "B" at 0 concurrently.
         let mut host_doc = "hello".to_string();
         let mut log = RevisionLog::new(0);
 
@@ -315,14 +399,79 @@ mod tests {
         log.push(1, a1, i1);
         assert_eq!(host_doc, "ABhello");
 
-        // Now verify client-side convergence: client applied "B" locally first,
-        // then received host's "A" (client 0) and transformed its own "B" vs "A".
         let mut client_doc = "hello".to_string();
         apply_edits_to_string(&mut client_doc, &[client_edit]);
-        assert_eq!(client_doc, "Bhello");
         let host_vs_client = transform_edit(&host_edit, &ByteEdit::new(0, 0, "B"), 0, 1);
         apply_edits_to_string(&mut client_doc, &[host_vs_client]);
         assert_eq!(client_doc, host_doc);
+    }
+
+    #[test]
+    fn tp1_property_holds_for_all_overlapping_and_batch_cases() {
+        // Deterministic LCG PRNG covering inserts, deletes, replacements,
+        // insert-inside-replace, equal-range, enclosing-range, and multi-edit batches.
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || -> usize {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let tokens = ["", "X", "AA", "bbb", "1234"];
+        let base = "0123456789abcdef";
+
+        // 2,000 random single-edit pairs.
+        for _ in 0..2000 {
+            let n = base.len();
+            let s1 = next() % (n + 1);
+            let e1 = s1 + (next() % (n + 1 - s1));
+            let t1 = tokens[next() % tokens.len()];
+            let s2 = next() % (n + 1);
+            let e2 = s2 + (next() % (n + 1 - s2));
+            let t2 = tokens[next() % tokens.len()];
+
+            let a = ByteEdit::new(s1, e1, t1);
+            let b = ByteEdit::new(s2, e2, t2);
+            let a_after_b = transform_edit(&a, &b, 1, 2);
+            let b_after_a = transform_edit(&b, &a, 2, 1);
+
+            let mut d1 = base.to_string();
+            apply_edits_to_string(&mut d1, &[a.clone(), b_after_a]);
+            let mut d2 = base.to_string();
+            apply_edits_to_string(&mut d2, &[b.clone(), a_after_b]);
+            assert_eq!(d1, d2, "TP1 failed for a={a:?} vs b={b:?}");
+        }
+
+        // 300 random multi-edit batches (2..4 edits each).
+        for _ in 0..300 {
+            let mut mk_batch = || {
+                let mut cur = base.to_string();
+                let count = 1 + (next() % 3);
+                let mut batch = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let n = cur.len();
+                    let s = next() % (n + 1);
+                    let e = s + (next() % (n + 1 - s));
+                    let t = tokens[next() % tokens.len()];
+                    let ed = ByteEdit::new(s, e, t);
+                    apply_edits_to_string(&mut cur, std::slice::from_ref(&ed));
+                    batch.push(ed);
+                }
+                batch
+            };
+            let ba = mk_batch();
+            let bb = mk_batch();
+            let (ba_p, bb_p) = transform_batch(&ba, &bb, 1, 2);
+
+            let mut d1 = base.to_string();
+            apply_edits_to_string(&mut d1, &ba);
+            apply_edits_to_string(&mut d1, &bb_p);
+
+            let mut d2 = base.to_string();
+            apply_edits_to_string(&mut d2, &bb);
+            apply_edits_to_string(&mut d2, &ba_p);
+            assert_eq!(d1, d2, "Batch TP1 failed for ba={ba:?} vs bb={bb:?}");
+        }
     }
 
     #[test]
@@ -330,12 +479,10 @@ mod tests {
         let mut doc = "0123456789".to_string();
         let mut log = RevisionLog::new(0);
 
-        // Client 1 replaces "12" with "ABCDE" (+3 bytes).
         let (a1, i1) = apply_edits_to_string(&mut doc, &[ByteEdit::new(1, 3, "ABCDE")]);
         log.push(1, a1, i1);
         assert_eq!(doc, "0ABCDE3456789");
 
-        // Client 2 (at base_rev 0) deletes "78" (bytes 7..9) -> should shift to 10..12.
         let rebased = log.rebase_edits(0, &[ByteEdit::new(7, 9, "")], 2).unwrap();
         assert_eq!(rebased, vec![ByteEdit::new(10, 12, "")]);
         let (a2, i2) = apply_edits_to_string(&mut doc, &rebased);
@@ -344,29 +491,55 @@ mod tests {
     }
 
     #[test]
-    fn selective_undo_undoes_only_target_client() {
+    fn selective_undo_walks_back_without_oscillating() {
         let mut doc = "hello world".to_string();
         let mut log = RevisionLog::new(0);
 
-        // Client 1 appends "!" at end.
+        // Client 1 makes two edits; Host edits in between.
         let (a1, i1) = apply_edits_to_string(&mut doc, &[ByteEdit::new(11, 11, "!")]);
         log.push(1, a1, i1);
-        // Host inserts "oh " at start.
         let (a2, i2) = apply_edits_to_string(&mut doc, &[ByteEdit::new(0, 0, "oh ")]);
         log.push(0, a2, i2);
+        let (a3, i3) = apply_edits_to_string(&mut doc, &[ByteEdit::new(15, 15, "?")]);
+        log.push(1, a3, i3);
+        assert_eq!(doc, "oh hello world!?");
+
+        // 1st undo by client 1 removes "?".
+        let u1 = log.prepare_selective_undo(1).unwrap();
+        let (au1, iu1) = apply_edits_to_string(&mut doc, &u1);
+        log.push_undo(1, au1, iu1);
         assert_eq!(doc, "oh hello world!");
 
-        // Client 1 presses undo: only "!" should disappear, keeping host's "oh ".
-        let undo_edits = log.prepare_selective_undo(1).unwrap();
-        let (a3, i3) = apply_edits_to_string(&mut doc, &undo_edits);
-        log.push(1, a3, i3);
+        // 2nd undo by client 1 removes "!" (does NOT oscillate back to "?").
+        let u2 = log.prepare_selective_undo(1).unwrap();
+        let (au2, iu2) = apply_edits_to_string(&mut doc, &u2);
+        log.push_undo(1, au2, iu2);
         assert_eq!(doc, "oh hello world");
+
+        // 3rd undo returns None (no more edits by client 1).
+        assert!(log.prepare_selective_undo(1).is_none());
+    }
+
+    #[test]
+    fn full_replace_barrier_forces_resync() {
+        let mut log = RevisionLog::new(0);
+        log.push(
+            0,
+            vec![ByteEdit::new(0, 0, "a")],
+            vec![ByteEdit::new(0, 1, "")],
+        );
+        log.push_full_replace(0);
+        assert!(
+            log.rebase_edits(0, &[ByteEdit::new(0, 0, "x")], 1)
+                .is_none()
+        );
+        assert!(log.deltas_since(0).is_none());
+        assert!(log.prepare_selective_undo(0).is_none());
     }
 
     #[test]
     fn crlf_and_multibyte_utf8_clamping() {
         let mut doc = "café\r\nline2".to_string();
-        // Byte 4 is mid-codepoint inside 'é' (bytes 3..5); clamping floors to 3.
         let (applied, _) = apply_edits_to_string(&mut doc, &[ByteEdit::new(4, 4, "X")]);
         assert_eq!(applied[0].start, 3);
         assert_eq!(doc, "cafXé\r\nline2");

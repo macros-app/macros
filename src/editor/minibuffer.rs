@@ -201,6 +201,9 @@ impl Editor {
         if let Some(old) = self.minibuffer.take() {
             self.mb_cancelled(old);
         }
+        if self.mux_clients.active_remote_prompt.is_some() {
+            self.mux_client_submit_prompt_response(None, cx);
+        }
         // The in-buffer completion popup is consulted before the minibuffer
         // for Enter/Tab/arrows; left open, it would eat the read's keys.
         self.completion_popup = None;
@@ -413,6 +416,9 @@ impl Editor {
         );
         if let Some(old) = self.minibuffer.take() {
             self.mb_cancelled(old);
+        }
+        if self.mux_clients.active_remote_prompt.is_some() {
+            self.mux_client_submit_prompt_response(None, cx);
         }
         // An operator waiting on its `/` motion is abandoned with the read.
         self.vim.op = None;

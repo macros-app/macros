@@ -365,6 +365,93 @@ pub enum HexMutation {
     Delete { offset: usize, len: usize },
 }
 
+/// Validated, decoded byte-level hex mutation ready to apply to a byte buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedHexMutation {
+    Overwrite { offset: usize, bytes: Vec<u8> },
+    Insert { offset: usize, bytes: Vec<u8> },
+    Delete { offset: usize, len: usize },
+}
+
+impl HexMutation {
+    /// Decode base64 bytes and validate that payloads stay within `max_bytes`.
+    pub fn decode_checked(
+        &self,
+        max_bytes: usize,
+    ) -> Result<DecodedHexMutation, (ErrorCode, String)> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+
+        match self {
+            Self::Overwrite { offset, bytes_b64 } => {
+                let bytes = B64.decode(bytes_b64).map_err(|e| {
+                    (
+                        ErrorCode::InvalidRequest,
+                        format!("invalid hex base64: {e}"),
+                    )
+                })?;
+                if bytes.len() > max_bytes {
+                    return Err((
+                        ErrorCode::PayloadTooLarge,
+                        format!("hex edit exceeds {max_bytes} bytes"),
+                    ));
+                }
+                Ok(DecodedHexMutation::Overwrite {
+                    offset: *offset,
+                    bytes,
+                })
+            }
+            Self::Insert { offset, bytes_b64 } => {
+                let bytes = B64.decode(bytes_b64).map_err(|e| {
+                    (
+                        ErrorCode::InvalidRequest,
+                        format!("invalid hex base64: {e}"),
+                    )
+                })?;
+                if bytes.len() > max_bytes {
+                    return Err((
+                        ErrorCode::PayloadTooLarge,
+                        format!("hex insert exceeds {max_bytes} bytes"),
+                    ));
+                }
+                Ok(DecodedHexMutation::Insert {
+                    offset: *offset,
+                    bytes,
+                })
+            }
+            Self::Delete { offset, len } => Ok(DecodedHexMutation::Delete {
+                offset: *offset,
+                len: *len,
+            }),
+        }
+    }
+}
+
+impl DecodedHexMutation {
+    /// Apply this validated mutation in-place to a raw `Vec<u8>` buffer.
+    pub fn apply_to_vec(&self, buf: &mut Vec<u8>) {
+        match self {
+            Self::Overwrite { offset, bytes } => {
+                let start = (*offset).min(buf.len());
+                let end = start.saturating_add(bytes.len());
+                if end > buf.len() {
+                    buf.resize(end, 0);
+                }
+                buf[start..end].copy_from_slice(bytes);
+            }
+            Self::Insert { offset, bytes } => {
+                let pos = (*offset).min(buf.len());
+                buf.splice(pos..pos, bytes.iter().copied());
+            }
+            Self::Delete { offset, len } => {
+                let start = (*offset).min(buf.len());
+                let end = start.saturating_add(*len).min(buf.len());
+                buf.drain(start..end);
+            }
+        }
+    }
+}
+
 /// Domain action dispatched from a remote special buffer to the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -759,7 +846,7 @@ pub fn encode_server_ws_message(
 
 /// Decode a `BIN_TAG_DEFLATE_JSON` payload back to UTF-8 JSON, bounded to `max_bytes`.
 pub fn inflate_json_payload(compressed: &[u8], max_bytes: usize) -> Result<String, String> {
-    let mut dec = DeflateDecoder::new(compressed).take((max_bytes + 1) as u64);
+    let mut dec = DeflateDecoder::new(compressed).take(max_bytes.saturating_add(1) as u64);
     let mut buf = Vec::new();
     dec.read_to_end(&mut buf)
         .map_err(|e| format!("inflate json: {e}"))?;

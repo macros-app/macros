@@ -115,14 +115,19 @@ impl Editor {
 
     // --- multiple cursors -------------------------------------------------
 
-    /// Byte positions of the secondary cursors (resolved from their markers),
-    /// plus any remote mux peers viewing this buffer.
+    /// Byte positions of the local secondary cursors (resolved from their markers).
+    /// Strictly local so multi-cursor editing never mutates text at remote peers' cursors.
     pub fn extra_cursor_positions(&self) -> Vec<usize> {
-        let mut out: Vec<usize> = self
-            .extra_cursors
+        self.extra_cursors
             .iter()
             .filter_map(|s| self.script.marker_pos(s.head))
-            .collect();
+            .collect()
+    }
+
+    /// Byte positions of secondary cursors to *paint* (local extra cursors plus
+    /// remote mux peers viewing this buffer).
+    pub fn render_extra_cursor_positions(&self) -> Vec<usize> {
+        let mut out = self.extra_cursor_positions();
         if let Some(remote) = self.active.remote.as_deref() {
             let len = self.active.buffer.len();
             for peer in &remote.remote_peers {

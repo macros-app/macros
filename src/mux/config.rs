@@ -125,13 +125,7 @@ impl PairUri {
 
     /// Derive a clean default short alias (e.g. `macros-mbp.tailnet.ts.net` -> `macros-mbp`).
     pub fn default_alias(&self) -> String {
-        let host = self.authority.split(':').next().unwrap_or(&self.authority);
-        let first = host.split('.').next().unwrap_or(host);
-        if first.is_empty() {
-            "remote".to_string()
-        } else {
-            first.to_string()
-        }
+        super::http::default_alias_for_url(&self.authority)
     }
 }
 
@@ -243,26 +237,8 @@ pub fn default_config() -> SavedMuxConfig {
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
     let body = serde_json::to_string_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{body}\n"))
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(())
+    super::write_bytes_atomic_private(path, format!("{body}\n").as_bytes())
 }
 
 fn default_device_hostname() -> String {

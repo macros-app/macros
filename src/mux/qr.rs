@@ -44,22 +44,10 @@ pub fn render_qr_png_bytes(payload: &str) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
-/// Write a crisp monochrome QR code PNG for `payload` atomically to `path`.
+/// Write a crisp monochrome QR code PNG for `payload` atomically to `path` (mode `0600`).
 pub fn write_qr_png(payload: &str, path: &Path) -> Result<(), String> {
     let bytes = render_qr_png_bytes(payload)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create QR dir {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("png.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(())
+    super::write_bytes_atomic_private(path, &bytes)
 }
 
 #[cfg(test)]

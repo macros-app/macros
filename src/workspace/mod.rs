@@ -145,21 +145,27 @@ impl Workspace {
             .update(cx, |editor, cx| editor.visit_files(paths, cx));
     }
 
-    /// Attach or pair to a remote mux host (`macros --attach <url-or-pair-uri>`).
+    /// Attach or pair to a remote mux host (`macros --attach <url-or-pair-uri-or-alias>`).
     pub fn mux_attach(&self, target: &str, cx: &mut Context<Self>) {
         let target = target.trim().to_string();
         self.editor.update(cx, |editor, cx| {
             if target.starts_with("macros+pair://") {
                 editor.mux_pair_and_connect(target, None, cx);
             } else {
-                let host = target
-                    .trim_start_matches("https://")
-                    .trim_start_matches("wss://")
-                    .split([':', '/'])
-                    .next()
-                    .unwrap_or("remote");
-                let alias = host.split('.').next().unwrap_or("remote").to_string();
-                editor.mux_connect(alias, target, None, None, true, cx);
+                let hosts = crate::mux::config::load_hosts(&crate::mux::mux_state_dir());
+                if let Some(saved) = hosts.into_iter().find(|h| h.alias == target) {
+                    editor.mux_connect(
+                        saved.alias,
+                        saved.url,
+                        saved.token,
+                        saved.cert_fingerprint,
+                        true,
+                        cx,
+                    );
+                } else {
+                    let alias = crate::mux::client::default_alias_for_url(&target);
+                    editor.mux_connect(alias, target, None, None, true, cx);
+                }
             }
         });
     }

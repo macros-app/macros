@@ -22,10 +22,23 @@ fn i(v: usize) -> SteelVal {
     SteelVal::IntV(v as isize)
 }
 
+fn pair(k: &str, v: SteelVal) -> SteelVal {
+    SteelVal::ListV(vec![s(k), v].into())
+}
+
 fn opt_str(v: &SteelVal) -> Option<String> {
     match v {
-        SteelVal::BoolV(false) => None,
+        SteelVal::BoolV(false) | SteelVal::Void => None,
         _ => steel_string(v).filter(|s| !s.is_empty()),
+    }
+}
+
+/// Like [`opt_str`], but preserves empty string `""` as `Some("")` so pressing
+/// RET on a remote prompt with an empty default submits `Some("")` instead of cancel.
+fn prompt_opt_str(v: &SteelVal) -> Option<String> {
+    match v {
+        SteelVal::BoolV(false) | SteelVal::Void => None,
+        _ => steel_string(v),
     }
 }
 
@@ -56,7 +69,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     )
                 })
                 .collect();
-            let pair = |k: &str, v: SteelVal| SteelVal::ListV(vec![s(k), v].into());
             SteelVal::ListV(
                 vec![
                     pair("active", b(st.host_active)),
@@ -66,6 +78,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     pair("url", s(&st.host_url)),
                     pair("auth-url", s(&st.host_auth_url)),
                     pair("tailnet-ip", s(&st.host_tailnet_ip)),
+                    pair("bind-addr", s(&st.host_bind_addr)),
                     pair("fqdn", s(&st.host_fqdn)),
                     pair("fingerprint", s(&st.host_fingerprint)),
                     pair("clients", SteelVal::ListV(clients.into())),
@@ -136,54 +149,94 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         });
     }
 
-    // (mux-saved-hosts) → list of `(alias url pinned-fingerprint auto-connect? has-token?)`
-    // loaded from `<state_dir>/mux/hosts.json`.
-    reg.register_fn("mux-saved-hosts", || -> SteelVal {
-        let hosts = load_hosts(&mux_state_dir());
-        let rows: Vec<SteelVal> = hosts
-            .into_iter()
-            .map(|h| {
-                SteelVal::ListV(
+    {
+        // (mux-saved-hosts) → list of `(alias url pinned-fingerprint has-token?)`
+        // read from the editor-published snapshot (no disk I/O on the engine thread).
+        let shared = mux.clone();
+        reg.register_fn("mux-saved-hosts", move || -> SteelVal {
+            let st = shared.lock().unwrap();
+            let rows: Vec<SteelVal> = if !st.config.transport.is_empty() {
+                st.saved_hosts
+                    .iter()
+                    .map(|h| {
+                        SteelVal::ListV(
+                            vec![
+                                s(&h.alias),
+                                s(&h.url),
+                                s(&h.fingerprint),
+                                b(h.has_token),
+                            ]
+                            .into(),
+                        )
+                    })
+                    .collect()
+            } else {
+                drop(st);
+                load_hosts(&mux_state_dir())
+                    .into_iter()
+                    .map(|h| {
+                        SteelVal::ListV(
+                            vec![
+                                s(&h.alias),
+                                s(&h.url),
+                                s(h.cert_fingerprint.as_deref().unwrap_or("")),
+                                b(h.token.as_deref().is_some_and(|t| !t.is_empty())),
+                            ]
+                            .into(),
+                        )
+                    })
+                    .collect()
+            };
+            SteelVal::ListV(rows.into())
+        });
+    }
+
+    {
+        // (mux-config) → alist of the effective mux configuration (`transport`,
+        // `device-name`, `auth-policy`, `allowlist`, `local-port`, `control-url`, `ephemeral`).
+        let shared = mux.clone();
+        reg.register_fn("mux-config", move || -> SteelVal {
+            let st = shared.lock().unwrap();
+            if !st.config.transport.is_empty() {
+                let c = &st.config;
+                return SteelVal::ListV(
                     vec![
-                        s(&h.alias),
-                        s(&h.url),
-                        s(h.cert_fingerprint.as_deref().unwrap_or("")),
-                        b(false),
-                        b(h.token.as_deref().is_some_and(|t| !t.is_empty())),
+                        pair("transport", s(&c.transport)),
+                        pair("device-name", s(&c.device_name)),
+                        pair("auth-policy", s(&c.auth_policy)),
+                        pair("allowlist", s(&c.allowlist.join(","))),
+                        pair("local-port", i(c.local_port as usize)),
+                        pair("control-url", s(&c.control_url)),
+                        pair("ephemeral", b(c.ephemeral)),
                     ]
                     .into(),
-                )
-            })
-            .collect();
-        SteelVal::ListV(rows.into())
-    });
-
-    // (mux-config) → alist of the persisted `<state_dir>/mux/config.json` settings
-    // (`transport`, `device-name`, `auth-policy`, `allowlist`, `local-port`, `auto-share`).
-    reg.register_fn("mux-config", || -> SteelVal {
-        let cfg = load_config(&mux_state_dir());
-        let transport_str = match cfg.transport {
-            TransportMode::Tailnet => "tailscale",
-            TransportMode::LocalHttps => "local-https",
-        };
-        let policy_str = match cfg.auth_policy {
-            AuthPolicyKind::OwnerOnly => "owner-only",
-            AuthPolicyKind::TailnetAllowlist => "tailnet-allowlist",
-            AuthPolicyKind::Token => "token",
-        };
-        let pair = |k: &str, v: SteelVal| SteelVal::ListV(vec![s(k), v].into());
-        SteelVal::ListV(
-            vec![
-                pair("transport", s(transport_str)),
-                pair("device-name", s(&cfg.hostname)),
-                pair("auth-policy", s(policy_str)),
-                pair("allowlist", s(&cfg.allowlist.join(","))),
-                pair("local-port", i(cfg.local_https_port as usize)),
-                pair("auto-share", b(cfg.enabled)),
-            ]
-            .into(),
-        )
-    });
+                );
+            }
+            drop(st);
+            let cfg = load_config(&mux_state_dir());
+            let transport_str = match cfg.transport {
+                TransportMode::Tailnet => "tailscale",
+                TransportMode::LocalHttps => "local-https",
+            };
+            let policy_str = match cfg.auth_policy {
+                AuthPolicyKind::OwnerOnly => "owner-only",
+                AuthPolicyKind::TailnetAllowlist => "tailnet-allowlist",
+                AuthPolicyKind::Token => "token",
+            };
+            SteelVal::ListV(
+                vec![
+                    pair("transport", s(transport_str)),
+                    pair("device-name", s(&cfg.hostname)),
+                    pair("auth-policy", s(policy_str)),
+                    pair("allowlist", s(&cfg.allowlist.join(","))),
+                    pair("local-port", i(cfg.local_https_port as usize)),
+                    pair("control-url", s(&cfg.control_url)),
+                    pair("ephemeral", b(cfg.ephemeral)),
+                ]
+                .into(),
+            )
+        });
+    }
 
     {
         // (mux-remote-buffer-host name) → the remote host alias if `name` is an
@@ -324,12 +377,12 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         }
     );
 
-    // (mux-prompt-answer value): reply to a host-initiated remote prompt (`#f` cancels).
+    // (mux-prompt-answer value): reply to a host-initiated remote prompt (`#f` cancels; `""` submits empty).
     register_cmd!(
         reg,
         queue,
         "mux-prompt-answer",
-        (val: SteelVal) => EditorCommand::MuxPromptAnswer(opt_str(&val))
+        (val: SteelVal) => EditorCommand::MuxPromptAnswer(prompt_opt_str(&val))
     );
 
     // (mux-set-config key value): update one field in `<state_dir>/mux/config.json`.

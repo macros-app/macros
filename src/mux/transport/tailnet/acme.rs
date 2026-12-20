@@ -2,8 +2,6 @@
 //! resolver for `*.ts.net` domains using `ring` (ES256 JWS) + `rcgen` (CSR) +
 //! Tailscale `/machine/set-dns`. Zero external ACME crates, zero `aws-lc-rs`.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,15 +11,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use rcgen::{CertificateParams, DistinguishedName, KeyPair as RcgenKeyPair};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConnection, StreamOwned};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::mux::client::parse_endpoint;
-use crate::mux::transport::local_https::client_tls_config;
+use crate::mux::http::{HttpResp, http1_request};
+use crate::mux::{MAX_HTTP_BODY, write_bytes_atomic_private};
 
 /// Production Let's Encrypt ACME v2 directory URL (overridable via `MUX_ACME_DIRECTORY`).
 pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -142,8 +139,8 @@ pub fn save_cached_cert(
         let _ = std::fs::set_permissions(certs_dir, std::fs::Permissions::from_mode(0o700));
     }
     let (crt_p, key_p, meta_p) = cert_paths(certs_dir, domain);
-    write_secret_atomic(&crt_p, cert_pem.as_bytes())?;
-    write_secret_atomic(&key_p, key_pem.as_bytes())?;
+    write_bytes_atomic_private(&crt_p, cert_pem.as_bytes())?;
+    write_bytes_atomic_private(&key_p, key_pem.as_bytes())?;
     let now = now_unix();
     let meta = CertMeta {
         domain: domain.to_string(),
@@ -155,7 +152,7 @@ pub fn save_cached_cert(
 }
 
 fn cert_paths(certs_dir: &Path, domain: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let safe: String = domain
+    let mut safe: String = domain
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
@@ -165,22 +162,16 @@ fn cert_paths(certs_dir: &Path, domain: &str) -> (PathBuf, PathBuf, PathBuf) {
             }
         })
         .collect();
-    (
-        certs_dir.join(format!("{safe}.crt")),
-        certs_dir.join(format!("{safe}.key")),
-        certs_dir.join(format!("{safe}.meta.json")),
-    )
-}
-
-fn write_secret_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    while safe.contains("..") {
+        safe = safe.replace("..", "_");
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    let safe = safe.trim_matches('.');
+    let stem = if safe.is_empty() { "cert" } else { safe };
+    (
+        certs_dir.join(format!("{stem}.crt")),
+        certs_dir.join(format!("{stem}.key")),
+        certs_dir.join(format!("{stem}.meta.json")),
+    )
 }
 
 fn now_unix() -> u64 {
@@ -213,6 +204,8 @@ struct AcmeOrder {
 #[derive(Debug, Deserialize)]
 struct AcmeAuthz {
     #[serde(default)]
+    status: String,
+    #[serde(default)]
     challenges: Vec<AcmeChallenge>,
 }
 
@@ -232,6 +225,20 @@ struct AcmeChallenge {
 pub fn issue_cert_dns01<F>(
     directory_url: Option<&str>,
     domain: &str,
+    publish_txt: F,
+) -> Result<(String, String), String>
+where
+    F: FnMut(&str, &str) -> Result<(), String>,
+{
+    issue_cert_dns01_with_account_dir(directory_url, None, domain, publish_txt)
+}
+
+/// Same as [`issue_cert_dns01`], persisting/reusing the ACME ES256 account key
+/// under `account_dir` (`mode 0600`) to avoid Let's Encrypt account rate limits.
+pub fn issue_cert_dns01_with_account_dir<F>(
+    directory_url: Option<&str>,
+    account_dir: Option<&Path>,
+    domain: &str,
     mut publish_txt: F,
 ) -> Result<(String, String), String>
 where
@@ -241,6 +248,8 @@ where
     let dir_url = directory_url
         .or(env_dir.as_deref())
         .unwrap_or(LETS_ENCRYPT_DIRECTORY);
+    let is_local_mock =
+        dir_url.starts_with("http://127.0.0.1") || dir_url.starts_with("http://localhost");
 
     // 1. Fetch ACME directory.
     let dir_resp = acme_http("GET", dir_url, None, &[])?;
@@ -253,11 +262,24 @@ where
     let dir: AcmeDirectory =
         serde_json::from_slice(&dir_resp.body).map_err(|e| format!("parse ACME directory: {e}"))?;
 
-    // 2. Generate P-256 account keypair + JWK thumbprint.
+    // 2. Load or generate P-256 account keypair + JWK thumbprint.
     let rng = SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-        .map_err(|_| "generate ACME account key failed".to_string())?;
-    let acct_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+    let acct_key_path = account_dir.map(|d| d.join("acme-account.pkcs8"));
+    let pkcs8_bytes: Vec<u8> = if let Some(ref p) = acct_key_path
+        && let Ok(existing) = std::fs::read(p)
+        && EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &existing, &rng).is_ok()
+    {
+        existing
+    } else {
+        let generated = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| "generate ACME account key failed".to_string())?;
+        let bytes = generated.as_ref().to_vec();
+        if let Some(ref p) = acct_key_path {
+            let _ = write_bytes_atomic_private(p, &bytes);
+        }
+        bytes
+    };
+    let acct_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_bytes, &rng)
         .map_err(|_| "load ACME account key failed".to_string())?;
     let (jwk, thumbprint) = es256_jwk_and_thumbprint(&acct_key)?;
 
@@ -268,7 +290,7 @@ where
         .ok_or("ACME newNonce missing Replay-Nonce header")?
         .to_string();
 
-    // 4. Register account (`termsOfServiceAgreed: true`).
+    // 4. Register (or fetch existing) account (`termsOfServiceAgreed: true`).
     let acct_payload = serde_json::json!({ "termsOfServiceAgreed": true });
     let acct_resp = jws_post(
         &dir.new_account,
@@ -302,11 +324,14 @@ where
     let mut order: AcmeOrder =
         serde_json::from_slice(&order_resp.body).map_err(|e| format!("parse ACME order: {e}"))?;
 
-    // 6. Satisfy each DNS-01 authorization via Tailscale `/machine/set-dns`.
+    // 6. Satisfy each pending DNS-01 authorization via Tailscale `/machine/set-dns`.
     for authz_url in &order.authorizations {
         let authz_resp = jws_post_as_get(authz_url, &acct_key, &kid, &mut nonce)?;
         let authz: AcmeAuthz = serde_json::from_slice(&authz_resp.body)
             .map_err(|e| format!("parse ACME authz: {e}"))?;
+        if authz.status == "valid" {
+            continue;
+        }
         let chal = authz
             .challenges
             .into_iter()
@@ -317,7 +342,10 @@ where
         let txt_val = B64URL.encode(Sha256::digest(key_auth.as_bytes()));
         publish_txt(domain, &txt_val)?;
 
-        // Notify ACME server that the DNS-01 TXT record is ready.
+        if !is_local_mock {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+
         let _ = jws_post(
             &chal.url,
             &acct_key,
@@ -339,12 +367,21 @@ where
         .map_err(|e| format!("serialize CSR: {e}"))?;
     let csr_b64 = B64URL.encode(csr.der());
 
-    // 8. Poll order until `ready`, then finalize with CSR.
-    for _ in 0..30 {
+    // 8. Poll order until `ready`, aborting early if `invalid`.
+    let poll_step = if is_local_mock {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(2)
+    };
+    let poll_max = if is_local_mock { 30 } else { 45 };
+    for _ in 0..poll_max {
         if order.status == "ready" || order.status == "valid" {
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if order.status == "invalid" {
+            return Err(format!("ACME DNS-01 order became invalid for {domain}"));
+        }
+        std::thread::sleep(poll_step);
         let poll = jws_post_as_get(&order_url, &acct_key, &kid, &mut nonce)?;
         order =
             serde_json::from_slice(&poll.body).map_err(|e| format!("parse polled order: {e}"))?;
@@ -363,11 +400,14 @@ where
             .map_err(|e| format!("parse finalize order: {e}"))?;
     }
 
-    for _ in 0..30 {
+    for _ in 0..poll_max {
         if order.certificate.is_some() && order.status == "valid" {
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if order.status == "invalid" {
+            return Err(format!("ACME finalize became invalid for {domain}"));
+        }
+        std::thread::sleep(poll_step);
         let poll = jws_post_as_get(&order_url, &acct_key, &kid, &mut nonce)?;
         order =
             serde_json::from_slice(&poll.body).map_err(|e| format!("parse final order: {e}"))?;
@@ -410,7 +450,7 @@ fn jws_post(
     kid: Option<&str>,
     nonce: &mut String,
     payload: &serde_json::Value,
-) -> Result<AcmeHttpResp, String> {
+) -> Result<HttpResp, String> {
     let payload_b64 = B64URL.encode(serde_json::to_vec(payload).map_err(|e| e.to_string())?);
     jws_send_raw(url, kp, jwk, kid, nonce, &payload_b64)
 }
@@ -420,7 +460,7 @@ fn jws_post_as_get(
     kp: &EcdsaKeyPair,
     kid: &str,
     nonce: &mut String,
-) -> Result<AcmeHttpResp, String> {
+) -> Result<HttpResp, String> {
     jws_send_raw(url, kp, None, Some(kid), nonce, "")
 }
 
@@ -431,66 +471,60 @@ fn jws_send_raw(
     kid: Option<&str>,
     nonce: &mut String,
     payload_b64: &str,
-) -> Result<AcmeHttpResp, String> {
-    let mut protected = serde_json::Map::new();
-    protected.insert("alg".into(), serde_json::json!("ES256"));
-    protected.insert("nonce".into(), serde_json::json!(nonce.as_str()));
-    protected.insert("url".into(), serde_json::json!(url));
-    if let Some(j) = jwk {
-        protected.insert("jwk".into(), j.clone());
-    }
-    if let Some(k) = kid {
-        protected.insert("kid".into(), serde_json::json!(k));
-    }
-    let protected_b64 = B64URL.encode(
-        serde_json::to_vec(&serde_json::Value::Object(protected)).map_err(|e| e.to_string())?,
-    );
-    let signing_input = format!("{protected_b64}.{payload_b64}");
-    let sig = kp
-        .sign(&SystemRandom::new(), signing_input.as_bytes())
-        .map_err(|_| "ES256 JWS sign failed".to_string())?;
-    let sig_b64 = B64URL.encode(sig.as_ref());
+) -> Result<HttpResp, String> {
+    for attempt in 0..2 {
+        let mut protected = serde_json::Map::new();
+        protected.insert("alg".into(), serde_json::json!("ES256"));
+        protected.insert("nonce".into(), serde_json::json!(nonce.as_str()));
+        protected.insert("url".into(), serde_json::json!(url));
+        if let Some(j) = jwk {
+            protected.insert("jwk".into(), j.clone());
+        }
+        if let Some(k) = kid {
+            protected.insert("kid".into(), serde_json::json!(k));
+        }
+        let protected_b64 = B64URL.encode(
+            serde_json::to_vec(&serde_json::Value::Object(protected)).map_err(|e| e.to_string())?,
+        );
+        let signing_input = format!("{protected_b64}.{payload_b64}");
+        let sig = kp
+            .sign(&SystemRandom::new(), signing_input.as_bytes())
+            .map_err(|_| "ES256 JWS sign failed".to_string())?;
+        let sig_b64 = B64URL.encode(sig.as_ref());
 
-    let body = serde_json::to_vec(&serde_json::json!({
-        "protected": protected_b64,
-        "payload": payload_b64,
-        "signature": sig_b64,
-    }))
-    .map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "protected": protected_b64,
+            "payload": payload_b64,
+            "signature": sig_b64,
+        }))
+        .map_err(|e| e.to_string())?;
 
-    let resp = acme_http("POST", url, Some("application/jose+json"), &body)?;
-    if let Some(next_nonce) = resp.header("replay-nonce") {
-        *nonce = next_nonce.to_string();
+        let resp = acme_http("POST", url, Some("application/jose+json"), &body)?;
+        if let Some(next_nonce) = resp.header("replay-nonce") {
+            *nonce = next_nonce.to_string();
+        }
+        if resp.status == 400
+            && attempt == 0
+            && String::from_utf8_lossy(&resp.body).contains("badNonce")
+        {
+            continue;
+        }
+        if resp.status == 429 {
+            let retry = resp.header("retry-after").unwrap_or("3600");
+            return Err(format!(
+                "ACME rate limited (429 Too Many Requests; Retry-After: {retry}s)"
+            ));
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(format!(
+                "ACME POST {url} failed (HTTP {}): {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        return Ok(resp);
     }
-    if resp.status == 429 {
-        let retry = resp.header("retry-after").unwrap_or("3600");
-        return Err(format!(
-            "ACME rate limited (429 Too Many Requests; Retry-After: {retry}s)"
-        ));
-    }
-    if !(200..300).contains(&resp.status) {
-        return Err(format!(
-            "ACME POST {url} failed (HTTP {}): {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body)
-        ));
-    }
-    Ok(resp)
-}
-
-struct AcmeHttpResp {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl AcmeHttpResp {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
+    Err(format!("ACME POST {url} failed after badNonce retry"))
 }
 
 fn acme_http(
@@ -498,108 +532,18 @@ fn acme_http(
     url: &str,
     content_type: Option<&str>,
     body: &[u8],
-) -> Result<AcmeHttpResp, String> {
-    let is_plain = url.starts_with("http://");
-    let ep = parse_endpoint(url)?;
-    let addr = (ep.host.as_str(), ep.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("ACME resolve {}:{}: {e}", ep.host, ep.port))?
-        .next()
-        .ok_or_else(|| format!("ACME no addr for {}:{}", ep.host, ep.port))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
-        .map_err(|e| format!("ACME connect: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
-
-    let path = if ep.base_path.is_empty() {
-        "/".to_string()
-    } else {
-        ep.base_path.clone()
-    };
-    let host_hdr = if ep.port == 443 || (is_plain && ep.port == 80) {
-        ep.host.clone()
-    } else {
-        format!("{}:{}", ep.host, ep.port)
-    };
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    if let Some(ct) = content_type {
-        req.push_str(&format!("Content-Type: {ct}\r\n"));
-    }
-    req.push_str("\r\n");
-
-    if is_plain {
-        do_http_io(tcp, req.as_bytes(), body)
-    } else {
-        let tls = client_tls_config(None)?;
-        let sni =
-            ServerName::try_from(ep.host.clone()).map_err(|e| format!("ACME SNI invalid: {e}"))?;
-        let conn = ClientConnection::new(tls, sni).map_err(|e| format!("ACME TLS init: {e}"))?;
-        let mut s = StreamOwned::new(conn, tcp);
-        while s.conn.is_handshaking() {
-            s.conn
-                .complete_io(&mut s.sock)
-                .map_err(|e| format!("ACME TLS handshake: {e}"))?;
-        }
-        do_http_io(s, req.as_bytes(), body)
-    }
-}
-
-fn do_http_io<S: Read + Write>(
-    mut stream: S,
-    head: &[u8],
-    body: &[u8],
-) -> Result<AcmeHttpResp, String> {
-    stream
-        .write_all(head)
-        .and_then(|_| stream.write_all(body))
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("ACME HTTP write: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("ACME HTTP read status: {e}"))?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("ACME malformed status: {}", status_line.trim()))?;
-
-    let mut headers = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("ACME HTTP read header: {e}"))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-
-    let mut resp_body = Vec::new();
-    if let Some(cl) = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-    {
-        resp_body.resize(cl, 0);
-        reader
-            .read_exact(&mut resp_body)
-            .map_err(|e| format!("ACME HTTP read body: {e}"))?;
-    } else if status != 204 && !status_line.contains("HEAD") {
-        let _ = reader.read_to_end(&mut resp_body);
-    }
-
-    Ok(AcmeHttpResp {
-        status,
-        headers,
-        body: resp_body,
-    })
+) -> Result<HttpResp, String> {
+    let headers: Vec<(&str, &str)> = content_type
+        .map(|ct| vec![("Content-Type", ct)])
+        .unwrap_or_default();
+    http1_request(
+        url,
+        method,
+        None,
+        &headers,
+        body,
+        None,
+        Duration::from_secs(20),
+        MAX_HTTP_BODY,
+    )
 }

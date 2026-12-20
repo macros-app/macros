@@ -20,19 +20,41 @@ use base64::engine::general_purpose::STANDARD as B64;
 
 use crate::buffer::Buffer;
 use crate::mux::config::{AuthPolicyKind, TransportMode, load_config};
-use crate::mux::ot::{RevisionLog, clamp_char_boundary};
+use crate::mux::ot::{RevisionLog, apply_edits_to_buffer};
 use crate::mux::protocol::{
-    BufferSummary, ByteEdit, ClientMsg, DecorationState, ErrorCode, HexMutation, ServerMsg,
-    TextMeta, ViewportHint,
+    BufferSummary, ClientMsg, DecorationState, ErrorCode, ServerMsg, TextMeta, ViewportHint,
 };
 use crate::mux::server::{MuxBackend, MuxHub, MuxServer, new_session_id};
 use crate::mux::transport::local_https::LocalHttpsTransport;
 use crate::mux::transport::tailnet::{TailnetConfig, TailnetTransport};
 use crate::mux::transport::{AuthPolicy, MuxTransport, TransportStatus};
 use crate::mux::{
-    AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, PeerPermissions,
-    is_excluded_buffer, mux_state_dir, random_hex,
+    AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, MAX_EDIT_BYTES,
+    PeerPermissions, is_excluded_buffer, mux_state_dir, random_hex,
 };
+
+static DAEMON_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_daemon_signal(_sig: libc::c_int) {
+    DAEMON_STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_daemon_signal_handlers() {
+    DAEMON_STOP.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    // SAFETY: `on_daemon_signal` only calls an async-signal-safe atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            on_daemon_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            on_daemon_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
 
 /// One headless buffer managed by [`SessionCore`].
 pub struct HeadlessDoc {
@@ -340,13 +362,15 @@ impl MuxBackend for HeadlessMuxBackend {
                     }];
                 }
                 let mut core = self.core.lock().unwrap();
-                let Some(doc) = core.docs.get_mut(&buf_id) else {
+                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                if !allowed {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::BufferNotFound,
                         message: format!("buffer {buf_id} not found"),
                         client_op_id: Some(client_op_id),
                     }];
-                };
+                }
+                let doc = core.docs.get_mut(&buf_id).unwrap();
                 if doc.read_only {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::ReadOnlyOrNarrowed,
@@ -361,38 +385,29 @@ impl MuxBackend for HeadlessMuxBackend {
                         client_op_id: Some(client_op_id),
                     }];
                 };
-                let mut inverse = Vec::with_capacity(rebased.len());
-                for e in &rebased {
-                    let snap = doc.buffer.full_text();
-                    let s = clamp_char_boundary(&snap, e.start.min(snap.len()));
-                    let en = clamp_char_boundary(&snap, e.end.min(snap.len())).max(s);
-                    let removed = snap[s..en].to_string();
-                    doc.buffer.replace(s..en, &e.text);
-                    inverse.push(ByteEdit::new(s, s + e.text.len(), removed));
-                }
-                inverse.reverse();
+                let (applied, inverse) = apply_edits_to_buffer(&mut doc.buffer, &rebased);
                 doc.modified = true;
-                let rev = doc.rev_log.push(client_id, rebased.clone(), inverse);
+                let rev = doc.rev_log.push(client_id, applied.clone(), inverse);
                 drop(core);
 
-                let delta = ServerMsg::TextDelta {
+                self.hub.broadcast_to_subscribers_except(
                     buf_id,
-                    rev,
-                    origin_client: client_id,
-                    ack_client_op: Some(client_op_id),
-                    edits: rebased.clone(),
-                };
-                self.hub.broadcast_to_subscribers(
-                    buf_id,
+                    Some(client_id),
                     ServerMsg::TextDelta {
                         buf_id,
                         rev,
                         origin_client: client_id,
                         ack_client_op: None,
-                        edits: rebased,
+                        edits: applied.clone(),
                     },
                 );
-                vec![delta]
+                vec![ServerMsg::TextDelta {
+                    buf_id,
+                    rev,
+                    origin_client: client_id,
+                    ack_client_op: Some(client_op_id),
+                    edits: applied,
+                }]
             }
             ClientMsg::HexEdit {
                 buf_id,
@@ -407,14 +422,33 @@ impl MuxBackend for HeadlessMuxBackend {
                         client_op_id: Some(client_op_id),
                     }];
                 }
+                let decoded = match op.decode_checked(MAX_EDIT_BYTES) {
+                    Ok(d) => d,
+                    Err((code, message)) => {
+                        return vec![ServerMsg::Error {
+                            code,
+                            message,
+                            client_op_id: Some(client_op_id),
+                        }];
+                    }
+                };
                 let mut core = self.core.lock().unwrap();
-                let Some(doc) = core.docs.get_mut(&buf_id) else {
+                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                if !allowed {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::BufferNotFound,
                         message: format!("buffer {buf_id} not found"),
                         client_op_id: Some(client_op_id),
                     }];
-                };
+                }
+                let doc = core.docs.get_mut(&buf_id).unwrap();
+                if doc.read_only {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::ReadOnlyOrNarrowed,
+                        message: "buffer is read-only".into(),
+                        client_op_id: Some(client_op_id),
+                    }];
+                }
                 let Some(bytes) = doc.hex_bytes.as_mut() else {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::InvalidRequest,
@@ -422,31 +456,15 @@ impl MuxBackend for HeadlessMuxBackend {
                         client_op_id: Some(client_op_id),
                     }];
                 };
-                match &op {
-                    HexMutation::Overwrite { offset, bytes_b64 } => {
-                        let data = B64.decode(bytes_b64).unwrap_or_default();
-                        let s = (*offset).min(bytes.len());
-                        let e = (s + data.len()).min(bytes.len());
-                        bytes.splice(s..e, data);
-                    }
-                    HexMutation::Insert { offset, bytes_b64 } => {
-                        let data = B64.decode(bytes_b64).unwrap_or_default();
-                        let s = (*offset).min(bytes.len());
-                        bytes.splice(s..s, data);
-                    }
-                    HexMutation::Delete { offset, len } => {
-                        let s = (*offset).min(bytes.len());
-                        let e = (s + *len).min(bytes.len());
-                        bytes.drain(s..e);
-                    }
-                }
+                decoded.apply_to_vec(bytes);
                 let new_len = bytes.len();
                 doc.modified = true;
                 let rev = doc.rev_log.push(client_id, vec![], vec![]);
                 drop(core);
 
-                self.hub.broadcast_to_subscribers(
+                self.hub.broadcast_to_subscribers_except(
                     buf_id,
+                    Some(client_id),
                     ServerMsg::HexDelta {
                         buf_id,
                         rev,
@@ -474,7 +492,19 @@ impl MuxBackend for HeadlessMuxBackend {
                     }];
                 }
                 let mut core = self.core.lock().unwrap();
-                match core.open_file(Path::new(&path)) {
+                let p = Path::new(&path);
+                let basename = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.clone());
+                if is_excluded_buffer(&basename, Some(&path), &core.exclude_patterns) {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: format!("path '{path}' matches sensitive exclusion pattern"),
+                        client_op_id: None,
+                    }];
+                }
+                match core.open_file(p) {
                     Ok(id) => {
                         let summary = SessionCore::summary_of(&core.docs[&id]);
                         drop(core);
@@ -497,13 +527,15 @@ impl MuxBackend for HeadlessMuxBackend {
                     }];
                 }
                 let mut core = self.core.lock().unwrap();
-                let Some(doc) = core.docs.get_mut(&buf_id) else {
+                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                if !allowed {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::BufferNotFound,
                         message: format!("buffer {buf_id} not found"),
                         client_op_id: None,
                     }];
-                };
+                }
+                let doc = core.docs.get_mut(&buf_id).unwrap();
                 let Some(path) = doc.path.clone() else {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::InvalidRequest,
@@ -523,6 +555,9 @@ impl MuxBackend for HeadlessMuxBackend {
                     }];
                 }
                 doc.modified = false;
+                let summary = SessionCore::summary_of(doc);
+                drop(core);
+                self.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
                 vec![]
             }
             ClientMsg::KillBuffer { buf_id } => {
@@ -534,6 +569,14 @@ impl MuxBackend for HeadlessMuxBackend {
                     }];
                 }
                 let mut core = self.core.lock().unwrap();
+                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                if !allowed {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                }
                 if core.docs.remove(&buf_id).is_some() {
                     drop(core);
                     self.hub.broadcast_all(ServerMsg::BufferRemoved { buf_id });
@@ -583,20 +626,28 @@ pub fn run_serve(args: &[String]) -> i32 {
                     continue;
                 }
             }
-            "--port" => {
-                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+            "--port" => match args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                Some(v) => {
                     port = v;
                     i += 2;
                     continue;
                 }
-            }
-            "--bind" => {
-                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<IpAddr>().ok()) {
+                None => {
+                    eprintln!("macros --serve: invalid or missing value for --port");
+                    return 2;
+                }
+            },
+            "--bind" => match args.get(i + 1).and_then(|s| s.parse::<IpAddr>().ok()) {
+                Some(v) => {
                     bind_addr = v;
                     i += 2;
                     continue;
                 }
-            }
+                None => {
+                    eprintln!("macros --serve: invalid or missing value for --bind");
+                    return 2;
+                }
+            },
             "--auth-key" => {
                 if let Some(v) = args.get(i + 1) {
                     auth_key = Some(v.clone());
@@ -629,6 +680,9 @@ pub fn run_serve(args: &[String]) -> i32 {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".into());
     let mut core = SessionCore::new(hostname.clone(), cwd);
+    if !cfg.exclude_patterns.is_empty() {
+        core.exclude_patterns = cfg.exclude_patterns.clone();
+    }
     for f in &files {
         if let Err(e) = core.open_file(f) {
             eprintln!("macros --serve: warning: {e}");
@@ -641,11 +695,18 @@ pub fn run_serve(args: &[String]) -> i32 {
         hub: hub.clone(),
     });
 
-    let (transport, auth_policy): (Arc<dyn MuxTransport>, AuthPolicy) = match transport_mode {
+    let auth_handle: Arc<Mutex<AuthPolicy>>;
+    let pairing_slot: Arc<Mutex<Option<Arc<crate::mux::server::PairingStore>>>> =
+        Arc::new(Mutex::new(None));
+    let transport: Arc<dyn MuxTransport> = match transport_mode {
         TransportMode::LocalHttps => {
-            let tok = token
-                .or_else(|| random_hex(24).ok())
-                .unwrap_or_else(|| "macros-headless-token".into());
+            let tok = match token.or_else(|| random_hex(24).ok()) {
+                Some(t) => t,
+                None => {
+                    eprintln!("macros --serve: OS CSPRNG failed while generating bearer token");
+                    return 1;
+                }
+            };
             let tr = match LocalHttpsTransport::bind(bind_addr, port, None) {
                 Ok(t) => Arc::new(t),
                 Err(e) => {
@@ -653,37 +714,80 @@ pub fn run_serve(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            (
-                tr,
-                AuthPolicy::Token {
-                    token: tok,
-                    level: AccessLevel::Owner,
-                },
-            )
+            auth_handle = Arc::new(Mutex::new(AuthPolicy::Token {
+                token: tok,
+                level: AccessLevel::Owner,
+            }));
+            tr
         }
         TransportMode::Tailnet => {
             let policy = match cfg.auth_policy {
-                AuthPolicyKind::Token => AuthPolicy::Token {
-                    token: token
-                        .or_else(|| random_hex(24).ok())
-                        .unwrap_or_else(|| "macros-headless-token".into()),
-                    level: AccessLevel::Owner,
+                AuthPolicyKind::Token => {
+                    let tok = match token.or_else(|| random_hex(24).ok()) {
+                        Some(t) => t,
+                        None => {
+                            eprintln!("macros --serve: OS CSPRNG failed while generating token");
+                            return 1;
+                        }
+                    };
+                    AuthPolicy::Token {
+                        token: tok,
+                        level: AccessLevel::Owner,
+                    }
+                }
+                AuthPolicyKind::TailnetAllowlist => AuthPolicy::TailnetAllowlist {
+                    owner_user_id: None,
+                    host_is_tagged: false,
+                    entries: cfg
+                        .allowlist
+                        .iter()
+                        .map(|u| (u.clone(), AccessLevel::ReadWrite))
+                        .collect(),
+                    bearer_token: token,
                 },
-                _ => AuthPolicy::OwnerOnly {
+                AuthPolicyKind::OwnerOnly => AuthPolicy::OwnerOnly {
                     owner_user_id: None,
                     owner_login: None,
                     host_is_tagged: false,
                     bearer_token: token,
                 },
             };
-            let ts = Arc::new(TailnetTransport::start(TailnetConfig {
+            auth_handle = Arc::new(Mutex::new(policy));
+            let auth_for_owner = auth_handle.clone();
+            let pairing_for_status = pairing_slot.clone();
+            let auth_for_status = auth_handle.clone();
+            Arc::new(TailnetTransport::start(TailnetConfig {
                 hostname: hostname.clone(),
                 control_url: cfg.control_url.clone(),
                 auth_key,
                 ephemeral,
                 state_dir,
                 open_browser_on_auth: false,
-                on_status: Some(Arc::new(|st| match st {
+                on_owner: Some(Arc::new(move |uid, login, is_tagged| {
+                    let mut guard = auth_for_owner.lock().unwrap();
+                    match &mut *guard {
+                        AuthPolicy::OwnerOnly {
+                            owner_user_id,
+                            owner_login,
+                            host_is_tagged,
+                            ..
+                        } => {
+                            *owner_user_id = uid;
+                            *owner_login = login;
+                            *host_is_tagged = is_tagged;
+                        }
+                        AuthPolicy::TailnetAllowlist {
+                            owner_user_id,
+                            host_is_tagged,
+                            ..
+                        } => {
+                            *owner_user_id = uid;
+                            *host_is_tagged = is_tagged;
+                        }
+                        AuthPolicy::Token { .. } => {}
+                    }
+                })),
+                on_status: Some(Arc::new(move |st| match st {
                     TransportStatus::NeedsAuth { auth_url } => {
                         println!(
                             "Approve this Macros Tailscale device in your browser:\n  {auth_url}"
@@ -695,8 +799,23 @@ pub fn run_serve(args: &[String]) -> i32 {
                     } => {
                         eprintln!("{message}\n  {admin_dns_url}");
                     }
-                    TransportStatus::Online { base_url, .. } => {
+                    TransportStatus::Online { fqdn, base_url, .. } => {
                         println!("Macros headless mux server online at {base_url}");
+                        if let Some(store) = pairing_for_status.lock().unwrap().as_ref() {
+                            let granted_token = match &*auth_for_status.lock().unwrap() {
+                                AuthPolicy::Token { token, .. } => Some(token.clone()),
+                                AuthPolicy::OwnerOnly { bearer_token, .. }
+                                | AuthPolicy::TailnetAllowlist { bearer_token, .. } => {
+                                    bearer_token.clone()
+                                }
+                            };
+                            if let Ok(p) =
+                                store.generate(&fqdn, None, granted_token, AccessLevel::Owner)
+                            {
+                                println!("Pairing URI: {}", p.uri);
+                                println!("Pair Code:   {} (valid 5 min, single-use)", p.code);
+                            }
+                        }
                     }
                     TransportStatus::Error { message } => {
                         eprintln!("macros --serve: Tailscale error: {message}");
@@ -704,21 +823,23 @@ pub fn run_serve(args: &[String]) -> i32 {
                     _ => {}
                 })),
                 ..Default::default()
-            }));
-            (ts, policy)
+            }))
         }
     };
 
-    let server = MuxServer::start(transport.clone(), auth_policy, backend, hub);
-    if let Ok(pairing) = server.create_pairing(AccessLevel::Owner) {
+    let server = MuxServer::start_with_auth_handle(transport.clone(), auth_handle, backend, hub);
+    *pairing_slot.lock().unwrap() = Some(server.pairing().clone());
+    if transport_mode == TransportMode::LocalHttps
+        && let Ok(pairing) = server.create_pairing(AccessLevel::Owner)
+    {
         println!("Endpoint:    https://{}", server.authority());
         println!("Pairing URI: {}", pairing.uri);
         println!("Pair Code:   {} (valid 5 min, single-use)", pairing.code);
     }
 
-    // Block until Ctrl-C / termination signal.
-    let stop = Arc::new(AtomicBool::new(false));
-    while !stop.load(Ordering::SeqCst) {
+    // Block until Ctrl-C / SIGTERM cleanly stops the server.
+    install_daemon_signal_handlers();
+    while !DAEMON_STOP.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
     }
     server.stop("daemon shutting down");

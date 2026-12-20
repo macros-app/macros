@@ -37,21 +37,27 @@
           (mux-open-remote-buffer alias remote-name))
         (switch-to-buffer sel))))
 
-;; Build one Helm source per connected remote host, with `host:name` candidates
+;; Build one Helm source for remote host `alias`, with `host:name` candidates
 ;; and dimmed kind marginalia (`text`, `special`, `term`, `grid`, `hex`).
+(define (helm-remote-source-for alias all-remote)
+  (let ((cands (map (lambda (rb)
+                      (list (nth rb 1) (nth rb 3)))
+                    (filter (lambda (rb) (equal? (nth rb 0) alias))
+                            all-remote))))
+    (list (string-append "Remote: " alias)
+          cands
+          (list (list "Open remote buffer" 'helm-open-remote-buffer)))))
+
+;; Build one Helm source per connected remote host.
 (define (helm-remote-buffer-sources)
   (let ((hosts (mux-connected-hosts))
         (all-remote (mux-remote-buffers)))
-    (map (lambda (h)
-           (let* ((alias (nth h 0))
-                  (cands (map (lambda (rb)
-                                (list (nth rb 1) (nth rb 3)))
-                              (filter (lambda (rb) (equal? (nth rb 0) alias))
-                                      all-remote))))
-             (list (string-append "Remote: " alias)
-                   cands
-                   (list (list "Open remote buffer" 'helm-open-remote-buffer)))))
+    (map (lambda (h) (helm-remote-source-for (nth h 0) all-remote))
          hosts)))
+
+;; Open Helm scoped strictly to remote buffers on host `alias`.
+(define (helm-remote-buffers-for alias)
+  (helm (list (helm-remote-source-for alias (mux-remote-buffers)))))
 
 (define (helm-buffers)
   (helm (cons (list "Buffers" (map helm-buffer-candidate (buffer-names))

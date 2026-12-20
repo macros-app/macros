@@ -45,6 +45,8 @@ impl Editor {
         self.active.line_faces = faces;
         self.move_to(0, cx);
         self.active.modified = false;
+        let new_id = self.active.id;
+        self.mux_host_on_buffer_added(new_id);
         cx.notify();
     }
 
@@ -71,6 +73,7 @@ impl Editor {
         if self.active.name == name {
             // Active: identical to the in-place branch of `render_buffer`.
             self.active.line_icons.clear();
+            self.active.line_images.clear();
             let line = self.active.buffer.line_index_at_byte(self.point());
             // A refresh keeps the view where the user left it: restoring point's
             // line must not scroll back to point (they may have wheel-scrolled
@@ -114,6 +117,7 @@ impl Editor {
             doc.reset_undo(); // see the active branch above
             doc.line_faces = faces;
             doc.line_icons.clear();
+            doc.line_images.clear();
             doc.overlays = Overlays::default();
             doc.modified = false;
             doc.special = Some(mode);

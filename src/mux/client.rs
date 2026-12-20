@@ -2,27 +2,27 @@
 //! Multiplexer (`MuxServer`) over `*.ts.net` (WebPKI) or local HTTPS (pinned
 //! SHA-256 certificate fingerprint).
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io;
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use tungstenite::http::Request;
 use tungstenite::{Message, WebSocket};
 
-use super::BufferId;
 use super::config::PairUri;
+use super::http::{HttpResp, connect_tls, http1_request};
+pub use super::http::{default_alias_for_url, normalize_base_url, parse_endpoint};
 use super::protocol::{
     BIN_TAG_DEFLATE_JSON, BIN_TAG_TERM_INPUT, BufferSummary, ClientMsg, PairExchangeRequest,
     PairExchangeResponse, ServerMsg, SessionInfo, decode_binary_frame, encode_binary_frame,
     inflate_json_payload,
 };
-use super::transport::local_https::client_tls_config;
+use super::{BufferId, MAX_EDIT_BYTES, MAX_HTTP_BODY};
 
 /// Connection parameters for a remote Macros mux host.
 #[derive(Debug, Clone)]
@@ -144,157 +144,7 @@ impl MuxClientHandle {
     }
 }
 
-/// Parsed HTTPS endpoint `(host, port, base_path)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedEndpoint {
-    pub host: String,
-    pub port: u16,
-    pub base_path: String,
-}
-
-/// Parse `https://host:port`, `wss://host:port`, or bare `host:port` / `host`.
-pub fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("empty host URL".into());
-    }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("wss://"))
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("ws://"))
-        .unwrap_or(trimmed);
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
-        None => (rest, ""),
-    };
-    if authority.is_empty() {
-        return Err(format!("missing host in URL: {raw}"));
-    }
-
-    // Handle bracketed IPv6 `[::1]:7433` or standard `host:port`.
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some(close_idx) = after_open.find(']') else {
-            return Err(format!("unclosed IPv6 bracket in URL: {raw}"));
-        };
-        let host = after_open[..close_idx].to_string();
-        let tail = &after_open[close_idx + 1..];
-        let port = if let Some(p_str) = tail.strip_prefix(':') {
-            p_str
-                .parse::<u16>()
-                .map_err(|_| format!("invalid port in URL: {raw}"))?
-        } else {
-            443
-        };
-        (host, port)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let port = p_str
-            .parse::<u16>()
-            .map_err(|_| format!("invalid port in URL: {raw}"))?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), 443)
-    };
-
-    if host.is_empty() {
-        return Err(format!("empty hostname in URL: {raw}"));
-    }
-    Ok(ParsedEndpoint {
-        host,
-        port,
-        base_path: path.to_string(),
-    })
-}
-
-/// Normalize a user-supplied URL to canonical `https://host[:port]`.
-pub fn normalize_base_url(raw: &str) -> Result<String, String> {
-    let ep = parse_endpoint(raw)?;
-    let host_part = if ep.host.contains(':') {
-        format!("[{}]", ep.host)
-    } else {
-        ep.host
-    };
-    if ep.port == 443 {
-        Ok(format!("https://{host_part}{}", ep.base_path))
-    } else {
-        Ok(format!("https://{host_part}:{}{}", ep.port, ep.base_path))
-    }
-}
-
-/// Open a TLS stream to `ep` using WebPKI roots or a pinned SHA-256 fingerprint.
-fn connect_tls(
-    ep: &ParsedEndpoint,
-    pinned_fingerprint: Option<&str>,
-    timeout: Duration,
-) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
-    let addrs: Vec<_> = (ep.host.as_str(), ep.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {}:{}: {e}", ep.host, ep.port))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("no addresses resolved for {}:{}", ep.host, ep.port));
-    }
-
-    let mut last_err = None;
-    let mut tcp = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => {
-                tcp = Some(stream);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let tcp = tcp.ok_or_else(|| {
-        format!(
-            "TCP connect to {}:{} failed: {}",
-            ep.host,
-            ep.port,
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown error".into())
-        )
-    })?;
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
-
-    let tls_cfg = client_tls_config(pinned_fingerprint)?;
-    let server_name = ServerName::try_from(ep.host.clone())
-        .or_else(|_| ServerName::try_from("localhost".to_string()))
-        .map_err(|e| format!("invalid TLS server name: {e}"))?;
-    let conn = ClientConnection::new(tls_cfg, server_name)
-        .map_err(|e| format!("TLS client init failed: {e}"))?;
-    let mut stream = StreamOwned::new(conn, tcp);
-    // Drive handshake explicitly so errors surface immediately.
-    while stream.conn.is_handshaking() {
-        stream
-            .conn
-            .complete_io(&mut stream.sock)
-            .map_err(|e| format!("TLS handshake failed: {e}"))?;
-    }
-    Ok(stream)
-}
-
-/// Minimal HTTP/1.1 response returned by [`http_request_tls`].
-struct HttpResp {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl HttpResp {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-/// Perform one HTTP/1.1 request over TLS (`Connection: close`).
+/// Perform one HTTP/1.1 request over TLS (`Connection: close`) via shared [`http1_request`].
 fn http_request_tls(
     url: &str,
     method: &str,
@@ -304,77 +154,24 @@ fn http_request_tls(
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<HttpResp, String> {
-    let ep = parse_endpoint(url)?;
-    let mut stream = connect_tls(&ep, pinned_fingerprint, Duration::from_secs(10))?;
-
-    let full_path = format!("{}{}", ep.base_path, path);
-    let host_header = if ep.port == 443 {
-        ep.host.clone()
-    } else {
-        format!("{}:{}", ep.host, ep.port)
-    };
-    let mut req = format!(
-        "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
+    let mut headers: Vec<(&str, String)> = Vec::new();
     if let Some(tok) = token.filter(|t| !t.is_empty()) {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        headers.push(("Authorization", format!("Bearer {tok}")));
     }
     if let Some(ct) = content_type {
-        req.push_str(&format!("Content-Type: {ct}\r\n"));
+        headers.push(("Content-Type", ct.to_string()));
     }
-    req.push_str("\r\n");
-
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| stream.write_all(body))
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("HTTPS write failed: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("HTTPS read status failed: {e}"))?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP status line: {}", status_line.trim()))?;
-
-    let mut headers = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("HTTPS header read failed: {e}"))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-
-    let mut resp_body = Vec::new();
-    if let Some(cl) = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-    {
-        resp_body.resize(cl, 0);
-        reader
-            .read_exact(&mut resp_body)
-            .map_err(|e| format!("HTTPS body read failed: {e}"))?;
-    } else {
-        let _ = reader.read_to_end(&mut resp_body);
-    }
-
-    Ok(HttpResp {
-        status,
-        headers,
-        body: resp_body,
-    })
+    let header_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    http1_request(
+        url,
+        method,
+        Some(path),
+        &header_refs,
+        body,
+        pinned_fingerprint,
+        Duration::from_secs(10),
+        MAX_HTTP_BODY,
+    )
 }
 
 /// Exchange a one-time `macros+pair://` URI for a persistent host bearer token.
@@ -506,11 +303,7 @@ fn connect_ws(
         cfg.pinned_fingerprint.as_deref(),
         Duration::from_secs(10),
     )?;
-    let host_header = if ep.port == 443 {
-        ep.host.clone()
-    } else {
-        format!("{}:{}", ep.host, ep.port)
-    };
+    let host_header = ep.host_header();
     let uri = format!("wss://{host_header}{}/v1/mux", ep.base_path);
     let mut builder = Request::builder()
         .uri(&uri)
@@ -532,8 +325,11 @@ fn connect_ws(
         .body(())
         .map_err(|e| format!("WS request build error: {e}"))?;
 
-    let (mut ws, _resp) =
-        tungstenite::client(req, stream).map_err(|e| format!("WebSocket upgrade failed: {e}"))?;
+    let ws_cfg = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_EDIT_BYTES + (1 << 20)))
+        .max_frame_size(Some(MAX_EDIT_BYTES + (1 << 20)));
+    let (mut ws, _resp) = tungstenite::client::client_with_config(req, stream, Some(ws_cfg))
+        .map_err(|e| format!("WebSocket upgrade failed: {e}"))?;
     let _ = ws
         .get_mut()
         .sock
@@ -543,6 +339,69 @@ fn connect_ws(
         .sock
         .set_write_timeout(Some(Duration::from_secs(10)));
     Ok(ws)
+}
+
+fn decode_ws_server_msg(msg: Message) -> Result<Option<ServerMsg>, String> {
+    match msg {
+        Message::Text(txt) => serde_json::from_str::<ServerMsg>(txt.as_str())
+            .map(Some)
+            .map_err(|e| format!("malformed ServerMsg JSON: {e}")),
+        Message::Binary(bin) => {
+            let (tag, _, payload) = decode_binary_frame(&bin)?;
+            if tag == BIN_TAG_DEFLATE_JSON {
+                let json = inflate_json_payload(payload, 32 * 1024 * 1024)?;
+                serde_json::from_str::<ServerMsg>(&json)
+                    .map(Some)
+                    .map_err(|e| format!("malformed deflated ServerMsg JSON: {e}"))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Send `ClientMsg::Hello` immediately and wait for `ServerMsg::Welcome` before
+/// declaring the session connected (no `/v1/session` race or fake permissions).
+fn complete_hello_handshake(
+    ws: &mut WebSocket<StreamOwned<ClientConnection, TcpStream>>,
+    client_name: &str,
+    shutdown: &AtomicBool,
+) -> Result<ServerMsg, String> {
+    let hello = ClientMsg::Hello {
+        protocol_min: super::PROTOCOL_MIN_VERSION,
+        protocol_max: super::PROTOCOL_VERSION,
+        client_name: client_name.to_string(),
+        capabilities: vec!["deflate".to_string()],
+    };
+    let json = serde_json::to_string(&hello).map_err(|e| format!("serialize Hello: {e}"))?;
+    ws.send(Message::Text(json.into()))
+        .map_err(|e| format!("send Hello: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err("closed".into());
+        }
+        match ws.read() {
+            Ok(Message::Ping(p)) => {
+                let _ = ws.send(Message::Pong(p));
+            }
+            Ok(Message::Close(_)) => return Err("server closed during Hello".into()),
+            Ok(frame) => match decode_ws_server_msg(frame)? {
+                Some(welcome @ ServerMsg::Welcome { .. }) => return Ok(welcome),
+                Some(ServerMsg::Error { message, .. }) => {
+                    return Err(format!("server rejected Hello: {message}"));
+                }
+                _ => {}
+            },
+            Err(tungstenite::Error::Io(ref e))
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+            }
+            Err(e) => return Err(format!("read Welcome failed: {e}")),
+        }
+    }
+    Err("timed out waiting for server Welcome".into())
 }
 
 /// Persistent client worker loop with exponential backoff reconnect.
@@ -557,7 +416,6 @@ fn run_client_loop<F>(
     let mut attempt: u32 = 0;
 
     while !shutdown.load(Ordering::SeqCst) {
-        // Connect WebSocket.
         let mut ws = match connect_ws(&cfg) {
             Ok(ws) => ws,
             Err(err) => {
@@ -567,55 +425,75 @@ fn run_client_loop<F>(
                     attempt,
                     reason: err,
                 });
-                if sleep_with_shutdown(&shutdown, &rx, backoff_delay(attempt)) {
+                if sleep_with_shutdown(&shutdown, backoff_delay(attempt)) {
                     break;
                 }
                 continue;
             }
         };
 
-        // Fetch session info (best effort; synthesize minimal info on transient error).
-        let session = fetch_session_info(
-            &cfg.url,
-            cfg.token.as_deref(),
-            cfg.pinned_fingerprint.as_deref(),
-        )
-        .unwrap_or_else(|_| SessionInfo {
-            protocol: super::PROTOCOL_VERSION,
-            session_id: String::new(),
-            host: cfg.alias.clone(),
-            macros_version: env!("CARGO_PKG_VERSION").to_string(),
-            cwd: String::new(),
-            capabilities: Vec::new(),
-            buffer_count: 0,
-            client_count: 1,
-            peer_user: None,
-            peer_node: None,
-            permissions: super::PeerPermissions::for_level(super::AccessLevel::Owner),
-        });
+        let welcome = match complete_hello_handshake(&mut ws, &cfg.client_name, &shutdown) {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = ws.close(None);
+                if shutdown.load(Ordering::SeqCst) {
+                    on_event(MuxClientEvent::Disconnected {
+                        alias: cfg.alias.clone(),
+                        reason: "closed".into(),
+                    });
+                    break;
+                }
+                attempt = attempt.saturating_add(1);
+                on_event(MuxClientEvent::Reconnecting {
+                    alias: cfg.alias.clone(),
+                    attempt,
+                    reason: err,
+                });
+                if sleep_with_shutdown(&shutdown, backoff_delay(attempt)) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let session = match &welcome {
+            ServerMsg::Welcome {
+                protocol,
+                capabilities,
+                session_id,
+                host,
+                policy,
+                ..
+            } => SessionInfo {
+                protocol: *protocol,
+                session_id: session_id.clone(),
+                host: host.clone(),
+                macros_version: env!("CARGO_PKG_VERSION").to_string(),
+                cwd: String::new(),
+                capabilities: capabilities.clone(),
+                buffer_count: 0,
+                client_count: 1,
+                peer_user: None,
+                peer_node: None,
+                permissions: policy.clone(),
+            },
+            _ => unreachable!(),
+        };
 
         attempt = 0;
+        on_event(MuxClientEvent::ServerMsg {
+            alias: cfg.alias.clone(),
+            msg: welcome,
+        });
         on_event(MuxClientEvent::Connected {
             alias: cfg.alias.clone(),
             session,
         });
 
-        // Send protocol handshake `Hello` first (required by MuxServer), then
-        // immediately request `ListBuffers` so `list-buffers` populates right away.
-        let hello = ClientMsg::Hello {
-            protocol_min: super::PROTOCOL_MIN_VERSION,
-            protocol_max: super::PROTOCOL_VERSION,
-            client_name: cfg.client_name.clone(),
-            capabilities: vec!["deflate".to_string()],
-        };
-        if let Ok(json) = serde_json::to_string(&hello) {
-            let _ = ws.send(Message::Text(json.into()));
-        }
         if let Ok(json) = serde_json::to_string(&ClientMsg::ListBuffers) {
             let _ = ws.send(Message::Text(json.into()));
         }
 
-        // Pump outbound & inbound frames until error or shutdown.
         let disconnect_reason = pump_ws(&cfg.alias, &mut ws, &rx, &shutdown, &on_event);
         let _ = ws.close(None);
 
@@ -633,7 +511,7 @@ fn run_client_loop<F>(
             attempt,
             reason: disconnect_reason,
         });
-        if sleep_with_shutdown(&shutdown, &rx, backoff_delay(attempt)) {
+        if sleep_with_shutdown(&shutdown, backoff_delay(attempt)) {
             on_event(MuxClientEvent::Disconnected {
                 alias: cfg.alias.clone(),
                 reason: "closed".into(),
@@ -686,25 +564,6 @@ where
         }
 
         match ws.read() {
-            Ok(Message::Text(txt)) => {
-                if let Ok(msg) = serde_json::from_str::<ServerMsg>(txt.as_str()) {
-                    on_event(MuxClientEvent::ServerMsg {
-                        alias: alias.to_string(),
-                        msg,
-                    });
-                }
-            }
-            Ok(Message::Binary(bin)) => {
-                if let Ok((BIN_TAG_DEFLATE_JSON, _, payload)) = decode_binary_frame(&bin)
-                    && let Ok(json) = inflate_json_payload(payload, 32 * 1024 * 1024)
-                    && let Ok(msg) = serde_json::from_str::<ServerMsg>(&json)
-                {
-                    on_event(MuxClientEvent::ServerMsg {
-                        alias: alias.to_string(),
-                        msg,
-                    });
-                }
-            }
             Ok(Message::Ping(p)) => {
                 let _ = ws.send(Message::Pong(p));
             }
@@ -716,9 +575,18 @@ where
                     .unwrap_or_else(|| "server closed connection".into());
                 return reason;
             }
+            Ok(frame) => match decode_ws_server_msg(frame) {
+                Ok(Some(msg)) => {
+                    on_event(MuxClientEvent::ServerMsg {
+                        alias: alias.to_string(),
+                        msg,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => return e,
+            },
             Err(tungstenite::Error::Io(ref e))
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 // Normal poll wakeup to flush outbound queue.
             }
@@ -733,22 +601,11 @@ fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_millis(ms)
 }
 
-fn sleep_with_shutdown(
-    shutdown: &AtomicBool,
-    rx: &Receiver<OutboundItem>,
-    total: Duration,
-) -> bool {
+fn sleep_with_shutdown(shutdown: &AtomicBool, total: Duration) -> bool {
     let step = Duration::from_millis(50);
     let mut waited = Duration::ZERO;
     while waited < total {
         if shutdown.load(Ordering::SeqCst) {
-            return true;
-        }
-        if matches!(
-            rx.try_recv(),
-            Ok(OutboundItem::Shutdown) | Err(TryRecvError::Disconnected)
-        ) {
-            shutdown.store(true, Ordering::SeqCst);
             return true;
         }
         let d = step.min(total - waited);

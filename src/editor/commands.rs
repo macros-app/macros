@@ -1625,138 +1625,177 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), EditorCommand> {
         use crate::mux::config::{
-            AuthPolicyKind, TransportMode, load_config, remove_host, save_config,
+            AuthPolicyKind, SavedMuxConfig, TransportMode, load_config, remove_host, save_config,
         };
         use crate::mux::transport::AuthPolicy;
         use crate::mux::transport::local_https::LocalHttpsTransport;
         use crate::mux::{AccessLevel, mux_state_dir, random_hex};
         use EditorCommand::*;
 
+        fn parse_allowlist_entries(allowlist: &[String]) -> Vec<(String, AccessLevel)> {
+            allowlist
+                .iter()
+                .filter_map(|item| {
+                    let t = item.trim();
+                    if t.is_empty() {
+                        return None;
+                    }
+                    if let Some((id, lvl)) = t.rsplit_once(':') {
+                        let access = match lvl {
+                            "ro" | "read-only" => AccessLevel::ReadOnly,
+                            "owner" => AccessLevel::Owner,
+                            _ => AccessLevel::ReadWrite,
+                        };
+                        Some((id.to_string(), access))
+                    } else {
+                        Some((t.to_string(), AccessLevel::ReadWrite))
+                    }
+                })
+                .collect()
+        }
+
+        fn parse_allowlist_csv(csv: &str) -> Vec<String> {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn build_auth_policy(
+            cfg: &SavedMuxConfig,
+            owner_user_id: Option<u64>,
+            owner_login: Option<String>,
+            host_is_tagged: bool,
+            existing_token: Option<String>,
+        ) -> Result<AuthPolicy, String> {
+            match cfg.auth_policy {
+                AuthPolicyKind::TailnetAllowlist => Ok(AuthPolicy::TailnetAllowlist {
+                    owner_user_id,
+                    host_is_tagged,
+                    entries: parse_allowlist_entries(&cfg.allowlist),
+                    bearer_token: existing_token,
+                }),
+                AuthPolicyKind::Token => {
+                    let token = match existing_token {
+                        Some(t) if !t.is_empty() => t,
+                        _ => random_hex(24)?,
+                    };
+                    Ok(AuthPolicy::Token {
+                        token,
+                        level: AccessLevel::Owner,
+                    })
+                }
+                AuthPolicyKind::OwnerOnly => Ok(AuthPolicy::OwnerOnly {
+                    owner_user_id,
+                    owner_login,
+                    host_is_tagged,
+                    bearer_token: existing_token,
+                }),
+            }
+        }
+
+        /// Update the running host's live `AuthPolicy` in place while preserving
+        /// resolved Tailscale owner identity and any existing bearer token.
+        fn apply_live_policy(editor: &mut Editor, cfg: &SavedMuxConfig) {
+            let Some(host) = &editor.mux_host else {
+                return;
+            };
+            let auth = host.server.auth_handle();
+            let mut guard = auth.lock().unwrap();
+            let (uid, login, tagged, existing_tok) = match &*guard {
+                AuthPolicy::OwnerOnly {
+                    owner_user_id,
+                    owner_login,
+                    host_is_tagged,
+                    bearer_token,
+                } => (
+                    *owner_user_id,
+                    owner_login.clone(),
+                    *host_is_tagged,
+                    bearer_token.clone(),
+                ),
+                AuthPolicy::TailnetAllowlist {
+                    owner_user_id,
+                    host_is_tagged,
+                    bearer_token,
+                    ..
+                } => (*owner_user_id, None, *host_is_tagged, bearer_token.clone()),
+                AuthPolicy::Token { token, .. } => (None, None, false, Some(token.clone())),
+            };
+            if let Ok(updated) = build_auth_policy(cfg, uid, login, tagged, existing_tok) {
+                *guard = updated;
+            }
+        }
+
         let state_dir = mux_state_dir();
         match command {
             MuxHostStart { transport } => {
-                let mut cfg = load_config(&state_dir);
-                let mode = if transport.trim().is_empty() {
-                    cfg.transport
-                } else {
-                    TransportMode::parse(&transport)
-                };
-                cfg.transport = mode;
+                let mut cfg = self.effective_mux_config(cx);
+                if !transport.trim().is_empty() {
+                    cfg.transport = TransportMode::parse(&transport);
+                }
                 let _ = save_config(&state_dir, &cfg);
 
-                let settings = cx.global::<crate::settings::Settings>();
-                let host_name = if let Some(cli_name) = crate::launch::mux_name_override() {
-                    cli_name
-                } else if !settings.mux_hostname().trim().is_empty() {
-                    settings.mux_hostname().to_string()
-                } else if !cfg.hostname.trim().is_empty() {
+                let host_name = if cfg.hostname.trim().is_empty() {
+                    "macros".to_string()
+                } else {
                     cfg.hostname.clone()
-                } else {
-                    "macros".into()
                 };
-                let port = if cfg.local_https_port != 0 {
-                    cfg.local_https_port
-                } else {
-                    settings.mux_local_https_port() as u16
-                };
-                let auth_policy = match cfg.auth_policy {
-                    AuthPolicyKind::TailnetAllowlist => {
-                        let entries = cfg
-                            .allowlist
-                            .iter()
-                            .filter_map(|item| {
-                                let t = item.trim();
-                                if t.is_empty() {
-                                    return None;
-                                }
-                                if let Some((id, lvl)) = t.rsplit_once(':') {
-                                    let access = match lvl {
-                                        "ro" | "read-only" => AccessLevel::ReadOnly,
-                                        "owner" => AccessLevel::Owner,
-                                        _ => AccessLevel::ReadWrite,
-                                    };
-                                    Some((id.to_string(), access))
-                                } else {
-                                    Some((t.to_string(), AccessLevel::ReadWrite))
-                                }
-                            })
-                            .collect();
-                        AuthPolicy::TailnetAllowlist {
-                            owner_user_id: None,
-                            host_is_tagged: false,
-                            entries,
-                            bearer_token: None,
-                        }
+                let auth_policy = match build_auth_policy(&cfg, None, None, false, None) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.echo(format!("mux: failed to initialize auth: {e}"), cx);
+                        return Ok(());
                     }
-                    AuthPolicyKind::Token => AuthPolicy::Token {
-                        token: random_hex(24).unwrap_or_else(|_| "macros-token".into()),
-                        level: AccessLevel::Owner,
-                    },
-                    AuthPolicyKind::OwnerOnly => AuthPolicy::OwnerOnly {
-                        owner_user_id: None,
-                        owner_login: None,
-                        host_is_tagged: false,
-                        bearer_token: None,
-                    },
                 };
 
-                if mode == TransportMode::Tailnet {
-                    let control_url = if !settings.mux_control_url().trim().is_empty() {
-                        settings.mux_control_url().to_string()
-                    } else {
-                        cfg.control_url.clone()
-                    };
-                    let ephemeral = crate::launch::mux_ephemeral_override()
-                        || settings.mux_ephemeral()
-                        || cfg.ephemeral;
+                if cfg.transport == TransportMode::Tailnet {
                     let auth_key = std::env::var("MACROS_TAILSCALE_AUTHKEY")
                         .or_else(|_| std::env::var("TS_AUTHKEY"))
                         .ok()
                         .filter(|s| !s.trim().is_empty());
 
-                    // Shared slot filled once `start_mux_host` starts the server so
-                    // `on_owner` immediately updates `MuxServer`'s AuthPolicy with
-                    // the device creator's Tailscale user ID & tagged-device status!
-                    let policy_template = auth_policy.clone();
-                    let auth_slot: std::sync::Arc<
-                        std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<AuthPolicy>>>>,
-                    > = std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let auth_slot_cb = auth_slot.clone();
+                    // Pre-create shared `auth_handle` and request channel BEFORE starting
+                    // `TailnetTransport` so `on_owner` and `on_status` never race with startup!
+                    let auth_handle = std::sync::Arc::new(std::sync::Mutex::new(auth_policy));
+                    let auth_for_owner = auth_handle.clone();
+                    let (req_tx, req_rx) = futures::channel::mpsc::unbounded();
+                    let tx_for_status = req_tx.clone();
 
                     let ts_cfg = crate::mux::transport::tailnet::TailnetConfig {
                         hostname: host_name.clone(),
-                        control_url,
+                        control_url: cfg.control_url.clone(),
                         auth_key,
-                        ephemeral,
+                        ephemeral: cfg.ephemeral,
                         state_dir: state_dir.clone(),
                         open_browser_on_auth: true,
+                        on_status: Some(std::sync::Arc::new(move |_st| {
+                            let _ = tx_for_status
+                                .unbounded_send(super::mux_host::MuxHostRequest::StatusChanged);
+                        })),
                         on_owner: Some(std::sync::Arc::new(move |uid, login, is_tagged| {
-                            if let Some(auth_lock) = auth_slot_cb.lock().unwrap().as_ref() {
-                                let updated = match &policy_template {
-                                    AuthPolicy::OwnerOnly { bearer_token, .. } => {
-                                        AuthPolicy::OwnerOnly {
-                                            owner_user_id: uid,
-                                            owner_login: login,
-                                            host_is_tagged: is_tagged,
-                                            bearer_token: bearer_token.clone(),
-                                        }
-                                    }
-                                    AuthPolicy::TailnetAllowlist {
-                                        entries,
-                                        bearer_token,
-                                        ..
-                                    } => AuthPolicy::TailnetAllowlist {
-                                        owner_user_id: uid,
-                                        host_is_tagged: is_tagged,
-                                        entries: entries.clone(),
-                                        bearer_token: bearer_token.clone(),
-                                    },
-                                    AuthPolicy::Token { token, level } => AuthPolicy::Token {
-                                        token: token.clone(),
-                                        level: *level,
-                                    },
-                                };
-                                *auth_lock.lock().unwrap() = updated;
+                            let mut guard = auth_for_owner.lock().unwrap();
+                            match &mut *guard {
+                                AuthPolicy::OwnerOnly {
+                                    owner_user_id,
+                                    owner_login,
+                                    host_is_tagged,
+                                    ..
+                                } => {
+                                    *owner_user_id = uid;
+                                    *owner_login = login;
+                                    *host_is_tagged = is_tagged;
+                                }
+                                AuthPolicy::TailnetAllowlist {
+                                    owner_user_id,
+                                    host_is_tagged,
+                                    ..
+                                } => {
+                                    *owner_user_id = uid;
+                                    *host_is_tagged = is_tagged;
+                                }
+                                AuthPolicy::Token { .. } => {}
                             }
                         })),
                         ..Default::default()
@@ -1764,10 +1803,14 @@ impl Editor {
                     let tr = std::sync::Arc::new(
                         crate::mux::transport::tailnet::TailnetTransport::start(ts_cfg),
                     );
-                    self.start_mux_host(tr, auth_policy, host_name.clone(), cx);
-                    if let Some(host) = &self.mux_host {
-                        *auth_slot.lock().unwrap() = Some(host.server.auth_handle());
-                    }
+                    self.start_mux_host_full(
+                        tr,
+                        auth_handle,
+                        TransportMode::Tailnet,
+                        host_name.clone(),
+                        (req_tx, req_rx),
+                        cx,
+                    );
                     self.echo(
                         format!(
                             "mux: starting Tailscale device '{host_name}' (browser approval will open automatically)"
@@ -1776,20 +1819,29 @@ impl Editor {
                     );
                 } else {
                     let bind_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-                    let token_for_local = match &auth_policy {
+                    let token_for_local = match auth_policy {
                         AuthPolicy::Token { .. } => auth_policy,
-                        _ => AuthPolicy::Token {
-                            token: random_hex(24).unwrap_or_else(|_| "macros-token".into()),
-                            level: AccessLevel::Owner,
+                        _ => match random_hex(24) {
+                            Ok(token) => AuthPolicy::Token {
+                                token,
+                                level: AccessLevel::Owner,
+                            },
+                            Err(e) => {
+                                self.echo(format!("mux: CSPRNG failed: {e}"), cx);
+                                return Ok(());
+                            }
                         },
                     };
-                    match LocalHttpsTransport::bind(bind_ip, port, None) {
+                    match LocalHttpsTransport::bind(bind_ip, cfg.local_https_port, None) {
                         Ok(tr) => {
                             let url = format!("https://127.0.0.1:{}", tr.local_addr().port());
-                            self.start_mux_host(
+                            let (req_tx, req_rx) = futures::channel::mpsc::unbounded();
+                            self.start_mux_host_full(
                                 std::sync::Arc::new(tr),
-                                token_for_local,
+                                std::sync::Arc::new(std::sync::Mutex::new(token_for_local)),
+                                TransportMode::LocalHttps,
                                 host_name,
+                                (req_tx, req_rx),
                                 cx,
                             );
                             self.echo(format!("mux: hosting on {url}"), cx);
@@ -1821,36 +1873,33 @@ impl Editor {
                 if let Some(host) = &self.mux_host {
                     host.hub.kick(client_id);
                     self.echo(format!("mux: kicked client #{client_id}"), cx);
-                    self.publish_mux_ui_snapshot();
-                    self.refresh_mux_dashboard(cx);
+                    self.mux_ui_changed(cx);
                 }
             }
             MuxHostSetAuthPolicy(policy) => {
                 let mut cfg = load_config(&state_dir);
                 cfg.auth_policy = AuthPolicyKind::parse(&policy);
                 let _ = save_config(&state_dir, &cfg);
+                apply_live_policy(self, &cfg);
                 self.echo(format!("mux: auth policy set to {policy}"), cx);
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.mux_ui_changed(cx);
             }
             MuxHostSetAllowlist(csv) => {
                 let mut cfg = load_config(&state_dir);
-                cfg.allowlist = csv
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                cfg.allowlist = parse_allowlist_csv(&csv);
                 let _ = save_config(&state_dir, &cfg);
+                apply_live_policy(self, &cfg);
                 self.echo(format!("mux: allowlist updated ({csv})"), cx);
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.mux_ui_changed(cx);
             }
             MuxHostSetBufferShared { name, shared } => {
                 if let Some(id) = self.doc_by_name(&name).map(|d| d.id) {
-                    self.mux_host_set_buffer_shared(id, shared, cx);
-                    let verb = if shared { "shared" } else { "hidden" };
-                    self.echo(format!("mux: buffer '{name}' {verb}"), cx);
+                    if self.mux_host_set_buffer_shared(id, shared, cx) {
+                        let verb = if shared { "shared" } else { "hidden" };
+                        self.echo(format!("mux: buffer '{name}' {verb}"), cx);
+                    } else {
+                        self.echo("mux: host is not running", cx);
+                    }
                 } else {
                     self.echo(format!("mux: buffer '{name}' not found"), cx);
                 }
@@ -1873,40 +1922,44 @@ impl Editor {
             MuxRemoveSavedHost(alias) => {
                 let _ = remove_host(&state_dir, &alias);
                 self.echo(format!("mux: removed saved host '{alias}'"), cx);
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.mux_ui_changed(cx);
             }
             MuxOpenRemoteBuffer { alias, remote_name } => {
                 self.mux_open_remote_buffer(&alias, &remote_name, cx);
             }
             MuxPromptAnswer(val) => {
-                self.mux_client_submit_prompt_response(val);
+                self.mux_client_submit_prompt_response(val, cx);
             }
             MuxSetConfigField { key, value } => {
                 let mut cfg = load_config(&state_dir);
                 match key.as_str() {
                     "transport" => cfg.transport = TransportMode::parse(&value),
                     "device-name" => cfg.hostname = value,
-                    "auth-policy" => cfg.auth_policy = AuthPolicyKind::parse(&value),
+                    "auth-policy" => {
+                        cfg.auth_policy = AuthPolicyKind::parse(&value);
+                        apply_live_policy(self, &cfg);
+                    }
                     "allowlist" => {
-                        cfg.allowlist = value
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
+                        cfg.allowlist = parse_allowlist_csv(&value);
+                        apply_live_policy(self, &cfg);
                     }
                     "local-port" => {
                         if let Ok(p) = value.parse::<u16>() {
                             cfg.local_https_port = p;
+                        } else {
+                            self.echo(format!("mux: invalid port '{value}'"), cx);
+                            return Ok(());
                         }
                     }
-                    "auto-share" => cfg.enabled = value == "true" || value == "1",
-                    _ => {}
+                    "control-url" => cfg.control_url = value,
+                    "ephemeral" => cfg.ephemeral = value == "true" || value == "1",
+                    _ => {
+                        self.echo(format!("mux: unknown config key '{key}'"), cx);
+                        return Ok(());
+                    }
                 }
                 let _ = save_config(&state_dir, &cfg);
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.mux_ui_changed(cx);
             }
             other => return Err(other),
         }

@@ -28,6 +28,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod daemon;
+pub mod http;
 pub mod ot;
 pub mod protocol;
 pub mod qr;
@@ -71,6 +72,18 @@ pub enum BufferKind {
     Terminal,
     Grid,
     Hex,
+}
+
+impl BufferKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Special => "special",
+            Self::Terminal => "term",
+            Self::Grid => "grid",
+            Self::Hex => "hex",
+        }
+    }
 }
 
 /// Access level granted to an authenticated peer.
@@ -191,18 +204,64 @@ pub fn mux_cache_dir() -> PathBuf {
         .join("mux")
 }
 
+/// Atomically write sensitive bytes (`hosts.json`, `config.json`, ACME keys,
+/// pairing QR PNGs) to `path` with mode `0600` created from the very first open
+/// (zero `0644 -> 0600` TOCTOU window) and a randomized temp filename in `path`'s
+/// directory (ensuring parent dir is `0700` on Unix).
+pub fn write_bytes_atomic_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let suffix = random_hex(8).unwrap_or_else(|_| format!("{}", std::process::id()));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("mux");
+    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
 /// Default sensitive-buffer exclusion globs (hidden from mux unless explicitly
 /// shared via `mux-share-buffer`).
 pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     "*authinfo*",
+    "*secrets*",
+    "*gpg*",
     "*.gpg",
+    ".env*",
     "*.env",
     "*.env.*",
     "*.pem",
     "*.key",
+    "id_rsa*",
+    "id_ed25519*",
     "*mcp-server*",
     "*mux*",
-    "*mux-log*",
 ];
 
 /// Simple glob match supporting `*` wildcards (case-insensitive on ASCII).

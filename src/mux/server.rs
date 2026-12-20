@@ -13,8 +13,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tungstenite::WebSocket;
@@ -23,8 +23,8 @@ use tungstenite::protocol::Role;
 use super::config::format_pair_uri;
 use super::protocol::{
     BIN_TAG_TERM_INPUT, BufferSummary, ClientMsg, CursorState, ErrorCode, PairExchangeRequest,
-    PairExchangeResponse, ServerMsg, SessionInfo, ViewportHint, decode_binary_frame,
-    encode_server_ws_message,
+    PairExchangeResponse, ServerMsg, SessionInfo, SpecialInput, ViewportHint, WireTermDelta,
+    decode_binary_frame, encode_server_ws_message,
 };
 use super::transport::{AuthPolicy, MuxStream, MuxTransport, PeerIdentity, TransportStatus};
 use super::{
@@ -35,6 +35,12 @@ use super::{
 
 /// Default lifetime of a single-use pairing code generated in `*mux*` (5 min).
 pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(300);
+/// Auto-revoke an active pairing code after this many failed guess attempts.
+const MAX_PAIRING_ATTEMPTS: u32 = 5;
+/// Maximum number of concurrent in-flight connection handler threads.
+const MAX_INFLIGHT_CONNS: usize = MAX_CLIENTS * 2 + 16;
+/// Maximum number of sub-edits allowed in a single `TextEdit` batch.
+const MAX_EDITS_PER_BATCH: usize = 4096;
 
 /// Metadata about a connected client, shown in `*mux*` (`Connected clients`).
 #[derive(Debug, Clone)]
@@ -58,10 +64,25 @@ pub struct ActivePairing {
     pub level: AccessLevel,
 }
 
-/// Thread-safe store of active single-use pairing codes.
-#[derive(Default)]
+struct PairingState {
+    active: Option<ActivePairing>,
+    failed_attempts: u32,
+}
+
+/// Thread-safe store of active single-use pairing codes with brute-force lockout.
 pub struct PairingStore {
-    inner: Mutex<Option<ActivePairing>>,
+    inner: Mutex<PairingState>,
+}
+
+impl Default for PairingStore {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(PairingState {
+                active: None,
+                failed_attempts: 0,
+            }),
+        }
+    }
 }
 
 impl PairingStore {
@@ -82,39 +103,53 @@ impl PairingStore {
             granted_token,
             level,
         };
-        *self.inner.lock().unwrap() = Some(pairing.clone());
+        let mut guard = self.inner.lock().unwrap();
+        guard.active = Some(pairing.clone());
+        guard.failed_attempts = 0;
         Ok(pairing)
     }
 
     pub fn active(&self) -> Option<ActivePairing> {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(p) = guard.as_ref()
+        if let Some(p) = guard.active.as_ref()
             && Instant::now() >= p.expires_at
         {
-            *guard = None;
+            guard.active = None;
+            guard.failed_attempts = 0;
         }
-        guard.clone()
+        guard.active.clone()
     }
 
     pub fn revoke(&self) {
-        *self.inner.lock().unwrap() = None;
+        let mut guard = self.inner.lock().unwrap();
+        guard.active = None;
+        guard.failed_attempts = 0;
     }
 
-    /// Atomically validate and consume `code` (single-use).
+    /// Atomically validate and consume `code` (single-use; auto-revokes after
+    /// [`MAX_PAIRING_ATTEMPTS`] wrong guesses).
     pub fn redeem(&self, code: &str) -> Result<ActivePairing, &'static str> {
         let mut guard = self.inner.lock().unwrap();
-        let Some(active) = guard.as_ref() else {
+        let Some(active) = guard.active.as_ref() else {
             return Err("no active pairing code");
         };
         if Instant::now() >= active.expires_at {
-            *guard = None;
+            guard.active = None;
+            guard.failed_attempts = 0;
             return Err("pairing code expired");
         }
         let normalized_got = code.trim().to_ascii_uppercase();
         if !constant_time_eq(active.code.as_bytes(), normalized_got.as_bytes()) {
+            guard.failed_attempts += 1;
+            if guard.failed_attempts >= MAX_PAIRING_ATTEMPTS {
+                guard.active = None;
+                guard.failed_attempts = 0;
+                return Err("pairing code revoked after too many failed attempts");
+            }
             return Err("invalid pairing code");
         }
-        Ok(guard.take().unwrap())
+        guard.failed_attempts = 0;
+        Ok(guard.active.take().unwrap())
     }
 }
 
@@ -174,10 +209,30 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn log(&self, line: String);
 }
 
+/// Merge a newer incremental terminal delta into an older queued delta so
+/// coalescing under backpressure never drops earlier dirty rows.
+fn merge_term_deltas(older: &mut WireTermDelta, newer: WireTermDelta) {
+    let mut rows: HashMap<usize, super::protocol::WireTermRow> =
+        older.dirty_rows.drain(..).map(|r| (r.row, r)).collect();
+    for r in newer.dirty_rows {
+        rows.insert(r.row, r);
+    }
+    let mut merged: Vec<_> = rows
+        .into_values()
+        .filter(|r| r.row < newer.rows as usize)
+        .collect();
+    merged.sort_by_key(|r| r.row);
+    older.dirty_rows = merged;
+    older.cols = newer.cols;
+    older.rows = newer.rows;
+    older.cursor_col = newer.cursor_col;
+    older.cursor_row = newer.cursor_row;
+    older.cursor_visible = newer.cursor_visible;
+}
+
 /// Bounded per-client outbound queue with coalescing for transient frames.
 pub(crate) struct ClientOutbox {
     queue: Mutex<OutboxInner>,
-    ready: Condvar,
 }
 
 struct OutboxInner {
@@ -194,7 +249,6 @@ impl ClientOutbox {
                 closed: false,
                 slow_consumer: false,
             }),
-            ready: Condvar::new(),
         }
     }
 
@@ -205,35 +259,72 @@ impl ClientOutbox {
         if inner.closed {
             return false;
         }
-        // Coalesce latest-wins frames (`PresenceUpdate`, `DecorationsDelta`, `TermOutput`)
-        // for the same buffer when queued ahead so bursts never starve the socket.
-        let replace_idx = match &msg {
-            ServerMsg::PresenceUpdate { buf_id, .. } => inner.frames.iter().position(
-                |m| matches!(m, ServerMsg::PresenceUpdate { buf_id: b, .. } if b == buf_id),
-            ),
-            ServerMsg::DecorationsDelta { buf_id, .. } => inner.frames.iter().position(
-                |m| matches!(m, ServerMsg::DecorationsDelta { buf_id: b, .. } if b == buf_id),
-            ),
-            ServerMsg::TermOutput { buf_id, .. } if inner.frames.len() >= CLIENT_QUEUE_CAP / 2 => {
-                inner.frames.iter().position(
-                    |m| matches!(m, ServerMsg::TermOutput { buf_id: b, .. } if b == buf_id),
-                )
+        // Coalesce latest-wins frames (`PresenceUpdate`, `DecorationsDelta`) and
+        // merge incremental `TermOutput` rows when queued ahead.
+        match msg {
+            ServerMsg::PresenceUpdate { buf_id, .. } => {
+                if let Some(i) = inner.frames.iter().position(
+                    |m| matches!(m, ServerMsg::PresenceUpdate { buf_id: b, .. } if *b == buf_id),
+                ) {
+                    inner.frames[i] = msg;
+                    return true;
+                }
             }
-            _ => None,
-        };
-        if let Some(i) = replace_idx {
-            inner.frames[i] = msg;
-            self.ready.notify_one();
-            return true;
+            ServerMsg::DecorationsDelta { buf_id, .. } => {
+                if let Some(i) = inner.frames.iter().position(
+                    |m| matches!(m, ServerMsg::DecorationsDelta { buf_id: b, .. } if *b == buf_id),
+                ) {
+                    inner.frames[i] = msg;
+                    return true;
+                }
+            }
+            ServerMsg::TermOutput {
+                buf_id,
+                rev,
+                delta,
+                title,
+                exited,
+            } if inner.frames.len() >= CLIENT_QUEUE_CAP / 2 => {
+                if let Some(i) = inner.frames.iter().position(
+                    |m| matches!(m, ServerMsg::TermOutput { buf_id: b, .. } if *b == buf_id),
+                ) && let ServerMsg::TermOutput {
+                    rev: ref mut older_rev,
+                    delta: ref mut older,
+                    title: ref mut older_title,
+                    exited: ref mut older_exited,
+                    ..
+                } = inner.frames[i]
+                {
+                    merge_term_deltas(older, delta);
+                    *older_rev = rev;
+                    if title.is_some() {
+                        *older_title = title;
+                    }
+                    *older_exited |= exited;
+                    return true;
+                }
+                if inner.frames.len() >= CLIENT_QUEUE_CAP {
+                    inner.slow_consumer = true;
+                    inner.closed = true;
+                    return false;
+                }
+                inner.frames.push_back(ServerMsg::TermOutput {
+                    buf_id,
+                    rev,
+                    delta,
+                    title,
+                    exited,
+                });
+                return true;
+            }
+            _ => {}
         }
         if inner.frames.len() >= CLIENT_QUEUE_CAP {
             inner.slow_consumer = true;
             inner.closed = true;
-            self.ready.notify_one();
             return false;
         }
         inner.frames.push_back(msg);
-        self.ready.notify_one();
         true
     }
 
@@ -246,7 +337,6 @@ impl ClientOutbox {
     fn close(&self) {
         let mut inner = self.queue.lock().unwrap();
         inner.closed = true;
-        self.ready.notify_one();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -260,7 +350,6 @@ struct ClientSlot {
     peer_label: String,
     permissions: PeerPermissions,
     subscriptions: HashSet<BufferId>,
-    allow_deflate: bool,
     outbox: Arc<ClientOutbox>,
     connected_since: Instant,
 }
@@ -295,7 +384,7 @@ impl MuxHub {
         client_name: String,
         peer_label: String,
         permissions: PeerPermissions,
-        allow_deflate: bool,
+        _allow_deflate: bool,
     ) -> Result<(ClientId, Arc<ClientOutbox>), ()> {
         let mut guard = self.clients.lock().unwrap();
         if guard.len() >= MAX_CLIENTS {
@@ -311,7 +400,6 @@ impl MuxHub {
                 peer_label,
                 permissions,
                 subscriptions: HashSet::new(),
-                allow_deflate,
                 outbox: outbox.clone(),
                 connected_since: Instant::now(),
             },
@@ -343,16 +431,30 @@ impl MuxHub {
                 slot.subscriptions.remove(&buf_id);
             }
         }
+        if !subscribed {
+            let removed = self
+                .presence
+                .lock()
+                .unwrap()
+                .get_mut(&buf_id)
+                .is_some_and(|m| m.remove(&client_id).is_some());
+            if removed {
+                self.broadcast_presence(buf_id);
+            }
+        }
     }
 
     pub fn update_presence(&self, client_id: ClientId, buf_id: BufferId, cursor: CursorState) {
-        let label = self
-            .clients
-            .lock()
-            .unwrap()
-            .get(&client_id)
-            .map(|c| c.peer_label.clone())
-            .unwrap_or_else(|| format!("client-{client_id}"));
+        let label = {
+            let clients = self.clients.lock().unwrap();
+            let Some(slot) = clients.get(&client_id) else {
+                return;
+            };
+            if !slot.subscriptions.contains(&buf_id) {
+                return;
+            }
+            slot.peer_label.clone()
+        };
         self.presence
             .lock()
             .unwrap()
@@ -386,12 +488,24 @@ impl MuxHub {
 
     /// Broadcast a message to all clients subscribed to `buf_id`.
     pub fn broadcast_to_subscribers(&self, buf_id: BufferId, msg: ServerMsg) {
+        self.broadcast_to_subscribers_except(buf_id, None, msg);
+    }
+
+    /// Broadcast a message to all clients subscribed to `buf_id`, optionally
+    /// excluding `exclude_client` (so the originating client receives its own
+    /// `ack_client_op: Some(...)` delta without a duplicate unacked copy).
+    pub fn broadcast_to_subscribers_except(
+        &self,
+        buf_id: BufferId,
+        exclude_client: Option<ClientId>,
+        msg: ServerMsg,
+    ) {
         let targets: Vec<Arc<ClientOutbox>> = self
             .clients
             .lock()
             .unwrap()
             .values()
-            .filter(|c| c.subscriptions.contains(&buf_id))
+            .filter(|c| c.subscriptions.contains(&buf_id) && exclude_client != Some(c.client_id))
             .map(|c| c.outbox.clone())
             .collect();
         for outbox in targets {
@@ -402,6 +516,9 @@ impl MuxHub {
     /// Broadcast a global session event (`BufferAdded`, `BufferRemoved`,
     /// `HostShuttingDown`) to every connected client.
     pub fn broadcast_all(&self, msg: ServerMsg) {
+        if let ServerMsg::BufferRemoved { buf_id } = &msg {
+            self.presence.lock().unwrap().remove(buf_id);
+        }
         let targets: Vec<Arc<ClientOutbox>> = self
             .clients
             .lock()
@@ -467,6 +584,14 @@ pub struct MuxServer {
     pairing: Arc<PairingStore>,
     hub: Arc<MuxHub>,
     stop: Arc<AtomicBool>,
+    accept_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct InflightGuard(Arc<AtomicUsize>);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl MuxServer {
@@ -476,9 +601,21 @@ impl MuxServer {
         backend: Arc<dyn MuxBackend>,
         hub: Arc<MuxHub>,
     ) -> Self {
+        Self::start_with_auth_handle(transport, Arc::new(Mutex::new(auth)), backend, hub)
+    }
+
+    /// Start with a pre-created shared `AuthPolicy` handle (avoids startup races
+    /// when an async transport like `TailnetTransport` resolves `SelfNode` owner
+    /// identity concurrently with server startup).
+    pub fn start_with_auth_handle(
+        transport: Arc<dyn MuxTransport>,
+        auth: Arc<Mutex<AuthPolicy>>,
+        backend: Arc<dyn MuxBackend>,
+        hub: Arc<MuxHub>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let auth = Arc::new(Mutex::new(auth));
         let pairing = Arc::new(PairingStore::default());
+        let inflight = Arc::new(AtomicUsize::new(0));
 
         let t_bg = transport.clone();
         let a_bg = auth.clone();
@@ -487,23 +624,36 @@ impl MuxServer {
         let h_bg = hub.clone();
         let s_bg = stop.clone();
 
-        std::thread::Builder::new()
+        let accept_handle = std::thread::Builder::new()
             .name("macros-mux-accept".into())
             .spawn(move || {
                 while !s_bg.load(Ordering::Relaxed) {
                     match t_bg.accept() {
                         Ok(conn) => {
+                            let prev = inflight.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_INFLIGHT_CONNS {
+                                inflight.fetch_sub(1, Ordering::AcqRel);
+                                b_bg.log("rejected connection: max in-flight limit reached".into());
+                                drop(conn);
+                                continue;
+                            }
+                            let guard = InflightGuard(inflight.clone());
                             let a = a_bg.clone();
                             let p = p_bg.clone();
                             let b = b_bg.clone();
                             let h = h_bg.clone();
                             let t = t_bg.clone();
                             let s = s_bg.clone();
-                            let _ = std::thread::Builder::new()
+                            if std::thread::Builder::new()
                                 .name("macros-mux-conn".into())
                                 .spawn(move || {
+                                    let _guard = guard;
                                     serve_connection(conn.stream, conn.peer, t, a, p, b, h, s);
-                                });
+                                })
+                                .is_err()
+                            {
+                                // `guard` drops automatically and decrements `inflight`.
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(15));
@@ -524,6 +674,7 @@ impl MuxServer {
             pairing,
             hub,
             stop,
+            accept_thread: Mutex::new(Some(accept_handle)),
         }
     }
 
@@ -582,6 +733,9 @@ impl MuxServer {
                 self.hub.kick(c.client_id);
             }
             self.transport.shutdown();
+            if let Some(handle) = self.accept_thread.lock().unwrap().take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -598,14 +752,21 @@ struct ParsedHead {
     method: String,
     target: String,
     headers: HashMap<String, String>,
-    raw_head: Vec<u8>,
     leftover: Vec<u8>,
 }
 
 fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let head_end = loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP header deadline exceeded",
+            ));
+        }
         if buf.len() as u64 > MAX_HTTP_HEAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -624,9 +785,9 @@ fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
             break pos + 4;
         }
     };
-    let raw_head = buf[..head_end].to_vec();
+    let head_bytes = &buf[..head_end];
     let leftover = buf[head_end..].to_vec();
-    let head_str = std::str::from_utf8(&raw_head)
+    let head_str = std::str::from_utf8(head_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 HTTP header"))?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines
@@ -654,24 +815,31 @@ fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
         method,
         target,
         headers,
-        raw_head,
         leftover,
     })
 }
 
 fn read_body(stream: &mut dyn MuxStream, head: &ParsedHead) -> io::Result<Vec<u8>> {
-    let content_len: usize = head
-        .headers
-        .get("content-length")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let content_len: usize = match head.headers.get("content-length") {
+        None => 0,
+        Some(s) => s
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed Content-Length"))?,
+    };
     if content_len > MAX_HTTP_BODY {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut body = Vec::with_capacity(content_len);
     let take_left = head.leftover.len().min(content_len);
     body.extend_from_slice(&head.leftover[..take_left]);
     while body.len() < content_len {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP body deadline exceeded",
+            ));
+        }
         let mut tmp = vec![0u8; (content_len - body.len()).min(16384)];
         let n = stream.read(&mut tmp)?;
         if n == 0 {
@@ -715,23 +883,25 @@ fn bearer_from_headers(headers: &HashMap<String, String>) -> Option<&str> {
         .map(str::trim)
 }
 
-fn parse_byte_range(header: Option<&str>, total: usize) -> (usize, usize) {
+fn parse_byte_range(header: Option<&str>, max_len: usize) -> (usize, usize) {
+    let default_len = (64 * 1024).min(max_len);
     let Some(h) = header.and_then(|s| s.strip_prefix("bytes=")) else {
-        return (0, total.min(64 * 1024));
+        return (0, default_len);
     };
     let Some((s, e)) = h.split_once('-') else {
-        return (0, total.min(64 * 1024));
+        return (0, default_len);
     };
-    let start: usize = s.trim().parse().unwrap_or(0).min(total);
-    let end: usize = if e.trim().is_empty() {
-        (start + 64 * 1024).min(total)
+    let start: usize = s.trim().parse().unwrap_or(0);
+    let len = if e.trim().is_empty() {
+        default_len
     } else {
         e.trim()
             .parse::<usize>()
-            .map(|n| n.saturating_add(1).min(total))
-            .unwrap_or(total)
+            .map(|end_inclusive| end_inclusive.saturating_add(1).saturating_sub(start))
+            .unwrap_or(default_len)
+            .min(max_len)
     };
-    (start, end.saturating_sub(start))
+    (start, len)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -939,6 +1109,7 @@ fn serve_connection(
         }
         let (req_off, req_len) = match (offset, len) {
             (Some(o), Some(l)) => (o, l.min(MAX_EDIT_BYTES)),
+            (Some(o), None) => (o, (64 * 1024).min(MAX_EDIT_BYTES)),
             _ => parse_byte_range(
                 head.headers.get("range").map(String::as_str),
                 MAX_EDIT_BYTES,
@@ -1137,7 +1308,11 @@ fn serve_websocket(
                         return;
                     }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    backend.log(format!(
+                        "encode ServerMsg failed for client #{client_id}: {e}"
+                    ));
+                }
             }
         }
         if slow {
@@ -1275,13 +1450,23 @@ fn dispatch_client_msg(
             let denied = match &other {
                 ClientMsg::TextEdit { .. }
                 | ClientMsg::TextUndo { .. }
-                | ClientMsg::SpecialAction { .. }
                 | ClientMsg::GridOp { .. }
                 | ClientMsg::HexEdit { .. }
                 | ClientMsg::TermResize { .. }
+                | ClientMsg::PromptResponse { .. }
                 | ClientMsg::KillBuffer { .. } => !perms.can_edit,
+                ClientMsg::SpecialAction {
+                    action: SpecialInput::Command { .. },
+                    ..
+                } => !perms.can_eval_commands,
+                ClientMsg::SpecialAction {
+                    action: SpecialInput::Key { .. },
+                    ..
+                } => !perms.can_edit,
                 ClientMsg::SaveBuffer { .. } => !perms.can_save,
-                ClientMsg::OpenFile { .. } => !perms.can_open_files,
+                ClientMsg::OpenFile { .. }
+                | ClientMsg::SearchProject { .. }
+                | ClientMsg::CompletePath { .. } => !perms.can_open_files,
                 ClientMsg::EvalCommand { .. } => !perms.can_eval_commands,
                 _ => false,
             };
@@ -1293,13 +1478,21 @@ fn dispatch_client_msg(
                 });
                 return;
             }
-            // Enforce payload cap on text edits.
+            // Enforce payload & batch caps on text edits.
             if let ClientMsg::TextEdit {
                 edits,
                 client_op_id,
                 ..
             } = &other
             {
+                if edits.len() > MAX_EDITS_PER_BATCH {
+                    let _ = outbox.try_push(ServerMsg::Error {
+                        code: ErrorCode::PayloadTooLarge,
+                        message: format!("edit batch exceeds {MAX_EDITS_PER_BATCH} edits"),
+                        client_op_id: Some(*client_op_id),
+                    });
+                    return;
+                }
                 let total: usize = edits.iter().map(|e| e.text.len()).sum();
                 if total > MAX_EDIT_BYTES {
                     let _ = outbox.try_push(ServerMsg::Error {

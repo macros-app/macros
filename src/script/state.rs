@@ -423,6 +423,27 @@ pub struct MuxRemoteBufferSnap {
     pub buf_id: u64,
 }
 
+/// Saved host summary published to Scheme (never exposes raw bearer tokens).
+#[derive(Default, Clone, Debug)]
+pub struct MuxSavedHostSnap {
+    pub alias: String,
+    pub url: String,
+    pub fingerprint: String,
+    pub has_token: bool,
+}
+
+/// Effective mux config published to Scheme (merges `config.json` with `Settings`).
+#[derive(Default, Clone, Debug)]
+pub struct MuxConfigSnap {
+    pub transport: String,
+    pub device_name: String,
+    pub auth_policy: String,
+    pub allowlist: Vec<String>,
+    pub local_port: u16,
+    pub control_url: String,
+    pub ephemeral: bool,
+}
+
 /// Live multiplexer host + client UI state published to Scheme (`scheme/mux.scm`,
 /// `scheme/helm.scm`, `scheme/ui-ibuffer.scm`).
 #[derive(Default, Clone, Debug)]
@@ -434,6 +455,7 @@ pub struct MuxUiSnapshot {
     pub host_url: String,
     pub host_auth_url: String,
     pub host_tailnet_ip: String,
+    pub host_bind_addr: String,
     pub host_fqdn: String,
     pub host_fingerprint: String,
     pub host_clients: Vec<MuxClientInfoSnap>,
@@ -445,6 +467,8 @@ pub struct MuxUiSnapshot {
     pub excluded_count: usize,
     pub connected_hosts: Vec<MuxConnectedHostSnap>,
     pub remote_buffers: Vec<MuxRemoteBufferSnap>,
+    pub saved_hosts: Vec<MuxSavedHostSnap>,
+    pub config: MuxConfigSnap,
 }
 
 /// The published [`MuxUiSnapshot`], shared with the engine thread.

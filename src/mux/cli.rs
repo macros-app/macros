@@ -3,9 +3,9 @@
 //! - `macros --attach <url-or-pair-uri>` (or `--mux-attach`)
 //! - `--mux-name <hostname>` and `--mux-ephemeral` overrides.
 
-use super::client::{fetch_buffer_list, normalize_base_url};
+use super::client::{default_alias_for_url, fetch_buffer_list, normalize_base_url, pair_exchange};
 use super::config::{load_hosts, parse_pair_uri};
-use super::{BufferKind, mux_state_dir};
+use super::mux_state_dir;
 
 /// Parsed mux-related CLI flags extracted from `argv` (excluding program name).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -105,39 +105,34 @@ pub fn run_mux_list(args: &[String]) -> i32 {
             fingerprint.or(saved.cert_fingerprint),
         )
     } else if let Ok(pair) = parse_pair_uri(&target) {
-        (
-            pair.default_alias(),
-            pair.base_url(),
-            token,
-            fingerprint.or(pair.fingerprint),
-        )
+        let client_name = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "macros-cli".into());
+        match pair_exchange(&pair, &client_name) {
+            Ok(resp) => (
+                pair.default_alias(),
+                resp.base_url,
+                token.or(resp.token),
+                fingerprint.or(resp.cert_fingerprint).or(pair.fingerprint),
+            ),
+            Err(e) => {
+                eprintln!("macros --mux-list: pairing exchange failed: {e}");
+                return 1;
+            }
+        }
     } else {
         let Ok(norm) = normalize_base_url(&target) else {
             eprintln!("macros --mux-list: invalid host or unknown saved alias '{target}'");
             return 1;
         };
-        let alias = norm
-            .trim_start_matches("https://")
-            .split([':', '/'])
-            .next()
-            .unwrap_or("remote")
-            .split('.')
-            .next()
-            .unwrap_or("remote")
-            .to_string();
+        let alias = default_alias_for_url(&norm);
         (alias, norm, token, fingerprint)
     };
 
     match fetch_buffer_list(&url, tok.as_deref(), fp.as_deref()) {
         Ok(buffers) => {
             for b in buffers {
-                let kind = match b.kind {
-                    BufferKind::Text => "text",
-                    BufferKind::Special => "special",
-                    BufferKind::Terminal => "term",
-                    BufferKind::Grid => "grid",
-                    BufferKind::Hex => "hex",
-                };
+                let kind = b.kind.as_str();
                 let flags = format!(
                     "{}{}",
                     if b.modified { "*" } else { "-" },

@@ -28,7 +28,8 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::mux::ot::{RevisionLog, clamp_char_boundary};
+use crate::mux::config::TransportMode;
+use crate::mux::ot::RevisionLog;
 use crate::mux::protocol::{
     BufferSummary, ByteEdit, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta,
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
@@ -83,27 +84,19 @@ pub(crate) enum MuxHostRequest {
         bytes: Vec<u8>,
     },
     ClientDisconnected(ClientId),
+    StatusChanged,
     Log(String),
 }
 
 /// Per-buffer revision, terminal diff, and resize tracking kept on the host.
+#[derive(Default)]
 struct BufferSyncState {
     rev_log: RevisionLog,
     last_term_rows: Option<Vec<WireTermRow>>,
     last_term_push: Option<Instant>,
+    term_flush_pending: bool,
     /// Per-client requested terminal `(cols, rows)` for `Smallest`/`Active` resize.
     term_client_sizes: HashMap<ClientId, (u16, u16)>,
-}
-
-impl Default for BufferSyncState {
-    fn default() -> Self {
-        Self {
-            rev_log: RevisionLog::new(0),
-            last_term_rows: None,
-            last_term_push: None,
-            term_client_sizes: HashMap::new(),
-        }
-    }
 }
 
 /// Shared host-side state accessed by both foreground editor hooks and blob reads.
@@ -201,6 +194,7 @@ pub(crate) struct MuxHostState {
     pub(crate) server: MuxServer,
     pub(crate) hub: Arc<MuxHub>,
     pub(crate) sync: Arc<Mutex<HostSyncStore>>,
+    pub(crate) transport_mode: TransportMode,
     /// Active pairing QR PNG path (cleaned up on revoke/stop).
     pub(crate) active_qr_path: Option<PathBuf>,
     _drain: Task<()>,
@@ -303,19 +297,37 @@ impl MuxBackend for EditorMuxBackend {
         perms: &PeerPermissions,
         msg: ClientMsg,
     ) -> Vec<ServerMsg> {
-        self.ask(|reply| MuxHostRequest::ClientMsg {
-            client_id,
-            perms: perms.clone(),
-            msg,
-            reply,
-        })
-        .unwrap_or_else(|| {
-            vec![ServerMsg::Error {
-                code: ErrorCode::Internal,
-                message: "editor did not respond".into(),
-                client_op_id: None,
-            }]
-        })
+        // Offload filesystem search & path completion directly onto the server
+        // worker thread so large directory walks never freeze GPUI's UI thread!
+        match msg {
+            ClientMsg::CompletePath { req_id, prefix } => {
+                let entries = file_completions(&prefix);
+                vec![ServerMsg::PathCompletions { req_id, entries }]
+            }
+            ClientMsg::SearchProject {
+                req_id,
+                query,
+                root,
+            } => {
+                let dir = root.unwrap_or_else(|| self.sync.lock().unwrap().cwd.clone());
+                let matches = search_project_files(&dir, &query, 100);
+                vec![ServerMsg::SearchResults { req_id, matches }]
+            }
+            other => self
+                .ask(|reply| MuxHostRequest::ClientMsg {
+                    client_id,
+                    perms: perms.clone(),
+                    msg: other,
+                    reply,
+                })
+                .unwrap_or_else(|| {
+                    vec![ServerMsg::Error {
+                        code: ErrorCode::Internal,
+                        message: "editor did not respond".into(),
+                        client_op_id: None,
+                    }]
+                }),
+        }
     }
 
     fn handle_term_input(
@@ -367,6 +379,37 @@ impl Editor {
         host_name: String,
         cx: &mut Context<Self>,
     ) {
+        let mode = if transport.cert_fingerprint().is_some() {
+            TransportMode::LocalHttps
+        } else {
+            TransportMode::Tailnet
+        };
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        self.start_mux_host_full(
+            transport,
+            Arc::new(Mutex::new(auth_policy)),
+            mode,
+            host_name,
+            (tx, rx),
+            cx,
+        );
+    }
+
+    /// Start hosting with a pre-created shared `AuthPolicy` handle and request
+    /// channel (used by Tailscale startup so `on_owner` and `on_status` callbacks
+    /// never race with server initialization).
+    pub(crate) fn start_mux_host_full(
+        &mut self,
+        transport: Arc<dyn MuxTransport>,
+        auth_handle: Arc<Mutex<AuthPolicy>>,
+        transport_mode: TransportMode,
+        host_name: String,
+        (tx, rx): (
+            futures::channel::mpsc::UnboundedSender<MuxHostRequest>,
+            futures::channel::mpsc::UnboundedReceiver<MuxHostRequest>,
+        ),
+        cx: &mut Context<Self>,
+    ) {
         self.stop_mux_host("restarting", cx);
         let settings = cx.global::<crate::settings::Settings>();
         let resize_policy = TerminalResizePolicy::parse(settings.mux_terminal_resize_policy());
@@ -379,12 +422,12 @@ impl Editor {
             resize_policy,
         )));
         let hub = Arc::new(MuxHub::new());
-        let (tx, rx) = futures::channel::mpsc::unbounded();
         let backend: Arc<dyn MuxBackend> = Arc::new(EditorMuxBackend {
             sync: sync.clone(),
             tx,
         });
-        let server = MuxServer::start(transport, auth_policy, backend, hub.clone());
+        let server =
+            MuxServer::start_with_auth_handle(transport, auth_handle, backend, hub.clone());
         let drain = cx.spawn(async move |weak, cx| {
             drain_mux_host(rx, weak, cx).await;
         });
@@ -393,33 +436,31 @@ impl Editor {
             server,
             hub,
             sync,
+            transport_mode,
             active_qr_path: None,
             _drain: drain,
         });
-        self.publish_mux_ui_snapshot();
-        self.refresh_mux_dashboard(cx);
-        cx.notify();
+        self.mux_ui_changed(cx);
     }
 
     /// Stop the running mux host server, notifying connected clients cleanly.
     pub(crate) fn stop_mux_host(&mut self, reason: &str, cx: &mut Context<Self>) {
         if let Some(host) = self.mux_host.take() {
             host.server.stop(reason);
-            self.publish_mux_ui_snapshot();
-            self.refresh_mux_dashboard(cx);
-            cx.notify();
+            self.mux_ui_changed(cx);
         }
     }
 
     /// Explicitly share (`share = true`) or hide (`share = false`) a buffer by ID.
+    /// Returns `false` if the mux host is not currently running.
     pub(crate) fn mux_host_set_buffer_shared(
         &mut self,
         buf_id: BufferId,
         share: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(host) = &self.mux_host else {
-            return;
+            return false;
         };
         let hub = host.hub.clone();
         {
@@ -439,9 +480,8 @@ impl Editor {
         } else {
             hub.broadcast_all(ServerMsg::BufferRemoved { buf_id });
         }
-        self.publish_mux_ui_snapshot();
-        self.refresh_mux_dashboard(cx);
-        cx.notify();
+        self.mux_ui_changed(cx);
+        true
     }
 
     /// Generate a fresh 5-min pairing code + crisp inline PNG QR file in cache.
@@ -607,7 +647,7 @@ impl Editor {
             let rev = sync
                 .buf_state(buf_id)
                 .rev_log
-                .push(HOST_CLIENT_ID, vec![], vec![]);
+                .push_full_replace(HOST_CLIENT_ID);
             let meta = build_text_meta(doc);
             let dec = self.build_decorations(doc, &mut sync);
             (
@@ -652,7 +692,9 @@ impl Editor {
     }
 
     /// Broadcast throttled terminal row diffs when terminal `term_id` wakes up.
-    pub(super) fn mux_host_on_terminal_wakeup(&self, term_id: u64) {
+    /// Schedules a one-shot trailing flush if throttled so burst tails (e.g.
+    /// shell prompts) are never dropped!
+    pub(super) fn mux_host_on_terminal_wakeup(&mut self, term_id: u64, cx: &mut Context<Self>) {
         let Some(host) = &self.mux_host else {
             return;
         };
@@ -663,19 +705,37 @@ impl Editor {
             return;
         };
         let buf_id = doc.id;
-        let mut sync = host.sync.lock().unwrap();
+        let hub = host.hub.clone();
+        let sync_arc = host.sync.clone();
+        let mut sync = sync_arc.lock().unwrap();
         if !sync.is_buffer_allowed(doc) {
             return;
         }
         let now = Instant::now();
-        if let Some(last) = sync.buf_state(buf_id).last_term_push
+        let state = sync.buf_state(buf_id);
+        if let Some(last) = state.last_term_push
             && now.duration_since(last) < TERM_THROTTLE
             && !term.exited
         {
+            if !state.term_flush_pending {
+                state.term_flush_pending = true;
+                let wait = TERM_THROTTLE.saturating_sub(now.duration_since(last));
+                drop(sync);
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = weak.update(cx, |ed, cx| {
+                        if let Some(h) = &ed.mux_host {
+                            h.sync.lock().unwrap().buf_state(buf_id).term_flush_pending = false;
+                        }
+                        ed.mux_host_on_terminal_wakeup(term_id, cx);
+                    });
+                })
+                .detach();
+            }
             return;
         }
+        state.term_flush_pending = false;
         let wire_snap = snapshot_terminal(term);
-        let state = sync.buf_state(buf_id);
         let dirty_rows = diff_term_rows(state.last_term_rows.as_deref(), &wire_snap.lines);
         state.last_term_rows = Some(wire_snap.lines.clone());
         state.last_term_push = Some(now);
@@ -687,7 +747,7 @@ impl Editor {
         };
         let exited = term.exited;
         drop(sync);
-        host.hub.broadcast_to_subscribers(
+        hub.broadcast_to_subscribers(
             buf_id,
             ServerMsg::TermOutput {
                 buf_id,
@@ -767,7 +827,12 @@ impl Editor {
                 let _ = reply.send(res);
             }
             MuxHostRequest::TermInput { buf_id, bytes } => {
-                if let Some(doc) = self.doc_by_id(buf_id) {
+                if let Some(doc) = self.doc_by_id(buf_id)
+                    && self
+                        .mux_host
+                        .as_ref()
+                        .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                {
                     let name = doc.name.clone();
                     if let Some(tid) = self
                         .terminals
@@ -780,14 +845,46 @@ impl Editor {
                 }
             }
             MuxHostRequest::ClientDisconnected(client_id) => {
+                let mut resizes: Vec<(BufferId, u16, u16)> = Vec::new();
                 if let Some(host) = &self.mux_host {
                     let mut sync = host.sync.lock().unwrap();
-                    for state in sync.buffers.values_mut() {
-                        state.term_client_sizes.remove(&client_id);
+                    let smallest = sync.resize_policy == TerminalResizePolicy::Smallest;
+                    for (&buf_id, state) in sync.buffers.iter_mut() {
+                        if state.term_client_sizes.remove(&client_id).is_some()
+                            && smallest
+                            && !state.term_client_sizes.is_empty()
+                        {
+                            let min_c = state
+                                .term_client_sizes
+                                .values()
+                                .map(|&(c, _)| c)
+                                .min()
+                                .unwrap_or(80);
+                            let min_r = state
+                                .term_client_sizes
+                                .values()
+                                .map(|&(_, r)| r)
+                                .min()
+                                .unwrap_or(24);
+                            resizes.push((buf_id, min_c, min_r));
+                        }
                     }
                     sync.pending_prompts.retain(|_, (cid, _)| *cid != client_id);
                 }
-                cx.notify();
+                let cell_w = (f32::from(self.char_width).max(1.0)) as u16;
+                let cell_h = (f32::from(self.line_height).max(1.0)) as u16;
+                for (buf_id, c, r) in resizes {
+                    if let Some(name) = self.doc_by_id(buf_id).map(|d| d.name.clone())
+                        && let Some(term) =
+                            self.terminals.values_mut().find(|t| t.buffer_name == name)
+                    {
+                        term.resize(c as usize, r as usize, cell_w, cell_h);
+                    }
+                }
+                self.mux_ui_changed(cx);
+            }
+            MuxHostRequest::StatusChanged => {
+                self.mux_ui_changed(cx);
             }
             MuxHostRequest::Log(line) => {
                 self.append_to_log_buffer("*mux-log*", &line);
@@ -891,6 +988,12 @@ impl Editor {
                     }) => (sheet, row_start, row_end, col_start, col_end),
                     _ => (0, 0, DEFAULT_GRID_ROWS, 0, DEFAULT_GRID_COLS),
                 };
+                if sheet >= grid.wb.sheets().len() {
+                    return Err((
+                        ErrorCode::InvalidRequest,
+                        format!("sheet index {sheet} out of range"),
+                    ));
+                }
                 Ok(vec![ServerMsg::GridSnapshot {
                     buf_id,
                     rev,
@@ -1009,7 +1112,7 @@ impl Editor {
                 buf_id,
                 action,
                 point,
-            } => self.mux_apply_special_action(client_id, buf_id, action, point, cx),
+            } => self.mux_apply_special_action(client_id, perms, buf_id, action, point, cx),
 
             ClientMsg::PromptResponse { prompt_id, answer } => {
                 self.mux_handle_prompt_response(client_id, prompt_id, answer, cx);
@@ -1018,16 +1121,26 @@ impl Editor {
 
             ClientMsg::SaveBuffer { buf_id } => self.mux_save_buffer_by_id(buf_id, cx),
 
-            ClientMsg::OpenFile { path } => {
-                self.find_file(&path, cx);
-                Vec::new()
-            }
+            ClientMsg::OpenFile { path } => self.mux_open_file_inactive(&path, cx),
 
             ClientMsg::KillBuffer { buf_id } => {
-                if let Some(name) = self.doc_by_id(buf_id).map(|d| d.name.clone()) {
+                let allowed_name = self.doc_by_id(buf_id).and_then(|d| {
+                    let ok = self
+                        .mux_host
+                        .as_ref()
+                        .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(d));
+                    ok.then(|| d.name.clone())
+                });
+                if let Some(name) = allowed_name {
                     self.kill_buffer_named(&name, cx);
+                    Vec::new()
+                } else {
+                    vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "buffer not found or private".into(),
+                        client_op_id: None,
+                    }]
                 }
-                Vec::new()
             }
 
             ClientMsg::CompletePath { req_id, prefix } => {
@@ -1160,18 +1273,25 @@ impl Editor {
             inverse,
         );
 
-        hub.broadcast_to_subscribers(
+        hub.broadcast_to_subscribers_except(
             buf_id,
+            Some(client_id),
             ServerMsg::TextDelta {
                 buf_id,
                 rev,
                 origin_client: client_id,
-                ack_client_op: Some(client_op_id),
-                edits: applied,
+                ack_client_op: None,
+                edits: applied.clone(),
             },
         );
         cx.notify();
-        Vec::new()
+        vec![ServerMsg::TextDelta {
+            buf_id,
+            rev,
+            origin_client: client_id,
+            ack_client_op: Some(client_op_id),
+            edits: applied,
+        }]
     }
 
     fn mux_apply_selective_undo(
@@ -1194,23 +1314,37 @@ impl Editor {
             if !sync.is_buffer_allowed(doc) || doc.read_only {
                 return Vec::new();
             }
-            sync.buf_state(buf_id)
+            let Some(edits) = sync
+                .buf_state(buf_id)
                 .rev_log
                 .prepare_selective_undo(client_id)
-        };
-        let Some(edits) = undo_edits else {
-            return Vec::new();
+            else {
+                return Vec::new();
+            };
+            if let Some(narrow) = &doc.narrow {
+                for e in &edits {
+                    if e.start < narrow.start || e.end > narrow.end {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::ReadOnlyOrNarrowed,
+                            message: "undo falls outside buffer narrowing".into(),
+                            client_op_id: None,
+                        }];
+                    }
+                }
+            }
+            edits
         };
 
         sync_arc.lock().unwrap().suppress_host_broadcast = true;
-        let (applied, inverse) = self.apply_document_text_edits(buf_id, &edits);
+        let (applied, inverse) = self.apply_document_text_edits(buf_id, &undo_edits);
         sync_arc.lock().unwrap().suppress_host_broadcast = false;
 
-        let rev = sync_arc.lock().unwrap().buf_state(buf_id).rev_log.push(
-            client_id,
-            applied.clone(),
-            inverse,
-        );
+        let rev = sync_arc
+            .lock()
+            .unwrap()
+            .buf_state(buf_id)
+            .rev_log
+            .push_undo(client_id, applied.clone(), inverse);
 
         hub.broadcast_to_subscribers(
             buf_id,
@@ -1227,76 +1361,102 @@ impl Editor {
     }
 
     /// Mutate `Document` `buf_id` in place whether it is `self.active` or inside
-    /// `self.inactive`, keeping rope, highlighter, overlays, cursor, undo tree,
-    /// and narrowing consistent without ever switching active buffers.
+    /// `self.inactive`, keeping rope, highlighter, overlays, cursor, markers,
+    /// panes, and narrowing consistent without ever switching active buffers.
     fn apply_document_text_edits(
         &mut self,
         buf_id: BufferId,
         edits: &[ByteEdit],
     ) -> (Vec<ByteEdit>, Vec<ByteEdit>) {
         let is_active = self.active.id == buf_id;
-        let Some(doc) = self.doc_by_id_mut(buf_id) else {
-            return (Vec::new(), Vec::new());
+        let doc_name = match self.doc_by_id(buf_id) {
+            Some(d) => d.name.clone(),
+            None => return (Vec::new(), Vec::new()),
         };
         let mut applied = Vec::with_capacity(edits.len());
         let mut inverse = Vec::with_capacity(edits.len());
 
-        for e in edits {
-            let full = doc.buffer.full_text();
-            let s = clamp_char_boundary(&full, e.start);
-            let old_end = clamp_char_boundary(&full, e.end).max(s);
-            let range: Range<usize> = s..old_end;
-            let removed = doc.buffer.slice_to_string(range.clone());
+        if let Some(doc) = self.doc_by_id_mut(buf_id) {
+            for e in edits {
+                let len = doc.buffer.len();
+                let s = doc.buffer.snap(e.start.min(len));
+                let old_end = doc.buffer.snap(e.end.min(len)).max(s);
+                let range: Range<usize> = s..old_end;
+                let removed = doc.buffer.slice_to_string(range.clone());
 
-            let positions = doc.highlighter.is_some().then(|| {
-                (
+                let positions = doc.highlighter.is_some().then(|| {
+                    (
+                        s,
+                        old_end,
+                        doc.buffer.point_at(s),
+                        doc.buffer.point_at(old_end),
+                    )
+                });
+                let removed_newlines =
+                    doc.buffer.line_index_at_byte(old_end) - doc.buffer.line_index_at_byte(s);
+
+                doc.buffer.replace(range, &e.text);
+                doc.modified = true;
+
+                let applied_edit = ByteEdit::new(s, old_end, e.text.clone());
+                doc.selected_range =
+                    crate::mux::ot::transform_pos(doc.selected_range.start, &applied_edit, true)
+                        ..crate::mux::ot::transform_pos(
+                            doc.selected_range.end,
+                            &applied_edit,
+                            true,
+                        );
+
+                if let Some(narrow) = &mut doc.narrow {
+                    let d = applied_edit.delta();
+                    narrow.end = (narrow.end as isize + d).max(narrow.start as isize) as usize;
+                }
+
+                let line_delta = e.text.matches('\n').count() as isize - removed_newlines as isize;
+                let start_line = doc.buffer.byte_to_position(s).0;
+                doc.overlays.adjust_for_edit(
                     s,
                     old_end,
-                    doc.buffer.point_at(s),
-                    doc.buffer.point_at(old_end),
-                )
-            });
-            let removed_newlines =
-                doc.buffer.line_index_at_byte(old_end) - doc.buffer.line_index_at_byte(s);
+                    e.text.len(),
+                    line_delta,
+                    start_line,
+                    false,
+                );
 
-            doc.buffer.replace(range, &e.text);
-            doc.modified = true;
-
-            // Shift the document's own selection/cursor past the remote edit.
-            let applied_edit = ByteEdit::new(s, old_end, e.text.clone());
-            doc.selected_range =
-                crate::mux::ot::transform_pos(doc.selected_range.start, &applied_edit, true)
-                    ..crate::mux::ot::transform_pos(doc.selected_range.end, &applied_edit, true);
-
-            if let Some(narrow) = &mut doc.narrow {
-                let d = applied_edit.delta();
-                narrow.end = (narrow.end as isize + d).max(narrow.start as isize) as usize;
-            }
-
-            let line_delta = e.text.matches('\n').count() as isize - removed_newlines as isize;
-            let start_line = doc.buffer.byte_to_position(s).0;
-            doc.overlays
-                .adjust_for_edit(s, old_end, e.text.len(), line_delta, start_line, false);
-
-            if let Some((start_byte, old_end_byte, start_point, old_end_point)) = positions {
-                let new_end_byte = start_byte + e.text.len();
-                let new_end_point = doc.buffer.point_at(new_end_byte);
-                if let Some(h) = doc.highlighter.as_mut() {
-                    h.apply_edit(&crate::highlight::Edit {
-                        start_byte,
-                        old_end_byte,
-                        new_end_byte,
-                        start_point,
-                        old_end_point,
-                        new_end_point,
-                    });
-                    h.reparse(doc.buffer.rope());
+                if let Some((start_byte, old_end_byte, start_point, old_end_point)) = positions {
+                    let new_end_byte = start_byte + e.text.len();
+                    let new_end_point = doc.buffer.point_at(new_end_byte);
+                    if let Some(h) = doc.highlighter.as_mut() {
+                        h.apply_edit(&crate::highlight::Edit {
+                            start_byte,
+                            old_end_byte,
+                            new_end_byte,
+                            start_point,
+                            old_end_point,
+                            new_end_point,
+                        });
+                        h.reparse(doc.buffer.rope());
+                    }
                 }
-            }
 
-            let new_end = s + e.text.len();
-            applied.push(applied_edit);
-            inverse.push(ByteEdit::new(s, new_end, removed));
+                let new_end = s + e.text.len();
+                applied.push(applied_edit);
+                inverse.push(ByteEdit::new(s, new_end, removed));
+            }
+        }
+
+        // Keep other panes viewing this buffer (and active markers/Vim/Emacs positions) in sync.
+        let new_doc_len = self.doc_by_id(buf_id).map(|d| d.buffer.len()).unwrap_or(0);
+        for edit in &applied {
+            for pane in self.panes.iter_mut().filter(|p| p.buffer == doc_name) {
+                pane.point = crate::mux::ot::transform_pos(pane.point, edit, true).min(new_doc_len);
+            }
+            if is_active {
+                self.script
+                    .adjust_markers(edit.start, edit.end, edit.text.len());
+                self.shift_vim_positions(edit.start, edit.end, edit.text.len());
+                self.emacs_shift_positions(edit.start, edit.end, edit.text.len());
+            }
         }
 
         if is_active {
@@ -1351,6 +1511,30 @@ impl Editor {
             }];
         };
 
+        let sheet_count = grid.wb.sheets().len();
+        let req_sheet = match &op {
+            GridMutation::SetCell { sheet, .. }
+            | GridMutation::ClearRange { sheet, .. }
+            | GridMutation::InsertRows { sheet, .. }
+            | GridMutation::DeleteRows { sheet, .. }
+            | GridMutation::InsertCols { sheet, .. }
+            | GridMutation::DeleteCols { sheet, .. }
+            | GridMutation::SortCol { sheet, .. }
+            | GridMutation::SetCellStyle { sheet, .. }
+            | GridMutation::RenameSheet { sheet, .. }
+            | GridMutation::DeleteSheet { sheet } => Some(*sheet),
+            GridMutation::AddSheet { .. } => None,
+        };
+        if let Some(s) = req_sheet
+            && s >= sheet_count
+        {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message: format!("sheet index {s} out of range (sheets={sheet_count})"),
+                client_op_id: Some(client_op_id),
+            }];
+        }
+
         let sheet_idx: usize;
         let mut changed_coords: Vec<(usize, usize)> = Vec::new();
         let mut invalidate_viewport = false;
@@ -1364,16 +1548,10 @@ impl Editor {
                 input,
             } => {
                 sheet_idx = sheet;
-                let stored = if input.starts_with('=') && input.len() > 1 {
+                let stored = grid_formula::stored_input(&input);
+                if crate::formula::engine::is_formula(&stored) {
                     grid.had_formulas = true;
-                    crate::formula::engine::store_formula(&input)
-                } else if let Some(escaped) = input.strip_prefix('\'')
-                    && escaped.starts_with('=')
-                {
-                    escaped.to_string()
-                } else {
-                    input
-                };
+                }
                 grid.wb.set_cell(sheet, row, col, &stored);
                 changed_coords.push((row, col));
             }
@@ -1436,12 +1614,7 @@ impl Editor {
             } => {
                 sheet_idx = sheet;
                 let mut fmt = grid.formats.get(row, col);
-                fmt.bold = style.bold;
-                fmt.wrap = style.wrap;
-                fmt.num = style
-                    .num_fmt
-                    .as_deref()
-                    .and_then(crate::grid::cellfmt::NumCode::intern);
+                apply_wire_cell_style(&mut fmt, &style);
                 grid.formats.set(row, col, fmt);
                 changed_coords.push((row, col));
             }
@@ -1461,7 +1634,7 @@ impl Editor {
 
         // Recompute formulas if any exist on the sheet, collecting dependent cells.
         if grid.had_formulas || grid.formulas.formula_count() > 0 {
-            let src = HostGridSource {
+            let src = MuxGridSource {
                 wb: &grid.wb,
                 sheet: sheet_idx,
                 others: &grid.xlsx.other_sheets,
@@ -1497,23 +1670,31 @@ impl Editor {
                 .rev_log
                 .push(client_id, vec![], vec![]);
 
-        hub.broadcast_to_subscribers(
+        let delta = GridAppliedDelta {
+            sheet: sheet_idx,
+            cells,
+            meta,
+            invalidate_viewport,
+        };
+        hub.broadcast_to_subscribers_except(
             buf_id,
+            Some(client_id),
             ServerMsg::GridDelta {
                 buf_id,
                 rev,
                 origin_client: client_id,
-                ack_client_op: Some(client_op_id),
-                delta: GridAppliedDelta {
-                    sheet: sheet_idx,
-                    cells,
-                    meta,
-                    invalidate_viewport,
-                },
+                ack_client_op: None,
+                delta: delta.clone(),
             },
         );
         cx.notify();
-        Vec::new()
+        vec![ServerMsg::GridDelta {
+            buf_id,
+            rev,
+            origin_client: client_id,
+            ack_client_op: Some(client_op_id),
+            delta,
+        }]
     }
 
     // ── Hex mutations by BufferId ───────────────────────────────────────────
@@ -1561,45 +1742,31 @@ impl Editor {
             }];
         };
 
+        let decoded = match op.decode_checked(crate::mux::MAX_EDIT_BYTES) {
+            Ok(d) => d,
+            Err((code, message)) => {
+                return vec![ServerMsg::Error {
+                    code,
+                    message,
+                    client_op_id: Some(client_op_id),
+                }];
+            }
+        };
         let cursor = hex.view.cursor;
-        match &op {
-            HexMutation::Overwrite { offset, bytes_b64 } => {
-                let Ok(bytes) = B64.decode(bytes_b64) else {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::InvalidRequest,
-                        message: "invalid base64 in HexMutation::Overwrite".into(),
-                        client_op_id: Some(client_op_id),
-                    }];
-                };
-                if bytes.len() > crate::mux::MAX_EDIT_BYTES {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::PayloadTooLarge,
-                        message: "hex edit exceeds 16 MiB cap".into(),
-                        client_op_id: Some(client_op_id),
-                    }];
-                }
-                let remove = bytes.len().min(hex.data.len().saturating_sub(*offset));
-                hex.data.splice(*offset, remove, &bytes, cursor);
+        match decoded {
+            crate::mux::protocol::DecodedHexMutation::Overwrite { offset, bytes } => {
+                let start = offset.min(hex.data.len());
+                let remove = bytes.len().min(hex.data.len().saturating_sub(start));
+                hex.data.splice(start, remove, &bytes, cursor);
             }
-            HexMutation::Insert { offset, bytes_b64 } => {
-                let Ok(bytes) = B64.decode(bytes_b64) else {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::InvalidRequest,
-                        message: "invalid base64 in HexMutation::Insert".into(),
-                        client_op_id: Some(client_op_id),
-                    }];
-                };
-                if bytes.len() > crate::mux::MAX_EDIT_BYTES {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::PayloadTooLarge,
-                        message: "hex edit exceeds 16 MiB cap".into(),
-                        client_op_id: Some(client_op_id),
-                    }];
-                }
-                hex.data.splice(*offset, 0, &bytes, cursor);
+            crate::mux::protocol::DecodedHexMutation::Insert { offset, bytes } => {
+                let start = offset.min(hex.data.len());
+                hex.data.splice(start, 0, &bytes, cursor);
             }
-            HexMutation::Delete { offset, len } => {
-                hex.data.splice(*offset, *len, &[], cursor);
+            crate::mux::protocol::DecodedHexMutation::Delete { offset, len } => {
+                let start = offset.min(hex.data.len());
+                let remove = len.min(hex.data.len().saturating_sub(start));
+                hex.data.splice(start, remove, &[], cursor);
             }
         }
         let new_len = hex.data.len();
@@ -1613,19 +1780,27 @@ impl Editor {
                 .rev_log
                 .push(client_id, vec![], vec![]);
 
-        hub.broadcast_to_subscribers(
+        hub.broadcast_to_subscribers_except(
             buf_id,
+            Some(client_id),
             ServerMsg::HexDelta {
                 buf_id,
                 rev,
                 origin_client: client_id,
-                ack_client_op: Some(client_op_id),
-                op,
+                ack_client_op: None,
+                op: op.clone(),
                 new_len,
             },
         );
         cx.notify();
-        Vec::new()
+        vec![ServerMsg::HexDelta {
+            buf_id,
+            rev,
+            origin_client: client_id,
+            ack_client_op: Some(client_op_id),
+            op,
+            new_len,
+        }]
     }
 
     // ── Terminal resize with configurable policy ────────────────────────────
@@ -1641,14 +1816,21 @@ impl Editor {
         let Some(host) = self.mux_host.as_ref() else {
             return;
         };
-        let (policy, target_size) = {
+        let Some(doc) = self.doc_by_id(buf_id) else {
+            return;
+        };
+        let name = doc.name.clone();
+        let target_size = {
             let mut sync = host.sync.lock().unwrap();
+            if !sync.is_buffer_allowed(doc) {
+                return;
+            }
             let policy = sync.resize_policy;
             let state = sync.buf_state(buf_id);
             state
                 .term_client_sizes
                 .insert(client_id, (cols.max(1), rows.max(1)));
-            let target = match policy {
+            match policy {
                 TerminalResizePolicy::Host => None,
                 TerminalResizePolicy::Active => Some((cols.max(1), rows.max(1))),
                 TerminalResizePolicy::Smallest => {
@@ -1666,14 +1848,9 @@ impl Editor {
                         .unwrap_or(rows.max(1));
                     Some((min_c, min_r))
                 }
-            };
-            (policy, target)
+            }
         };
-        let _ = policy;
         let Some((c, r)) = target_size else {
-            return;
-        };
-        let Some(name) = self.doc_by_id(buf_id).map(|d| d.name.clone()) else {
             return;
         };
         let cell_w = (f32::from(self.char_width).max(1.0)) as u16;
@@ -1689,51 +1866,85 @@ impl Editor {
     fn mux_apply_special_action(
         &mut self,
         client_id: ClientId,
+        perms: &PeerPermissions,
         buf_id: BufferId,
         action: SpecialInput,
         point: usize,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(target_name) = self.doc_by_id(buf_id).map(|d| d.name.clone()) else {
-            return vec![ServerMsg::Error {
-                code: ErrorCode::BufferNotFound,
-                message: format!("buffer {buf_id} not found"),
-                client_op_id: None,
-            }];
+        let (target_name, mode_name) = {
+            let Some(doc) = self.doc_by_id(buf_id) else {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::BufferNotFound,
+                    message: format!("buffer {buf_id} not found"),
+                    client_op_id: None,
+                }];
+            };
+            let allowed = self
+                .mux_host
+                .as_ref()
+                .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
+            if !allowed {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "buffer is private".into(),
+                    client_op_id: None,
+                }];
+            }
+            (doc.name.clone(), doc.special.clone())
         };
 
-        // Temporarily swap to target buffer (and restore immediately within the
-        // same foreground tick so the host GUI never sees a focus flicker!).
-        let prev_active_name = self.active.name.clone();
-        let prev_point = self.point();
+        let expr = match action {
+            SpecialInput::Command { name } => {
+                if !perms.can_eval_commands {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "command evaluation requires owner permissions".into(),
+                        client_op_id: None,
+                    }];
+                }
+                format!("({name})")
+            }
+            SpecialInput::Key { chord } => {
+                let Some(cmd) = mode_name
+                    .as_deref()
+                    .and_then(|m| self.keymap.resolve_mode(m, &chord))
+                    .map(str::to_string)
+                else {
+                    return Vec::new();
+                };
+                format!("({cmd})")
+            }
+        };
+
+        // Run synchronously against the target buffer's snapshot so we never
+        // mutate `self.panes`, never fire focus/switch hooks, and atomically
+        // intercept any minibuffer/Helm prompt before it can touch the host GUI!
         let prev_mb_was_none = self.minibuffer.is_none();
         let prev_helm_was_none = self.helm.is_none();
-        let swapped = prev_active_name != target_name;
 
-        if swapped {
+        if let Some(doc) = self.doc_by_id_mut(buf_id) {
+            let clamped_pt = point.min(doc.buffer.len());
+            doc.selected_range = clamped_pt..clamped_pt;
+        }
+        let target_is_active = self.active.id == buf_id;
+        let saved_active = if !target_is_active {
             if let Some(idx) = self.inactive_index(&target_name) {
-                self.activate(idx, false, cx);
+                let target_doc = self.inactive.remove(idx);
+                Some(std::mem::replace(&mut self.active, target_doc))
             } else {
                 return Vec::new();
             }
-        }
-        let clamped_pt = point.min(self.active.buffer.len());
-        self.active.selected_range = clamped_pt..clamped_pt;
+        } else {
+            None
+        };
 
-        match action {
-            SpecialInput::Command { name } => {
-                self.run_script(&format!("({name})"), cx);
-            }
-            SpecialInput::Key { chord } => {
-                if let Some(mode_name) = self.active.special.as_deref()
-                    && let Some(cmd) = self
-                        .keymap
-                        .resolve_mode(mode_name, &chord)
-                        .map(str::to_string)
-                {
-                    self.run_script(&format!("({cmd})"), cx);
-                }
-            }
+        self.publish_point();
+        let (cmds, _err) = self
+            .script
+            .eval_collecting_within(&expr, Duration::from_secs(3));
+        for cmd in cmds {
+            self.apply_command(cmd, cx);
         }
 
         // Intercept any minibuffer / Helm prompt opened by the remote action so
@@ -1770,13 +1981,10 @@ impl Editor {
             self.helm = None;
         }
 
-        // Restore host's original active buffer & cursor position.
-        if swapped {
-            if let Some(idx) = self.inactive_index(&prev_active_name) {
-                self.activate(idx, false, cx);
-            }
-            let p = prev_point.min(self.active.buffer.len());
-            self.active.selected_range = p..p;
+        if let Some(orig_active) = saved_active {
+            let mutated_target = std::mem::replace(&mut self.active, orig_active);
+            self.inactive.push(mutated_target);
+            self.publish_point();
         }
         cx.notify();
         replies
@@ -1804,6 +2012,72 @@ impl Editor {
         }
     }
 
+    /// Open a file into `self.inactive` on behalf of a remote client without
+    /// stealing the host user's active buffer or pane focus.
+    fn mux_open_file_inactive(&mut self, raw_path: &str, cx: &mut Context<Self>) -> Vec<ServerMsg> {
+        let path = PathBuf::from(raw_path);
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            PathBuf::from(&self.process_cwd).join(path)
+        };
+        let name = abs
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| abs.to_string_lossy().to_string());
+        if let Some(host) = &self.mux_host
+            && is_excluded_buffer(
+                &name,
+                Some(&abs.to_string_lossy()),
+                &host.sync.lock().unwrap().exclude_patterns,
+            )
+        {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                message: format!("path '{raw_path}' matches sensitive exclusion pattern"),
+                client_op_id: None,
+            }];
+        }
+        // Already open? Just re-announce its summary without switching focus.
+        if let Some(existing_id) = self
+            .docs()
+            .find(|d| d.path.as_deref() == Some(abs.as_path()))
+            .map(|d| d.id)
+        {
+            self.mux_host_on_buffer_added(existing_id);
+            return Vec::new();
+        }
+        let bytes = if abs.exists() {
+            match std::fs::read(&abs) {
+                Ok(b) => b,
+                Err(e) => {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("read {}: {e}", abs.display()),
+                        client_op_id: None,
+                    }];
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
+        let mut doc = if is_binary {
+            let mut d = make_document(name, Some(abs.clone()), "");
+            d.hex = Some(Box::new(hexbuf::HexDoc::new(bytes)));
+            d
+        } else {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            make_document(name, Some(abs.clone()), &text)
+        };
+        doc.modified = false;
+        let new_id = doc.id;
+        self.inactive.push(doc);
+        self.mux_host_on_buffer_added(new_id);
+        cx.notify();
+        Vec::new()
+    }
+
     // ── Save any buffer by BufferId without stealing host focus ─────────────
 
     fn mux_save_buffer_by_id(
@@ -1811,31 +2085,46 @@ impl Editor {
         buf_id: BufferId,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(doc) = self.doc_by_id(buf_id) else {
-            return vec![ServerMsg::Error {
-                code: ErrorCode::BufferNotFound,
-                message: format!("buffer {buf_id} not found"),
-                client_op_id: None,
-            }];
-        };
-        let Some(path) = doc.path.clone() else {
-            return vec![ServerMsg::Error {
-                code: ErrorCode::InvalidRequest,
-                message: format!("buffer {} has no file path", doc.name),
-                client_op_id: None,
-            }];
-        };
-        let bytes = match doc.save_bytes() {
-            Ok(b) => b,
-            Err(e) => {
+        let (path, bytes) = {
+            let Some(doc) = self.doc_by_id(buf_id) else {
                 return vec![ServerMsg::Error {
-                    code: ErrorCode::Internal,
-                    message: format!("save failed: {e}"),
+                    code: ErrorCode::BufferNotFound,
+                    message: format!("buffer {buf_id} not found"),
+                    client_op_id: None,
+                }];
+            };
+            let allowed = self
+                .mux_host
+                .as_ref()
+                .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
+            if !allowed {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "buffer is private".into(),
                     client_op_id: None,
                 }];
             }
+            let Some(path) = doc.path.clone() else {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("buffer {} has no file path", doc.name),
+                    client_op_id: None,
+                }];
+            };
+            let bytes = match doc.save_bytes() {
+                Ok(b) => b,
+                Err(e) => {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Internal,
+                        message: format!("save failed: {e}"),
+                        client_op_id: None,
+                    }];
+                }
+            };
+            (path, bytes)
         };
-        if let Err(e) = std::fs::write(&path, &bytes) {
+        let ticket = crate::save::ticket(&path);
+        if let Err(e) = crate::save::write_sequenced(&ticket, &path, &bytes) {
             return vec![ServerMsg::Error {
                 code: ErrorCode::Internal,
                 message: format!("write {}: {e}", path.display()),
@@ -1845,6 +2134,7 @@ impl Editor {
         if let Some(doc) = self.doc_by_id_mut(buf_id) {
             doc.mark_saved();
         }
+        self.rewatch_file(&path, cx);
         if let Some(summary) = self.mux_summary_for_id(buf_id)
             && let Some(host) = &self.mux_host
         {
@@ -1867,6 +2157,15 @@ impl Editor {
                 message: "buffer not found".into(),
             };
         };
+        let allowed = self
+            .mux_host
+            .as_ref()
+            .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
+        if !allowed {
+            return RemoteLspResult::Error {
+                message: "buffer is private".into(),
+            };
+        }
         match kind {
             RemoteLspKind::Hover => {
                 let uri = document_uri(doc);
@@ -2105,21 +2404,27 @@ fn diff_term_rows(prev: Option<&[WireTermRow]>, next: &[WireTermRow]) -> Vec<Wir
         .collect()
 }
 
-struct HostGridSource<'a> {
-    wb: &'a crate::grid::model::Workbook,
-    sheet: usize,
-    others: &'a HashMap<String, crate::formula::engine::SheetValues>,
+/// Shared formula-engine `Source` adapter for both `mux_host` and `mux_client`
+/// (replaces duplicated `HostGridSource` / `ClientGridSource` and properly
+/// implements `sheet_name()` and case-insensitive `other_sheet()`!).
+pub(super) struct MuxGridSource<'a> {
+    pub wb: &'a crate::grid::model::Workbook,
+    pub sheet: usize,
+    pub others: &'a HashMap<String, crate::formula::engine::SheetValues>,
 }
 
-impl crate::formula::engine::Source for HostGridSource<'_> {
+impl crate::formula::engine::Source for MuxGridSource<'_> {
     fn text(&self, row: usize, col: usize) -> &str {
         self.wb.cell(self.sheet, row, col)
     }
     fn extent(&self) -> (usize, usize) {
         (self.wb.used_rows(self.sheet), self.wb.used_cols(self.sheet))
     }
-    fn other_sheet(&self, lower_name: &str) -> Option<&crate::formula::engine::SheetValues> {
-        self.others.get(lower_name)
+    fn sheet_name(&self) -> &str {
+        &self.wb.sheet(self.sheet).name
+    }
+    fn other_sheet(&self, name: &str) -> Option<&crate::formula::engine::SheetValues> {
+        self.others.get(&name.to_lowercase())
     }
     fn for_each_in_column(
         &self,
@@ -2131,6 +2436,19 @@ impl crate::formula::engine::Source for HostGridSource<'_> {
             f(r, s);
         });
     }
+}
+
+/// Shared wire style applicator used by both `mux_host` and `mux_client`.
+pub(super) fn apply_wire_cell_style(
+    fmt: &mut crate::grid::cellfmt::CellFmt,
+    style: &WireCellStyle,
+) {
+    fmt.bold = style.bold;
+    fmt.wrap = style.wrap;
+    fmt.num = style
+        .num_fmt
+        .as_deref()
+        .and_then(crate::grid::cellfmt::NumCode::intern);
 }
 
 fn build_grid_meta(grid: &grid::GridDoc, modified: bool, read_only: bool) -> GridMeta {
@@ -2333,7 +2651,7 @@ mod tests {
             let mut gdoc = make_document("sheet.csv".into(), None, "");
             let mut gd = grid::GridDoc::new(wb, Some("csv".into()), 0, &e.grid_ui.opts);
             gd.had_formulas = true;
-            let src = HostGridSource {
+            let src = MuxGridSource {
                 wb: &gd.wb,
                 sheet: 0,
                 others: &gd.xlsx.other_sheets,

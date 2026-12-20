@@ -3,24 +3,35 @@
 //! `/machine/set-dns` ACME DNS-01 publisher.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConnection, StreamOwned};
-use serde::{Deserialize, Serialize};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use bytes::Bytes;
+use serde::{Deserialize, Deserializer, Serialize};
 
-use super::noise::{Keypair, Ts2021NoiseStream};
-use crate::mux::client::parse_endpoint;
+use super::noise::{Keypair, Ts2021NoiseStream, bridge_noise_to_tokio};
+use crate::mux::MAX_HTTP_BODY;
 use crate::mux::config::write_json_atomic;
-use crate::mux::transport::local_https::client_tls_config;
+use crate::mux::http::{MaybeTlsStream, connect_endpoint, http1_request, read_http_head_exact};
 use crate::mux::transport::{AuthMethod, PeerIdentity};
 
 /// Tailscale control capability version advertised during TS2021 negotiation.
 pub const TS2021_CAP_VER: u32 = 106;
+
+/// Deserialize Go JSON `null` slices as `T::default()` (empty `Vec`).
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 // ── Persistent node profile (machine/node/disco keys + filelock) ────────────
 
@@ -34,67 +45,64 @@ struct StoredIdentity {
 
 /// RAII lockfile guard preventing two Macros processes from fighting over the
 /// same persistent Tailscale device profile (`tailnet.lock`).
+/// Uses kernel `flock(LOCK_EX | LOCK_NB)` on Unix (automatically released on
+/// crash, immune to PID reuse / TOCTOU races).
 #[derive(Debug)]
 struct ProfileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
     path: PathBuf,
 }
 
 impl ProfileLock {
     fn acquire(path: PathBuf) -> Result<Self, String> {
-        let content = format!("{}\n", std::process::id());
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        #[cfg(unix)]
         {
-            Ok(mut f) => {
-                let _ = f.write_all(content.as_bytes());
-                Ok(Self { path })
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                // Check if the owning PID is still alive; if stale, take over.
-                if let Ok(raw) = std::fs::read_to_string(&path)
-                    && let Ok(pid) = raw.trim().parse::<u32>()
-                    && !pid_is_alive(pid)
-                {
-                    let _ = std::fs::remove_file(&path);
-                    let mut f = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .map_err(|err| format!("re-acquire {}: {err}", path.display()))?;
-                    let _ = f.write_all(content.as_bytes());
-                    return Ok(Self { path });
-                }
-                Err(format!(
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|e| format!("open lock {}: {e}", path.display()))?;
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return Err(format!(
                     "Tailscale profile lock {} is held by another Macros process — use --mux-name or --mux-ephemeral",
                     path.display()
-                ))
+                ));
             }
-            Err(e) => Err(format!("lock {}: {e}", path.display())),
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let content = format!("{}\n", std::process::id());
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    let _ = f.write_all(content.as_bytes());
+                    Ok(Self { path })
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+                    "Tailscale profile lock {} is held by another Macros process — use --mux-name or --mux-ephemeral",
+                    path.display()
+                )),
+                Err(e) => Err(format!("lock {}: {e}", path.display())),
+            }
         }
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for ProfileLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        // SAFETY: `kill(pid, 0)` only checks whether the process exists without sending a signal.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
     }
 }
 
@@ -193,6 +201,16 @@ impl TailnetProfile {
         self.profile_dir.join("certs")
     }
 
+    pub fn hostinfo(&self, preferred_derp: u16) -> Hostinfo {
+        Hostinfo {
+            hostname: self.hostname.clone(),
+            os: std::env::consts::OS.to_string(),
+            backend_log_id: format!("macros-{}", self.hostname),
+            request_tags: Vec::new(),
+            net_info: (preferred_derp > 0).then_some(NetInfo { preferred_derp }),
+        }
+    }
+
     pub fn clone_unlocked(&self) -> Self {
         Self {
             profile_dir: self.profile_dir.clone(),
@@ -236,12 +254,19 @@ pub fn decode_key32(hex_or_prefixed: &str) -> Result<[u8; 32], String> {
 // ── Tailscale Control JSON Wire Structures ──────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "camelCase")]
 pub struct ControlKeyResponse {
-    #[serde(default)]
+    #[serde(default, alias = "PublicKey")]
     pub public_key: String,
-    #[serde(default)]
+    #[serde(default, alias = "LegacyPublicKey")]
     pub legacy_public_key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetInfo {
+    #[serde(rename = "PreferredDERP", default)]
+    pub preferred_derp: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,9 +275,12 @@ pub struct Hostinfo {
     pub hostname: String,
     #[serde(rename = "OS")]
     pub os: String,
+    #[serde(rename = "BackendLogID")]
     pub backend_log_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub request_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_info: Option<NetInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,7 +315,7 @@ pub struct RegisterResponse {
     pub node_key_expired: bool,
     #[serde(default)]
     pub machine_authorized: bool,
-    #[serde(default)]
+    #[serde(rename = "AuthURL", alias = "AuthUrl", default)]
     pub auth_url: String,
     #[serde(default)]
     pub error: String,
@@ -296,6 +324,7 @@ pub struct RegisterResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MapRequest {
+    #[serde(rename = "Version")]
     pub capability_version: u32,
     pub node_key: String,
     pub disco_key: String,
@@ -333,16 +362,28 @@ pub struct WireNode {
     pub key: String,
     #[serde(default)]
     pub disco_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub addresses: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub endpoints: Vec<String>,
     #[serde(rename = "DERP", default)]
     pub derp: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
     #[serde(default)]
     pub key_expiry: Option<String>,
+}
+
+/// Incremental per-peer patch sent in `MapResponse.PeersChangedPatch` (capver >= 28).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PeerChange {
+    #[serde(rename = "NodeID", default)]
+    pub node_id: u64,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub endpoints: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -369,7 +410,7 @@ pub struct DerpRegion {
     pub region_code: String,
     #[serde(default)]
     pub region_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nodes: Vec<DerpNode>,
 }
 
@@ -383,7 +424,7 @@ pub struct DerpMap {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DnsConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cert_domains: Vec<String>,
 }
 
@@ -394,13 +435,15 @@ pub struct MapResponse {
     pub keep_alive: bool,
     #[serde(default)]
     pub node: Option<WireNode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub peers: Vec<WireNode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub peers_changed: Vec<WireNode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub peers_changed_patch: Vec<PeerChange>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub peers_removed: Vec<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user_profiles: Vec<UserProfile>,
     #[serde(rename = "DERPMap", default)]
     pub derp_map: Option<DerpMap>,
@@ -509,7 +552,10 @@ impl NetmapState {
             }
             self.rebuild_indexes();
         }
-        if !resp.peers_changed.is_empty() || !resp.peers_removed.is_empty() {
+        if !resp.peers_changed.is_empty()
+            || !resp.peers_removed.is_empty()
+            || !resp.peers_changed_patch.is_empty()
+        {
             for id in resp.peers_removed {
                 self.peers.remove(&id);
             }
@@ -518,8 +564,41 @@ impl NetmapState {
                     self.peers.insert(parsed.id, parsed);
                 }
             }
+            for patch in resp.peers_changed_patch {
+                if let Some(peer) = self.peers.get_mut(&patch.node_id) {
+                    if let Some(k) = patch.key.as_deref()
+                        && let Ok(key) = decode_key32(k)
+                    {
+                        peer.key = key;
+                    }
+                    if let Some(eps) = patch.endpoints {
+                        peer.endpoints = eps;
+                    }
+                }
+            }
             self.rebuild_indexes();
         }
+    }
+
+    fn resolve_user(&self, node: &ParsedNode) -> (Option<String>, bool) {
+        let login = self
+            .user_profiles
+            .get(&node.user_id)
+            .map(|u| u.login_name.clone())
+            .filter(|s| !s.is_empty());
+        let is_tagged = node.is_tagged
+            || login
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("tagged-devices"));
+        (login, is_tagged)
+    }
+
+    /// Returns `true` if `src_ip` is an AllowedIP belonging to the peer identified by `peer_key`.
+    pub fn peer_owns_ip(&self, peer_key: &[u8; 32], src_ip: IpAddr) -> bool {
+        self.peer_by_key
+            .get(peer_key)
+            .and_then(|id| self.peers.get(id))
+            .is_some_and(|p| p.addresses.contains(&src_ip))
     }
 
     fn rebuild_indexes(&mut self) {
@@ -544,15 +623,7 @@ impl NetmapState {
         let Some(peer) = self.peers.get(&peer_id) else {
             return PeerIdentity::local(remote_addr);
         };
-        let login = self
-            .user_profiles
-            .get(&peer.user_id)
-            .map(|u| u.login_name.clone())
-            .filter(|s| !s.is_empty());
-        let is_tagged = peer.is_tagged
-            || login
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case("tagged-devices"));
+        let (login, is_tagged) = self.resolve_user(peer);
         PeerIdentity {
             remote_addr,
             tailnet_user: login,
@@ -580,92 +651,8 @@ impl NetmapState {
         let Some(me) = &self.self_node else {
             return (None, None, false);
         };
-        let login = self
-            .user_profiles
-            .get(&me.user_id)
-            .map(|u| u.login_name.clone())
-            .filter(|s| !s.is_empty());
-        let tagged = me.is_tagged
-            || login
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case("tagged-devices"));
+        let (login, tagged) = self.resolve_user(me);
         (Some(me.user_id), login, tagged)
-    }
-}
-
-// ── Underlying transport stream (TLS for prod, plain TCP for http:// mocks) ─
-
-pub enum ControlRawStream {
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
-    Plain(TcpStream),
-}
-
-impl Read for ControlRawStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Tls(s) => s.read(buf),
-            Self::Plain(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for ControlRawStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Tls(s) => s.write(buf),
-            Self::Plain(s) => s.write(buf),
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Tls(s) => s.flush(),
-            Self::Plain(s) => s.flush(),
-        }
-    }
-}
-
-fn open_control_stream(
-    control_url: &str,
-    pinned_fingerprint: Option<&str>,
-    timeout: Duration,
-) -> Result<(ControlRawStream, String, String), String> {
-    let is_plain = control_url.trim().starts_with("http://");
-    let ep = parse_endpoint(control_url)?;
-    let addr = (ep.host.as_str(), ep.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {}:{}: {e}", ep.host, ep.port))?
-        .next()
-        .ok_or_else(|| format!("no address for {}:{}", ep.host, ep.port))?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("connect {}:{}: {e}", ep.host, ep.port))?;
-    let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
-    let host_header = if ep.port == 443 || (is_plain && ep.port == 80) {
-        ep.host.clone()
-    } else {
-        format!("{}:{}", ep.host, ep.port)
-    };
-    if is_plain {
-        Ok((ControlRawStream::Plain(tcp), host_header, ep.base_path))
-    } else {
-        let tls_cfg = client_tls_config(pinned_fingerprint)?;
-        let sni = ServerName::try_from(ep.host.clone())
-            .or_else(|_| ServerName::try_from("localhost".to_string()))
-            .map_err(|e| format!("invalid SNI: {e}"))?;
-        let conn =
-            ClientConnection::new(tls_cfg, sni).map_err(|e| format!("TLS client init: {e}"))?;
-        let mut s = StreamOwned::new(conn, tcp);
-        while s.conn.is_handshaking() {
-            s.conn
-                .complete_io(&mut s.sock)
-                .map_err(|e| format!("TLS handshake: {e}"))?;
-        }
-        Ok((
-            ControlRawStream::Tls(Box::new(s)),
-            host_header,
-            ep.base_path,
-        ))
     }
 }
 
@@ -674,167 +661,257 @@ pub fn fetch_control_public_key(
     control_url: &str,
     pinned_fingerprint: Option<&str>,
 ) -> Result<[u8; 32], String> {
-    let (mut stream, host, base_path) =
-        open_control_stream(control_url, pinned_fingerprint, Duration::from_secs(15))?;
-    let req = format!(
-        "GET {base_path}/key?v={TS2021_CAP_VER} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("write /key request: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status = String::new();
-    reader
-        .read_line(&mut status)
-        .map_err(|e| format!("read /key status: {e}"))?;
-    if !status.contains(" 200 ") {
-        return Err(format!("GET /key failed: {}", status.trim()));
+    let path = format!("/key?v={TS2021_CAP_VER}");
+    let resp = http1_request(
+        control_url,
+        "GET",
+        Some(&path),
+        &[],
+        &[],
+        pinned_fingerprint,
+        Duration::from_secs(15),
+        MAX_HTTP_BODY,
+    )?;
+    if resp.status != 200 {
+        return Err(format!("GET /key failed: HTTP {}", resp.status));
     }
-    let mut content_len = None;
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read /key header: {e}"))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse::<usize>().ok();
-        }
-    }
-    let mut body = Vec::new();
-    if let Some(cl) = content_len {
-        body.resize(cl, 0);
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| format!("read /key body: {e}"))?;
+    let parsed: ControlKeyResponse =
+        serde_json::from_slice(&resp.body).map_err(|e| format!("parse /key JSON: {e}"))?;
+    let raw_key = if !parsed.public_key.is_empty() {
+        parsed.public_key
     } else {
-        let _ = reader.read_to_end(&mut body);
-    }
-    let resp: ControlKeyResponse =
-        serde_json::from_slice(&body).map_err(|e| format!("parse /key JSON: {e}"))?;
-    let raw_key = if !resp.public_key.is_empty() {
-        resp.public_key
-    } else {
-        resp.legacy_public_key
+        parsed.legacy_public_key
     };
     decode_key32(&raw_key)
 }
 
-/// Open a TS2021 Noise_IK encrypted stream over `POST /ts2021` (`Upgrade: tailscale-control-protocol`).
-pub fn connect_ts2021_noise(
-    control_url: &str,
-    machine_key: Keypair,
-    server_public_key: [u8; 32],
-    pinned_fingerprint: Option<&str>,
-) -> Result<(Ts2021NoiseStream<ControlRawStream>, String), String> {
-    let (mut stream, host, base_path) =
-        open_control_stream(control_url, pinned_fingerprint, Duration::from_secs(30))?;
-    let req = format!(
-        "POST {base_path}/ts2021 HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Upgrade: tailscale-control-protocol\r\n\
-         Connection: Upgrade\r\n\
-         X-Tailscale-Challenge: ts2021\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("write /ts2021 upgrade: {e}"))?;
-
-    // Read HTTP 101 Switching Protocols response headers byte-by-byte so we don't
-    // over-read the first Noise frame into a BufReader!
-    let head = read_http_head_exact(&mut stream)?;
-    if !head.starts_with("HTTP/1.1 101") {
-        let first = head.lines().next().unwrap_or("");
-        return Err(format!("TS2021 upgrade rejected: {first}"));
-    }
-
-    let noise = Ts2021NoiseStream::connect(stream, machine_key, server_public_key)?;
-    Ok((noise, host))
+/// Multiplexed HTTP/2 (`h2c`) client running inside an authenticated TS2021
+/// Noise_IK control tunnel (`controlplane.tailscale.com` / Headscale compatible).
+#[derive(Clone)]
+pub struct Ts2021H2Client {
+    rt: Arc<tokio::runtime::Runtime>,
+    send_req: h2::client::SendRequest<Bytes>,
+    shutdown: Arc<AtomicBool>,
 }
 
-fn read_http_head_exact<R: Read>(r: &mut R) -> Result<String, String> {
-    let mut buf = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    while buf.len() < 16 * 1024 {
-        r.read_exact(&mut byte)
-            .map_err(|e| format!("read HTTP upgrade response: {e}"))?;
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            return String::from_utf8(buf).map_err(|e| format!("non-UTF8 HTTP headers: {e}"));
-        }
-    }
-    Err("HTTP upgrade headers exceeded 16 KiB".into())
-}
+impl Ts2021H2Client {
+    /// Open a TS2021 Noise_IK encrypted stream via `POST /ts2021` with the
+    /// exact 101-byte `X-Tailscale-Handshake` header, then negotiate HTTP/2 (`h2`)
+    /// inside the Noise tunnel!
+    pub fn connect(
+        control_url: &str,
+        machine_key: Keypair,
+        server_public_key: [u8; 32],
+        pinned_fingerprint: Option<&str>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let (mut stream, ep) =
+            connect_endpoint(control_url, pinned_fingerprint, Duration::from_secs(30))?;
+        let host = ep.host_header();
+        let base_path = ep.base_path;
 
-/// Send one JSON POST inside an established TS2021 Noise stream using HTTP/1.1
-/// framing (compatible with both mock servers and H2/HTTP control bridges) and
-/// decode the JSON response.
-pub fn noise_post_json<S: Read + Write, Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-    stream: &mut Ts2021NoiseStream<S>,
-    host: &str,
-    path: &str,
-    payload: &Req,
-) -> Result<Resp, String> {
-    let body = serde_json::to_vec(payload).map_err(|e| format!("serialize {path}: {e}"))?;
-    let req = format!(
-        "POST {path} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| stream.write_all(&body))
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("write {path}: {e}"))?;
-
-    let head = read_http_head_exact(stream)?;
-    let status_line = head.lines().next().unwrap_or("");
-    let content_len = head
-        .lines()
-        .skip(1)
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    let mut resp_body = vec![0u8; content_len];
-    if content_len > 0 {
+        let (init_101, pending) = Ts2021NoiseStream::<MaybeTlsStream>::start_deferred(
+            machine_key,
+            server_public_key,
+            TS2021_CAP_VER as u16,
+        )?;
+        let handshake_b64 = B64.encode(&init_101);
+        let req = format!(
+            "POST {base_path}/ts2021 HTTP/1.1\r\n\
+             Host: {host}\r\n\
+             Upgrade: tailscale-control-protocol\r\n\
+             Connection: upgrade\r\n\
+             X-Tailscale-Handshake: {handshake_b64}\r\n\
+             Content-Length: 0\r\n\r\n"
+        );
         stream
-            .read_exact(&mut resp_body)
-            .map_err(|e| format!("read {path} body: {e}"))?;
+            .write_all(req.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("write /ts2021 upgrade: {e}"))?;
+
+        let head = read_http_head_exact(&mut stream, 16 * 1024)?;
+        if !head.starts_with("HTTP/1.1 101") {
+            let first = head.lines().next().unwrap_or("");
+            return Err(format!("TS2021 upgrade rejected: {first}"));
+        }
+
+        let noise = pending.finish(stream)?;
+        noise
+            .inner_ref()
+            .set_read_timeout(Some(Duration::from_millis(5)));
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .thread_name("mux-ts2021-h2")
+                .build()
+                .map_err(|e| format!("build ts2021 tokio runtime: {e}"))?,
+        );
+        let io = bridge_noise_to_tokio(noise, rt.handle(), shutdown.clone());
+        let send_req = rt.block_on(async move {
+            let (send_req, conn) = h2::client::handshake(io)
+                .await
+                .map_err(|e| format!("TS2021 HTTP/2 handshake failed: {e}"))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Ok::<_, String>(send_req)
+        })?;
+
+        Ok(Self {
+            rt,
+            send_req,
+            shutdown,
+        })
     }
-    if !status_line.contains(" 200 ") {
-        return Err(format!(
-            "POST {path} failed ({status_line}): {}",
-            String::from_utf8_lossy(&resp_body)
-        ));
+
+    /// Perform one unary JSON `POST https://unused<path>` over HTTP/2 inside Noise.
+    pub fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        payload: &Req,
+    ) -> Result<Resp, String> {
+        let body = serde_json::to_vec(payload).map_err(|e| format!("serialize {path}: {e}"))?;
+        let send_req = self.send_req.clone();
+        let path_owned = path.to_string();
+        let resp_bytes = self.rt.block_on(async move {
+            let mut ready = send_req
+                .ready()
+                .await
+                .map_err(|e| format!("H2 ready for {path_owned}: {e}"))?;
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(format!("https://unused{path_owned}"))
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(())
+                .map_err(|e| format!("H2 request build: {e}"))?;
+            let (resp_fut, mut send_stream) = ready
+                .send_request(req, body.is_empty())
+                .map_err(|e| format!("H2 send_request {path_owned}: {e}"))?;
+            if !body.is_empty() {
+                send_stream
+                    .send_data(Bytes::from(body), true)
+                    .map_err(|e| format!("H2 send_data {path_owned}: {e}"))?;
+            }
+            let resp = resp_fut
+                .await
+                .map_err(|e| format!("H2 response {path_owned}: {e}"))?;
+            let status = resp.status();
+            let mut recv = resp.into_body();
+            let mut acc = Vec::new();
+            while let Some(chunk) = recv.data().await {
+                let bytes = chunk.map_err(|e| format!("H2 read body {path_owned}: {e}"))?;
+                let _ = recv.flow_control().release_capacity(bytes.len());
+                acc.extend_from_slice(&bytes);
+            }
+            if !status.is_success() {
+                return Err(format!(
+                    "H2 POST {path_owned} failed (HTTP {}): {}",
+                    status.as_u16(),
+                    String::from_utf8_lossy(&acc)
+                ));
+            }
+            Ok::<_, String>(acc)
+        })?;
+        serde_json::from_slice(&resp_bytes).map_err(|e| format!("parse {path} response: {e}"))
     }
-    serde_json::from_slice(&resp_body).map_err(|e| format!("parse {path} response: {e}"))
+
+    /// Open a streaming HTTP/2 `POST https://unused/machine/map` and apply each
+    /// 4-byte LE length-prefixed JSON/zstd `MapResponse` frame into `netmap`.
+    pub fn stream_map(
+        &self,
+        req_payload: &MapRequest,
+        netmap: &Arc<RwLock<NetmapState>>,
+        max_frames: Option<usize>,
+    ) -> Result<(), String> {
+        let body =
+            serde_json::to_vec(req_payload).map_err(|e| format!("serialize /machine/map: {e}"))?;
+        let send_req = self.send_req.clone();
+        let nm = netmap.clone();
+        let shutdown = self.shutdown.clone();
+
+        self.rt.block_on(async move {
+            let mut ready = send_req
+                .ready()
+                .await
+                .map_err(|e| format!("H2 ready for /machine/map: {e}"))?;
+            let req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("https://unused/machine/map")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(())
+                .map_err(|e| format!("H2 /machine/map build: {e}"))?;
+            let (resp_fut, mut send_stream) = ready
+                .send_request(req, false)
+                .map_err(|e| format!("H2 /machine/map send: {e}"))?;
+            send_stream
+                .send_data(Bytes::from(body), true)
+                .map_err(|e| format!("H2 /machine/map body: {e}"))?;
+
+            let resp = resp_fut
+                .await
+                .map_err(|e| format!("H2 /machine/map response: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "H2 POST /machine/map failed (HTTP {})",
+                    resp.status().as_u16()
+                ));
+            }
+            let mut recv = resp.into_body();
+            let mut buf = Vec::new();
+            let mut count = 0usize;
+            loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let next = tokio::time::timeout(Duration::from_millis(200), recv.data()).await;
+                let chunk = match next {
+                    Err(_) => continue,
+                    Ok(None) => break,
+                    Ok(Some(c)) => c,
+                };
+                let bytes = chunk.map_err(|e| format!("H2 /machine/map read: {e}"))?;
+                let _ = recv.flow_control().release_capacity(bytes.len());
+                buf.extend_from_slice(&bytes);
+
+                while buf.len() >= 4 {
+                    let frame_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    if frame_len == 0 || frame_len > 32 * 1024 * 1024 {
+                        return Err(format!("invalid map frame length: {frame_len}"));
+                    }
+                    if buf.len() < 4 + frame_len {
+                        break;
+                    }
+                    let payload = buf[4..4 + frame_len].to_vec();
+                    buf.drain(..4 + frame_len);
+                    let json_bytes = maybe_decompress_zstd(&payload)?;
+                    let msg: MapResponse = serde_json::from_slice(&json_bytes)
+                        .map_err(|e| format!("parse MapResponse: {e}"))?;
+                    nm.write().unwrap().apply(msg);
+                    count += 1;
+                    if let Some(limit) = max_frames
+                        && count >= limit
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
-/// Perform device registration via `/machine/register`, invoking `on_auth_url`
-/// if Tailscale requires interactive browser approval (`AuthURL`).
-pub fn register_device<S, F>(
-    stream: &mut Ts2021NoiseStream<S>,
-    host: &str,
+/// Perform device registration via HTTP/2 `POST /machine/register`, looping
+/// followup long-polls until Tailscale authorizes the device or `stop` is set.
+pub fn register_device<F>(
+    client: &Ts2021H2Client,
     profile: &TailnetProfile,
     auth_key: Option<&str>,
+    stop: &AtomicBool,
     mut on_auth_url: F,
 ) -> Result<RegisterResponse, String>
 where
-    S: Read + Write,
     F: FnMut(&str),
 {
     let req = RegisterRequest {
@@ -843,27 +920,34 @@ where
         auth: auth_key.filter(|k| !k.is_empty()).map(|k| RegisterAuth {
             auth_key: Some(k.to_string()),
         }),
-        hostinfo: Hostinfo {
-            hostname: profile.hostname.clone(),
-            os: std::env::consts::OS.to_string(),
-            backend_log_id: format!("macros-{}", profile.hostname),
-            request_tags: Vec::new(),
-        },
+        hostinfo: profile.hostinfo(0),
         ephemeral: profile.ephemeral,
         followup: None,
     };
 
-    let mut resp: RegisterResponse = noise_post_json(stream, host, "/machine/register", &req)?;
+    let mut resp: RegisterResponse = client.post_json("/machine/register", &req)?;
     if !resp.error.is_empty() {
         return Err(format!("control register error: {}", resp.error));
     }
-    if !resp.auth_url.is_empty() && !resp.machine_authorized {
-        on_auth_url(&resp.auth_url);
-        // Poll with `Followup` set to `AuthURL` until the user approves in the browser.
-        let mut follow = req;
+    let mut last_auth_url = String::new();
+    while !resp.machine_authorized {
+        if stop.load(Ordering::Relaxed) {
+            return Err("Tailscale registration cancelled".into());
+        }
+        if resp.node_key_expired {
+            return Err("node key expired — re-authentication required".into());
+        }
+        if resp.auth_url.is_empty() {
+            return Err("control server returned unauthorized without AuthURL".into());
+        }
+        if resp.auth_url != last_auth_url {
+            last_auth_url = resp.auth_url.clone();
+            on_auth_url(&last_auth_url);
+        }
+        let mut follow = req.clone();
         follow.auth = None;
-        follow.followup = Some(resp.auth_url.clone());
-        resp = noise_post_json(stream, host, "/machine/register", &follow)?;
+        follow.followup = Some(last_auth_url.clone());
+        resp = client.post_json("/machine/register", &follow)?;
         if !resp.error.is_empty() {
             return Err(format!("control register followup error: {}", resp.error));
         }
@@ -874,13 +958,13 @@ where
     Ok(resp)
 }
 
-/// Stream length-prefixed `MapResponse` frames from `/machine/map`, supporting
-/// both plain JSON and `zstd`-compressed frames (`ruzstd`), updating `netmap`.
-pub fn fetch_and_apply_map_stream<S: Read + Write>(
-    stream: &mut Ts2021NoiseStream<S>,
-    host: &str,
+/// Stream length-prefixed `MapResponse` frames from HTTP/2 `POST /machine/map`,
+/// supporting both plain JSON and `zstd`-compressed frames (`ruzstd`).
+pub fn fetch_and_apply_map_stream(
+    client: &Ts2021H2Client,
     profile: &TailnetProfile,
     netmap: &Arc<RwLock<NetmapState>>,
+    preferred_derp: u16,
     max_frames: Option<usize>,
 ) -> Result<(), String> {
     let req = MapRequest {
@@ -889,70 +973,16 @@ pub fn fetch_and_apply_map_stream<S: Read + Write>(
         disco_key: profile.disco_key_str(),
         endpoints: Vec::new(),
         stream: true,
-        hostinfo: Hostinfo {
-            hostname: profile.hostname.clone(),
-            os: std::env::consts::OS.to_string(),
-            backend_log_id: format!("macros-{}", profile.hostname),
-            request_tags: Vec::new(),
-        },
+        hostinfo: profile.hostinfo(preferred_derp),
         compress: "zstd".to_string(),
         keep_alive: true,
     };
-    let body = serde_json::to_vec(&req).map_err(|e| format!("serialize /machine/map: {e}"))?;
-    let http = format!(
-        "POST /machine/map HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(http.as_bytes())
-        .and_then(|_| stream.write_all(&body))
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("write /machine/map: {e}"))?;
-
-    let head = read_http_head_exact(stream)?;
-    let status = head.lines().next().unwrap_or("");
-    if !status.contains(" 200 ") {
-        return Err(format!("POST /machine/map failed: {status}"));
-    }
-
-    let mut count = 0usize;
-    loop {
-        if let Some(limit) = max_frames
-            && count >= limit
-        {
-            break;
-        }
-        let mut len_buf = [0u8; 4];
-        match stream.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("read map frame length: {e}")),
-        }
-        let frame_len = u32::from_le_bytes(len_buf) as usize;
-        if frame_len == 0 || frame_len > 32 * 1024 * 1024 {
-            return Err(format!("invalid map frame length: {frame_len}"));
-        }
-        let mut payload = vec![0u8; frame_len];
-        stream
-            .read_exact(&mut payload)
-            .map_err(|e| format!("read map frame payload: {e}"))?;
-
-        let json_bytes = maybe_decompress_zstd(&payload)?;
-        let msg: MapResponse =
-            serde_json::from_slice(&json_bytes).map_err(|e| format!("parse MapResponse: {e}"))?;
-        netmap.write().unwrap().apply(msg);
-        count += 1;
-    }
-    Ok(())
+    client.stream_map(&req, netmap, max_frames)
 }
 
-/// Publish an ACME DNS-01 `_acme-challenge.<domain>` TXT record via Tailscale's `/machine/set-dns`.
-pub fn publish_acme_txt<S: Read + Write>(
-    stream: &mut Ts2021NoiseStream<S>,
-    host: &str,
+/// Publish an ACME DNS-01 `_acme-challenge.<domain>` TXT record via HTTP/2 `POST /machine/set-dns`.
+pub fn publish_acme_txt(
+    client: &Ts2021H2Client,
     profile: &TailnetProfile,
     domain: &str,
     txt_value: &str,
@@ -964,7 +994,7 @@ pub fn publish_acme_txt<S: Read + Write>(
         value: txt_value.to_string(),
         record_type: "TXT".to_string(),
     };
-    let _: serde_json::Value = noise_post_json(stream, host, "/machine/set-dns", &req)?;
+    let _: serde_json::Value = client.post_json("/machine/set-dns", &req)?;
     Ok(())
 }
 

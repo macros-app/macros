@@ -16,16 +16,38 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 
 use super::*;
 use crate::mux::client::{
-    MuxClientConfig, MuxClientEvent, MuxClientHandle, normalize_base_url, pair_exchange,
+    MuxClientConfig, MuxClientEvent, MuxClientHandle, default_alias_for_url, normalize_base_url,
+    pair_exchange,
 };
-use crate::mux::config::{SavedHost, parse_pair_uri, upsert_host};
-use crate::mux::ot::{clamp_char_boundary, transform_edit, transform_pos};
+use crate::mux::config::{
+    AuthPolicyKind, SavedHost, SavedMuxConfig, TransportMode, load_config, load_hosts,
+    parse_pair_uri, upsert_host,
+};
+use crate::mux::ot::{transform_batch, transform_pos};
 use crate::mux::protocol::{
     BufferSummary, ByteEdit, ClientMsg, CursorState, DecorationState, ErrorCode, GridAppliedDelta,
     GridMeta, GridMutation, GridViewportData, HexMutation, PromptKind, RemotePeerCursor, ServerMsg,
-    SessionInfo, SpecialInput, WireTermSnapshot,
+    SessionInfo, SpecialInput, ViewportHint, WireGridCell, WireTermSnapshot,
 };
-use crate::mux::{BufferId, BufferKind, mux_cache_dir, mux_state_dir};
+use crate::mux::{BufferId, BufferKind, mux_cache_dir, mux_state_dir, write_bytes_atomic_private};
+
+fn default_client_name() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "macros-client".into())
+}
+
+fn wire_cell_to_stored(cell: &WireGridCell) -> (String, bool) {
+    if let Some(raw) = cell.raw.as_deref() {
+        if raw.starts_with('=') {
+            (crate::formula::engine::store_formula(raw), true)
+        } else {
+            (raw.to_string(), false)
+        }
+    } else {
+        (cell.display.clone(), false)
+    }
+}
 
 /// Bit flag distinguishing synthetic remote terminal IDs from local PTY IDs.
 pub(crate) const REMOTE_TERM_ID_BIT: u64 = 1u64 << 62;
@@ -128,9 +150,12 @@ impl RemoteTerminalState {
 
 /// Active connection to one remote mux host.
 pub(crate) struct MuxHostConnection {
+    pub conn_id: u64,
     pub alias: String,
     pub url: String,
     pub handle: MuxClientHandle,
+    pub client_id: u64,
+    pub last_session_id: Option<String>,
     pub session: Option<SessionInfo>,
     pub remote_buffers: Vec<BufferSummary>,
     pub connected: bool,
@@ -139,7 +164,10 @@ pub(crate) struct MuxHostConnection {
 
 /// Internal events sent from background client/pair/blob workers into GPUI.
 pub(crate) enum MuxClientUiEvent {
-    Client(MuxClientEvent),
+    Client {
+        conn_id: u64,
+        event: MuxClientEvent,
+    },
     PairComplete {
         alias: String,
         url: String,
@@ -154,6 +182,9 @@ pub(crate) enum MuxClientUiEvent {
         sha256: String,
         path: PathBuf,
     },
+    BlobFailed {
+        sha256: String,
+    },
 }
 
 /// Manager owned by [`Editor`] holding all remote host connections and remote
@@ -164,6 +195,7 @@ pub(crate) struct MuxClientManager {
     pub remote_terminals: HashMap<u64, RemoteTerminalState>,
     tx: Option<futures::channel::mpsc::UnboundedSender<MuxClientUiEvent>>,
     _drain: Option<Task<()>>,
+    next_conn_id: u64,
     next_op_id: u64,
     pending_blobs: HashSet<String>,
     /// `(host_alias, prompt_id)` for an active remote prompt shown locally.
@@ -171,6 +203,10 @@ pub(crate) struct MuxClientManager {
 }
 
 impl MuxClientManager {
+    fn alloc_conn_id(&mut self) -> u64 {
+        self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
+        self.next_conn_id
+    }
     fn ensure_drain(
         &mut self,
         cx: &mut Context<Editor>,
@@ -227,6 +263,9 @@ impl Editor {
     // ── Public / Scheme-triggered client lifecycle ──────────────────────────
 
     /// Connect to a remote Macros mux host (`url`) under local short name `alias`.
+    /// Preserves any stored bearer token / certificate fingerprint in `hosts.json`
+    /// when `token` or `pinned_fingerprint` is omitted (so reconnecting via `RET`
+    /// in `*mux*` never erases saved credentials!).
     pub(crate) fn mux_connect(
         &mut self,
         alias: String,
@@ -243,36 +282,54 @@ impl Editor {
                 return;
             }
         };
-        let alias = alias.trim().to_string();
-        if alias.is_empty() {
-            self.echo("mux: host alias cannot be empty", cx);
-            return;
-        }
+        let alias = {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() {
+                default_alias_for_url(&norm_url)
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        // Inherit stored token / fingerprint from `hosts.json` if not explicitly provided.
+        let existing_saved = load_hosts(&mux_state_dir())
+            .into_iter()
+            .find(|h| h.alias == alias || h.url == norm_url);
+        let token = token
+            .filter(|t| !t.is_empty())
+            .or_else(|| existing_saved.as_ref().and_then(|s| s.token.clone()));
+        let pinned_fingerprint = pinned_fingerprint.filter(|f| !f.is_empty()).or_else(|| {
+            existing_saved
+                .as_ref()
+                .and_then(|s| s.cert_fingerprint.clone())
+        });
+
         if let Some(old) = self.mux_clients.connections.remove(&alias) {
             old.handle.close();
         }
 
+        let conn_id = self.mux_clients.alloc_conn_id();
         let tx = self.mux_clients.ensure_drain(cx);
-        let client_name = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "macros-client".into());
         let cfg = MuxClientConfig {
             alias: alias.clone(),
             url: norm_url.clone(),
             token: token.clone(),
             pinned_fingerprint: pinned_fingerprint.clone(),
-            client_name,
+            client_name: default_client_name(),
         };
-        let handle = MuxClientHandle::spawn(cfg, move |ev| {
-            let _ = tx.unbounded_send(MuxClientUiEvent::Client(ev));
+        let handle = MuxClientHandle::spawn(cfg, move |event| {
+            let _ = tx.unbounded_send(MuxClientUiEvent::Client { conn_id, event });
         });
 
         self.mux_clients.connections.insert(
             alias.clone(),
             MuxHostConnection {
+                conn_id,
                 alias: alias.clone(),
                 url: norm_url.clone(),
                 handle,
+                client_id: 1,
+                last_session_id: None,
                 session: None,
                 remote_buffers: Vec::new(),
                 connected: false,
@@ -293,9 +350,7 @@ impl Editor {
         }
 
         self.echo(format!("mux: connecting to {alias}…"), cx);
-        self.publish_mux_ui_snapshot();
-        self.refresh_mux_dashboard(cx);
-        cx.notify();
+        self.mux_ui_changed(cx);
     }
 
     /// Pair with a remote host using a `macros+pair://...` URI, save the
@@ -314,9 +369,7 @@ impl Editor {
             }
         };
         let tx = self.mux_clients.ensure_drain(cx);
-        let client_name = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "macros-client".into());
+        let client_name = default_client_name();
         self.echo(format!("mux: pairing with {}…", pair_uri.authority), cx);
 
         std::thread::spawn(move || match pair_exchange(&pair_uri, &client_name) {
@@ -351,9 +404,7 @@ impl Editor {
             conn.handle.close();
             self.mark_host_docs_disconnected(alias, true);
             self.echo(format!("mux: disconnected from {alias}"), cx);
-            self.publish_mux_ui_snapshot();
-            self.refresh_mux_dashboard(cx);
-            cx.notify();
+            self.mux_ui_changed(cx);
         }
     }
 
@@ -623,23 +674,32 @@ impl Editor {
         }
     }
 
-    /// Clean up remote subscription & terminal state when a remote buffer is killed locally.
-    pub(super) fn mux_client_on_buffer_killed(&mut self, doc: &Document) {
-        let Some(remote) = doc.remote.as_deref() else {
-            return;
-        };
+    /// Clean up remote subscription & terminal state for a killed remote document.
+    pub(super) fn mux_client_cleanup_remote(&mut self, doc_id: BufferId, remote: &RemoteDocHandle) {
         if let Some(conn) = self.mux_clients.connections.get(&remote.host_alias) {
             conn.handle.send(ClientMsg::Unsubscribe {
                 buf_id: remote.remote_buf_id,
             });
         }
-        let term_id = REMOTE_TERM_ID_BIT | doc.id;
+        let term_id = REMOTE_TERM_ID_BIT | doc_id;
         self.mux_clients.remote_terminals.remove(&term_id);
         self.publish_mux_ui_snapshot();
     }
 
+    /// Clean up remote subscription & terminal state when a remote buffer is killed locally.
+    pub(super) fn mux_client_on_buffer_killed(&mut self, doc: &Document) {
+        if let Some(remote) = doc.remote.as_deref() {
+            let remote = remote.clone();
+            self.mux_client_cleanup_remote(doc.id, &remote);
+        }
+    }
+
     /// Submit a response to an active remote prompt (`PromptRequest`) if one is open.
-    pub(crate) fn mux_client_submit_prompt_response(&mut self, answer: Option<String>) {
+    pub(crate) fn mux_client_submit_prompt_response(
+        &mut self,
+        answer: Option<String>,
+        _cx: &mut Context<Self>,
+    ) {
         if let Some((alias, prompt_id)) = self.mux_clients.active_remote_prompt.take()
             && let Some(conn) = self.mux_clients.connections.get(&alias)
         {
@@ -673,48 +733,71 @@ impl Editor {
                 self.attach_downloaded_blob(&sha256, &path);
                 cx.notify();
             }
-            MuxClientUiEvent::Client(ce) => match ce {
-                MuxClientEvent::Connected { alias, session } => {
-                    if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
-                        conn.connected = true;
-                        conn.last_error = None;
-                        conn.session = Some(session);
+            MuxClientUiEvent::BlobFailed { sha256 } => {
+                self.mux_clients.pending_blobs.remove(&sha256);
+            }
+            MuxClientUiEvent::Client { conn_id, event } => {
+                // Ignore stale events from a replaced/closed connection generation!
+                let ev_alias = match &event {
+                    MuxClientEvent::Connected { alias, .. }
+                    | MuxClientEvent::Reconnecting { alias, .. }
+                    | MuxClientEvent::Disconnected { alias, .. }
+                    | MuxClientEvent::ServerMsg { alias, .. } => alias.as_str(),
+                };
+                if self
+                    .mux_clients
+                    .connections
+                    .get(ev_alias)
+                    .is_none_or(|c| c.conn_id != conn_id)
+                {
+                    return;
+                }
+                match event {
+                    MuxClientEvent::Connected { alias, session } => {
+                        let session_changed =
+                            if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
+                                let changed = conn
+                                    .last_session_id
+                                    .as_deref()
+                                    .is_some_and(|prev| prev != session.session_id);
+                                conn.last_session_id = Some(session.session_id.clone());
+                                conn.connected = true;
+                                conn.last_error = None;
+                                conn.session = Some(session);
+                                changed
+                            } else {
+                                false
+                            };
+                        self.mark_host_docs_disconnected(&alias, false);
+                        self.resubscribe_open_docs_for(&alias, session_changed);
+                        self.echo(format!("mux: connected to {alias}"), cx);
+                        self.mux_ui_changed(cx);
                     }
-                    self.mark_host_docs_disconnected(&alias, false);
-                    self.resubscribe_open_docs_for(&alias);
-                    self.echo(format!("mux: connected to {alias}"), cx);
-                    self.publish_mux_ui_snapshot();
-                    self.refresh_mux_dashboard(cx);
-                    cx.notify();
-                }
-                MuxClientEvent::Reconnecting {
-                    alias,
-                    attempt,
-                    reason,
-                } => {
-                    if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
-                        conn.connected = false;
-                        conn.last_error = Some(format!("attempt {attempt}: {reason}"));
+                    MuxClientEvent::Reconnecting {
+                        alias,
+                        attempt,
+                        reason,
+                    } => {
+                        if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
+                            conn.connected = false;
+                            conn.last_error = Some(format!("attempt {attempt}: {reason}"));
+                        }
+                        self.mark_host_docs_disconnected(&alias, true);
+                        self.mux_ui_changed(cx);
                     }
-                    self.mark_host_docs_disconnected(&alias, true);
-                    self.publish_mux_ui_snapshot();
-                    self.refresh_mux_dashboard(cx);
-                    cx.notify();
-                }
-                MuxClientEvent::Disconnected { alias, reason } => {
-                    if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
-                        conn.connected = false;
-                        conn.last_error = Some(reason);
+                    MuxClientEvent::Disconnected { alias, reason } => {
+                        if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
+                            conn.connected = false;
+                            conn.last_error = Some(reason);
+                        }
+                        self.mark_host_docs_disconnected(&alias, true);
+                        self.mux_ui_changed(cx);
                     }
-                    self.mark_host_docs_disconnected(&alias, true);
-                    self.publish_mux_ui_snapshot();
-                    self.refresh_mux_dashboard(cx);
-                    cx.notify();
+                    MuxClientEvent::ServerMsg { alias, msg } => {
+                        self.handle_remote_server_msg(&alias, msg, cx);
+                    }
                 }
-                MuxClientEvent::ServerMsg { alias, msg } => {
-                    self.handle_remote_server_msg(&alias, msg, cx);
-                }
-            },
+            }
         }
     }
 
@@ -802,39 +885,48 @@ impl Editor {
                 }
                 cx.notify();
             }
+            ServerMsg::Welcome { client_id, .. } => {
+                if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
+                    conn.client_id = client_id;
+                }
+            }
             ServerMsg::TextDelta {
                 buf_id,
                 rev,
-                origin_client: _,
+                origin_client,
                 ack_client_op,
                 edits,
             } => {
+                let my_client_id = self
+                    .mux_clients
+                    .connections
+                    .get(alias)
+                    .map(|c| c.client_id)
+                    .unwrap_or(1);
                 let is_active = self.is_remote_doc_active(alias, buf_id);
                 if let Some(doc) = self.remote_doc_mut(alias, buf_id) {
                     let to_apply: Vec<ByteEdit> = if let Some(r) = doc.remote.as_deref_mut() {
                         r.rev = rev;
-                        if let Some(ack_id) = ack_client_op
+                        if origin_client == my_client_id
+                            && let Some(ack_id) = ack_client_op
                             && r.inflight.front().is_some_and(|(id, _)| *id == ack_id)
                         {
                             // Our own optimistic edit was acknowledged by the host!
                             r.inflight.pop_front();
                             Vec::new()
                         } else {
-                            // Transform incoming host edits against any unacked local edits,
-                            // and transform our unacked edits against the incoming host edits.
+                            // Transform incoming edits against any unacked local edits
+                            // using our real assigned `client_id` & `origin_client` for exact TP1!
                             let mut incoming = edits;
                             for (_, local_edits) in r.inflight.iter_mut() {
-                                let mut next_incoming = Vec::new();
-                                for inc in incoming {
-                                    let mut cur_inc = inc;
-                                    for loc in local_edits.iter_mut() {
-                                        let next_loc = transform_edit(loc, &cur_inc, 1, 0);
-                                        cur_inc = transform_edit(&cur_inc, loc, 0, 1);
-                                        *loc = next_loc;
-                                    }
-                                    next_incoming.push(cur_inc);
-                                }
-                                incoming = next_incoming;
+                                let (next_local, next_inc) = transform_batch(
+                                    local_edits,
+                                    &incoming,
+                                    my_client_id,
+                                    origin_client,
+                                );
+                                *local_edits = next_local;
+                                incoming = next_inc;
                             }
                             incoming
                         }
@@ -848,10 +940,9 @@ impl Editor {
                         }
                         let mut pt = doc.selected_range.end;
                         for edit in &to_apply {
-                            let snap = doc.buffer.full_text();
-                            let len = snap.len();
-                            let start = clamp_char_boundary(&snap, edit.start.min(len));
-                            let end = clamp_char_boundary(&snap, edit.end.min(len)).max(start);
+                            let len = doc.buffer.len();
+                            let start = doc.buffer.snap(edit.start.min(len));
+                            let end = doc.buffer.snap(edit.end.min(len)).max(start);
                             doc.buffer.replace(start..end, &edit.text);
                             pt = transform_pos(pt, edit, true).min(doc.buffer.len());
                         }
@@ -893,6 +984,7 @@ impl Editor {
                     }
                     let term_id = REMOTE_TERM_ID_BIT | doc_id;
                     let title = snapshot.title.clone();
+                    let exited = snapshot.exited;
                     self.mux_clients.remote_terminals.insert(
                         term_id,
                         RemoteTerminalState {
@@ -902,7 +994,7 @@ impl Editor {
                             remote_buf_id: buf_id,
                             snapshot,
                             title,
-                            exited: false,
+                            exited,
                             last_sent_size: None,
                         },
                     );
@@ -927,8 +1019,12 @@ impl Editor {
                     if let Some(rt) = self.mux_clients.remote_terminals.get_mut(&term_id) {
                         rt.snapshot.cols = delta.cols;
                         rt.snapshot.rows = delta.rows;
+                        rt.snapshot.lines.retain(|r| r.row < delta.rows as usize);
                         for row_data in delta.dirty_rows {
                             let row_idx = row_data.row;
+                            if row_idx >= delta.rows as usize {
+                                continue;
+                            }
                             if let Some(existing) =
                                 rt.snapshot.lines.iter_mut().find(|r| r.row == row_idx)
                             {
@@ -977,8 +1073,9 @@ impl Editor {
                 bytes_b64,
             } => {
                 let bytes = B64.decode(&bytes_b64).unwrap_or_default();
-                let mut full = vec![0u8; byte_len];
-                let end = (page_offset + bytes.len()).min(byte_len);
+                let alloc_len = byte_len.min(crate::mux::MAX_EDIT_BYTES);
+                let mut full = vec![0u8; alloc_len];
+                let end = page_offset.saturating_add(bytes.len()).min(alloc_len);
                 if page_offset < end {
                     full[page_offset..end].copy_from_slice(&bytes[..end - page_offset]);
                 }
@@ -1070,15 +1167,40 @@ impl Editor {
                 self.refresh_mux_dashboard(cx);
                 cx.notify();
             }
-            ServerMsg::Error { code, message, .. } => {
-                if code == ErrorCode::ResyncRequired {
-                    self.resubscribe_open_docs_for(alias);
+            ServerMsg::Error {
+                code,
+                message,
+                client_op_id,
+            } => {
+                if let Some(op_id) = client_op_id {
+                    // Roll back rejected optimistic edit by clearing inflight and
+                    // requesting a clean snapshot from the host!
+                    let mut to_resync = Vec::new();
+                    for doc in self.docs_mut() {
+                        if let Some(r) = doc.remote.as_deref_mut()
+                            && r.host_alias == alias
+                            && r.inflight.iter().any(|(id, _)| *id == op_id)
+                        {
+                            r.inflight.clear();
+                            to_resync.push(r.remote_buf_id);
+                        }
+                    }
+                    if let Some(conn) = self.mux_clients.connections.get(alias) {
+                        for buf_id in to_resync {
+                            conn.handle.send(ClientMsg::Subscribe {
+                                buf_id,
+                                last_seen_rev: None,
+                                viewport: None,
+                            });
+                        }
+                    }
+                } else if code == ErrorCode::ResyncRequired {
+                    self.resubscribe_open_docs_for(alias, true);
                 }
                 self.echo(format!("mux({alias}): {message}"), cx);
                 cx.notify();
             }
-            ServerMsg::Welcome { .. }
-            | ServerMsg::Pong { .. }
+            ServerMsg::Pong { .. }
             | ServerMsg::PathCompletions { .. }
             | ServerMsg::SearchResults { .. }
             | ServerMsg::LspResponse { .. } => {}
@@ -1177,13 +1299,20 @@ impl Editor {
                 let tx_c = tx.clone();
                 let target = blob_dir.join(format!("{sha}.png"));
                 std::thread::spawn(move || {
-                    if let Ok(bytes) = h.fetch_blob(&sha)
-                        && std::fs::write(&target, bytes).is_ok()
+                    match h
+                        .fetch_blob(&sha)
+                        .and_then(|bytes| write_bytes_atomic_private(&target, &bytes))
                     {
-                        let _ = tx_c.unbounded_send(MuxClientUiEvent::BlobReady {
-                            sha256: sha,
-                            path: target,
-                        });
+                        Ok(()) => {
+                            let _ = tx_c.unbounded_send(MuxClientUiEvent::BlobReady {
+                                sha256: sha,
+                                path: target,
+                            });
+                        }
+                        Err(_) => {
+                            let _ =
+                                tx_c.unbounded_send(MuxClientUiEvent::BlobFailed { sha256: sha });
+                        }
                     }
                 });
             }
@@ -1212,18 +1341,8 @@ impl Editor {
             .cells
             .iter()
             .map(|c| {
-                let text = c
-                    .raw
-                    .as_deref()
-                    .map(|raw| {
-                        if raw.starts_with('=') {
-                            crate::formula::engine::store_formula(raw)
-                        } else {
-                            raw.to_string()
-                        }
-                    })
-                    .unwrap_or_else(|| c.display.clone());
-                (c.row, c.col, text)
+                let (stored, _) = wire_cell_to_stored(c);
+                (c.row, c.col, stored)
             })
             .collect();
         let wb = crate::grid::model::Workbook::from_cells(sheet_name, cells);
@@ -1235,12 +1354,7 @@ impl Editor {
         for c in &viewport.cells {
             if let Some(st) = &c.style {
                 let mut fmt = gd.formats.get(c.row, c.col);
-                fmt.bold = st.bold;
-                fmt.wrap = st.wrap;
-                fmt.num = st
-                    .num_fmt
-                    .as_deref()
-                    .and_then(crate::grid::cellfmt::NumCode::intern);
+                mux_host::apply_wire_cell_style(&mut fmt, st);
                 gd.formats.set(c.row, c.col, fmt);
             }
         }
@@ -1250,7 +1364,7 @@ impl Editor {
             .any(|c| c.raw.as_deref().is_some_and(|r| r.starts_with('=')));
         if opts_has_formulas {
             gd.had_formulas = true;
-            let src = ClientGridSource {
+            let src = mux_host::MuxGridSource {
                 wb: &gd.wb,
                 sheet: 0,
                 others: &gd.xlsx.other_sheets,
@@ -1277,6 +1391,8 @@ impl Editor {
         rev: u64,
         delta: GridAppliedDelta,
     ) {
+        let invalidate = delta.invalidate_viewport;
+        let delta_sheet = delta.sheet;
         if let Some(doc) = self.remote_doc_mut(alias, buf_id) {
             if let Some(r) = doc.remote.as_deref_mut() {
                 r.rev = rev;
@@ -1285,38 +1401,25 @@ impl Editor {
                 let sheet = delta.sheet.min(gd.wb.sheets().len().saturating_sub(1));
                 let mut changed = Vec::new();
                 for c in &delta.cells {
-                    let stored = c
-                        .raw
-                        .as_deref()
-                        .map(|raw| {
-                            if raw.starts_with('=') {
-                                gd.had_formulas = true;
-                                crate::formula::engine::store_formula(raw)
-                            } else {
-                                raw.to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| c.display.clone());
+                    let (stored, is_formula) = wire_cell_to_stored(c);
+                    if is_formula {
+                        gd.had_formulas = true;
+                    }
                     gd.wb.set_cell(sheet, c.row, c.col, &stored);
                     if let Some(st) = &c.style {
                         let mut fmt = gd.formats.get(c.row, c.col);
-                        fmt.bold = st.bold;
-                        fmt.wrap = st.wrap;
-                        fmt.num = st
-                            .num_fmt
-                            .as_deref()
-                            .and_then(crate::grid::cellfmt::NumCode::intern);
+                        mux_host::apply_wire_cell_style(&mut fmt, st);
                         gd.formats.set(c.row, c.col, fmt);
                     }
                     changed.push((c.row, c.col));
                 }
                 if gd.had_formulas || gd.formulas.formula_count() > 0 {
-                    let src = ClientGridSource {
+                    let src = mux_host::MuxGridSource {
                         wb: &gd.wb,
                         sheet,
                         others: &gd.xlsx.other_sheets,
                     };
-                    if delta.invalidate_viewport {
+                    if invalidate {
                         gd.formulas.rebuild(&src);
                     } else {
                         gd.formulas.cells_changed(&src, &changed);
@@ -1326,20 +1429,28 @@ impl Editor {
                 doc.modified = true;
             }
         }
+        if invalidate && let Some(conn) = self.mux_clients.connections.get(alias) {
+            conn.handle.send(ClientMsg::UpdateViewport {
+                buf_id,
+                viewport: ViewportHint::Grid {
+                    sheet: delta_sheet,
+                    row_start: 0,
+                    row_end: 200,
+                    col_start: 0,
+                    col_end: 40,
+                },
+            });
+        }
     }
 
     // ── Lookup & reconnect helpers ──────────────────────────────────────────
 
     fn remote_doc_mut(&mut self, alias: &str, remote_buf_id: BufferId) -> Option<&mut Document> {
-        let matches = |d: &Document| {
+        self.docs_mut().find(|d| {
             d.remote
                 .as_deref()
                 .is_some_and(|r| r.host_alias == alias && r.remote_buf_id == remote_buf_id)
-        };
-        if matches(&self.active) {
-            return Some(&mut self.active);
-        }
-        self.inactive.iter_mut().find(|d| matches(d))
+        })
     }
 
     fn is_remote_doc_active(&self, alias: &str, remote_buf_id: BufferId) -> bool {
@@ -1350,12 +1461,7 @@ impl Editor {
     }
 
     fn mark_host_docs_disconnected(&mut self, alias: &str, disconnected: bool) {
-        if let Some(r) = self.active.remote.as_deref_mut()
-            && r.host_alias == alias
-        {
-            r.disconnected = disconnected;
-        }
-        for doc in &mut self.inactive {
+        for doc in self.docs_mut() {
             if let Some(r) = doc.remote.as_deref_mut()
                 && r.host_alias == alias
             {
@@ -1364,68 +1470,139 @@ impl Editor {
         }
     }
 
-    fn resubscribe_open_docs_for(&self, alias: &str) {
+    fn resubscribe_open_docs_for(&mut self, alias: &str, force_snapshot: bool) {
+        let mut to_sub = Vec::new();
+        for doc in self.docs_mut() {
+            if let Some(r) = doc.remote.as_deref_mut()
+                && r.host_alias == alias
+            {
+                let need_full = force_snapshot || !r.inflight.is_empty();
+                if need_full {
+                    r.inflight.clear();
+                }
+                to_sub.push((r.remote_buf_id, (!need_full).then_some(r.rev)));
+            }
+        }
         let Some(conn) = self.mux_clients.connections.get(alias) else {
             return;
         };
-        let mut to_sub = Vec::new();
-        if let Some(r) = self.active.remote.as_deref()
-            && r.host_alias == alias
-        {
-            to_sub.push((r.remote_buf_id, r.rev));
-        }
-        for doc in &self.inactive {
-            if let Some(r) = doc.remote.as_deref()
-                && r.host_alias == alias
-            {
-                to_sub.push((r.remote_buf_id, r.rev));
-            }
-        }
-        for (buf_id, rev) in to_sub {
+        for (buf_id, last_seen_rev) in to_sub {
             conn.handle.send(ClientMsg::Subscribe {
                 buf_id,
-                last_seen_rev: Some(rev),
+                last_seen_rev,
                 viewport: None,
             });
         }
     }
 
+    /// Publish fresh snapshot, refresh `*mux*` if open, and notify GPUI.
+    pub(crate) fn mux_ui_changed(&mut self, cx: &mut Context<Self>) {
+        let eff_cfg = self.effective_mux_config(cx);
+        self.publish_mux_ui_snapshot_with_config(Some(eff_cfg));
+        self.refresh_mux_dashboard(cx);
+        cx.notify();
+    }
+
+    /// Resolve effective mux config by merging `config.json` with any non-default
+    /// `Settings` (`init.scm`) and CLI (`--mux-name`, `--mux-ephemeral`) overrides.
+    pub(crate) fn effective_mux_config(&self, cx: &Context<Self>) -> SavedMuxConfig {
+        let mut cfg = load_config(&mux_state_dir());
+        let settings = cx.global::<crate::settings::Settings>();
+        let defaults = crate::settings::Settings::default();
+
+        if settings.mux_transport() != defaults.mux_transport() {
+            cfg.transport = TransportMode::parse(settings.mux_transport());
+        }
+        if !settings.mux_hostname().trim().is_empty() {
+            cfg.hostname = settings.mux_hostname().trim().to_string();
+        }
+        if let Some(cli_name) = crate::launch::mux_name_override() {
+            cfg.hostname = cli_name;
+        }
+        if settings.mux_auth_policy() != defaults.mux_auth_policy() {
+            cfg.auth_policy = AuthPolicyKind::parse(settings.mux_auth_policy());
+        }
+        if settings.mux_local_https_port() != defaults.mux_local_https_port()
+            && settings.mux_local_https_port() > 0
+        {
+            cfg.local_https_port = settings.mux_local_https_port() as u16;
+        }
+        if !settings.mux_control_url().trim().is_empty() {
+            cfg.control_url = settings.mux_control_url().trim().to_string();
+        }
+        if settings.mux_ephemeral() || crate::launch::mux_ephemeral_override() {
+            cfg.ephemeral = true;
+        }
+        cfg
+    }
+
     /// Publish fresh host + client mux state to the Scheme read snapshot.
     pub(crate) fn publish_mux_ui_snapshot(&self) {
+        self.publish_mux_ui_snapshot_with_config(None);
+    }
+
+    fn publish_mux_ui_snapshot_with_config(&self, eff_cfg: Option<SavedMuxConfig>) {
         let mut snap = crate::script::MuxUiSnapshot::default();
+        let state_dir = mux_state_dir();
+        let cfg = eff_cfg.unwrap_or_else(|| load_config(&state_dir));
+        snap.config = crate::script::MuxConfigSnap {
+            transport: match cfg.transport {
+                TransportMode::Tailnet => "tailscale".into(),
+                TransportMode::LocalHttps => "local-https".into(),
+            },
+            device_name: cfg.hostname,
+            auth_policy: match cfg.auth_policy {
+                AuthPolicyKind::OwnerOnly => "owner-only".into(),
+                AuthPolicyKind::TailnetAllowlist => "tailnet-allowlist".into(),
+                AuthPolicyKind::Token => "token".into(),
+            },
+            allowlist: cfg.allowlist,
+            local_port: cfg.local_https_port,
+            control_url: cfg.control_url,
+            ephemeral: cfg.ephemeral,
+        };
+        snap.saved_hosts = load_hosts(&state_dir)
+            .into_iter()
+            .map(|h| crate::script::MuxSavedHostSnap {
+                alias: h.alias,
+                url: h.url,
+                fingerprint: h.cert_fingerprint.unwrap_or_default(),
+                has_token: h.token.is_some(),
+            })
+            .collect();
+
         if let Some(host) = &self.mux_host {
             let host_name = host.sync.lock().unwrap().host_name.clone();
+            let transport_label = match host.transport_mode {
+                TransportMode::Tailnet => "tailscale",
+                TransportMode::LocalHttps => "local-https",
+            };
             let status = host.status();
-            let (transport, state, url, auth_url, tailnet_ip, fqdn, fingerprint) = match status {
+            let (state, url, auth_url, tailnet_ip, bind_addr_opt, fqdn, fingerprint) = match status
+            {
                 crate::mux::transport::TransportStatus::Disconnected => {
-                    ("local-https", "stopped", None, None, None, None, None)
+                    ("stopped", None, None, None, None, None, None)
                 }
                 crate::mux::transport::TransportStatus::ProvisioningCert { fqdn } => (
-                    "tailscale",
                     "starting",
                     Some(format!("provisioning HTTPS cert for {fqdn}")),
+                    None,
                     None,
                     None,
                     Some(fqdn),
                     None,
                 ),
-                crate::mux::transport::TransportStatus::NeedsAuth { auth_url } => (
-                    "tailscale",
-                    "needs-auth",
-                    None,
-                    Some(auth_url),
-                    None,
-                    None,
-                    None,
-                ),
+                crate::mux::transport::TransportStatus::NeedsAuth { auth_url } => {
+                    ("needs-auth", None, Some(auth_url), None, None, None, None)
+                }
                 crate::mux::transport::TransportStatus::NeedsHttpsEnabled {
                     admin_dns_url,
                     message,
                 } => (
-                    "tailscale",
                     "needs-https",
                     Some(message),
                     Some(admin_dns_url),
+                    None,
                     None,
                     None,
                     None,
@@ -1437,35 +1614,32 @@ impl Editor {
                     cert_fingerprint,
                     ..
                 } => {
-                    let is_ts = fqdn.ends_with(".ts.net");
-                    let t = if is_ts { "tailscale" } else { "local-https" };
+                    let (ts_ip, local_bind) = match host.transport_mode {
+                        TransportMode::Tailnet => (Some(bind_addr), None),
+                        TransportMode::LocalHttps => (None, Some(bind_addr)),
+                    };
                     (
-                        t,
                         "listening",
                         Some(base_url),
                         None,
-                        Some(bind_addr),
+                        ts_ip,
+                        local_bind,
                         Some(fqdn),
                         cert_fingerprint,
                     )
                 }
-                crate::mux::transport::TransportStatus::Error { message } => (
-                    "local-https",
-                    "error",
-                    Some(message),
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
+                crate::mux::transport::TransportStatus::Error { message } => {
+                    ("error", Some(message), None, None, None, None, None)
+                }
             };
             snap.host_active = true;
             snap.host_name = host_name;
-            snap.host_transport = transport.to_string();
+            snap.host_transport = transport_label.to_string();
             snap.host_state = state.to_string();
             snap.host_url = url.unwrap_or_default();
             snap.host_auth_url = auth_url.unwrap_or_default();
             snap.host_tailnet_ip = tailnet_ip.unwrap_or_default();
+            snap.host_bind_addr = bind_addr_opt.unwrap_or_default();
             snap.host_fqdn = fqdn.unwrap_or_default();
             snap.host_fingerprint = fingerprint.unwrap_or_default();
             snap.host_clients = host
@@ -1497,6 +1671,7 @@ impl Editor {
             snap.excluded_count = total.saturating_sub(allowed);
         }
 
+        let mut seen_remote_names = HashSet::new();
         for conn in self.mux_clients.connections.values() {
             snap.connected_hosts
                 .push(crate::script::MuxConnectedHostSnap {
@@ -1512,22 +1687,34 @@ impl Editor {
                     last_error: conn.last_error.clone().unwrap_or_default(),
                 });
             for b in &conn.remote_buffers {
+                let full_name = remote_buffer_name(&conn.alias, &b.name);
+                seen_remote_names.insert(full_name.clone());
                 snap.remote_buffers
                     .push(crate::script::MuxRemoteBufferSnap {
                         alias: conn.alias.clone(),
-                        full_name: remote_buffer_name(&conn.alias, &b.name),
+                        full_name,
                         remote_name: b.name.clone(),
-                        kind: match b.kind {
-                            BufferKind::Text => "text",
-                            BufferKind::Special => "special",
-                            BufferKind::Terminal => "term",
-                            BufferKind::Grid => "grid",
-                            BufferKind::Hex => "hex",
-                        }
-                        .to_string(),
+                        kind: b.kind.as_str().to_string(),
                         modified: b.modified,
                         read_only: b.read_only,
                         buf_id: b.buf_id,
+                    });
+            }
+        }
+        // Preserve remote classification for open remote buffers even after disconnect!
+        for doc in self.docs() {
+            if let Some(r) = doc.remote.as_deref()
+                && seen_remote_names.insert(doc.name.clone())
+            {
+                snap.remote_buffers
+                    .push(crate::script::MuxRemoteBufferSnap {
+                        alias: r.host_alias.clone(),
+                        full_name: doc.name.clone(),
+                        remote_name: r.remote_name.clone(),
+                        kind: r.kind.as_str().to_string(),
+                        modified: doc.modified,
+                        read_only: doc.read_only,
+                        buf_id: r.remote_buf_id,
                     });
             }
         }
@@ -1546,34 +1733,6 @@ impl Editor {
         if self.active.name == "*mux*" || self.inactive.iter().any(|d| d.name == "*mux*") {
             self.run_script("(mux-refresh-if-open)", cx);
         }
-    }
-}
-
-struct ClientGridSource<'a> {
-    wb: &'a crate::grid::model::Workbook,
-    sheet: usize,
-    others: &'a HashMap<String, crate::formula::engine::SheetValues>,
-}
-
-impl crate::formula::engine::Source for ClientGridSource<'_> {
-    fn text(&self, row: usize, col: usize) -> &str {
-        self.wb.cell(self.sheet, row, col)
-    }
-    fn extent(&self) -> (usize, usize) {
-        (self.wb.used_rows(self.sheet), self.wb.used_cols(self.sheet))
-    }
-    fn other_sheet(&self, lower_name: &str) -> Option<&crate::formula::engine::SheetValues> {
-        self.others.get(lower_name)
-    }
-    fn for_each_in_column(
-        &self,
-        col: usize,
-        rows: std::ops::Range<usize>,
-        f: &mut dyn FnMut(usize, &str),
-    ) {
-        self.wb.for_each_in_column(self.sheet, col, rows, |r, s| {
-            f(r, s);
-        });
     }
 }
 

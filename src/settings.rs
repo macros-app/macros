@@ -247,7 +247,7 @@ const OPTIONS: &[OptionSpec] = &[
     int("mcp-server-port", 7811, Some(1.0), Some(65535.0)),
     text("mcp-server-token", ""),
     flag("mux-server", false),
-    text("mux-transport", "tailnet"),
+    text("mux-transport", "tailscale"),
     text("mux-hostname", ""),
     text("mux-control-url", "https://controlplane.tailscale.com"),
     flag("mux-ephemeral", false),
@@ -640,7 +640,7 @@ impl Settings {
     option_getters! {
         /// Whether the HTTPS buffer multiplexer host is enabled.
         mux_server: bool("mux-server");
-        /// Mux transport backend (`"tailnet"` or `"local-https"`).
+        /// Mux transport backend (`"tailscale"` or `"local-https"`).
         mux_transport: str("mux-transport");
         /// Mux Tailscale device hostname override (empty = default `macros-<host>`).
         mux_hostname: str("mux-hostname");

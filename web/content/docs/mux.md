@@ -22,16 +22,21 @@ All five Macros buffer kinds synchronize live:
 Open the interactive Magit-style dashboard with **`M-x mux`**:
 
 - **`s`** — Start hosting (Tailscale device via browser login, or Local HTTPS)
+- **`x`** — Stop hosting
 - **`t`** — Toggle transport between `tailscale` and `local-https`
 - **`o`** — Re-open the Tailscale browser approval URL (or Admin DNS page)
 - **`p`** — Generate a 5-minute single-use pairing code and render a **crisp inline PNG QR code** right inside `*mux*`
 - **`y`** — Copy the `macros+pair://...` URI to the clipboard
 - **`r`** — Revoke the active pairing code
-- **`a`** — Attach or pair to a remote host (accepts `https://...` or `macros+pair://...`)
+- **`a`** — Attach or pair to a remote host (accepts `https://...` with optional bearer token, or `macros+pair://...`)
+- **`RET`** — On a connected host, browse its remote buffers; on a saved host, reconnect
+- **`d` / `D`** — Disconnect from / forget the remote host on the current line
 - **`A`** — Cycle access policy (`owner-only`, `tailnet-allowlist`, `token`)
 - **`L`** — Edit the Tailnet allowlist CSV (`alice@example.com,bob@example.com:ro`)
+- **`S` / `H`** — Explicitly share or hide a buffer from mux
 - **`k`** — Kick the connected client on the current line
 - **`c` / `?`** — Open the Magit-style transient menu
+- **`g` / `q`** — Refresh / close `*mux*`
 
 ## Remote Buffer Naming (`host:name`)
 
@@ -66,10 +71,12 @@ macros --serve --local-https --port 7820 notes.md
 Settings changed in `*mux*` persist automatically to `<state_dir>/mux/config.json` and `<state_dir>/mux/hosts.json` (atomic `0600` writes). Explicit `(set-option ...)` calls in `init.scm` override saved values:
 
 ```scheme
-(set-option "mux-transport" "tailscale")           ; "tailscale" or "local-https"
-(set-option "mux-hostname" "macros-workstation")   ; Tailscale device name
-(set-option "mux-auth-policy" "owner-only")        ; "owner-only" | "tailnet-allowlist" | "token"
-(set-option "mux-terminal-resize-policy" "active") ; "active" | "smallest" | "host"
-(set-option "mux-local-https-port" 7820)           ; port for local-https mode
-(set-option "mux-exclude-patterns" "*.secret")     ; extra glob exclusions
+(set-option "mux-transport" "tailscale")                      ; "tailscale" or "local-https"
+(set-option "mux-hostname" "macros-workstation")              ; Tailscale device name
+(set-option "mux-control-url" "https://controlplane.tailscale.com") ; or your Headscale URL
+(set-option "mux-ephemeral" #f)                               ; ephemeral Tailscale device
+(set-option "mux-auth-policy" "owner-only")                   ; "owner-only" | "tailnet-allowlist" | "token"
+(set-option "mux-terminal-resize-policy" "active")            ; "active" | "smallest" | "host"
+(set-option "mux-local-https-port" 7820)                      ; port for local-https mode
+(set-option "mux-exclude-patterns" "*.secret")                ; extra glob exclusions
 ```

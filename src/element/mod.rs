@@ -995,7 +995,7 @@ impl Element for EditorElement {
         let text_x = text_left - h_scroll;
 
         let mut acc = Accum::default();
-        let extra_cursor_positions = editor.extra_cursor_positions();
+        let extra_cursor_positions = editor.render_extra_cursor_positions();
         // Secondary selection spans (Helix multiple selections); selected pane
         // only, like the carets. Each is highlighted with `colors.secondary_region`.
         let extra_selections = if selected {

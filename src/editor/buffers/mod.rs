@@ -30,7 +30,10 @@ fn is_special_buffer_name(name: &str) -> bool {
 /// A modified grid counts even without a file (a workbook's sheet, an imported
 /// table): killing it loses the edits.
 fn doc_needs_kill_confirm(doc: &Document) -> bool {
-    doc.modified && (doc.path.is_some() || doc.grid.is_some())
+    doc.modified
+        && (doc.path.is_some()
+            || doc.grid.is_some()
+            || (doc.remote.is_some() && !is_special_buffer_name(&doc.name)))
 }
 
 /// What an `edit-file-text` read was based on.

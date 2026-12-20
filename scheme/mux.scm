@@ -14,12 +14,6 @@
           ((equal? (car (car xs)) key) (car (cdr (car xs))))
           (else (loop (cdr xs))))))
 
-(define (mux--any pred xs)
-  (let loop ((rest xs))
-    (cond ((null? rest) #f)
-          ((pred (car rest)) #t)
-          (else (loop (cdr rest))))))
-
 ;; Line -> action metadata recorded on each render so RET / k / d / x act on
 ;; the row under point (client row, saved-host row, or connected-host row).
 (define *mux-line-actions* '())
@@ -41,13 +35,17 @@
          (connected (mux-connected-hosts))
          (saved (mux-saved-hosts))
          (active (mux--get st "active" #f))
-         (host-name (mux--get st "host-name" (mux--get cfg "device-name" "")))
+         (raw-host-name (mux--get st "host-name" ""))
+         (host-name (if (equal? raw-host-name "")
+                        (mux--get cfg "device-name" "")
+                        raw-host-name))
          (transport (if active (mux--get st "transport" "local-https")
                         (mux--get cfg "transport" "tailscale")))
          (state (mux--get st "state" "stopped"))
          (url (mux--get st "url" ""))
          (auth-url (mux--get st "auth-url" ""))
          (tailnet-ip (mux--get st "tailnet-ip" ""))
+         (bind-addr (mux--get st "bind-addr" ""))
          (fqdn (mux--get st "fqdn" ""))
          (fp (mux--get st "fingerprint" ""))
          (clients (mux--get st "clients" '()))
@@ -103,6 +101,8 @@
          (add-line (string-append "  FQDN:       " fqdn) #f))
        (when (not (equal? tailnet-ip ""))
          (add-line (string-append "  Tailnet IP: " tailnet-ip) #f))
+       (when (not (equal? bind-addr ""))
+         (add-line (string-append "  Bind:       " bind-addr) #f))
        (add-line (string-append "  Endpoint:   " url) "link")
        (when (not (equal? fp ""))
          (add-line (string-append "  Cert SHA256: " fp) "comment"))
@@ -133,7 +133,7 @@
     (add-line (string-append "  Buffers:    " (int->string shared-n) " shared, "
                              (int->string excl-n) " private/excluded")
               #f)
-    (add-line "  Actions:    [A] cycle policy   [L] edit allowlist   [S] share/hide buffer" "comment")
+    (add-line "  Actions:    [A] cycle policy   [L] edit allowlist   [S] share   [H] hide" "comment")
     (add-line "" #f)
 
     ;; Section 4: Connected Clients
@@ -165,9 +165,9 @@
                (is-up (nth h 2))
                (nbuf (nth h 4))
                (err (nth h 5))
-               (status (if is-up
-                           (string-append "connected, " (int->string nbuf) " buffers")
-                           (string-append "reconnecting: " err)))
+               (status (cond (is-up (string-append "connected, " (int->string nbuf) " buffers — [RET] buffers  [d] disconnect  [D] forget"))
+                             ((equal? err "") "connecting…")
+                             (else (string-append "reconnecting: " err))))
                (row (add-line (string-append "  * " alias "  " hurl "  (" status ")")
                               (if is-up "success" "warning"))))
           (mux--record-action! row 'connected alias)))
@@ -176,7 +176,7 @@
       (lambda (h)
         (let* ((alias (nth h 0))
                (hurl (nth h 1))
-               (already (mux--any (lambda (c) (equal? (nth c 0) alias)) connected)))
+               (already (any? (lambda (c) (equal? (nth c 0) alias)) connected)))
           (when (not already)
             (let ((row (add-line (string-append "    " alias "  " hurl "  (saved — [RET] connect, [D] forget)")
                                  "comment")))
@@ -185,12 +185,13 @@
     (when (and (null? connected) (null? saved))
       (add-line "  (no remote hosts yet — press [a] to attach or paste a macros+pair:// URI)" "comment"))
 
-    ;; Render into *mux* and attach crisp inline PNG QR image if active.
+    ;; Render into *mux*, clear stale inline images, and attach crisp PNG QR if active.
     (let ((text (string-join lines "\n")))
       (if quiet?
           (render-buffer-quiet "*mux*" "mux-mode" text faces)
           (render-buffer "*mux*" "mux-mode" text faces))
-      (when (and qr-line (not (equal? pair-qr "")) (equal? (current-buffer) "*mux*"))
+      (clear-line-images)
+      (when (and qr-line (not (equal? pair-qr "")))
         (set-line-image qr-line pair-qr 220)))))
 
 ;; --- Commands & interactive actions -----------------------------------------
@@ -203,7 +204,7 @@
 
 ;; Called asynchronously by Rust whenever host/client/pairing state changes.
 (define (mux-refresh-if-open)
-  (when (member "*mux*" (buffer-names))
+  (when (buffer-live? "*mux*")
     (mux--render (not (equal? (current-buffer) "*mux*")))))
 
 (define-command (mux-start)
@@ -250,12 +251,12 @@
     (when (not (equal? trimmed ""))
       (if (starts-with? trimmed "macros+pair://")
           (mux-pair trimmed #f)
-          (let* ((no-scheme (cond ((starts-with? trimmed "https://") (substring trimmed 8))
-                                  ((starts-with? trimmed "wss://")   (substring trimmed 6))
-                                  (else trimmed)))
-                 (host (car (split-many no-scheme ":")))
-                 (alias (car (split-many host "."))))
-            (mux-connect alias trimmed #f #f))))))
+          (read-passwd "Bearer token (leave empty for Tailnet auth): "
+                       (lambda (tok)
+                         (let ((token (trim tok)))
+                           (mux-connect "" trimmed
+                                        (if (equal? token "") #f token)
+                                        #f))))))))
 
 (define-command (mux-attach)
   (read-string "Mux host URL or macros+pair:// URI: " 'mux--attach-callback))
@@ -298,8 +299,8 @@
     (cond
       ((not act) (mux-refresh))
       ((equal? (nth act 1) 'connected)
-       ;; Open Helm buffer picker showing this host's remote buffers!
-       (helm-buffers))
+       ;; Open Helm buffer picker scoped to this host's remote buffers!
+       (helm-remote-buffers-for (nth act 2)))
       ((equal? (nth act 1) 'saved)
        (let* ((h (nth act 2))
               (alias (nth h 0))
@@ -350,9 +351,12 @@
             (list "shift-s" "Share buffer" 'mux-share-buffer)
             (list "shift-h" "Hide buffer"  'mux-hide-buffer)))))
 
+;; Disable gutter line numbers in *mux* (consistent with other special modes).
+(set-option "line-numbers:mux-mode" "false")
+
 ;; Keybindings in *mux*
 (define-key "mux-mode" "g"       'mux-refresh)
-(define-key "mux-mode" "q"       'kill-this-buffer)
+(define-key "mux-mode" "q"       'kill-buffer)
 (define-key "mux-mode" "s"       'mux-start)
 (define-key "mux-mode" "x"       'mux-stop)
 (define-key "mux-mode" "t"       'mux-toggle-transport)
@@ -371,6 +375,5 @@
 (define-key "mux-mode" "c"       'mux-dispatch)
 (define-key "mux-mode" "?"       'mux-dispatch)
 (define-key "mux-mode" "enter"   'mux-ret)
-(define-key "mux-mode" "return"  'mux-ret)
 (define-key "mux-mode" "n"       'next-line)
 (define-key "mux-mode" "j"       'next-line)
