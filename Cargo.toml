@@ -186,6 +186,14 @@ hashbrown = { version = "0.17", default-features = false }
 # CryptoProvider ambiguous and rustls panics at handshake.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+webpki-roots = "1"
+# Buffer multiplexer (src/mux/): self-signed TLS certs for local/LAN HTTPS
+# (strictly `ring` — never aws-lc-rs), snapshot compression, and pure-Rust QR
+# code rasterization (paired with `image` PNG output) for `*mux*` pairing.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+qrcode = { version = "0.14", default-features = false }
+flate2 = "1"
 # WebSocket protocol for the `ws-*` Scheme primitives. default-features off and
 # NO tls feature: we hand tungstenite an already-connected stream (our own
 # `Sock`, plain or ring-rustls), so it only frames the protocol — no second TLS

@@ -28,6 +28,7 @@ mod launch;
 mod lsp;
 mod mcp;
 mod mode;
+mod mux;
 mod net;
 mod process;
 mod rect;

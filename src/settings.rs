@@ -246,6 +246,15 @@ const OPTIONS: &[OptionSpec] = &[
     flag("mcp-server", false),
     int("mcp-server-port", 7811, Some(1.0), Some(65535.0)),
     text("mcp-server-token", ""),
+    flag("mux-server", false),
+    text("mux-transport", "tailnet"),
+    text("mux-hostname", ""),
+    text("mux-control-url", "https://controlplane.tailscale.com"),
+    flag("mux-ephemeral", false),
+    text("mux-auth-policy", "owner-only"),
+    text("mux-terminal-resize-policy", "active"),
+    int("mux-local-https-port", 7820, Some(1.0), Some(65535.0)),
+    text("mux-exclude-patterns", ""),
     flag("server", true),
 ];
 
@@ -624,7 +633,33 @@ impl Settings {
         helm_bevel_bottom: f32("helm-bevel-bottom");
         helm_bevel_left: f32("helm-bevel-left");
     }
+}
 
+#[allow(dead_code)]
+impl Settings {
+    option_getters! {
+        /// Whether the HTTPS buffer multiplexer host is enabled.
+        mux_server: bool("mux-server");
+        /// Mux transport backend (`"tailnet"` or `"local-https"`).
+        mux_transport: str("mux-transport");
+        /// Mux Tailscale device hostname override (empty = default `macros-<host>`).
+        mux_hostname: str("mux-hostname");
+        /// Mux Tailscale control plane URL (default `https://controlplane.tailscale.com`).
+        mux_control_url: str("mux-control-url");
+        /// Whether the registered Tailscale device is ephemeral.
+        mux_ephemeral: bool("mux-ephemeral");
+        /// Mux authorization policy (`"owner-only"`, `"tailnet-allowlist"`, `"token"`).
+        mux_auth_policy: str("mux-auth-policy");
+        /// Mux terminal resize policy (`"active"`, `"smallest"`, `"host"`).
+        mux_terminal_resize_policy: str("mux-terminal-resize-policy");
+        /// Local HTTPS port for `mux-transport = "local-https"`.
+        mux_local_https_port: usize("mux-local-https-port");
+        /// Extra comma-separated glob patterns excluded from mux sharing.
+        mux_exclude_patterns: str("mux-exclude-patterns");
+    }
+}
+
+impl Settings {
     /// The editor font: [`Self::font_family`] plus [`symbol_fallbacks`]. Build
     /// every editor/UI font from this rather than `gpui::font(family)`.
     pub fn font(&self) -> gpui::Font {

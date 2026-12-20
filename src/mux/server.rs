@@ -1,0 +1,1645 @@
+//! Multiplexed HTTPS + WebSocket server (`MuxServer`).
+//!
+//! Serves both REST endpoints (`/v1/health`, `/v1/session`, `/v1/buffers`,
+//! `/v1/buffers/{id}/bytes`, `/v1/blobs/{sha256}`, `/v1/pair/exchange`) and
+//! the multiplexed WebSocket endpoint (`/v1/mux`) over any [`MuxTransport`].
+//!
+//! Backpressure guarantee: the host editor never blocks on network writes. Each
+//! connected client has a bounded outbound queue ([`CLIENT_QUEUE_CAP`]) drained
+//! by its own connection thread; if a slow client's queue fills, transient
+//! frames (`TermOutput`, `DecorationsDelta`, `PresenceUpdate`) are coalesced
+//! and persistent delta overflows cleanly disconnect the client with
+//! [`ErrorCode::SlowConsumer`].
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use tungstenite::WebSocket;
+use tungstenite::protocol::Role;
+
+use super::config::format_pair_uri;
+use super::protocol::{
+    BIN_TAG_TERM_INPUT, BufferSummary, ClientMsg, CursorState, ErrorCode, PairExchangeRequest,
+    PairExchangeResponse, ServerMsg, SessionInfo, ViewportHint, decode_binary_frame,
+    encode_server_ws_message,
+};
+use super::transport::{AuthPolicy, MuxStream, MuxTransport, PeerIdentity, TransportStatus};
+use super::{
+    AccessLevel, BufferId, CLIENT_QUEUE_CAP, ClientId, MAX_CLIENTS, MAX_EDIT_BYTES, MAX_HTTP_BODY,
+    MAX_HTTP_HEAD, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, constant_time_eq,
+    random_hex, random_pair_code,
+};
+
+/// Default lifetime of a single-use pairing code generated in `*mux*` (5 min).
+pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(300);
+
+/// Metadata about a connected client, shown in `*mux*` (`Connected clients`).
+#[derive(Debug, Clone)]
+pub struct ConnectedClientInfo {
+    pub client_id: ClientId,
+    pub client_name: String,
+    pub peer_label: String,
+    pub permissions: PeerPermissions,
+    pub subscribed_buffers: Vec<BufferId>,
+    pub connected_since: Instant,
+}
+
+/// An active single-use pairing code held on the host.
+#[derive(Debug, Clone)]
+pub struct ActivePairing {
+    pub code: String,
+    pub uri: String,
+    pub expires_at: Instant,
+    /// Temporary or host bearer token issued when this code is redeemed.
+    pub granted_token: Option<String>,
+    pub level: AccessLevel,
+}
+
+/// Thread-safe store of active single-use pairing codes.
+#[derive(Default)]
+pub struct PairingStore {
+    inner: Mutex<Option<ActivePairing>>,
+}
+
+impl PairingStore {
+    /// Generate a fresh single-use pairing code (replacing any previous code).
+    pub fn generate(
+        &self,
+        authority: &str,
+        cert_fingerprint: Option<&str>,
+        granted_token: Option<String>,
+        level: AccessLevel,
+    ) -> Result<ActivePairing, String> {
+        let code = random_pair_code()?;
+        let uri = format_pair_uri(authority, &code, cert_fingerprint);
+        let pairing = ActivePairing {
+            code,
+            uri,
+            expires_at: Instant::now() + PAIRING_CODE_TTL,
+            granted_token,
+            level,
+        };
+        *self.inner.lock().unwrap() = Some(pairing.clone());
+        Ok(pairing)
+    }
+
+    pub fn active(&self) -> Option<ActivePairing> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(p) = guard.as_ref()
+            && Instant::now() >= p.expires_at
+        {
+            *guard = None;
+        }
+        guard.clone()
+    }
+
+    pub fn revoke(&self) {
+        *self.inner.lock().unwrap() = None;
+    }
+
+    /// Atomically validate and consume `code` (single-use).
+    pub fn redeem(&self, code: &str) -> Result<ActivePairing, &'static str> {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(active) = guard.as_ref() else {
+            return Err("no active pairing code");
+        };
+        if Instant::now() >= active.expires_at {
+            *guard = None;
+            return Err("pairing code expired");
+        }
+        let normalized_got = code.trim().to_ascii_uppercase();
+        if !constant_time_eq(active.code.as_bytes(), normalized_got.as_bytes()) {
+            return Err("invalid pairing code");
+        }
+        Ok(guard.take().unwrap())
+    }
+}
+
+/// Host editor interface consumed by [`MuxServer`] (implemented in
+/// `src/editor/mux_host.rs` in Phase 2, and mocked cleanly in unit tests).
+pub trait MuxBackend: Send + Sync + 'static {
+    fn session_id(&self) -> String;
+    fn host_name(&self) -> String;
+    fn cwd(&self) -> String;
+    fn capabilities(&self) -> Vec<String> {
+        vec![
+            "text".into(),
+            "special".into(),
+            "terminal".into(),
+            "grid".into(),
+            "hex".into(),
+            "lsp".into(),
+            "prompts".into(),
+            "deflate".into(),
+        ]
+    }
+    fn list_buffers(&self) -> Vec<BufferSummary>;
+    /// Subscribe `client_id` to `buf_id` and return the initial snapshot (or
+    /// incremental catch-up frames if `last_seen_rev` is in the revision ring).
+    fn subscribe(
+        &self,
+        client_id: ClientId,
+        buf_id: BufferId,
+        last_seen_rev: Option<u64>,
+        viewport: Option<ViewportHint>,
+    ) -> Result<Vec<ServerMsg>, (ErrorCode, String)>;
+    fn read_buffer_bytes(
+        &self,
+        buf_id: BufferId,
+        offset: usize,
+        len: usize,
+    ) -> Result<(Vec<u8>, usize), (ErrorCode, String)>;
+    fn read_blob(&self, sha256: &str) -> Option<Vec<u8>>;
+    /// Handle an authenticated client message (edits, viewport updates, LSP,
+    /// special actions, save, open, etc.). Direct replies to this client are
+    /// returned; broadcasts to all subscribers are pushed via [`MuxHub`].
+    fn handle_client_msg(
+        &self,
+        client_id: ClientId,
+        perms: &PeerPermissions,
+        msg: ClientMsg,
+    ) -> Vec<ServerMsg>;
+    /// Handle raw binary PTY input bytes (`BIN_TAG_TERM_INPUT`).
+    fn handle_term_input(
+        &self,
+        client_id: ClientId,
+        perms: &PeerPermissions,
+        buf_id: BufferId,
+        bytes: &[u8],
+    );
+    fn on_client_disconnected(&self, client_id: ClientId);
+    fn log(&self, line: String);
+}
+
+/// Bounded per-client outbound queue with coalescing for transient frames.
+struct ClientOutbox {
+    queue: Mutex<OutboxInner>,
+    ready: Condvar,
+}
+
+struct OutboxInner {
+    frames: VecDeque<ServerMsg>,
+    closed: bool,
+    slow_consumer: bool,
+}
+
+impl ClientOutbox {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(OutboxInner {
+                frames: VecDeque::with_capacity(64),
+                closed: false,
+                slow_consumer: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Enqueue `msg` without ever blocking the caller. Coalesces transient
+    /// frames for the same `buf_id` when the queue is under pressure.
+    fn try_push(&self, msg: ServerMsg) -> bool {
+        let mut inner = self.queue.lock().unwrap();
+        if inner.closed {
+            return false;
+        }
+        // Coalesce latest-wins frames (`PresenceUpdate`, `DecorationsDelta`, `TermOutput`)
+        // for the same buffer when queued ahead so bursts never starve the socket.
+        let replace_idx = match &msg {
+            ServerMsg::PresenceUpdate { buf_id, .. } => inner.frames.iter().position(
+                |m| matches!(m, ServerMsg::PresenceUpdate { buf_id: b, .. } if b == buf_id),
+            ),
+            ServerMsg::DecorationsDelta { buf_id, .. } => inner.frames.iter().position(
+                |m| matches!(m, ServerMsg::DecorationsDelta { buf_id: b, .. } if b == buf_id),
+            ),
+            ServerMsg::TermOutput { buf_id, .. } if inner.frames.len() >= CLIENT_QUEUE_CAP / 2 => {
+                inner.frames.iter().position(
+                    |m| matches!(m, ServerMsg::TermOutput { buf_id: b, .. } if b == buf_id),
+                )
+            }
+            _ => None,
+        };
+        if let Some(i) = replace_idx {
+            inner.frames[i] = msg;
+            self.ready.notify_one();
+            return true;
+        }
+        if inner.frames.len() >= CLIENT_QUEUE_CAP {
+            inner.slow_consumer = true;
+            inner.closed = true;
+            self.ready.notify_one();
+            return false;
+        }
+        inner.frames.push_back(msg);
+        self.ready.notify_one();
+        true
+    }
+
+    fn drain_batch(&self) -> (Vec<ServerMsg>, bool, bool) {
+        let mut inner = self.queue.lock().unwrap();
+        let out: Vec<_> = inner.frames.drain(..).collect();
+        (out, inner.closed, inner.slow_consumer)
+    }
+
+    fn close(&self) {
+        let mut inner = self.queue.lock().unwrap();
+        inner.closed = true;
+        self.ready.notify_one();
+    }
+}
+
+struct ClientSlot {
+    client_id: ClientId,
+    client_name: String,
+    peer_label: String,
+    permissions: PeerPermissions,
+    subscriptions: HashSet<BufferId>,
+    allow_deflate: bool,
+    outbox: Arc<ClientOutbox>,
+    connected_since: Instant,
+}
+
+type PresenceMap = HashMap<BufferId, HashMap<ClientId, (String, CursorState)>>;
+
+/// Shared pub/sub hub mapping connected clients and buffer subscriptions.
+pub struct MuxHub {
+    next_client_id: AtomicU64,
+    clients: Mutex<HashMap<ClientId, ClientSlot>>,
+    presence: Mutex<PresenceMap>,
+}
+
+impl Default for MuxHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MuxHub {
+    pub fn new() -> Self {
+        Self {
+            // 0 is reserved for HOST_CLIENT_ID.
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(HashMap::new()),
+            presence: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register_client(
+        &self,
+        client_name: String,
+        peer_label: String,
+        permissions: PeerPermissions,
+        allow_deflate: bool,
+    ) -> Result<(ClientId, Arc<ClientOutbox>), ()> {
+        let mut guard = self.clients.lock().unwrap();
+        if guard.len() >= MAX_CLIENTS {
+            return Err(());
+        }
+        let client_id = self.next_client_id.fetch_add(1, Ordering::SeqCst);
+        let outbox = Arc::new(ClientOutbox::new());
+        guard.insert(
+            client_id,
+            ClientSlot {
+                client_id,
+                client_name,
+                peer_label,
+                permissions,
+                subscriptions: HashSet::new(),
+                allow_deflate,
+                outbox: outbox.clone(),
+                connected_since: Instant::now(),
+            },
+        );
+        Ok((client_id, outbox))
+    }
+
+    fn remove_client(&self, client_id: ClientId) {
+        self.clients.lock().unwrap().remove(&client_id);
+        let mut affected = Vec::new();
+        {
+            let mut pres = self.presence.lock().unwrap();
+            for (&buf_id, map) in pres.iter_mut() {
+                if map.remove(&client_id).is_some() {
+                    affected.push(buf_id);
+                }
+            }
+        }
+        for buf_id in affected {
+            self.broadcast_presence(buf_id);
+        }
+    }
+
+    pub fn set_subscribed(&self, client_id: ClientId, buf_id: BufferId, subscribed: bool) {
+        if let Some(slot) = self.clients.lock().unwrap().get_mut(&client_id) {
+            if subscribed {
+                slot.subscriptions.insert(buf_id);
+            } else {
+                slot.subscriptions.remove(&buf_id);
+            }
+        }
+    }
+
+    pub fn update_presence(&self, client_id: ClientId, buf_id: BufferId, cursor: CursorState) {
+        let label = self
+            .clients
+            .lock()
+            .unwrap()
+            .get(&client_id)
+            .map(|c| c.peer_label.clone())
+            .unwrap_or_else(|| format!("client-{client_id}"));
+        self.presence
+            .lock()
+            .unwrap()
+            .entry(buf_id)
+            .or_default()
+            .insert(client_id, (label, cursor));
+        self.broadcast_presence(buf_id);
+    }
+
+    fn broadcast_presence(&self, buf_id: BufferId) {
+        let peers = self
+            .presence
+            .lock()
+            .unwrap()
+            .get(&buf_id)
+            .map(|m| {
+                m.iter()
+                    .map(
+                        |(&cid, (label, cursor))| super::protocol::RemotePeerCursor {
+                            client_id: cid,
+                            label: label.clone(),
+                            color_slot: (cid % 8) as u8,
+                            cursor: cursor.clone(),
+                        },
+                    )
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.broadcast_to_subscribers(buf_id, ServerMsg::PresenceUpdate { buf_id, peers });
+    }
+
+    /// Broadcast a message to all clients subscribed to `buf_id`.
+    pub fn broadcast_to_subscribers(&self, buf_id: BufferId, msg: ServerMsg) {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.subscriptions.contains(&buf_id))
+            .map(|c| c.outbox.clone())
+            .collect();
+        for outbox in targets {
+            let _ = outbox.try_push(msg.clone());
+        }
+    }
+
+    /// Broadcast a global session event (`BufferAdded`, `BufferRemoved`,
+    /// `HostShuttingDown`) to every connected client.
+    pub fn broadcast_all(&self, msg: ServerMsg) {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .map(|c| c.outbox.clone())
+            .collect();
+        for outbox in targets {
+            let _ = outbox.try_push(msg.clone());
+        }
+    }
+
+    /// Send a targeted message to one specific connected client.
+    pub fn send_to(&self, client_id: ClientId, msg: ServerMsg) -> bool {
+        let target = self
+            .clients
+            .lock()
+            .unwrap()
+            .get(&client_id)
+            .map(|c| c.outbox.clone());
+        target.is_some_and(|o| o.try_push(msg))
+    }
+
+    /// Force-disconnect a connected client (e.g. `[k] Kick` in `*mux*`).
+    pub fn kick(&self, client_id: ClientId) -> bool {
+        if let Some(slot) = self.clients.lock().unwrap().get(&client_id) {
+            let _ = slot.outbox.try_push(ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                message: "disconnected by host".into(),
+                client_op_id: None,
+            });
+            slot.outbox.close();
+            return true;
+        }
+        false
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.lock().unwrap().len()
+    }
+
+    pub fn connected_clients(&self) -> Vec<ConnectedClientInfo> {
+        self.clients
+            .lock()
+            .unwrap()
+            .values()
+            .map(|c| ConnectedClientInfo {
+                client_id: c.client_id,
+                client_name: c.client_name.clone(),
+                peer_label: c.peer_label.clone(),
+                permissions: c.permissions.clone(),
+                subscribed_buffers: c.subscriptions.iter().copied().collect(),
+                connected_since: c.connected_since,
+            })
+            .collect()
+    }
+}
+
+/// Running HTTPS + WebSocket multiplexer server. Dropping stops it cleanly.
+pub struct MuxServer {
+    transport: Arc<dyn MuxTransport>,
+    auth: Arc<Mutex<AuthPolicy>>,
+    pairing: Arc<PairingStore>,
+    hub: Arc<MuxHub>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MuxServer {
+    pub fn start(
+        transport: Arc<dyn MuxTransport>,
+        auth: AuthPolicy,
+        backend: Arc<dyn MuxBackend>,
+        hub: Arc<MuxHub>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let auth = Arc::new(Mutex::new(auth));
+        let pairing = Arc::new(PairingStore::default());
+
+        let t_bg = transport.clone();
+        let a_bg = auth.clone();
+        let p_bg = pairing.clone();
+        let b_bg = backend.clone();
+        let h_bg = hub.clone();
+        let s_bg = stop.clone();
+
+        std::thread::Builder::new()
+            .name("macros-mux-accept".into())
+            .spawn(move || {
+                while !s_bg.load(Ordering::Relaxed) {
+                    match t_bg.accept() {
+                        Ok(conn) => {
+                            let a = a_bg.clone();
+                            let p = p_bg.clone();
+                            let b = b_bg.clone();
+                            let h = h_bg.clone();
+                            let t = t_bg.clone();
+                            let s = s_bg.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("macros-mux-conn".into())
+                                .spawn(move || {
+                                    serve_connection(conn.stream, conn.peer, t, a, p, b, h, s);
+                                });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) if s_bg.load(Ordering::Relaxed) => break,
+                        Err(e) => {
+                            b_bg.log(format!("accept error: {e}"));
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            })
+            .expect("spawn mux accept thread");
+
+        Self {
+            transport,
+            auth,
+            pairing,
+            hub,
+            stop,
+        }
+    }
+
+    pub fn status(&self) -> TransportStatus {
+        self.transport.status()
+    }
+
+    pub fn hub(&self) -> &Arc<MuxHub> {
+        &self.hub
+    }
+
+    pub fn pairing(&self) -> &Arc<PairingStore> {
+        &self.pairing
+    }
+
+    pub fn authority(&self) -> String {
+        self.transport.authority()
+    }
+
+    pub fn cert_fingerprint(&self) -> Option<String> {
+        self.transport.cert_fingerprint()
+    }
+
+    pub fn set_auth_policy(&self, policy: AuthPolicy) {
+        *self.auth.lock().unwrap() = policy;
+    }
+
+    /// Generate a new 5-minute single-use pairing code + URI.
+    pub fn create_pairing(&self, level: AccessLevel) -> Result<ActivePairing, String> {
+        let granted_token = match &*self.auth.lock().unwrap() {
+            AuthPolicy::Token { token, .. } => Some(token.clone()),
+            AuthPolicy::OwnerOnly { bearer_token, .. }
+            | AuthPolicy::TailnetAllowlist { bearer_token, .. } => bearer_token.clone(),
+        };
+        let fp = self.transport.cert_fingerprint();
+        self.pairing.generate(
+            &self.transport.authority(),
+            fp.as_deref(),
+            granted_token,
+            level,
+        )
+    }
+
+    pub fn stop(&self, reason: &str) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            self.hub.broadcast_all(ServerMsg::HostShuttingDown {
+                reason: reason.to_string(),
+            });
+            // Brief grace period for shutdown frame flush.
+            std::thread::sleep(Duration::from_millis(25));
+            for c in self.hub.connected_clients() {
+                self.hub.kick(c.client_id);
+            }
+            self.transport.shutdown();
+        }
+    }
+}
+
+impl Drop for MuxServer {
+    fn drop(&mut self) {
+        self.stop("server stopped");
+    }
+}
+
+// ── Minimal HTTP/1.1 + WebSocket upgrade handler ────────────────────────────
+
+struct ParsedHead {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    raw_head: Vec<u8>,
+    leftover: Vec<u8>,
+}
+
+fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let head_end = loop {
+        if buf.len() as u64 > MAX_HTTP_HEAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP header too large",
+            ));
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "eof before header",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let raw_head = buf[..head_end].to_vec();
+    let leftover = buf[head_end..].to_vec();
+    let head_str = std::str::from_utf8(&raw_head)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 HTTP header"))?;
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request line"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing method"))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing target"))?
+        .to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    Ok(ParsedHead {
+        method,
+        target,
+        headers,
+        raw_head,
+        leftover,
+    })
+}
+
+fn read_body(stream: &mut dyn MuxStream, head: &ParsedHead) -> io::Result<Vec<u8>> {
+    let content_len: usize = head
+        .headers
+        .get("content-length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
+    }
+    let mut body = Vec::with_capacity(content_len);
+    let take_left = head.leftover.len().min(content_len);
+    body.extend_from_slice(&head.leftover[..take_left]);
+    while body.len() < content_len {
+        let mut tmp = vec![0u8; (content_len - body.len()).min(16384)];
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated body",
+            ));
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    Ok(body)
+}
+
+fn write_http_response(
+    stream: &mut dyn MuxStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    stream.write_all(out.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn bearer_from_headers(headers: &HashMap<String, String>) -> Option<&str> {
+    headers
+        .get("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+}
+
+fn parse_byte_range(header: Option<&str>, total: usize) -> (usize, usize) {
+    let Some(h) = header.and_then(|s| s.strip_prefix("bytes=")) else {
+        return (0, total.min(64 * 1024));
+    };
+    let Some((s, e)) = h.split_once('-') else {
+        return (0, total.min(64 * 1024));
+    };
+    let start: usize = s.trim().parse().unwrap_or(0).min(total);
+    let end: usize = if e.trim().is_empty() {
+        (start + 64 * 1024).min(total)
+    } else {
+        e.trim()
+            .parse::<usize>()
+            .map(|n| n.saturating_add(1).min(total))
+            .unwrap_or(total)
+    };
+    (start, end.saturating_sub(start))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_connection(
+    mut stream: Box<dyn MuxStream>,
+    peer: PeerIdentity,
+    transport: Arc<dyn MuxTransport>,
+    auth: Arc<Mutex<AuthPolicy>>,
+    pairing: Arc<PairingStore>,
+    backend: Arc<dyn MuxBackend>,
+    hub: Arc<MuxHub>,
+    stop: Arc<AtomicBool>,
+) {
+    let Ok(head) = read_http_head(stream.as_mut()) else {
+        return;
+    };
+    let path = head.target.split('?').next().unwrap_or(&head.target);
+
+    // 1. Unauthenticated liveness probe.
+    if head.method == "GET" && path == "/v1/health" {
+        let body = serde_json::json!({
+            "ok": true,
+            "protocol": PROTOCOL_VERSION,
+            "protocol_min": PROTOCOL_MIN_VERSION,
+        })
+        .to_string();
+        let _ = write_http_response(
+            stream.as_mut(),
+            "200 OK",
+            "application/json",
+            &[],
+            body.as_bytes(),
+        );
+        return;
+    }
+
+    // 2. Single-use pairing code exchange (authenticated by the one-time code itself).
+    if head.method == "POST" && path == "/v1/pair/exchange" {
+        let Ok(body) = read_body(stream.as_mut(), &head) else {
+            let _ = write_http_response(
+                stream.as_mut(),
+                "400 Bad Request",
+                "application/json",
+                &[],
+                br#"{"error":"invalid body"}"#,
+            );
+            return;
+        };
+        let Ok(req) = serde_json::from_slice::<PairExchangeRequest>(&body) else {
+            let _ = write_http_response(
+                stream.as_mut(),
+                "400 Bad Request",
+                "application/json",
+                &[],
+                br#"{"error":"malformed pair exchange request"}"#,
+            );
+            return;
+        };
+        match pairing.redeem(&req.code) {
+            Ok(active) => {
+                backend.log(format!(
+                    "pairing redeemed by {} ({})",
+                    req.client_name,
+                    peer.display_label()
+                ));
+                let resp = PairExchangeResponse {
+                    host_name: backend.host_name(),
+                    base_url: format!("https://{}", transport.authority()),
+                    cert_fingerprint: transport.cert_fingerprint(),
+                    token: active.granted_token,
+                    permissions: PeerPermissions::for_level(active.level),
+                };
+                let json = serde_json::to_vec(&resp).unwrap_or_default();
+                let _ =
+                    write_http_response(stream.as_mut(), "200 OK", "application/json", &[], &json);
+            }
+            Err(reason) => {
+                backend.log(format!(
+                    "pairing rejected from {}: {reason}",
+                    peer.display_label()
+                ));
+                let body = serde_json::json!({ "error": reason }).to_string();
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    "403 Forbidden",
+                    "application/json",
+                    &[],
+                    body.as_bytes(),
+                );
+            }
+        }
+        return;
+    }
+
+    // 3. All remaining endpoints require transport/token authorization.
+    let bearer = bearer_from_headers(&head.headers);
+    let perms = match auth.lock().unwrap().authorize(&peer, bearer) {
+        Ok(p) => p,
+        Err(reason) => {
+            backend.log(format!(
+                "auth rejected {} on {path}: {reason}",
+                peer.display_label()
+            ));
+            let body = serde_json::json!({ "error": reason }).to_string();
+            let status = if reason.starts_with("unauthorized") {
+                "401 Unauthorized"
+            } else {
+                "403 Forbidden"
+            };
+            let _ = write_http_response(
+                stream.as_mut(),
+                status,
+                "application/json",
+                &[],
+                body.as_bytes(),
+            );
+            return;
+        }
+    };
+
+    // 4. WebSocket upgrade on `/v1/mux`.
+    if head.method == "GET" && path == "/v1/mux" {
+        let Some(ws_key) = head.headers.get("sec-websocket-key") else {
+            let _ = write_http_response(
+                stream.as_mut(),
+                "400 Bad Request",
+                "text/plain",
+                &[],
+                b"missing Sec-WebSocket-Key",
+            );
+            return;
+        };
+        let accept = tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+        let upgrade = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.write_all(upgrade.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        let ws = WebSocket::from_raw_socket(
+            PrefixedStream {
+                prefix: head.leftover,
+                pos: 0,
+                inner: stream,
+            },
+            Role::Server,
+            Some(
+                tungstenite::protocol::WebSocketConfig::default()
+                    .max_message_size(Some(MAX_EDIT_BYTES + (1 << 20)))
+                    .max_frame_size(Some(MAX_EDIT_BYTES + (1 << 20))),
+            ),
+        );
+        serve_websocket(ws, peer, perms, backend, hub, stop);
+        return;
+    }
+
+    // 5. Authenticated REST endpoints.
+    if head.method == "GET" && path == "/v1/session" {
+        let info = SessionInfo {
+            protocol: PROTOCOL_VERSION,
+            session_id: backend.session_id(),
+            host: backend.host_name(),
+            macros_version: env!("CARGO_PKG_VERSION").to_string(),
+            cwd: backend.cwd(),
+            capabilities: backend.capabilities(),
+            buffer_count: backend.list_buffers().len(),
+            client_count: hub.client_count(),
+            peer_user: peer.tailnet_user.clone(),
+            peer_node: peer.tailnet_node.clone(),
+            permissions: perms,
+        };
+        let json = serde_json::to_vec(&info).unwrap_or_default();
+        let _ = write_http_response(stream.as_mut(), "200 OK", "application/json", &[], &json);
+        return;
+    }
+
+    if head.method == "GET" && path == "/v1/buffers" {
+        let list = backend.list_buffers();
+        let json = serde_json::to_vec(&list).unwrap_or_default();
+        let _ = write_http_response(stream.as_mut(), "200 OK", "application/json", &[], &json);
+        return;
+    }
+
+    if head.method == "GET"
+        && let Some(rest) = path.strip_prefix("/v1/buffers/")
+        && let Some(id_str) = rest.strip_suffix("/bytes")
+        && let Ok(buf_id) = id_str.parse::<u64>()
+    {
+        // Support either query `?offset=N&len=M` or HTTP `Range: bytes=s-e`.
+        let mut offset = None;
+        let mut len = None;
+        if let Some((_, query)) = head.target.split_once('?') {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "offset" => offset = v.parse::<usize>().ok(),
+                        "len" => len = v.parse::<usize>().ok(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let (req_off, req_len) = match (offset, len) {
+            (Some(o), Some(l)) => (o, l.min(MAX_EDIT_BYTES)),
+            _ => parse_byte_range(
+                head.headers.get("range").map(String::as_str),
+                MAX_EDIT_BYTES,
+            ),
+        };
+        match backend.read_buffer_bytes(buf_id, req_off, req_len) {
+            Ok((bytes, total)) => {
+                let total_s = total.to_string();
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    "200 OK",
+                    "application/octet-stream",
+                    &[("X-Total-Length", &total_s)],
+                    &bytes,
+                );
+            }
+            Err((_, msg)) => {
+                let body = serde_json::json!({ "error": msg }).to_string();
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    "404 Not Found",
+                    "application/json",
+                    &[],
+                    body.as_bytes(),
+                );
+            }
+        }
+        return;
+    }
+
+    if head.method == "GET"
+        && let Some(sha) = path.strip_prefix("/v1/blobs/")
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        match backend.read_blob(&sha.to_ascii_lowercase()) {
+            Some(bytes) => {
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    "200 OK",
+                    "application/octet-stream",
+                    &[("Cache-Control", "public, max-age=31536000, immutable")],
+                    &bytes,
+                );
+            }
+            None => {
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    "404 Not Found",
+                    "application/json",
+                    &[],
+                    br#"{"error":"blob not found"}"#,
+                );
+            }
+        }
+        return;
+    }
+
+    let _ = write_http_response(
+        stream.as_mut(),
+        "404 Not Found",
+        "application/json",
+        &[],
+        br#"{"error":"not found"}"#,
+    );
+}
+
+/// Replays any leftover bytes already read past `\r\n\r\n` into `tungstenite`.
+struct PrefixedStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: Box<dyn MuxStream>,
+}
+
+impl Read for PrefixedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Write for PrefixedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn serve_websocket(
+    mut ws: WebSocket<PrefixedStream>,
+    peer: PeerIdentity,
+    perms: PeerPermissions,
+    backend: Arc<dyn MuxBackend>,
+    hub: Arc<MuxHub>,
+    stop: Arc<AtomicBool>,
+) {
+    // Expect `Hello` within 10s.
+    let _ = ws
+        .get_ref()
+        .inner
+        .set_read_timeout(Some(Duration::from_secs(10)));
+    let (client_name, allow_deflate) = match ws.read() {
+        Ok(tungstenite::Message::Text(txt)) => match serde_json::from_str::<ClientMsg>(&txt) {
+            Ok(ClientMsg::Hello {
+                protocol_min,
+                protocol_max,
+                client_name,
+                capabilities,
+            }) => {
+                if protocol_max < PROTOCOL_MIN_VERSION || protocol_min > PROTOCOL_VERSION {
+                    let err = ServerMsg::Error {
+                        code: ErrorCode::ProtocolMismatch,
+                        message: format!(
+                            "host speaks v{PROTOCOL_MIN_VERSION}..=v{PROTOCOL_VERSION}, client asked v{protocol_min}..=v{protocol_max}"
+                        ),
+                        client_op_id: None,
+                    };
+                    if let Ok(m) = encode_server_ws_message(&err, false) {
+                        let _ = ws.send(m);
+                    }
+                    let _ = ws.close(None);
+                    return;
+                }
+                let deflate = capabilities.iter().any(|c| c == "deflate");
+                (client_name, deflate)
+            }
+            _ => {
+                let _ = ws.close(None);
+                return;
+            }
+        },
+        _ => return,
+    };
+
+    let Ok((client_id, outbox)) = hub.register_client(
+        client_name.clone(),
+        peer.display_label(),
+        perms.clone(),
+        allow_deflate,
+    ) else {
+        let err = ServerMsg::Error {
+            code: ErrorCode::Forbidden,
+            message: "max client limit reached".into(),
+            client_op_id: None,
+        };
+        if let Ok(m) = encode_server_ws_message(&err, false) {
+            let _ = ws.send(m);
+        }
+        let _ = ws.close(None);
+        return;
+    };
+
+    backend.log(format!(
+        "client #{client_id} connected: {client_name} ({})",
+        peer.display_label()
+    ));
+
+    let welcome = ServerMsg::Welcome {
+        protocol: PROTOCOL_VERSION,
+        capabilities: backend.capabilities(),
+        session_id: backend.session_id(),
+        host: backend.host_name(),
+        client_id,
+        policy: perms.clone(),
+    };
+    let _ = outbox.try_push(welcome);
+
+    // Short read timeout lets one connection thread smoothly interleave inbound
+    // reads and outbound `ClientOutbox` flushes without splitting the TLS stream.
+    let _ = ws
+        .get_ref()
+        .inner
+        .set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = ws
+        .get_ref()
+        .inner
+        .set_write_timeout(Some(Duration::from_secs(10)));
+
+    loop {
+        // 1. Drain outbound queue first.
+        let (batch, closed, slow) = outbox.drain_batch();
+        for msg in batch {
+            match encode_server_ws_message(&msg, allow_deflate) {
+                Ok(frame) => {
+                    if ws.send(frame).is_err() {
+                        hub.remove_client(client_id);
+                        backend.on_client_disconnected(client_id);
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if slow {
+            let err = ServerMsg::Error {
+                code: ErrorCode::SlowConsumer,
+                message: "outbound queue overflowed; please reconnect and resync".into(),
+                client_op_id: None,
+            };
+            if let Ok(m) = encode_server_ws_message(&err, false) {
+                let _ = ws.send(m);
+            }
+            let _ = ws.close(None);
+            break;
+        }
+        if closed || stop.load(Ordering::Relaxed) {
+            let _ = ws.close(None);
+            break;
+        }
+
+        // 2. Poll inbound frame.
+        match ws.read() {
+            Ok(tungstenite::Message::Text(txt)) => {
+                if txt.len() > MAX_EDIT_BYTES + (64 << 10) {
+                    let _ = outbox.try_push(ServerMsg::Error {
+                        code: ErrorCode::PayloadTooLarge,
+                        message: "message exceeds 16 MiB limit".into(),
+                        client_op_id: None,
+                    });
+                    continue;
+                }
+                match serde_json::from_str::<ClientMsg>(&txt) {
+                    Ok(msg) => dispatch_client_msg(client_id, &perms, msg, &backend, &hub, &outbox),
+                    Err(e) => {
+                        let _ = outbox.try_push(ServerMsg::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: format!("invalid json: {e}"),
+                            client_op_id: None,
+                        });
+                    }
+                }
+            }
+            Ok(tungstenite::Message::Binary(bin)) => match decode_binary_frame(&bin) {
+                Ok((BIN_TAG_TERM_INPUT, buf_id, payload)) => {
+                    if !perms.can_edit {
+                        let _ = outbox.try_push(ServerMsg::Error {
+                            code: ErrorCode::Forbidden,
+                            message: "read-only client cannot send terminal input".into(),
+                            client_op_id: None,
+                        });
+                    } else {
+                        backend.handle_term_input(client_id, &perms, buf_id, payload);
+                    }
+                }
+                Ok((tag, _, _)) => {
+                    let _ = outbox.try_push(ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("unsupported binary frame tag 0x{tag:02x}"),
+                        client_op_id: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = outbox.try_push(ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: e,
+                        client_op_id: None,
+                    });
+                }
+            },
+            Ok(tungstenite::Message::Ping(p)) => {
+                let _ = ws.send(tungstenite::Message::Pong(p));
+            }
+            Ok(tungstenite::Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                // Normal poll tick — loop back to drain outbox.
+            }
+            Err(_) => break,
+        }
+    }
+
+    hub.remove_client(client_id);
+    backend.on_client_disconnected(client_id);
+    backend.log(format!("client #{client_id} disconnected"));
+}
+
+fn dispatch_client_msg(
+    client_id: ClientId,
+    perms: &PeerPermissions,
+    msg: ClientMsg,
+    backend: &Arc<dyn MuxBackend>,
+    hub: &Arc<MuxHub>,
+    outbox: &Arc<ClientOutbox>,
+) {
+    match msg {
+        ClientMsg::Ping { seq } => {
+            let _ = outbox.try_push(ServerMsg::Pong { seq });
+        }
+        ClientMsg::ListBuffers => {
+            let _ = outbox.try_push(ServerMsg::BufferList {
+                buffers: backend.list_buffers(),
+            });
+        }
+        ClientMsg::Subscribe {
+            buf_id,
+            last_seen_rev,
+            viewport,
+        } => match backend.subscribe(client_id, buf_id, last_seen_rev, viewport) {
+            Ok(replies) => {
+                hub.set_subscribed(client_id, buf_id, true);
+                for r in replies {
+                    let _ = outbox.try_push(r);
+                }
+            }
+            Err((code, message)) => {
+                let _ = outbox.try_push(ServerMsg::Error {
+                    code,
+                    message,
+                    client_op_id: None,
+                });
+            }
+        },
+        ClientMsg::Unsubscribe { buf_id } => {
+            hub.set_subscribed(client_id, buf_id, false);
+        }
+        ClientMsg::Presence { buf_id, cursor } => {
+            hub.update_presence(client_id, buf_id, cursor);
+        }
+        other => {
+            // Enforce edit/command permissions uniformly before reaching backend.
+            let denied = match &other {
+                ClientMsg::TextEdit { .. }
+                | ClientMsg::TextUndo { .. }
+                | ClientMsg::SpecialAction { .. }
+                | ClientMsg::GridOp { .. }
+                | ClientMsg::HexEdit { .. }
+                | ClientMsg::TermResize { .. }
+                | ClientMsg::KillBuffer { .. } => !perms.can_edit,
+                ClientMsg::SaveBuffer { .. } => !perms.can_save,
+                ClientMsg::OpenFile { .. } => !perms.can_open_files,
+                ClientMsg::EvalCommand { .. } => !perms.can_eval_commands,
+                _ => false,
+            };
+            if denied {
+                let _ = outbox.try_push(ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "permission denied for this access level".into(),
+                    client_op_id: None,
+                });
+                return;
+            }
+            // Enforce payload cap on text edits.
+            if let ClientMsg::TextEdit {
+                edits,
+                client_op_id,
+                ..
+            } = &other
+            {
+                let total: usize = edits.iter().map(|e| e.text.len()).sum();
+                if total > MAX_EDIT_BYTES {
+                    let _ = outbox.try_push(ServerMsg::Error {
+                        code: ErrorCode::PayloadTooLarge,
+                        message: "edit exceeds 16 MiB cap".into(),
+                        client_op_id: Some(*client_op_id),
+                    });
+                    return;
+                }
+            }
+            for r in backend.handle_client_msg(client_id, perms, other) {
+                let _ = outbox.try_push(r);
+            }
+        }
+    }
+}
+
+/// Helper to generate a new random session ID for a mux host.
+pub fn new_session_id() -> String {
+    random_hex(12).unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, TcpStream};
+
+    use rustls::StreamOwned;
+    use rustls::pki_types::ServerName;
+
+    use super::*;
+    use crate::mux::BufferKind;
+    use crate::mux::ot::{RevisionLog, apply_edits_to_string};
+    use crate::mux::protocol::{ByteEdit, DecorationState, TextMeta};
+    use crate::mux::transport::local_https::{LocalHttpsTransport, client_tls_config};
+
+    struct MockBackend {
+        hub: Arc<MuxHub>,
+        doc: Mutex<(String, RevisionLog)>,
+        blobs: HashMap<String, Vec<u8>>,
+        term_inputs: Mutex<Vec<(BufferId, Vec<u8>)>>,
+    }
+
+    impl MuxBackend for MockBackend {
+        fn session_id(&self) -> String {
+            "sess-1".into()
+        }
+        fn host_name(&self) -> String {
+            "test-host".into()
+        }
+        fn cwd(&self) -> String {
+            "/work".into()
+        }
+        fn list_buffers(&self) -> Vec<BufferSummary> {
+            let (text, log) = &*self.doc.lock().unwrap();
+            vec![BufferSummary {
+                buf_id: 1,
+                name: "main.rs".into(),
+                kind: BufferKind::Text,
+                path: Some("/work/main.rs".into()),
+                major_mode: "rust".into(),
+                modified: false,
+                read_only: false,
+                rev: log.current_rev(),
+                special_mode: None,
+                size_hint: text.len(),
+            }]
+        }
+        fn subscribe(
+            &self,
+            _client_id: ClientId,
+            buf_id: BufferId,
+            last_seen_rev: Option<u64>,
+            _viewport: Option<ViewportHint>,
+        ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
+            if buf_id != 1 {
+                return Err((ErrorCode::BufferNotFound, "no such buffer".into()));
+            }
+            let (text, log) = &*self.doc.lock().unwrap();
+            if let Some(since) = last_seen_rev
+                && let Some(deltas) = log.deltas_since(since)
+            {
+                return Ok(deltas
+                    .into_iter()
+                    .map(|d| ServerMsg::TextDelta {
+                        buf_id: 1,
+                        rev: d.rev,
+                        origin_client: d.origin_client,
+                        ack_client_op: None,
+                        edits: d.edits.clone(),
+                    })
+                    .collect());
+            }
+            Ok(vec![ServerMsg::TextSnapshot {
+                buf_id: 1,
+                rev: log.current_rev(),
+                text: text.clone(),
+                meta: Box::new(TextMeta {
+                    name: "main.rs".into(),
+                    major_mode: "rust".into(),
+                    ..Default::default()
+                }),
+                decorations: Box::new(DecorationState::default()),
+            }])
+        }
+        fn read_buffer_bytes(
+            &self,
+            buf_id: BufferId,
+            offset: usize,
+            len: usize,
+        ) -> Result<(Vec<u8>, usize), (ErrorCode, String)> {
+            if buf_id != 1 {
+                return Err((ErrorCode::BufferNotFound, "no such buffer".into()));
+            }
+            let (text, _) = &*self.doc.lock().unwrap();
+            let b = text.as_bytes();
+            let s = offset.min(b.len());
+            let e = (s + len).min(b.len());
+            Ok((b[s..e].to_vec(), b.len()))
+        }
+        fn read_blob(&self, sha256: &str) -> Option<Vec<u8>> {
+            self.blobs.get(sha256).cloned()
+        }
+        fn handle_client_msg(
+            &self,
+            client_id: ClientId,
+            _perms: &PeerPermissions,
+            msg: ClientMsg,
+        ) -> Vec<ServerMsg> {
+            if let ClientMsg::TextEdit {
+                buf_id: 1,
+                base_rev,
+                client_op_id,
+                edits,
+            } = msg
+            {
+                let mut guard = self.doc.lock().unwrap();
+                let Some(rebased) = guard.1.rebase_edits(base_rev, &edits, client_id) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::ResyncRequired,
+                        message: "stale base_rev".into(),
+                        client_op_id: Some(client_op_id),
+                    }];
+                };
+                let (applied, inv) = apply_edits_to_string(&mut guard.0, &rebased);
+                let rev = guard.1.push(client_id, applied.clone(), inv);
+                drop(guard);
+                self.hub.broadcast_to_subscribers(
+                    1,
+                    ServerMsg::TextDelta {
+                        buf_id: 1,
+                        rev,
+                        origin_client: client_id,
+                        ack_client_op: Some(client_op_id),
+                        edits: applied,
+                    },
+                );
+            }
+            Vec::new()
+        }
+        fn handle_term_input(
+            &self,
+            _client_id: ClientId,
+            _perms: &PeerPermissions,
+            buf_id: BufferId,
+            bytes: &[u8],
+        ) {
+            self.term_inputs
+                .lock()
+                .unwrap()
+                .push((buf_id, bytes.to_vec()));
+        }
+        fn on_client_disconnected(&self, _client_id: ClientId) {}
+        fn log(&self, _line: String) {}
+    }
+
+    fn tls_request(addr: std::net::SocketAddr, fp: &str, raw_req: &str) -> String {
+        let cfg = client_tls_config(Some(fp)).unwrap();
+        let sock = TcpStream::connect(addr).unwrap();
+        let conn =
+            rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut s = StreamOwned::new(conn, sock);
+        s.write_all(raw_req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    }
+
+    #[test]
+    fn loopback_https_pairing_rest_and_ws_multiplexing_end_to_end() {
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+        let hub = Arc::new(MuxHub::new());
+        let blob_sha = "a".repeat(64);
+        let mut blobs = HashMap::new();
+        blobs.insert(blob_sha.clone(), b"PNGDATA".to_vec());
+        let backend = Arc::new(MockBackend {
+            hub: hub.clone(),
+            doc: Mutex::new(("hello world".into(), RevisionLog::new(0))),
+            blobs,
+            term_inputs: Mutex::new(Vec::new()),
+        });
+        let server = MuxServer::start(
+            transport,
+            AuthPolicy::Token {
+                token: "tok-secret".into(),
+                level: AccessLevel::Owner,
+            },
+            backend.clone(),
+            hub.clone(),
+        );
+
+        // 1. /v1/health succeeds without auth.
+        let health = tls_request(
+            addr,
+            &fp,
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+
+        // 2. /v1/buffers rejects unauthenticated requests.
+        let unauth = tls_request(
+            addr,
+            &fp,
+            "GET /v1/buffers HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401"), "{unauth}");
+
+        // 3. Pairing code exchange works once and rejects replay.
+        let pairing = server.create_pairing(AccessLevel::Owner).unwrap();
+        let pair_body = serde_json::json!({
+            "code": pairing.code,
+            "client_name": "laptop",
+        })
+        .to_string();
+        let pair_req = format!(
+            "POST /v1/pair/exchange HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            pair_body.len(),
+            pair_body
+        );
+        let pair_resp = tls_request(addr, &fp, &pair_req);
+        assert!(pair_resp.starts_with("HTTP/1.1 200 OK"), "{pair_resp}");
+        assert!(pair_resp.contains("tok-secret"));
+        // Replaying the same single-use code is refused!
+        let pair_replay = tls_request(addr, &fp, &pair_req);
+        assert!(pair_replay.starts_with("HTTP/1.1 403"), "{pair_replay}");
+
+        // 4. Blob fetch & ranged buffer byte fetch work with Bearer token.
+        let blob_resp = tls_request(
+            addr,
+            &fp,
+            &format!(
+                "GET /v1/blobs/{blob_sha} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-secret\r\n\r\n"
+            ),
+        );
+        assert!(blob_resp.ends_with("PNGDATA"), "{blob_resp}");
+
+        let range_resp = tls_request(
+            addr,
+            &fp,
+            "GET /v1/buffers/1/bytes?offset=6&len=5 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-secret\r\n\r\n",
+        );
+        assert!(range_resp.ends_with("world"), "{range_resp}");
+
+        // 5. Connect over TLS WebSocket to /v1/mux, subscribe, edit, send binary PTY input.
+        let cfg = client_tls_config(Some(&fp)).unwrap();
+        let sock = TcpStream::connect(addr).unwrap();
+        let conn =
+            rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let tls = StreamOwned::new(conn, sock);
+        let req = tungstenite::http::Request::builder()
+            .uri(format!("wss://localhost:{}/v1/mux", addr.port()))
+            .header("Host", format!("localhost:{}", addr.port()))
+            .header("Authorization", "Bearer tok-secret")
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header(
+                "Sec-WebSocket-Key",
+                tungstenite::handshake::client::generate_key(),
+            )
+            .body(())
+            .unwrap();
+        let (mut ws, _) = tungstenite::client(req, tls).unwrap();
+
+        let hello = serde_json::to_string(&ClientMsg::Hello {
+            protocol_min: 1,
+            protocol_max: 1,
+            client_name: "client-a".into(),
+            capabilities: vec!["deflate".into()],
+        })
+        .unwrap();
+        ws.send(tungstenite::Message::Text(hello.into())).unwrap();
+
+        let msg1 = ws.read().unwrap();
+        let welcome: ServerMsg = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+        assert!(matches!(welcome, ServerMsg::Welcome { client_id: 1, .. }));
+
+        // Subscribe to buffer 1.
+        let sub = serde_json::to_string(&ClientMsg::Subscribe {
+            buf_id: 1,
+            last_seen_rev: None,
+            viewport: None,
+        })
+        .unwrap();
+        ws.send(tungstenite::Message::Text(sub.into())).unwrap();
+        let snap: ServerMsg = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert!(matches!(
+            snap,
+            ServerMsg::TextSnapshot { buf_id: 1, rev: 0, ref text, .. } if text == "hello world"
+        ));
+
+        // Send a TextEdit and receive the acked TextDelta.
+        let edit = serde_json::to_string(&ClientMsg::TextEdit {
+            buf_id: 1,
+            base_rev: 0,
+            client_op_id: 7,
+            edits: vec![ByteEdit::new(11, 11, "!")],
+        })
+        .unwrap();
+        ws.send(tungstenite::Message::Text(edit.into())).unwrap();
+        let delta: ServerMsg = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert!(matches!(
+            delta,
+            ServerMsg::TextDelta {
+                buf_id: 1,
+                rev: 1,
+                ack_client_op: Some(7),
+                ..
+            }
+        ));
+        assert_eq!(backend.doc.lock().unwrap().0, "hello world!");
+
+        // Send raw binary PTY input frame.
+        let bin = super::super::protocol::encode_binary_frame(BIN_TAG_TERM_INPUT, 9, b"ls\r");
+        ws.send(tungstenite::Message::Binary(bin.into())).unwrap();
+        let ping = serde_json::to_string(&ClientMsg::Ping { seq: 42 }).unwrap();
+        ws.send(tungstenite::Message::Text(ping.into())).unwrap();
+        let pong: ServerMsg = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(pong, ServerMsg::Pong { seq: 42 });
+        assert_eq!(
+            backend.term_inputs.lock().unwrap().as_slice(),
+            &[(9, b"ls\r".to_vec())]
+        );
+
+        let _ = ws.close(None);
+        server.stop("test done");
+    }
+}
