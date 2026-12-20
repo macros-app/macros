@@ -1096,4 +1096,44 @@ mod tests {
         assert!(w3.is_tagged_device);
         assert_eq!(w3.tailnet_tags, vec!["tag:ci"]);
     }
+
+    #[test]
+    #[ignore]
+    fn live_controlplane_probe() {
+        let server_pub =
+            fetch_control_public_key("https://controlplane.tailscale.com", None).unwrap();
+        let machine_key = Keypair::generate().unwrap();
+        let node_key = Keypair::generate().unwrap();
+
+        let client = Ts2021H2Client::connect(
+            "https://controlplane.tailscale.com",
+            machine_key,
+            server_pub,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let reg_req = RegisterRequest {
+            version: TS2021_CAP_VER,
+            node_key: format!("nodekey:{}", hex::encode(node_key.public)),
+            auth: None,
+            followup: None,
+            hostinfo: Hostinfo {
+                hostname: "tailnet-probe".into(),
+                os: std::env::consts::OS.into(),
+                backend_log_id: "tailnet-probe".into(),
+                request_tags: Vec::new(),
+                net_info: None,
+            },
+            ephemeral: true,
+        };
+        let res = client
+            .post_json::<_, RegisterResponse>("/machine/register", &reg_req)
+            .expect("live /machine/register succeeded");
+        eprintln!("LIVE REGISTER RESPONSE: {res:?}");
+        assert!(
+            res.auth_url.starts_with("https://login.tailscale.com/"),
+            "expected real Tailscale AuthURL, got: {res:?}"
+        );
+    }
 }

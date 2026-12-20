@@ -161,15 +161,21 @@ fn hkdf3(chaining_key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]
     (t1, t2, t3)
 }
 
-fn chacha_nonce(counter: u64) -> [u8; 12] {
+fn chacha_nonce_le(counter: u64) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[4..12].copy_from_slice(&counter.to_le_bytes());
     n
 }
 
+fn chacha_nonce_be(counter: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..12].copy_from_slice(&counter.to_be_bytes());
+    n
+}
+
 fn aead_encrypt(key: &[u8; 32], counter: u64, aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let nonce_bytes = chacha_nonce(counter);
+    let nonce_bytes = chacha_nonce_le(counter);
     cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: pt, aad })
         .map_err(|_| "AEAD encrypt failed".to_string())
@@ -177,7 +183,23 @@ fn aead_encrypt(key: &[u8; 32], counter: u64, aad: &[u8], pt: &[u8]) -> Result<V
 
 fn aead_decrypt(key: &[u8; 32], counter: u64, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let nonce_bytes = chacha_nonce(counter);
+    let nonce_bytes = chacha_nonce_le(counter);
+    cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: ct, aad })
+        .map_err(|_| "AEAD decrypt/auth failed".to_string())
+}
+
+fn aead_encrypt_be(key: &[u8; 32], counter: u64, aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce_bytes = chacha_nonce_be(counter);
+    cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: pt, aad })
+        .map_err(|_| "AEAD encrypt failed".to_string())
+}
+
+fn aead_decrypt_be(key: &[u8; 32], counter: u64, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce_bytes = chacha_nonce_be(counter);
     cipher
         .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: ct, aad })
         .map_err(|_| "AEAD decrypt/auth failed".to_string())
@@ -203,7 +225,9 @@ impl NoiseCipher {
             .nonce
             .checked_add(1)
             .ok_or_else(|| "Noise nonce exhausted".to_string())?;
-        aead_encrypt(&self.key, n, &[], plaintext)
+        // Tailscale's TS2021 `controlbase.Conn` encodes the 64-bit nonce counter
+        // big-endian in bytes [4..12] (unlike WireGuard which uses little-endian).
+        aead_encrypt_be(&self.key, n, &[], plaintext)
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
@@ -212,7 +236,7 @@ impl NoiseCipher {
             .nonce
             .checked_add(1)
             .ok_or_else(|| "Noise nonce exhausted".to_string())?;
-        aead_decrypt(&self.key, n, &[], ciphertext)
+        aead_decrypt_be(&self.key, n, &[], ciphertext)
     }
 }
 
@@ -371,19 +395,31 @@ impl NoiseResponder {
 
 /// TS2021 framed Noise stream (`[type: u8][len: u16 BE][ciphertext...]`)
 /// implementing standard `Read + Write` over any underlying byte transport.
+///
+/// Transparently detects and strips Tailscale's optional TS2021 early payload
+/// (`\xff\xff\xffTS` + `u32 BE len` + `EarlyNoise` JSON) that
+/// `controlplane.tailscale.com` prepends before the HTTP/2 `SETTINGS` frame.
 pub struct Ts2021NoiseStream<S> {
     inner: S,
     transport: NoiseTransport,
     read_buf: Vec<u8>,
     read_pos: usize,
+    early_checked: bool,
+    early_payload: Option<Vec<u8>>,
 }
+
+/// 5-byte magic prefix sent by `controlplane.tailscale.com` before HTTP/2 to
+/// frame an optional `tailcfg.EarlyNoise` JSON payload.
+pub const TS2021_EARLY_PAYLOAD_MAGIC: &[u8; 5] = b"\xff\xff\xffTS";
+const MAX_EARLY_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// TS2021 frame type byte for handshake initiation / response / error / transport data.
 pub const TS2021_FRAME_INIT: u8 = 1;
 pub const TS2021_FRAME_RESP: u8 = 2;
 pub const TS2021_FRAME_ERROR: u8 = 3;
 pub const TS2021_FRAME_MSG: u8 = 4;
-const MAX_NOISE_CHUNK: usize = 4096;
+// Tailscale `controlbase.Conn`: maxMessageSize = 4096, headerLen = 3, tag = 16.
+const MAX_NOISE_CHUNK: usize = 4096 - 3 - 16;
 
 /// Deferred TS2021 client handshake state (returned alongside the exact 101-byte
 /// `initiationMessage` to embed in `X-Tailscale-Handshake`).
@@ -410,6 +446,8 @@ impl Ts2021PendingClient {
             transport,
             read_buf: Vec::new(),
             read_pos: 0,
+            early_checked: false,
+            early_payload: None,
         })
     }
 }
@@ -492,11 +530,69 @@ impl<S: Read + Write> Ts2021NoiseStream<S> {
             transport,
             read_buf: Vec::new(),
             read_pos: 0,
+            early_checked: false,
+            early_payload: None,
         })
     }
 
     pub fn remote_static(&self) -> [u8; 32] {
         self.transport.remote_static
+    }
+
+    /// Optional raw `EarlyNoise` JSON payload stripped before HTTP/2 began.
+    pub fn early_payload(&self) -> Option<&[u8]> {
+        self.early_payload.as_deref()
+    }
+
+    /// Read the next non-empty decrypted Noise record into `self.read_buf`.
+    fn read_next_record(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            let (ftype, ct) = read_ts2021_frame(&mut self.inner)?;
+            if ftype != TS2021_FRAME_MSG {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected TS2021 transport frame type {ftype}"),
+                ));
+            }
+            let pt = self
+                .transport
+                .recv
+                .decrypt(&ct)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if !pt.is_empty() {
+                return Ok(pt);
+            }
+        }
+    }
+
+    /// Read exact `n` decrypted bytes from the Noise stream (pulling additional
+    /// encrypted frames as needed, retrying brief read timeouts).
+    fn read_decrypted_exact(&mut self, n: usize, stash: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stash.len() < n {
+            match self.read_next_record() {
+                Ok(rec) => stash.extend_from_slice(&rec),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "TS2021 early payload read timed out",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let rest = stash.split_off(n);
+        Ok(std::mem::replace(stash, rest))
     }
 
     pub fn inner_ref(&self) -> &S {
@@ -626,31 +722,47 @@ impl<S: Read + Write> Read for Ts2021NoiseStream<S> {
             }
             return Ok(n);
         }
-        loop {
-            let (ftype, ct) = read_ts2021_frame(&mut self.inner)?;
-            if ftype != TS2021_FRAME_MSG {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected TS2021 transport frame type {ftype}"),
-                ));
+        let mut pt = self.read_next_record()?;
+        // On the very first decrypted bytes from the server, check for Tailscale's
+        // optional `EarlyPayloadMagic` (`\xff\xff\xffTS` + u32 BE len + EarlyNoise JSON)
+        // and strip it before HTTP/2 sees the byte stream.
+        if !self.early_checked {
+            self.early_checked = true;
+            if pt.first() == Some(&TS2021_EARLY_PAYLOAD_MAGIC[0]) {
+                let magic = self.read_decrypted_exact(TS2021_EARLY_PAYLOAD_MAGIC.len(), &mut pt)?;
+                if magic.as_slice() == TS2021_EARLY_PAYLOAD_MAGIC {
+                    let len_bytes = self.read_decrypted_exact(4, &mut pt)?;
+                    let payload_len = u32::from_be_bytes([
+                        len_bytes[0],
+                        len_bytes[1],
+                        len_bytes[2],
+                        len_bytes[3],
+                    ]) as usize;
+                    if payload_len > MAX_EARLY_PAYLOAD_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("TS2021 early payload too large: {payload_len} bytes"),
+                        ));
+                    }
+                    let early = self.read_decrypted_exact(payload_len, &mut pt)?;
+                    self.early_payload = Some(early);
+                    if pt.is_empty() {
+                        pt = self.read_next_record()?;
+                    }
+                } else {
+                    let mut combined = magic;
+                    combined.extend_from_slice(&pt);
+                    pt = combined;
+                }
             }
-            let pt = self
-                .transport
-                .recv
-                .decrypt(&ct)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if pt.is_empty() {
-                // Never report an empty Noise record as EOF.
-                continue;
-            }
-            let n = pt.len().min(out.len());
-            out[..n].copy_from_slice(&pt[..n]);
-            if n < pt.len() {
-                self.read_buf = pt[n..].to_vec();
-                self.read_pos = 0;
-            }
-            return Ok(n);
         }
+        let n = pt.len().min(out.len());
+        out[..n].copy_from_slice(&pt[..n]);
+        if n < pt.len() {
+            self.read_buf = pt[n..].to_vec();
+            self.read_pos = 0;
+        }
+        Ok(n)
     }
 }
 
@@ -1070,6 +1182,48 @@ mod tests {
         assert_eq!(srv.recv.decrypt(&ct).unwrap(), b"hello tailscale control");
         let ct2 = srv.send.encrypt(b"netmap response").unwrap();
         assert_eq!(cli.recv.decrypt(&ct2).unwrap(), b"netmap response");
+        // Verify nonce >= 1 uses big-endian encoding matching Tailscale controlbase.
+        let ct3 = srv.send.encrypt(b"second record").unwrap();
+        assert_eq!(cli.recv.decrypt(&ct3).unwrap(), b"second record");
+    }
+
+    #[test]
+    fn ts2021_strips_early_payload_magic_across_frames() {
+        use std::io::Cursor;
+
+        let client_static = Keypair::generate().unwrap();
+        let server_static = Keypair::generate().unwrap();
+        let (init_frame, pending) = Ts2021NoiseStream::<Cursor<Vec<u8>>>::start_deferred(
+            client_static,
+            server_static.public,
+            106,
+        )
+        .unwrap();
+
+        // Server accepts initiation into a buffer, then writes EarlyPayloadMagic
+        // across 3 separate encrypted records (matching controlplane.tailscale.com)
+        // followed by HTTP/2 SETTINGS bytes.
+        let mut wire = Vec::new();
+        let mut srv = Ts2021NoiseStream::accept_with_init(
+            Cursor::new(&mut wire),
+            &server_static,
+            Some(&init_frame),
+        )
+        .unwrap();
+        let early_json = br#"{"nodeKeyChallenge":"chalpub:deadbeef"}"#;
+        srv.write_all(TS2021_EARLY_PAYLOAD_MAGIC).unwrap();
+        srv.write_all(&(early_json.len() as u32).to_be_bytes())
+            .unwrap();
+        srv.write_all(early_json).unwrap();
+        let h2_settings = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+        srv.write_all(h2_settings).unwrap();
+        srv.flush().unwrap();
+
+        let mut cli = pending.finish(Cursor::new(wire)).unwrap();
+        let mut got = vec![0u8; h2_settings.len()];
+        cli.read_exact(&mut got).unwrap();
+        assert_eq!(got, h2_settings);
+        assert_eq!(cli.early_payload(), Some(early_json.as_slice()));
     }
 
     #[test]

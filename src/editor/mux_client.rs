@@ -441,6 +441,10 @@ impl Editor {
         }
 
         let mut doc = make_document(full_name.clone(), None, "");
+        if summary.kind == BufferKind::Text {
+            let hint = summary.path.as_deref().unwrap_or(&summary.name);
+            attach_remote_language(&mut doc, hint);
+        }
         doc.read_only = summary.read_only || summary.kind == BufferKind::Special;
         doc.modified = summary.modified;
         if summary.kind == BufferKind::Special {
@@ -875,6 +879,10 @@ impl Editor {
                     doc.modified = meta.modified;
                     doc.read_only = meta.read_only || meta.special_mode.is_some();
                     doc.special = meta.special_mode.clone();
+                    if meta.special_mode.is_none() && doc.highlighter.is_none() {
+                        let hint = meta.path.as_deref().unwrap_or(&meta.name);
+                        attach_remote_language(doc, hint);
+                    }
                     if let Some(r) = doc.remote.as_deref_mut() {
                         r.suppress_send = false;
                     }
@@ -1733,6 +1741,26 @@ impl Editor {
         if self.active.name == "*mux*" || self.inactive.iter().any(|d| d.name == "*mux*") {
             self.run_script("(mux-refresh-if-open)", cx);
         }
+    }
+}
+
+/// Attach a language major mode and tree-sitter [`Highlighter`] to a remote
+/// buffer based on its remote path or filename (without setting `doc.path`, so
+/// local file watchers and disk saves never touch the local filesystem).
+fn attach_remote_language(doc: &mut Document, path_or_name: &str) {
+    let p = Path::new(path_or_name);
+    let Some(lang) = language_for_path(p) else {
+        return;
+    };
+    if lang == "scheme" {
+        doc.modes = scheme_mode_stack(false);
+        doc.highlighter = Highlighter::scheme();
+    } else {
+        doc.modes = ModeStack::with_major(Mode::new(lang).with_language(lang));
+        doc.highlighter = Highlighter::for_language(lang);
+    }
+    if let Some(h) = doc.highlighter.as_mut() {
+        h.reparse(doc.buffer.rope());
     }
 }
 

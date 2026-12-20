@@ -1732,9 +1732,25 @@ impl Editor {
         match command {
             MuxHostStart { transport } => {
                 let mut cfg = self.effective_mux_config(cx);
-                if !transport.trim().is_empty() {
-                    cfg.transport = TransportMode::parse(&transport);
+                let requested = if !transport.trim().is_empty() {
+                    TransportMode::parse(&transport)
+                } else {
+                    cfg.transport
+                };
+                if let Some(host) = &self.mux_host
+                    && host.transport_mode == requested
+                    && let crate::mux::transport::TransportStatus::Online { base_url, .. } =
+                        host.server.status()
+                {
+                    self.echo(
+                        format!(
+                            "mux: already hosting on {base_url} (press [p] to pair or [x] to stop)"
+                        ),
+                        cx,
+                    );
+                    return Ok(());
                 }
+                cfg.transport = requested;
                 let _ = save_config(&state_dir, &cfg);
 
                 let host_name = if cfg.hostname.trim().is_empty() {
@@ -1858,7 +1874,14 @@ impl Editor {
             }
             MuxHostCreatePairing => match self.mux_host_create_pairing(AccessLevel::Owner, cx) {
                 Ok((p, _qr)) => {
-                    self.echo(format!("mux: pairing code {} ({})", p.code, p.uri), cx);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.uri.clone()));
+                    self.echo(
+                        format!(
+                            "mux: pairing code {} ready (URI copied to clipboard, expires in 5m)",
+                            p.code
+                        ),
+                        cx,
+                    );
                     cx.notify();
                 }
                 Err(e) => {

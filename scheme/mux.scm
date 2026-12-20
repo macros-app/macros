@@ -6,7 +6,7 @@
 ;; code, managing access control & connected clients, and connecting to remote
 ;; hosts whose buffers appear as `host:name` in `list-buffers` and `ibuffer`.
 
-;; --- alist helper -----------------------------------------------------------
+;; --- helpers ----------------------------------------------------------------
 
 (define (mux--get alist key default)
   (let loop ((xs alist))
@@ -14,7 +14,13 @@
           ((equal? (car (car xs)) key) (car (cdr (car xs))))
           (else (loop (cdr xs))))))
 
-;; Line -> action metadata recorded on each render so RET / k / d / x act on
+(define (mux--short-fp fp)
+  (let ((n (string-length fp)))
+    (if (> n 16)
+        (string-append (substring fp 0 8) "…" (substring fp (- n 8) n))
+        fp)))
+
+;; Line -> action metadata recorded on each render so RET / K / d / D act on
 ;; the row under point (client row, saved-host row, or connected-host row).
 (define *mux-line-actions* '())
 
@@ -41,6 +47,7 @@
                         raw-host-name))
          (transport (if active (mux--get st "transport" "local-https")
                         (mux--get cfg "transport" "tailscale")))
+         (is-tailscale (equal? transport "tailscale"))
          (state (mux--get st "state" "stopped"))
          (url (mux--get st "url" ""))
          (auth-url (mux--get st "auth-url" ""))
@@ -72,89 +79,110 @@
 
     ;; Header
     (add-line "Macros Buffer Multiplexer" "magit-section-heading")
-    (add-line "  s start/setup   p pair (QR)   a attach   c menu   g refresh   q quit" "comment")
+    (add-line
+      (if active
+          "  [p] pair (QR)   [a] attach   [x] stop   [c] menu   [g] refresh   [q] quit"
+          "  [s] start hosting   [t] switch transport   [a] attach   [c] menu   [q] quit")
+      "comment")
     (add-line "" #f)
 
     ;; Section 1: This Session (Host)
     (add-line "This Session (Host)" "magit-section-heading")
     (cond
       ((not active)
-       (add-line (string-append "  Status:     Stopped  (transport: " transport ")") "comment")
-       (add-line "  Action:     Press [s] to start hosting, [t] to switch transport" "comment"))
-      ((equal? state "needs-auth")
-       (add-line "  Status:     Waiting for Tailscale browser login approval..." "warning")
-       (add-line (string-append "  Approve:    " auth-url) "link")
-       (add-line "  Action:     Press [o] to re-open approval URL in browser" "comment"))
-      ((equal? state "needs-https")
-       (add-line "  Status:     Enable HTTPS Certificates in Tailscale Admin Console" "warning")
-       (add-line (string-append "  Admin URL:  " auth-url) "link")
-       (add-line "  Action:     Press [o] to open Admin DNS settings" "comment"))
-      ((equal? state "starting")
-       (add-line (string-append "  Status:     Starting (" url ")") "warning"))
-      ((equal? state "error")
-       (add-line (string-append "  Status:     Error: " url) "error"))
-      (else
-       (add-line (string-append "  Status:     Listening  (" transport ")") "success")
+       (add-line (string-append "  Status:      Stopped") "comment")
+       (add-line (string-append "  Transport:   "
+                                (if is-tailscale
+                                    "tailscale  (browser login + automatic HTTPS)"
+                                    "local-https  (self-signed TLS + pairing code)"))
+                 #f)
        (when (not (equal? host-name ""))
-         (add-line (string-append "  Device:     " host-name) #f))
-       (when (not (equal? fqdn ""))
-         (add-line (string-append "  FQDN:       " fqdn) #f))
-       (when (not (equal? tailnet-ip ""))
-         (add-line (string-append "  Tailnet IP: " tailnet-ip) #f))
-       (when (not (equal? bind-addr ""))
-         (add-line (string-append "  Bind:       " bind-addr) #f))
-       (add-line (string-append "  Endpoint:   " url) "link")
-       (when (not (equal? fp ""))
-         (add-line (string-append "  Cert SHA256: " fp) "comment"))
-       (add-line "  Actions:    [p] pair (QR)   [x] stop hosting" "comment")))
+         (add-line (string-append "  Device:      " host-name) #f))
+       (add-line "  Actions:     [s] start hosting   [t] switch transport" "comment"))
+      ((equal? state "needs-auth")
+       (add-line "  Status:      Waiting for Tailscale browser approval…" "diagnostic-warning")
+       (add-line (string-append "  Approve:     " auth-url) "magit-branch")
+       (add-line "  Actions:     [o] open approval URL   [x] cancel" "comment"))
+      ((equal? state "needs-https")
+       (add-line "  Status:      Enable HTTPS Certificates in Tailscale Admin Console" "diagnostic-warning")
+       (add-line (string-append "  Admin URL:   " auth-url) "magit-branch")
+       (add-line "  Actions:     [o] open Admin DNS settings   [x] stop" "comment"))
+      ((equal? state "starting")
+       (add-line (string-append "  Status:      Starting (" url ")") "diagnostic-warning")
+       (add-line "  Actions:     [x] cancel" "comment"))
+      ((equal? state "error")
+       (add-line (string-append "  Status:      Error: " url) "diagnostic-error")
+       (add-line "  Actions:     [s] retry   [t] switch transport   [x] stop" "comment"))
+      (else
+       (add-line (string-append "  Status:      Listening  (" transport ")") "magit-label-new")
+       (when (not (equal? host-name ""))
+         (add-line (string-append "  Device:      " host-name) #f))
+       (when (and is-tailscale (not (equal? fqdn "")))
+         (add-line (string-append "  FQDN:        " fqdn) #f))
+       (when (and is-tailscale (not (equal? tailnet-ip "")))
+         (add-line (string-append "  Tailnet IP:  " tailnet-ip) #f))
+       (add-line (string-append "  Endpoint:    " url) "magit-branch")
+       (when (and (not is-tailscale) (not (equal? fp "")))
+         (add-line (string-append "  Fingerprint: " (mux--short-fp fp)) "comment"))
+       (add-line "  Actions:     [p] pair (QR)   [x] stop hosting" "comment")))
     (add-line "" #f)
 
-    ;; Section 2: Pairing (5-min single-use code + crisp inline PNG QR)
-    (add-line "Pairing" "magit-section-heading")
-    (if (not (equal? pair-code ""))
-        (begin
-          (add-line (string-append "  Code:       " pair-code
-                                   "  (single-use, expires in " (int->string pair-ttl) "s)")
-                    "success")
-          (add-line (string-append "  URI:        " pair-uri) "link")
-          (set! qr-line (add-line "  QR Code:    [y] copy URI   [r] revoke" "comment")))
-        (add-line "  No active pairing code. Press [p] to generate code + QR, [a] to attach/pair." "comment"))
-    (add-line "" #f)
+    ;; Host-only sections (Pairing, Access & Sharing, Connected Clients) —
+    ;; shown only while hosting is active so the idle dashboard stays clean.
+    (when active
+      ;; Section 2: Pairing (5-min single-use code + crisp inline PNG QR)
+      (add-line "Pairing" "magit-section-heading")
+      (if (not (equal? pair-code ""))
+          (begin
+            (add-line (string-append "  Code:        " pair-code
+                                     "  (single-use, expires in " (int->string pair-ttl) "s)")
+                      "magit-label-new")
+            (add-line (string-append "  URI:         " pair-uri) "magit-branch")
+            (set! qr-line (add-line "  QR Code:     [y] copy URI   [r] revoke" "comment")))
+          (add-line "  Press [p] to generate a 5-min pairing code + QR (auto-copies URI)." "comment"))
+      (add-line "" #f)
 
-    ;; Section 3: Access & Sharing
-    (add-line "Access & Sharing" "magit-section-heading")
-    (add-line (string-append "  Policy:     " auth-policy
-                             (if (equal? auth-policy "owner-only")
-                                 "  (only your Tailscale account)"
-                                 ""))
-              #f)
-    (when (not (equal? allowlist ""))
-      (add-line (string-append "  Allowlist:  " allowlist) #f))
-    (add-line (string-append "  Buffers:    " (int->string shared-n) " shared, "
-                             (int->string excl-n) " private/excluded")
-              #f)
-    (add-line "  Actions:    [A] cycle policy   [L] edit allowlist   [S] share   [H] hide" "comment")
-    (add-line "" #f)
+      ;; Section 3: Access & Sharing
+      (add-line "Access & Sharing" "magit-section-heading")
+      (if is-tailscale
+          (begin
+            (add-line (string-append "  Policy:      " auth-policy
+                                     (if (equal? auth-policy "owner-only")
+                                         "  (only your Tailscale account)"
+                                         ""))
+                      #f)
+            (when (not (equal? allowlist ""))
+              (add-line (string-append "  Allowlist:   " allowlist) #f)))
+          (add-line "  Auth:        Bearer token (granted via single-use pairing code)" #f))
+      (add-line (string-append "  Buffers:     " (int->string shared-n) " shared, "
+                               (int->string excl-n) " private/excluded")
+                #f)
+      (add-line
+        (if is-tailscale
+            "  Actions:     [A] cycle policy   [L] allowlist   [S] share buffer   [H] hide buffer"
+            "  Actions:     [S] share buffer   [H] hide buffer")
+        "comment")
+      (add-line "" #f)
 
-    ;; Section 4: Connected Clients
-    (add-line (string-append "Connected Clients (" (int->string (length clients)) ")")
-              "magit-section-heading")
-    (if (null? clients)
-        (add-line "  (none)" "comment")
-        (for-each
-          (lambda (cl)
-            (let* ((cid (nth cl 0))
-                   (who (nth cl 1))
-                   (dev (nth cl 2))
-                   (acc (nth cl 3))
-                   (row (add-line (string-append "  #" (int->string cid) "  " who
-                                                 "  (" dev ")  [" acc "]   [k] kick")
-                                  #f)))
-              (mux--record-action! row 'client cid)))
-          clients))
-    (add-line "" #f)
+      ;; Section 4: Connected Clients
+      (add-line (string-append "Connected Clients (" (int->string (length clients)) ")")
+                "magit-section-heading")
+      (if (null? clients)
+          (add-line "  (none)" "comment")
+          (for-each
+            (lambda (cl)
+              (let* ((cid (nth cl 0))
+                     (who (nth cl 1))
+                     (dev (nth cl 2))
+                     (acc (nth cl 3))
+                     (row (add-line (string-append "  #" (int->string cid) "  " who
+                                                   "  (" dev ")  [" acc "]   [K] kick")
+                                    #f)))
+                (mux--record-action! row 'client cid)))
+            clients))
+      (add-line "" #f))
 
-    ;; Section 5: Connected & Saved Hosts
+    ;; Section 5: Connected & Saved Remote Hosts
     (add-line (string-append "Remote Hosts (" (int->string (length connected)) " connected, "
                              (int->string (length saved)) " saved)")
               "magit-section-heading")
@@ -169,7 +197,7 @@
                              ((equal? err "") "connecting…")
                              (else (string-append "reconnecting: " err))))
                (row (add-line (string-append "  * " alias "  " hurl "  (" status ")")
-                              (if is-up "success" "warning"))))
+                              (if is-up "magit-label-new" "diagnostic-warning"))))
           (mux--record-action! row 'connected alias)))
       connected)
     (for-each
@@ -183,7 +211,7 @@
               (mux--record-action! row 'saved h)))))
       saved)
     (when (and (null? connected) (null? saved))
-      (add-line "  (no remote hosts yet — press [a] to attach or paste a macros+pair:// URI)" "comment"))
+      (add-line "  No remote hosts yet. Press [a] to paste a macros+pair:// URI or host URL." "comment"))
 
     ;; Render into *mux*, clear stale inline images, and attach crisp PNG QR if active.
     (let ((text (string-join lines "\n")))
@@ -209,7 +237,7 @@
 
 (define-command (mux-start)
   (let* ((cfg (mux-config))
-         (tr (mux--get cfg "transport" "local-https")))
+         (tr (mux--get cfg "transport" "tailscale")))
     (mux-host-start tr)))
 
 (define-command (mux-stop)
@@ -217,7 +245,7 @@
 
 (define-command (mux-toggle-transport)
   (let* ((cfg (mux-config))
-         (cur (mux--get cfg "transport" "local-https"))
+         (cur (mux--get cfg "transport" "tailscale"))
          (next (if (equal? cur "tailscale") "local-https" "tailscale")))
     (mux-set-config "transport" next)
     (message (string-append "mux transport set to " next " (press [s] to start)"))))
@@ -349,12 +377,15 @@
             (list "shift-a" "Cycle policy" 'mux-cycle-policy)
             (list "shift-l" "Allowlist"    'mux-edit-allowlist)
             (list "shift-s" "Share buffer" 'mux-share-buffer)
-            (list "shift-h" "Hide buffer"  'mux-hide-buffer)))))
+            (list "shift-h" "Hide buffer"  'mux-hide-buffer)
+            (list "shift-k" "Kick client"  'mux-kick-at-point)))))
 
 ;; Disable gutter line numbers in *mux* (consistent with other special modes).
 (set-option "line-numbers:mux-mode" "false")
 
 ;; Keybindings in *mux*
+;; Note: `j`/`k` and `n` stay free for cursor motion (matching `*evil-collection-modes*`),
+;; while destructive client kick lives on `K` (`shift-k`).
 (define-key "mux-mode" "g"       'mux-refresh)
 (define-key "mux-mode" "q"       'kill-buffer)
 (define-key "mux-mode" "s"       'mux-start)
@@ -369,7 +400,7 @@
 (define-key "mux-mode" "shift-l" 'mux-edit-allowlist)
 (define-key "mux-mode" "shift-s" 'mux-share-buffer)
 (define-key "mux-mode" "shift-h" 'mux-hide-buffer)
-(define-key "mux-mode" "k"       'mux-kick-at-point)
+(define-key "mux-mode" "shift-k" 'mux-kick-at-point)
 (define-key "mux-mode" "d"       'mux-disconnect-at-point)
 (define-key "mux-mode" "shift-d" 'mux-forget-at-point)
 (define-key "mux-mode" "c"       'mux-dispatch)
@@ -377,3 +408,4 @@
 (define-key "mux-mode" "enter"   'mux-ret)
 (define-key "mux-mode" "n"       'next-line)
 (define-key "mux-mode" "j"       'next-line)
+(define-key "mux-mode" "k"       'previous-line)

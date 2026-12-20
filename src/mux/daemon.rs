@@ -689,6 +689,11 @@ pub fn run_serve(args: &[String]) -> i32 {
         }
     }
 
+    let shared_names: Vec<String> = {
+        let mut names: Vec<String> = core.docs.values().map(|d| d.name.clone()).collect();
+        names.sort();
+        names
+    };
     let hub = Arc::new(MuxHub::new());
     let backend: Arc<dyn MuxBackend> = Arc::new(HeadlessMuxBackend {
         core: Arc::new(Mutex::new(core)),
@@ -832,9 +837,15 @@ pub fn run_serve(args: &[String]) -> i32 {
     if transport_mode == TransportMode::LocalHttps
         && let Ok(pairing) = server.create_pairing(AccessLevel::Owner)
     {
+        println!("Host:        {hostname}");
+        println!("Buffers:     {}", shared_names.join(", "));
         println!("Endpoint:    https://{}", server.authority());
         println!("Pairing URI: {}", pairing.uri);
         println!("Pair Code:   {} (valid 5 min, single-use)", pairing.code);
+        println!(
+            "Connect:     macros --attach '{}'  (or M-x mux -> a)",
+            pairing.uri
+        );
     }
 
     // Block until Ctrl-C / SIGTERM cleanly stops the server.

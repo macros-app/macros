@@ -25,8 +25,31 @@
 (define *ibuffer-killed* '())
 
 (define (ibuffer-rows)
-  (map (lambda (n) (list n (list n (ibuffer-type n))))
-       (filter (lambda (n) (not (member n *ibuffer-killed*))) (buffer-names))))
+  (let* ((local-names (filter (lambda (n) (not (member n *ibuffer-killed*))) (buffer-names)))
+         (local-rows (map (lambda (n) (list n (list n (ibuffer-type n)))) local-names))
+         (remote-rows
+           (let loop ((rs (mux-remote-buffers)) (acc '()))
+             (if (null? rs)
+                 (reverse acc)
+                 (let* ((r (car rs))
+                        (alias (nth r 0))
+                        (full  (nth r 1)))
+                   (loop (cdr rs)
+                         (if (member full local-names)
+                             acc
+                             (cons (list full (list full (string-append "remote (" alias ")")))
+                                   acc))))))))
+    (append local-rows remote-rows)))
+
+(define (ibuffer-open id)
+  (if (member id (buffer-names))
+      (switch-to-buffer id)
+      (let loop ((rs (mux-remote-buffers)))
+        (cond
+          ((null? rs) (switch-to-buffer id))
+          ((equal? (nth (car rs) 1) id)
+           (mux-open-remote-buffer (nth (car rs) 0) (nth (car rs) 2)))
+          (else (loop (cdr rs)))))))
 
 ;; (Re)draw the *Ibuffer* list.
 (define (ibuffer-refresh)
@@ -34,7 +57,7 @@
     "*Ibuffer*" "ibuffer-mode"
     (list (list "Buffer" 56) (list "Type" #f))
     (ibuffer-rows)
-    (lambda (id) (switch-to-buffer id))))
+    ibuffer-open))
 
 ;; g : forget optimistic kills (the snapshot has caught up by now) and redraw.
 (define (ibuffer-revert)

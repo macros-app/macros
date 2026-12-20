@@ -455,7 +455,7 @@
 (define *evil-collection-modes*
   (list "magit-status" "magit-log-mode" "dired-mode" "dired-sidebar-mode"
         "ibuffer-mode" "grep-mode" "occur-mode" "compile-mode"
-        "diagnostics-mode" "help-mode" "diff-mode" "welcome-mode"
+        "diagnostics-mode" "help-mode" "diff-mode" "welcome-mode" "mux-mode"
         "org-roam-backlinks-mode" "org-roam-unlinked-mode"
         "org-roam-graph-mode" "org-agenda-mode" "org-columns-mode"))
 

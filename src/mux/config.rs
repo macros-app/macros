@@ -241,10 +241,31 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
     super::write_bytes_atomic_private(path, format!("{body}\n").as_bytes())
 }
 
+fn os_hostname() -> Option<String> {
+    if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME"))
+        && !h.trim().is_empty()
+    {
+        return Some(h);
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..end])
+                && !s.trim().is_empty()
+            {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn default_device_hostname() -> String {
-    let raw = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "host".to_string());
+    let raw = os_hostname().unwrap_or_else(|| "host".to_string());
     let clean: String = raw
         .split('.')
         .next()

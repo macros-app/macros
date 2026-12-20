@@ -186,7 +186,10 @@ pub fn mux_cache_dir() -> PathBuf {
 /// shared via `mux-share-buffer`).
 pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     "*authinfo*",
-    "*secrets*",
+    "*secret*",
+    "*token*",
+    "*credential*",
+    "mcp-token",
     "*gpg*",
     "*.gpg",
     ".env*",
