@@ -188,12 +188,24 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 webpki-roots = "1"
+ring = "0.17"
 # Buffer multiplexer (src/mux/): self-signed TLS certs for local/LAN HTTPS
 # (strictly `ring` — never aws-lc-rs), snapshot compression, and pure-Rust QR
 # code rasterization (paired with `image` PNG output) for `*mux*` pairing.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 qrcode = { version = "0.14", default-features = false }
 flate2 = "1"
+# Pure-Rust userspace Tailscale transport (src/mux/transport/tailnet/):
+# TS2021 Noise_IK + HTTP/2 control plane, WireGuard + DERP relay data plane,
+# smoltcp dual-stack userspace TCP/IP (:443), and RFC 8555 ACME DNS-01 (using
+# ring + rcgen already in the tree — zero Go/CGO, zero aws-lc-rs).
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
+crypto_secretbox = "0.1"
+salsa20 = "0.10"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+ruzstd = "0.9"
 # WebSocket protocol for the `ws-*` Scheme primitives. default-features off and
 # NO tls feature: we hand tungstenite an already-connected stream (our own
 # `Sock`, plain or ring-rustls), so it only frames the protocol — no second TLS

@@ -1,0 +1,883 @@
+//! Pure-Rust Tailscale data plane:
+//! - **DERP v2 relay client** (`DerpClient`, NaCl box handshake, frame codec).
+//! - **WireGuard peer engine** (`WgPeerTable` handling Type 1/2/4 over DERP/UDP).
+//! - **`smoltcp` userspace dual-stack IPv4 + IPv6 TCP listener on `:443`**
+//!   bridging accepted TCP sockets into `rustls::ServerConnection` + `WhoIs`
+//!   [`PeerIdentity`] -> [`MuxConn`].
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp::{
+    Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
+};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+
+use super::control::NetmapState;
+use super::noise::{
+    Keypair, WG_MSG_INITIATION, WG_MSG_RESPONSE, WG_MSG_TRANSPORT, WgHandshakeInitiator, WgSession,
+    nacl_box_seal, wg_finish_initiator, wg_initiate, wg_respond,
+};
+use crate::mux::client::parse_endpoint;
+use crate::mux::transport::local_https::client_tls_config;
+use crate::mux::transport::{MuxConn, MuxStream};
+
+/// Tailscale DERP v2 protocol constants.
+pub const DERP_MAGIC: &[u8; 8] = b"DERP\xF0\x9F\x94\x91";
+pub const DERP_FRAME_SERVER_KEY: u8 = 0x01;
+pub const DERP_FRAME_CLIENT_INFO: u8 = 0x02;
+pub const DERP_FRAME_SERVER_INFO: u8 = 0x03;
+pub const DERP_FRAME_SEND_PACKET: u8 = 0x04;
+pub const DERP_FRAME_RECV_PACKET: u8 = 0x05;
+pub const DERP_FRAME_KEEP_ALIVE: u8 = 0x06;
+pub const DERP_FRAME_NOTE_PREFERRED: u8 = 0x07;
+
+/// Userspace MTU safe across both IPv4 and IPv6 WireGuard + DERP paths.
+pub const TAILNET_MTU: usize = 1280;
+
+// ── DERP v2 Wire Framing & Client ───────────────────────────────────────────
+
+pub fn derp_write_frame<W: Write>(w: &mut W, frame_type: u8, payload: &[u8]) -> io::Result<()> {
+    let len = (payload.len() as u32).to_be_bytes();
+    w.write_all(&[frame_type, len[0], len[1], len[2], len[3]])?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+pub fn derp_read_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    r.read_exact(&mut hdr)?;
+    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if len > 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("DERP frame too large: {len}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok((hdr[0], buf))
+}
+
+pub enum DerpRawStream {
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl DerpRawStream {
+    pub fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Tls(s) => {
+                let _ = s.sock.set_read_timeout(dur);
+            }
+            Self::Plain(s) => {
+                let _ = s.set_read_timeout(dur);
+            }
+        }
+    }
+}
+
+impl Read for DerpRawStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(s) => s.read(buf),
+            Self::Plain(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for DerpRawStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(s) => s.write(buf),
+            Self::Plain(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tls(s) => s.flush(),
+            Self::Plain(s) => s.flush(),
+        }
+    }
+}
+
+/// Connected Tailscale DERP v2 relay client.
+pub struct DerpClient {
+    stream: DerpRawStream,
+}
+
+impl DerpClient {
+    /// Connect to a DERP relay URL (`https://derp1.tailscale.com` or `http://127.0.0.1:port`),
+    /// perform the HTTP `Upgrade: DERP` and NaCl `crypto_box` handshake.
+    pub fn connect(
+        derp_url: &str,
+        node_key: &Keypair,
+        pinned_fingerprint: Option<&str>,
+    ) -> Result<Self, String> {
+        let is_plain = derp_url.starts_with("http://");
+        let ep = parse_endpoint(derp_url)?;
+        let addr = (ep.host.as_str(), ep.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DERP resolve {}:{}: {e}", ep.host, ep.port))?
+            .next()
+            .ok_or_else(|| format!("DERP no addr for {}:{}", ep.host, ep.port))?;
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+            .map_err(|e| format!("DERP connect: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let mut stream = if is_plain {
+            DerpRawStream::Plain(tcp)
+        } else {
+            let tls_cfg = client_tls_config(pinned_fingerprint)?;
+            let sni = ServerName::try_from(ep.host.clone())
+                .or_else(|_| ServerName::try_from("localhost".to_string()))
+                .map_err(|e| format!("DERP SNI: {e}"))?;
+            let conn =
+                ClientConnection::new(tls_cfg, sni).map_err(|e| format!("DERP TLS init: {e}"))?;
+            let mut s = StreamOwned::new(conn, tcp);
+            while s.conn.is_handshaking() {
+                s.conn
+                    .complete_io(&mut s.sock)
+                    .map_err(|e| format!("DERP TLS handshake: {e}"))?;
+            }
+            DerpRawStream::Tls(Box::new(s))
+        };
+
+        let host_hdr = if ep.port == 443 || (is_plain && ep.port == 80) {
+            ep.host.clone()
+        } else {
+            format!("{}:{}", ep.host, ep.port)
+        };
+        let req = format!(
+            "GET {}/derp HTTP/1.1\r\n\
+             Host: {host_hdr}\r\n\
+             Upgrade: DERP\r\n\
+             Connection: Upgrade\r\n\r\n",
+            ep.base_path
+        );
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("DERP upgrade write: {e}"))?;
+
+        // Read HTTP 101 Switching Protocols exact header block.
+        let mut head = Vec::with_capacity(256);
+        let mut b = [0u8; 1];
+        while head.len() < 8192 {
+            stream
+                .read_exact(&mut b)
+                .map_err(|e| format!("DERP upgrade read: {e}"))?;
+            head.push(b[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        if !head_str.starts_with("HTTP/1.1 101") {
+            return Err(format!(
+                "DERP upgrade rejected: {}",
+                head_str.lines().next().unwrap_or("")
+            ));
+        }
+
+        // 1. Read SERVER_KEY frame (`DERP🔑` + 32-byte server pubkey).
+        let (ftype, sk_payload) =
+            derp_read_frame(&mut stream).map_err(|e| format!("DERP read SERVER_KEY: {e}"))?;
+        if ftype != DERP_FRAME_SERVER_KEY || sk_payload.len() < 40 || &sk_payload[..8] != DERP_MAGIC
+        {
+            return Err("DERP invalid SERVER_KEY frame".into());
+        }
+        let mut server_pub = [0u8; 32];
+        server_pub.copy_from_slice(&sk_payload[8..40]);
+
+        // 2. Send CLIENT_INFO (`our_pub || nacl_box({"version":2})`).
+        let info_json = br#"{"version":2}"#;
+        let boxed = nacl_box_seal(&node_key.secret, &server_pub, info_json)?;
+        let mut client_info = Vec::with_capacity(32 + boxed.len());
+        client_info.extend_from_slice(&node_key.public);
+        client_info.extend_from_slice(&boxed);
+        derp_write_frame(&mut stream, DERP_FRAME_CLIENT_INFO, &client_info)
+            .map_err(|e| format!("DERP write CLIENT_INFO: {e}"))?;
+
+        // 3. Read SERVER_INFO frame.
+        let (ftype, _) =
+            derp_read_frame(&mut stream).map_err(|e| format!("DERP read SERVER_INFO: {e}"))?;
+        if ftype != DERP_FRAME_SERVER_INFO {
+            return Err(format!("DERP expected SERVER_INFO (3), got {ftype}"));
+        }
+
+        // 4. Mark as preferred relay.
+        let _ = derp_write_frame(&mut stream, DERP_FRAME_NOTE_PREFERRED, &[1]);
+        stream.set_read_timeout(Some(Duration::from_millis(5)));
+        Ok(Self { stream })
+    }
+
+    /// Send an encrypted WireGuard packet to peer `dst_pub` through DERP.
+    pub fn send_packet(&mut self, dst_pub: &[u8; 32], wg_packet: &[u8]) -> io::Result<()> {
+        let mut payload = Vec::with_capacity(32 + wg_packet.len());
+        payload.extend_from_slice(dst_pub);
+        payload.extend_from_slice(wg_packet);
+        derp_write_frame(&mut self.stream, DERP_FRAME_SEND_PACKET, &payload)
+    }
+
+    /// Send a DERP keepalive frame.
+    pub fn send_keepalive(&mut self) -> io::Result<()> {
+        derp_write_frame(&mut self.stream, DERP_FRAME_KEEP_ALIVE, &[])
+    }
+
+    /// Non-blocking / timed poll for one incoming `(src_peer_pub, wg_packet)` frame.
+    pub fn poll_packet(&mut self) -> io::Result<Option<([u8; 32], Vec<u8>)>> {
+        match derp_read_frame(&mut self.stream) {
+            Ok((DERP_FRAME_RECV_PACKET, payload)) if payload.len() >= 32 => {
+                let mut src = [0u8; 32];
+                src.copy_from_slice(&payload[..32]);
+                Ok(Some((src, payload[32..].to_vec())))
+            }
+            Ok((DERP_FRAME_KEEP_ALIVE, _)) => Ok(None),
+            Ok(_) => Ok(None),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// ── WireGuard Peer Table ────────────────────────────────────────────────────
+
+/// Manages active WireGuard handshakes & sessions for all Tailnet peers.
+pub struct WgPeerTable {
+    local_key: Keypair,
+    next_index: u32,
+    sessions_by_peer: HashMap<[u8; 32], WgSession>,
+    pending_inits: HashMap<[u8; 32], WgHandshakeInitiator>,
+}
+
+/// Result of processing one incoming WireGuard packet: an optional handshake
+/// response to transmit back and/or an optional decrypted IP packet.
+pub struct WgPacketOutcome {
+    pub response: Option<Vec<u8>>,
+    pub decrypted_ip: Option<Vec<u8>>,
+}
+
+impl WgPeerTable {
+    pub fn new(local_key: Keypair) -> Self {
+        Self {
+            local_key,
+            next_index: 100,
+            sessions_by_peer: HashMap::new(),
+            pending_inits: HashMap::new(),
+        }
+    }
+
+    fn alloc_index(&mut self) -> u32 {
+        let id = self.next_index;
+        self.next_index = self.next_index.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Initiate a WireGuard handshake toward `peer_pub`, returning the 148-byte Type 1 packet.
+    pub fn initiate(&mut self, peer_pub: [u8; 32]) -> Result<Vec<u8>, String> {
+        let idx = self.alloc_index();
+        let (state, pkt) = wg_initiate(self.local_key.clone(), peer_pub, idx)?;
+        self.pending_inits.insert(peer_pub, state);
+        Ok(pkt)
+    }
+
+    /// Process an incoming WireGuard packet from `src_peer`, returning either
+    /// an optional handshake response packet to send back, or a decrypted IP packet!
+    pub fn on_wg_packet(
+        &mut self,
+        src_peer: [u8; 32],
+        pkt: &[u8],
+    ) -> Result<WgPacketOutcome, String> {
+        if pkt.is_empty() {
+            return Ok(WgPacketOutcome {
+                response: None,
+                decrypted_ip: None,
+            });
+        }
+        match pkt[0] {
+            WG_MSG_INITIATION => {
+                let idx = self.alloc_index();
+                let (peer_pub, session, resp) = wg_respond(&self.local_key, idx, pkt)?;
+                self.sessions_by_peer.insert(peer_pub, session);
+                Ok(WgPacketOutcome {
+                    response: Some(resp),
+                    decrypted_ip: None,
+                })
+            }
+            WG_MSG_RESPONSE => {
+                let Some(init) = self.pending_inits.remove(&src_peer) else {
+                    return Err("unexpected WireGuard response without pending init".into());
+                };
+                let session = wg_finish_initiator(init, pkt)?;
+                self.sessions_by_peer.insert(src_peer, session);
+                Ok(WgPacketOutcome {
+                    response: None,
+                    decrypted_ip: None,
+                })
+            }
+            WG_MSG_TRANSPORT => {
+                let Some(session) = self.sessions_by_peer.get_mut(&src_peer) else {
+                    return Err("WireGuard transport packet for unknown session".into());
+                };
+                let ip = session.decapsulate(pkt)?;
+                Ok(WgPacketOutcome {
+                    response: None,
+                    decrypted_ip: Some(ip),
+                })
+            }
+            other => Err(format!("unsupported WireGuard packet type {other}")),
+        }
+    }
+
+    /// Encrypt an outbound IP packet for `dst_peer` (returns `None` if no session yet).
+    pub fn encapsulate(&mut self, dst_peer: &[u8; 32], ip_pkt: &[u8]) -> Option<Vec<u8>> {
+        self.sessions_by_peer
+            .get_mut(dst_peer)
+            .and_then(|s| s.encapsulate(ip_pkt).ok())
+    }
+}
+
+// ── smoltcp Virtual IP Device + ChannelStream (MuxStream) ───────────────────
+
+/// In-memory IP packet queue implementing `smoltcp::phy::Device` (`Medium::Ip`).
+pub struct VirtualIpDevice {
+    rx_queue: VecDeque<Vec<u8>>,
+    tx_queue: VecDeque<Vec<u8>>,
+}
+
+impl VirtualIpDevice {
+    pub fn new() -> Self {
+        Self {
+            rx_queue: VecDeque::new(),
+            tx_queue: VecDeque::new(),
+        }
+    }
+
+    pub fn push_rx(&mut self, pkt: Vec<u8>) {
+        self.rx_queue.push_back(pkt);
+    }
+
+    pub fn pop_tx(&mut self) -> Option<Vec<u8>> {
+        self.tx_queue.pop_front()
+    }
+}
+
+pub struct VirtualRxToken(Vec<u8>);
+
+impl RxToken for VirtualRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+pub struct VirtualTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl<'a> TxToken for VirtualTxToken<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let r = f(&mut buf);
+        self.0.push_back(buf);
+        r
+    }
+}
+
+impl Device for VirtualIpDevice {
+    type RxToken<'a> = VirtualRxToken;
+    type TxToken<'a> = VirtualTxToken<'a>;
+
+    fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let pkt = self.rx_queue.pop_front()?;
+        Some((VirtualRxToken(pkt), VirtualTxToken(&mut self.tx_queue)))
+    }
+
+    fn transmit(&mut self, _ts: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(VirtualTxToken(&mut self.tx_queue))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = TAILNET_MTU;
+        caps
+    }
+}
+
+/// Shared bidirectional byte pipe bridging one `smoltcp` TCP socket to a blocking
+/// `rustls::ServerConnection` thread inside `MuxServer`.
+#[derive(Default)]
+struct PipeInner {
+    rx: VecDeque<u8>,
+    tx: VecDeque<u8>,
+    closed_rx: bool,
+    closed_tx: bool,
+    read_timeout: Option<Duration>,
+    nonblocking: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct ChannelPipe {
+    inner: Arc<(Mutex<PipeInner>, Condvar)>,
+}
+
+impl ChannelPipe {
+    /// Push bytes received from the `smoltcp` TCP socket into the reader buffer.
+    pub fn push_from_net(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        g.rx.extend(data);
+        cv.notify_all();
+    }
+
+    /// Drain bytes written by the TLS/HTTP handler to transmit over `smoltcp`.
+    pub fn drain_to_net(&self, max: usize) -> Vec<u8> {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        let n = g.tx.len().min(max);
+        g.tx.drain(..n).collect()
+    }
+
+    pub fn mark_net_closed(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        g.closed_rx = true;
+        cv.notify_all();
+    }
+
+    pub fn is_app_closed(&self) -> bool {
+        self.inner.0.lock().unwrap().closed_tx
+    }
+}
+
+impl Read for ChannelPipe {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        let deadline = g.read_timeout.map(|d| Instant::now() + d);
+        while g.rx.is_empty() && !g.closed_rx {
+            if g.nonblocking {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "tailnet pipe would block",
+                ));
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tailnet read timeout",
+                    ));
+                }
+                let (ng, res) = cv.wait_timeout(g, dl - now).unwrap();
+                g = ng;
+                if res.timed_out() && g.rx.is_empty() && !g.closed_rx {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tailnet read timeout",
+                    ));
+                }
+            } else {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        if g.rx.is_empty() {
+            return Ok(0);
+        }
+        let n = g.rx.len().min(out.len());
+        for slot in &mut out[..n] {
+            *slot = g.rx.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+impl Write for ChannelPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        if g.closed_tx {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tailnet stream closed",
+            ));
+        }
+        g.tx.extend(buf);
+        cv.notify_all();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// TLS-wrapped userspace TCP stream implementing [`MuxStream`].
+pub struct TailnetTlsStream {
+    inner: StreamOwned<ServerConnection, ChannelPipe>,
+}
+
+impl TailnetTlsStream {
+    pub fn new(tls_cfg: Arc<ServerConfig>, pipe: ChannelPipe) -> Result<Self, String> {
+        let conn = ServerConnection::new(tls_cfg)
+            .map_err(|e| format!("tailnet TLS ServerConnection init: {e}"))?;
+        Ok(Self {
+            inner: StreamOwned::new(conn, pipe),
+        })
+    }
+}
+
+impl Read for TailnetTlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Write for TailnetTlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl MuxStream for TailnetTlsStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        let (lock, cv) = &*self.inner.sock.inner;
+        lock.lock().unwrap().read_timeout = dur;
+        cv.notify_all();
+        Ok(())
+    }
+
+    fn set_write_timeout(&self, _dur: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        let (lock, cv) = &*self.inner.sock.inner;
+        lock.lock().unwrap().nonblocking = nonblocking;
+        cv.notify_all();
+        Ok(())
+    }
+}
+
+// ── Userspace smoltcp :443 Listener Engine ──────────────────────────────────
+
+struct ActiveTcpConn {
+    handle: SocketHandle,
+    pipe: ChannelPipe,
+}
+
+/// Drives a dual-stack IPv4 + IPv6 `smoltcp` TCP listener on `listen_port` (443),
+/// accepting inbound connections, wrapping them in `rustls` + `WhoIs`, and
+/// forwarding encrypted IP packets through [`WgPeerTable`] over [`DerpClient`].
+pub struct TailnetDataPlane {
+    device: VirtualIpDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    listen_port: u16,
+    listeners: Vec<SocketHandle>,
+    active: Vec<ActiveTcpConn>,
+    peers: WgPeerTable,
+    netmap: Arc<RwLock<NetmapState>>,
+    tls_cfg: Arc<ServerConfig>,
+    accept_tx: std::sync::mpsc::Sender<MuxConn>,
+    start_instant: Instant,
+}
+
+impl TailnetDataPlane {
+    pub fn new(
+        local_key: Keypair,
+        local_v4: Ipv4Addr,
+        local_v6: Option<Ipv6Addr>,
+        listen_port: u16,
+        netmap: Arc<RwLock<NetmapState>>,
+        tls_cfg: Arc<ServerConfig>,
+        accept_tx: std::sync::mpsc::Sender<MuxConn>,
+    ) -> Self {
+        let mut device = VirtualIpDevice::new();
+        let cfg = IfaceConfig::new(HardwareAddress::Ip);
+        let start_instant = Instant::now();
+        let mut iface = Interface::new(cfg, &mut device, SmolInstant::from_millis(0));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(local_v4), 10));
+            if let Some(v6) = local_v6 {
+                let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 48));
+            }
+        });
+        let _ = iface.routes_mut().add_default_ipv4_route(local_v4);
+        if let Some(v6) = local_v6 {
+            let _ = iface.routes_mut().add_default_ipv6_route(v6);
+        }
+
+        let mut sockets = SocketSet::new(vec![]);
+        let mut listeners = Vec::new();
+        for _ in 0..4 {
+            listeners.push(spawn_listener_socket(&mut sockets, listen_port));
+        }
+
+        Self {
+            device,
+            iface,
+            sockets,
+            listen_port,
+            listeners,
+            active: Vec::new(),
+            peers: WgPeerTable::new(local_key),
+            netmap,
+            tls_cfg,
+            accept_tx,
+            start_instant,
+        }
+    }
+
+    fn smol_now(&self) -> SmolInstant {
+        SmolInstant::from_millis(self.start_instant.elapsed().as_millis() as i64)
+    }
+
+    /// Feed one inbound WireGuard packet from `src_peer`, returning any immediate
+    /// WireGuard handshake response packet to send back to `src_peer`.
+    pub fn ingest_wg_packet(&mut self, src_peer: [u8; 32], wg_pkt: &[u8]) -> Option<Vec<u8>> {
+        match self.peers.on_wg_packet(src_peer, wg_pkt) {
+            Ok(outcome) => {
+                if let Some(ip_pkt) = outcome.decrypted_ip {
+                    self.device.push_rx(ip_pkt);
+                }
+                outcome.response
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Poll `smoltcp`, accept new TCP `:443` connections, bridge bytes to/from
+    /// active `ChannelPipe`s, and return outbound `(dst_peer_pub, wg_packet)`s.
+    pub fn poll(&mut self) -> Vec<([u8; 32], Vec<u8>)> {
+        let now = self.smol_now();
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+
+        // 1. Check listener sockets for newly established TCP connections.
+        let mut newly_accepted = Vec::new();
+        for slot in &mut self.listeners {
+            let handle = *slot;
+            let sock = self.sockets.get_mut::<TcpSocket>(handle);
+            if sock.state() != TcpState::Listen && sock.remote_endpoint().is_some() {
+                let remote_ep = sock.remote_endpoint().unwrap();
+                let remote_ip = smol_to_std_ip(remote_ep.addr);
+                let pipe = ChannelPipe::default();
+                let peer_identity = self
+                    .netmap
+                    .read()
+                    .unwrap()
+                    .whois_by_ip(remote_ip, remote_ep.port);
+                if let Ok(tls_stream) = TailnetTlsStream::new(self.tls_cfg.clone(), pipe.clone()) {
+                    let _ = self.accept_tx.send(MuxConn {
+                        stream: Box::new(tls_stream),
+                        peer: peer_identity,
+                    });
+                    newly_accepted.push(ActiveTcpConn { handle, pipe });
+                }
+                // Replace listener slot with a fresh listening socket.
+                *slot = spawn_listener_socket(&mut self.sockets, self.listen_port);
+            }
+        }
+        self.active.extend(newly_accepted);
+
+        // 2. Pump bytes between active smoltcp sockets and their ChannelPipes.
+        let mut to_remove = Vec::new();
+        for (idx, conn) in self.active.iter().enumerate() {
+            let sock = self.sockets.get_mut::<TcpSocket>(conn.handle);
+            if sock.can_recv() {
+                let _ = sock.recv(|data| {
+                    conn.pipe.push_from_net(data);
+                    (data.len(), ())
+                });
+            }
+            if sock.can_send() {
+                let avail = sock.send_capacity().saturating_sub(sock.send_queue());
+                if avail > 0 {
+                    let out = conn.pipe.drain_to_net(avail);
+                    if !out.is_empty() {
+                        let sent = sock.send_slice(&out).unwrap_or(0);
+                        if sent < out.len() {
+                            // Push unsent tail back to the front of tx queue.
+                            let (lock, _) = &*conn.pipe.inner;
+                            let mut g = lock.lock().unwrap();
+                            for &b in out[sent..].iter().rev() {
+                                g.tx.push_front(b);
+                            }
+                        }
+                    }
+                }
+            }
+            if conn.pipe.is_app_closed() && sock.is_open() {
+                sock.close();
+            }
+            if !sock.is_active() || sock.state() == TcpState::Closed {
+                conn.pipe.mark_net_closed();
+                to_remove.push(idx);
+            }
+        }
+        for idx in to_remove.into_iter().rev() {
+            let removed = self.active.swap_remove(idx);
+            self.sockets.remove(removed.handle);
+        }
+
+        // 3. Re-poll smoltcp to flush newly written TCP segments into `device.tx_queue`.
+        let now2 = self.smol_now();
+        self.iface.poll(now2, &mut self.device, &mut self.sockets);
+
+        // 4. Encapsulate every outbound IP packet into WireGuard for its destination peer.
+        let mut outbound = Vec::new();
+        while let Some(ip_pkt) = self.device.pop_tx() {
+            if let Some(dst_ip) = extract_dst_ip(&ip_pkt) {
+                let peer_key_opt = {
+                    let nm = self.netmap.read().unwrap();
+                    nm.peer_by_ip
+                        .get(&dst_ip)
+                        .and_then(|id| nm.peers.get(id))
+                        .map(|p| p.key)
+                };
+                if let Some(peer_key) = peer_key_opt
+                    && let Some(wg_pkt) = self.peers.encapsulate(&peer_key, &ip_pkt)
+                {
+                    outbound.push((peer_key, wg_pkt));
+                }
+            }
+        }
+        outbound
+    }
+
+    /// Run the data-plane event loop over a connected [`DerpClient`] until `stop` is set.
+    pub fn run_with_derp(&mut self, mut derp: DerpClient, stop: Arc<AtomicBool>) {
+        let mut last_keepalive = Instant::now();
+        while !stop.load(Ordering::SeqCst) {
+            // Drain inbound DERP packets.
+            for _ in 0..32 {
+                match derp.poll_packet() {
+                    Ok(Some((src_pub, wg_pkt))) => {
+                        if let Some(resp) = self.ingest_wg_packet(src_pub, &wg_pkt) {
+                            let _ = derp.send_packet(&src_pub, &resp);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+
+            // Pump smoltcp + send outbound WireGuard packets via DERP.
+            for (dst_pub, wg_pkt) in self.poll() {
+                if derp.send_packet(&dst_pub, &wg_pkt).is_err() {
+                    return;
+                }
+            }
+
+            if last_keepalive.elapsed() >= Duration::from_secs(30) {
+                let _ = derp.send_keepalive();
+                last_keepalive = Instant::now();
+            }
+        }
+    }
+}
+
+fn spawn_listener_socket(sockets: &mut SocketSet<'static>, port: u16) -> SocketHandle {
+    let rx = TcpSocketBuffer::new(vec![0u8; 64 * 1024]);
+    let tx = TcpSocketBuffer::new(vec![0u8; 64 * 1024]);
+    let mut sock = TcpSocket::new(rx, tx);
+    let _ = sock.listen(port);
+    sockets.add(sock)
+}
+
+fn smol_to_std_ip(addr: IpAddress) -> IpAddr {
+    match addr {
+        IpAddress::Ipv4(v4) => IpAddr::V4(v4),
+        IpAddress::Ipv6(v6) => IpAddr::V6(v6),
+    }
+}
+
+pub fn extract_dst_ip(ip_pkt: &[u8]) -> Option<IpAddr> {
+    if ip_pkt.is_empty() {
+        return None;
+    }
+    match ip_pkt[0] >> 4 {
+        4 if ip_pkt.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19],
+        ))),
+        6 if ip_pkt.len() >= 40 => {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&ip_pkt[24..40]);
+            Some(IpAddr::V6(Ipv6Addr::from(b)))
+        }
+        _ => None,
+    }
+}
+
+/// Helper for tests/clients: construct a `smoltcp` client-side IP stack that
+/// opens a TCP connection to `dst_ip:dst_port` over a `WgSession` + `DerpClient`!
+pub struct TailnetTestClientStack {
+    pub device: VirtualIpDevice,
+    pub iface: Interface,
+    pub sockets: SocketSet<'static>,
+    pub tcp_handle: SocketHandle,
+    start: Instant,
+}
+
+impl TailnetTestClientStack {
+    pub fn new(local_v4: Ipv4Addr, dst_v4: Ipv4Addr, dst_port: u16) -> Self {
+        let mut device = VirtualIpDevice::new();
+        let cfg = IfaceConfig::new(HardwareAddress::Ip);
+        let mut iface = Interface::new(cfg, &mut device, SmolInstant::from_millis(0));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(local_v4), 10));
+        });
+        let _ = iface.routes_mut().add_default_ipv4_route(local_v4);
+
+        let mut sockets = SocketSet::new(vec![]);
+        let rx = TcpSocketBuffer::new(vec![0u8; 64 * 1024]);
+        let tx = TcpSocketBuffer::new(vec![0u8; 64 * 1024]);
+        let mut sock = TcpSocket::new(rx, tx);
+        let cx = iface.context();
+        let _ = sock.connect(
+            cx,
+            IpEndpoint::new(IpAddress::Ipv4(dst_v4), dst_port),
+            49152,
+        );
+        let tcp_handle = sockets.add(sock);
+        Self {
+            device,
+            iface,
+            sockets,
+            tcp_handle,
+            start: Instant::now(),
+        }
+    }
+
+    pub fn poll(&mut self) {
+        let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+    }
+}

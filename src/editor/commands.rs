@@ -1698,36 +1698,101 @@ impl Editor {
                     },
                 };
 
-                // Phase 4 wires the pure-Rust Tailscale device transport here; for
-                // LocalHttps (and temporary fallback until Phase 4) bind LocalHttpsTransport.
-                let bind_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-                let token_for_local = match &auth_policy {
-                    AuthPolicy::Token { .. } => auth_policy,
-                    _ => AuthPolicy::Token {
-                        token: random_hex(24).unwrap_or_else(|_| "macros-token".into()),
-                        level: AccessLevel::Owner,
-                    },
-                };
-                match LocalHttpsTransport::bind(bind_ip, port, None) {
-                    Ok(tr) => {
-                        let url = format!("https://127.0.0.1:{}", tr.local_addr().port());
-                        let note = if mode == TransportMode::Tailnet {
-                            format!(
-                                "mux: local HTTPS active at {url} (Tailscale device transport lands in Phase 4)"
-                            )
-                        } else {
-                            format!("mux: hosting on {url}")
-                        };
-                        self.start_mux_host(
-                            std::sync::Arc::new(tr),
-                            token_for_local,
-                            host_name,
-                            cx,
-                        );
-                        self.echo(note, cx);
+                if mode == TransportMode::Tailnet {
+                    let control_url = if !settings.mux_control_url().trim().is_empty() {
+                        settings.mux_control_url().to_string()
+                    } else {
+                        cfg.control_url.clone()
+                    };
+                    let ephemeral = settings.mux_ephemeral() || cfg.ephemeral;
+                    let auth_key = std::env::var("MACROS_TAILSCALE_AUTHKEY")
+                        .or_else(|_| std::env::var("TS_AUTHKEY"))
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+
+                    // Shared slot filled once `start_mux_host` starts the server so
+                    // `on_owner` immediately updates `MuxServer`'s AuthPolicy with
+                    // the device creator's Tailscale user ID & tagged-device status!
+                    let policy_template = auth_policy.clone();
+                    let auth_slot: std::sync::Arc<
+                        std::sync::Mutex<Option<std::sync::Arc<std::sync::Mutex<AuthPolicy>>>>,
+                    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let auth_slot_cb = auth_slot.clone();
+
+                    let ts_cfg = crate::mux::transport::tailnet::TailnetConfig {
+                        hostname: host_name.clone(),
+                        control_url,
+                        auth_key,
+                        ephemeral,
+                        state_dir: state_dir.clone(),
+                        open_browser_on_auth: true,
+                        on_owner: Some(std::sync::Arc::new(move |uid, login, is_tagged| {
+                            if let Some(auth_lock) = auth_slot_cb.lock().unwrap().as_ref() {
+                                let updated = match &policy_template {
+                                    AuthPolicy::OwnerOnly { bearer_token, .. } => {
+                                        AuthPolicy::OwnerOnly {
+                                            owner_user_id: uid,
+                                            owner_login: login,
+                                            host_is_tagged: is_tagged,
+                                            bearer_token: bearer_token.clone(),
+                                        }
+                                    }
+                                    AuthPolicy::TailnetAllowlist {
+                                        entries,
+                                        bearer_token,
+                                        ..
+                                    } => AuthPolicy::TailnetAllowlist {
+                                        owner_user_id: uid,
+                                        host_is_tagged: is_tagged,
+                                        entries: entries.clone(),
+                                        bearer_token: bearer_token.clone(),
+                                    },
+                                    AuthPolicy::Token { token, level } => AuthPolicy::Token {
+                                        token: token.clone(),
+                                        level: *level,
+                                    },
+                                };
+                                *auth_lock.lock().unwrap() = updated;
+                            }
+                        })),
+                        ..Default::default()
+                    };
+                    let tr = std::sync::Arc::new(
+                        crate::mux::transport::tailnet::TailnetTransport::start(ts_cfg),
+                    );
+                    self.start_mux_host(tr, auth_policy, host_name.clone(), cx);
+                    if let Some(host) = &self.mux_host {
+                        *auth_slot.lock().unwrap() = Some(host.server.auth_handle());
                     }
-                    Err(e) => {
-                        self.echo(format!("mux: failed to start host: {e}"), cx);
+                    self.echo(
+                        format!(
+                            "mux: starting Tailscale device '{host_name}' (browser approval will open automatically)"
+                        ),
+                        cx,
+                    );
+                } else {
+                    let bind_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                    let token_for_local = match &auth_policy {
+                        AuthPolicy::Token { .. } => auth_policy,
+                        _ => AuthPolicy::Token {
+                            token: random_hex(24).unwrap_or_else(|_| "macros-token".into()),
+                            level: AccessLevel::Owner,
+                        },
+                    };
+                    match LocalHttpsTransport::bind(bind_ip, port, None) {
+                        Ok(tr) => {
+                            let url = format!("https://127.0.0.1:{}", tr.local_addr().port());
+                            self.start_mux_host(
+                                std::sync::Arc::new(tr),
+                                token_for_local,
+                                host_name,
+                                cx,
+                            );
+                            self.echo(format!("mux: hosting on {url}"), cx);
+                        }
+                        Err(e) => {
+                            self.echo(format!("mux: failed to start host: {e}"), cx);
+                        }
                     }
                 }
             }

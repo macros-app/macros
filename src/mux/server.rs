@@ -547,6 +547,10 @@ impl MuxServer {
         *self.auth.lock().unwrap() = policy;
     }
 
+    pub fn auth_handle(&self) -> Arc<Mutex<AuthPolicy>> {
+        self.auth.clone()
+    }
+
     /// Generate a new 5-minute single-use pairing code + URI.
     pub fn create_pairing(&self, level: AccessLevel) -> Result<ActivePairing, String> {
         let granted_token = match &*self.auth.lock().unwrap() {

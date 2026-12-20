@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{AccessLevel, PeerPermissions, constant_time_eq};
 
 pub mod local_https;
+pub mod tailnet;
 
 /// Combined `Read + Write + Send` stream yielded by [`MuxTransport::accept`],
 /// already TLS-terminated.
