@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/byte-ot", "crates/tailnet"]
+members = [".", "crates/byte-ot", "crates/mux-protocol", "crates/tailnet"]
 
 [package]
 name = "macros"
@@ -189,10 +189,12 @@ hashbrown = { version = "0.17", default-features = false }
 # CryptoProvider ambiguous and rustls panics at handshake.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8"
-# Buffer multiplexer (src/mux/): standalone workspace crates for 1D UTF-8 OT
-# and pure-Rust userspace Tailscale transport, plus local/LAN self-signed TLS
-# certs (strictly `ring`), snapshot compression, and QR code rasterization.
+# Buffer multiplexer (src/mux/): standalone workspace crates for 1D UTF-8 OT,
+# versioned wire protocol + pairing URIs, and pure-Rust userspace Tailscale
+# transport, plus local/LAN self-signed TLS certs (strictly `ring`), snapshot
+# compression, and QR code rasterization.
 byte-ot = { version = "0.1", path = "crates/byte-ot" }
+mux-protocol = { version = "0.1", path = "crates/mux-protocol" }
 tailnet = { version = "0.1", path = "crates/tailnet" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 qrcode = { version = "0.14", default-features = false }

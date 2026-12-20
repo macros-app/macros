@@ -1,0 +1,1062 @@
+//! Versioned HTTPS + WebSocket wire protocol for the Macros Buffer Multiplexer.
+//!
+//! Standalone, runtime- and GUI-independent protocol crate suitable for native
+//! Rust hosts/clients, CLI tools, WebAssembly, or FFI/UniFFI mobile clients
+//! (e.g. iOS Swift via XCFramework or JSON Schema / golden-fixture lockstep).
+//!
+//! All control messages, snapshots, and structured deltas travel as JSON text
+//! frames tagged by `type` and `buf_id`. Bulk binary paths (PTY input bytes,
+//! paged Hex bytes, and deflate-compressed large JSON snapshots) travel as
+//! binary WebSocket frames prefixed with a 9-byte header:
+//! `[tag: u8][buf_id: u64 big-endian][payload...]`.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use serde::{Deserialize, Serialize};
+
+pub mod pair;
+
+pub use byte_ot::{ByteEdit, ClientId, HOST_CLIENT_ID};
+pub use pair::{PairUri, format_pair_uri, parse_pair_uri};
+
+/// Current wire protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Minimum wire protocol version accepted by this build.
+pub const PROTOCOL_MIN_VERSION: u32 = 1;
+
+/// Maximum single text/hex edit payload accepted from a client (16 MiB).
+pub const MAX_EDIT_BYTES: usize = 16 << 20;
+
+/// Binary frame tag: client -> host raw PTY input bytes for `buf_id`.
+pub const BIN_TAG_TERM_INPUT: u8 = 0x01;
+/// Binary frame tag: host <-> client raw Hex page or delta bytes for `buf_id`.
+pub const BIN_TAG_HEX_BYTES: u8 = 0x02;
+/// Binary frame tag: deflate-compressed UTF-8 JSON (`ClientMsg` or `ServerMsg`).
+pub const BIN_TAG_DEFLATE_JSON: u8 = 0x03;
+
+/// Size of the binary frame prefix (`tag` + big-endian `buf_id`).
+pub const BIN_HEADER_LEN: usize = 9;
+
+/// Payload threshold above which [`encode_server_frame`] may compress JSON with deflate.
+pub const COMPRESS_THRESHOLD_BYTES: usize = 32 * 1024;
+
+/// Stable monotonic identifier for a buffer within a single host session.
+/// Never reused even if a buffer is renamed or killed.
+pub type BufferId = u64;
+
+/// The five first-class buffer kinds supported by the multiplexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BufferKind {
+    Text,
+    Special,
+    Terminal,
+    Grid,
+    Hex,
+}
+
+impl BufferKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Special => "special",
+            Self::Terminal => "term",
+            Self::Grid => "grid",
+            Self::Hex => "hex",
+        }
+    }
+}
+
+/// Access level granted to an authenticated peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessLevel {
+    ReadOnly,
+    ReadWrite,
+    Owner,
+}
+
+/// Capabilities granted to an authenticated peer on `Welcome`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPermissions {
+    pub level: AccessLevel,
+    pub can_edit: bool,
+    pub can_save: bool,
+    pub can_eval_commands: bool,
+    pub can_open_files: bool,
+}
+
+impl PeerPermissions {
+    pub fn for_level(level: AccessLevel) -> Self {
+        match level {
+            AccessLevel::ReadOnly => Self {
+                level,
+                can_edit: false,
+                can_save: false,
+                can_eval_commands: false,
+                can_open_files: false,
+            },
+            AccessLevel::ReadWrite => Self {
+                level,
+                can_edit: true,
+                can_save: true,
+                can_eval_commands: false,
+                can_open_files: true,
+            },
+            AccessLevel::Owner => Self {
+                level,
+                can_edit: true,
+                can_save: true,
+                can_eval_commands: true,
+                can_open_files: true,
+            },
+        }
+    }
+}
+
+/// Resize policy for multiplexed terminal buffers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalResizePolicy {
+    /// Rex-style: the most recently focused/typing client sets the PTY size.
+    #[default]
+    Active,
+    /// tmux-style: minimum cols x minimum rows across all attached clients.
+    Smallest,
+    /// Host GUI controls PTY dimensions; remote clients scroll/clip.
+    Host,
+}
+
+impl TerminalResizePolicy {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "smallest" => Self::Smallest,
+            "host" => Self::Host,
+            _ => Self::Active,
+        }
+    }
+}
+
+/// Summary metadata for one buffer exposed by a host session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferSummary {
+    pub buf_id: BufferId,
+    /// Host-side buffer name (unprefixed, e.g. `main.rs`, `*magit*`, `*terminal*`).
+    pub name: String,
+    pub kind: BufferKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub major_mode: String,
+    pub modified: bool,
+    pub read_only: bool,
+    pub rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_mode: Option<String>,
+    /// Approximate size (bytes for text/hex, row count for grid, scrollback lines for term).
+    pub size_hint: usize,
+}
+
+/// Host session summary returned by `GET /v1/session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub protocol: u32,
+    pub session_id: String,
+    pub host: String,
+    pub macros_version: String,
+    pub cwd: String,
+    pub capabilities: Vec<String>,
+    pub buffer_count: usize,
+    pub client_count: usize,
+    pub peer_user: Option<String>,
+    pub peer_node: Option<String>,
+    pub permissions: PeerPermissions,
+}
+
+/// Text buffer metadata transmitted on attach/resync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMeta {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub major_mode: String,
+    #[serde(default)]
+    pub minor_modes: Vec<String>,
+    pub modified: bool,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrow: Option<(usize, usize)>,
+    /// Display-relevant buffer-local vars (`org-active`, `tab-width`, etc.).
+    #[serde(default)]
+    pub locals: HashMap<String, String>,
+}
+
+/// A serialized LSP diagnostic for painting squiggles & gutter dots on a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDiagnostic {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    /// 1 = Error, 2 = Warning, 3 = Info, 4 = Hint.
+    pub severity: u8,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Inline image reference (actual bytes fetched lazily via `GET /v1/blobs/{sha256}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireLineImage {
+    pub line: usize,
+    pub sha256: String,
+    pub width: usize,
+}
+
+/// Full overlay, special-buffer decoration, and diagnostic state for a buffer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecorationState {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub line_faces: HashMap<usize, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub line_icons: HashMap<usize, Vec<(usize, String, Option<String>)>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub gutter_dots: HashMap<usize, String>,
+    /// Line index -> diff mark (`"added"` | `"modified"` | `"removed"`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub diff_marks: HashMap<usize, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_images: Vec<WireLineImage>,
+    /// Overlay face spans `(start_byte, end_byte, face_name)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_faces: Vec<(usize, usize, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_ranges: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folds: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub suffixes: HashMap<usize, (String, String)>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub indents: HashMap<usize, usize>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub scales: HashMap<usize, f32>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub fold_markers: HashMap<usize, bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<WireDiagnostic>,
+}
+
+/// One styled run inside a serialized terminal row (RLE-friendly).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTermRun {
+    pub text: String,
+    /// Packed `0xRRGGBB` foreground (or `None` for default terminal fg).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<u32>,
+    /// Packed `0xRRGGBB` background (or `None` for default terminal bg).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<u32>,
+    /// Bitflags: 1=bold, 2=italic, 4=underline, 8=dim, 16=inverse, 32=strikeout.
+    #[serde(default)]
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTermRow {
+    pub row: usize,
+    pub runs: Vec<WireTermRun>,
+}
+
+/// Complete terminal grid snapshot sent on attach/resync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTermSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cursor_visible: bool,
+    pub title: String,
+    pub exited: bool,
+    pub lines: Vec<WireTermRow>,
+}
+
+/// Incremental terminal update (only dirty rows + cursor/title/exit changes).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTermDelta {
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cursor_visible: bool,
+    pub dirty_rows: Vec<WireTermRow>,
+}
+
+/// Viewport hint sent by a client when subscribing/scrolling a Grid or Hex buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ViewportHint {
+    Grid {
+        sheet: usize,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    },
+    Hex {
+        byte_offset: usize,
+        byte_len: usize,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GridSheetMeta {
+    pub name: String,
+    pub rows: usize,
+    pub cols: usize,
+    pub frozen_rows: usize,
+    pub frozen_cols: usize,
+    #[serde(default)]
+    pub col_widths: HashMap<usize, f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GridMeta {
+    pub active_sheet: usize,
+    pub sheets: Vec<GridSheetMeta>,
+    pub modified: bool,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGridCell {
+    pub row: usize,
+    pub col: usize,
+    /// Displayed formatted text (recalculated formula result or literal).
+    pub display: String,
+    /// Raw editable input (e.g. `=SUM(A1:A10)`), omitted when identical to `display`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
+    /// Optional style summary (bold, fg/bg hex, number format, wrap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<WireCellStyle>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCellStyle {
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_fmt: Option<String>,
+    #[serde(default)]
+    pub wrap: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridViewportData {
+    pub sheet: usize,
+    pub row_start: usize,
+    pub row_end: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub cells: Vec<WireGridCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum GridMutation {
+    SetCell {
+        sheet: usize,
+        row: usize,
+        col: usize,
+        input: String,
+    },
+    ClearRange {
+        sheet: usize,
+        row_start: usize,
+        col_start: usize,
+        row_end: usize,
+        col_end: usize,
+    },
+    InsertRows {
+        sheet: usize,
+        at: usize,
+        count: usize,
+    },
+    DeleteRows {
+        sheet: usize,
+        at: usize,
+        count: usize,
+    },
+    InsertCols {
+        sheet: usize,
+        at: usize,
+        count: usize,
+    },
+    DeleteCols {
+        sheet: usize,
+        at: usize,
+        count: usize,
+    },
+    SortCol {
+        sheet: usize,
+        col: usize,
+        ascending: bool,
+    },
+    SetCellStyle {
+        sheet: usize,
+        row: usize,
+        col: usize,
+        style: WireCellStyle,
+    },
+    AddSheet {
+        name: String,
+    },
+    DeleteSheet {
+        sheet: usize,
+    },
+    RenameSheet {
+        sheet: usize,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GridAppliedDelta {
+    pub sheet: usize,
+    /// Changed cells (including recalculated formula dependents).
+    pub cells: Vec<WireGridCell>,
+    /// Updated workbook metadata when sheet count/extents/names changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<GridMeta>,
+    /// If true, clients should re-request their current viewport (e.g. after sort/row delete).
+    #[serde(default)]
+    pub invalidate_viewport: bool,
+}
+
+/// Byte-level mutation on a Hex buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HexMutation {
+    Overwrite { offset: usize, bytes_b64: String },
+    Insert { offset: usize, bytes_b64: String },
+    Delete { offset: usize, len: usize },
+}
+
+/// Validated, decoded byte-level hex mutation ready to apply to a byte buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedHexMutation {
+    Overwrite { offset: usize, bytes: Vec<u8> },
+    Insert { offset: usize, bytes: Vec<u8> },
+    Delete { offset: usize, len: usize },
+}
+
+impl HexMutation {
+    /// Decode base64 bytes and validate that payloads stay within `max_bytes`.
+    pub fn decode_checked(
+        &self,
+        max_bytes: usize,
+    ) -> Result<DecodedHexMutation, (ErrorCode, String)> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+
+        match self {
+            Self::Overwrite { offset, bytes_b64 } => {
+                let bytes = B64.decode(bytes_b64).map_err(|e| {
+                    (
+                        ErrorCode::InvalidRequest,
+                        format!("invalid hex base64: {e}"),
+                    )
+                })?;
+                if bytes.len() > max_bytes {
+                    return Err((
+                        ErrorCode::PayloadTooLarge,
+                        format!("hex edit exceeds {max_bytes} bytes"),
+                    ));
+                }
+                Ok(DecodedHexMutation::Overwrite {
+                    offset: *offset,
+                    bytes,
+                })
+            }
+            Self::Insert { offset, bytes_b64 } => {
+                let bytes = B64.decode(bytes_b64).map_err(|e| {
+                    (
+                        ErrorCode::InvalidRequest,
+                        format!("invalid hex base64: {e}"),
+                    )
+                })?;
+                if bytes.len() > max_bytes {
+                    return Err((
+                        ErrorCode::PayloadTooLarge,
+                        format!("hex insert exceeds {max_bytes} bytes"),
+                    ));
+                }
+                Ok(DecodedHexMutation::Insert {
+                    offset: *offset,
+                    bytes,
+                })
+            }
+            Self::Delete { offset, len } => Ok(DecodedHexMutation::Delete {
+                offset: *offset,
+                len: *len,
+            }),
+        }
+    }
+}
+
+impl DecodedHexMutation {
+    /// Apply this validated mutation in-place to a raw `Vec<u8>` buffer.
+    pub fn apply_to_vec(&self, buf: &mut Vec<u8>) {
+        match self {
+            Self::Overwrite { offset, bytes } => {
+                let start = (*offset).min(buf.len());
+                let end = start.saturating_add(bytes.len());
+                if end > buf.len() {
+                    buf.resize(end, 0);
+                }
+                buf[start..end].copy_from_slice(bytes);
+            }
+            Self::Insert { offset, bytes } => {
+                let pos = (*offset).min(buf.len());
+                buf.splice(pos..pos, bytes.iter().copied());
+            }
+            Self::Delete { offset, len } => {
+                let start = (*offset).min(buf.len());
+                let end = start.saturating_add(*len).min(buf.len());
+                buf.drain(start..end);
+            }
+        }
+    }
+}
+
+/// Domain action dispatched from a remote special buffer to the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SpecialInput {
+    /// Named Scheme or editor command (e.g. `magit-stage`, `magit-toggle-fold`).
+    Command { name: String },
+    /// Raw chord string (e.g. `"tab"`, `"enter"`, `"s"`).
+    Key { chord: String },
+}
+
+/// LSP request kinds routed from a remote client to the host's language servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteLspKind {
+    Hover,
+    Complete,
+    Definition,
+    References,
+    CodeAction,
+    Rename { new_name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireLspLocation {
+    pub path: String,
+    pub line: usize,
+    pub col: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buf_id: Option<BufferId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCompletionItem {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteLspResult {
+    Hover { text: Option<String> },
+    Completions { items: Vec<WireCompletionItem> },
+    Locations { locations: Vec<WireLspLocation> },
+    Actions { titles: Vec<String> },
+    Renamed { files_changed: usize },
+    Error { message: String },
+}
+
+/// Interactive prompt forwarded from a remote `SpecialAction` back to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptKind {
+    Minibuffer,
+    Confirm,
+    Choice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub path: String,
+    pub line: usize,
+    pub col: usize,
+    pub text: String,
+}
+
+/// Cursor / selection state for remote presence indicators.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorState {
+    /// Byte offset (text/special), byte offset (hex), or `(row << 32) | col` (grid).
+    pub point: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePeerCursor {
+    pub client_id: ClientId,
+    pub label: String,
+    /// Accent color index (0..7) assigned deterministically per client.
+    pub color_slot: u8,
+    pub cursor: CursorState,
+}
+
+/// Structured protocol error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    ProtocolMismatch,
+    Unauthorized,
+    Forbidden,
+    BufferNotFound,
+    ResyncRequired,
+    ReadOnlyOrNarrowed,
+    PayloadTooLarge,
+    TooManyInflight,
+    SlowConsumer,
+    InvalidRequest,
+    Internal,
+}
+
+/// `POST /v1/pair/exchange` request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairExchangeRequest {
+    pub code: String,
+    pub client_name: String,
+}
+
+/// `POST /v1/pair/exchange` response body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairExchangeResponse {
+    pub host_name: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_fingerprint: Option<String>,
+    /// Issued bearer token for `LocalHttps` or token-authenticated sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    pub permissions: PeerPermissions,
+}
+
+/// Messages sent from a client to the mux host over `/v1/mux`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello {
+        protocol_min: u32,
+        protocol_max: u32,
+        client_name: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
+    },
+    ListBuffers,
+    Subscribe {
+        buf_id: BufferId,
+        #[serde(default)]
+        last_seen_rev: Option<u64>,
+        #[serde(default)]
+        viewport: Option<ViewportHint>,
+    },
+    Unsubscribe {
+        buf_id: BufferId,
+    },
+    UpdateViewport {
+        buf_id: BufferId,
+        viewport: ViewportHint,
+    },
+    TextEdit {
+        buf_id: BufferId,
+        base_rev: u64,
+        client_op_id: u64,
+        edits: Vec<ByteEdit>,
+    },
+    TextUndo {
+        buf_id: BufferId,
+        redo: bool,
+    },
+    SpecialAction {
+        buf_id: BufferId,
+        action: SpecialInput,
+        point: usize,
+    },
+    PromptResponse {
+        prompt_id: u64,
+        answer: Option<String>,
+    },
+    TermResize {
+        buf_id: BufferId,
+        cols: u16,
+        rows: u16,
+    },
+    GridOp {
+        buf_id: BufferId,
+        base_rev: u64,
+        client_op_id: u64,
+        op: GridMutation,
+    },
+    HexEdit {
+        buf_id: BufferId,
+        base_rev: u64,
+        client_op_id: u64,
+        op: HexMutation,
+    },
+    LspRequest {
+        req_id: u64,
+        buf_id: BufferId,
+        point: usize,
+        kind: RemoteLspKind,
+    },
+    CompletePath {
+        req_id: u64,
+        prefix: String,
+    },
+    SearchProject {
+        req_id: u64,
+        query: String,
+        #[serde(default)]
+        root: Option<String>,
+    },
+    Presence {
+        buf_id: BufferId,
+        cursor: CursorState,
+    },
+    SaveBuffer {
+        buf_id: BufferId,
+    },
+    OpenFile {
+        path: String,
+    },
+    KillBuffer {
+        buf_id: BufferId,
+    },
+    EvalCommand {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    Ping {
+        seq: u64,
+    },
+}
+
+/// Messages sent from the mux host to a client over `/v1/mux`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome {
+        protocol: u32,
+        capabilities: Vec<String>,
+        session_id: String,
+        host: String,
+        #[serde(default)]
+        cwd: String,
+        client_id: ClientId,
+        policy: PeerPermissions,
+    },
+    HostShuttingDown {
+        reason: String,
+    },
+    BufferList {
+        buffers: Vec<BufferSummary>,
+    },
+    BufferAdded {
+        summary: BufferSummary,
+    },
+    BufferUpdated {
+        summary: BufferSummary,
+    },
+    BufferRemoved {
+        buf_id: BufferId,
+    },
+    TextSnapshot {
+        buf_id: BufferId,
+        rev: u64,
+        text: String,
+        meta: Box<TextMeta>,
+        decorations: Box<DecorationState>,
+    },
+    TermSnapshot {
+        buf_id: BufferId,
+        rev: u64,
+        snapshot: WireTermSnapshot,
+    },
+    GridSnapshot {
+        buf_id: BufferId,
+        rev: u64,
+        meta: GridMeta,
+        window: GridViewportData,
+    },
+    HexSnapshot {
+        buf_id: BufferId,
+        rev: u64,
+        byte_len: usize,
+        page_offset: usize,
+        bytes_b64: String,
+    },
+    TextDelta {
+        buf_id: BufferId,
+        rev: u64,
+        origin_client: ClientId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack_client_op: Option<u64>,
+        edits: Vec<ByteEdit>,
+    },
+    DecorationsDelta {
+        buf_id: BufferId,
+        rev: u64,
+        decorations: Box<DecorationState>,
+    },
+    TermOutput {
+        buf_id: BufferId,
+        rev: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        exited: bool,
+        delta: WireTermDelta,
+    },
+    GridDelta {
+        buf_id: BufferId,
+        rev: u64,
+        origin_client: ClientId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack_client_op: Option<u64>,
+        delta: GridAppliedDelta,
+    },
+    HexDelta {
+        buf_id: BufferId,
+        rev: u64,
+        origin_client: ClientId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack_client_op: Option<u64>,
+        op: HexMutation,
+        new_len: usize,
+    },
+    LspResponse {
+        req_id: u64,
+        result: RemoteLspResult,
+    },
+    PathCompletions {
+        req_id: u64,
+        entries: Vec<String>,
+    },
+    SearchResults {
+        req_id: u64,
+        matches: Vec<SearchHit>,
+    },
+    PromptRequest {
+        prompt_id: u64,
+        buf_id: BufferId,
+        kind: PromptKind,
+        prompt: String,
+        #[serde(default)]
+        candidates: Vec<String>,
+    },
+    PresenceUpdate {
+        buf_id: BufferId,
+        peers: Vec<RemotePeerCursor>,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_op_id: Option<u64>,
+    },
+    Pong {
+        seq: u64,
+    },
+}
+
+/// Transport-agnostic WebSocket frame produced by [`encode_server_frame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedWsFrame {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// Encode a binary WebSocket frame: `[tag: u8][buf_id: u64 BE][payload...]`.
+pub fn encode_binary_frame(tag: u8, buf_id: BufferId, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BIN_HEADER_LEN + payload.len());
+    out.push(tag);
+    out.extend_from_slice(&buf_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decode a binary WebSocket frame into `(tag, buf_id, payload)`.
+pub fn decode_binary_frame(data: &[u8]) -> Result<(u8, BufferId, &[u8]), String> {
+    if data.len() < BIN_HEADER_LEN {
+        return Err(format!("binary frame too short ({} bytes)", data.len()));
+    }
+    let tag = data[0];
+    let mut id_bytes = [0u8; 8];
+    id_bytes.copy_from_slice(&data[1..9]);
+    let buf_id = u64::from_be_bytes(id_bytes);
+    Ok((tag, buf_id, &data[BIN_HEADER_LEN..]))
+}
+
+/// Encode a [`ServerMsg`] into either a plain JSON text frame or (when
+/// `allow_deflate` is set and serialized JSON exceeds [`COMPRESS_THRESHOLD_BYTES`])
+/// a [`BIN_TAG_DEFLATE_JSON`] binary frame.
+pub fn encode_server_frame(msg: &ServerMsg, allow_deflate: bool) -> Result<EncodedWsFrame, String> {
+    let json = serde_json::to_string(msg).map_err(|e| format!("serialize ServerMsg: {e}"))?;
+    if allow_deflate && json.len() >= COMPRESS_THRESHOLD_BYTES {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(json.as_bytes())
+            .map_err(|e| format!("deflate write: {e}"))?;
+        let compressed = enc.finish().map_err(|e| format!("deflate finish: {e}"))?;
+        if compressed.len() + BIN_HEADER_LEN < json.len() {
+            return Ok(EncodedWsFrame::Binary(encode_binary_frame(
+                BIN_TAG_DEFLATE_JSON,
+                0,
+                &compressed,
+            )));
+        }
+    }
+    Ok(EncodedWsFrame::Text(json))
+}
+
+/// Decode a [`BIN_TAG_DEFLATE_JSON`] payload back to UTF-8 JSON, bounded to `max_bytes`.
+pub fn inflate_json_payload(compressed: &[u8], max_bytes: usize) -> Result<String, String> {
+    let mut dec = DeflateDecoder::new(compressed).take(max_bytes.saturating_add(1) as u64);
+    let mut buf = Vec::new();
+    dec.read_to_end(&mut buf)
+        .map_err(|e| format!("inflate json: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err("inflated payload exceeds limit".to_string());
+    }
+    String::from_utf8(buf).map_err(|e| format!("inflated payload not utf-8: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_and_server_messages_round_trip() {
+        let client_msg = ClientMsg::TextEdit {
+            buf_id: 42,
+            base_rev: 7,
+            client_op_id: 99,
+            edits: vec![ByteEdit::new(10, 14, "hello\r\nworld")],
+        };
+        let encoded = serde_json::to_string(&client_msg).unwrap();
+        let decoded: ClientMsg = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, client_msg);
+
+        let server_msg = ServerMsg::GridDelta {
+            buf_id: 3,
+            rev: 12,
+            origin_client: 2,
+            ack_client_op: Some(5),
+            delta: GridAppliedDelta {
+                sheet: 0,
+                cells: vec![WireGridCell {
+                    row: 1,
+                    col: 2,
+                    display: "42".into(),
+                    raw: Some("=21*2".into()),
+                    style: Some(WireCellStyle {
+                        bold: true,
+                        fg: Some(0x00ff00),
+                        ..Default::default()
+                    }),
+                }],
+                meta: None,
+                invalidate_viewport: false,
+            },
+        };
+        let s_enc = serde_json::to_string(&server_msg).unwrap();
+        let s_dec: ServerMsg = serde_json::from_str(&s_enc).unwrap();
+        assert_eq!(s_dec, server_msg);
+    }
+
+    #[test]
+    fn binary_framing_and_deflate_compression_round_trip() {
+        let frame = encode_binary_frame(BIN_TAG_TERM_INPUT, 123456, b"ls -la\r");
+        let (tag, id, payload) = decode_binary_frame(&frame).unwrap();
+        assert_eq!(tag, BIN_TAG_TERM_INPUT);
+        assert_eq!(id, 123456);
+        assert_eq!(payload, b"ls -la\r");
+        assert!(decode_binary_frame(&[1, 2, 3]).is_err());
+
+        let huge = "the quick brown fox jumps over the lazy dog\n".repeat(2000);
+        let snap = ServerMsg::TextSnapshot {
+            buf_id: 1,
+            rev: 1,
+            text: huge.clone(),
+            meta: Box::default(),
+            decorations: Box::default(),
+        };
+        let ws = encode_server_frame(&snap, true).unwrap();
+        let EncodedWsFrame::Binary(bytes) = ws else {
+            panic!("expected deflate-compressed binary frame for large snapshot");
+        };
+        let (tag, _, compressed) = decode_binary_frame(&bytes).unwrap();
+        assert_eq!(tag, BIN_TAG_DEFLATE_JSON);
+        let inflated = inflate_json_payload(compressed, 4 << 20).unwrap();
+        let parsed: ServerMsg = serde_json::from_str(&inflated).unwrap();
+        assert_eq!(parsed, snap);
+    }
+
+    /// Golden JSON wire-contract tests to keep external (e.g. Swift Codable) clients in lockstep.
+    #[test]
+    fn golden_wire_json_tags_and_defaults() {
+        let hello: ClientMsg = serde_json::from_str(
+            r#"{"type":"hello","protocol_min":1,"protocol_max":1,"client_name":"ios"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            hello,
+            ClientMsg::Hello {
+                protocol_min: 1,
+                protocol_max: 1,
+                client_name: "ios".into(),
+                capabilities: vec![],
+            }
+        );
+
+        let welcome_json = serde_json::to_value(ServerMsg::Welcome {
+            protocol: 1,
+            capabilities: vec!["text".into(), "deflate".into()],
+            session_id: "s1".into(),
+            host: "workstation".into(),
+            cwd: "/home/dev".into(),
+            client_id: 2,
+            policy: PeerPermissions::for_level(AccessLevel::Owner),
+        })
+        .unwrap();
+        assert_eq!(welcome_json["type"], "welcome");
+        assert_eq!(welcome_json["cwd"], "/home/dev");
+        assert_eq!(welcome_json["policy"]["level"], "owner");
+
+        // Older hosts omitting `cwd` still deserialize cleanly.
+        let legacy_welcome: ServerMsg = serde_json::from_str(
+            r#"{"type":"welcome","protocol":1,"capabilities":[],"session_id":"s1","host":"h","client_id":1,"policy":{"level":"read_only","can_edit":false,"can_save":false,"can_eval_commands":false,"can_open_files":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(legacy_welcome, ServerMsg::Welcome { cwd, .. } if cwd.is_empty()));
+    }
+}

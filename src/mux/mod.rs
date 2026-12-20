@@ -22,8 +22,6 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -34,122 +32,21 @@ pub mod qr;
 pub mod server;
 pub mod transport;
 
-pub use byte_ot::{ClientId, HOST_CLIENT_ID};
+pub use mux_protocol::{
+    AccessLevel, BufferId, BufferKind, ClientId, HOST_CLIENT_ID, MAX_EDIT_BYTES,
+    PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, TerminalResizePolicy,
+};
 pub use tailnet::fs::{
     constant_time_eq, random_hex, write_bytes_atomic_private, write_json_atomic,
 };
 pub use tailnet::http::{self, MAX_HTTP_BODY, MAX_HTTP_HEAD};
 
-/// Current wire protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
-/// Minimum wire protocol version accepted by this build.
-pub const PROTOCOL_MIN_VERSION: u32 = 1;
-
-/// Maximum single text/hex edit payload accepted from a client (16 MiB).
-pub const MAX_EDIT_BYTES: usize = 16 << 20;
 /// Maximum simultaneous connected clients on one mux host.
 pub const MAX_CLIENTS: usize = 32;
 /// Bounded per-client outbound WebSocket message queue capacity.
 pub const CLIENT_QUEUE_CAP: usize = 256;
 /// Maximum inflight unacknowledged operations tracked per client.
 pub const MAX_INFLIGHT_OPS: usize = 64;
-
-/// Stable monotonic identifier for a buffer within a single host session.
-/// Never reused even if a buffer is renamed or killed.
-pub type BufferId = u64;
-
-/// The five first-class buffer kinds supported by the multiplexer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BufferKind {
-    Text,
-    Special,
-    Terminal,
-    Grid,
-    Hex,
-}
-
-impl BufferKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Special => "special",
-            Self::Terminal => "term",
-            Self::Grid => "grid",
-            Self::Hex => "hex",
-        }
-    }
-}
-
-/// Access level granted to an authenticated peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccessLevel {
-    ReadOnly,
-    ReadWrite,
-    Owner,
-}
-
-/// Capabilities granted to an authenticated peer on `Welcome`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerPermissions {
-    pub level: AccessLevel,
-    pub can_edit: bool,
-    pub can_save: bool,
-    pub can_eval_commands: bool,
-    pub can_open_files: bool,
-}
-
-impl PeerPermissions {
-    pub fn for_level(level: AccessLevel) -> Self {
-        match level {
-            AccessLevel::ReadOnly => Self {
-                level,
-                can_edit: false,
-                can_save: false,
-                can_eval_commands: false,
-                can_open_files: false,
-            },
-            AccessLevel::ReadWrite => Self {
-                level,
-                can_edit: true,
-                can_save: true,
-                can_eval_commands: false,
-                can_open_files: true,
-            },
-            AccessLevel::Owner => Self {
-                level,
-                can_edit: true,
-                can_save: true,
-                can_eval_commands: true,
-                can_open_files: true,
-            },
-        }
-    }
-}
-
-/// Resize policy for multiplexed terminal buffers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TerminalResizePolicy {
-    /// Rex-style: the most recently focused/typing client sets the PTY size.
-    #[default]
-    Active,
-    /// tmux-style: minimum cols × minimum rows across all attached clients.
-    Smallest,
-    /// Host GUI controls PTY dimensions; remote clients scroll/clip.
-    Host,
-}
-
-impl TerminalResizePolicy {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "smallest" => Self::Smallest,
-            "host" => Self::Host,
-            _ => Self::Active,
-        }
-    }
-}
 
 /// Generate a human-readable 8-character single-use pairing code (`XXXX-XXXX`),
 /// omitting ambiguous glyphs (`0/O`, `1/I/L`).

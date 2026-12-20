@@ -78,9 +78,10 @@ macros --serve --local-https --port 7820 notes.md
 
 ## Reusable Rust Crates
 
-The standalone operational-transform engine and pure-Rust Tailscale userspace transport live in workspace crates that other Rust projects can depend on directly:
+The operational-transform engine, wire protocol, and pure-Rust Tailscale userspace transport live in standalone workspace crates (zero GPUI/Steel/tree-sitter dependencies) that other Rust or mobile/UniFFI projects can depend on directly:
 
 - `crates/byte-ot` — 1D byte-range operational transformation, cursor shifting, bounded revision ring, and selective undo.
+- `crates/mux-protocol` — Versioned HTTPS + WebSocket wire types (`ClientMsg`, `ServerMsg`, `SessionInfo`, `BufferSummary`), binary framing, raw deflate codec, and `macros+pair://` URI parser.
 - `crates/tailnet` — Pure-Rust Tailscale userspace node (TS2021 Noise, WireGuard, DERP, `smoltcp` TCP/IP, Let's Encrypt DNS-01 ACME `*.ts.net` certs).
 
 ## Configuration Options (`init.scm`)

@@ -106,70 +106,7 @@ pub struct SavedHostsFile {
     pub hosts: Vec<SavedHost>,
 }
 
-/// Parsed components of a `macros+pair://` pairing URI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PairUri {
-    /// Target host + optional `:port` (e.g. `macros-mbp.ts.net` or `127.0.0.1:7820`).
-    pub authority: String,
-    /// Single-use pairing code (e.g. `K7M4-Q9PX`).
-    pub code: String,
-    /// Optional SHA-256 cert fingerprint for self-signed `LocalHttps`.
-    pub fingerprint: Option<String>,
-}
-
-impl PairUri {
-    /// Corresponding HTTPS base URL (`https://<authority>`).
-    pub fn base_url(&self) -> String {
-        format!("https://{}", self.authority)
-    }
-
-    /// Derive a clean default short alias (e.g. `macros-mbp.tailnet.ts.net` -> `macros-mbp`).
-    pub fn default_alias(&self) -> String {
-        super::http::default_alias_for_url(&self.authority)
-    }
-}
-
-/// Format a `macros+pair://` URI for copying or encoding into a QR PNG.
-pub fn format_pair_uri(authority: &str, code: &str, fingerprint: Option<&str>) -> String {
-    match fingerprint {
-        Some(fp) if !fp.is_empty() => {
-            format!("macros+pair://{authority}?fp={fp}&code={code}")
-        }
-        _ => format!("macros+pair://{authority}?code={code}"),
-    }
-}
-
-/// Parse a `macros+pair://<host[:port]>?code=<CODE>[&fp=<SHA256>]` URI.
-pub fn parse_pair_uri(input: &str) -> Result<PairUri, String> {
-    let trimmed = input.trim();
-    let rest = trimmed
-        .strip_prefix("macros+pair://")
-        .ok_or("pairing URI must start with macros+pair://")?;
-    let (authority, query) = rest
-        .split_once('?')
-        .ok_or("pairing URI is missing query parameters (?code=...)")?;
-    let authority = authority.trim_end_matches('/');
-    if authority.is_empty() || authority.contains('/') || authority.contains(char::is_whitespace) {
-        return Err("invalid host authority in pairing URI".to_string());
-    }
-    let mut code = None;
-    let mut fingerprint = None;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "code" if !v.is_empty() => code = Some(v.to_string()),
-                "fp" if !v.is_empty() => fingerprint = Some(v.to_ascii_lowercase()),
-                _ => {}
-            }
-        }
-    }
-    let code = code.ok_or("pairing URI is missing `code` parameter")?;
-    Ok(PairUri {
-        authority: authority.to_string(),
-        code,
-        fingerprint,
-    })
-}
+pub use mux_protocol::{PairUri, format_pair_uri, parse_pair_uri};
 
 pub fn config_path(base_dir: &Path) -> PathBuf {
     base_dir.join("config.json")
