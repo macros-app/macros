@@ -411,6 +411,7 @@ impl Editor {
                 }
             }
         }
+        self.mux_host_on_terminal_wakeup(id);
         cx.notify();
     }
 }

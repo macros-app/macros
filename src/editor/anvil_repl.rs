@@ -228,6 +228,7 @@ impl Editor {
                 inserted: entry.to_string(),
             });
             doc.buffer.replace(at..at, entry);
+            let doc_id = doc.id;
             doc.repl_input = Some(at + entry.len());
             let sel = doc.selected_range.clone();
             doc.selected_range = shift(sel.start, at)..shift(sel.end, at);
@@ -238,6 +239,7 @@ impl Editor {
             {
                 pane.point = shift(pane.point, at);
             }
+            self.mux_host_on_text_edit(doc_id, at, at, "", entry);
         }
         cx.notify();
     }

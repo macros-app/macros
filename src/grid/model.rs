@@ -332,7 +332,7 @@ impl Workbook {
         &self.pool
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn sheets(&self) -> &[Sheet] {
         &self.sheets
     }

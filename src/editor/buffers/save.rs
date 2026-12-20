@@ -307,11 +307,12 @@ impl Editor {
         }
         let snap = |p: usize| doc.buffer.snap(p);
         doc.selected_range = snap(doc.selected_range.start)..snap(doc.selected_range.end);
-        let (name, uri) = (doc.name.clone(), document_uri(doc));
+        let (doc_id, name, uri) = (doc.id, doc.name.clone(), document_uri(doc));
         for pane in self.panes.iter_mut().filter(|p| p.buffer == name) {
             pane.point = self.inactive[idx].buffer.snap(pane.point);
         }
         self.lsp_sync_document(&uri, new);
+        self.mux_host_on_doc_replaced(doc_id);
     }
 
     /// Fire every `directory-changed-hook` function with `dir` as its argument, so
@@ -1147,9 +1148,11 @@ impl Editor {
         // `didClose` it — which also discards any pending full-sync for it, so
         // the replacement's text is never flushed under the killed URI (this
         // path swaps buffers without `snapshot_active`'s flush).
+        let killed_id = self.active.id;
         let killed_uri = document_uri(&self.active);
         self.lsp_close_document(&killed_uri);
         super::server::server_buffer_killed(self.active.path.as_deref());
+        self.mux_host_on_buffer_removed(killed_id);
         let replacement = self
             .inactive
             .pop()
@@ -1208,6 +1211,7 @@ impl Editor {
             self.kill_active_buffer(cx);
         } else if let Some(idx) = self.inactive_index(name) {
             let doc = self.inactive.remove(idx);
+            self.mux_host_on_buffer_removed(doc.id);
             super::server::server_buffer_killed(doc.path.as_deref());
             self.end_redirect_to(name);
             self.lsp_close_document(&document_uri(&doc));
