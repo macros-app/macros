@@ -533,7 +533,7 @@
 ;; C-c n h — make the heading at point a node by giving it an :ID: property, so
 ;; it is indexed as a subtree node on the next sync. Self-contained (doesn't lean
 ;; on org.scm's org-id-get-create) since this file loads first.
-(define (org-roam--list-drop lst n) (if (or (<= n 0) (null? lst)) lst (org-roam--list-drop (cdr lst) (- n 1))))
+(define (org-roam--list-drop lst n) (list-drop lst n))
 (define-command (org-roam-node-from-heading)
   (let* ((lines (buffer-lines)) (L (buffer-line))
          (H (let loop ((i L))

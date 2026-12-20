@@ -19,8 +19,6 @@ mod engine;
 mod gix;
 mod prims;
 mod registry;
-mod search;
-mod session;
 mod sockets;
 mod state;
 
@@ -32,8 +30,6 @@ pub(crate) use gix::*;
 #[cfg(test)]
 use prims::re_search_forward_in;
 pub(crate) use registry::*;
-pub(crate) use search::*;
-pub(crate) use session::*;
 pub(crate) use sockets::*;
 pub use state::*;
 

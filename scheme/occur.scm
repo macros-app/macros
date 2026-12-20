@@ -19,8 +19,7 @@
                'occur-run))
 
 ;; Smart case: an all-lower-case regexp matches case-insensitively.
-(define (occur-fold-pattern re)
-  (if (equal? re (string-downcase re)) (string-append "(?i)" re) re))
+(define (occur-fold-pattern re) (fold-case-pattern re))
 
 ;; `(match-count . records)` for every line of the active buffer holding a
 ;; non-empty match of `pat`, or the regexp error string.

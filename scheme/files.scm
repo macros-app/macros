@@ -56,8 +56,7 @@
          (or (null? cs)
              (and (char<=? #\0 (car cs) #\9) (loop (cdr cs)))))))
 
-(define (ffap-take lst n)
-  (if (or (= n 0) (null? lst)) '() (cons (car lst) (ffap-take (cdr lst) (- n 1)))))
+(define (ffap-take lst n) (take lst n))
 
 ;; The name around char index `i` of `line`, "" when point is on a separator.
 (define (ffap-token line i)

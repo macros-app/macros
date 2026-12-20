@@ -137,8 +137,7 @@
               (let ((m (car ready)))
                 (loop (remove-equal m pending) (cons (list 'mv (car m) (cdr m)) ops))))))))
 
-(define (wdired-any? pred lst)
-  (cond ((null? lst) #f) ((pred (car lst)) #t) (else (wdired-any? pred (cdr lst)))))
+(define (wdired-any? pred lst) (any? pred lst))
 
 ;; Plan RENAMES (`((fullpath . new-name) …)` from `wdired-parse`) in DIR.
 ;; `exists?` is the file-system test. ⇒ ops, or an error string.
@@ -190,11 +189,7 @@
         ((member (car xs) (cdr xs)) (car xs))
         (else (wdired-duplicate (cdr xs)))))
 
-(define (wdired-dedupe xs)
-  (let loop ((xs xs) (acc '()))
-    (cond ((null? xs) (reverse acc))
-          ((member (car xs) acc) (loop (cdr xs) acc))
-          (else (loop (cdr xs) (cons (car xs) acc))))))
+(define (wdired-dedupe xs) (dedup xs))
 
 ;; --- running it -----------------------------------------------------------------
 ;; Run OPS with `(mv from to)` / `(mkdir dir)` / `(rmdir dir)` (each ⇒ #t or an

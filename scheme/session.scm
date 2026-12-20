@@ -75,7 +75,7 @@
 (define *savehist-kill-entry-max* 8192)  ; longer kills are not written
 (define *savehist-rings* (list "minibuffer" "search" "command" "kill"))
 
-(define (savehist-file) (string-append (persistence-dir) "/savehist"))
+(define (savehist-file) (persistence-file "savehist"))
 
 ;; Configuration (call from init.scm).
 (define (savehist-mode on) (set! *savehist-enabled* on))
@@ -148,7 +148,7 @@
 (define *desktop-primary* #f)  ; this window owns the desktop (first in process)
 (define *desktop-cleared* #f)  ; desktop-clear: stop writing until desktop-save
 
-(define (desktop-file) (string-append (persistence-dir) "/desktop"))
+(define (desktop-file) (persistence-file "desktop"))
 (define (desktop-save-mode on) (set! *desktop-save-mode* on))
 
 ;; --- layout <-> lines (pure) ------------------------------------------------------

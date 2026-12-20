@@ -1929,25 +1929,10 @@
 ;; --- binding commands by identity (not by name string) ----------------------
 ;; A keymap stores a NAME string and evals "(name)" on the keypress. To let you
 ;; bind the *command itself* — `lsp-find-references`, not "lsp-find-references" —
-;; so editor tooling (go-to-def, find-refs, typo/unbound warnings) sees a real
-;; reference, we keep a table of bound procedures and dispatch through it.
-;; Every command (builtins included) is an ordinary Steel procedure, so a bare
-;; identifier is a value we can store here.
-(define *evil-cmd-table* (hash))
-(define (evil-run-key key)
-  (let ((cmd (hash-try-get *evil-cmd-table* key)))
-    (when cmd (cmd))))
-;; Bind `cmd` under `chord` in keymap `km`. `cmd` is a 'name symbol (the canonical
-;; config form), a procedure (a bare identifier — lets editor tooling resolve the
-;; reference), or a "name" string for back-compat.
+;; Bind `cmd` under `chord` in keymap `km`. Delegates to `core.scm`'s `bind-key`,
+;; which handles 'symbol, "string", and procedure targets uniformly.
 (define (evil-bind-key km chord cmd)
-  (cond
-    ((symbol? cmd) (define-key km chord (symbol->string cmd))) ; 'name → (name)
-    ((string? cmd) (define-key km chord cmd))                  ; "name" → (name), back-compat
-    (else                                                      ; identity → table dispatch
-     (let ((key (string-append km " " chord)))
-       (set! *evil-cmd-table* (hash-insert *evil-cmd-table* key cmd))
-       (define-key km chord (string-append "evil-run-key \"" key "\""))))))
+  (bind-key km chord cmd))
 
 ;; --- per-major-mode evil bindings (Emacs `evil-define-key` / evil-leader) ----
 ;; Bindings in the keymap "evil-<state>:<major-mode>" shadow the global

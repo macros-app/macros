@@ -89,28 +89,21 @@
 
 (define (skim--lower s) (string-downcase s))
 
-(define (skim--bytelen s) (bytes-length (string->bytes s)))
+(define (skim--bytelen s) (utf8-length s))
 
-(define (skim--spaces n) (if (<= n 0) "" (make-string n #\space)))
+(define (skim--spaces n) (string-repeat " " n))
 
 ;; `s` repeated `n` times (multi-char strings such as "─").
-(define (skim--repeat s n)
-  (let loop ((i 0) (acc '()))
-    (if (>= i n) (string-join acc "") (loop (+ i 1) (cons s acc)))))
+(define (skim--repeat s n) (string-repeat s n))
 
 (define (skim--words s) (split-whitespace s))
 
-(define (skim--aget alist key)
-  (cond ((null? alist) #f)
-        ((equal? (car (car alist)) key) (cdr (car alist)))
-        (else (skim--aget (cdr alist) key))))
+(define (skim--aget alist key) (alist-ref alist key))
 
-(define (skim--take xs n)
-  (let loop ((xs xs) (n n) (acc '()))
-    (if (or (<= n 0) (null? xs)) (reverse acc) (loop (cdr xs) (- n 1) (cons (car xs) acc)))))
+(define (skim--take xs n) (take xs n))
 
 ;; Pad `s` on the right to `w` chars (never truncates).
-(define (skim--pad-right s w) (string-append s (skim--spaces (- w (string-length s)))))
+(define (skim--pad-right s w) (pad-right s w))
 
 (define (skim--truncate s w)
   (if (> (string-length s) w) (string-append (substring s 0 (max 0 (- w 1))) "…") s))
@@ -121,100 +114,17 @@
 (define (skim--int x) (inexact->exact (floor x)))
 
 ;; `xs` without repeats, first occurrence kept (strings or numbers).
-(define (skim--dedupe xs)
-  (let loop ((xs xs) (seen (hash)) (acc '()))
-    (cond ((null? xs) (reverse acc))
-          ((hash-contains? seen (car xs)) (loop (cdr xs) seen acc))
-          (else (loop (cdr xs) (hash-insert seen (car xs) #t) (cons (car xs) acc))))))
+(define (skim--dedupe xs) (dedup xs))
 
 ;; Number of leading spaces in `s`.
 (define (skim--lead-spaces s)
   (- (string-length s) (string-length (replace-regexp-in-string "^ +" "" s))))
 
 ;; ── entities ───────────────────────────────────────────────────────────
-(define skim--entity-table
-  (let loop ((xs
-              '(("nbsp" . " ") ("amp" . "&") ("lt" . "<") ("gt" . ">") ("quot" . "\"")
-                ("apos" . "'") ("copy" . "©") ("reg" . "®") ("trade" . "™") ("hellip" . "…")
-                ("mdash" . "—") ("ndash" . "–") ("lsquo" . "‘") ("rsquo" . "’") ("ldquo" . "“")
-                ("rdquo" . "”") ("sbquo" . "‚") ("bdquo" . "„") ("laquo" . "«") ("raquo" . "»")
-                ("lsaquo" . "‹") ("rsaquo" . "›") ("bull" . "•") ("middot" . "·") ("deg" . "°")
-                ("plusmn" . "±") ("times" . "×") ("divide" . "÷") ("frac12" . "½") ("frac14" . "¼")
-                ("frac34" . "¾") ("sup1" . "¹") ("sup2" . "²") ("sup3" . "³") ("micro" . "µ")
-                ("para" . "¶") ("sect" . "§") ("cent" . "¢") ("pound" . "£") ("yen" . "¥")
-                ("euro" . "€") ("curren" . "¤") ("larr" . "←") ("rarr" . "→") ("uarr" . "↑")
-                ("darr" . "↓") ("harr" . "↔") ("lArr" . "⇐") ("rArr" . "⇒") ("hArr" . "⇔")
-                ("crarr" . "↵") ("le" . "≤") ("ge" . "≥") ("ne" . "≠") ("asymp" . "≈")
-                ("equiv" . "≡") ("infin" . "∞") ("sum" . "∑") ("prod" . "∏") ("minus" . "−")
-                ("radic" . "√") ("part" . "∂") ("nabla" . "∇") ("isin" . "∈") ("notin" . "∉")
-                ("cap" . "∩") ("cup" . "∪") ("and" . "∧") ("or" . "∨") ("not" . "¬")
-                ("forall" . "∀") ("exist" . "∃") ("empty" . "∅") ("prime" . "′") ("Prime" . "″")
-                ("alpha" . "α") ("beta" . "β") ("gamma" . "γ") ("delta" . "δ") ("epsilon" . "ε")
-                ("zeta" . "ζ") ("eta" . "η") ("theta" . "θ") ("iota" . "ι") ("kappa" . "κ")
-                ("lambda" . "λ") ("mu" . "μ") ("nu" . "ν") ("xi" . "ξ") ("omicron" . "ο")
-                ("pi" . "π") ("rho" . "ρ") ("sigma" . "σ") ("sigmaf" . "ς") ("tau" . "τ")
-                ("upsilon" . "υ") ("phi" . "φ") ("chi" . "χ") ("psi" . "ψ") ("omega" . "ω")
-                ("Alpha" . "Α") ("Beta" . "Β") ("Gamma" . "Γ") ("Delta" . "Δ") ("Theta" . "Θ")
-                ("Lambda" . "Λ") ("Pi" . "Π") ("Sigma" . "Σ") ("Phi" . "Φ") ("Psi" . "Ψ")
-                ("Omega" . "Ω") ("aacute" . "á") ("eacute" . "é") ("iacute" . "í") ("oacute" . "ó")
-                ("uacute" . "ú") ("yacute" . "ý") ("Aacute" . "Á") ("Eacute" . "É") ("Iacute" . "Í")
-                ("Oacute" . "Ó") ("Uacute" . "Ú") ("agrave" . "à") ("egrave" . "è") ("igrave" . "ì")
-                ("ograve" . "ò") ("ugrave" . "ù") ("Agrave" . "À") ("Egrave" . "È") ("acirc" . "â")
-                ("ecirc" . "ê") ("icirc" . "î") ("ocirc" . "ô") ("ucirc" . "û") ("auml" . "ä")
-                ("euml" . "ë") ("iuml" . "ï") ("ouml" . "ö") ("uuml" . "ü") ("yuml" . "ÿ")
-                ("Auml" . "Ä") ("Ouml" . "Ö") ("Uuml" . "Ü") ("szlig" . "ß") ("ntilde" . "ñ")
-                ("Ntilde" . "Ñ") ("ccedil" . "ç") ("Ccedil" . "Ç") ("aring" . "å") ("Aring" . "Å")
-                ("aelig" . "æ") ("AElig" . "Æ") ("oslash" . "ø") ("Oslash" . "Ø") ("atilde" . "ã")
-                ("otilde" . "õ") ("oelig" . "œ") ("scaron" . "š") ("Scaron" . "Š") ("zcaron" . "ž")
-                ("eth" . "ð") ("thorn" . "þ") ("iexcl" . "¡") ("iquest" . "¿") ("ordf" . "ª")
-                ("ordm" . "º") ("macr" . "¯") ("uml" . "¨") ("cedil" . "¸") ("acute" . "´")
-                ("circ" . "ˆ") ("tilde" . "˜") ("shy" . "") ("zwj" . "") ("zwnj" . "")
-                ("lrm" . "") ("rlm" . "") ("ensp" . " ") ("emsp" . " ") ("thinsp" . " ")
-                ("dagger" . "†") ("Dagger" . "‡") ("permil" . "‰") ("loz" . "◊") ("spades" . "♠")
-                ("clubs" . "♣") ("hearts" . "♥") ("diams" . "♦") ("check" . "✓") ("star" . "☆")
-                ("starf" . "★") ("hyphen" . "‐") ("dash" . "‐") ("excl" . "!") ("num" . "#")
-                ("dollar" . "$") ("percnt" . "%") ("lpar" . "(") ("rpar" . ")") ("ast" . "*")
-                ("plus" . "+") ("comma" . ",") ("period" . ".") ("sol" . "/") ("colon" . ":")
-                ("semi" . ";") ("equals" . "=") ("quest" . "?") ("commat" . "@") ("lsqb" . "[")
-                ("rsqb" . "]") ("bsol" . "\\") ("lowbar" . "_") ("grave" . "`") ("lcub" . "{")
-                ("rcub" . "}") ("verbar" . "|") ("vert" . "|") ("Hat" . "^") ("NewLine" . "\n")
-                ("Tab" . "\t") ("rang" . "⟩") ("lang" . "⟨") ("rceil" . "⌉") ("lceil" . "⌈")
-                ("rfloor" . "⌋") ("lfloor" . "⌊") ("sim" . "∼") ("cong" . "≅") ("sub" . "⊂")
-                ("sup" . "⊃") ("oplus" . "⊕") ("otimes" . "⊗") ("perp" . "⊥") ("sdot" . "⋅")))
-             (h (hash)))
-    (if (null? xs) h (loop (cdr xs) (hash-insert h (car (car xs)) (cdr (car xs)))))))
-
-;; Code point → one-char string; junk (controls, surrogates, out of range) → "".
-(define (skim--codepoint->string cp)
-  (cond ((or (not cp) (< cp 9)) "")
-        ((and (>= cp 55296) (<= cp 57343)) "")
-        ((>= cp 1114112) "")
-        ((= cp 160) skim--nbsp)
-        (else (string (integer->char cp)))))
-
-;; Decode HTML character references. Each `&…;` is fenced with S1 and the
-;; pieces alternate text / reference, so one native split does the walk.
-(define (skim--entities s)
-  (if (not (string-contains? s "&"))
-      s
-      (let* ((fenced (replace-regexp-in-string
-                      "&(#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});"
-                      (string-append skim--S1 "${1}" skim--S1) s))
-             (pieces (split-many fenced skim--S1)))
-        (let loop ((ps pieces) (i 0) (acc '()))
-          (if (null? ps)
-              (string-join (reverse acc) "")
-              (loop (cdr ps) (+ i 1)
-                    (cons (if (even? i)
-                              (car ps)
-                              (let ((r (car ps)))
-                                (cond
-                                  ((starts-with? r "#x") (skim--codepoint->string (string->number (substring r 2 (string-length r)) 16)))
-                                  ((starts-with? r "#X") (skim--codepoint->string (string->number (substring r 2 (string-length r)) 16)))
-                                  ((starts-with? r "#") (skim--codepoint->string (string->number (substring r 1 (string-length r)))))
-                                  (else (or (hash-try-get skim--entity-table r)
-                                            (string-append "&" r ";"))))))
-                          acc)))))))
+;; Decode HTML character references (keeping U+00A0 for `&#160;` so layout
+;; preserves non-breaking spaces).
+(define (skim--codepoint->string cp) (html--codepoint->string cp skim--nbsp))
+(define (skim--entities s) (html-decode-entities s skim--nbsp))
 
 ;; ── URLs ───────────────────────────────────────────────────────────────
 ;; (scheme host path query fragment) — scheme lowercased with its colon

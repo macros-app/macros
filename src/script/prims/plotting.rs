@@ -66,26 +66,22 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         // `(textplot-sparkline values lo hi)` → one `▁…█` glyph per value.
         reg.register_fn(
             "textplot-sparkline",
-            |values: SteelVal, lo: SteelVal, hi: SteelVal| -> String {
+            |values: SteelVal, OptNum(lo): OptNum, OptNum(hi): OptNum| -> String {
                 let values: Vec<f64> = steel_list(&values)
                     .unwrap_or_default()
                     .iter()
                     .map(|v| steel_f64(v).unwrap_or(f64::NAN))
                     .collect();
-                crate::textplot::sparkline(
-                    &values,
-                    steel_f64(&lo).unwrap_or(0.0),
-                    steel_f64(&hi).unwrap_or(0.0),
-                )
+                crate::textplot::sparkline(&values, lo.unwrap_or(0.0), hi.unwrap_or(0.0))
             },
         );
         // `(textplot-hbar value max width)` → bar glyphs at ⅛-cell resolution.
         reg.register_fn(
             "textplot-hbar",
-            |value: SteelVal, max: SteelVal, NonNeg(width): NonNeg| -> String {
+            |OptNum(value): OptNum, OptNum(max): OptNum, NonNeg(width): NonNeg| -> String {
                 crate::textplot::hbar(
-                    steel_f64(&value).unwrap_or(0.0),
-                    steel_f64(&max).unwrap_or(0.0),
+                    value.unwrap_or(0.0),
+                    max.unwrap_or(0.0),
                     width.min(10_000),
                 )
             },
@@ -93,8 +89,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         // `(textplot-ticks lo hi n)` → `((value label) …)`, ~n nice ticks.
         reg.register_fn(
             "textplot-ticks",
-            |lo: SteelVal, hi: SteelVal, NonNeg(n): NonNeg| -> SteelVal {
-                let (Some(lo), Some(hi)) = (steel_f64(&lo), steel_f64(&hi)) else {
+            |OptNum(lo): OptNum, OptNum(hi): OptNum, NonNeg(n): NonNeg| -> SteelVal {
+                let (Some(lo), Some(hi)) = (lo, hi) else {
                     return SteelVal::ListV(Vec::<SteelVal>::new().into());
                 };
                 SteelVal::ListV(
@@ -112,18 +108,15 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         // `(textplot-nice-range lo hi n)` → `(lo hi)` widened to the tick step.
         reg.register_fn(
             "textplot-nice-range",
-            |lo: SteelVal, hi: SteelVal, NonNeg(n): NonNeg| -> SteelVal {
-                let lo = steel_f64(&lo).unwrap_or(0.0);
-                let hi = steel_f64(&hi).unwrap_or(0.0);
-                let (a, b) = crate::textplot::nice_range(lo, hi, n.clamp(1, 100));
+            |OptNum(lo): OptNum, OptNum(hi): OptNum, NonNeg(n): NonNeg| -> SteelVal {
+                let (a, b) =
+                    crate::textplot::nice_range(lo.unwrap_or(0.0), hi.unwrap_or(0.0), n.clamp(1, 100));
                 SteelVal::ListV(vec![SteelVal::NumV(a), SteelVal::NumV(b)].into())
             },
         );
         // `(textplot-format v)` → compact label: 950, 12.3k, 3.4M, 0.25.
-        reg.register_fn("textplot-format", |v: SteelVal| -> String {
-            steel_f64(&v)
-                .map(crate::textplot::format_compact)
-                .unwrap_or_default()
+        reg.register_fn("textplot-format", |OptNum(v): OptNum| -> String {
+            v.map(crate::textplot::format_compact).unwrap_or_default()
         });
     }
 }

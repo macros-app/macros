@@ -10,11 +10,8 @@
 ;; at startup. Full savehist (search ring, kill ring, minibuffer history) needs
 ;; Rust primitives to expose those rings, which don't exist yet.
 
-;; ~/.config/macros, resolved in Rust (a per-engine temp dir under `cargo test`).
-(define (persistence-dir) (persistence-directory))
-
-;; The state file `name` under the persistence dir.
-(define (persistence-file name) (string-append (persistence-dir) "/" name))
+;; `persistence-dir` and `persistence-file` live in core.scm so any mode or
+;; isolated unit test can resolve state files under the persistence dir.
 
 ;; The non-empty lines of state file `name`, or '() when it doesn't exist yet.
 (define (persistence-read-lines name)

@@ -15,40 +15,32 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // The names of every hook with registered functions, sorted (the live
     // registry is the editor's string-keyed hook table — describe-variable
     // offers each as a C-h v target).
-    {
-        let shared = snapshot.clone();
-        reg.register_fn("hook-names", move || -> Vec<String> {
-            let mut names: Vec<String> = {
-                let snap = shared.load();
-                snap.hooks.iter().map(|(k, _)| k.clone()).collect()
-            };
-            names.sort();
-            names
-        });
-    }
+    register_read!(reg, snapshot, "hook-names", (snap) -> Vec<String> {
+        let mut names: Vec<String> = snap.hooks.iter().map(|(k, _)| k.clone()).collect();
+        names.sort();
+        names
+    });
     // Names of the functions registered on a hook key, in registration order.
     // Empty for an unknown hook.
-    {
-        let shared = snapshot.clone();
-        reg.register_fn(
-            "hook-registered-functions",
-            move |hook: String| -> Vec<String> {
-                let snap = shared.load();
-                snap.hooks
-                    .iter()
-                    .find(|(k, _)| *k == hook)
-                    .map(|(_, fns)| fns.clone())
-                    .unwrap_or_default()
-            },
-        );
-    }
+    register_read!(
+        reg,
+        snapshot,
+        "hook-registered-functions",
+        (snap, hook: String) -> Vec<String> {
+            snap.hooks
+                .iter()
+                .find(|(k, _)| *k == hook)
+                .map(|(_, fns)| fns.clone())
+                .unwrap_or_default()
+        }
+    );
     register_unary(
         reg,
         queue,
         "add-completion-at-point-function",
-        EditorCommand::AddCapf,
+        |Callback(cb)| EditorCommand::AddCapf(cb),
     );
-    register_binary(reg, queue, "run-with-timer", |ms, callback| {
+    register_binary(reg, queue, "run-with-timer", |NonNeg64(ms), Callback(callback)| {
         EditorCommand::RunWithTimer { ms, callback }
     });
 }

@@ -35,7 +35,7 @@
 ;; Absolute path of the bookmarks state file (persistence dir + "bookmarks").
 ;; Read at load and rewritten on every mutation; see the file-format notes above.
 (define (bookmarks-file)
-  (string-append (persistence-dir) "/bookmarks"))
+  (persistence-file "bookmarks"))
 
 (define *bookmarks* '())
 

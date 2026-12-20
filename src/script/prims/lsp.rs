@@ -68,24 +68,15 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "set-lsp-format-on-save",
         EditorCommand::SetLspFormatOnSave,
     );
-    register_unary(
-        reg,
-        queue,
-        "lsp-semantic-tokens",
-        EditorCommand::LspSemanticTokens,
-    );
-    register_unary(
-        reg,
-        queue,
-        "lsp-semantic-tokens-range",
-        EditorCommand::LspSemanticTokensRange,
-    );
-    register_unary(
-        reg,
-        queue,
-        "lsp-semantic-tokens-delta",
-        EditorCommand::LspSemanticTokensDelta,
-    );
+    register_unary(reg, queue, "lsp-semantic-tokens", |Callback(cb)| {
+        EditorCommand::LspSemanticTokens(cb)
+    });
+    register_unary(reg, queue, "lsp-semantic-tokens-range", |Callback(cb)| {
+        EditorCommand::LspSemanticTokensRange(cb)
+    });
+    register_unary(reg, queue, "lsp-semantic-tokens-delta", |Callback(cb)| {
+        EditorCommand::LspSemanticTokensDelta(cb)
+    });
     // `(diagnostics)` → the active buffer's LSP diagnostics, each a record
     // "line\tcol\tseverity\tmessage" (line/col 0-based). The library splits it.
     register_snapshot_read(reg, snapshot, "diagnostics", |s| s.diagnostics.clone());

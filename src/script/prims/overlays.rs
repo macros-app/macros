@@ -23,13 +23,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             let faces = steel_list(&triples).unwrap_or_default();
             q.extend(faces.iter().filter_map(|t| {
                 let items = steel_list(t)?;
-                let usize_at = |i: usize| match items.get(i) {
-                    Some(SteelVal::IntV(n)) if *n >= 0 => Some(*n as usize),
-                    _ => None,
-                };
                 Some(EditorCommand::OverlayFace {
-                    start: usize_at(0)?,
-                    end: usize_at(1)?,
+                    start: items.first().and_then(steel_index)?,
+                    end: items.get(1).and_then(steel_index)?,
                     face: items.get(2).and_then(steel_string)?,
                 })
             }));

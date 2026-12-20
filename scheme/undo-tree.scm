@@ -19,8 +19,7 @@
 ;; --- vundo: draw the branch structure --------------------------------------
 (define (vundo) (undo-tree-dump "vundo--render"))
 
-(define (vundo--indent depth)
-  (if (<= depth 0) "" (string-append "  " (vundo--indent (- depth 1)))))
+(define (vundo--indent depth) (string-repeat "  " depth))
 
 ;; Each dump line is "idx\tparent\tcurrent?\tdepth\tsize".
 (define (vundo--line rec)

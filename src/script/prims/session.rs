@@ -1,8 +1,6 @@
 //! Session-persistence primitives for scheme/session.scm (savehist + desktop):
 //! read the history rings / file buffers / window layout the editor publishes
 //! on demand ([`SessionState`]), and queue the commands that restore them.
-//! Kept in one place (rather than spread through `registry.rs`) so the whole
-//! surface is easy to find and review.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,19 +13,17 @@ use super::*;
 /// desktop, so `cmd-n` doesn't reopen every file in the new window.
 static PRIMARY_CLAIMED: AtomicBool = AtomicBool::new(false);
 
-/// A Steel symbol value.
 fn sym(s: &str) -> SteelVal {
     SteelVal::SymbolV(s.to_string().into())
 }
 
-/// A Steel string value.
 fn string(s: &str) -> SteelVal {
     SteelVal::StringV(s.to_string().into())
 }
 
 /// Render a [`LayoutSpec`] as the nested-list form Scheme sees:
 /// `(leaf name path point selected?)` / `(split vertical? ratio a b)`.
-pub(crate) fn layout_to_steel(spec: &LayoutSpec) -> SteelVal {
+fn layout_to_steel(spec: &LayoutSpec) -> SteelVal {
     match spec {
         LayoutSpec::Leaf {
             buffer,
@@ -66,20 +62,10 @@ pub(crate) fn layout_to_steel(spec: &LayoutSpec) -> SteelVal {
 
 /// A non-negative integer from a Steel number (ints, or floats truncated).
 fn steel_usize(v: &SteelVal) -> Option<usize> {
-    match v {
-        SteelVal::IntV(i) if *i >= 0 => Some(*i as usize),
+    steel_index(v).or(match v {
         SteelVal::NumV(f) if *f >= 0.0 => Some(*f as usize),
         _ => None,
-    }
-}
-
-/// A float from a Steel number.
-fn steel_f32(v: &SteelVal) -> Option<f32> {
-    match v {
-        SteelVal::IntV(i) => Some(*i as f32),
-        SteelVal::NumV(f) => Some(*f as f32),
-        _ => None,
-    }
+    })
 }
 
 /// Truthiness the Scheme way: only `#f` is false.
@@ -91,7 +77,7 @@ fn truthy(v: &SteelVal) -> bool {
 /// [`layout_to_steel`]). The head may be a symbol or a string. `None` on any
 /// malformed node, so a corrupt desktop file restores nothing rather than half
 /// a tree.
-pub(crate) fn steel_to_layout(value: &SteelVal) -> Option<LayoutSpec> {
+fn steel_to_layout(value: &SteelVal) -> Option<LayoutSpec> {
     let items = steel_list(value)?;
     match steel_string(items.first()?)?.as_str() {
         "leaf" => Some(LayoutSpec::Leaf {
@@ -102,7 +88,7 @@ pub(crate) fn steel_to_layout(value: &SteelVal) -> Option<LayoutSpec> {
         }),
         "split" => Some(LayoutSpec::Split {
             vertical: truthy(items.get(1)?),
-            ratio: steel_f32(items.get(2)?)?.clamp(0.1, 0.9),
+            ratio: (steel_f64(items.get(2)?)? as f32).clamp(0.1, 0.9),
             a: Box::new(steel_to_layout(items.get(3)?)?),
             b: Box::new(steel_to_layout(items.get(4)?)?),
         }),
@@ -140,8 +126,9 @@ fn command_line_files() -> Vec<String> {
 /// Register the session primitives. Reads go through `session` (published by
 /// the editor on `session-refresh` / before `kill-emacs-hook`); writes queue
 /// [`EditorCommand`]s.
-pub(crate) fn register_session(reg: &mut Registrar, ctx: &EngineShared) {
+pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     let EngineShared { queue, session, .. } = ctx;
+    reg.section(Section::Session);
     // (session-refresh 'callback): publish the rings/buffers/layout, then call
     // `callback` (no args) — the only way to read them fresh from a timer.
     register_unary(reg, queue, "session-refresh", |cb: Callback| {
@@ -164,15 +151,14 @@ pub(crate) fn register_session(reg: &mut Registrar, ctx: &EngineShared) {
     }
     {
         // (set-session-ring! "kill" items): replace a ring wholesale.
-        let q = queue.clone();
-        reg.register_fn(
+        register_cmd!(
+            reg,
+            queue,
             "set-session-ring!",
-            move |ring: SteelVal, StringList(items): StringList| {
-                q.push(EditorCommand::SetSessionRing {
-                    ring: steel_string(&ring).unwrap_or_default(),
-                    items,
-                });
-            },
+            (ring: SteelVal, StringList(items): StringList) => EditorCommand::SetSessionRing {
+                ring: steel_string(&ring).unwrap_or_default(),
+                items,
+            }
         );
     }
     {
@@ -218,11 +204,8 @@ pub(crate) fn register_session(reg: &mut Registrar, ctx: &EngineShared) {
     {
         // (restore-file-buffers '((path point) …)): visit files in the
         // background without switching; missing files are skipped.
-        let q = queue.clone();
-        reg.register_fn("restore-file-buffers", move |entries: SteelVal| {
-            q.push(EditorCommand::RestoreFileBuffers(steel_path_points(
-                &entries,
-            )));
+        register_cmd!(reg, queue, "restore-file-buffers", (entries: SteelVal) => {
+            EditorCommand::RestoreFileBuffers(steel_path_points(&entries))
         });
     }
     // (command-line-files) → files passed on the command line (desktop restore

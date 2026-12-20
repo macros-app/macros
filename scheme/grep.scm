@@ -30,14 +30,13 @@
 (define (grep--set-next-error dir records)
   (set! *compile-dir* dir)
   (set! *compile-errors*
-        (reverse
-         (let loop ((rs records) (i 1) (acc '()))
-           (if (null? rs)
-               (reverse acc)
-               (loop (cdr rs) (+ i 1)
-                     (cons (list i (record-path (car rs)) (+ (record-line (car rs)) 1) 1
-                                 "compilation-error")
-                           acc))))))
+        (let loop ((rs records) (i 1) (acc '()))
+          (if (null? rs)
+              acc
+              (loop (cdr rs) (+ i 1)
+                    (cons (list i (record-path (car rs)) (+ (record-line (car rs)) 1) 1
+                                "compilation-error")
+                          acc)))))
   (set! *compile-idx* -1)
   (set! *next-error-source* "compile"))
 
@@ -68,10 +67,7 @@
                                        " — M-g n / M-g p step through them")))))))))
 
 ;; "/a/b/" → "/a/b" (but "/" stays "/"), so relative paths render cleanly.
-(define (trim-end-slash p)
-  (if (and (> (string-length p) 1) (ends-with? p "/"))
-      (substring p 0 (- (string-length p) 1))
-      p))
+(define (trim-end-slash p) (strip-trailing-slash p))
 
 (define-command (grep)
   (let ((dir (buffer-directory)))

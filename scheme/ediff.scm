@@ -32,11 +32,7 @@
           (string->number (nth p 3)) (string->number (nth p 4)))))
 
 ;; Lines of `lst` with 0-based indices in [s,e).
-(define (ediff-list-slice lst s e)
-  (let loop ((i 0) (xs lst) (acc '()))
-    (cond ((or (null? xs) (>= i e)) (reverse acc))
-          ((>= i s) (loop (+ i 1) (cdr xs) (cons (car xs) acc)))
-          (else (loop (+ i 1) (cdr xs) acc)))))
+(define (ediff-list-slice lst s e) (list-slice lst s e))
 
 ;; Turn the diff ops into a list of (display-line . face-or-#f) pairs: context
 ;; lines are prefixed "  ", removals "- " (A side), additions "+ " (B side).

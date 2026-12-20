@@ -247,6 +247,10 @@ fn atom_body<'t>(text: &'t str, node: &Node) -> (usize, &'t str) {
 /// Every definition in `text`, in document order (top-level and internal).
 fn definitions(text: &str) -> Vec<Definition> {
     let parsed = sexp::parse(text);
+    definitions_in(text, &parsed)
+}
+
+fn definitions_in(text: &str, parsed: &sexp::Parsed) -> Vec<Definition> {
     let mut out = Vec::new();
     // (siblings, depth, enclosing form's range)
     let mut stack: Vec<(&[Node], usize, (usize, usize))> =
@@ -309,8 +313,7 @@ fn definitions(text: &str) -> Vec<Definition> {
 /// Byte ranges of every reference to `sym` in `text`: atoms whose name (after
 /// any quote prefix) is exactly `sym`. Strings, comments and `#:keyword`s never
 /// match.
-fn symbol_occurrences(text: &str, sym: &str) -> Vec<(usize, usize)> {
-    let parsed = sexp::parse(text);
+fn symbol_occurrences_in(text: &str, parsed: &sexp::Parsed, sym: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut stack: Vec<&Node> = parsed.nodes.iter().collect();
     while let Some(node) = stack.pop() {
@@ -332,27 +335,31 @@ fn symbol_occurrences(text: &str, sym: &str) -> Vec<(usize, usize)> {
 /// The references a rename / find-references of `sym` should touch: inside an
 /// internal define's enclosing form only; for a top-level one, everywhere
 /// except where a local binding of the same name shadows it.
-fn scoped_occurrences(text: &str, sym: &str) -> Vec<(usize, usize)> {
-    let defs = definitions(text);
+fn scoped_occurrences_in(
+    text: &str,
+    parsed: &sexp::Parsed,
+    defs: &[Definition],
+    sym: &str,
+) -> Vec<(usize, usize)> {
     let def = defs
         .iter()
         .find(|d| d.name == sym && d.top_level)
         .or_else(|| defs.iter().find(|d| d.name == sym));
-    let occurrences = symbol_occurrences(text, sym);
+    let occurrences = symbol_occurrences_in(text, parsed, sym);
     match def {
         Some(d) if !d.top_level => occurrences
             .into_iter()
             .filter(|(s, _)| *s >= d.scope.0 && *s < d.scope.1)
             .collect(),
         Some(d) => {
-            let binders = local_binder_sites(text, sym);
-            let parsed = crate::analyze::Parsed::new(text);
+            let binders = local_binder_sites_in(text, parsed, sym);
+            let analyzed = crate::analyze::Parsed::new(text);
             occurrences
                 .into_iter()
                 .filter(|(s, _)| {
                     *s == d.start
                         || (!binders.contains(s)
-                            && !parsed
+                            && !analyzed
                                 .as_ref()
                                 .is_some_and(|p| p.local_bindings_at(*s).contains(sym)))
                 })
@@ -365,8 +372,7 @@ fn scoped_occurrences(text: &str, sym: &str) -> Vec<(usize, usize)> {
 /// Byte starts of every spot that *binds* `sym` locally: a lambda or define
 /// parameter, a let-family binding (or a named let's name), or an internal
 /// define of that name. A reference to a top-level `sym` is never one of these.
-fn local_binder_sites(text: &str, sym: &str) -> HashSet<usize> {
-    let parsed = sexp::parse(text);
+fn local_binder_sites_in(text: &str, parsed: &sexp::Parsed, sym: &str) -> HashSet<usize> {
     let mut out = HashSet::new();
     let atom_named = |n: &Node| matches!(n.kind, Kind::Atom) && atom_body(text, n).1 == sym;
     let add_atoms = |nodes: &[Node], out: &mut HashSet<usize>| {
@@ -862,28 +868,30 @@ impl SteelServer {
     fn signature_help(&self, uri: &str, line: usize, character: usize) -> Value {
         let text = self.doc(uri);
         let before = &text[..lsp_to_byte(text, line, character).min(text.len())];
-        let Some(op) = sexp::enclosing_operator(before) else {
+        let parsed = sexp::parse(before);
+        let Some(op) = sexp::enclosing_operator_in(before, &parsed) else {
             return Value::Null;
         };
-        let Some(doc) = self.doc_for(text, &op) else {
+        let Some(doc) = self.doc_for(text, op) else {
             return Value::Null;
         };
         let label = doc
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
-            .unwrap_or(&op)
+            .unwrap_or(op)
             .to_string();
         json!({
             "signatures": [{ "label": label, "documentation": doc }],
             "activeSignature": 0,
-            "activeParameter": active_argument(before),
+            "activeParameter": active_argument_in(before, &parsed),
         })
     }
 
     /// Document symbols: the top-level definitions, as `SymbolInformation`.
     fn document_symbols(&self, uri: &str) -> Value {
         let text = self.doc(uri);
+        let buf = crate::buffer::Buffer::new(text);
         let symbols: Vec<Value> = definitions(text)
             .into_iter()
             .filter(|d| d.top_level)
@@ -899,7 +907,7 @@ impl SteelServer {
                 json!({
                     "name": d.name,
                     "kind": kind,
-                    "location": range_location(text, uri, d.start, d.end),
+                    "location": range_location_in(&buf, uri, d.start, d.end),
                 })
             })
             .collect();
@@ -914,9 +922,12 @@ impl SteelServer {
         let text = self.doc(uri);
         let locs: Vec<Value> = symbol_at(text, line, character)
             .map(|sym| {
-                scoped_occurrences(text, &sym)
+                let parsed = sexp::parse(text);
+                let defs = definitions_in(text, &parsed);
+                let buf = crate::buffer::Buffer::new(text);
+                scoped_occurrences_in(text, &parsed, &defs, &sym)
                     .into_iter()
-                    .map(|(s, e)| range_location(text, uri, s, e))
+                    .map(|(s, e)| range_location_in(&buf, uri, s, e))
                     .collect()
             })
             .unwrap_or_default();
@@ -947,20 +958,23 @@ impl SteelServer {
         let text = self.doc(uri);
         let mut edits: Vec<Value> = Vec::new();
         if let Some(sym) = symbol_at(text, line, character)
-            && defined_in_doc(text, &sym)
             && valid_identifier(new_name)
         {
-            let buf = crate::buffer::Buffer::new(text);
-            for (s, e) in scoped_occurrences(text, &sym) {
-                let (sl, sc) = buf.byte_to_position(s);
-                let (el, ec) = buf.byte_to_position(e);
-                edits.push(json!({
-                    "range": {
-                        "start": { "line": sl, "character": sc },
-                        "end": { "line": el, "character": ec }
-                    },
-                    "newText": new_name
-                }));
+            let parsed = sexp::parse(text);
+            let defs = definitions_in(text, &parsed);
+            if defs.iter().any(|d| d.name == sym) {
+                let buf = crate::buffer::Buffer::new(text);
+                for (s, e) in scoped_occurrences_in(text, &parsed, &defs, &sym) {
+                    let (sl, sc) = buf.byte_to_position(s);
+                    let (el, ec) = buf.byte_to_position(e);
+                    edits.push(json!({
+                        "range": {
+                            "start": { "line": sl, "character": sc },
+                            "end": { "line": el, "character": ec }
+                        },
+                        "newText": new_name
+                    }));
+                }
             }
         }
         let mut changes = serde_json::Map::new();
@@ -1015,15 +1029,8 @@ fn names_in_referenced_files(text: &str, dir: &Path) -> HashSet<String> {
 
 /// Which argument of the innermost open call the end of `before` is in (0 =
 /// the first argument), for `activeParameter`.
-fn active_argument(before: &str) -> usize {
-    let parsed = sexp::parse(before);
-    let mut nodes = &parsed.nodes;
-    let mut innermost: Option<&Node> = None;
-    while let Some(last) = nodes.last().filter(|n| !n.is_complete()) {
-        innermost = Some(last);
-        nodes = &last.children;
-    }
-    let Some(list) = innermost else {
+fn active_argument_in(before: &str, parsed: &sexp::Parsed) -> usize {
+    let Some(list) = sexp::innermost_open_list(parsed) else {
         return 0;
     };
     // Children after the head; a datum still being typed is the current one.
@@ -1035,9 +1042,8 @@ fn active_argument(before: &str) -> usize {
     if typing { args - 1 } else { args }
 }
 
-/// An LSP `Location` for the byte range `start..end` of `text`.
-fn range_location(text: &str, uri: &str, start: usize, end: usize) -> Value {
-    let buf = crate::buffer::Buffer::new(text);
+/// An LSP `Location` for the byte range `start..end` of `buf`.
+fn range_location_in(buf: &crate::buffer::Buffer, uri: &str, start: usize, end: usize) -> Value {
     let (sl, sc) = buf.byte_to_position(start);
     let (el, ec) = buf.byte_to_position(end);
     json!({
@@ -1047,6 +1053,12 @@ fn range_location(text: &str, uri: &str, start: usize, end: usize) -> Value {
             "end": { "line": el, "character": ec }
         }
     })
+}
+
+/// An LSP `Location` for the byte range `start..end` of `text`.
+fn range_location(text: &str, uri: &str, start: usize, end: usize) -> Value {
+    let buf = crate::buffer::Buffer::new(text);
+    range_location_in(&buf, uri, start, end)
 }
 
 /// Whether `text` defines `sym` (at any depth). Gates rename to a document's
@@ -1146,128 +1158,26 @@ fn diagnostic(start: (usize, usize), end: (usize, usize), message: &str) -> Valu
     diagnostic_with_severity(start, end, 1, message)
 }
 
-/// Balance-check Steel source: unmatched/mismatched `()[]{}`, unterminated
-/// strings, and unterminated block comments. Aware of `;` line comments,
-/// `"…"` strings (with `\` escapes), `#| … |#` (nestable) block comments,
-/// `#;` datum comments, and `#\x` character literals.
+/// Balance-check Steel source via [`sexp::parse`]'s structured errors:
+/// unmatched/mismatched `()[]{}`, unterminated strings, and unterminated `#|`
+/// block comments.
 fn steel_diagnostics(text: &str) -> Vec<Value> {
-    let chars: Vec<char> = text.chars().collect();
-    // LSP position (line, utf16-col) before each char, plus an end sentinel.
-    let mut pos = Vec::with_capacity(chars.len() + 1);
-    let (mut line, mut col) = (0usize, 0usize);
-    for &c in &chars {
-        pos.push((line, col));
-        if c == '\n' {
-            line += 1;
-            col = 0;
-        } else {
-            col += c.len_utf16();
-        }
+    let parsed = sexp::parse(text);
+    if parsed.errors.is_empty() {
+        return Vec::new();
     }
-    pos.push((line, col));
-
-    let mut diagnostics = Vec::new();
-    let mut stack: Vec<usize> = Vec::new(); // indices of open delimiters
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            ';' => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '"' => {
-                let start = i;
-                i += 1;
-                let mut closed = false;
-                while i < chars.len() {
-                    match chars[i] {
-                        '\\' => i += 2,
-                        '"' => {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                if !closed {
-                    diagnostics.push(diagnostic(
-                        pos[start],
-                        pos[chars.len()],
-                        "unterminated string",
-                    ));
-                }
-            }
-            '#' if i + 1 < chars.len() && chars[i + 1] == '\\' => {
-                // Character literal `#\x` — skip `#`, `\`, and the char.
-                i = (i + 3).min(chars.len());
-            }
-            '#' if i + 1 < chars.len() && chars[i + 1] == '|' => {
-                let start = i;
-                i += 2;
-                let mut depth = 1;
-                while i < chars.len() && depth > 0 {
-                    if chars[i] == '#' && i + 1 < chars.len() && chars[i + 1] == '|' {
-                        depth += 1;
-                        i += 2;
-                    } else if chars[i] == '|' && i + 1 < chars.len() && chars[i + 1] == '#' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                if depth > 0 {
-                    diagnostics.push(diagnostic(
-                        pos[start],
-                        pos[chars.len()],
-                        "unterminated block comment",
-                    ));
-                }
-            }
-            '#' if i + 1 < chars.len() && chars[i + 1] == ';' => i += 2, // datum comment marker
-            '(' | '[' | '{' => {
-                stack.push(i);
-                i += 1;
-            }
-            ')' | ']' | '}' => {
-                match stack.pop() {
-                    Some(open) => {
-                        let expected = match chars[open] {
-                            '(' => ')',
-                            '[' => ']',
-                            _ => '}',
-                        };
-                        if c != expected {
-                            diagnostics.push(diagnostic(
-                                pos[i],
-                                pos[i + 1],
-                                &format!("mismatched '{c}', expected '{expected}'"),
-                            ));
-                        }
-                    }
-                    None => diagnostics.push(diagnostic(
-                        pos[i],
-                        pos[i + 1],
-                        &format!("unmatched '{c}'"),
-                    )),
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    for open in stack {
-        let c = chars[open];
-        diagnostics.push(diagnostic(
-            pos[open],
-            pos[open + 1],
-            &format!("unmatched '{c}'"),
-        ));
-    }
-    diagnostics
+    let buf = crate::buffer::Buffer::new(text);
+    parsed
+        .errors
+        .iter()
+        .map(|err| {
+            diagnostic(
+                buf.byte_to_position(err.span.start),
+                buf.byte_to_position(err.span.end),
+                &err.message,
+            )
+        })
+        .collect()
 }
 
 /// Scheme special forms — syntax, not values, so they aren't in the engine's

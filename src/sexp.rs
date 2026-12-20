@@ -62,6 +62,13 @@ impl Node {
     }
 }
 
+/// A lexical or delimiter-balance error noticed while reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub span: Range<usize>,
+    pub message: String,
+}
+
 /// The result of reading a text: its top-level data plus what the reader ran
 /// into on the way.
 #[derive(Debug, Default)]
@@ -71,6 +78,8 @@ pub struct Parsed {
     pub stray_closers: usize,
     /// Whether the input ended inside a string or block comment.
     pub ends_in_literal: bool,
+    /// Balance and unterminated-literal diagnostics collected during `parse`.
+    pub errors: Vec<ParseError>,
 }
 
 /// A list being read.
@@ -82,6 +91,8 @@ struct Frame {
     prefix: Option<usize>,
     /// `#;` datum comments waiting to swallow the next datum.
     skip: usize,
+    /// Whether a mismatched closer already reported this frame's opener.
+    reported_mismatch: bool,
 }
 
 impl Frame {
@@ -92,6 +103,7 @@ impl Frame {
             children: Vec::new(),
             prefix: None,
             skip: 0,
+            reported_mismatch: false,
         }
     }
 
@@ -140,6 +152,7 @@ pub fn parse(text: &str) -> Parsed {
                 }
             }
             b'#' if b.get(i + 1) == Some(&b'|') => {
+                let start = i;
                 i += 2;
                 let mut depth = 1usize;
                 while i < len && depth > 0 {
@@ -153,7 +166,13 @@ pub fn parse(text: &str) -> Parsed {
                         i += 1;
                     }
                 }
-                out.ends_in_literal = depth > 0;
+                if depth > 0 {
+                    out.ends_in_literal = true;
+                    out.errors.push(ParseError {
+                        span: start..len,
+                        message: "unterminated block comment".into(),
+                    });
+                }
             }
             b'#' if b.get(i + 1) == Some(&b';') => {
                 stack.last_mut().unwrap().skip += 1;
@@ -180,22 +199,15 @@ pub fn parse(text: &str) -> Parsed {
             }
             b'"' => {
                 let start = i;
-                i += 1;
-                let mut closed = false;
-                while i < len {
-                    match b[i] {
-                        b'\\' => i += 2,
-                        b'"' => {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                let end = i.min(len);
+                let (end, closed) = string_end(b, start);
                 i = end;
-                out.ends_in_literal = !closed;
+                if !closed {
+                    out.ends_in_literal = true;
+                    out.errors.push(ParseError {
+                        span: start..len,
+                        message: "unterminated string".into(),
+                    });
+                }
                 stack.last_mut().unwrap().push(Node {
                     start,
                     end,
@@ -210,16 +222,7 @@ pub fn parse(text: &str) -> Parsed {
                 i += 1;
             }
             b')' | b']' | b'}' => {
-                // Only the closer that matches the innermost opener closes it:
-                // `(a]` is an unclosed list plus a stray `]`, not a pair.
-                let matches =
-                    stack.len() > 1 && closer_for(b[stack.last().unwrap().open]) == Some(c);
-                if matches {
-                    let f = stack.pop().unwrap();
-                    stack.last_mut().unwrap().push(close_frame(f, Some(i), len));
-                } else {
-                    out.stray_closers += 1;
-                }
+                handle_closer(&mut stack, &mut out, b, i, c, true);
                 i += 1;
             }
             _ => {
@@ -269,10 +272,7 @@ pub fn parse(text: &str) -> Parsed {
         }
     }
     // Unterminated lists run to the end of the input.
-    while stack.len() > 1 {
-        let f = stack.pop().unwrap();
-        stack.last_mut().unwrap().push(close_frame(f, None, len));
-    }
+    finish_unclosed(&mut stack, &mut out, b, len, true);
     let top = stack.pop().unwrap();
     // A dangling prefix with no datum (`'` at EOF) is just an atom.
     let mut nodes = top.children;
@@ -297,6 +297,70 @@ fn close_frame(f: Frame, close: Option<usize>, len: usize) -> Node {
             close,
         },
         children: f.children,
+    }
+}
+
+/// Handle a closing bracket `c` at byte `i`: close the innermost frame if its
+/// opener matches, else count a stray closer and (when `record_errors` is set)
+/// emit a mismatched/unmatched diagnostic.
+fn handle_closer(
+    stack: &mut Vec<Frame>,
+    out: &mut Parsed,
+    b: &[u8],
+    i: usize,
+    c: u8,
+    record_errors: bool,
+) {
+    let expected = (stack.len() > 1)
+        .then(|| closer_for(b[stack.last().unwrap().open]))
+        .flatten();
+    if expected == Some(c) {
+        let f = stack.pop().unwrap();
+        stack
+            .last_mut()
+            .unwrap()
+            .push(close_frame(f, Some(i), b.len()));
+        return;
+    }
+    out.stray_closers += 1;
+    if record_errors {
+        let msg = if let Some(exp) = expected {
+            stack.last_mut().unwrap().reported_mismatch = true;
+            format!("mismatched '{}', expected '{}'", c as char, exp as char)
+        } else {
+            format!("unmatched '{}'", c as char)
+        };
+        out.errors.push(ParseError {
+            span: i..i + 1,
+            message: msg,
+        });
+    }
+}
+
+/// Unwind any unclosed frames remaining at EOF, optionally emitting unmatched
+/// opener errors in source order.
+fn finish_unclosed(
+    stack: &mut Vec<Frame>,
+    out: &mut Parsed,
+    b: &[u8],
+    len: usize,
+    record_errors: bool,
+) {
+    let mut unclosed_opens = Vec::new();
+    while stack.len() > 1 {
+        let f = stack.pop().unwrap();
+        if record_errors && !f.reported_mismatch {
+            unclosed_opens.push(f.open);
+        }
+        stack.last_mut().unwrap().push(close_frame(f, None, len));
+    }
+    if record_errors {
+        for open in unclosed_opens.into_iter().rev() {
+            out.errors.push(ParseError {
+                span: open..open + 1,
+                message: format!("unmatched '{}'", b[open] as char),
+            });
+        }
     }
 }
 
@@ -348,24 +412,33 @@ pub fn open_form_start(text: &str) -> Option<usize> {
         .map(|n| n.start)
 }
 
-/// The operator (head symbol) of the innermost list still open at the end of
-/// `text` — the function whose arguments are being typed, for eldoc.
-pub fn enclosing_operator(text: &str) -> Option<String> {
-    let parsed = parse(text);
-    if parsed.ends_in_literal {
-        return None;
-    }
+/// The innermost list still open at the end of a [`Parsed`] tree, if any.
+pub fn innermost_open_list(parsed: &Parsed) -> Option<&Node> {
     let mut open: Option<&Node> = None;
     let mut nodes = &parsed.nodes;
     while let Some(last) = nodes.last().filter(|n| !n.is_complete()) {
         open = Some(last);
         nodes = &last.children;
     }
-    let head = open?.children.first()?;
+    open
+}
+
+/// The operator (head symbol) of the innermost open list in `parsed` (over `text`).
+pub fn enclosing_operator_in<'a>(text: &'a str, parsed: &Parsed) -> Option<&'a str> {
+    if parsed.ends_in_literal {
+        return None;
+    }
+    let head = innermost_open_list(parsed)?.children.first()?;
     // Only a symbol that is already complete: still typing it means it
     // continues to the end of `text`.
-    (matches!(head.kind, Kind::Atom) && head.end < text.len())
-        .then(|| text[head.start..head.end].to_string())
+    (matches!(head.kind, Kind::Atom) && head.end < text.len()).then(|| &text[head.start..head.end])
+}
+
+/// The operator (head symbol) of the innermost list still open at the end of
+/// `text` — the function whose arguments are being typed, for eldoc.
+pub fn enclosing_operator(text: &str) -> Option<String> {
+    let parsed = parse(text);
+    enclosing_operator_in(text, &parsed).map(str::to_string)
 }
 
 // --- Structural motion and editing (paredit-style) -------------------------
@@ -535,29 +608,25 @@ pub fn parse_generic(text: &str, literals: Option<&[Literal]>) -> Parsed {
                 });
                 i = end;
             }
-            b'\'' if heuristic && char_literal_end(text, i).is_some() => {
-                let end = char_literal_end(text, i).unwrap_or(i + 1);
-                stack.last_mut().unwrap().push(Node {
-                    start: i,
-                    end,
-                    kind: Kind::Str { closed: true },
-                    children: Vec::new(),
-                });
-                i = end;
+            b'\'' if heuristic => {
+                if let Some(end) = char_literal_end(text, i) {
+                    stack.last_mut().unwrap().push(Node {
+                        start: i,
+                        end,
+                        kind: Kind::Str { closed: true },
+                        children: Vec::new(),
+                    });
+                    i = end;
+                } else {
+                    i += 1;
+                }
             }
             b'(' | b'[' | b'{' => {
                 stack.push(Frame::new(i, i));
                 i += 1;
             }
             b')' | b']' | b'}' => {
-                let matches =
-                    stack.len() > 1 && closer_for(b[stack.last().unwrap().open]) == Some(c);
-                if matches {
-                    let f = stack.pop().unwrap();
-                    stack.last_mut().unwrap().push(close_frame(f, Some(i), len));
-                } else {
-                    out.stray_closers += 1;
-                }
+                handle_closer(&mut stack, &mut out, b, i, c, false);
                 i += 1;
             }
             _ if is_word_byte(c) => {
@@ -575,10 +644,7 @@ pub fn parse_generic(text: &str, literals: Option<&[Literal]>) -> Parsed {
             _ => i += 1,
         }
     }
-    while stack.len() > 1 {
-        let f = stack.pop().unwrap();
-        stack.last_mut().unwrap().push(close_frame(f, None, len));
-    }
+    finish_unclosed(&mut stack, &mut out, b, len, false);
     out.nodes = stack.pop().unwrap().children;
     out
 }

@@ -89,13 +89,4 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             callback: callback.0,
         },
     );
-    register_binary(
-        reg,
-        queue,
-        "tree-sitter-node-at",
-        |byte, callback: Callback| EditorCommand::TreeSitterNodeAt {
-            byte,
-            callback: callback.0,
-        },
-    );
 }

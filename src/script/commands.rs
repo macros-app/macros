@@ -519,12 +519,6 @@ pub enum EditorCommand {
         query: String,
         callback: String,
     },
-    /// Deliver the node chain covering `byte` (innermost first) to Steel fn
-    /// `callback`, one `"kind\tstart\tend"` record per line — "what am I inside?".
-    TreeSitterNodeAt {
-        byte: usize,
-        callback: String,
-    },
     /// Download, compile, and load a user tree-sitter grammar (see
     /// [`crate::grammar`]). Runs on the background executor; on success the active
     /// buffer re-highlights if it visits a matching file. Boxed so its six fields
@@ -1297,6 +1291,26 @@ impl EditorCommand {
         ) || matches!(self, RenderBuffer { quiet: false, .. })
     }
 }
+
+/// Constructor for a single-string-argument Evil command.
+pub type EvilArgCommandFn = fn(String) -> EditorCommand;
+
+/// Single-string-argument Evil commands shared between Scheme registration
+/// (`prims/modal.rs`) and synchronous Vim native dispatch (`editor/vim.rs`).
+pub const EVIL_ARG_COMMANDS: &[(&str, EvilArgCommandFn)] = &[
+    ("evil-use-register", EditorCommand::EvilUseRegister),
+    ("evil-insert-register", EditorCommand::EvilInsertRegister),
+    ("evil-macro-record", EditorCommand::EvilMacroRecord),
+    ("evil-macro-play", EditorCommand::EvilMacroPlay),
+    ("evil-set-mark", EditorCommand::EvilSetMark),
+    ("evil-goto-mark", |m| EditorCommand::EvilGotoMark(m, true)),
+    ("evil-goto-mark-line", |m| {
+        EditorCommand::EvilGotoMark(m, false)
+    }),
+    ("evil-ex", EditorCommand::EvilEx),
+    ("evil-replace-with", EditorCommand::EvilReplaceWith),
+    ("evil-ex-goto-line", EditorCommand::EvilExGotoLine),
+];
 
 /// One row of a transient popup: a key, its description, and the Steel command
 /// to run when it's pressed.

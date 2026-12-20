@@ -8,9 +8,7 @@
   (if (region-active?) (list (region-beginning) (region-end)) (list a b)))
 
 ;; Byte offset of the start of the line containing `pos`.
-(define (line-start-before pos)
-  (let loop ((i pos))
-    (if (or (= i 0) (equal? (buffer-substring (- i 1) i) "\n")) i (loop (- i 1)))))
+(define (line-start-before pos) (line-start-pos pos))
 
 ;; --- sort-lines (region, or whole buffer) -----------------------------------
 ;; A text ending in a newline splits to a trailing "" — sorting that would move
@@ -25,36 +23,19 @@
     (message "Sorted lines")))
 
 ;; --- case commands (region) -------------------------------------------------
-(define (upcase-region)
+(define (editing--transform-region f msg)
   (let* ((r (region-or (point) (point))) (s (car r)) (e (cadr r)))
     (when (< s e)
-      (replace-region s e (string-upcase (buffer-substring s e)))
-      (message "Upcased region"))))
-(define (downcase-region)
-  (let* ((r (region-or (point) (point))) (s (car r)) (e (cadr r)))
-    (when (< s e)
-      (replace-region s e (string-downcase (buffer-substring s e)))
-      (message "Downcased region"))))
+      (replace-region s e (f (buffer-substring s e)))
+      (message msg))))
+(define (upcase-region)     (editing--transform-region string-upcase "Upcased region"))
+(define (downcase-region)   (editing--transform-region string-downcase "Downcased region"))
+(define (capitalize-region) (editing--transform-region capitalize-words "Capitalized region"))
 (define (capitalize-token tok)
   (if (equal? tok "")
       tok
       (string-append (string-upcase (substring tok 0 1))
                      (string-downcase (substring tok 1 (string-length tok))))))
-;; Capitalize every whitespace-separated word, keeping the separators as they
-;; are: splitting on " " alone left words after a newline or tab untouched.
-(define (capitalize-words str)
-  (let loop ((cs (string->list str)) (word-start #t) (acc '()))
-    (if (null? cs)
-        (list->string (reverse acc))
-        (let ((c (car cs)))
-          (if (char-whitespace? c)
-              (loop (cdr cs) #t (cons c acc))
-              (loop (cdr cs) #f (cons (if word-start (char-upcase c) (char-downcase c)) acc)))))))
-(define (capitalize-region)
-  (let* ((r (region-or (point) (point))) (s (car r)) (e (cadr r)))
-    (when (< s e)
-      (replace-region s e (capitalize-words (buffer-substring s e)))
-      (message "Capitalized region"))))
 
 ;; --- goto-line (M-g g) ------------------------------------------------------
 (define (goto-line-cmd) (read-string "Goto line: " 'goto-line-finish))

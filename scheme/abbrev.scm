@@ -147,9 +147,8 @@
   (set! *abbrev-tables* (hash-insert *abbrev-tables* name t)))
 
 (define (abbrev--plist-get plist key)
-  (cond ((null? plist) #f)
-        ((eq? (car plist) key) (abbrev--unquote (cadr plist)))
-        (else (abbrev--plist-get (cddr plist) key))))
+  (let ((v (plist-get plist key)))
+    (if v (abbrev--unquote v) #f)))
 
 ;; Inside a quoted plist, '(:enable-function 'pred) stores (quote pred), not
 ;; pred — peel one quote level so prop values come out usable.
@@ -160,10 +159,7 @@
 
 ;; #t when KEY occurs in PLIST (even with a false value) — unlike
 ;; abbrev--plist-get, which cannot distinguish (:system #f) from absence.
-(define (abbrev--plist-has? key plist)
-  (cond ((null? plist) #f)
-        ((eq? (car plist) key) #t)
-        (else (abbrev--plist-has? key (cddr plist)))))
+(define (abbrev--plist-has? key plist) (plist-has? plist key))
 
 ;; (define-abbrev-table SYMBOL DEFINITIONS &optional DOCSTRING &rest PROPS)
 ;; Emacs signature. SYMBOL is the quoted table name; DEFINITIONS is a list of

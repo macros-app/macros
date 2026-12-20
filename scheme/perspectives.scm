@@ -18,7 +18,7 @@
 (define *perspectives* '())        ;; alist: project root -> last visited file, creation order
 (define *perspective-current* #f)  ;; root of the perspective shown in the title bar
 
-(define (perspectives-file) (string-append (persistence-dir) "/perspectives"))
+(define (perspectives-file) (persistence-file "perspectives"))
 
 ;; --- display names -----------------------------------------------------------
 

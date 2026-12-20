@@ -1,6 +1,8 @@
 //! The Scheme primitives, one module per API category ([`super::Section`]).
 //! Each module's `register` files its functions under its section(s);
-//! `build_engine` (registry.rs) calls them in turn.
+//! `build_engine` (registry.rs) calls [`register_all`].
+
+use std::sync::{Arc, OnceLock};
 
 use super::*;
 // `motions` shares the regex cache.
@@ -8,39 +10,110 @@ use super::*;
 pub(super) use regexp::re_search_forward_in;
 use regexp::regex;
 
-pub(super) mod anvil;
-pub(super) mod buffer_reads;
-pub(super) mod buffers;
-pub(super) mod crypto;
-pub(super) mod dap;
-pub(super) mod decorations;
-pub(super) mod editing;
-pub(super) mod faces;
-pub(super) mod files;
-pub(super) mod git;
-pub(super) mod grid;
-pub(super) mod help;
-pub(super) mod hexbuf;
-pub(super) mod hooks;
-pub(super) mod http;
-pub(super) mod keymaps;
-pub(super) mod languages;
-pub(super) mod lsp;
-pub(super) mod markers;
-pub(super) mod modal;
-pub(super) mod motions;
-pub(super) mod options;
-pub(super) mod overlays;
-pub(super) mod plotting;
-pub(super) mod process;
-pub(super) mod prompts;
-pub(super) mod regexp;
-pub(super) mod search;
-pub(super) mod sockets;
-pub(super) mod special_buffers;
-pub(super) mod spell;
-pub(super) mod sqlite;
-pub(super) mod text;
-pub(super) mod time;
-pub(super) mod tree_sitter;
-pub(super) mod ui;
+/// Register a Steel primitive that enqueues a command onto `queue`, supporting
+/// any arity without repeating `{ let q = queue.clone(); reg.register_fn(...) }`.
+/// Naming it `register_cmd!` preserves automatic doc-comment scraping in `api.rs`.
+macro_rules! register_cmd {
+    ($reg:expr, $queue:expr, $name:expr, ($($args:tt)*) => $body:expr) => {{
+        let q = ($queue).clone();
+        ($reg).register_fn($name, move |$($args)*| {
+            q.push($body);
+        });
+    }};
+}
+
+/// Register a parameterized snapshot reader (`($snap) => Ret { ... }` or
+/// `($snap, arg: T, ...) -> Ret { ... }`), eliminating `{ let shared = snapshot.clone(); ... }`.
+macro_rules! register_read {
+    ($reg:expr, $snapshot:expr, $name:expr, ($snap:ident $(, $($args:tt)*)?) -> $ret:ty $body:block) => {{
+        let shared = ($snapshot).clone();
+        ($reg).register_fn($name, move |$($($args)*)?| -> $ret {
+            let $snap = shared.load();
+            $body
+        });
+    }};
+}
+
+/// Register an async-ID-allocating command primitive (`ids.next()` → `id as usize`).
+macro_rules! register_id_cmd {
+    ($reg:expr, $queue:expr, $ids:expr, $name:expr, ($id:ident $(, $($args:tt)*)?) => $body:expr) => {{
+        let q = ($queue).clone();
+        let ids = ($ids).clone();
+        ($reg).register_fn($name, move |$($($args)*)?| -> usize {
+            let $id = ids.next();
+            q.push($body);
+            $id as usize
+        });
+    }};
+}
+
+/// Single source of truth for all `src/script/prims/*.rs` modules: generates
+/// `pub(super) mod ...`, [`PRIMS_DOC_SOURCES`] (for `api.rs` doc scraping),
+/// and [`register_all`] (for `registry.rs`).
+macro_rules! prims_modules {
+    (
+        extra: [$($extra:ident),* $(,)?],
+        standard: [$($name:ident),* $(,)?]
+    ) => {
+        $(pub(super) mod $extra;)*
+        $(pub(super) mod $name;)*
+
+        /// `(relative_path, source)` pairs for every `script/prims/*.rs` module.
+        pub(in crate::script) const PRIMS_DOC_SOURCES: &[(&str, &str)] = &[
+            $((concat!("script/prims/", stringify!($extra), ".rs"), include_str!(concat!(stringify!($extra), ".rs"))),)*
+            $((concat!("script/prims/", stringify!($name), ".rs"), include_str!(concat!(stringify!($name), ".rs"))),)*
+        ];
+
+        /// Register every primitive module into `reg`.
+        pub(in crate::script) fn register_all(
+            reg: &mut Registrar,
+            shared: &EngineShared,
+            api_cell: &Arc<OnceLock<Vec<ApiEntry>>>,
+        ) {
+            help::register(reg, shared, api_cell);
+            $($name::register(reg, shared);)*
+        }
+    };
+}
+
+prims_modules! {
+    extra: [help],
+    standard: [
+        editing,
+        grid,
+        hexbuf,
+        prompts,
+        keymaps,
+        languages,
+        faces,
+        text,
+        plotting,
+        spell,
+        modal,
+        tree_sitter,
+        lsp,
+        options,
+        buffers,
+        decorations,
+        files,
+        hooks,
+        special_buffers,
+        ui,
+        overlays,
+        time,
+        search,
+        git,
+        process,
+        dap,
+        http,
+        crypto,
+        sockets,
+        sqlite,
+        anvil,
+        buffer_reads,
+        markers,
+        motions,
+        regexp,
+        session,
+    ]
+}

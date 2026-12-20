@@ -365,6 +365,16 @@ fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsh
     );
     let p = push(queue);
     reg.register_fn("grid-clear-cell-faces", move || p(GridOp::ClearCellFaces));
+    let cell_fmt = |row: &SteelVal, col: &SteelVal| GridOp::CellFormat {
+        row: steel_index(row),
+        col: steel_col(col),
+        bold: None,
+        text: None,
+        fill: None,
+        num: None,
+        wrap: None,
+        bad_color: None,
+    };
     // `(grid-set-cell-bold row col #t)`: make a cell bold, or not — hand-set
     // formatting, as `grid-toggle-bold` does. It follows the cell through
     // sorts and row/column edits and undoes; it saves only to .xlsx (a
@@ -373,16 +383,11 @@ fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsh
     reg.register_fn(
         "grid-set-cell-bold",
         move |row: SteelVal, col: SteelVal, on: bool| {
-            p(GridOp::CellFormat {
-                row: steel_index(&row),
-                col: steel_col(&col),
-                bold: Some(on),
-                text: None,
-                fill: None,
-                num: None,
-                wrap: None,
-                bad_color: None,
-            })
+            let mut op = cell_fmt(&row, &col);
+            if let GridOp::CellFormat { bold, .. } = &mut op {
+                *bold = Some(on);
+            }
+            p(op)
         },
     );
     // `(grid-set-cell-wrap row col #t)`: Wrap Text on a cell, or off — as
@@ -392,23 +397,18 @@ fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsh
     reg.register_fn(
         "grid-set-cell-wrap",
         move |row: SteelVal, col: SteelVal, on: bool| {
-            p(GridOp::CellFormat {
-                row: steel_index(&row),
-                col: steel_col(&col),
-                bold: None,
-                text: None,
-                fill: None,
-                num: None,
-                wrap: Some(on),
-                bad_color: None,
-            })
+            let mut op = cell_fmt(&row, &col);
+            if let GridOp::CellFormat { wrap, .. } = &mut op {
+                *wrap = Some(on);
+            }
+            p(op)
         },
     );
     // `(grid-set-cell-text-color row col 'red)` /
     // `(grid-set-cell-fill-color row col 'yellow)`: a cell's hand-set text or
     // fill color, one of red orange yellow green blue purple; #f or 'none
     // removes it. A theme face `grid-<color>` overrides a color.
-    for (name, fill) in [
+    for (name, is_fill) in [
         ("grid-set-cell-text-color", false),
         ("grid-set-cell-fill-color", true),
     ] {
@@ -416,17 +416,20 @@ fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsh
         reg.register_fn(
             name,
             move |row: SteelVal, col: SteelVal, color: SteelVal| {
-                let (color, bad_color) = steel_palette_color(&color);
-                p(GridOp::CellFormat {
-                    row: steel_index(&row),
-                    col: steel_col(&col),
-                    bold: None,
-                    text: (!fill).then_some(color),
-                    fill: fill.then_some(color),
-                    num: None,
-                    wrap: None,
+                let (c, bad) = steel_palette_color(&color);
+                let mut op = cell_fmt(&row, &col);
+                if let GridOp::CellFormat {
+                    text,
+                    fill,
                     bad_color,
-                })
+                    ..
+                } = &mut op
+                {
+                    *text = (!is_fill).then_some(c);
+                    *fill = is_fill.then_some(c);
+                    *bad_color = bad;
+                }
+                p(op)
             },
         );
     }
@@ -438,16 +441,11 @@ fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsh
     reg.register_fn(
         "grid-set-cell-number-format",
         move |row: SteelVal, col: SteelVal, code: SteelVal| {
-            p(GridOp::CellFormat {
-                row: steel_index(&row),
-                col: steel_col(&col),
-                bold: None,
-                text: None,
-                fill: None,
-                num: Some(steel_name(&code)),
-                wrap: None,
-                bad_color: None,
-            })
+            let mut op = cell_fmt(&row, &col);
+            if let GridOp::CellFormat { num, .. } = &mut op {
+                *num = Some(steel_name(&code));
+            }
+            p(op)
         },
     );
     // `(grid-set-number-format "currency")`: the same on the selection (or

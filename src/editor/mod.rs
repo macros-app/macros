@@ -5176,24 +5176,6 @@ impl Editor {
         self.script.dispatch_action(&callback, Some(&records));
     }
 
-    /// Hand the node chain covering `byte` (innermost first) to Steel `callback`
-    /// as `"kind\tstart\tend"` records — lets a script ask "what am I inside?".
-    fn tree_sitter_node_at(&mut self, byte: usize, callback: String) {
-        let records = self
-            .active
-            .highlighter
-            .as_ref()
-            .map(|h| {
-                h.node_at(byte)
-                    .iter()
-                    .map(|(kind, start, end)| format!("{kind}\t{start}\t{end}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        self.script.dispatch_action(&callback, Some(&records));
-    }
-
     /// Run a keybinding/interactive Steel expression. A bare `(builtin)` applies
     /// synchronously (instant motion, etc.); anything else (user functions,
     /// argument calls) is dispatched to the engine thread so a slow script can't

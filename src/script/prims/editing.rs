@@ -24,37 +24,23 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         |name: String, spec: String| EditorCommand::SetLispIndent { name, spec },
     );
     register_unary(reg, queue, "snippet-expand", EditorCommand::SnippetExpand);
-    register_unary(reg, queue, "goto-char", |n: isize| {
-        EditorCommand::GotoChar(scheme_pos(n))
-    });
-    register_binary(reg, queue, "delete-region", |start: isize, end: isize| {
-        EditorCommand::DeleteRegion {
-            start: scheme_pos(start),
-            end: scheme_pos(end),
-        }
+    register_unary(reg, queue, "goto-char", |Pos(n)| EditorCommand::GotoChar(n));
+    register_binary(reg, queue, "delete-region", |Pos(start), Pos(end)| {
+        EditorCommand::DeleteRegion { start, end }
     });
     register_binary(
         reg,
         queue,
         "kill-region-between",
-        |start: isize, end: isize| EditorCommand::KillRegionBetween {
-            start: scheme_pos(start),
-            end: scheme_pos(end),
-        },
+        |Pos(start), Pos(end)| EditorCommand::KillRegionBetween { start, end },
     );
     // `(buffer-narrow start end)`: restrict the buffer to `[start, end)` — the
     // primitive behind `narrow-to-region` (scheme/narrow.scm). `widen` undoes it.
-    register_binary(reg, queue, "buffer-narrow", |start: isize, end: isize| {
-        EditorCommand::NarrowToRegion {
-            start: scheme_pos(start),
-            end: scheme_pos(end),
-        }
+    register_binary(reg, queue, "buffer-narrow", |Pos(start), Pos(end)| {
+        EditorCommand::NarrowToRegion { start, end }
     });
-    register_binary(reg, queue, "set-region", |start: isize, end: isize| {
-        EditorCommand::SetRegion {
-            start: scheme_pos(start),
-            end: scheme_pos(end),
-        }
+    register_binary(reg, queue, "set-region", |Pos(start), Pos(end)| {
+        EditorCommand::SetRegion { start, end }
     });
     {
         // `(set-selections '(a0 h0 a1 h1 …))` — replace the whole selection set
@@ -73,17 +59,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "replace-region",
-        |start: isize, end: isize, text| EditorCommand::ReplaceRegion {
-            start: scheme_pos(start),
-            end: scheme_pos(end),
-            text,
-        },
+        |Pos(start), Pos(end), text| EditorCommand::ReplaceRegion { start, end, text },
     );
-    register_binary(reg, queue, "insert-at", |pos: isize, text| {
-        EditorCommand::InsertAt {
-            pos: scheme_pos(pos),
-            text,
-        }
+    register_binary(reg, queue, "insert-at", |Pos(pos), text| {
+        EditorCommand::InsertAt { pos, text }
     });
     register_nullary(reg, queue, "undo-boundary", EditorCommand::UndoBoundary);
     // `(undo-amalgamate-begin)` … `(undo-amalgamate-end)` — fold every edit
@@ -100,7 +79,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "undo-amalgamate-end",
         EditorCommand::UndoAmalgamateEnd,
     );
-    register_unary(reg, queue, "undo-tree-dump", EditorCommand::UndoTreeDump);
+    register_unary(reg, queue, "undo-tree-dump", |Callback(cb)| {
+        EditorCommand::UndoTreeDump(cb)
+    });
     register_binary(reg, queue, "append-to-buffer", |name, text| {
         EditorCommand::AppendToBuffer { name, text }
     });

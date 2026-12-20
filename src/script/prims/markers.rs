@@ -11,8 +11,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         // `(make-marker pos)` → a marker id (allocated synchronously).
         let m = markers.clone();
-        reg.register_fn("make-marker", move |pos: isize| -> usize {
-            m.lock().unwrap().alloc(scheme_pos(pos)) as usize
+        reg.register_fn("make-marker", move |Pos(pos): Pos| -> usize {
+            m.lock().unwrap().alloc(pos) as usize
         });
     }
     {
@@ -23,9 +23,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // Point registers (`C-x r SPC`) use these.
         let m = markers.clone();
         let shared = snapshot.clone();
-        reg.register_fn("make-buffer-marker", move |pos: isize| -> usize {
+        reg.register_fn("make-buffer-marker", move |Pos(pos): Pos| -> usize {
             let mut store = m.lock().unwrap();
-            let id = store.alloc(scheme_pos(pos));
+            let id = store.alloc(pos);
             store.owners.insert(id, shared.load().name.clone());
             id as usize
         });
@@ -39,13 +39,13 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
     {
         let m = markers.clone();
-        reg.register_fn("set-marker", move |NonNeg64(id): NonNeg64, pos: isize| {
+        reg.register_fn("set-marker", move |NonNeg64(id): NonNeg64, Pos(pos): Pos| {
             let mut store = m.lock().unwrap();
             // A parked marker stays parked (its buffer isn't the active one).
             match store.parked.get_mut(&id) {
-                Some(p) => *p = scheme_pos(pos),
+                Some(p) => *p = pos,
                 None => {
-                    store.positions.insert(id, scheme_pos(pos));
+                    store.positions.insert(id, pos);
                 }
             }
         });

@@ -8,9 +8,10 @@
 ;;   C-=    er/expand     widen selection to the enclosing syntax node
 ;;   C--    er/contract   step back to the previous (narrower) selection
 ;;
-;; Built on `tree-sitter-node-at`, which returns the enclosing node chain
-;; (innermost → outermost) as "kind\tstart\tend" lines. We pick the smallest
-;; node that strictly contains the current selection.
+;; Built on `ts-ancestors`, which returns the enclosing node chain
+;; (innermost → outermost) as a flat `(kind start end …)` list synchronously
+;; from the published snapshot. We pick the smallest node that strictly
+;; contains the current selection.
 
 (define *er-history* '())     ; stack of (start end) we've expanded through
 
@@ -24,22 +25,21 @@
 (define (er--query-byte)
   (if (region-active?) (region-beginning) (point)))
 
-(define (er--parse-node rec)
-  (let ((parts (split-many rec "\t")))
-    (if (>= (length parts) 3)
-        (list (string->number (nth parts 1))      ; start byte
-              (string->number (nth parts 2)))     ; end byte
-        #f)))
+;; Convert flat `(kind start end …)` into `((start end) …)`.
+(define (er--ancestors->spans flat)
+  (let loop ((xs flat) (acc '()))
+    (if (or (null? xs) (null? (cdr xs)) (null? (cddr xs)))
+        (reverse acc)
+        (loop (cdddr xs) (cons (list (cadr xs) (caddr xs)) acc)))))
 
-;; Callback (run by tree-sitter-node-at): pick the smallest enclosing node
-;; strictly larger than the current selection and select it, remembering where
-;; we came from so er/contract can step back.
-(define (er--apply-expand records)
+;; C-= : expand the region to the enclosing syntax node. Expanding from a fresh
+;; (inactive) region resets the history so a stale stack can't replay.
+(define (er/expand)
+  (when (not (region-active?)) (set! *er-history* '()))
   (let* ((cur (er--current))
          (cs (nth cur 0))
          (ce (nth cur 1))
-         (nodes (filter (lambda (x) x)
-                        (map er--parse-node (non-empty-lines records))))
+         (nodes (er--ancestors->spans (ts-ancestors (er--query-byte))))
          ;; chain is innermost→outermost, so the first strictly-bigger node is
          ;; the smallest one that grows the selection.
          (bigger (filter (lambda (n)
@@ -51,12 +51,6 @@
         (let ((target (car bigger)))
           (set! *er-history* (cons (list cs ce) *er-history*))
           (set-region (nth target 0) (nth target 1))))))
-
-;; C-= : expand the region to the enclosing syntax node. Expanding from a fresh
-;; (inactive) region resets the history so a stale stack can't replay.
-(define (er/expand)
-  (when (not (region-active?)) (set! *er-history* '()))
-  (tree-sitter-node-at (er--query-byte) 'er--apply-expand))
 
 ;; C-- : shrink back to the previous selection on the expansion stack.
 (define (er/contract)

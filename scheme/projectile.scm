@@ -68,11 +68,11 @@
         (grep-files root pattern))))
 
 (define (projectile-grep-goto sel)
-  (let* ((parts (split-many sel ":"))
-         (ln (and (>= (length parts) 2) (string->number (nth parts 1)))))
+  (let* ((parts (grep-hit-parts sel))
+         (ln (and parts (string->number (nth parts 1)))))
     (when ln
       ;; grep-files reports 1-based line numbers; the jump is 0-based.
-      (find-file-goto-line (car parts) (max 0 (- ln 1))))))
+      (find-file-goto-line (nth parts 0) (max 0 (- ln 1))))))
 
 (define (projectile-grep)
   (if (project-root (buffer-directory))
@@ -128,7 +128,7 @@
 ;; and core.scm's mru-push.
 (define *projectile-recent* '())
 (define *projectile-recent-max* 20)
-(define (projectile-recent-file) (string-append (persistence-dir) "/projects"))
+(define (projectile-recent-file) (persistence-file "projects"))
 
 ;; Promote `root` to the front of the ring; persist immediately if it changed,
 ;; so a project survives a restart as soon as you open a file in it (no save or

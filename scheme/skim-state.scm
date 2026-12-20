@@ -54,15 +54,14 @@
        (string-append (if (starts-with? s "localhost") "http://" "https://") s))
       (else (string-append (skim--search-url) (skim--form-encode s))))))
 
-(define (skim--html-escape s)
-  (string-replace (string-replace (string-replace s "&" "&amp;") "<" "&lt;") "\"" "&quot;"))
+(define (skim--html-escape s) (html-escape s))
 
 (define (skim--url-last-segment url)
-  (let ((segs (filter (lambda (x) (not (equal? x ""))) (split-many (skim--strip-fragment url) "/"))))
-    (if (null? segs) url (last segs))))
+  (let ((b (basename (skim--strip-fragment url))))
+    (if (equal? b "") url b)))
 
 (define (skim--strip-query u) (car (split-many (skim--strip-fragment u) "?")))
 
-(define (skim--strip-trailing-slash u) (if (ends-with? u "/") (substring u 0 (- (string-length u) 1)) u))
+(define (skim--strip-trailing-slash u) (strip-trailing-slash u))
 
 (define (skim--hex-prefix hex n) (if (> (string-length hex) (* 2 n)) (substring hex 0 (* 2 n)) hex))

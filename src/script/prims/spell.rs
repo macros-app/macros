@@ -10,13 +10,19 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     reg.register_fn("spell-native-available?", crate::spell::available);
     // `(spell-check-text text callback)` — callback gets "start\tend\tword"
     // rows (byte offsets into text), newline-joined; "" when nothing is wrong.
-    register_binary(reg, queue, "spell-check-text", |text, callback| {
-        EditorCommand::SpellCheck { text, callback }
-    });
+    register_binary(
+        reg,
+        queue,
+        "spell-check-text",
+        |text, Callback(callback)| EditorCommand::SpellCheck { text, callback },
+    );
     // `(spell-suggest word callback)` — callback gets one suggestion per line.
-    register_binary(reg, queue, "spell-suggest", |word, callback| {
-        EditorCommand::SpellSuggest { word, callback }
-    });
+    register_binary(
+        reg,
+        queue,
+        "spell-suggest",
+        |word, Callback(callback)| EditorCommand::SpellSuggest { word, callback },
+    );
     register_unary(
         reg,
         queue,

@@ -1129,15 +1129,20 @@ mod engine_tests {
 
         // Bind by IDENTITY: a bare command procedure (a builtin here), not a
         // "name" string — so editor tooling sees a real reference.
-        engine
+        let bind_cmds = engine
             .eval(r#"(evil-define-key "normal" "rust" "space g l" lsp-find-references)"#)
-            .expect("bind by identity");
+            .expect("bind by identity")
+            .commands;
+        let bound_expr = bind_cmds
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::DefineKey(_, _, command) => Some(command.clone()),
+                _ => None,
+            })
+            .expect("DefineKey emitted");
         // The keypress evals the stored dispatcher, which calls the stored
         // procedure, which enqueues the real command.
-        let cmds = engine
-            .eval(r#"(evil-run-key "evil-normal:rust space g l")"#)
-            .unwrap()
-            .commands;
+        let cmds = engine.eval(&format!("({bound_expr})")).unwrap().commands;
         assert!(
             cmds.iter()
                 .any(|c| matches!(c, EditorCommand::LspReferences)),

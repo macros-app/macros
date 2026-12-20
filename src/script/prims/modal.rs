@@ -23,45 +23,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "evil-block-replace",
         EditorCommand::EvilBlockReplace,
     );
-    register_unary(
-        reg,
-        queue,
-        "evil-use-register",
-        EditorCommand::EvilUseRegister,
-    );
-    register_unary(
-        reg,
-        queue,
-        "evil-insert-register",
-        EditorCommand::EvilInsertRegister,
-    );
-    register_unary(
-        reg,
-        queue,
-        "evil-macro-record",
-        EditorCommand::EvilMacroRecord,
-    );
-    register_unary(reg, queue, "evil-macro-play", EditorCommand::EvilMacroPlay);
-    register_unary(reg, queue, "evil-set-mark", EditorCommand::EvilSetMark);
-    register_unary(reg, queue, "evil-ex", EditorCommand::EvilEx);
-    register_unary(
-        reg,
-        queue,
-        "evil-replace-with",
-        EditorCommand::EvilReplaceWith,
-    );
-    register_unary(
-        reg,
-        queue,
-        "evil-ex-goto-line",
-        EditorCommand::EvilExGotoLine,
-    );
-    register_unary(reg, queue, "evil-goto-mark", |m: String| {
-        EditorCommand::EvilGotoMark(m, true)
-    });
-    register_unary(reg, queue, "evil-goto-mark-line", |m: String| {
-        EditorCommand::EvilGotoMark(m, false)
-    });
+    for &(name, make) in EVIL_ARG_COMMANDS {
+        register_unary(reg, queue, name, make);
+    }
     {
         // `(set-jump-command! 'name)` — running `name` from a key is a jump:
         // the jump list and `''` record where it started (G, /, %, gd, …).

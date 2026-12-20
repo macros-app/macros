@@ -128,18 +128,12 @@
 ;; (string-length, not utf8-length): a multibyte cell like "café" occupies 4
 ;; columns on screen but 5 bytes, and byte-width padding left every column
 ;; containing non-ASCII text visibly short of its pipe.
-(define (org--pad s w) (string-append s (string-repeat " " (- w (string-length s)))))
+(define (org--pad s w) (pad-right s w))
 
 ;; Inclusive sublist `lines[a..b]`, clamped; '() when the range is empty.
 (define (org--slice lines a b)
-  (let ((n (length lines)))
-    (if (or (> a b) (>= a n) (< b 0))
-        '()
-        (let loop ((ls lines) (i 0) (acc '()))
-          (cond ((null? ls) (reverse acc))
-                ((> i b) (reverse acc))
-                ((>= i a) (loop (cdr ls) (+ i 1) (cons (car ls) acc)))
-                (else (loop (cdr ls) (+ i 1) acc)))))))
+  (let ((a (max 0 a)))
+    (if (> a b) '() (list-slice lines a (+ b 1)))))
 
 ;; ===========================================================================
 ;; Line predicates (pure; operate on a single line of text)
@@ -1161,10 +1155,7 @@
 ;; ===========================================================================
 ;; Layer 3b — HTML export (walks the AST)
 ;; ===========================================================================
-(define (org--escape-html s)
-  (replace-regexp-in-string ">" "&gt;"
-    (replace-regexp-in-string "<" "&lt;"
-      (replace-regexp-in-string "&" "&amp;" s))))
+(define (org--escape-html s) (html-escape s))
 
 ;; Split `s` around Org links ([[url]] / [[url][desc]]): link segments go
 ;; through `link-fn`, the text between them through `text-fn`, and the results

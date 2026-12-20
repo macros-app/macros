@@ -271,45 +271,7 @@ pub(crate) fn build_engine(shared: &EngineShared) -> (Engine, Vec<String>) {
     for (name, command) in nullary_commands() {
         register_nullary(&mut reg, queue, name, command.clone());
     }
-    prims::editing::register(&mut reg, shared);
-    prims::grid::register(&mut reg, shared);
-    prims::hexbuf::register(&mut reg, shared);
-    prims::prompts::register(&mut reg, shared);
-    prims::keymaps::register(&mut reg, shared);
-    prims::languages::register(&mut reg, shared);
-    prims::faces::register(&mut reg, shared);
-    prims::help::register(&mut reg, shared, &api_cell);
-    prims::text::register(&mut reg, shared);
-    prims::plotting::register(&mut reg, shared);
-    prims::spell::register(&mut reg, shared);
-    prims::modal::register(&mut reg, shared);
-    prims::tree_sitter::register(&mut reg, shared);
-    prims::lsp::register(&mut reg, shared);
-    prims::options::register(&mut reg, shared);
-    prims::buffers::register(&mut reg, shared);
-    prims::decorations::register(&mut reg, shared);
-    prims::files::register(&mut reg, shared);
-    prims::hooks::register(&mut reg, shared);
-    prims::special_buffers::register(&mut reg, shared);
-    prims::ui::register(&mut reg, shared);
-    prims::overlays::register(&mut reg, shared);
-    prims::time::register(&mut reg, shared);
-    prims::search::register(&mut reg, shared);
-    prims::git::register(&mut reg, shared);
-    prims::process::register(&mut reg, shared);
-    prims::dap::register(&mut reg, shared);
-    prims::http::register(&mut reg, shared);
-    prims::crypto::register(&mut reg, shared);
-    prims::sockets::register(&mut reg, shared);
-    prims::sqlite::register(&mut reg, shared);
-    prims::anvil::register(&mut reg, shared);
-    prims::buffer_reads::register(&mut reg, shared);
-    prims::markers::register(&mut reg, shared);
-    prims::motions::register(&mut reg, shared);
-    prims::regexp::register(&mut reg, shared);
-    // Session persistence (savehist / desktop) — see src/script/session.rs.
-    reg.section(Section::Session);
-    register_session(&mut reg, shared);
+    prims::register_all(&mut reg, shared, &api_cell);
     // The unlocked authinfo.gpg store behind scheme/secrets.scm.
     reg.section(Section::Secrets);
     crate::authinfo::register(&mut reg);

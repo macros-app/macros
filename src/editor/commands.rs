@@ -857,7 +857,6 @@ impl Editor {
             LspSemanticTokensRange(callback) => self.lsp_semantic_tokens_range(callback, cx),
             LspSemanticTokensDelta(callback) => self.lsp_semantic_tokens_delta(callback, cx),
             TreeSitterQuery { query, callback } => self.tree_sitter_query(query, callback),
-            TreeSitterNodeAt { byte, callback } => self.tree_sitter_node_at(byte, callback),
             EnableLsp => self.maybe_start_lsp(cx),
             other => return Err(other),
         }

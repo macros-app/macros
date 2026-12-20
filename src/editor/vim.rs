@@ -210,19 +210,10 @@ pub(super) fn native_command(expr: &str) -> Option<EditorCommand> {
         return None;
     }
     let arg = args.pop()?;
-    Some(match name.as_str() {
-        "evil-use-register" => EditorCommand::EvilUseRegister(arg),
-        "evil-insert-register" => EditorCommand::EvilInsertRegister(arg),
-        "evil-macro-record" => EditorCommand::EvilMacroRecord(arg),
-        "evil-macro-play" => EditorCommand::EvilMacroPlay(arg),
-        "evil-set-mark" => EditorCommand::EvilSetMark(arg),
-        "evil-goto-mark" => EditorCommand::EvilGotoMark(arg, true),
-        "evil-goto-mark-line" => EditorCommand::EvilGotoMark(arg, false),
-        "evil-ex" => EditorCommand::EvilEx(arg),
-        "evil-replace-with" => EditorCommand::EvilReplaceWith(arg),
-        "evil-ex-goto-line" => EditorCommand::EvilExGotoLine(arg),
-        _ => return None,
-    })
+    crate::script::EVIL_ARG_COMMANDS
+        .iter()
+        .find(|&&(cmd, _)| cmd == name)
+        .map(|&(_, make)| make(arg))
 }
 
 /// The first char of a register argument.

@@ -201,11 +201,13 @@ fn friendly_type(ty: &str) -> String {
         "String" | "str" | "SteelString" | "Cow" | "Name" => "string".into(),
         "bool" => "bool".into(),
         "isize" | "usize" | "i64" | "u64" | "i32" | "u32" | "u16" | "u8" | "NonNeg"
-        | "NonNeg64" => "int".into(),
+        | "NonNeg64" | "Pos" => "int".into(),
         "Port" => "port".into(),
         "f64" | "f32" => "number".into(),
+        "OptNum" => "number|#f".into(),
         "SteelVal" => "any".into(),
         "Callback" => "callback".into(),
+        "OptCallback" => "callback|#f".into(),
         "StringList" => "list<string>".into(),
         "Vec" | "VecDeque" => format!("list<{}>", arg(0)),
         "Option" => format!("{}|#f", arg(0)),
@@ -215,70 +217,12 @@ fn friendly_type(ty: &str) -> String {
     }
 }
 
-/// Rust sources whose registrations carry `//` doc comments, by path
-/// (relative to `src/`). Every `script/prims/*.rs` must be listed — the
-/// `doc_sources_cover_every_prims_file` test enforces it.
-const DOC_SOURCES: &[(&str, &str)] = &[
+/// Non-`prims/` Rust sources whose registrations carry `//` doc comments.
+/// Every `script/prims/*.rs` source is generated automatically by
+/// `prims_modules!` in `src/script/prims/mod.rs`.
+const EXTRA_DOC_SOURCES: &[(&str, &str)] = &[
     ("script/registry.rs", include_str!("registry.rs")),
-    ("script/session.rs", include_str!("session.rs")),
     ("authinfo.rs", include_str!("../authinfo.rs")),
-    ("script/prims/anvil.rs", include_str!("prims/anvil.rs")),
-    (
-        "script/prims/buffer_reads.rs",
-        include_str!("prims/buffer_reads.rs"),
-    ),
-    ("script/prims/buffers.rs", include_str!("prims/buffers.rs")),
-    ("script/prims/crypto.rs", include_str!("prims/crypto.rs")),
-    ("script/prims/dap.rs", include_str!("prims/dap.rs")),
-    (
-        "script/prims/decorations.rs",
-        include_str!("prims/decorations.rs"),
-    ),
-    ("script/prims/editing.rs", include_str!("prims/editing.rs")),
-    ("script/prims/faces.rs", include_str!("prims/faces.rs")),
-    ("script/prims/files.rs", include_str!("prims/files.rs")),
-    ("script/prims/git.rs", include_str!("prims/git.rs")),
-    ("script/prims/grid.rs", include_str!("prims/grid.rs")),
-    ("script/prims/hexbuf.rs", include_str!("prims/hexbuf.rs")),
-    ("script/prims/help.rs", include_str!("prims/help.rs")),
-    ("script/prims/hooks.rs", include_str!("prims/hooks.rs")),
-    ("script/prims/http.rs", include_str!("prims/http.rs")),
-    ("script/prims/keymaps.rs", include_str!("prims/keymaps.rs")),
-    (
-        "script/prims/languages.rs",
-        include_str!("prims/languages.rs"),
-    ),
-    ("script/prims/lsp.rs", include_str!("prims/lsp.rs")),
-    ("script/prims/markers.rs", include_str!("prims/markers.rs")),
-    ("script/prims/modal.rs", include_str!("prims/modal.rs")),
-    ("script/prims/motions.rs", include_str!("prims/motions.rs")),
-    ("script/prims/options.rs", include_str!("prims/options.rs")),
-    (
-        "script/prims/overlays.rs",
-        include_str!("prims/overlays.rs"),
-    ),
-    (
-        "script/prims/plotting.rs",
-        include_str!("prims/plotting.rs"),
-    ),
-    ("script/prims/process.rs", include_str!("prims/process.rs")),
-    ("script/prims/prompts.rs", include_str!("prims/prompts.rs")),
-    ("script/prims/regexp.rs", include_str!("prims/regexp.rs")),
-    ("script/prims/search.rs", include_str!("prims/search.rs")),
-    ("script/prims/sockets.rs", include_str!("prims/sockets.rs")),
-    (
-        "script/prims/special_buffers.rs",
-        include_str!("prims/special_buffers.rs"),
-    ),
-    ("script/prims/spell.rs", include_str!("prims/spell.rs")),
-    ("script/prims/sqlite.rs", include_str!("prims/sqlite.rs")),
-    ("script/prims/text.rs", include_str!("prims/text.rs")),
-    ("script/prims/time.rs", include_str!("prims/time.rs")),
-    (
-        "script/prims/tree_sitter.rs",
-        include_str!("prims/tree_sitter.rs"),
-    ),
-    ("script/prims/ui.rs", include_str!("prims/ui.rs")),
 ];
 
 /// name → the `//` comment block immediately above its registration.
@@ -286,7 +230,10 @@ fn rust_docs() -> &'static HashMap<String, String> {
     static DOCS: OnceLock<HashMap<String, String>> = OnceLock::new();
     DOCS.get_or_init(|| {
         let mut docs = HashMap::new();
-        for (_, src) in DOC_SOURCES {
+        for (_, src) in EXTRA_DOC_SOURCES
+            .iter()
+            .chain(super::prims::PRIMS_DOC_SOURCES.iter())
+        {
             scrape_rust_docs(src, &mut docs);
         }
         docs
@@ -640,8 +587,10 @@ mod tests {
             }
             let path = format!("script/prims/{name}");
             assert!(
-                DOC_SOURCES.iter().any(|(p, _)| *p == path),
-                "{path} is not in DOC_SOURCES"
+                super::super::prims::PRIMS_DOC_SOURCES
+                    .iter()
+                    .any(|(p, _)| *p == path),
+                "{path} is not in PRIMS_DOC_SOURCES"
             );
         }
     }

@@ -48,11 +48,7 @@
   (if (equal? text "") '() (split-many text "\n")))
 
 ;; Lower-case hex digits of a non-negative integer.
-(define (extras--hex n)
-  (let loop ((n n) (acc '()))
-    (let* ((d (modulo n 16))
-           (acc (cons (string-ref "0123456789abcdef" d) acc)))
-      (if (< n 16) (list->string acc) (loop (quotient n 16) acc)))))
+(define (extras--hex n) (number->string n 16))
 
 ;; At least four upper-case hex digits, as in U+00E9.
 (define (extras--hex4 n)
@@ -60,10 +56,7 @@
     (string-append (string-repeat "0" (- 4 (string-length h))) h)))
 
 ;; Octal digits, for what-cursor-position's Emacs-style #o field.
-(define (extras--octal n)
-  (let loop ((n n) (acc '()))
-    (let ((acc (cons (string-ref "01234567" (modulo n 8)) acc)))
-      (if (< n 8) (list->string acc) (loop (quotient n 8) acc)))))
+(define (extras--octal n) (number->string n 8))
 
 ;; A hex string ("1F600", "U+1F600", "#x41") as an integer, or #f.
 (define (extras--parse-hex s)
@@ -74,14 +67,10 @@
                   (else t))))
     (and (> (string-length t) 0)
          (<= (string-length t) 6)
-         (let loop ((cs (string->list t)) (n 0))
-           (if (null? cs)
-               n
-               (let ((c (car cs)))
-                 (let ((k (char->integer c)))
-                   (cond ((and (>= k 48) (<= k 57)) (loop (cdr cs) (+ (* n 16) (- k 48))))
-                         ((and (>= k 65) (<= k 70)) (loop (cdr cs) (+ (* n 16) (- k 55))))
-                         (else #f)))))))))
+         (not (starts-with? t "+"))
+         (not (starts-with? t "-"))
+         (let ((n (string->number t 16)))
+           (and (integer? n) (>= n 0) n)))))
 
 ;; A scalar value `integer->char` accepts.
 (define (extras--valid-code-point? n)
@@ -89,8 +78,7 @@
 
 ;; Case-insensitive unless the pattern has an upper-case letter (Emacs's
 ;; case-fold-search default for keep-lines and friends).
-(define (extras--fold-case pattern)
-  (if (equal? pattern (string-downcase pattern)) (string-append "(?i)" pattern) pattern))
+(define (extras--fold-case pattern) (fold-case-pattern pattern))
 
 ;; --- defuns ----------------------------------------------------------------------
 ;; Named function-like nodes across the bundled grammars. Lambdas and closures
@@ -271,11 +259,7 @@
 
 ;; delete-duplicate-lines: drop every repeat of an earlier line in the region
 ;; (whole buffer without one), keeping the first.
-(define (extras--dedup-lines lines)
-  (let loop ((ls lines) (seen (hash)) (acc '()))
-    (cond ((null? ls) (reverse acc))
-          ((hash-try-get seen (car ls)) (loop (cdr ls) seen acc))
-          (else (loop (cdr ls) (hash-insert seen (car ls) #t) (cons (car ls) acc))))))
+(define (extras--dedup-lines lines) (dedup lines))
 (define (delete-duplicate-lines)
   (let* ((span (if (region-active?) (extras--line-span (point) (point)) (list 0 (point-max))))
          (s (car span)) (e (cadr span))

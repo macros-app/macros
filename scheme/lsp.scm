@@ -249,17 +249,8 @@
 (define *lsp-formatters*   '())  ; ext  -> formatter spec (list | string)
 (define *lsp-auto-features* '()) ; ext  -> fn name to run on open/save
 
-(define (lsp--plist-get plist key)
-  (cond ((or (null? plist) (null? (cdr plist))) #f)
-        ((equal? (car plist) key) (car (cdr plist)))
-        (else (lsp--plist-get (cdr (cdr plist)) key))))
-;; Whether `key` was supplied at all — lets a flag default to on while still
-;; honoring an explicit `'key #f` (which `lsp--plist-get` can't distinguish from
-;; "absent").
-(define (lsp--plist-has? plist key)
-  (cond ((or (null? plist) (null? (cdr plist))) #f)
-        ((equal? (car plist) key) #t)
-        (else (lsp--plist-has? (cdr (cdr plist)) key))))
+(define (lsp--plist-get plist key) (plist-get plist key))
+(define (lsp--plist-has? plist key) (plist-has? plist key))
 
 (define (lsp-language lang . opts)
   (let ((exts     (lsp--plist-get opts 'extensions))

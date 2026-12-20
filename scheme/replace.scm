@@ -458,14 +458,10 @@
 
 ;; The distinct file paths of `path:line:text` grep hits, in order.
 (define (qr-unique-paths hits)
-  (let loop ((hs hits) (seen (hash)) (acc '()))
-    (if (null? hs)
-        (reverse acc)
-        (let ((p (let ((parts (grep-hit-parts (car hs))))
-                   (if parts (car parts) (car hs)))))
-          (if (hash-contains? seen p)
-              (loop (cdr hs) seen acc)
-              (loop (cdr hs) (hash-insert seen p #t) (cons p acc)))))))
+  (dedup (map (lambda (h)
+                (let ((parts (grep-hit-parts h)))
+                  (if parts (car parts) h)))
+              hits)))
 
 (define (pqr-start from to regexp?)
   (let ((root (project-root (buffer-directory))))

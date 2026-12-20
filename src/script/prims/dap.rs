@@ -15,28 +15,27 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // with `string->jsexpr`). The transport is protocol-free: dap.scm
         // stamps `seq` and owns the whole state machine. `cwd` "" = inherit;
         // on-exit "" = none (it receives the exit code as a string).
-        let q = queue.clone();
-        let ids = async_ids.clone();
-        reg.register_fn(
+        register_id_cmd!(
+            reg,
+            queue,
+            async_ids,
             "dap-start",
-            move |program: String,
-                  StringList(args): StringList,
-                  cwd: String,
-                  on_message: Callback,
-                  on_exit: Callback|
-                  -> usize {
-                let id = ids.next();
-                q.push(EditorCommand::DapStart(Box::new(DapStartArgs {
-                    id,
-                    program,
-                    args,
-                    env: crate::process::current(),
-                    cwd,
-                    on_message: on_message.0,
-                    on_exit: Some(on_exit.0).filter(|s| !s.is_empty()),
-                })));
-                id as usize
-            },
+            (
+                id,
+                program: String,
+                StringList(args): StringList,
+                cwd: String,
+                Callback(on_message): Callback,
+                OptCallback(on_exit): OptCallback
+            ) => EditorCommand::DapStart(Box::new(DapStartArgs {
+                id,
+                program,
+                args,
+                env: crate::process::current(),
+                cwd,
+                on_message,
+                on_exit,
+            }))
         );
     }
     {
@@ -49,22 +48,20 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg.register_fn(
             "dap-connect",
             move |host: String,
-                  port: usize,
-                  on_message: Callback,
-                  on_exit: Callback|
+                  Port(port): Port,
+                  Callback(on_message): Callback,
+                  OptCallback(on_exit): OptCallback|
                   -> Result<usize, String> {
-                // Reject rather than silently wrap (70000 as u16 = 4464).
-                let port = u16::try_from(port)
-                    .ok()
-                    .filter(|&p| p != 0)
-                    .ok_or_else(|| format!("dap-connect: invalid port {port}"))?;
+                if port == 0 {
+                    return Err("dap-connect: invalid port 0".into());
+                }
                 let id = ids.next();
                 q.push(EditorCommand::DapConnect {
                     id,
                     host,
                     port,
-                    on_message: on_message.0,
-                    on_exit: Some(on_exit.0).filter(|s| !s.is_empty()),
+                    on_message,
+                    on_exit,
                 });
                 Ok(id as usize)
             },

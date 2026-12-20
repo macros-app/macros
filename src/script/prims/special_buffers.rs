@@ -15,9 +15,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // auto-refresh).
     register_render_buffer(reg, queue, "render-buffer", false);
     register_render_buffer(reg, queue, "render-buffer-quiet", true);
-    register_unary(reg, queue, "goto-line", |n: isize| {
-        EditorCommand::GotoLine(scheme_pos(n))
-    });
+    register_unary(reg, queue, "goto-line", |Pos(n)| EditorCommand::GotoLine(n));
     register_unary(
         reg,
         queue,

@@ -80,14 +80,17 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         {
             let q = queue.clone();
             let shared = snapshot.clone();
-            reg.register_fn("guard-buffer-unchanged", move |on_stale: String| {
-                let s = shared.load();
-                q.push(EditorCommand::GuardBufferUnchanged {
-                    name: s.name.clone(),
-                    tick: s.tick,
-                    on_stale,
-                });
-            });
+            reg.register_fn(
+                "guard-buffer-unchanged",
+                move |Callback(on_stale): Callback| {
+                    let s = shared.load();
+                    q.push(EditorCommand::GuardBufferUnchanged {
+                        name: s.name.clone(),
+                        tick: s.tick,
+                        on_stale,
+                    });
+                },
+            );
         }
         // `(buffer-tick)` → the published buffer's edit counter, and
         // `(guard-buffer-tick name tick on-stale)` — the explicit-identity form
@@ -97,19 +100,18 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // guard with the name+tick captured when the text was sent for
         // checking, not with whatever the snapshot says when the reply lands.
         register_snapshot_read(reg, snapshot, "buffer-tick", |s| s.tick as usize);
-        {
-            let q = queue.clone();
-            reg.register_fn(
-                "guard-buffer-tick",
-                move |name: String, NonNeg(tick): NonNeg, on_stale: String| {
-                    q.push(EditorCommand::GuardBufferUnchanged {
-                        name,
-                        tick: tick as u64,
-                        on_stale,
-                    });
-                },
-            );
-        }
+        register_cmd!(
+            reg,
+            queue,
+            "guard-buffer-tick",
+            (name: String, NonNeg64(tick): NonNeg64, Callback(on_stale): Callback) => {
+                EditorCommand::GuardBufferUnchanged {
+                    name,
+                    tick,
+                    on_stale,
+                }
+            }
+        );
         // `(set-line-indent line cols)` gives buffer `line` a virtual left indent
         // of `cols` columns (display-only); `(clear-line-indents)` removes them
         // all. Drives Org's org-indent-mode look.

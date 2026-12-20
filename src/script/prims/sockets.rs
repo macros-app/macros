@@ -284,55 +284,50 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         let q = queue.clone();
         reg.register_fn(
             "socket-async-send",
-            move |NonNeg(id): NonNeg, hex_data: String| -> bool {
-                q.push(EditorCommand::SocketAsyncSend {
-                    id: id as u64,
-                    hex: hex_data,
-                });
+            move |NonNeg64(id): NonNeg64, hex_data: String| -> bool {
+                q.push(EditorCommand::SocketAsyncSend { id, hex: hex_data });
                 true
             },
         );
     }
     {
         let q = queue.clone();
-        reg.register_fn("socket-async-close", move |NonNeg(id): NonNeg| -> bool {
-            q.push(EditorCommand::SocketAsyncClose { id: id as u64 });
-            true
-        });
+        reg.register_fn(
+            "socket-async-close",
+            move |NonNeg64(id): NonNeg64| -> bool {
+                q.push(EditorCommand::SocketAsyncClose { id });
+                true
+            },
+        );
     }
+    register_id_cmd!(
+        reg,
+        queue,
+        async_ids,
+        "ws-connect",
+        (id, url: String, Callback(on_message): Callback, Callback(on_close): Callback) => {
+            EditorCommand::WsConnect {
+                id,
+                url,
+                on_message,
+                on_close,
+            }
+        }
+    );
     {
         let q = queue.clone();
-        let ids = async_ids.clone();
         reg.register_fn(
-            "ws-connect",
-            move |url: String, on_message: Callback, on_close: Callback| -> usize {
-                let id = ids.next();
-                let Callback(on_message) = on_message;
-                let Callback(on_close) = on_close;
-                q.push(EditorCommand::WsConnect {
-                    id,
-                    url,
-                    on_message,
-                    on_close,
-                });
-                id as usize
+            "ws-send",
+            move |NonNeg64(id): NonNeg64, text: String| -> bool {
+                q.push(EditorCommand::WsSend { id, text });
+                true
             },
         );
     }
     {
         let q = queue.clone();
-        reg.register_fn("ws-send", move |NonNeg(id): NonNeg, text: String| -> bool {
-            q.push(EditorCommand::WsSend {
-                id: id as u64,
-                text,
-            });
-            true
-        });
-    }
-    {
-        let q = queue.clone();
-        reg.register_fn("ws-close", move |NonNeg(id): NonNeg| -> bool {
-            q.push(EditorCommand::WsClose { id: id as u64 });
+        reg.register_fn("ws-close", move |NonNeg64(id): NonNeg64| -> bool {
+            q.push(EditorCommand::WsClose { id });
             true
         });
     }

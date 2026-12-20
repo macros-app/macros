@@ -48,9 +48,12 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // its unsaved edits are included — and the callback answers with
     // `(set-file-text path new-text)`. The callback may be run again (on fresh
     // text) if the text changes in between, so it should only compute.
-    register_binary(reg, queue, "edit-file-text", |path, callback| {
-        EditorCommand::EditFileText { path, callback }
-    });
+    register_binary(
+        reg,
+        queue,
+        "edit-file-text",
+        |path, Callback(callback)| EditorCommand::EditFileText { path, callback },
+    );
     // `(set-file-text path text)` — the answer to `edit-file-text`: puts `text`
     // into the buffer visiting `path` (one undoable edit, left for the user to
     // save), or atomically rewrites the file when no buffer has it open. Never
@@ -146,7 +149,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "register-globalized-minor-mode",
-        |name, mode, turn_on| EditorCommand::RegisterGlobalizedMinorMode {
+        |name, mode, Callback(turn_on)| EditorCommand::RegisterGlobalizedMinorMode {
             name,
             mode,
             turn_on,

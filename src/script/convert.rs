@@ -90,6 +90,39 @@ impl steel::rvals::FromSteelVal for Callback {
     }
 }
 
+/// An optional callback name: like [`Callback`], collapsing empty/false to `None`.
+pub(crate) struct OptCallback(pub(crate) Option<String>);
+
+impl steel::rvals::FromSteelVal for OptCallback {
+    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+        Callback::from_steelval(val).map(|Callback(s)| OptCallback((!s.is_empty()).then_some(s)))
+    }
+}
+
+/// A buffer byte position (accepts signed Scheme ints and clamps negative to 0).
+pub(crate) struct Pos(pub(crate) usize);
+
+impl steel::rvals::FromSteelVal for Pos {
+    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+        match val {
+            SteelVal::IntV(n) => Ok(Pos(scheme_pos(*n))),
+            _ => Err(steel::SteelErr::new(
+                steel::rerrs::ErrorKind::ConversionError,
+                format!("expected an integer position, found: {val}"),
+            )),
+        }
+    }
+}
+
+/// An optional floating-point number coerced from Int/Num/Rational (`None` otherwise).
+pub(crate) struct OptNum(pub(crate) Option<f64>);
+
+impl steel::rvals::FromSteelVal for OptNum {
+    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+        Ok(OptNum(steel_f64(val)))
+    }
+}
+
 /// A list-of-strings argument; anything in it that isn't a string (or
 /// symbol) is dropped, and a non-list is the empty list — the
 /// [`steel_string_list`] coercion, so it never fails to convert.

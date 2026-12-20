@@ -10,9 +10,12 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(anvil-eval source on-result)` evaluates `source` in the separate
         // REPL image; the printed result is delivered to the Scheme function
         // named `on-result` (in this engine) as a single string argument.
-        register_binary(reg, queue, "anvil-eval", |source, on_result| {
-            EditorCommand::AnvilEval { source, on_result }
-        });
+        register_binary(
+            reg,
+            queue,
+            "anvil-eval",
+            |source, Callback(on_result)| EditorCommand::AnvilEval { source, on_result },
+        );
     }
     {
         // `(anvil-interrupt)` cancels the REPL's current evaluation;

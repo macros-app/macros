@@ -37,9 +37,7 @@
     (cond ((< cp 128) 1) ((< cp 2048) 2) ((< cp 65536) 3) (else 4))))
 
 ;; UTF-8 byte length of a string — the byte-based twin of `string-length`.
-(define (utf8-length s)
-  (let loop ((chars (string->list s)) (n 0))
-    (if (null? chars) n (loop (cdr chars) (+ n (char-bytes (car chars)))))))
+(define (utf8-length s) (bytes-length (string->bytes s)))
 
 ;; Drop the first `n` BYTES of `s`, returning the remainder. Lets a scanner
 ;; advance past a match it located by byte offset (string-match).
@@ -91,6 +89,37 @@
           ((equal? (car opts) key) (cadr opts))
           (else (loop (cddr opts))))))
 
+;; Whether `key` is present in a flat (key value …) plist (distinguishes
+;; `#f` stored under `key` from `key` being absent).
+(define (plist-has? opts key)
+  (let loop ((opts opts))
+    (cond ((or (null? opts) (null? (cdr opts))) #f)
+          ((equal? (car opts) key) #t)
+          (else (loop (cddr opts))))))
+
+;; Whether any element of `lst` satisfies `pred`.
+(define (any? pred lst)
+  (cond ((null? lst) #f)
+        ((pred (car lst)) #t)
+        (else (any? pred (cdr lst)))))
+
+;; Map `f` over `lst`, keeping only non-#f results in order.
+(define (filter-map f lst)
+  (let loop ((xs lst) (acc '()))
+    (if (null? xs)
+        (reverse acc)
+        (let ((v (f (car xs))))
+          (loop (cdr xs) (if v (cons v acc) acc))))))
+
+;; Drop the first `n` elements of `lst` (empty list if `n >= (length lst)`).
+(define (list-drop lst n)
+  (if (or (<= n 0) (null? lst)) lst (list-drop (cdr lst) (- n 1))))
+
+;; Sublist of `lst` covering indices `[start, end)` (clamped safely).
+(define (list-slice lst start end)
+  (let ((n (- end start)))
+    (if (<= n 0) '() (take (list-drop lst start) n))))
+
 ;; Safe field access on a parsed JSON object (string->jsexpr hashes key by
 ;; symbol): the value, or #f when `o` isn't a hash or lacks `k`.
 (define (json-get o k) (if (hash? o) (hash-try-get o k) #f))
@@ -133,9 +162,13 @@
 ;; Concatenate a list of strings.
 (define (string-concat lst) (apply string-append lst))
 
-;; `s` repeated `n` times ("ab" 3 → "ababab"; n <= 0 → "").
+;; `s` repeated `n` times ("ab" 3 → "ababab"; n <= 0 → ""), linear time.
 (define (string-repeat s n)
-  (if (<= n 0) "" (string-append s (string-repeat s (- n 1)))))
+  (cond ((<= n 0) "")
+        ((= (string-length s) 1) (make-string n (car (string->list s))))
+        (else
+         (let loop ((i 0) (acc '()))
+           (if (>= i n) (apply string-append acc) (loop (+ i 1) (cons s acc)))))))
 
 ;; Pad `s` with trailing spaces to at least `width` CHARS (left-aligned; an
 ;; already-wide string is returned unchanged, never truncated).
@@ -151,12 +184,22 @@
 
 ;; Distinct elements of `lst`, preserving first-seen order. With the optional
 ;; `key` procedure, an element is dropped when its key repeats an earlier one's.
+;; Uses a hash table for scalar keys (O(n)) and falls back to `member` for
+;; composite keys like lists/pairs.
 (define (dedup lst . key)
   (let ((k (if (null? key) (lambda (x) x) (car key))))
-    (let loop ((lst lst) (seen '()) (acc '()))
-      (cond ((null? lst) (reverse acc))
-            ((member (k (car lst)) seen) (loop (cdr lst) seen acc))
-            (else (loop (cdr lst) (cons (k (car lst)) seen) (cons (car lst) acc)))))))
+    (let loop ((lst lst) (seen-h (hash)) (seen-l '()) (acc '()))
+      (if (null? lst)
+          (reverse acc)
+          (let* ((item (car lst))
+                 (kv (k item)))
+            (if (or (string? kv) (symbol? kv) (number? kv) (boolean? kv))
+                (if (hash-contains? seen-h kv)
+                    (loop (cdr lst) seen-h seen-l acc)
+                    (loop (cdr lst) (hash-insert seen-h kv #t) seen-l (cons item acc)))
+                (if (member kv seen-l)
+                    (loop (cdr lst) seen-h seen-l acc)
+                    (loop (cdr lst) seen-h (cons kv seen-l) (cons item acc)))))))))
 
 ;; The last `n` elements of `lst` (all of it when shorter). The first `n` is
 ;; Steel's builtin `(take lst n)`.
@@ -865,10 +908,124 @@
 (define *visit-result* 'idle)
 
 ;; --- small shared helpers -----------------------------------------------------
-;; Drop one trailing "/" (list-directory marks dirs with one; the editor reports
-;; changed directories without one — normalize before comparing or keying).
+;; Drop one trailing "/" (preserving bare "/").
 (define (strip-trailing-slash p)
-  (if (ends-with? p "/") (substring p 0 (- (string-length p) 1)) p))
+  (if (and (> (string-length p) 1) (ends-with? p "/"))
+      (substring p 0 (- (string-length p) 1))
+      p))
+
+;; Smart-case regexp folding: prepend `(?i)` when `pat` has no uppercase letters.
+(define (fold-case-pattern pat)
+  (if (equal? pat (string-downcase pat)) (string-append "(?i)" pat) pat))
+
+;; Capitalize every whitespace-separated word, keeping separators intact.
+(define (capitalize-words s)
+  (let loop ((cs (string->list s)) (word-start #t) (acc '()))
+    (if (null? cs)
+        (list->string (reverse acc))
+        (let ((c (car cs)))
+          (if (char-whitespace? c)
+              (loop (cdr cs) #t (cons c acc))
+              (loop (cdr cs) #f (cons (if word-start (char-upcase c) (char-downcase c)) acc)))))))
+
+;; Escape HTML special characters (`&`, `<`, `>`, `"`).
+(define (html-escape s)
+  (string-replace
+    (string-replace
+      (string-replace
+        (string-replace s "&" "&amp;")
+        "<" "&lt;")
+      ">" "&gt;")
+    "\"" "&quot;"))
+
+;; HTML/XML character reference decoding (named entities + decimal/hex numeric).
+(define *html-entity-table*
+  (let loop ((xs
+              '(("nbsp" . " ") ("amp" . "&") ("lt" . "<") ("gt" . ">") ("quot" . "\"")
+                ("apos" . "'") ("copy" . "©") ("reg" . "®") ("trade" . "™") ("hellip" . "…")
+                ("mdash" . "—") ("ndash" . "–") ("lsquo" . "‘") ("rsquo" . "’") ("ldquo" . "“")
+                ("rdquo" . "”") ("sbquo" . "‚") ("bdquo" . "„") ("laquo" . "«") ("raquo" . "»")
+                ("lsaquo" . "‹") ("rsaquo" . "›") ("bull" . "•") ("middot" . "·") ("deg" . "°")
+                ("plusmn" . "±") ("times" . "×") ("divide" . "÷") ("frac12" . "½") ("frac14" . "¼")
+                ("frac34" . "¾") ("sup1" . "¹") ("sup2" . "²") ("sup3" . "³") ("micro" . "µ")
+                ("para" . "¶") ("sect" . "§") ("cent" . "¢") ("pound" . "£") ("yen" . "¥")
+                ("euro" . "€") ("curren" . "¤") ("larr" . "←") ("rarr" . "→") ("uarr" . "↑")
+                ("darr" . "↓") ("harr" . "↔") ("lArr" . "⇐") ("rArr" . "⇒") ("hArr" . "⇔")
+                ("crarr" . "↵") ("le" . "≤") ("ge" . "≥") ("ne" . "≠") ("asymp" . "≈")
+                ("equiv" . "≡") ("infin" . "∞") ("sum" . "∑") ("prod" . "∏") ("minus" . "−")
+                ("radic" . "√") ("part" . "∂") ("nabla" . "∇") ("isin" . "∈") ("notin" . "∉")
+                ("cap" . "∩") ("cup" . "∪") ("and" . "∧") ("or" . "∨") ("not" . "¬")
+                ("forall" . "∀") ("exist" . "∃") ("empty" . "∅") ("prime" . "′") ("Prime" . "″")
+                ("alpha" . "α") ("beta" . "β") ("gamma" . "γ") ("delta" . "δ") ("epsilon" . "ε")
+                ("zeta" . "ζ") ("eta" . "η") ("theta" . "θ") ("iota" . "ι") ("kappa" . "κ")
+                ("lambda" . "λ") ("mu" . "μ") ("nu" . "ν") ("xi" . "ξ") ("omicron" . "ο")
+                ("pi" . "π") ("rho" . "ρ") ("sigma" . "σ") ("sigmaf" . "ς") ("tau" . "τ")
+                ("upsilon" . "υ") ("phi" . "φ") ("chi" . "χ") ("psi" . "ψ") ("omega" . "ω")
+                ("Alpha" . "Α") ("Beta" . "Β") ("Gamma" . "Γ") ("Delta" . "Δ") ("Theta" . "Θ")
+                ("Lambda" . "Λ") ("Pi" . "Π") ("Sigma" . "Σ") ("Phi" . "Φ") ("Psi" . "Ψ")
+                ("Omega" . "Ω") ("aacute" . "á") ("eacute" . "é") ("iacute" . "í") ("oacute" . "ó")
+                ("uacute" . "ú") ("yacute" . "ý") ("Aacute" . "Á") ("Eacute" . "É") ("Iacute" . "Í")
+                ("Oacute" . "Ó") ("Uacute" . "Ú") ("agrave" . "à") ("egrave" . "è") ("igrave" . "ì")
+                ("ograve" . "ò") ("ugrave" . "ù") ("Agrave" . "À") ("Egrave" . "È") ("acirc" . "â")
+                ("ecirc" . "ê") ("icirc" . "î") ("ocirc" . "ô") ("ucirc" . "û") ("auml" . "ä")
+                ("euml" . "ë") ("iuml" . "ï") ("ouml" . "ö") ("uuml" . "ü") ("yuml" . "ÿ")
+                ("Auml" . "Ä") ("Ouml" . "Ö") ("Uuml" . "Ü") ("szlig" . "ß") ("ntilde" . "ñ")
+                ("Ntilde" . "Ñ") ("ccedil" . "ç") ("Ccedil" . "Ç") ("aring" . "å") ("Aring" . "Å")
+                ("aelig" . "æ") ("AElig" . "Æ") ("oslash" . "ø") ("Oslash" . "Ø") ("atilde" . "ã")
+                ("otilde" . "õ") ("oelig" . "œ") ("scaron" . "š") ("Scaron" . "Š") ("zcaron" . "ž")
+                ("eth" . "ð") ("thorn" . "þ") ("iexcl" . "¡") ("iquest" . "¿") ("ordf" . "ª")
+                ("ordm" . "º") ("macr" . "¯") ("uml" . "¨") ("cedil" . "¸") ("acute" . "´")
+                ("circ" . "ˆ") ("tilde" . "˜") ("shy" . "") ("zwj" . "") ("zwnj" . "")
+                ("lrm" . "") ("rlm" . "") ("ensp" . " ") ("emsp" . " ") ("thinsp" . " ")
+                ("dagger" . "†") ("Dagger" . "‡") ("permil" . "‰") ("loz" . "◊") ("spades" . "♠")
+                ("clubs" . "♣") ("hearts" . "♥") ("diams" . "♦") ("check" . "✓") ("star" . "☆")
+                ("starf" . "★") ("hyphen" . "‐") ("dash" . "‐") ("excl" . "!") ("num" . "#")
+                ("dollar" . "$") ("percnt" . "%") ("lpar" . "(") ("rpar" . ")") ("ast" . "*")
+                ("plus" . "+") ("comma" . ",") ("period" . ".") ("sol" . "/") ("colon" . ":")
+                ("semi" . ";") ("equals" . "=") ("quest" . "?") ("commat" . "@") ("lsqb" . "[")
+                ("rsqb" . "]") ("bsol" . "\\") ("lowbar" . "_") ("grave" . "`") ("lcub" . "{")
+                ("rcub" . "}") ("verbar" . "|") ("vert" . "|") ("Hat" . "^") ("NewLine" . "\n")
+                ("Tab" . "\t") ("rang" . "⟩") ("lang" . "⟨") ("rceil" . "⌉") ("lceil" . "⌈")
+                ("rfloor" . "⌋") ("lfloor" . "⌊") ("sim" . "∼") ("cong" . "≅") ("sub" . "⊂")
+                ("sup" . "⊃") ("oplus" . "⊕") ("otimes" . "⊗") ("perp" . "⊥") ("sdot" . "⋅")))
+             (h (hash)))
+    (if (null? xs) h (loop (cdr xs) (hash-insert h (car (car xs)) (cdr (car xs)))))))
+
+(define *html-entity-fence* (string (integer->char 1)))
+(define *html-nbsp* (string (integer->char 160)))
+
+(define (html--codepoint->string cp nbsp)
+  (cond ((or (not cp) (< cp 9)) "")
+        ((and (>= cp 55296) (<= cp 57343)) "")
+        ((>= cp 1114112) "")
+        ((= cp 160) nbsp)
+        (else (string (integer->char cp)))))
+
+;; Decode HTML/XML character references (`&amp;`, `&#39;`, `&#x27;`, …).
+;; Optional `nbsp` string overrides how `&#160;` decodes (default `" "`).
+(define (html-decode-entities s . nbsp-arg)
+  (if (not (string-contains? s "&"))
+      s
+      (let* ((nbsp (if (null? nbsp-arg) " " (car nbsp-arg)))
+             (fenced (replace-regexp-in-string
+                      "&(#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,31});"
+                      (string-append *html-entity-fence* "${1}" *html-entity-fence*) s))
+             (pieces (split-many fenced *html-entity-fence*)))
+        (let loop ((ps pieces) (i 0) (acc '()))
+          (if (null? ps)
+              (string-join (reverse acc) "")
+              (loop (cdr ps) (+ i 1)
+                    (cons (if (even? i)
+                              (car ps)
+                              (let ((r (car ps)))
+                                (cond
+                                  ((or (starts-with? r "#x") (starts-with? r "#X"))
+                                   (html--codepoint->string (string->number (substring r 2 (string-length r)) 16) nbsp))
+                                  ((starts-with? r "#")
+                                   (html--codepoint->string (string->number (substring r 1 (string-length r))) nbsp))
+                                  (else (or (hash-try-get *html-entity-table* r)
+                                            (string-append "&" r ";"))))))
+                          acc)))))))
 
 ;; `s` cut to `n` chars with a trailing "…" when it's longer.
 (define (truncate-string s n)
@@ -972,3 +1129,12 @@
 (define (find-file-goto-line path line0)
   (open-file path)
   (goto-when-visiting "" path line0 0))
+
+;; ~/.config/macros, resolved in Rust (a per-engine temp dir under `cargo test`).
+(define (persistence-dir) (persistence-directory))
+
+;; The state file `name` under the persistence dir. Defined as syntax so it
+;; resolves `persistence-dir` at the call site (honoring test stubs).
+(define-syntax persistence-file
+  (syntax-rules ()
+    ((_ name) (string-append (persistence-dir) "/" name))))

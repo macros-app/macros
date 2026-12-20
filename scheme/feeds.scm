@@ -116,10 +116,7 @@
 
 ;; Expand a leading ~/ (an option value may use it; the Rust file primitives
 ;; want an absolute path).
-(define (ef--expand-home p)
-  (if (and (> (string-length p) 1) (equal? (substring p 0 2) "~/"))
-      (string-append (getenv "HOME") (substring p 1 (string-length p)))
-      p))
+(define (ef--expand-home p) (expand-file-name p))
 
 (define (ef--db-file) (ef--expand-home (ef--knob "feeds-db-file" *feeds-db-file*)))
 
@@ -140,13 +137,7 @@
           (else (loop (cdr cs) (cons (car cs) cur) acc)))))
 
 ;; UTF-8 byte length of `s` — overlay spans and click columns are byte-based.
-(define (ef--bytelen s)
-  (let loop ((cs (string->list s)) (n 0))
-    (if (null? cs)
-        n
-        (let ((cp (char->integer (car cs))))
-          (loop (cdr cs)
-                (+ n (cond ((< cp 128) 1) ((< cp 2048) 2) ((< cp 65536) 3) (else 4))))))))
+(define (ef--bytelen s) (utf8-length s))
 
 ;; First capture group of `pat` in `s`, or #f. Captures return STRINGS — the
 ;; only regex result that is safe to combine with char-indexed operations.
@@ -157,18 +148,12 @@
 (define (ef--matches? pat s) (not (null? (regexp-captures pat s))))
 
 ;; alist get with equal? keys, or #f.
-(define (ef--aget amap key)
-  (cond ((null? amap) #f)
-        ((equal? (car (car amap)) key) (cdr (car amap)))
-        (else (ef--aget (cdr amap) key))))
+(define (ef--aget amap key) (alist-ref amap key))
 
 ;; Pad/truncate `s` to exactly `w` display chars (char-indexed on purpose).
 (define (ef--fit s w)
   (let ((n (string-length s)))
-    (cond ((> n w) (substring s 0 w))
-          ((= n w) s)
-          (else (let loop ((s s) (n n))
-                  (if (= n w) s (loop (string-append s " ") (+ n 1))))))))
+    (if (> n w) (substring s 0 w) (pad-right s w))))
 
 (define (ef--truncate s w)
   (if (> (string-length s) w) (string-append (substring s 0 (- w 1)) "…") s))
@@ -198,62 +183,9 @@
         (string->list s))))
 
 ;; ── entities ────────────────────────────────────────────────────────────────
-;; Decode numeric refs (`&#39;` and `&#x2F;`) then the common named ones. Each
-;; numeric ref is fenced with the sentinel and converted in one char-walk.
-(define (ef--hexval s)
-  (let loop ((cs (string->list s)) (acc 0))
-    (if (null? cs)
-        acc
-        (let* ((i (char->integer (car cs)))
-               (v (cond ((and (>= i 48) (<= i 57)) (- i 48))
-                        ((and (>= i 97) (<= i 102)) (- i 87))
-                        ((and (>= i 65) (<= i 70)) (- i 55))
-                        (else 0))))
-          (loop (cdr cs) (+ (* acc 16) v))))))
-
-(define (ef--numeric-entities s)
-  (let* ((s (replace-regexp-in-string "&#[xX]([0-9a-fA-F]+);"
-                                      (string-append ef--soh-str "x$1" ef--soh-str) s))
-         (s (replace-regexp-in-string "&#([0-9]+);"
-                                      (string-append ef--soh-str "d$1" ef--soh-str) s))
-         (pieces (ef--split-char s ef--soh)))          ; text, code, text, code, …
-    (let loop ((ps pieces) (i 0) (acc '()))
-      (if (null? ps)
-          (ef--concat (reverse acc))
-          (loop (cdr ps) (+ i 1)
-                (cons (if (= 0 (modulo i 2))
-                          (car ps)
-                          (let* ((tok (car ps))
-                                 (kind (substring tok 0 1))
-                                 (num (substring tok 1 (string-length tok)))
-                                 (cp (if (equal? kind "x")
-                                         (ef--hexval num)
-                                         (or (string->number num) 32))))
-                            (if (and (> cp 8) (< cp 1114112))
-                                (list->string (list (integer->char cp)))
-                                " ")))
-                      acc))))))
-
-(define (ef--concat xs)
-  (let loop ((xs xs) (acc "")) (if (null? xs) acc (loop (cdr xs) (string-append acc (car xs))))))
-
-(define (ef--join xs sep)
-  (cond ((null? xs) "")
-        ((null? (cdr xs)) (car xs))
-        (else (string-append (car xs) sep (ef--join (cdr xs) sep)))))
-
-(define (ef--entities s)
-  (let* ((s (ef--numeric-entities s))
-         (s (replace-regexp-in-string "&nbsp;" " " s))
-         (s (replace-regexp-in-string "&lt;" "<" s))
-         (s (replace-regexp-in-string "&gt;" ">" s))
-         (s (replace-regexp-in-string "&quot;" "\"" s))
-         (s (replace-regexp-in-string "&apos;" "'" s))
-         (s (replace-regexp-in-string "&mdash;" "—" s))
-         (s (replace-regexp-in-string "&ndash;" "–" s))
-         (s (replace-regexp-in-string "&hellip;" "…" s))
-         (s (replace-regexp-in-string "&amp;" "&" s)))   ; LAST, or &amp;lt; double-decodes
-    s))
+(define (ef--concat xs) (string-concat xs))
+(define (ef--join xs sep) (string-join xs sep))
+(define (ef--entities s) (html-decode-entities s))
 
 ;; ── dates ───────────────────────────────────────────────────────────────────
 ;; Parse feed timestamps to unix epoch seconds via core.scm's `ymd->days`.
@@ -299,9 +231,7 @@
       (else (ef--now)))))
 
 (define (ef--date-string epoch)
-  (let* ((ymd (days->ymd (quotient epoch 86400)))
-         (y (car ymd)) (mo (car (cdr ymd))) (d (car (cdr (cdr ymd)))))
-    (string-append (number->string y) "-" (pad2 mo) "-" (pad2 d))))
+  (days->iso-date (quotient epoch 86400)))
 
 ;; ── feed parsing (RSS 2.0 + Atom) ───────────────────────────────────────────
 (define (ef--strip-cdata s)
