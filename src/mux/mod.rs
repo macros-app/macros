@@ -28,12 +28,15 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod daemon;
-pub mod http;
 pub mod ot;
 pub mod protocol;
 pub mod qr;
 pub mod server;
 pub mod transport;
+
+pub use byte_ot::{ClientId, HOST_CLIENT_ID};
+pub use tailnet::fs::{constant_time_eq, random_hex, write_bytes_atomic_private};
+pub use tailnet::http;
 
 /// Current wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -56,12 +59,6 @@ pub const MAX_INFLIGHT_OPS: usize = 64;
 /// Stable monotonic identifier for a buffer within a single host session.
 /// Never reused even if a buffer is renamed or killed.
 pub type BufferId = u64;
-
-/// Stable identifier for a connected client (`0` is reserved for the host).
-pub type ClientId = u64;
-
-/// Client ID reserved for edits originating on the host itself.
-pub const HOST_CLIENT_ID: ClientId = 0;
 
 /// The five first-class buffer kinds supported by the multiplexer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,25 +153,6 @@ impl TerminalResizePolicy {
     }
 }
 
-/// Constant-time byte comparison for bearer tokens and pairing codes.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Generate `n_bytes` of OS CSPRNG randomness encoded as lowercase hex.
-pub fn random_hex(n_bytes: usize) -> Result<String, String> {
-    let mut buf = vec![0u8; n_bytes];
-    getrandom::fill(&mut buf).map_err(|e| format!("OS CSPRNG error: {e}"))?;
-    Ok(hex::encode(buf))
-}
-
 /// Generate a human-readable 8-character single-use pairing code (`XXXX-XXXX`),
 /// omitting ambiguous glyphs (`0/O`, `1/I/L`).
 pub fn random_pair_code() -> Result<String, String> {
@@ -202,48 +180,6 @@ pub fn mux_cache_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("macros")
         .join("mux")
-}
-
-/// Atomically write sensitive bytes (`hosts.json`, `config.json`, ACME keys,
-/// pairing QR PNGs) to `path` with mode `0600` created from the very first open
-/// (zero `0644 -> 0600` TOCTOU window) and a randomized temp filename in `path`'s
-/// directory (ensuring parent dir is `0700` on Unix).
-pub fn write_bytes_atomic_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let suffix = random_hex(8).unwrap_or_else(|_| format!("{}", std::process::id()));
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("mux");
-    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(&tmp)
-        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write {}: {e}", tmp.display()));
-    }
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", path.display()));
-    }
-    Ok(())
 }
 
 /// Default sensitive-buffer exclusion globs (hidden from mux unless explicitly

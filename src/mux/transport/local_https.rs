@@ -11,13 +11,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme, StreamOwned};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, StreamOwned};
 use sha2::{Digest, Sha256};
 
 use super::{MuxConn, MuxStream, MuxTransport, PeerIdentity, TransportStatus};
-use crate::mux::constant_time_eq;
+
+#[cfg(test)]
+pub use ::tailnet::tls::client_tls_config;
 
 /// TLS-wrapped blocking TCP stream implementing [`MuxStream`].
 /// Completes the TLS handshake lazily on the per-connection thread so slow
@@ -210,109 +211,10 @@ impl MuxTransport for LocalHttpsTransport {
     }
 }
 
-/// A `rustls` client certificate verifier that pins a specific SHA-256 DER
-/// certificate fingerprint (used when attaching to a self-signed
-/// [`LocalHttpsTransport`] host).
-#[derive(Debug)]
-struct PinnedFingerprintVerifier {
-    expected_sha256_hex: String,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl ServerCertVerifier for PinnedFingerprintVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let got = hex::encode(Sha256::digest(end_entity.as_ref()));
-        if constant_time_eq(got.as_bytes(), self.expected_sha256_hex.as_bytes()) {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(format!(
-                "TLS certificate fingerprint mismatch: expected {}, got {got}",
-                self.expected_sha256_hex
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// Build a `rustls::ClientConfig` using Macros' `ring` provider:
-/// - When `pinned_fingerprint` is `Some(hex_sha256)`, verifies the server's
-///   exact certificate fingerprint (for `LocalHttpsTransport`).
-/// - When `None`, verifies against standard WebPKI + OS native roots (for real
-///   Let's Encrypt `*.ts.net` Tailscale certificates).
-pub fn client_tls_config(pinned_fingerprint: Option<&str>) -> Result<Arc<ClientConfig>, String> {
-    let provider = crate::net::crypto_provider();
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("rustls client versions: {e}"))?;
-
-    let cfg = if let Some(fp) = pinned_fingerprint {
-        let expected = fp.trim().to_ascii_lowercase();
-        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid SHA-256 certificate fingerprint (expected 64 hex chars)".into());
-        }
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedFingerprintVerifier {
-                expected_sha256_hex: expected,
-                provider,
-            }))
-            .with_no_client_auth()
-    } else {
-        let mut roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            let _ = roots.add(cert);
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
-    };
-
-    Ok(Arc::new(cfg))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::ServerName;
 
     #[test]
     fn local_https_accepts_pinned_client_and_rejects_wrong_fingerprint() {

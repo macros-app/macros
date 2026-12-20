@@ -17,10 +17,10 @@ use rustls::sign::CertifiedKey;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::mux::http::{HttpResp, http1_request};
-use crate::mux::{MAX_HTTP_BODY, write_bytes_atomic_private};
+use crate::fs::{write_bytes_atomic_private, write_json_atomic};
+use crate::http::{HttpResp, MAX_HTTP_BODY, http1_request};
 
-/// Production Let's Encrypt ACME v2 directory URL (overridable via `MUX_ACME_DIRECTORY`).
+/// Production Let's Encrypt ACME v2 directory URL (overridable via `TAILNET_ACME_DIRECTORY` or `MUX_ACME_DIRECTORY`).
 pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
 /// Hot-reloading TLS certificate resolver shared with `rustls::ServerConfig`.
@@ -68,7 +68,7 @@ pub fn certified_key_from_pem(cert_pem: &str, key_pem: &str) -> Result<Arc<Certi
         .ok_or_else(|| "no PRIVATE KEY block in PEM".to_string())?;
     let pkey = PrivateKeyDer::try_from(key_der)
         .map_err(|e| format!("invalid PKCS#8 private key DER: {e}"))?;
-    let provider = crate::net::crypto_provider();
+    let provider = crate::tls::crypto_provider();
     let signing_key = provider
         .key_provider
         .load_private_key(pkey)
@@ -147,7 +147,7 @@ pub fn save_cached_cert(
         issued_unix: now,
         renew_after_unix: now + 60 * 24 * 3600,
     };
-    crate::mux::config::write_json_atomic(&meta_p, &meta)?;
+    write_json_atomic(&meta_p, &meta)?;
     Ok(())
 }
 
@@ -220,7 +220,7 @@ struct AcmeChallenge {
 /// Issue a TLS certificate for `domain` via RFC 8555 ACME DNS-01, invoking
 /// `publish_txt(domain, txt_value)` (which calls Tailscale `/machine/set-dns`).
 ///
-/// Honors `MUX_ACME_DIRECTORY` (falls back to Let's Encrypt production).
+/// Honors `TAILNET_ACME_DIRECTORY` / `MUX_ACME_DIRECTORY` (falls back to Let's Encrypt production).
 /// Returns `(cert_chain_pem, private_key_pem)`.
 pub fn issue_cert_dns01<F>(
     directory_url: Option<&str>,
@@ -244,7 +244,9 @@ pub fn issue_cert_dns01_with_account_dir<F>(
 where
     F: FnMut(&str, &str) -> Result<(), String>,
 {
-    let env_dir = std::env::var("MUX_ACME_DIRECTORY").ok();
+    let env_dir = std::env::var("TAILNET_ACME_DIRECTORY")
+        .ok()
+        .or_else(|| std::env::var("MUX_ACME_DIRECTORY").ok());
     let dir_url = directory_url
         .or(env_dir.as_deref())
         .unwrap_or(LETS_ENCRYPT_DIRECTORY);

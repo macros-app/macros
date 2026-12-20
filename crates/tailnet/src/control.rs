@@ -15,11 +15,11 @@ use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::noise::{Keypair, Ts2021NoiseStream, bridge_noise_to_tokio};
-use crate::mux::MAX_HTTP_BODY;
-use crate::mux::config::write_json_atomic;
-use crate::mux::http::{MaybeTlsStream, connect_endpoint, http1_request, read_http_head_exact};
-use crate::mux::transport::{AuthMethod, PeerIdentity};
+use crate::fs::write_json_atomic;
+use crate::http::MAX_HTTP_BODY;
+use crate::http::{MaybeTlsStream, connect_endpoint, http1_request, read_http_head_exact};
+use crate::noise::{Keypair, Ts2021NoiseStream, bridge_noise_to_tokio};
+use crate::types::{AuthMethod, PeerIdentity};
 
 /// Tailscale control capability version advertised during TS2021 negotiation.
 pub const TS2021_CAP_VER: u32 = 106;
@@ -43,7 +43,7 @@ struct StoredIdentity {
     hostname: String,
 }
 
-/// RAII lockfile guard preventing two Macros processes from fighting over the
+/// RAII lockfile guard preventing two processes from fighting over the
 /// same persistent Tailscale device profile (`tailnet.lock`).
 /// Uses kernel `flock(LOCK_EX | LOCK_NB)` on Unix (automatically released on
 /// crash, immune to PID reuse / TOCTOU races).
@@ -71,7 +71,7 @@ impl ProfileLock {
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
                 return Err(format!(
-                    "Tailscale profile lock {} is held by another Macros process — use --mux-name or --mux-ephemeral",
+                    "Tailscale profile lock {} is held by another process (use a distinct hostname or ephemeral mode)",
                     path.display()
                 ));
             }
@@ -90,7 +90,7 @@ impl ProfileLock {
                     Ok(Self { path })
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-                    "Tailscale profile lock {} is held by another Macros process — use --mux-name or --mux-ephemeral",
+                    "Tailscale profile lock {} is held by another process (use a distinct hostname or ephemeral mode)",
                     path.display()
                 )),
                 Err(e) => Err(format!("lock {}: {e}", path.display())),
@@ -106,7 +106,7 @@ impl Drop for ProfileLock {
     }
 }
 
-/// Persistent (or ephemeral) cryptographic identity for one Macros Tailscale device.
+/// Persistent (or ephemeral) cryptographic identity for one Tailscale device.
 #[derive(Debug)]
 pub struct TailnetProfile {
     pub profile_dir: PathBuf,
@@ -119,8 +119,8 @@ pub struct TailnetProfile {
 }
 
 impl TailnetProfile {
-    /// Load or create a persistent profile under `<state_dir>/mux/profiles/<name>/`,
-    /// acquiring an exclusive lockfile to prevent two Macros processes from
+    /// Load or create a persistent profile under `<state_dir>/profiles/<name>/`,
+    /// acquiring an exclusive lockfile to prevent two processes from
     /// fighting over the same Tailscale node key. When `ephemeral` is true, fresh
     /// keys are generated in memory without writing to disk.
     pub fn open(state_dir: &Path, hostname: &str, ephemeral: bool) -> Result<Self, String> {
@@ -205,7 +205,7 @@ impl TailnetProfile {
         Hostinfo {
             hostname: self.hostname.clone(),
             os: std::env::consts::OS.to_string(),
-            backend_log_id: format!("macros-{}", self.hostname),
+            backend_log_id: format!("tailnet-{}", self.hostname),
             request_tags: Vec::new(),
             net_info: (preferred_derp > 0).then_some(NetInfo { preferred_derp }),
         }
@@ -232,7 +232,7 @@ fn sanitize_profile_name(raw: &str) -> String {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if clean.is_empty() {
-        "macros".to_string()
+        "tailnet".to_string()
     } else {
         clean
     }
@@ -744,7 +744,7 @@ impl Ts2021H2Client {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
-                .thread_name("mux-ts2021-h2")
+                .thread_name("tailnet-ts2021-h2")
                 .build()
                 .map_err(|e| format!("build ts2021 tokio runtime: {e}"))?,
         );

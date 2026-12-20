@@ -1,10 +1,9 @@
 //! Shared bounded HTTP/1.1 client, multi-address TCP/TLS dialer, endpoint
-//! parser, and retrying frame-reader utilities for `src/mux/`.
+//! parser, and retrying frame-reader utilities.
 //!
 //! Centralizes stream dialing (`MaybeTlsStream`), IPv6-safe `Host` formatting,
 //! bounded header/body reads, chunked transfer decoding, and exact `HTTP 101`
-//! upgrade header parsing used by `client.rs`, `tailnet/control.rs`,
-//! `tailnet/acme.rs`, and `tailnet/dataplane.rs`.
+//! upgrade header parsing used by `control`, `acme`, `dataplane`, and callers.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -13,8 +12,12 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
-use super::transport::local_https::client_tls_config;
-use super::{MAX_HTTP_BODY, MAX_HTTP_HEAD};
+use crate::tls::client_tls_config;
+
+/// Maximum HTTP response body accepted by [`http1_request`] (16 MiB).
+pub const MAX_HTTP_BODY: usize = 16 << 20;
+/// Maximum HTTP response header block size (64 KiB).
+pub const MAX_HTTP_HEAD: u64 = 64 << 10;
 
 /// Parsed endpoint extracted from an `https://`, `http://`, `wss://`, `ws://`,
 /// or bare `host[:port]` URL.

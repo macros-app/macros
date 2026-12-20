@@ -1,7 +1,12 @@
 use super::*;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -10,25 +15,26 @@ use rustls::ClientConnection;
 use rustls::pki_types::ServerName;
 use smoltcp::socket::tcp::Socket as TcpSocket;
 
-use super::control::{
-    ControlKeyResponse, DerpMap, DerpNode, DerpRegion, DnsConfig, MapResponse, RegisterRequest,
-    RegisterResponse, SetDnsRequest, UserProfile, WireNode,
-};
-use super::dataplane::{
-    DERP_FRAME_CLIENT_INFO, DERP_FRAME_KEEP_ALIVE, DERP_FRAME_RECV_PACKET, DERP_FRAME_SEND_PACKET,
-    DERP_FRAME_SERVER_INFO, DERP_FRAME_SERVER_KEY, DERP_MAGIC, TailnetTestClientStack,
-    derp_read_frame, derp_write_frame,
-};
-use super::noise::{
-    Keypair, Ts2021NoiseStream, bridge_noise_to_tokio, nacl_box_open, wg_finish_initiator,
-    wg_initiate,
-};
 use crate::mux::BufferId;
 use crate::mux::PeerPermissions;
 use crate::mux::protocol::{BufferSummary, ClientMsg, ErrorCode, ServerMsg};
 use crate::mux::server::{MuxBackend, MuxHub, MuxServer};
 use crate::mux::transport::AuthPolicy;
 use crate::mux::transport::local_https::client_tls_config;
+use ::tailnet::control::{
+    ControlKeyResponse, DerpMap, DerpNode, DerpRegion, DnsConfig, MapResponse, RegisterRequest,
+    RegisterResponse, SetDnsRequest, Ts2021H2Client, UserProfile, WireNode,
+    fetch_control_public_key,
+};
+use ::tailnet::dataplane::{
+    DERP_FRAME_CLIENT_INFO, DERP_FRAME_KEEP_ALIVE, DERP_FRAME_RECV_PACKET, DERP_FRAME_SEND_PACKET,
+    DERP_FRAME_SERVER_INFO, DERP_FRAME_SERVER_KEY, DERP_MAGIC, DerpClient, TailnetTestClientStack,
+    derp_read_frame, derp_write_frame,
+};
+use ::tailnet::noise::{
+    Keypair, Ts2021NoiseStream, bridge_noise_to_tokio, nacl_box_open, wg_finish_initiator,
+    wg_initiate,
+};
 
 type DerpPeerTx = Sender<([u8; 32], Vec<u8>)>;
 type DerpPeersMap = Arc<Mutex<HashMap<[u8; 32], DerpPeerTx>>>;

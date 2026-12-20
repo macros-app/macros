@@ -3,7 +3,7 @@
 //! - **WireGuard peer engine** (`WgPeerTable` handling Type 1/2/4 over DERP/UDP).
 //! - **`smoltcp` userspace dual-stack IPv4 + IPv6 TCP listener on `:443`**
 //!   bridging accepted TCP sockets into `rustls::ServerConnection` + `WhoIs`
-//!   [`PeerIdentity`] -> [`MuxConn`].
+//!   [`PeerIdentity`] -> [`TailnetConn`].
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -19,19 +19,16 @@ use smoltcp::socket::tcp::{
     Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
 };
 use smoltcp::time::Instant as SmolInstant;
-#[cfg(test)]
 use smoltcp::wire::IpEndpoint;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 
-use super::control::NetmapState;
-use super::noise::{
+use crate::control::NetmapState;
+use crate::http::{MaybeTlsStream, connect_endpoint, read_exact_retrying, read_http_head_exact};
+use crate::noise::{
     Keypair, WG_MSG_INITIATION, WG_MSG_RESPONSE, WG_MSG_TRANSPORT, WgHandshakeInitiator, WgSession,
     nacl_box_seal, wg_finish_initiator, wg_respond_with_ts,
 };
-use crate::mux::http::{
-    MaybeTlsStream, connect_endpoint, read_exact_retrying, read_http_head_exact,
-};
-use crate::mux::transport::{MuxConn, MuxStream};
+use crate::types::{TailnetConn, TailnetStream};
 
 /// Tailscale DERP v2 protocol constants.
 pub const DERP_MAGIC: &[u8; 8] = b"DERP\xF0\x9F\x94\x91";
@@ -338,9 +335,10 @@ impl WgPeerTable {
     }
 }
 
-// ── smoltcp Virtual IP Device + ChannelStream (MuxStream) ───────────────────
+// ── smoltcp Virtual IP Device + ChannelStream (TailnetStream) ───────────────────
 
 /// In-memory IP packet queue implementing `smoltcp::phy::Device` (`Medium::Ip`).
+#[derive(Default)]
 pub struct VirtualIpDevice {
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
@@ -410,7 +408,7 @@ impl Device for VirtualIpDevice {
 }
 
 /// Shared bidirectional byte pipe bridging one `smoltcp` TCP socket to a blocking
-/// `rustls::ServerConnection` thread inside `MuxServer`.
+/// `rustls::ServerConnection` thread on the host.
 #[derive(Default)]
 struct PipeInner {
     rx: VecDeque<u8>,
@@ -542,7 +540,7 @@ impl Write for ChannelPipe {
     }
 }
 
-/// TLS-wrapped userspace TCP stream implementing [`MuxStream`].
+/// TLS-wrapped userspace TCP stream implementing [`TailnetStream`].
 pub struct TailnetTlsStream {
     inner: StreamOwned<ServerConnection, ChannelPipe>,
 }
@@ -580,7 +578,7 @@ impl Drop for TailnetTlsStream {
     }
 }
 
-impl MuxStream for TailnetTlsStream {
+impl TailnetStream for TailnetTlsStream {
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         let (lock, cv) = &*self.inner.sock.inner;
         lock.lock().unwrap().read_timeout = dur;
@@ -620,7 +618,7 @@ pub struct TailnetDataPlane {
     peers: WgPeerTable,
     netmap: Arc<RwLock<NetmapState>>,
     tls_cfg: Arc<ServerConfig>,
-    accept_tx: std::sync::mpsc::Sender<MuxConn>,
+    accept_tx: std::sync::mpsc::Sender<TailnetConn>,
     start_instant: Instant,
 }
 
@@ -632,7 +630,7 @@ impl TailnetDataPlane {
         listen_port: u16,
         netmap: Arc<RwLock<NetmapState>>,
         tls_cfg: Arc<ServerConfig>,
-        accept_tx: std::sync::mpsc::Sender<MuxConn>,
+        accept_tx: std::sync::mpsc::Sender<TailnetConn>,
     ) -> Self {
         let mut device = VirtualIpDevice::new();
         let cfg = IfaceConfig::new(HardwareAddress::Ip);
@@ -720,7 +718,7 @@ impl TailnetDataPlane {
                     .ok()
                     .and_then(|tls_stream| {
                         self.accept_tx
-                            .send(MuxConn {
+                            .send(TailnetConn {
                                 stream: Box::new(tls_stream),
                                 peer: peer_identity,
                             })
@@ -894,7 +892,7 @@ pub fn extract_dst_ip(ip_pkt: &[u8]) -> Option<IpAddr> {
 
 /// Helper for tests: construct a `smoltcp` client-side IP stack that
 /// opens a TCP connection to `dst_ip:dst_port` over a `WgSession` + `DerpClient`!
-#[cfg(test)]
+#[doc(hidden)]
 pub struct TailnetTestClientStack {
     pub device: VirtualIpDevice,
     pub iface: Interface,
@@ -903,7 +901,6 @@ pub struct TailnetTestClientStack {
     start: Instant,
 }
 
-#[cfg(test)]
 impl TailnetTestClientStack {
     pub fn new(local_v4: Ipv4Addr, dst_v4: Ipv4Addr, dst_port: u16) -> Self {
         let mut device = VirtualIpDevice::new();

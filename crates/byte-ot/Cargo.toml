@@ -1,0 +1,19 @@
+[package]
+name = "byte-ot"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight, TP1-convergent 1D UTF-8 byte-range Operational Transformation with bounded revision ring and origin-tagged selective undo"
+repository = "https://github.com/macros-app/macros"
+authors = ["Kyle Gwinnup"]
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"

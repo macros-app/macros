@@ -545,7 +545,7 @@ pub fn bridge_noise_to_tokio<S: Read + Write + Send + 'static>(
     });
 
     let _ = std::thread::Builder::new()
-        .name("mux-ts2021-pump".into())
+        .name("tailnet-ts2021-pump".into())
         .spawn(move || {
             let mut buf = [0u8; 8192];
             while !shutdown.load(Ordering::Relaxed) {
@@ -599,7 +599,7 @@ pub fn read_ts2021_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
         1 => {}
         _ => unreachable!(),
     }
-    crate::mux::http::read_exact_retrying(
+    crate::http::read_exact_retrying(
         r,
         &mut hdr[1..],
         std::time::Duration::from_secs(10),
@@ -607,12 +607,7 @@ pub fn read_ts2021_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     )?;
     let len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
     let mut buf = vec![0u8; len];
-    crate::mux::http::read_exact_retrying(
-        r,
-        &mut buf,
-        std::time::Duration::from_secs(10),
-        "TS2021",
-    )?;
+    crate::http::read_exact_retrying(r, &mut buf, std::time::Duration::from_secs(10), "TS2021")?;
     Ok((hdr[0], buf))
 }
 
@@ -947,7 +942,7 @@ pub fn wg_respond_with_ts(
     }
     let mac1_key = blake2s_hash2(WG_LABEL_MAC1, &local_static.public);
     let expected_mac1 = blake2s_mac16(&mac1_key, &init_pkt[..116]);
-    if !super::super::super::constant_time_eq(&expected_mac1, &init_pkt[116..132]) {
+    if !crate::fs::constant_time_eq(&expected_mac1, &init_pkt[116..132]) {
         return Err("WireGuard initiation MAC1 mismatch".into());
     }
 

@@ -933,6 +933,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
 
 [[package]]
+name = "byte-ot"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5039,14 +5046,12 @@ dependencies = [
  "alacritty_terminal",
  "arc-swap",
  "base64 0.23.1",
- "blake2",
  "block2 0.6.2",
+ "byte-ot",
  "bytes",
  "cc",
- "chacha20poly1305",
  "codebook-tree-sitter-latex",
  "codebook-tree-sitter-typst",
- "crypto_secretbox",
  "csv-core",
  "dirs 7.0.0",
  "encoding_rs",
@@ -5076,15 +5081,11 @@ dependencies = [
  "qrcode",
  "rcgen",
  "regex",
- "ring",
  "ropey",
  "rusqlite",
  "rustc-hash 2.1.5",
  "rustls",
  "rustls-native-certs",
- "rustls-pki-types",
- "ruzstd",
- "salsa20",
  "semver",
  "serde",
  "serde_json",
@@ -5093,6 +5094,7 @@ dependencies = [
  "smoltcp",
  "steel-core",
  "streaming-iterator",
+ "tailnet",
  "tokio",
  "tree-sitter",
  "tree-sitter-bash",
@@ -5128,9 +5130,7 @@ dependencies = [
  "unicode-width 0.2.3",
  "ureq",
  "uuid",
- "webpki-roots",
  "winresource",
- "x25519-dalek",
 ]
 
 [[package]]
@@ -8185,6 +8185,36 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
+]
+
+[[package]]
+name = "tailnet"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake2",
+ "bytes",
+ "chacha20poly1305",
+ "crypto_secretbox",
+ "getrandom 0.4.4",
+ "h2",
+ "hex",
+ "http",
+ "libc",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "ruzstd",
+ "salsa20",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smoltcp",
+ "tokio",
+ "webpki-roots",
+ "x25519-dalek",
 ]
 
 [[package]]

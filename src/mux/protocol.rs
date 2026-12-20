@@ -29,31 +29,7 @@ pub const BIN_HEADER_LEN: usize = 9;
 /// Payload threshold above which `encode_server_frame` may compress JSON with deflate.
 pub const COMPRESS_THRESHOLD_BYTES: usize = 32 * 1024;
 
-/// A single UTF-8 byte-range replacement on a text buffer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ByteEdit {
-    /// Start byte offset (inclusive) before the edit.
-    pub start: usize,
-    /// End byte offset (exclusive) before the edit.
-    pub end: usize,
-    /// Replacement UTF-8 text.
-    pub text: String,
-}
-
-impl ByteEdit {
-    pub fn new(start: usize, end: usize, text: impl Into<String>) -> Self {
-        Self {
-            start,
-            end,
-            text: text.into(),
-        }
-    }
-
-    /// Net change in byte length (`new_len - old_len`).
-    pub fn delta(&self) -> isize {
-        self.text.len() as isize - (self.end.saturating_sub(self.start)) as isize
-    }
-}
+pub use byte_ot::ByteEdit;
 
 /// Summary metadata for one buffer exposed by a host session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

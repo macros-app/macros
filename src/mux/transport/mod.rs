@@ -5,109 +5,19 @@
 //! `MuxServer` never cares whether a TLS connection arrived over local TCP or
 //! over a WireGuard/DERP/smoltcp tailnet socket.
 
-use std::io::{self, Read, Write};
-use std::net::SocketAddr;
-
-use serde::{Deserialize, Serialize};
+use std::io;
 
 use super::{AccessLevel, PeerPermissions, constant_time_eq};
 
 pub mod local_https;
 pub mod tailnet;
 
-/// Combined `Read + Write + Send` stream yielded by [`MuxTransport::accept`],
-/// already TLS-terminated.
-pub trait MuxStream: Read + Write + Send + 'static {
-    fn set_read_timeout(&self, dur: Option<std::time::Duration>) -> io::Result<()>;
-    fn set_write_timeout(&self, dur: Option<std::time::Duration>) -> io::Result<()>;
-    /// Enable or disable non-blocking I/O on the underlying socket (used when
-    /// multiplexing read/write polling on a WebSocket connection).
-    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
-}
-
-/// How a connecting peer was authenticated at the transport/HTTP layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthMethod {
-    TailnetWhoIs,
-    BearerToken,
-    Unauthenticated,
-}
-
-/// Identity resolved for an accepted connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerIdentity {
-    pub remote_addr: SocketAddr,
-    /// Tailscale login email (e.g. `kyle@example.com`), when resolved via `WhoIs`.
-    pub tailnet_user: Option<String>,
-    /// Numeric Tailscale UserID from `MapResponse` (`Node.User`), when available.
-    pub tailnet_user_id: Option<u64>,
-    /// True if Tailscale assigned the shared `tagged-devices` pseudo-user.
-    pub is_tagged_device: bool,
-    /// Tailscale MagicDNS node name (e.g. `macbook-air.tailnet.ts.net`).
-    pub tailnet_node: Option<String>,
-    pub tailnet_tags: Vec<String>,
-    pub auth_method: AuthMethod,
-}
-
-impl PeerIdentity {
-    pub fn local(remote_addr: SocketAddr) -> Self {
-        Self {
-            remote_addr,
-            tailnet_user: None,
-            tailnet_user_id: None,
-            is_tagged_device: false,
-            tailnet_node: None,
-            tailnet_tags: Vec::new(),
-            auth_method: AuthMethod::Unauthenticated,
-        }
-    }
-
-    pub fn display_label(&self) -> String {
-        if let Some(node) = &self.tailnet_node {
-            let short = node.split('.').next().unwrap_or(node);
-            if let Some(user) = &self.tailnet_user {
-                let u = user.split('@').next().unwrap_or(user);
-                return format!("{u}@{short}");
-            }
-            return short.to_string();
-        }
-        self.remote_addr.ip().to_string()
-    }
-}
+pub use ::tailnet::{AuthMethod, PeerIdentity, TailnetStream as MuxStream, TransportStatus};
 
 /// One TLS-terminated connection accepted by a [`MuxTransport`].
 pub struct MuxConn {
     pub stream: Box<dyn MuxStream>,
     pub peer: PeerIdentity,
-}
-
-/// Live lifecycle status of a [`MuxTransport`], rendered in `*mux*` and modeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum TransportStatus {
-    Disconnected,
-    NeedsAuth {
-        auth_url: String,
-    },
-    NeedsHttpsEnabled {
-        admin_dns_url: String,
-        message: String,
-    },
-    ProvisioningCert {
-        fqdn: String,
-    },
-    Online {
-        fqdn: String,
-        base_url: String,
-        bind_addr: String,
-        cert_fingerprint: Option<String>,
-        cert_valid_days: Option<u32>,
-        derp_region: Option<String>,
-    },
-    Error {
-        message: String,
-    },
 }
 
 /// Authorization policy evaluated on every incoming HTTP/WebSocket request.
