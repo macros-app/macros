@@ -40,11 +40,15 @@
 ;; Build one Helm source for remote host `alias`, with `host:name` candidates
 ;; and dimmed kind marginalia (`text`, `special`, `term`, `grid`, `hex`).
 (define (helm-remote-source-for alias all-remote)
-  (let ((cands (map (lambda (rb)
-                      (list (nth rb 1) (nth rb 3)))
-                    (filter (lambda (rb) (equal? (nth rb 0) alias))
-                            all-remote))))
-    (list (string-append "Remote: " alias)
+  (let* ((focused (equal? alias (mux-focused-host)))
+         (title (if focused
+                    (string-append "Remote: " alias " (focused)")
+                    (string-append "Remote: " alias)))
+         (cands (map (lambda (rb)
+                       (list (nth rb 1) (nth rb 3)))
+                     (filter (lambda (rb) (equal? (nth rb 0) alias))
+                             all-remote))))
+    (list title
           cands
           (list (list "Open remote buffer" 'helm-open-remote-buffer)))))
 
@@ -60,10 +64,22 @@
   (helm (list (helm-remote-source-for alias (mux-remote-buffers)))))
 
 (define (helm-buffers)
-  (helm (cons (list "Buffers" (map helm-buffer-candidate (buffer-names))
-                    (list (list "Switch to buffer" 'switch-to-buffer)
-                          (list "Kill buffer"      'kill-buffer-named)))
-              (helm-remote-buffer-sources))))
+  (let ((focused (mux-focused-host))
+        (local-src (list "Local Buffers" (map helm-buffer-candidate (buffer-names))
+                         (list (list "Switch to buffer" 'switch-to-buffer)
+                               (list "Kill buffer"      'kill-buffer-named)))))
+    (if (not (equal? focused ""))
+        (let* ((all-remote (mux-remote-buffers))
+               (focused-src (helm-remote-source-for focused all-remote))
+               (other-hosts (filter (lambda (h) (not (equal? (nth h 0) focused)))
+                                    (mux-connected-hosts)))
+               (other-srcs (map (lambda (h) (helm-remote-source-for (nth h 0) all-remote))
+                                other-hosts)))
+          (helm (cons focused-src (append other-srcs (list local-src)))))
+        (helm (cons (list "Buffers" (map helm-buffer-candidate (buffer-names))
+                          (list (list "Switch to buffer" 'switch-to-buffer)
+                                (list "Kill buffer"      'kill-buffer-named)))
+                    (helm-remote-buffer-sources))))))
 
 ;; Familiar aliases (Emacs names) for the same picker.
 (define (helm-buffers-list) (helm-buffers))
@@ -87,18 +103,48 @@
       (expand-file-name
         (if (equal? pattern "") (path-join (buffer-directory) "") pattern)))))
 
-;; C-x C-f: the file navigator, pre-filled with the current directory (so fuzzy
-;; matching works immediately and there are folders to descend). Type to fuzzy-
-;; match entries; TAB completes to the selection — a folder ends with "/" so TAB
-;; (or RET) descends into it; RET on a file opens it.
+;; Active remote target for context-aware file commands: explicit remote-focused
+;; host first, else the current buffer's remote host (TRAMP-style), else "".
+(define (helm--mux-target-host)
+  (let ((focused (mux-focused-host)))
+    (if (not (equal? focused ""))
+        focused
+        (mux-remote-buffer-host (current-buffer)))))
+
+(define *helm-remote-find-host* "")
+(define (helm--open-remote-file-cb path)
+  (let ((trimmed (trim path)))
+    (when (and (not (equal? trimmed "")) (not (equal? *helm-remote-find-host* "")))
+      (mux-open-remote-file *helm-remote-find-host* trimmed))))
+
+(define (helm--prompt-remote-file host)
+  (let* ((cwd (mux-host-cwd host))
+         (initial (if (equal? cwd "")
+                      ""
+                      (if (ends-with? cwd "/") cwd (string-append cwd "/")))))
+    (set! *helm-remote-find-host* host)
+    (read-string (string-append "Find file on " host ": ")
+                 'helm--open-remote-file-cb
+                 initial)))
+
+;; C-x C-f: when in remote-focused mode (or visiting a remote buffer), opens a
+;; file on that remote host; otherwise opens the local Helm file navigator.
 (define (helm-find-files)
-  (helm-from (path-join (buffer-directory) "")
-             (list (list "Files" "find-file-candidates" "open-file"))))
+  (let ((remote-host (helm--mux-target-host)))
+    (if (not (equal? remote-host ""))
+        (helm--prompt-remote-file remote-host)
+        (helm-from (path-join (buffer-directory) "")
+                   (list (list "Files" "find-file-candidates" "open-file"))))))
 (define-key "fundamental" "ctrl-x ctrl-f" 'helm-find-files)
 
-;; C-x f: open/create a file by an arbitrary path (minibuffer, TAB-completed).
-;; C-c p f: recursive fuzzy finder over ALL project files (projectile).
-(define-key "fundamental" "ctrl-x f" 'find-file)
+;; C-x f: open/create a file by an arbitrary path (remote-aware when focused or
+;; visiting a remote buffer; local minibuffer with TAB completion otherwise).
+(define (helm-find-file-prompt)
+  (let ((remote-host (helm--mux-target-host)))
+    (if (not (equal? remote-host ""))
+        (helm--prompt-remote-file remote-host)
+        (find-file))))
+(define-key "fundamental" "ctrl-x f" 'helm-find-file-prompt)
 
 ;; --- A fully Scheme-driven Helm: filtering in Scheme ------------------------
 ;; A normal dynamic source returns a POOL and Rust filters it by the pattern. A

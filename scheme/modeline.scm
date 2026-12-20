@@ -45,6 +45,7 @@
        (ml-field 'modes)
        ")"
        (ml-slot* "project" "" "  [" "]")
+       (ml-slot* "mux-focus" "magit-label-new" "  [" "]")
        (ml-slot* "git" "magit-branch" "  git:" "")
        (ml-field* 'lsp "" "  lsp " "")
        (ml-slot* "lsp-progress" "" "  [" "]")   ; server $/progress (indexing …)

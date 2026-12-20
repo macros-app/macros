@@ -1950,6 +1950,13 @@ impl Editor {
             MuxOpenRemoteBuffer { alias, remote_name } => {
                 self.mux_open_remote_buffer(&alias, &remote_name, cx);
             }
+            MuxOpenRemoteFile { alias, path } => {
+                self.mux_open_remote_file(&alias, &path, cx);
+            }
+            MuxFocusHost(alias) => {
+                let target = alias.trim();
+                self.mux_set_focused_host((!target.is_empty()).then(|| target.to_string()), cx);
+            }
             MuxPromptAnswer(val) => {
                 self.mux_client_submit_prompt_response(val, cx);
             }

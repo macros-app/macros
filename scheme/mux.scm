@@ -40,6 +40,7 @@
          (cfg (mux-config))
          (connected (mux-connected-hosts))
          (saved (mux-saved-hosts))
+         (focused-host (mux-focused-host))
          (active (mux--get st "active" #f))
          (raw-host-name (mux--get st "host-name" ""))
          (host-name (if (equal? raw-host-name "")
@@ -82,9 +83,14 @@
     (add-line "Macros Buffer Multiplexer" "magit-section-heading")
     (add-line
       (if active
-          "  [p] pair (QR)   [a] attach   [x] stop   [c] menu   [g] refresh   [q] quit"
-          "  [s] start hosting   [t] switch transport   [a] attach   [c] menu   [q] quit")
+          "  [p] pair (QR)   [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit"
+          "  [s] start hosting   [t] switch transport   [a] attach   [f] focus   [c] menu   [q] quit")
       "comment")
+    (when (not (equal? focused-host ""))
+      (add-line (string-append "  Remote-Focused Mode: " focused-host
+                               "  (C-x b / C-x C-f / ibuffer scoped to " focused-host
+                               " — press [f] to exit to hybrid)")
+                "magit-label-new"))
     (add-line "" #f)
 
     ;; Section 1: This Session (Host)
@@ -205,10 +211,13 @@
                (is-up (nth h 2))
                (nbuf (nth h 4))
                (err (nth h 5))
-               (status (cond (is-up (string-append "connected, " (int->string nbuf) " buffers — [RET] buffers  [d] disconnect  [D] forget"))
+               (is-focused (equal? alias focused-host))
+               (focus-hint (if is-focused "[f] unfocus" "[f] focus"))
+               (badge (if is-focused " [FOCUSED]" ""))
+               (status (cond (is-up (string-append "connected, " (int->string nbuf) " buffers — [RET] buffers  " focus-hint "  [d] disconnect  [D] forget"))
                              ((equal? err "") "connecting…")
                              (else (string-append "reconnecting: " err))))
-               (row (add-line (string-append "  * " alias "  " hurl "  (" status ")")
+               (row (add-line (string-append "  * " alias badge "  " hurl "  (" status ")")
                               (if is-up "magit-label-new" "diagnostic-warning"))))
           (mux--record-action! row 'connected alias)))
       connected)
@@ -349,6 +358,37 @@
          (mux-connect alias url #f fp)))
       (else (mux-refresh)))))
 
+;; Remote-focused mode toggle commands (usable from *mux* or via M-x anywhere).
+(define (mux--focus-pick-callback alias)
+  (when (not (equal? alias ""))
+    (mux-focus-host alias)))
+
+(define-command (mux-toggle-focus)
+  (let ((cur (mux-focused-host)))
+    (if (not (equal? cur ""))
+        (mux-focus-host "")
+        (let ((buf-host (mux-remote-buffer-host (current-buffer)))
+              (hosts (mux-connected-hosts)))
+          (cond
+            ((not (equal? buf-host "")) (mux-focus-host buf-host))
+            ((null? hosts) (message "No connected remote hosts to focus (press [a] in *mux* to attach)"))
+            ((null? (cdr hosts)) (mux-focus-host (nth (car hosts) 0)))
+            (else (helm (list (list "Focus remote host"
+                                    (map (lambda (h) (nth h 0)) hosts)
+                                    'mux--focus-pick-callback)))))))))
+
+(define-command (mux-unfocus)
+  (mux-focus-host ""))
+
+(define (mux-focus-at-point)
+  (let ((act (mux--action-at-line (buffer-line))))
+    (if (and act (equal? (nth act 1) 'connected))
+        (let ((alias (nth act 2)))
+          (if (equal? alias (mux-focused-host))
+              (mux-focus-host "")
+              (mux-focus-host alias)))
+        (mux-toggle-focus))))
+
 (define (mux-kick-at-point)
   (let ((act (mux--action-at-line (buffer-line))))
     (if (and act (equal? (nth act 1) 'client))
@@ -384,7 +424,8 @@
             (list "p" "Pair (code + QR)"   'mux-pair-create)
             (list "y" "Copy pair URI"      'mux-pair-copy)
             (list "r" "Revoke code"        'mux-pair-revoke)
-            (list "a" "Attach / Pair host" 'mux-attach))
+            (list "a" "Attach / Pair host" 'mux-attach)
+            (list "f" "Toggle remote focus" 'mux-toggle-focus))
       (list "Access"
             (list "shift-a" "Cycle policy" 'mux-cycle-policy)
             (list "shift-l" "Allowlist"    'mux-edit-allowlist)
@@ -415,6 +456,7 @@
 (define-key "mux-mode" "shift-k" 'mux-kick-at-point)
 (define-key "mux-mode" "d"       'mux-disconnect-at-point)
 (define-key "mux-mode" "shift-d" 'mux-forget-at-point)
+(define-key "mux-mode" "f"       'mux-focus-at-point)
 (define-key "mux-mode" "c"       'mux-dispatch)
 (define-key "mux-mode" "?"       'mux-dispatch)
 (define-key "mux-mode" "enter"   'mux-ret)

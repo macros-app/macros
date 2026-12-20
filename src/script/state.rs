@@ -407,6 +407,7 @@ pub struct MuxConnectedHostSnap {
     pub url: String,
     pub connected: bool,
     pub host_name: String,
+    pub cwd: String,
     pub buffer_count: usize,
     pub last_error: String,
 }
@@ -467,6 +468,7 @@ pub struct MuxUiSnapshot {
     pub shared_count: usize,
     pub excluded_count: usize,
     pub connected_hosts: Vec<MuxConnectedHostSnap>,
+    pub focused_host: String,
     pub remote_buffers: Vec<MuxRemoteBufferSnap>,
     pub saved_hosts: Vec<MuxSavedHostSnap>,
     pub config: MuxConfigSnap,

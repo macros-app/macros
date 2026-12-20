@@ -193,6 +193,14 @@ pub(crate) enum MuxClientUiEvent {
 pub(crate) struct MuxClientManager {
     pub connections: HashMap<String, MuxHostConnection>,
     pub remote_terminals: HashMap<u64, RemoteTerminalState>,
+    /// Active remote-focused host alias (`None` = hybrid local+remote mode).
+    pub focused_host: Option<String>,
+    /// One-shot flag set by `macros --attach`: auto-focuses the newly attached
+    /// host and opens its first remote buffer once `BufferList` arrives.
+    pub auto_focus_on_attach: bool,
+    /// Pending `OpenFile` paths per host so `BufferAdded` automatically opens
+    /// and switches to the newly opened remote file buffer.
+    pending_open_files: HashMap<String, Vec<String>>,
     tx: Option<futures::channel::mpsc::UnboundedSender<MuxClientUiEvent>>,
     _drain: Option<Task<()>>,
     next_conn_id: u64,
@@ -403,9 +411,91 @@ impl Editor {
         if let Some(conn) = self.mux_clients.connections.remove(alias) {
             conn.handle.close();
             self.mark_host_docs_disconnected(alias, true);
+            self.mux_clients.pending_open_files.remove(alias);
+            if self.mux_clients.focused_host.as_deref() == Some(alias) {
+                self.mux_clients.focused_host = None;
+                self.set_mode_line_slot("mux-focus".into(), String::new());
+            }
             self.echo(format!("mux: disconnected from {alias}"), cx);
             self.mux_ui_changed(cx);
         }
+    }
+
+    /// Enable one-shot auto-focus + auto-open for a `macros --attach` launch.
+    pub(crate) fn mux_set_auto_focus_on_attach(&mut self, enabled: bool) {
+        self.mux_clients.auto_focus_on_attach = enabled;
+    }
+
+    /// Enter remote-focused mode for `alias`, or exit back to hybrid mode (`None`).
+    pub(crate) fn mux_set_focused_host(&mut self, alias: Option<String>, cx: &mut Context<Self>) {
+        match alias {
+            Some(target) => {
+                if !self.mux_clients.connections.contains_key(&target) {
+                    self.echo(
+                        format!("mux: host '{target}' is not connected; cannot focus"),
+                        cx,
+                    );
+                    return;
+                }
+                self.mux_clients.focused_host = Some(target.clone());
+                self.set_mode_line_slot("mux-focus".into(), format!("mux:{target}"));
+                self.echo(
+                    format!(
+                        "mux: remote-focused on {target} (C-x b / C-x C-f target {target}; M-x mux-toggle-focus to exit)"
+                    ),
+                    cx,
+                );
+            }
+            None => {
+                let prev = self.mux_clients.focused_host.take();
+                self.set_mode_line_slot("mux-focus".into(), String::new());
+                if let Some(p) = prev {
+                    self.echo(
+                        format!("mux: exited remote-focused mode for {p} (back to hybrid mode)"),
+                        cx,
+                    );
+                } else {
+                    self.echo("mux: already in hybrid mode", cx);
+                }
+            }
+        }
+        self.mux_ui_changed(cx);
+        if self.active.name == "*Ibuffer*" {
+            self.run_script("(ibuffer-refresh)", cx);
+        }
+    }
+
+    /// Ask connected remote host `alias` to open `path`, then automatically open
+    /// and switch to the remote buffer once advertised.
+    pub(crate) fn mux_open_remote_file(&mut self, alias: &str, path: &str, cx: &mut Context<Self>) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(conn) = self.mux_clients.connections.get(alias) else {
+            self.echo(format!("mux: host '{alias}' is not connected"), cx);
+            return;
+        };
+        // If this path is already open on the remote host, switch straight to it.
+        if let Some(existing) = conn
+            .remote_buffers
+            .iter()
+            .find(|b| b.path.as_deref() == Some(trimmed) || b.name == trimmed)
+            .map(|b| b.name.clone())
+        {
+            self.mux_open_remote_buffer(alias, &existing, cx);
+            return;
+        }
+        let handle = conn.handle.clone();
+        self.mux_clients
+            .pending_open_files
+            .entry(alias.to_string())
+            .or_default()
+            .push(trimmed.to_string());
+        handle.send(ClientMsg::OpenFile {
+            path: trimmed.to_string(),
+        });
+        self.echo(format!("mux: opening {alias}:{trimmed}…"), cx);
     }
 
     /// Open (or switch to) a remote buffer `remote_name` on connected host `alias`.
@@ -725,7 +815,12 @@ impl Editor {
             } => {
                 self.echo(format!("mux: paired with {host_name} as '{alias}'"), cx);
                 let token_opt = (!token.is_empty()).then_some(token);
+                let auto_focus = self.mux_clients.auto_focus_on_attach;
+                let focus_alias = alias.clone();
                 self.mux_connect(alias, url, token_opt, pinned_fingerprint, true, cx);
+                if auto_focus {
+                    self.mux_set_focused_host(Some(focus_alias), cx);
+                }
             }
             MuxClientUiEvent::PairFailed { reason } => {
                 self.echo(format!("mux: pairing failed: {reason}"), cx);
@@ -808,19 +903,58 @@ impl Editor {
     fn handle_remote_server_msg(&mut self, alias: &str, msg: ServerMsg, cx: &mut Context<Self>) {
         match msg {
             ServerMsg::BufferList { buffers } => {
+                let first_to_open = if self.mux_clients.auto_focus_on_attach
+                    && self.mux_clients.focused_host.as_deref() == Some(alias)
+                {
+                    self.mux_clients.auto_focus_on_attach = false;
+                    buffers
+                        .iter()
+                        .find(|b| !b.name.starts_with('*'))
+                        .or_else(|| buffers.first())
+                        .map(|b| b.name.clone())
+                } else {
+                    None
+                };
                 if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
                     conn.remote_buffers = buffers;
                 }
                 self.publish_mux_ui_snapshot();
                 self.refresh_mux_dashboard(cx);
+                if let Some(name) = first_to_open {
+                    self.mux_open_remote_buffer(alias, &name, cx);
+                }
             }
             ServerMsg::BufferAdded { summary } => {
+                let open_name = {
+                    let pending = self.mux_clients.pending_open_files.get_mut(alias);
+                    if let Some(list) = pending {
+                        let matched_idx = list.iter().position(|want| {
+                            summary.path.as_deref() == Some(want.as_str())
+                                || summary.name == *want
+                                || want
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .is_some_and(|base| base == summary.name)
+                        });
+                        if let Some(idx) = matched_idx {
+                            list.remove(idx);
+                            Some(summary.name.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
                 if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
                     conn.remote_buffers.retain(|b| b.buf_id != summary.buf_id);
                     conn.remote_buffers.push(summary);
                 }
                 self.publish_mux_ui_snapshot();
                 self.refresh_mux_dashboard(cx);
+                if let Some(name) = open_name {
+                    self.mux_open_remote_buffer(alias, &name, cx);
+                }
             }
             ServerMsg::BufferRemoved { buf_id } => {
                 if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
@@ -1692,6 +1826,7 @@ impl Editor {
             snap.excluded_count = total.saturating_sub(allowed);
         }
 
+        snap.focused_host = self.mux_clients.focused_host.clone().unwrap_or_default();
         let mut seen_remote_names = HashSet::new();
         for conn in self.mux_clients.connections.values() {
             snap.connected_hosts
@@ -1704,6 +1839,11 @@ impl Editor {
                         .as_ref()
                         .map(|s| s.host.clone())
                         .unwrap_or_else(|| conn.alias.clone()),
+                    cwd: conn
+                        .session
+                        .as_ref()
+                        .map(|s| s.cwd.clone())
+                        .unwrap_or_default(),
                     buffer_count: conn.remote_buffers.len(),
                     last_error: conn.last_error.clone().unwrap_or_default(),
                 });

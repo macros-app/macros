@@ -145,15 +145,18 @@ impl Workspace {
             .update(cx, |editor, cx| editor.visit_files(paths, cx));
     }
 
-    /// Attach or pair to a remote mux host (`macros --attach <url-or-pair-uri-or-alias>`).
+    /// Attach or pair to a remote mux host (`macros --attach <url-or-pair-uri-or-alias>`),
+    /// automatically entering remote-focused mode for that host.
     pub fn mux_attach(&self, target: &str, cx: &mut Context<Self>) {
         let target = target.trim().to_string();
         self.editor.update(cx, |editor, cx| {
+            editor.mux_set_auto_focus_on_attach(true);
             if target.starts_with("macros+pair://") {
                 editor.mux_pair_and_connect(target, None, cx);
             } else {
                 let hosts = crate::mux::config::load_hosts(&crate::mux::mux_state_dir());
                 if let Some(saved) = hosts.into_iter().find(|h| h.alias == target) {
+                    let alias = saved.alias.clone();
                     editor.mux_connect(
                         saved.alias,
                         saved.url,
@@ -162,9 +165,12 @@ impl Workspace {
                         true,
                         cx,
                     );
+                    editor.mux_set_focused_host(Some(alias), cx);
                 } else {
                     let alias = crate::mux::client::default_alias_for_url(&target);
+                    let focus_alias = alias.clone();
                     editor.mux_connect(alias, target, None, None, true, cx);
+                    editor.mux_set_focused_host(Some(focus_alias), cx);
                 }
             }
         });

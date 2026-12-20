@@ -1291,6 +1291,14 @@ pub enum EditorCommand {
         alias: String,
         remote_name: String,
     },
+    /// Open a file on a connected remote host (`ClientMsg::OpenFile`) and
+    /// switch to the resulting `host:name` buffer once advertised.
+    MuxOpenRemoteFile {
+        alias: String,
+        path: String,
+    },
+    /// Enter or exit remote-focused mode (`""` exits back to hybrid mode).
+    MuxFocusHost(String),
     /// Reply to a remote Special-buffer prompt (`PromptRequest`).
     MuxPromptAnswer(Option<String>),
     /// Update one field of persisted `mux/config.json`.

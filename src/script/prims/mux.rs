@@ -366,6 +366,53 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         (alias: String) => EditorCommand::MuxRemoveSavedHost(alias)
     );
 
+    // (mux-focused-host) → active remote-focused host alias, or `""` in hybrid mode.
+    {
+        let shared = mux.clone();
+        reg.register_fn("mux-focused-host", move || -> SteelVal {
+            s(&shared.lock().unwrap().focused_host)
+        });
+    }
+
+    // (mux-host-cwd alias) → remote host's reported working directory, or `""`.
+    {
+        let shared = mux.clone();
+        reg.register_fn("mux-host-cwd", move |alias: String| -> SteelVal {
+            let st = shared.lock().unwrap();
+            let cwd = st
+                .connected_hosts
+                .iter()
+                .find(|h| h.alias == alias)
+                .map(|h| h.cwd.as_str())
+                .unwrap_or("");
+            s(cwd)
+        });
+    }
+
+    // (mux-attach-launch?) → `#t` while launching a `macros --attach` session
+    // (used by `session.scm` to skip local desktop restore/save).
+    reg.register_fn("mux-attach-launch?", || -> SteelVal {
+        b(crate::launch::is_mux_attach_launch())
+    });
+
+    // (mux-focus-host alias): enter remote-focused mode for `alias`, or pass `""`
+    // to return to hybrid mode.
+    register_cmd!(
+        reg,
+        queue,
+        "mux-focus-host",
+        (alias: String) => EditorCommand::MuxFocusHost(alias)
+    );
+
+    // (mux-open-remote-file alias path): ask remote host `alias` to open `path`
+    // and switch to the remote buffer once it opens.
+    register_cmd!(
+        reg,
+        queue,
+        "mux-open-remote-file",
+        (alias: String, path: String) => EditorCommand::MuxOpenRemoteFile { alias, path }
+    );
+
     // (mux-open-remote-buffer alias remote-name): open or switch to remote buffer
     // `alias:remote-name` on connected host `alias`.
     register_cmd!(

@@ -45,6 +45,12 @@ pub fn take_mux_attach() -> Option<String> {
     STATE.lock().unwrap().mux_attach.take()
 }
 
+/// True while startup is still launching an explicit `--attach` session (tells
+/// `session.scm` not to restore or overwrite the saved local desktop).
+pub fn is_mux_attach_launch() -> bool {
+    STATE.lock().unwrap().mux_attach.is_some()
+}
+
 /// CLI `--mux-name` override, if provided.
 pub fn mux_name_override() -> Option<String> {
     STATE.lock().unwrap().mux_name.clone()
