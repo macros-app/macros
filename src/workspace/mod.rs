@@ -145,6 +145,25 @@ impl Workspace {
             .update(cx, |editor, cx| editor.visit_files(paths, cx));
     }
 
+    /// Attach or pair to a remote mux host (`macros --attach <url-or-pair-uri>`).
+    pub fn mux_attach(&self, target: &str, cx: &mut Context<Self>) {
+        let target = target.trim().to_string();
+        self.editor.update(cx, |editor, cx| {
+            if target.starts_with("macros+pair://") {
+                editor.mux_pair_and_connect(target, None, cx);
+            } else {
+                let host = target
+                    .trim_start_matches("https://")
+                    .trim_start_matches("wss://")
+                    .split([':', '/'])
+                    .next()
+                    .unwrap_or("remote");
+                let alias = host.split('.').next().unwrap_or("remote").to_string();
+                editor.mux_connect(alias, target, None, None, true, cx);
+            }
+        });
+    }
+
     /// Open the files an edit-server client sent (`macros --client`).
     pub fn serve_client(&self, incoming: crate::server::Incoming, cx: &mut Context<Self>) {
         self.editor

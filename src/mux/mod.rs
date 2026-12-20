@@ -24,8 +24,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub mod cli;
 pub mod client;
 pub mod config;
+pub mod daemon;
 pub mod ot;
 pub mod protocol;
 pub mod qr;

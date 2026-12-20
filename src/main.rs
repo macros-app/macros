@@ -229,6 +229,9 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 if !files.is_empty() {
                     workspace.update(cx, |w, cx| w.visit_files(&files, cx)).ok();
                 }
+                if let Some(target) = launch::take_mux_attach() {
+                    workspace.update(cx, |w, cx| w.mux_attach(&target, cx)).ok();
+                }
 
                 // Config (incl. any `(evil-mode)`) is fully applied: let
                 // plain keystrokes through again. Done before the reveal so
@@ -331,6 +334,19 @@ fn main() {
         std::process::exit(server::run_client(std::env::args().skip(2).collect()));
     }
 
+    // `macros --mux-list <url-or-alias>` — list remote buffers in `host:name` format.
+    if std::env::args().nth(1).as_deref() == Some("--mux-list") {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(mux::cli::run_mux_list(&rest));
+    }
+
+    // `macros --serve [OPTIONS] [FILE...]` — headless buffer multiplexer daemon
+    // (no GPUI / OS window required).
+    if std::env::args().nth(1).as_deref() == Some("--serve") {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(mux::daemon::run_serve(&rest));
+    }
+
     // Recover the login shell's PATH before anything else — GUI launches on
     // macOS/Linux don't inherit it, which otherwise hides LSP servers and other
     // tools from every subprocess we spawn. Must run before any threads start.
@@ -354,7 +370,10 @@ fn main() {
     // Files to open: command-line paths now, and on macOS Finder opens, which
     // arrive as open-URL events — possibly before the first window exists, so
     // they're forwarded into the app through a channel (see src/launch.rs).
-    launch::queue(launch::args());
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mux_cli = mux::cli::parse_gui_args(&argv);
+    launch::set_mux_cli(mux_cli.attach, mux_cli.mux_name, mux_cli.ephemeral);
+    launch::queue(mux_cli.remaining_files);
     let (open_tx, open_rx) = futures::channel::mpsc::unbounded::<Vec<PathBuf>>();
     // Edit-server requests (`macros --client`), from the server's threads.
     let (client_tx, client_rx) = futures::channel::mpsc::unbounded::<server::Incoming>();

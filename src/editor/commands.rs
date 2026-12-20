@@ -1645,7 +1645,9 @@ impl Editor {
                 let _ = save_config(&state_dir, &cfg);
 
                 let settings = cx.global::<crate::settings::Settings>();
-                let host_name = if !settings.mux_hostname().trim().is_empty() {
+                let host_name = if let Some(cli_name) = crate::launch::mux_name_override() {
+                    cli_name
+                } else if !settings.mux_hostname().trim().is_empty() {
                     settings.mux_hostname().to_string()
                 } else if !cfg.hostname.trim().is_empty() {
                     cfg.hostname.clone()
@@ -1704,7 +1706,9 @@ impl Editor {
                     } else {
                         cfg.control_url.clone()
                     };
-                    let ephemeral = settings.mux_ephemeral() || cfg.ephemeral;
+                    let ephemeral = crate::launch::mux_ephemeral_override()
+                        || settings.mux_ephemeral()
+                        || cfg.ephemeral;
                     let auth_key = std::env::var("MACROS_TAILSCALE_AUTHKEY")
                         .or_else(|_| std::env::var("TS_AUTHKEY"))
                         .ok()

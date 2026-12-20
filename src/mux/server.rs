@@ -175,7 +175,7 @@ pub trait MuxBackend: Send + Sync + 'static {
 }
 
 /// Bounded per-client outbound queue with coalescing for transient frames.
-struct ClientOutbox {
+pub(crate) struct ClientOutbox {
     queue: Mutex<OutboxInner>,
     ready: Condvar,
 }
@@ -248,6 +248,10 @@ impl ClientOutbox {
         inner.closed = true;
         self.ready.notify_one();
     }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.queue.lock().unwrap().closed
+    }
 }
 
 struct ClientSlot {
@@ -286,7 +290,7 @@ impl MuxHub {
         }
     }
 
-    fn register_client(
+    pub(crate) fn register_client(
         &self,
         client_name: String,
         peer_label: String,

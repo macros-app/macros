@@ -16,14 +16,47 @@ struct State {
     pending: Vec<PathBuf>,
     /// The first window has drained the queue; later paths open immediately.
     ready: bool,
+    /// Optional `--attach <url-or-pair-uri>` queued for the first window.
+    mux_attach: Option<String>,
+    /// Optional `--mux-name <hostname>` CLI override.
+    mux_name: Option<String>,
+    /// Optional `--mux-ephemeral` CLI override.
+    mux_ephemeral: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     pending: Vec::new(),
     ready: false,
+    mux_attach: None,
+    mux_name: None,
+    mux_ephemeral: false,
 });
 
+/// Record mux CLI flags parsed at launch (`--attach`, `--mux-name`, `--mux-ephemeral`).
+pub fn set_mux_cli(attach: Option<String>, mux_name: Option<String>, ephemeral: bool) {
+    let mut state = STATE.lock().unwrap();
+    state.mux_attach = attach;
+    state.mux_name = mux_name;
+    state.mux_ephemeral = ephemeral;
+}
+
+/// Drain the startup `--attach` target for the first window (if any).
+pub fn take_mux_attach() -> Option<String> {
+    STATE.lock().unwrap().mux_attach.take()
+}
+
+/// CLI `--mux-name` override, if provided.
+pub fn mux_name_override() -> Option<String> {
+    STATE.lock().unwrap().mux_name.clone()
+}
+
+/// CLI `--mux-ephemeral` override.
+pub fn mux_ephemeral_override() -> bool {
+    STATE.lock().unwrap().mux_ephemeral
+}
+
 /// The non-flag command-line arguments, as paths.
+#[allow(dead_code)]
 pub fn args() -> Vec<PathBuf> {
     std::env::args()
         .skip(1)
