@@ -1,0 +1,622 @@
+//! End-to-end language indentation, completion, terminal, Anvil REPL,
+//! structural editing, process callback, and Helm mark tests.
+
+use gpui::{Entity, TestAppContext};
+
+use super::test_harness::{
+    KeyStyle, headless_editor, headless_keys as keys, headless_settle, headless_text as text,
+    parse_keystroke as keystroke,
+};
+use super::*;
+
+fn setup(cx: &mut TestAppContext, text: &str) -> Entity<Editor> {
+    headless_editor(cx, KeyStyle::Evil, text)
+}
+
+fn settle(editor: &Entity<Editor>, cx: &mut TestAppContext) {
+    headless_settle(editor, cx, 12);
+}
+
+/// A JSON buffer (Emacs bindings, no evil) with the bundled Scheme loaded, so
+/// `tab-width:json` is the shipped 2.
+fn setup_json(cx: &mut TestAppContext, name: &str, text: &str) -> Entity<Editor> {
+    test_context(cx);
+    let editor = cx.new(Editor::new);
+    editor.update(cx, |e, cx| {
+        for src in crate::runtime::startup_scripts() {
+            e.run_script_blocking(src, cx);
+        }
+        e.mark_config_loaded(cx);
+        let current = e.snapshot_active();
+        e.inactive.push(current);
+        let path = std::path::PathBuf::from(format!("/nonexistent/{name}"));
+        e.install_active(make_document(name.into(), Some(path), text));
+        // Opening a file parses it up front; install_active alone doesn't.
+        e.parse_full();
+        let end = e.active.buffer.len();
+        e.collapse_to(end);
+    });
+    settle(&editor, cx);
+    editor
+}
+
+/// Type `seq` the way a user does: `\n` is RET, every other char self-inserts.
+fn type_json(editor: &Entity<Editor>, cx: &mut TestAppContext, seq: &str) {
+    for ch in seq.chars() {
+        editor.update(cx, |e, cx| {
+            if ch == '\n' {
+                e.apply_command(EditorCommand::Newline, cx);
+            } else {
+                e.type_text(None, &ch.to_string(), cx);
+            }
+        });
+    }
+    settle(editor, cx);
+}
+
+/// Typing a document from scratch (electric-pair off, so every bracket is
+/// unclosed while its body is typed) indents each body one step past its
+/// opener, and a typed `]` / `}` snaps back to its opener's column.
+#[gpui::test]
+fn json_typed_from_scratch_indents(cx: &mut TestAppContext) {
+    let editor = setup_json(cx, "t.json", "");
+    type_json(&editor, cx, "{\n\"a\": [\n1,\n2\n]\n}");
+    assert_eq!(text(&editor, cx), "{\n  \"a\": [\n    1,\n    2\n  ]\n}");
+    // Nested objects behave the same.
+    let editor = setup_json(cx, "u.json", "");
+    type_json(&editor, cx, "{\n\"o\": {\n\"k\": true\n}\n}");
+    assert_eq!(text(&editor, cx), "{\n  \"o\": {\n    \"k\": true\n  }\n}");
+}
+
+/// A closer typed mid-line (after content) is left where it is.
+#[gpui::test]
+fn json_closer_after_content_is_not_reindented(cx: &mut TestAppContext) {
+    let editor = setup_json(cx, "t.json", "{\n  \"a\": [1");
+    type_json(&editor, cx, "]");
+    assert_eq!(text(&editor, cx), "{\n  \"a\": [1]");
+}
+
+/// `json-pretty-print-buffer` (as Scheme / format-on-save calls it) lays out
+/// minified JSON, keeping key order and number spelling.
+#[gpui::test]
+fn json_pretty_print_buffer_formats(cx: &mut TestAppContext) {
+    let editor = setup_json(cx, "t.json", r#"{"b":1.0,"a":[1e3,{}],"c":{"d":null}}"#);
+    editor.update(cx, |e, cx| {
+        e.run_script_blocking("(json-pretty-print-buffer)", cx)
+    });
+    settle(&editor, cx);
+    assert_eq!(
+        text(&editor, cx),
+        "{\n  \"b\": 1.0,\n  \"a\": [\n    1e3,\n    {}\n  ],\n  \"c\": {\n    \"d\": null\n  }\n}\n"
+    );
+}
+
+/// A JSON buffer that doesn't parse is never touched.
+#[gpui::test]
+fn json_pretty_print_refuses_syntax_errors(cx: &mut TestAppContext) {
+    let src = r#"{"a": 1 "b": 2}"#;
+    let editor = setup_json(cx, "t.json", src);
+    editor.update(cx, |e, cx| {
+        e.apply_command(EditorCommand::JsonPrettyPrintBuffer, cx)
+    });
+    settle(&editor, cx);
+    assert_eq!(text(&editor, cx), src);
+    editor.read_with(cx, |e, _| {
+        assert!(e.status.contains("syntax errors"), "{}", e.status)
+    });
+}
+
+/// `json-pretty-print` over a region formats just that value, nested at the
+/// region's line indentation.
+#[gpui::test]
+fn json_pretty_print_region_keeps_base_indent(cx: &mut TestAppContext) {
+    let editor = setup_json(cx, "t.json", "{\n  \"x\": {\"y\":[1,2]}\n}\n");
+    editor.update(cx, |e, cx| {
+        let t = e.active.buffer.full_text();
+        let start = t.find("{\"y\"").unwrap();
+        let end = t.find("]}").unwrap() + 2;
+        e.active.selected_range = start..end;
+        e.active.mark_active = true;
+        e.apply_command(EditorCommand::JsonPrettyPrintRegion, cx);
+    });
+    settle(&editor, cx);
+    assert_eq!(
+        text(&editor, cx),
+        "{\n  \"x\": {\n    \"y\": [\n      1,\n      2\n    ]\n  }\n}\n"
+    );
+}
+
+/// `reindent-region` with no region reindents the whole buffer structurally;
+/// in a buffer with no indent rules it refuses rather than flattening.
+#[gpui::test]
+fn reindent_region_fixes_whole_buffer(cx: &mut TestAppContext) {
+    let editor = setup_json(
+        cx,
+        "t.json",
+        "{\n\"a\": [\n        1\n],\n      \"b\": 2\n    }\n",
+    );
+    editor.update(cx, |e, cx| {
+        e.apply_command(EditorCommand::ReindentRegion, cx)
+    });
+    settle(&editor, cx);
+    assert_eq!(
+        text(&editor, cx),
+        "{\n  \"a\": [\n    1\n  ],\n  \"b\": 2\n}\n"
+    );
+
+    let plain = "one\n    two\n";
+    let editor = setup_json(cx, "notes.txt", plain);
+    editor.update(cx, |e, cx| {
+        e.apply_command(EditorCommand::ReindentRegion, cx)
+    });
+    settle(&editor, cx);
+    assert_eq!(text(&editor, cx), plain);
+}
+
+/// A new object opened after a member's `},` (the parse is an error until it
+/// gets a key): RET after `{` indents the body, and the `}` typed on that
+/// empty line lines up with the `{`. Same under evil Insert state.
+#[gpui::test]
+fn json_new_object_after_member_aligns(cx: &mut TestAppContext) {
+    let before = "{\n  \"attribution\": {\n    \"commit\": \"\",\n    \"pr\": \"\"\n  },\n}\n";
+    let after =
+        "{\n  \"attribution\": {\n    \"commit\": \"\",\n    \"pr\": \"\"\n  },\n  {\n  }\n}\n";
+    for evil in [false, true] {
+        let editor = setup_json(cx, "settings.json", before);
+        editor.update(cx, |e, cx| {
+            if evil {
+                e.run_script_blocking("(evil-mode)", cx);
+                e.evil = EvilState::Insert;
+            }
+            let at = e.active.buffer.full_text().find("},").unwrap() + 2;
+            e.collapse_to(at);
+        });
+        type_json(&editor, cx, "\n{\n");
+        let body = editor.read_with(cx, |e, _| e.active.buffer.full_text());
+        assert!(
+            body.contains("  {\n    \n}"),
+            "evil={evil}: body line {body:?}"
+        );
+        type_json(&editor, cx, "}");
+        assert_eq!(text(&editor, cx), after, "evil={evil}");
+    }
+}
+
+/// The text fallback isn't fooled by brackets in strings, or by a Rust
+/// lifetime's lone `'`.
+#[gpui::test]
+fn electric_closer_text_match_skips_strings_and_lifetimes(cx: &mut TestAppContext) {
+    // Unclosed outer object (parse error), with a `{` inside a string.
+    let editor = setup_json(cx, "t.json", "{\n  \"a\": {\n    \"s\": \"{\"\n    ");
+    type_json(&editor, cx, "}");
+    assert_eq!(text(&editor, cx), "{\n  \"a\": {\n    \"s\": \"{\"\n  }");
+
+    let editor = setup_json(
+        cx,
+        "t.rs",
+        "fn f<'a>(x: &'a str) {\n    let y = (\n        ",
+    );
+    type_json(&editor, cx, ")");
+    assert_eq!(
+        text(&editor, cx),
+        "fn f<'a>(x: &'a str) {\n    let y = (\n    )"
+    );
+}
+
+/// A completion popup left up after Esc caught the Enter of `:w<RET>` (the
+/// popup is checked before the minibuffer), so the first `:w` did nothing.
+#[gpui::test]
+fn escape_and_ex_prompt_close_completion_popup(cx: &mut TestAppContext) {
+    let popup = || {
+        let items = crate::lsp::parse_completion(&serde_json::json!([{"label": "foobar"}]));
+        Some(CompletionPopup {
+            items,
+            anchor: 0,
+            selected: 0,
+        })
+    };
+    let ed = setup(cx, "\n");
+    keys(&ed, cx, "i f o");
+    ed.update(cx, |e, _| e.completion_popup = popup());
+    keys(&ed, cx, "escape");
+    ed.read_with(cx, |e, _| assert!(e.completion_popup.is_none()));
+    // However a popup got there, the `:` prompt closes it.
+    ed.update(cx, |e, _| e.completion_popup = popup());
+    keys(&ed, cx, ": w");
+    ed.read_with(cx, |e, _| {
+        assert!(e.minibuffer.is_some());
+        assert!(e.completion_popup.is_none());
+    });
+}
+
+/// An async completion reply arriving after Esc (or after `:` opened) must
+/// not open the popup: it would catch the prompt's RET.
+#[gpui::test]
+fn late_completion_reply_is_dropped_outside_insert(cx: &mut TestAppContext) {
+    let items = || crate::lsp::parse_completion(&serde_json::json!([{"label": "foobar"}]));
+    let ed = setup(cx, "\n");
+    keys(&ed, cx, "i f o escape");
+    ed.update(cx, |e, cx| e.show_completion(items(), 0..2, cx));
+    ed.read_with(cx, |e, _| assert!(e.completion_popup.is_none()));
+    keys(&ed, cx, ": w");
+    ed.update(cx, |e, cx| e.show_completion(items(), 0..2, cx));
+    ed.read_with(cx, |e, _| {
+        assert!(e.completion_popup.is_none());
+        assert!(e.minibuffer.is_some());
+    });
+}
+
+/// OS-special keys (gpui actions) share one precedence order: a modal surface
+/// swallows every one of them — arrows included, which used to slip past an
+/// open transient and move point underneath it.
+#[gpui::test]
+fn action_keys_share_one_precedence_order(cx: &mut TestAppContext) {
+    use super::input::{KEY_BACKSPACE, KEY_LEFT, KEY_UP};
+    let ed = setup(cx, "abcdef");
+    ed.update(cx, |e, cx| {
+        e.move_to(3, cx);
+        e.transient = Some(TransientState {
+            title: "menu".into(),
+            columns: Vec::new(),
+            sticky: false,
+        });
+        for key in [&KEY_LEFT, &KEY_UP, &KEY_BACKSPACE] {
+            assert!(
+                e.route_action_key(key, cx),
+                "{} swallowed by the transient",
+                key.name
+            );
+        }
+        assert_eq!(e.point(), 3, "nothing moved under the transient");
+        assert_eq!(e.active.buffer.full_text(), "abcdef");
+
+        e.transient = None;
+        assert!(
+            !e.route_action_key(&KEY_LEFT, cx),
+            "plain buffer: fallback runs"
+        );
+
+        // A special buffer consumes editing keys, but motion keys still move.
+        e.active.special = Some("test-special".into());
+        assert!(e.route_action_key(&KEY_BACKSPACE, cx));
+        assert!(!e.route_action_key(&KEY_LEFT, cx));
+    });
+}
+
+/// When a terminal's shell exits, the bundled `terminal-exit-hook` kills its
+/// buffer (and the terminal backing it).
+#[gpui::test]
+fn terminal_exit_kills_its_buffer(cx: &mut TestAppContext) {
+    let ed = setup(cx, "");
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"(make-terminal "*terminal*" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let id = ed.read_with(cx, |e, _| {
+        assert!(e.has_buffer("*terminal*"));
+        e.terminals
+            .values()
+            .find(|t| t.buffer_name == "*terminal*")
+            .map(|t| t.id)
+            .expect("terminal spawned")
+    });
+
+    ed.update(cx, |e, cx| e.on_terminal_event(id, TermEvent::Exit, cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(
+            !e.has_buffer("*terminal*"),
+            "buffers: {:?}",
+            e.buffer_names()
+        );
+        assert!(e.terminals.is_empty());
+    });
+}
+
+/// Lisp reindent leaves multi-line string content alone — including a docstring
+/// line that starts with `(`, which must not be taken for a top-level form.
+#[gpui::test]
+fn lisp_reindent_skips_string_content(cx: &mut TestAppContext) {
+    let editor = setup_json(
+        cx,
+        "t.scm",
+        "(define (f)\n\"doc\n(f) returns 1\n  kept\")\n(g\nx)\n",
+    );
+    editor.update(cx, |e, cx| {
+        e.apply_command(EditorCommand::ReindentRegion, cx)
+    });
+    settle(&editor, cx);
+    assert_eq!(
+        text(&editor, cx),
+        "(define (f)\n  \"doc\n(f) returns 1\n  kept\")\n(g\n x)\n"
+    );
+}
+
+/// In a Lisp buffer `'` is a quote prefix, not a paired delimiter.
+#[gpui::test]
+fn lisp_electric_pair_leaves_quote_unpaired(cx: &mut TestAppContext) {
+    let editor = setup_json(cx, "t.scm", "");
+    editor.update(cx, |e, cx| {
+        e.electric_pair = true;
+        assert!(!e.electric_pair_insert(&(0..0), "'", cx));
+        assert!(e.electric_pair_insert(&(0..0), "(", cx));
+        assert_eq!(e.active.buffer.full_text(), "()");
+    });
+}
+
+/// Wait (real time) until the ANVIL REPL transcript contains `needle`: results
+/// come from the engine's own OS thread, which `run_until_parked` can't see.
+fn wait_for_repl(editor: &Entity<Editor>, cx: &mut TestAppContext, needle: &str) -> String {
+    for _ in 0..400 {
+        settle(editor, cx);
+        let t = editor.read_with(cx, |e, _| {
+            if e.active.name == super::anvil_repl::ANVIL_REPL_BUFFER {
+                e.active.buffer.full_text()
+            } else {
+                String::new()
+            }
+        });
+        if t.contains(needle) {
+            return t;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("REPL never showed {needle:?}");
+}
+
+/// The ANVIL REPL takes multi-line input: RET inside an unfinished form opens
+/// an indented continuation line, RET on a complete form evaluates it, and the
+/// result lands above the input region as a comment. M-p recalls the input.
+#[gpui::test]
+fn anvil_repl_multiline_input_and_history(cx: &mut TestAppContext) {
+    let ed = setup_json(cx, "t.txt", "");
+    ed.update(cx, |e, cx| e.anvil_repl_open(cx));
+    settle(&ed, cx);
+    let type_and_ret = |ed: &Entity<Editor>, cx: &mut TestAppContext, text: &str| {
+        ed.update(cx, |e, cx| {
+            e.type_text(None, text, cx);
+            e.anvil_send_input(cx);
+        });
+    };
+    type_and_ret(&ed, cx, "(define (sq x)");
+    let t = ed.read_with(cx, |e, _| e.active.buffer.full_text());
+    assert!(
+        t.ends_with("(define (sq x)\n  "),
+        "continuation line, got {t:?}"
+    );
+    type_and_ret(&ed, cx, "(* x x))");
+    wait_for_repl(&ed, cx, ";; => (no value)");
+    // While a slow eval runs, typed input stays below its result.
+    type_and_ret(&ed, cx, "(begin (displayln \"hi\") (sq 7))");
+    ed.update(cx, |e, cx| e.type_text(None, "next", cx));
+    let t = wait_for_repl(&ed, cx, ";; => 49");
+    assert!(t.contains(";; hi\n;; => 49\nnext"), "got {t:?}");
+    // M-p replaces the input with the last submitted form.
+    ed.update(cx, |e, cx| e.anvil_history(true, cx));
+    let t = ed.read_with(cx, |e, _| e.active.buffer.full_text());
+    assert!(
+        t.ends_with("(begin (displayln \"hi\") (sq 7))"),
+        "got {t:?}"
+    );
+}
+
+/// Structural editing in a Steel buffer: C-M-f moves over a sexp (a paren in a
+/// string doesn't stop it), and slurp is a single undo step.
+#[gpui::test]
+fn steel_structural_motion_and_slurp(cx: &mut TestAppContext) {
+    let ed = setup_json(cx, "t.scm", "(a \")\" b) c");
+    ed.update(cx, |e, cx| e.move_to(0, cx));
+    ed.update(cx, |e, cx| {
+        e.dispatch_keystroke(&keystroke("ctrl-alt-f"), cx)
+    });
+    settle(&ed, cx);
+    assert_eq!(ed.read_with(cx, |e, _| e.point()), 9);
+    ed.update(cx, |e, cx| {
+        e.move_to(1, cx);
+        e.apply_command(EditorCommand::Structural(StructuralOp::SlurpForward), cx);
+    });
+    assert_eq!(text(&ed, cx), "(a \")\" b c)");
+    ed.update(cx, |e, cx| e.apply_command(EditorCommand::Undo, cx));
+    settle(&ed, cx);
+    assert_eq!(text(&ed, cx), "(a \")\" b) c");
+}
+
+/// `;` after `tx` moves to before the NEXT `x` (it used to re-find the same
+/// one and stay put), and `~` toggles a multibyte letter.
+#[gpui::test]
+fn evil_till_repeat_and_multibyte_toggle_case(cx: &mut TestAppContext) {
+    let ed = setup(cx, "a x b x c\n");
+    keys(&ed, cx, "t x");
+    assert_eq!(ed.read_with(cx, |e, _| e.point()), 1);
+    keys(&ed, cx, ";");
+    assert_eq!(ed.read_with(cx, |e, _| e.point()), 5);
+    let ed = setup(cx, "éa\n");
+    keys(&ed, cx, "~");
+    assert_eq!(text(&ed, cx), "Éa\n");
+}
+
+/// A process's on-exit callback sees the buffer the user is in now, not the
+/// one published when it was spawned: a process whose stdout goes to a file
+/// fires only the exit callback, so it can't lean on the Line branch's
+/// republish.
+#[cfg(unix)]
+#[gpui::test]
+fn process_on_exit_sees_current_buffer(cx: &mut TestAppContext) {
+    let ed = setup_json(cx, "before.txt", "");
+    ed.update(cx, |e, cx| {
+        e.script
+            .eval("(define exit-buffer #f) (define (on-done code) (set! exit-buffer (current-buffer)))")
+            .unwrap();
+        e.publish_point();
+        // Switch without republishing, as a render that installs a buffer
+        // and spawns a process from the same command does.
+        let current = e.snapshot_active();
+        e.inactive.push(current);
+        e.install_active(make_document("after.txt".into(), None, ""));
+        e.make_process(
+            crate::script::MakeProcessArgs {
+                id: 4242,
+                program: "true".into(),
+                args: vec![],
+                env: Default::default(),
+                on_output: "ignore".into(),
+                on_exit: Some("on-done".into()),
+            },
+            cx,
+        );
+    });
+    for _ in 0..400 {
+        settle(&ed, cx);
+        let got = ed.read_with(cx, |e, _| e.script.eval("exit-buffer").unwrap().value);
+        if got.as_deref() != Some("#false") {
+            assert_eq!(got.as_deref(), Some("\"after.txt\""));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("on-exit never ran");
+}
+
+/// LSP completion in a Lisp buffer anchors on a symbol boundary: typing
+/// `(plot-b` in a `*.macros.scm` file against the builtin `macros-scheme`
+/// server opens a popup with `plot-bars`. A word-boundary anchor (`b`) used to
+/// filter every `plot-…` label the server returned, so nothing showed.
+#[gpui::test]
+fn lisp_completion_keeps_hyphenated_prefix(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("macros-lispcomp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.macros.scm");
+    std::fs::write(&path, "\n").unwrap();
+    let ed = setup(cx, "\n");
+    ed.update(cx, |e, cx| {
+        let current = e.snapshot_active();
+        e.inactive.push(current);
+        e.install_active(make_document(
+            "test.macros.scm".into(),
+            Some(path.clone()),
+            "\n",
+        ));
+        assert_eq!(e.active_language().as_deref(), Some("macros-scheme"));
+        e.maybe_start_lsp(cx);
+    });
+    // The builtin server answers on its own thread: pump until it's ready
+    // and has the buffer open.
+    let ready = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
+        ed.read_with(cx, |e, _| {
+            let uri = e.active_uri();
+            e.servers
+                .get("macros-scheme")
+                .is_some_and(|s| s.ready && s.open.contains(&uri))
+        })
+    };
+    for _ in 0..200 {
+        if ready(&ed, cx) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        settle(&ed, cx);
+    }
+    assert!(
+        ready(&ed, cx),
+        "builtin macros-scheme server never became ready"
+    );
+
+    keys(&ed, cx, "i ( p l o t - b");
+    ed.update(cx, |e, cx| {
+        e.completion_popup = None;
+        e.completion_auto_pending = false;
+        e.completion_at_point(cx);
+    });
+    let labels = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
+        ed.read_with(cx, |e, _| {
+            e.completion_view()
+                .map(|v| v.items.into_iter().map(|r| r.label).collect::<Vec<_>>())
+        })
+    };
+    for _ in 0..200 {
+        if labels(&ed, cx).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        settle(&ed, cx);
+    }
+    let labels = labels(&ed, cx).expect("completion popup is visible");
+    assert!(labels.iter().any(|l| l == "plot-bars"), "{labels:?}");
+    let anchor = ed.read_with(cx, |e, _| e.completion_popup.as_ref().map(|p| p.anchor));
+    assert_eq!(anchor, Some(1), "anchored at the symbol start, after `(`");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Helm multi-select acts on exactly what was marked: marks are per source (a
+/// candidate string shared with another source isn't swept in), RET runs each
+/// mark's own source action, and the M-a action menu applies the chosen action
+/// to every mark in that source — not just the highlighted candidate.
+#[gpui::test]
+fn helm_marks_drive_accept_and_the_action_menu(cx: &mut TestAppContext) {
+    let ed = setup(cx, "");
+    let open = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
+        ed.update(cx, |e, cx| {
+            e.run_script_blocking(
+                r#"(begin
+                     (set! *picked* '())
+                     (helm (list (list "One" (list "x" "y")
+                                       (list (list "A" 'pick-a) (list "B" 'pick-b)))
+                                 (list "Two" (list "x" "z") 'pick-c))))"#,
+                cx,
+            );
+        });
+        settle(ed, cx);
+    };
+    let picked = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
+        ed.read_with(cx, |e, _| {
+            e.script.eval("(reverse *picked*)").unwrap().value
+        })
+    };
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"(begin
+                 (define *picked* '())
+                 (define (pick-a c) (set! *picked* (cons (string-append "a:" c) *picked*)))
+                 (define (pick-b c) (set! *picked* (cons (string-append "b:" c) *picked*)))
+                 (define (pick-c c) (set! *picked* (cons (string-append "c:" c) *picked*))))"#,
+            cx,
+        );
+    });
+
+    // Mark One/x and One/y (C-SPC advances); RET leaves Two/x alone.
+    open(&ed, cx);
+    ed.update(cx, |e, cx| {
+        e.helm_toggle_mark(cx);
+        e.helm_toggle_mark(cx);
+        e.helm_accept(cx);
+    });
+    settle(&ed, cx);
+    assert_eq!(picked(&ed, cx).as_deref(), Some(r#"("a:x" "a:y")"#));
+
+    // A mark in each source: each runs its own source's action.
+    open(&ed, cx);
+    ed.update(cx, |e, cx| {
+        e.helm_toggle_mark(cx); // One/x
+        e.helm_next(cx); // skip One/y, land on Two/x
+        e.helm_toggle_mark(cx);
+        e.helm_accept(cx);
+    });
+    settle(&ed, cx);
+    assert_eq!(picked(&ed, cx).as_deref(), Some(r#"("a:x" "c:x")"#));
+
+    // M-a → "B" runs on both marks in the source, not just the selection.
+    open(&ed, cx);
+    ed.update(cx, |e, cx| {
+        e.helm_toggle_mark(cx);
+        e.helm_toggle_mark(cx);
+        e.helm_previous(cx); // back from Two/x into the marked source
+        e.helm_action_menu(cx);
+        e.helm_next(cx); // "A" → "B"
+        e.helm_accept(cx);
+    });
+    settle(&ed, cx);
+    assert_eq!(picked(&ed, cx).as_deref(), Some(r#"("b:x" "b:y")"#));
+}

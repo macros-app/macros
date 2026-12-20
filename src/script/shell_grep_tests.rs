@@ -3,15 +3,16 @@
 
 use ropey::Rope;
 
+use super::tests::helpers::{
+    answer_prompt as answer, engine_with_startup, eval_cmds as commands, messages,
+    rendered_buffer as rendered,
+};
 use super::*;
 
 /// An engine with every startup script loaded and a snapshot of `text` with
 /// point at 0, the region `region` and a `C-u` count of `prefix`.
 fn engine_with(text: &str, region: Option<(usize, usize)>, prefix: usize) -> ScriptEngine {
-    let (engine, _rx) = ScriptEngine::new();
-    for src in crate::runtime::startup_scripts() {
-        engine.eval(src).unwrap();
-    }
+    let engine = engine_with_startup();
     engine.set_snapshot(EditorSnapshot {
         name: "src.txt".into(),
         text: Rope::from_str(text),
@@ -21,38 +22,6 @@ fn engine_with(text: &str, region: Option<(usize, usize)>, prefix: usize) -> Scr
         ..Default::default()
     });
     engine
-}
-
-fn commands(engine: &ScriptEngine, q: &str) -> Vec<EditorCommand> {
-    engine
-        .eval(q)
-        .unwrap_or_else(|e| panic!("{q}: {e}"))
-        .commands
-}
-
-fn messages(cmds: &[EditorCommand]) -> Vec<String> {
-    cmds.iter()
-        .filter_map(|c| match c {
-            EditorCommand::Message(m) => Some(m.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Run an interactive command, then answer its minibuffer prompt with `input`.
-fn answer(engine: &ScriptEngine, command: &str, input: &str) -> Vec<EditorCommand> {
-    let callback = match commands(engine, command).as_slice() {
-        [EditorCommand::ReadString { callback, .. }] => callback.clone(),
-        other => panic!("{command}: expected one ReadString, got {other:?}"),
-    };
-    commands(engine, &format!("({callback} {input:?})"))
-}
-
-fn rendered<'a>(cmds: &'a [EditorCommand], buffer: &str) -> Option<&'a str> {
-    cmds.iter().find_map(|c| match c {
-        EditorCommand::RenderBuffer { name, text, .. } if name == buffer => Some(text.as_str()),
-        _ => None,
-    })
 }
 
 #[cfg(unix)]

@@ -36,8 +36,6 @@ mod completion;
 mod dap;
 #[cfg(test)]
 mod dispatch_tests;
-#[cfg(test)]
-mod e2e_tests;
 mod editing_extras;
 #[cfg(test)]
 mod editing_tests;
@@ -45,6 +43,8 @@ mod emacs_input;
 #[cfg(test)]
 mod emacs_input_tests;
 mod evil;
+#[cfg(test)]
+mod evil_e2e_tests;
 mod ex;
 mod files;
 #[cfg(test)]
@@ -55,8 +55,6 @@ mod grid_cursors;
 #[cfg(test)]
 mod grid_dedup_tests;
 #[cfg(test)]
-mod grid_e2e_tests;
-#[cfg(test)]
 mod grid_editor_tests;
 mod grid_element;
 mod grid_formula;
@@ -64,6 +62,8 @@ mod grid_ops;
 #[cfg(test)]
 mod grid_regression_tests;
 mod grid_sheets;
+#[cfg(test)]
+mod grid_tests;
 mod grid_wrap;
 mod grid_xlsx;
 mod helm;
@@ -77,11 +77,15 @@ mod json_print;
 #[cfg(test)]
 mod key_tests;
 mod kill_ring;
+#[cfg(test)]
+mod lang_and_tools_e2e_tests;
 mod lisp_indent;
 mod lsp_methods;
 mod mcp;
 mod minibuffer;
 mod modeline;
+#[cfg(test)]
+mod modes_e2e_tests;
 mod narrow;
 #[cfg(test)]
 mod narrow_tests;
@@ -105,6 +109,8 @@ mod special_select;
 mod special_select_tests;
 mod structural;
 mod terminal;
+#[cfg(test)]
+mod test_harness;
 mod undo;
 mod vim;
 mod winner;

@@ -4,26 +4,11 @@
 
 use gpui::{Entity, TestAppContext};
 
+use super::test_harness::{TempDir, headless_scratch};
 use super::*;
 
-fn setup(cx: &mut TestAppContext) -> (Entity<Editor>, PathBuf) {
-    test_context(cx);
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "macros-remote-e2e-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let editor = cx.new(Editor::new);
-    editor.update(cx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
-        e.mark_config_loaded(cx);
-    });
-    cx.run_until_parked();
-    (editor, dir)
+fn setup(cx: &mut TestAppContext) -> (Entity<Editor>, TempDir) {
+    headless_scratch(cx, "remote-e2e")
 }
 
 /// The remote spelling of local `path`.

@@ -4,26 +4,13 @@
 //! evil keys, the generic commands acting byte-wise, search, saving byte for
 //! byte, and switching between the hex and text views.
 
-use std::path::PathBuf;
+use gpui::{Entity, TestAppContext};
 
-use gpui::{Entity, Keystroke, TestAppContext};
-
+use super::test_harness::{
+    KeyStyle, TempDir, TempFile, boot_startup, headless_settle, headless_submit as submit,
+    is_surface_action_key, parse_keystroke,
+};
 use super::*;
-
-fn temp_dir() -> PathBuf {
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "macros-hex-{}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 /// An editor (under `mode`: "emacs" or "evil") visiting `name` holding
 /// `bytes` through `find_file`, the path C-x C-f and a drop take.
@@ -32,38 +19,20 @@ fn setup(
     name: &str,
     bytes: &[u8],
     mode: &str,
-) -> (Entity<Editor>, PathBuf) {
+) -> (Entity<Editor>, TempFile) {
     test_context(cx);
-    let path = temp_dir().join(name);
-    std::fs::write(&path, bytes).unwrap();
+    let file = TempFile::new("hex", name, bytes);
     let editor = cx.new(Editor::new);
-    let modal = mode != "emacs";
-    editor.update(cx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
-        if modal {
-            e.run_script_blocking("(evil-mode)", cx);
-        }
-        e.mark_config_loaded(cx);
-        if modal {
-            e.evil = EvilState::Normal;
-        }
-    });
-    let p = path.to_string_lossy().into_owned();
+    let style = KeyStyle::from_str(mode);
+    editor.update(cx, |e, cx| boot_startup(e, style, cx));
+    let p = file.to_string_lossy().into_owned();
     editor.update(cx, |e, cx| e.find_file(&p, cx));
     settle(&editor, cx);
-    (editor, path)
+    (editor, file)
 }
 
 fn settle(editor: &Entity<Editor>, cx: &mut TestAppContext) {
-    for _ in 0..6 {
-        cx.run_until_parked();
-        editor.read_with(cx, |e, _| {
-            let _ = e.script.eval("0");
-        });
-        cx.run_until_parked();
-    }
+    headless_settle(editor, cx, 6);
 }
 
 /// Feed keys: space-separated tokens. Action keys go through the hex
@@ -71,43 +40,16 @@ fn settle(editor: &Entity<Editor>, cx: &mut TestAppContext) {
 /// through `dispatch_keystroke`.
 fn keys(editor: &Entity<Editor>, cx: &mut TestAppContext, seq: &str) {
     for k in seq.split(' ').filter(|k| !k.is_empty()) {
-        let action = matches!(
-            k,
-            "enter"
-                | "tab"
-                | "up"
-                | "down"
-                | "left"
-                | "right"
-                | "home"
-                | "end"
-                | "backspace"
-                | "delete"
-        );
         editor.update(cx, |e, cx| {
-            if action {
+            if is_surface_action_key(k) {
                 assert!(e.hex_action_key(k, cx), "hex did not take action key {k}");
             } else {
-                let ks: Keystroke = if k.chars().count() == 1 {
-                    super::ex::token_keystroke(k).expect("printable key")
-                } else {
-                    Keystroke::parse(k).expect("keystroke")
-                };
+                let ks = parse_keystroke(k);
                 e.dispatch_keystroke(&ks, cx);
             }
         });
         settle(editor, cx);
     }
-}
-
-fn submit(editor: &Entity<Editor>, cx: &mut TestAppContext, input: &str) {
-    editor.update(cx, |e, cx| {
-        let mb = e.minibuffer.as_mut().expect("a minibuffer read");
-        mb.input = input.to_string();
-        mb.cursor = input.len();
-        e.mb_submit(cx);
-    });
-    settle(editor, cx);
 }
 
 fn bytes(editor: &Entity<Editor>, cx: &mut TestAppContext) -> Vec<u8> {
@@ -134,7 +76,7 @@ const ELF: &[u8] = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03
 
 #[gpui::test]
 fn a_binary_file_opens_as_hex(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "prog.bin", ELF, "emacs");
+    let (ed, _f) = setup(cx, "prog.bin", ELF, "emacs");
     ed.read_with(cx, |e, _| {
         assert_eq!(e.active.name, "prog.bin");
         assert_eq!(e.active.special.as_deref(), Some("hex-mode"));
@@ -146,13 +88,13 @@ fn a_binary_file_opens_as_hex(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn invalid_utf8_without_nuls_opens_as_hex(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "latin1.txt", b"caf\xe9\n", "emacs");
+    let (ed, _f) = setup(cx, "latin1.txt", b"caf\xe9\n", "emacs");
     assert_eq!(bytes(&ed, cx), b"caf\xe9\n");
 }
 
 #[gpui::test]
 fn a_text_file_still_opens_as_text(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "notes.txt", b"hello\n", "emacs");
+    let (ed, _f) = setup(cx, "notes.txt", b"hello\n", "emacs");
     ed.read_with(cx, |e, _| {
         assert!(e.active.hex.is_none());
         assert_eq!(e.active.buffer.full_text(), "hello\n");
@@ -188,7 +130,7 @@ fn saving_untouched_reproduces_the_file_exactly(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn generic_motion_keys_move_by_byte_and_row(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "m.bin", &[0u8; 64], "emacs");
+    let (ed, _f) = setup(cx, "m.bin", &[0u8; 64], "emacs");
     keys(&ed, cx, "ctrl-f ctrl-f");
     assert_eq!(cursor(&ed, cx), 2);
     keys(&ed, cx, "ctrl-n");
@@ -207,7 +149,7 @@ fn generic_motion_keys_move_by_byte_and_row(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn tab_types_text_in_the_ascii_column(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "t.bin", &[0u8; 8], "emacs");
+    let (ed, _f) = setup(cx, "t.bin", &[0u8; 8], "emacs");
     keys(&ed, cx, "tab H i");
     assert_eq!(&bytes(&ed, cx)[..3], b"Hi\0");
     // Back in the hex column a non-hex letter is a command, not typing.
@@ -217,7 +159,7 @@ fn tab_types_text_in_the_ascii_column(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn copy_and_paste_round_trip_as_hex(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "c.bin", b"\x00\x01\x02\x03\x04\x05", "emacs");
+    let (ed, _f) = setup(cx, "c.bin", b"\x00\x01\x02\x03\x04\x05", "emacs");
     keys(&ed, cx, "ctrl-space ctrl-f ctrl-f alt-w");
     let clip = cx.read_from_clipboard().and_then(|i| i.text());
     assert_eq!(clip.as_deref(), Some("00 01 02"));
@@ -227,7 +169,7 @@ fn copy_and_paste_round_trip_as_hex(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn search_finds_hex_and_text(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "s.bin", b"\x00\x00PNG\x00\xde\xad\xbe\xef\x00", "emacs");
+    let (ed, _f) = setup(cx, "s.bin", b"\x00\x00PNG\x00\xde\xad\xbe\xef\x00", "emacs");
     keys(&ed, cx, "ctrl-s");
     submit(&ed, cx, "de ad ?? ef");
     assert_eq!(cursor(&ed, cx), 6);
@@ -244,7 +186,7 @@ fn search_finds_hex_and_text(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn goto_offset_prompt(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "g.bin", &[0u8; 300], "emacs");
+    let (ed, _f) = setup(cx, "g.bin", &[0u8; 300], "emacs");
     keys(&ed, cx, "alt-g g");
     submit(&ed, cx, "0x100");
     assert_eq!(cursor(&ed, cx), 256);
@@ -255,7 +197,7 @@ fn goto_offset_prompt(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn evil_keys_are_commands_until_i(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "e.bin", &[0u8; 40], "evil");
+    let (ed, _f) = setup(cx, "e.bin", &[0u8; 40], "evil");
     // `l` moves; `3l` counts; `a` (a hex digit) does nothing before `i`.
     keys(&ed, cx, "l 3 l j");
     assert_eq!(cursor(&ed, cx), 20);
@@ -274,7 +216,7 @@ fn evil_keys_are_commands_until_i(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn text_and_hex_views_switch_in_place(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "v.txt", b"AB\n", "emacs");
+    let (ed, _f) = setup(cx, "v.txt", b"AB\n", "emacs");
     ed.update(cx, |e, cx| {
         e.hex_command(crate::hexview::cmd::HexCmd::HexMode, 1, cx)
     });
@@ -294,7 +236,7 @@ fn text_and_hex_views_switch_in_place(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn non_utf8_bytes_refuse_the_text_view(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "x.bin", b"\xff\xfe", "emacs");
+    let (ed, _f) = setup(cx, "x.bin", b"\xff\xfe", "emacs");
     keys(&ed, cx, "ctrl-c ctrl-t");
     ed.read_with(cx, |e, _| assert!(e.active.hex.is_some()));
 }
@@ -302,7 +244,8 @@ fn non_utf8_bytes_refuse_the_text_view(cx: &mut TestAppContext) {
 #[gpui::test]
 fn hex_find_file_opens_text_as_hex(cx: &mut TestAppContext) {
     test_context(cx);
-    let path = temp_dir().join("plain.txt");
+    let dir = TempDir::new("hex");
+    let path = dir.join("plain.txt");
     std::fs::write(&path, "hi").unwrap();
     let editor = cx.new(Editor::new);
     editor.update(cx, |e, cx| {
@@ -321,7 +264,7 @@ fn hex_find_file_opens_text_as_hex(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn scheme_reads_the_hex_state(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "r.bin", b"\x00\x41\x42", "emacs");
+    let (ed, _f) = setup(cx, "r.bin", b"\x00\x41\x42", "emacs");
     keys(&ed, cx, "ctrl-f");
     ed.update(cx, |e, _| e.publish_point());
     let eval = |ed: &Entity<Editor>, cx: &mut TestAppContext, src: &str| {
@@ -387,7 +330,7 @@ fn evil_ex_wq_writes_the_bytes_synchronously(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_kill_prompt_takes_typed_answers(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "k.bin", ELF, "emacs");
+    let (ed, _f) = setup(cx, "k.bin", ELF, "emacs");
     keys(&ed, cx, "f f");
     keys(&ed, cx, "ctrl-x k");
     // `C-x k` may first ask which buffer: take the default.
@@ -420,7 +363,7 @@ fn the_kill_prompt_takes_typed_answers(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn search_prompt_takes_typed_text(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "st.bin", b"\x00\x00\xab\xcd", "emacs");
+    let (ed, _f) = setup(cx, "st.bin", b"\x00\x00\xab\xcd", "emacs");
     keys(&ed, cx, "ctrl-s");
     type_into_minibuffer(&ed, cx, "ab cd");
     ed.update(cx, |e, cx| e.mb_submit(cx));
@@ -430,7 +373,7 @@ fn search_prompt_takes_typed_text(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn evil_leader_and_global_chords_reach_their_layers(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "l.bin", ELF, "evil");
+    let (ed, _f) = setup(cx, "l.bin", ELF, "evil");
     // A leader binding fires from a hex buffer (SPC isn't swallowed).
     ed.update(cx, |e, cx| {
         e.run_script_blocking("(evil-leader-set \"x x\" 'hex-toggle-endian)", cx)
@@ -454,7 +397,7 @@ fn evil_leader_and_global_chords_reach_their_layers(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn emacs_global_chords_still_work(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "eg.bin", ELF, "emacs");
+    let (ed, _f) = setup(cx, "eg.bin", ELF, "emacs");
     keys(&ed, cx, "alt-x");
     assert!(
         ed.read_with(cx, |e, _| e.helm.is_some()),
@@ -467,7 +410,7 @@ fn emacs_global_chords_still_work(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn escape_from_evil_insert_reaches_evil(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "ins.bin", ELF, "evil");
+    let (ed, _f) = setup(cx, "ins.bin", ELF, "evil");
     // Insert state carried over from a text buffer.
     ed.update(cx, |e, _| e.evil = EvilState::Insert);
     keys(&ed, cx, "escape");
@@ -476,7 +419,7 @@ fn escape_from_evil_insert_reaches_evil(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn armed_typing_never_runs_normal_commands(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "arm.bin", ELF, "evil");
+    let (ed, _f) = setup(cx, "arm.bin", ELF, "evil");
     keys(&ed, cx, "i x p u");
     // `x` / `p` / `u` are refused as non-hex digits, not delete/paste/undo.
     assert_eq!(bytes(&ed, cx), ELF);
@@ -488,7 +431,7 @@ fn armed_typing_never_runs_normal_commands(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_prefix_before_a_typed_digit_does_not_leak(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "pre.bin", &[0u8; 16], "emacs");
+    let (ed, _f) = setup(cx, "pre.bin", &[0u8; 16], "emacs");
     keys(&ed, cx, "ctrl-u a ctrl-f");
     assert_eq!(bytes(&ed, cx)[0], 0xa0);
     // Low nibble pending, then one C-f: a single byte forward.
@@ -497,7 +440,7 @@ fn a_prefix_before_a_typed_digit_does_not_leak(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn insert_mode_typing_undoes_in_one_step(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "insu.bin", &[0u8], "emacs");
+    let (ed, _f) = setup(cx, "insu.bin", &[0u8], "emacs");
     keys(&ed, cx, "insert 1 2 3 4");
     assert_eq!(bytes(&ed, cx), vec![0x12, 0x34, 0]);
     keys(&ed, cx, "ctrl-/");
@@ -506,8 +449,9 @@ fn insert_mode_typing_undoes_in_one_step(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn sessions_restore_binary_files_as_hex(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "front.txt", b"text\n", "emacs");
-    let bin = temp_dir().join("restored.bin");
+    let (ed, _f) = setup(cx, "front.txt", b"text\n", "emacs");
+    let dir = TempDir::new("hex");
+    let bin = dir.join("restored.bin");
     std::fs::write(&bin, ELF).unwrap();
     let entries = vec![(bin.to_string_lossy().into_owned(), 5)];
     ed.update(cx, |e, cx| e.restore_file_buffers(entries, cx));
@@ -522,8 +466,9 @@ fn sessions_restore_binary_files_as_hex(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn write_file_copies_a_hex_buffer(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "src.bin", ELF, "emacs");
-    let copy = temp_dir().join("copy.bin");
+    let (ed, _f) = setup(cx, "src.bin", ELF, "emacs");
+    let dir = TempDir::new("hex");
+    let copy = dir.join("copy.bin");
     let c = copy.to_string_lossy().into_owned();
     ed.update(cx, |e, cx| e.write_file(&c, false, cx));
     settle(&ed, cx);

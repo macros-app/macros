@@ -5,67 +5,11 @@
 
 use gpui::{Entity, Keystroke, TestAppContext, VisualTestContext};
 
-use super::mcp::parse_keys;
+use super::test_harness::{
+    window_editor as setup, window_point as point, window_press as press, window_settle as settle,
+    window_status as status, window_text as text,
+};
 use super::*;
-
-/// A windowed editor with Emacs keys and a plain-text buffer holding `text`,
-/// point at its start.
-fn setup<'a>(
-    cx: &'a mut TestAppContext,
-    text: &str,
-) -> (Entity<Editor>, &'a mut VisualTestContext) {
-    test_context(cx);
-    cx.update(|cx| {
-        cx.bind_keys(super::key_bindings());
-    });
-    let (editor, vcx) = cx.add_window_view(|_, cx| Editor::new(cx));
-    editor.update(vcx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
-        e.mark_config_loaded(cx);
-        let current = e.snapshot_active();
-        e.inactive.push(current);
-        e.install_active(make_document("test.txt".into(), None, text));
-    });
-    let focus = editor.read_with(vcx, |e, _| e.focus_handle.clone());
-    vcx.update(|window, cx| window.focus(&focus, cx));
-    settle(&editor, vcx);
-    (editor, vcx)
-}
-
-fn settle(editor: &Entity<Editor>, vcx: &mut VisualTestContext) {
-    for _ in 0..8 {
-        vcx.run_until_parked();
-        editor.read_with(vcx, |e, _| {
-            let _ = e.script.eval("0");
-        });
-        vcx.update(|window, _| window.refresh());
-        vcx.run_until_parked();
-    }
-}
-
-/// Press `seq` (`press_keys` notation), settling after each key.
-fn press(editor: &Entity<Editor>, vcx: &mut VisualTestContext, seq: &str) {
-    for ks in parse_keys(seq).expect("valid keys") {
-        vcx.update(|window, cx| {
-            window.dispatch_keystroke(ks, cx);
-        });
-        settle(editor, vcx);
-    }
-}
-
-fn text(editor: &Entity<Editor>, vcx: &mut VisualTestContext) -> String {
-    editor.read_with(vcx, |e, _| e.active.buffer.full_text())
-}
-
-fn point(editor: &Entity<Editor>, vcx: &mut VisualTestContext) -> usize {
-    editor.read_with(vcx, |e, _| e.point())
-}
-
-fn status(editor: &Entity<Editor>, vcx: &mut VisualTestContext) -> String {
-    editor.read_with(vcx, |e, _| e.status.to_string())
-}
 
 fn pending(editor: &Entity<Editor>, vcx: &mut VisualTestContext) -> String {
     editor.read_with(vcx, |e, _| e.key_state().pending().to_string())

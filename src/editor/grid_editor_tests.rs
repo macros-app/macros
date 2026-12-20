@@ -5,108 +5,21 @@
 //! platform with the bundled Scheme, so `scheme/grid.scm`'s keymaps are the
 //! ones exercised.
 
-use std::path::PathBuf;
+use gpui::{Entity, TestAppContext};
 
-use gpui::{Entity, Keystroke, TestAppContext};
-
+use super::test_harness::{
+    KeyStyle, TempFile, grid_cell as cell, grid_cursor as cursor, grid_keys as keys, grid_setup,
+    headless_scheme as scheme, headless_settle, headless_submit as submit,
+};
 use super::*;
 
 /// A grid on a fresh temp file under `mode`: "emacs", "evil" or "helix".
-fn setup(cx: &mut TestAppContext, csv: &str, mode: &str) -> (Entity<Editor>, PathBuf) {
-    test_context(cx);
-    // A counter as well as the clock, so parallel tests never share a file.
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "macros-grid-editor-{}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("data.csv");
-    std::fs::write(&path, csv).unwrap();
-    let editor = cx.new(Editor::new);
-    let p = path.clone();
-    let modal = mode != "emacs";
-    editor.update(cx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
-        if modal {
-            e.run_script_blocking("(evil-mode)", cx);
-        }
-        e.mark_config_loaded(cx);
-        if modal {
-            e.evil = EvilState::Normal;
-        }
-        e.open_grid("data.csv".into(), p.clone(), std::fs::read(&p).unwrap(), cx);
-        if mode == "helix" {
-            e.run_script_blocking("(helix-mode)", cx);
-        }
-    });
-    settle(&editor, cx);
-    if mode == "helix" {
-        assert!(editor.read_with(cx, |e, _| e.modal_helix));
-    }
-    (editor, path)
+fn setup(cx: &mut TestAppContext, csv: &str, mode: &str) -> (Entity<Editor>, TempFile) {
+    grid_setup(cx, "grid-editor", csv, KeyStyle::from_str(mode))
 }
 
 fn settle(editor: &Entity<Editor>, cx: &mut TestAppContext) {
-    for _ in 0..6 {
-        cx.run_until_parked();
-        editor.read_with(cx, |e, _| {
-            let _ = e.script.eval("0");
-        });
-        cx.run_until_parked();
-    }
-}
-
-/// Feed keys: space-separated tokens. Action keys go through the
-/// gpui-action path the way the platform routes them; everything else
-/// through `dispatch_keystroke`.
-fn keys(editor: &Entity<Editor>, cx: &mut TestAppContext, seq: &str) {
-    for k in seq.split(' ').filter(|k| !k.is_empty()) {
-        let action = matches!(
-            k,
-            "enter"
-                | "tab"
-                | "up"
-                | "down"
-                | "left"
-                | "right"
-                | "home"
-                | "end"
-                | "backspace"
-                | "delete"
-        );
-        editor.update(cx, |e, cx| {
-            if action {
-                if !e.grid_action_key(k, cx) {
-                    panic!("grid did not take action key {k}");
-                }
-            } else {
-                let ks: Keystroke = if k.chars().count() == 1 {
-                    super::ex::token_keystroke(k).expect("printable key")
-                } else {
-                    Keystroke::parse(k).expect("keystroke")
-                };
-                e.dispatch_keystroke(&ks, cx);
-            }
-        });
-        settle(editor, cx);
-    }
-}
-
-/// Run Scheme as a dispatched command batch, the path key bindings take.
-fn scheme(editor: &Entity<Editor>, cx: &mut TestAppContext, src: &str) {
-    editor.update(cx, |e, _| {
-        e.publish_point();
-        e.script.dispatch(src, false);
-    });
-    settle(editor, cx);
+    headless_settle(editor, cx, 6);
 }
 
 fn eval(editor: &Entity<Editor>, cx: &mut TestAppContext, src: &str) -> String {
@@ -116,30 +29,9 @@ fn eval(editor: &Entity<Editor>, cx: &mut TestAppContext, src: &str) -> String {
     })
 }
 
-/// Type `input` into the open minibuffer and press RET.
-fn submit(editor: &Entity<Editor>, cx: &mut TestAppContext, input: &str) {
-    editor.update(cx, |e, cx| {
-        let mb = e.minibuffer.as_mut().expect("a minibuffer read");
-        mb.input = input.to_string();
-        mb.cursor = input.len();
-        e.mb_submit(cx);
-    });
-    settle(editor, cx);
-}
-
-fn cell(editor: &Entity<Editor>, cx: &mut TestAppContext, r: usize, c: usize) -> String {
-    editor.read_with(cx, |e, _| {
-        e.active.grid.as_ref().unwrap().cell(r, c).to_string()
-    })
-}
-
 fn row(editor: &Entity<Editor>, cx: &mut TestAppContext, r: usize) -> Vec<String> {
     let cols = used(editor, cx).1;
     (0..cols).map(|c| cell(editor, cx, r, c)).collect()
-}
-
-fn cursor(editor: &Entity<Editor>, cx: &mut TestAppContext) -> (usize, usize) {
-    editor.read_with(cx, |e, _| e.active.grid.as_ref().unwrap().view.cursor)
 }
 
 fn used(editor: &Entity<Editor>, cx: &mut TestAppContext) -> (usize, usize) {
@@ -188,7 +80,7 @@ const CSV: &str = "name,qty,note\napple,3,\"red, crisp\"\npear,007,\nfig,12,ok\n
 
 #[gpui::test]
 fn emacs_jumps_to_row_ends_and_the_data_corners(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "ctrl-n ctrl-e");
     assert_eq!(cursor(&ed, cx), (1, 2), "C-e: the row's last filled cell");
     keys(&ed, cx, "ctrl-a");
@@ -209,7 +101,7 @@ fn emacs_jumps_to_row_ends_and_the_data_corners(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn emacs_steps_run_on_past_the_data(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "ctrl-f ctrl-f ctrl-f ctrl-f");
     assert_eq!(cursor(&ed, cx), (0, 4), "no wall at the last column");
     keys(&ed, cx, "ctrl-n ctrl-n ctrl-n ctrl-n ctrl-n");
@@ -223,7 +115,7 @@ fn emacs_steps_run_on_past_the_data(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn emacs_up_and_left_at_the_origin_select_the_line(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "ctrl-p");
     assert_eq!(cursor(&ed, cx), (0, 0));
     assert_eq!(sel(&ed, cx), Some((0, 0, 3, 0)), "C-p on row 1: column A");
@@ -238,7 +130,7 @@ fn emacs_up_and_left_at_the_origin_select_the_line(cx: &mut TestAppContext) {
 #[gpui::test]
 fn edge_jumps_cross_gaps_and_stop_at_the_data(cx: &mut TestAppContext) {
     // Column A: 1 2 _ 4 5 — runs separated by a gap.
-    let (ed, _) = setup(cx, "1,x\n2,\n,\n4,\n5,y\n", "emacs");
+    let (ed, _f) = setup(cx, "1,x\n2,\n,\n4,\n5,y\n", "emacs");
     keys(&ed, cx, "alt-n");
     assert_eq!(cursor(&ed, cx), (1, 0), "to the end of the filled run");
     keys(&ed, cx, "alt-n");
@@ -268,7 +160,7 @@ fn edge_jumps_cross_gaps_and_stop_at_the_data(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn row_end_and_first_nonempty_follow_ragged_rows(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, "a,b,c\n1,,\n,,z\n,y,\n", "evil");
+    let (ed, _f) = setup(cx, "a,b,c\n1,,\n,,z\n,y,\n", "evil");
     keys(&ed, cx, "j $");
     assert_eq!(cursor(&ed, cx), (1, 0), "$ on a row with only A filled");
     keys(&ed, cx, "j ^");
@@ -288,7 +180,7 @@ fn row_end_and_first_nonempty_follow_ragged_rows(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn next_and_previous_cell_wrap_between_rows(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "ctrl-e tab");
     assert_eq!(cursor(&ed, cx), (1, 0), "Tab off the last column wraps");
     keys(&ed, cx, "shift-tab");
@@ -296,7 +188,7 @@ fn next_and_previous_cell_wrap_between_rows(cx: &mut TestAppContext) {
     keys(&ed, cx, "ctrl-a shift-tab");
     assert_eq!(cursor(&ed, cx), (0, 0), "nowhere before the first cell");
     // Under evil, w / b do the same.
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "j b");
     assert_eq!(cursor(&ed, cx), (0, 2));
     keys(&ed, cx, "w");
@@ -305,7 +197,7 @@ fn next_and_previous_cell_wrap_between_rows(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn paging_moves_by_a_screenful_and_stops_at_the_top(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     let page = ed.read_with(cx, |e, _| e.active.grid.as_ref().unwrap().view.page_rows());
     assert!(page > 1, "a test viewport holds several rows");
     keys(&ed, cx, "ctrl-f ctrl-v");
@@ -326,7 +218,7 @@ fn paging_moves_by_a_screenful_and_stops_at_the_top(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn evil_half_pages_column_jumps_and_first_row(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     let page = ed.read_with(cx, |e, _| e.active.grid.as_ref().unwrap().view.page_rows());
     keys(&ed, cx, "ctrl-d");
     assert_eq!(cursor(&ed, cx), ((page / 2).max(1), 0));
@@ -348,7 +240,7 @@ fn evil_half_pages_column_jumps_and_first_row(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn emacs_shift_arrows_extend_and_a_plain_motion_collapses(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "ctrl-n shift-down shift-right");
     assert_eq!(cursor(&ed, cx), (2, 1));
     assert_eq!(sel(&ed, cx), Some((1, 0, 2, 1)));
@@ -366,7 +258,7 @@ fn emacs_shift_arrows_extend_and_a_plain_motion_collapses(cx: &mut TestAppContex
 
 #[gpui::test]
 fn extending_past_the_data_and_cancelling(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "alt-> shift-right shift-right shift-down");
     assert_eq!(
         sel(&ed, cx),
@@ -381,7 +273,7 @@ fn extending_past_the_data_and_cancelling(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn emacs_mark_makes_plain_motion_extend(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "ctrl-n ctrl-space ctrl-n ctrl-f");
     assert_eq!(sel(&ed, cx), Some((1, 0, 2, 1)), "the mark sticks");
     keys(&ed, cx, "alt->");
@@ -411,7 +303,7 @@ fn emacs_mark_makes_plain_motion_extend(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn evil_visual_kinds_switch_and_span_the_data(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "j l shift-v j");
     assert_eq!(sel(&ed, cx), Some((1, 0, 2, 2)), "V spans every column");
     // v from row-visual keeps the anchor and narrows to the rectangle.
@@ -431,7 +323,7 @@ fn evil_visual_kinds_switch_and_span_the_data(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn visual_clear_then_undo_restores_the_block(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "j v j l x");
     assert_eq!(row(&ed, cx, 1), ["", "", "red, crisp"]);
     assert_eq!(row(&ed, cx, 2), ["", "", ""]);
@@ -445,7 +337,7 @@ fn visual_clear_then_undo_restores_the_block(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn inserting_rows_at_the_top_and_bottom(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "l shift-o");
     assert_eq!(cursor(&ed, cx), (0, 1), "the cursor sits in the new row");
     assert_eq!(row(&ed, cx, 0), ["", "", ""]);
@@ -464,7 +356,7 @@ fn inserting_rows_at_the_top_and_bottom(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn inserting_or_deleting_past_the_data_changes_nothing(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "2 0 shift-g o");
     assert_eq!(cursor(&ed, cx), (20, 0), "the cursor still moves down");
     keys(&ed, cx, "d d");
@@ -481,7 +373,7 @@ fn inserting_or_deleting_past_the_data_changes_nothing(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn inserting_columns_left_and_right_undo_and_redo(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "j g shift-o");
     assert_eq!(cursor(&ed, cx), (1, 0));
     assert_eq!(row(&ed, cx, 0), ["", "name", "qty", "note"]);
@@ -500,7 +392,7 @@ fn inserting_columns_left_and_right_undo_and_redo(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn emacs_structure_keys_insert_and_delete(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     keys(&ed, cx, "ctrl-n ctrl-c ctrl-o");
     assert_eq!(cursor(&ed, cx), (2, 0));
     assert_eq!(row(&ed, cx, 2), ["", "", ""]);
@@ -530,7 +422,7 @@ fn emacs_structure_keys_insert_and_delete(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn deleting_a_selection_of_rows_or_columns_at_once(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "j l shift-v j d d");
     assert_eq!(used(&ed, cx).0, 2);
     assert_eq!(cell(&ed, cx, 1, 0), "fig");
@@ -549,7 +441,7 @@ fn deleting_a_selection_of_rows_or_columns_at_once(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn deleting_the_last_row_and_column(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "shift-g d d");
     assert_eq!(used(&ed, cx), (3, 3));
     assert_eq!(
@@ -571,7 +463,7 @@ fn deleting_the_last_row_and_column(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn counted_row_inserts_and_deletes_are_one_step_each(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "evil");
+    let (ed, _f) = setup(cx, CSV, "evil");
     keys(&ed, cx, "j 3 o");
     assert_eq!(used(&ed, cx).0, 7);
     assert_eq!(cell(&ed, cx, 5, 0), "pear");
@@ -589,7 +481,7 @@ fn counted_row_inserts_and_deletes_are_one_step_each(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn scheme_inserts_and_deletes_rows_and_columns(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     scheme(&ed, cx, "(grid-insert-rows 1 2)");
     assert_eq!(used(&ed, cx).0, 6);
     assert_eq!(cell(&ed, cx, 3, 0), "apple");
@@ -778,7 +670,7 @@ fn deleting_the_last_sheet_shown_moves_to_the_one_before(cx: &mut TestAppContext
 
 #[gpui::test]
 fn a_csv_has_no_sheets_to_rename_delete_or_move(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "emacs");
+    let (ed, _f) = setup(cx, CSV, "emacs");
     scheme(&ed, cx, "(grid-rename-sheet \"Other\")");
     assert!(
         status(&ed, cx).contains("no sheet names"),
@@ -805,7 +697,7 @@ fn a_csv_has_no_sheets_to_rename_delete_or_move(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn adding_a_cursor_above_the_top_row_is_refused(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "helix");
+    let (ed, _f) = setup(cx, CSV, "helix");
     keys(&ed, cx, "alt-shift-c");
     assert!(
         status(&ed, cx).contains("No row there"),
@@ -827,7 +719,7 @@ fn adding_a_cursor_above_the_top_row_is_refused(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn added_cursors_merge_instead_of_doubling(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "helix");
+    let (ed, _f) = setup(cx, CSV, "helix");
     keys(&ed, cx, "j shift-c shift-c");
     assert_eq!(cursor(&ed, cx), (3, 0));
     assert_eq!(extra_cursors(&ed, cx), [(1, 0), (2, 0)]);
@@ -848,7 +740,7 @@ fn added_cursors_merge_instead_of_doubling(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn removing_and_rotating_the_primary_cursor(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "helix");
+    let (ed, _f) = setup(cx, CSV, "helix");
     keys(&ed, cx, "l shift-c shift-c");
     assert_eq!(cursor(&ed, cx), (2, 1));
     keys(&ed, cx, ")");
@@ -873,7 +765,7 @@ fn removing_and_rotating_the_primary_cursor(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn enter_and_tab_commits_move_every_cursor(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "helix");
+    let (ed, _f) = setup(cx, CSV, "helix");
     keys(&ed, cx, "j l shift-c c x enter");
     assert_eq!(
         (cell(&ed, cx, 1, 1), cell(&ed, cx, 2, 1)),
@@ -892,7 +784,7 @@ fn enter_and_tab_commits_move_every_cursor(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn structural_commands_keep_only_the_primary_cursor(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "helix");
+    let (ed, _f) = setup(cx, CSV, "helix");
     keys(&ed, cx, "j shift-c g d");
     assert!(extra_cursors(&ed, cx).is_empty());
     assert_eq!(used(&ed, cx).0, 3, "only the primary's row went");
@@ -908,7 +800,7 @@ fn structural_commands_keep_only_the_primary_cursor(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn select_matching_reports_misses_and_bad_patterns(cx: &mut TestAppContext) {
-    let (ed, _) = setup(cx, CSV, "helix");
+    let (ed, _f) = setup(cx, CSV, "helix");
     keys(&ed, cx, "s");
     submit(&ed, cx, "zzz");
     assert!(
@@ -931,7 +823,7 @@ fn select_matching_reports_misses_and_bad_patterns(cx: &mut TestAppContext) {
 #[gpui::test]
 fn emacs_and_evil_drive_multi_cursors_through_commands(cx: &mut TestAppContext) {
     // No keys bind them outside helix, but the commands work everywhere.
-    let (ed, _) = setup(cx, "k,v\n1,x\n2,y\n3,z\n", "emacs");
+    let (ed, _f) = setup(cx, "k,v\n1,x\n2,y\n3,z\n", "emacs");
     keys(&ed, cx, "ctrl-n ctrl-f");
     scheme(&ed, cx, "(grid-add-cursor-below)");
     scheme(&ed, cx, "(grid-add-cursor-below)");
@@ -949,7 +841,7 @@ fn emacs_and_evil_drive_multi_cursors_through_commands(cx: &mut TestAppContext) 
         ["x", "y", "z"]
     );
     // Under evil, x clears every cursor's cell.
-    let (ed, _) = setup(cx, "k,v\n1,x\n2,y\n3,z\n", "evil");
+    let (ed, _f) = setup(cx, "k,v\n1,x\n2,y\n3,z\n", "evil");
     keys(&ed, cx, "j l");
     scheme(&ed, cx, "(grid-add-cursor-below)");
     keys(&ed, cx, "x");
@@ -962,4 +854,98 @@ fn emacs_and_evil_drive_multi_cursors_through_commands(cx: &mut TestAppContext) 
     assert_eq!(extra_cursors(&ed, cx), [(2, 1)], "motions move them all");
     scheme(&ed, cx, "(grid-keep-primary-cursor)");
     assert!(extra_cursors(&ed, cx).is_empty());
+}
+
+fn column_b(editor: &Entity<Editor>, cx: &mut TestAppContext) -> Vec<String> {
+    (1..4).map(|r| cell(editor, cx, r, 1)).collect()
+}
+
+fn source(editor: &Entity<Editor>, cx: &mut TestAppContext, r: usize, c: usize) -> String {
+    editor.read_with(cx, |e, _| {
+        e.active.grid.as_ref().unwrap().source(r, c).to_string()
+    })
+}
+
+#[gpui::test]
+fn helix_multi_cursor_change_spreads_and_undoes_as_one(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "k,v\n1,x\n2,y\n3,z\n", "helix");
+    keys(&ed, cx, "j l shift-c shift-c");
+    assert_eq!(cursor(&ed, cx), (3, 1), "the newest cursor is the primary");
+    assert_eq!(extra_cursors(&ed, cx), vec![(1, 1), (2, 1)]);
+    // Typed text shows in every cursor's cell before the commit.
+    keys(&ed, cx, "c n e w");
+    ed.read_with(cx, |e, _| {
+        let g = e.active.grid.as_ref().unwrap();
+        let edit = g.view.edit.as_ref().expect("editing");
+        assert_eq!(g.spread_text(edit, (1, 1)), "new");
+    });
+    keys(&ed, cx, "escape");
+    assert_eq!(column_b(&ed, cx), ["new", "new", "new"]);
+    assert_eq!(
+        extra_cursors(&ed, cx).len(),
+        2,
+        "cursors stay after a commit"
+    );
+    // `a` / `i` add to each cell's own text.
+    keys(&ed, cx, "a ! escape i > escape");
+    assert_eq!(column_b(&ed, cx), [">new!", ">new!", ">new!"]);
+    // `,` keeps only the primary.
+    keys(&ed, cx, ",");
+    assert!(extra_cursors(&ed, cx).is_empty());
+    assert_eq!(cursor(&ed, cx), (3, 1));
+    // Each edit was one undo step.
+    keys(&ed, cx, "u u");
+    assert_eq!(column_b(&ed, cx), ["new", "new", "new"]);
+    keys(&ed, cx, "u");
+    assert_eq!(column_b(&ed, cx), ["x", "y", "z"]);
+}
+
+#[gpui::test]
+fn helix_multi_cursor_motion_rotate_delete_and_escape(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "k,v\n1,x\n2,y\n3,z\n", "helix");
+    keys(&ed, cx, "j j alt-shift-c");
+    assert_eq!(
+        cursor(&ed, cx),
+        (1, 0),
+        "M-C adds above; that one is primary"
+    );
+    assert_eq!(extra_cursors(&ed, cx), vec![(2, 0)]);
+    // Motions move every cursor.
+    keys(&ed, cx, "l");
+    assert_eq!(cursor(&ed, cx), (1, 1));
+    assert_eq!(extra_cursors(&ed, cx), vec![(2, 1)]);
+    keys(&ed, cx, ")");
+    assert_eq!(cursor(&ed, cx), (2, 1));
+    assert_eq!(extra_cursors(&ed, cx), vec![(1, 1)]);
+    keys(&ed, cx, "(");
+    assert_eq!(cursor(&ed, cx), (1, 1));
+    // `d` clears every cursor's cell, as one undo step.
+    keys(&ed, cx, "d");
+    assert_eq!(column_b(&ed, cx), ["", "", "z"]);
+    keys(&ed, cx, "escape");
+    assert!(extra_cursors(&ed, cx).is_empty(), "Escape collapses");
+    keys(&ed, cx, "u");
+    assert_eq!(column_b(&ed, cx), ["x", "y", "z"]);
+}
+
+#[gpui::test]
+fn helix_multi_cursor_formula_shifts_relative_refs(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "n,d\n1,\n2,\n3,\n", "helix");
+    keys(&ed, cx, "j l shift-c shift-c c = a 4 * 2 escape");
+    assert_eq!(source(&ed, cx, 1, 1), "=A2*2");
+    assert_eq!(source(&ed, cx, 2, 1), "=A3*2");
+    assert_eq!(column_b(&ed, cx), ["2", "4", "6"]);
+}
+
+#[gpui::test]
+fn helix_select_matching_makes_cursors(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "k,v\napple,1\npear,2\nfig,3\nplum,4\n", "helix");
+    keys(&ed, cx, "% s");
+    submit(&ed, cx, "^p");
+    assert_eq!(cursor(&ed, cx), (2, 0), "the first match is the primary");
+    assert_eq!(extra_cursors(&ed, cx), vec![(4, 0)]);
+    keys(&ed, cx, "c x escape");
+    assert_eq!(cell(&ed, cx, 2, 0), "x");
+    assert_eq!(cell(&ed, cx, 4, 0), "x");
+    assert_eq!(cell(&ed, cx, 1, 0), "apple");
 }

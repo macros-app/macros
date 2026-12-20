@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use super::export;
 use super::model::*;
 use super::parse::parse_now;
@@ -94,6 +92,14 @@ fn series_big_integer2() {
         next_in_series(None, "12345678901234567890", 1),
         "12345678901234567891"
     );
+}
+
+#[test]
+fn series_i128_step_overflow() {
+    let big = "170141183460469231731687303715884105727"; // i128::MAX
+    let neg = "-170141183460469231731687303715884105727";
+    let out = next_in_series(Some(neg), big, 1);
+    assert_eq!(out, "510423550381407695195061911147652317184");
 }
 
 #[test]
@@ -209,9 +215,7 @@ fn model_random_undo_redo() {
                     wb.insert_cols(0, rng.below(nc), 1 + rng.below(2));
                 }
                 4 => {
-                    if std::env::var("AUDIT_DELCOL").is_ok() {
-                        wb.delete_cols(0, rng.below(nc), 1);
-                    }
+                    wb.delete_cols(0, rng.below(nc), 1);
                 }
                 5 => {
                     wb.sort_by_column(0, rng.below(nc), rng.chance(50), rng.chance(50));
@@ -293,9 +297,7 @@ fn delete_col_undo_after_row_relayout() {
     let mut wb = load_bytes(src.as_bytes());
     assert!(wb.delete_cols(0, 1, 1));
     assert!(wb.insert_rows(0, 0, 5000)); // splits chunk 0
-    eprintln!("after insert {:?}", wb.sheet(0).starts);
     wb.undo(); // removes them again: chunks re-merged into a different layout
-    eprintln!("after undo {:?}", wb.sheet(0).starts);
     wb.undo(); // puts column 1 back with its old chunk layout
     assert_eq!(wb.cell(0, 4999, 1), "x4999");
     assert_eq!(to_bytes(&wb), src.as_bytes());

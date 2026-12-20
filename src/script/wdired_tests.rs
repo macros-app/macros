@@ -2,13 +2,11 @@
 //! cycles, conflicts) and running it — with a fake file system and on disk,
 //! including a failure partway that must roll back.
 
+use super::tests::helpers::{engine_with_startup, eval_val as v};
 use super::*;
 
 fn engine() -> ScriptEngine {
-    let (engine, _rx) = ScriptEngine::new();
-    for src in crate::runtime::startup_scripts() {
-        engine.eval(src).unwrap();
-    }
+    let engine = engine_with_startup();
     // A fake file system: `fs` lists the paths that exist.
     engine
         .eval(
@@ -18,10 +16,6 @@ fn engine() -> ScriptEngine {
         )
         .unwrap();
     engine
-}
-
-fn v(engine: &ScriptEngine, q: &str) -> String {
-    engine.eval(q).unwrap().value.unwrap()
 }
 
 #[test]

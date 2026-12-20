@@ -345,7 +345,7 @@ fn time_rejects_huge_components() {
 }
 
 /// A whole formula (`=…`, operators and special forms included) on `m`.
-fn formula(m: &mut Mock, src: &str) -> Value {
+pub(super) fn formula(m: &mut Mock, src: &str) -> Value {
     let e = crate::formula::parse::parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
     crate::formula::eval::eval_cell(&e, m)
 }

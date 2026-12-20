@@ -2,93 +2,17 @@
 //! with the bundled Scheme, so the keymaps, the prompt and the Scheme API in
 //! `scheme/grid.scm` are the ones exercised.
 
-use std::path::PathBuf;
+use gpui::{Entity, TestAppContext};
 
-use gpui::{Entity, Keystroke, TestAppContext};
-
+use super::test_harness::{
+    KeyStyle, grid_column as column, grid_keys as keys, grid_setup, headless_scheme as scheme,
+    headless_submit as submit,
+};
 use super::*;
 
 fn setup(cx: &mut TestAppContext, csv: &str, mode: &str) -> Entity<Editor> {
-    test_context(cx);
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "macros-grid-dedup-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path: PathBuf = dir.join("data.csv");
-    std::fs::write(&path, csv).unwrap();
-    let editor = cx.new(Editor::new);
-    editor.update(cx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
-        if mode != "emacs" {
-            e.run_script_blocking("(evil-mode)", cx);
-        }
-        e.mark_config_loaded(cx);
-        if mode != "emacs" {
-            e.evil = EvilState::Normal;
-        }
-        e.open_grid("data.csv".into(), path.clone(), csv.as_bytes().to_vec(), cx);
-        if mode == "helix" {
-            e.run_script_blocking("(helix-mode)", cx);
-        }
-    });
-    settle(&editor, cx);
-    editor
-}
-
-fn settle(editor: &Entity<Editor>, cx: &mut TestAppContext) {
-    for _ in 0..6 {
-        cx.run_until_parked();
-        editor.read_with(cx, |e, _| {
-            let _ = e.script.eval("0");
-        });
-        cx.run_until_parked();
-    }
-}
-
-fn keys(editor: &Entity<Editor>, cx: &mut TestAppContext, seq: &str) {
-    for k in seq.split(' ').filter(|k| !k.is_empty()) {
-        editor.update(cx, |e, cx| {
-            let ks: Keystroke = if k.chars().count() == 1 {
-                super::ex::token_keystroke(k).expect("printable key")
-            } else {
-                Keystroke::parse(k).expect("keystroke")
-            };
-            e.dispatch_keystroke(&ks, cx);
-        });
-        settle(editor, cx);
-    }
-}
-
-fn scheme(editor: &Entity<Editor>, cx: &mut TestAppContext, src: &str) {
-    editor.update(cx, |e, _| {
-        e.publish_point();
-        e.script.dispatch(src, false);
-    });
-    settle(editor, cx);
-}
-
-/// Type `input` into the open minibuffer and press RET.
-fn submit(editor: &Entity<Editor>, cx: &mut TestAppContext, input: &str) {
-    editor.update(cx, |e, cx| {
-        let mb = e.minibuffer.as_mut().expect("a minibuffer read");
-        mb.input = input.to_string();
-        mb.cursor = input.len();
-        e.mb_submit(cx);
-    });
-    settle(editor, cx);
-}
-
-/// Column `c` as shown, every row.
-fn column(editor: &Entity<Editor>, cx: &mut TestAppContext, c: usize) -> Vec<String> {
-    editor.read_with(cx, |e, _| {
-        let g = e.active.grid.as_ref().unwrap();
-        (0..g.used().0).map(|r| g.cell(r, c).to_string()).collect()
-    })
+    let (ed, _f) = grid_setup(cx, "grid-dedup", csv, KeyStyle::from_str(mode));
+    ed
 }
 
 /// The last echo-area message (and clear them).

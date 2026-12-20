@@ -2,63 +2,12 @@
 //! s/i/SPC/j/n/+/w`) end to end: real keystrokes through a window, with the
 //! bundled scheme/rectangles.scm and scheme/registers.scm loaded.
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::TestAppContext;
 
-use super::mcp::parse_keys;
+use super::test_harness::{
+    window_editor as setup, window_point as point, window_press as press, window_text as text,
+};
 use super::*;
-
-/// A windowed editor with Emacs keys and a buffer holding `text`, point at 0.
-fn setup<'a>(
-    cx: &'a mut TestAppContext,
-    text: &str,
-) -> (Entity<Editor>, &'a mut VisualTestContext) {
-    test_context(cx);
-    cx.update(|cx| {
-        cx.bind_keys(super::key_bindings());
-    });
-    let (editor, vcx) = cx.add_window_view(|_, cx| Editor::new(cx));
-    editor.update(vcx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
-        e.mark_config_loaded(cx);
-        let current = e.snapshot_active();
-        e.inactive.push(current);
-        e.install_active(make_document("test.txt".into(), None, text));
-    });
-    let focus = editor.read_with(vcx, |e, _| e.focus_handle.clone());
-    vcx.update(|window, cx| window.focus(&focus, cx));
-    settle(&editor, vcx);
-    (editor, vcx)
-}
-
-fn settle(editor: &Entity<Editor>, vcx: &mut VisualTestContext) {
-    for _ in 0..8 {
-        vcx.run_until_parked();
-        editor.read_with(vcx, |e, _| {
-            let _ = e.script.eval("0");
-        });
-        vcx.update(|window, _| window.refresh());
-        vcx.run_until_parked();
-    }
-}
-
-fn press(editor: &Entity<Editor>, vcx: &mut VisualTestContext, seq: &str) {
-    for ks in parse_keys(seq).expect("valid keys") {
-        vcx.update(|window, cx| {
-            window.dispatch_keystroke(ks, cx);
-        });
-        settle(editor, vcx);
-    }
-}
-
-fn text(editor: &Entity<Editor>, vcx: &mut VisualTestContext) -> String {
-    editor.read_with(vcx, |e, _| e.active.buffer.full_text())
-}
-
-fn point(editor: &Entity<Editor>, vcx: &mut VisualTestContext) -> usize {
-    editor.read_with(vcx, |e, _| e.point())
-}
 
 const GRID: &str = "abcdef\nghijkl\nmnopqr\n";
 

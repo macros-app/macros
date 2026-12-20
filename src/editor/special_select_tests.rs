@@ -10,6 +10,7 @@ use gpui::{
     VisualTestContext,
 };
 
+use super::test_harness::{KeyStyle, boot_startup};
 use super::*;
 
 const TEXT: &str = "alpha beta\\ngamma delta\\nepsilon\\n";
@@ -29,13 +30,10 @@ fn windowed_with<'a>(
     test_context(cx);
     let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
     ed.update(vcx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
+        boot_startup(e, KeyStyle::Emacs, cx);
         if !setup.is_empty() {
             e.run_script_blocking(setup, cx);
         }
-        e.mark_config_loaded(cx);
         e.run_script_blocking("(define clicks 0)", cx);
         if bind {
             e.run_script_blocking("(define-command (mt-click) (set! clicks (+ clicks 1)))", cx);

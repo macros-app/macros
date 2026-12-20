@@ -1,10 +1,5 @@
-use super::testing::Mock;
+use super::testing::{Mock, formula as f};
 use crate::formula::value::Value;
-
-fn f(m: &mut Mock, src: &str) -> Value {
-    let e = crate::formula::parse::parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-    crate::formula::eval::eval_cell(&e, m)
-}
 
 #[test]
 fn regression_1904_text_date_coercion() {
@@ -43,19 +38,14 @@ fn regression_whole_column_min() {
 }
 
 #[test]
-fn regression_series_i128_step_overflow() {
-    let big = "170141183460469231731687303715884105727"; // i128::MAX
-    let neg = "-170141183460469231731687303715884105727";
-    let out = crate::grid::series::next_in_series(Some(neg), big, 1);
-    eprintln!("{out}");
-}
-
-#[test]
 fn regression_sum_empty_if() {
     let mut m = Mock::grid(&[&["1"], &["2"], &["3"]]);
-    eprintln!("{:?}", f(&mut m, "=SUM(IF(A1:A3>1,B1:B3))"));
-    eprintln!("{:?}", f(&mut m, "=SUM(B1:B3)"));
-    eprintln!("{:?}", f(&mut m, "=SUM(IF(A1:A3>1,B1:B3))&\"\""));
+    assert_eq!(f(&mut m, "=SUM(IF(A1:A3>1,B1:B3))"), Value::Number(0.0));
+    assert_eq!(f(&mut m, "=SUM(B1:B3)"), Value::Number(0.0));
+    assert_eq!(
+        f(&mut m, "=SUM(IF(A1:A3>1,B1:B3))&\"\""),
+        Value::Text("0".into())
+    );
 }
 
 #[test]

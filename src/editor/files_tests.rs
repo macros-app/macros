@@ -5,53 +5,21 @@
 use gpui::{Entity, TestAppContext};
 use ropey::Rope;
 
+use super::test_harness::{
+    TempDir, headless_append as append, headless_scratch, headless_settle, headless_text as text,
+    headless_visit as visit,
+};
 use super::*;
 use crate::script::{EditorSnapshot, ScriptEngine};
 use crate::settings::OptionValue;
 
 /// An editor with the bundled Scheme loaded, and a fresh scratch directory.
-fn setup(cx: &mut TestAppContext) -> (Entity<Editor>, PathBuf) {
-    test_context(cx);
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "macros-files-e2e-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let editor = cx.new(Editor::new);
-    editor.update(cx, |e, cx| {
-        for src in crate::runtime::startup_scripts() {
-            e.run_script_blocking(src, cx);
-        }
-        e.mark_config_loaded(cx);
-    });
-    settle(&editor, cx);
-    (editor, dir)
+fn setup(cx: &mut TestAppContext) -> (Entity<Editor>, TempDir) {
+    headless_scratch(cx, "files-e2e")
 }
 
 fn settle(editor: &Entity<Editor>, cx: &mut TestAppContext) {
-    for _ in 0..6 {
-        cx.run_until_parked();
-        editor.read_with(cx, |e, _| {
-            let _ = e.script.eval("0");
-        });
-        cx.run_until_parked();
-    }
-}
-
-fn visit(editor: &Entity<Editor>, cx: &mut TestAppContext, path: &Path) {
-    editor.update(cx, |e, cx| e.find_file(&path.to_string_lossy(), cx));
-    settle(editor, cx);
-    editor.read_with(cx, |e, _| assert_eq!(e.active.path.as_deref(), Some(path)));
-}
-
-fn append(editor: &Entity<Editor>, cx: &mut TestAppContext, text: &str) {
-    editor.update(cx, |e, _| {
-        let end = e.active.buffer.len();
-        e.edit(end..end, text);
-    });
+    headless_settle(editor, cx, 6);
 }
 
 fn run(editor: &Entity<Editor>, cx: &mut TestAppContext, command: EditorCommand) {
@@ -61,10 +29,6 @@ fn run(editor: &Entity<Editor>, cx: &mut TestAppContext, command: EditorCommand)
 
 fn set_option(editor: &Entity<Editor>, cx: &mut TestAppContext, key: &str, value: OptionValue) {
     run(editor, cx, EditorCommand::SetOption(key.into(), value));
-}
-
-fn text(editor: &Entity<Editor>, cx: &mut TestAppContext) -> String {
-    editor.read_with(cx, |e, _| e.active.buffer.full_text())
 }
 
 #[gpui::test]

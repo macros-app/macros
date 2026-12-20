@@ -2,22 +2,8 @@
 //! Scheme arguments: the boxed argument structs, Helm sources and window
 //! layouts.
 
+use super::tests::helpers::{eval_cmds as commands, eval_val as value};
 use super::*;
-
-fn commands(engine: &ScriptEngine, src: &str) -> Vec<EditorCommand> {
-    engine
-        .eval(src)
-        .unwrap_or_else(|e| panic!("{src}: {e}"))
-        .commands
-}
-
-fn value(engine: &ScriptEngine, src: &str) -> String {
-    engine
-        .eval(src)
-        .unwrap_or_else(|e| panic!("{src}: {e}"))
-        .value
-        .unwrap_or_default()
-}
 
 #[test]
 fn grammar_install_carries_every_field_verbatim() {
