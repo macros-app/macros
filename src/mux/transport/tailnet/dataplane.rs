@@ -54,8 +54,17 @@ pub fn derp_write_frame<W: Write>(w: &mut W, frame_type: u8, payload: &[u8]) -> 
 }
 
 pub fn derp_read_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
+    // Wait for the first byte with whatever read timeout the caller configured;
+    // if nothing is ready yet, return WouldBlock/TimedOut cleanly with 0 bytes consumed.
     let mut hdr = [0u8; 5];
-    r.read_exact(&mut hdr)?;
+    match r.read(&mut hdr[..1])? {
+        0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DERP EOF")),
+        1 => {}
+        _ => unreachable!(),
+    }
+    // Once a frame has started, read the rest of header + payload retrying transient
+    // short poll timeouts so a split TCP segment never desyncs framing.
+    read_exact_retrying(r, &mut hdr[1..])?;
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
     if len > 1024 * 1024 {
         return Err(io::Error::new(
@@ -64,8 +73,38 @@ pub fn derp_read_frame<R: Read>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
         ));
     }
     let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
+    read_exact_retrying(r, &mut buf)?;
     Ok((hdr[0], buf))
+}
+
+fn read_exact_retrying<R: Read>(r: &mut R, mut buf: &mut [u8]) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !buf.is_empty() {
+        match r.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "DERP mid-frame EOF",
+                ));
+            }
+            Ok(n) => {
+                let tmp = buf;
+                buf = &mut tmp[n..];
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub enum DerpRawStream {

@@ -591,11 +591,12 @@ mod tests {
                             if nacl_box_open(&sk.secret, &peer_pub, &ci[32..]).is_err() {
                                 return;
                             }
-                            // 3. Send SERVER_INFO.
-                            let _ = derp_write_frame(&mut sock, DERP_FRAME_SERVER_INFO, b"{}");
-
+                            // Register peer BEFORE sending SERVER_INFO so any packet sent
+                            // immediately after `DerpClient::connect()` returns is routed!
                             let (tx, rx) = mpsc::channel::<([u8; 32], Vec<u8>)>();
                             peers_c.lock().unwrap().insert(peer_pub, tx);
+                            // 3. Send SERVER_INFO.
+                            let _ = derp_write_frame(&mut sock, DERP_FRAME_SERVER_INFO, b"{}");
                             let _ = sock.set_read_timeout(Some(Duration::from_millis(5)));
 
                             while !stop_c.load(Ordering::SeqCst) {
@@ -1169,13 +1170,18 @@ mod tests {
         cert_fp: &str,
     ) -> String {
         let mut derp = DerpClient::connect(derp_url, peer_key, None).unwrap();
-        // 1. WireGuard Type 1 -> Type 2 handshake over DERP.
+        // 1. WireGuard Type 1 -> Type 2 handshake over DERP (with retry like real WG).
         let (init, pkt1) = wg_initiate(peer_key.clone(), host_pub, 777).unwrap();
         derp.send_packet(&host_pub, &pkt1).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut last_send = std::time::Instant::now();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let resp_pkt = loop {
             if let Ok(Some((_, pkt))) = derp.poll_packet() {
                 break pkt;
+            }
+            if last_send.elapsed() >= Duration::from_millis(250) {
+                let _ = derp.send_packet(&host_pub, &pkt1);
+                last_send = std::time::Instant::now();
             }
             assert!(
                 std::time::Instant::now() < deadline,
