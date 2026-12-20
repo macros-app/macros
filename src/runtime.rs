@@ -732,7 +732,16 @@ mod tests {
         let src = |n: &str| scripts.iter().find(|s| s.name == n).unwrap().source;
         assert_eq!(
             magit,
-            ["core", "lib-async", "lib-section", "lib-transient", "magit"].map(src)
+            [
+                "core",
+                "lib-async",
+                "lib-section",
+                "lib-transient",
+                "magit-diff",
+                "magit-actions",
+                "magit",
+            ]
+            .map(src)
         );
     }
 

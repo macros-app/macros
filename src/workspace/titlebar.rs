@@ -1,0 +1,261 @@
+//! Workspace title-bar dropdown triggers, backdrop, and menu rendering.
+
+use gpui::{
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
+};
+
+use crate::editor::TitlebarDropdownView;
+
+use super::*;
+
+impl Workspace {
+    /// One title-bar dropdown trigger: the active item's name (else the
+    /// dropdown's own) plus a chevron. Clicking toggles its menu (see
+    /// [`Self::render_titlebar_dropdown_menu`]). The triggers sit in a row just
+    /// right of the macOS traffic lights; like the update pill, the row floats
+    /// above the draggable title layer and `occlude`s so a click never starts
+    /// a window drag.
+    pub(super) fn render_titlebar_dropdown_trigger(
+        &self,
+        index: usize,
+        dropdown: &TitlebarDropdownView,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = cx.global::<Theme>();
+        let dim = theme.color("dim", theme.foreground());
+        let mut hover_bg = dim;
+        hover_bg.alpha = 0.15;
+        let key = dropdown.key.clone();
+        let mut trigger = div()
+            .id(("titlebar-dropdown-trigger", index))
+            .hover(move |style| style.bg(hover_bg))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py(px(1.))
+            .rounded_md()
+            .text_size(px(12.))
+            .cursor(gpui::CursorStyle::PointingHand)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.editor
+                        .update(cx, |editor, cx| editor.titlebar_dropdown_toggle(&key, cx));
+                    cx.stop_propagation();
+                }),
+            )
+            .child(dropdown.trigger.clone())
+            .child(div().text_color(dim).child(SharedString::from("▾")));
+        if dropdown.open {
+            trigger = trigger.bg(hover_bg);
+        }
+        trigger
+    }
+
+    /// The full-window transparent backdrop behind an unfolded title-bar
+    /// menu: folds it on any stray click. Rendered as the workspace root's
+    /// last child so it covers the editor area.
+    pub(super) fn render_titlebar_dropdown_backdrop(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.editor
+                        .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// An unfolded title-bar menu: the search field over the item panel,
+    /// anchored beneath its trigger and `deferred` so it paints above the
+    /// editor area and the backdrop.
+    pub(super) fn render_titlebar_dropdown_menu(
+        &self,
+        dropdown: &TitlebarDropdownView,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        // Menu chrome: a hairline border and a soft hover pill (both derived
+        // from the theme's dim at reduced alpha) over the mode-line panel color.
+        let mut hairline = colors.dim;
+        hairline.alpha *= 0.4;
+        let mut hover_bg = colors.dim;
+        hover_bg.alpha = 0.15;
+
+        // The search field: typed keys route here while the menu is open (the
+        // key layer + IME, like Helm's filter). Rendered like the minibuffer —
+        // the text split at the caret with a thin caret quad between the
+        // halves. Each character is its own child so a click can land the
+        // caret on it; the flex filler after the text catches clicks past the
+        // end. Placeholder (caret first) when empty.
+        // The caret: cursor color softened (a full-strength block reads too
+        // heavy at this size) and blinking in step with the editor cursor.
+        // When blinked off it keeps its 2px slot, just unpainted, so the text
+        // doesn't jiggle.
+        let mut caret_color = colors.cursor_color;
+        caret_color.alpha *= 0.6;
+        let caret_on = self.editor.read(cx).cursor_blink_visible();
+        let caret = move || {
+            let slot = div().flex_none().w(px(2.)).h(px(14.));
+            if caret_on { slot.bg(caret_color) } else { slot }
+        };
+        let filter_chars: Vec<char> = dropdown.filter.chars().collect();
+        let mut search_row = div()
+            .px_3()
+            .py(px(6.))
+            .border_b_1()
+            .border_color(hairline)
+            .flex()
+            .flex_row()
+            .items_center()
+            .cursor(gpui::CursorStyle::IBeam)
+            .text_color(foreground);
+        if filter_chars.is_empty() {
+            search_row = search_row.child(caret()).child(
+                div()
+                    .text_color(colors.dim)
+                    .child(dropdown.placeholder.clone()),
+            );
+        } else {
+            for (char_index, ch) in filter_chars.iter().enumerate() {
+                if char_index == dropdown.cursor {
+                    search_row = search_row.child(caret());
+                }
+                let label: SharedString = ch.to_string().into();
+                search_row = search_row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.editor.update(cx, |editor, cx| {
+                                    editor.titlebar_dropdown_cursor_set(char_index, cx)
+                                });
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(label),
+                );
+            }
+            if dropdown.cursor >= filter_chars.len() {
+                search_row = search_row.child(caret());
+            }
+            // Clicks in the blank space right of the text put the caret at the
+            // end (the row itself is taller than this filler; height keeps it
+            // clickable inside the centered flex row).
+            search_row = search_row.child(div().flex_grow(1.).h(px(16.)).on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.editor.update(cx, |editor, cx| {
+                        editor.titlebar_dropdown_cursor_set(usize::MAX, cx)
+                    });
+                    cx.stop_propagation();
+                }),
+            ));
+        }
+
+        // Dim section label over the row list, per the reference design.
+        let section_label = div()
+            .px_3()
+            .pt(px(6.))
+            .pb(px(2.))
+            .text_size(px(10.))
+            .text_color(colors.dim)
+            .child(dropdown.section.clone());
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .pb_1()
+            .min_w(px(220.))
+            // Laid out inside the trigger's narrow slot: without nowrap, text
+            // measures as wrapped (tall) but paints on one line, leaving gaps.
+            .whitespace_nowrap()
+            .bg(colors.mode_line_bg)
+            .border_1()
+            .border_color(hairline)
+            .rounded_lg()
+            .shadow_md()
+            .overflow_hidden()
+            .text_size(px(12.))
+            .text_color(foreground)
+            .child(search_row)
+            .child(section_label);
+        for (row_index, (item_index, item)) in dropdown.items.iter().enumerate() {
+            let active = !dropdown.active.is_empty() && *item == dropdown.active;
+            let item_index = *item_index;
+            let key = dropdown.key.clone();
+            // Rows are inset (mx_1 + rounded) so the highlight reads as a pill
+            // inside the panel; the keyboard-selected row is filled the same
+            // way a hover is. The id makes the row stateful so gpui tracks its
+            // hover state across frames.
+            let mut row = div()
+                .id(row_index)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .mx_1()
+                .px_1p5()
+                .py(px(2.))
+                .rounded_md()
+                .cursor(gpui::CursorStyle::PointingHand)
+                .hover(move |style| style.bg(hover_bg))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.editor.update(cx, |editor, cx| {
+                            editor.titlebar_dropdown_click(&key, item_index, cx)
+                        });
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(item.clone());
+            if Some(row_index) == dropdown.selected {
+                row = row.bg(hover_bg);
+            }
+            if active {
+                row = row.child(
+                    div()
+                        .text_color(colors.prompt_color)
+                        .text_size(px(11.))
+                        .child(SharedString::from("✓")),
+                );
+            }
+            panel = panel.child(row);
+        }
+        if dropdown.items.is_empty() {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py(px(3.))
+                    .text_color(colors.dim)
+                    .child(SharedString::from("No matches")),
+            );
+        }
+        gpui::deferred(
+            div()
+                .occlude()
+                .absolute()
+                .top(px(30.))
+                .left_0()
+                .child(panel),
+        )
+        .priority(1)
+        .into_any_element()
+    }
+}

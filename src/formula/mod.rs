@@ -4,6 +4,7 @@
 //! Written from scratch on `std` alone — no parsing, regex, date, or decimal
 //! crates — so its behaviour is exactly what's here.
 
+pub mod assist;
 pub mod ast;
 pub mod criteria;
 pub mod date;

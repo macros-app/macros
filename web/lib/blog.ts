@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import matter from "gray-matter";
 import { marked } from "marked";
+import { readMarkdown } from "./markdown";
 
 /* ── Blog posts ────────────────────────────────────────────────────────────
    One markdown file per post in content/blog/. The slug is the filename
@@ -21,9 +21,9 @@ export type PostMeta = {
 export type Post = PostMeta & { html: string };
 
 function readPost(slug: string): { meta: PostMeta; content: string } | null {
-  const file = path.join(BLOG_DIR, `${slug}.md`);
-  if (!fs.existsSync(file)) return null;
-  const { data, content } = matter(fs.readFileSync(file, "utf8"));
+  const md = readMarkdown(BLOG_DIR, slug);
+  if (!md) return null;
+  const { data, content } = md;
   // gray-matter parses an unquoted YAML date into a Date.
   const date = data.date instanceof Date ? data.date.toISOString().slice(0, 10) : String(data.date ?? "");
   return {

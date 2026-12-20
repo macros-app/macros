@@ -9,6 +9,8 @@ use steel::rvals::{IntoSteelVal, SteelVal};
 use steel::steel_vm::ThreadStateController;
 use steel::steel_vm::engine::Engine;
 
+use super::convert::{format_value, parse_capf_result, steel_candidate_list};
+use super::registry::{build_engine, nullary_commands};
 use super::*;
 
 /// The outcome of a blocking eval: enqueued commands + the last value.

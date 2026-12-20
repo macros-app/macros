@@ -3,11 +3,10 @@
 //! in both columns, and the data inspector strip at the bottom. Only the rows
 //! on screen are shaped, so a frame costs the same for any file size.
 
-use crate::element::LineX;
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextAlign, TextRun, Window, point, prelude::*, px, relative, size,
+    SharedString, Style, TextAlign, TextRun, Window, point, prelude::*, px, relative,
 };
 
 use crate::hexview::{self, ByteClass, inspect};
@@ -16,6 +15,7 @@ use crate::theme::rgb;
 
 use super::Editor;
 use super::hexbuf::{HexDoc, HexGeom, hex_char_x, hex_chars, human_size, offset_digits};
+use super::surface_element::{char_advance, push_border, rect, run};
 
 pub struct HexElement {
     pub editor: Entity<Editor>,
@@ -101,18 +101,6 @@ impl Palette {
     }
 }
 
-fn run(len: usize, font: &Font, color: Hsla) -> TextRun {
-    TextRun {
-        len,
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-        letter_spacing: None,
-    }
-}
-
 /// Builds one line of text with per-span colours.
 struct Line<'a> {
     text: String,
@@ -160,27 +148,8 @@ impl<'a> Line<'a> {
     }
 }
 
-/// One `0`'s advance in `font` at `size`.
-fn char_advance(window: &mut Window, font: &Font, size: Pixels) -> f32 {
-    let zero = window
-        .text_system()
-        .shape_line("0".into(), size, &[run(1, font, Hsla::default())]);
-    f32::from(zero.x_for_index(1)).max(1.0)
-}
-
-fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
-    Bounds {
-        origin: point(px(x), px(y)),
-        size: size(px(w.max(0.0)), px(h.max(0.0))),
-    }
-}
-
 fn outline(out: &mut Vec<PaintQuad>, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
-    let t = 1.0;
-    out.push(PaintQuad::new(rect(x, y, w, t)).background(color));
-    out.push(PaintQuad::new(rect(x, y + h - t, w, t)).background(color));
-    out.push(PaintQuad::new(rect(x, y, t, h)).background(color));
-    out.push(PaintQuad::new(rect(x + w - t, y, t, h)).background(color));
+    push_border(out, x, y, w, h, 1.0, color);
 }
 
 /// Gap between columns, in characters.

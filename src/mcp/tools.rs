@@ -1,0 +1,448 @@
+//! JSON-RPC dispatch and MCP tool implementations.
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::jsonrpc::{Message, error_response as rpc_error, lenient, response as rpc_result};
+
+/// Answer one JSON-RPC message; `None` for a notification (no `id`).
+pub fn handle_message(message: &Value, backend: &dyn Backend) -> Option<Value> {
+    let (id, method, params) = match Message::from(message.clone()) {
+        Message::Request { id, method, params } => (id, method, params),
+        // We never send requests, so a "response" is a request missing its method.
+        Message::Response { id, .. } => {
+            return Some(rpc_error(id, -32600, "invalid request: no method"));
+        }
+        Message::Notification { .. } => return None,
+        // Not a JSON-RPC object at all: JSON-RPC says answer with a null id.
+        Message::Invalid => return Some(rpc_error(Value::Null, -32600, "invalid request")),
+    };
+    Some(match method.as_str() {
+        "initialize" => {
+            let asked = params.get("protocolVersion").and_then(Value::as_str);
+            let version = asked
+                .filter(|v| PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(PROTOCOL_VERSIONS[0]);
+            backend.log(format!(
+                "client connected: {}",
+                params["clientInfo"]["name"].as_str().unwrap_or("unknown")
+            ));
+            rpc_result(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": "macros", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": INSTRUCTIONS,
+                }),
+            )
+        }
+        "ping" => rpc_result(id, json!({})),
+        "tools/list" => rpc_result(id, json!({"tools": tool_definitions()})),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match call_tool(name, &args, backend) {
+                Some((text, is_error)) => rpc_result(
+                    id,
+                    json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
+                ),
+                None => rpc_error(id, -32602, &format!("unknown tool: {name}")),
+            }
+        }
+        _ => rpc_error(id, -32601, &format!("method not found: {method}")),
+    })
+}
+
+const INSTRUCTIONS: &str = "This server is a live Macros editor (an Emacs-style editor \
+scripted in Steel Scheme). Use `eval` to run Steel in the running editor — define or \
+redefine functions, call commands like (plot-demo), inspect state — then `buffer_text`, \
+`list_buffers`, and `messages` to see the effect. `press_keys` types keys into the window \
+the way a user would, to check what a binding really does. Before writing package code, call `api` \
+for the categorized reference of every primitive (signatures, types, docs) and the bundled \
+Scheme library; `describe` and `apropos` look up single names. Buffer and overlay positions \
+are BYTE offsets.";
+
+/// One MCP tool: what `tools/list` advertises and the handler `tools/call`
+/// runs. [`TOOLS`] is the single list of them.
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    input_schema: fn() -> Value,
+    /// Run with the call's `arguments`: `(text, is_error)`.
+    run: fn(&Value, &dyn Backend) -> (String, bool),
+}
+
+/// Every tool, in the order `tools/list` reports them.
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "eval",
+        description: "Evaluate Steel Scheme code in the live editor and return the printed \
+        value of the last form, any error, and echo-area messages it produced. Editor \
+        commands it queues (insert, render-buffer, set-option, …) are applied. Can \
+        redefine functions in a running package — the main package-development loop.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {"code": {"type": "string", "description": "Steel source; may hold several forms."}},
+                "required": ["code"]
+            })
+        },
+        run: eval_tool,
+    },
+    Tool {
+        name: "buffer_text",
+        description: "A buffer's text plus its name, file, major mode, point and modified \
+        flag. Defaults to the current buffer. Optionally a line range and the overlay \
+        face spans (byte offsets) that color it. A grid (CSV/TSV/.xlsx) buffer shows its \
+        cells instead: tab-separated rows under column letters (the line range picks \
+        rows; 1000 by default; a row a filter hides is marked `(hidden)`), the cursor and \
+        sheet, then its formulas, and with `faces` its hand-set formatting.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "buffer": {"type": "string", "description": "Buffer name; omit for the current buffer."},
+                    "start_line": {"type": "integer", "minimum": 0, "description": "First line, 0-based."},
+                    "end_line": {"type": "integer", "minimum": 0, "description": "End line, exclusive."},
+                    "faces": {"type": "boolean", "description": "Include overlay face spans."}
+                }
+            })
+        },
+        run: buffer_text_tool,
+    },
+    Tool {
+        name: "list_buffers",
+        description: "Every open buffer with its major mode and file; the current buffer is marked with *.",
+        input_schema: || json!({"type": "object", "properties": {}}),
+        run: list_buffers_tool,
+    },
+    Tool {
+        name: "messages",
+        description: "Recent echo-area messages (the *Messages* log), oldest first. Errors from \
+        async callbacks and hooks land here.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {"count": {"type": "integer", "minimum": 1, "description": "How many (default 50)."}}
+            })
+        },
+        run: messages_tool,
+    },
+    Tool {
+        name: "press_keys",
+        description: "Press keys in the editor's window exactly as if typed: each keystroke \
+        goes through the window's key dispatch (OS-key actions like RET/DEL/arrows, then \
+        the editor's modal layers and keymaps, then text input), and the editor settles \
+        (Scheme commands finish) before the next one. Returns the modal state, point, the \
+        current line, any pending prefix, an open minibuffer or Helm prompt, and the \
+        messages the keys echoed. Notation: space-separated keys, Emacs-style (`C-x C-f`, \
+        `M-x`, `C-M-a`, `s-v` for Cmd, `RET`, `SPC`, `TAB`, `ESC`, `DEL`, `<left>`, `<f1>`) \
+        or gpui-style (`ctrl-x`, `alt-f`, `cmd-v`, `shift-tab`, `enter`, `escape`). A \
+        single character is that key (`A` is shift-a). A double-quoted string types each \
+        of its characters (`\"hello world\"`). Keys go wherever the window's focus is, \
+        as a user's would.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {"keys": {"type": "string", "description": "Keys to press, e.g. \"C-x b\" or \"i \\\"hi\\\" ESC d d\"."}},
+                "required": ["keys"]
+            })
+        },
+        run: press_keys_tool,
+    },
+    Tool {
+        name: "describe",
+        description: "Documentation for a Scheme function, command, or editor option by name.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"]
+            })
+        },
+        run: describe_tool,
+    },
+    Tool {
+        name: "api",
+        description: "The package-API reference. No arguments: an index of every Rust \
+        primitive category (buffers, overlays, processes, http, sockets, sqlite, git, …) \
+        and bundled Scheme library module. `category` (e.g. \"sockets\" or \"lib/core\"): \
+        each function's signature with argument/return types and its doc. `search`: words \
+        matched against names, signatures and docs (within `category` if given). Use it to \
+        find what to build a package on before reading source.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "description": "A category from the index; omit for the index or to search everything."},
+                    "search": {"type": "string", "description": "Space-separated words; all must match."}
+                }
+            })
+        },
+        run: api_tool,
+    },
+    Tool {
+        name: "apropos",
+        description: "Search function, command, and option names and their documentation. \
+        Every space-separated word must match.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {"pattern": {"type": "string"}},
+                "required": ["pattern"]
+            })
+        },
+        run: apropos_tool,
+    },
+];
+
+/// The tool names, in [`TOOLS`] order (for the `mcp-server-info` summary).
+pub fn tool_names() -> impl Iterator<Item = &'static str> {
+    TOOLS.iter().map(|t| t.name)
+}
+
+fn tool_definitions() -> Value {
+    TOOLS
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": (t.input_schema)(),
+            })
+        })
+        .collect()
+}
+
+/// Run a tool: `(text, is_error)`, or `None` for an unknown tool name.
+fn call_tool(name: &str, args: &Value, backend: &dyn Backend) -> Option<(String, bool)> {
+    TOOLS
+        .iter()
+        .find(|t| t.name == name)
+        .map(|t| (t.run)(args, backend))
+}
+
+/// A tool's `arguments` as `T`. Lenient like the protocol's clients expect:
+/// a missing or ill-typed argument is just absent (see [`lenient`]), and
+/// anything but an object means no arguments at all.
+fn parse_args<T: DeserializeOwned + Default>(args: &Value) -> T {
+    if args.is_object() {
+        T::deserialize(args).unwrap_or_default()
+    } else {
+        T::default()
+    }
+}
+
+/// A backend result as a tool reply.
+fn reply(result: Result<String, String>) -> (String, bool) {
+    match result {
+        Ok(text) => (text, false),
+        Err(e) => (e, true),
+    }
+}
+
+fn missing(argument: &str) -> (String, bool) {
+    (format!("missing argument: {argument}"), true)
+}
+
+#[derive(Deserialize, Default)]
+struct EvalArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    code: Option<String>,
+}
+
+fn eval_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let Some(code) = parse_args::<EvalArgs>(args).code else {
+        return missing("code");
+    };
+    backend.log(format!("eval: {}", one_line(&code, 120)));
+    format_eval(&backend.eval(&code))
+}
+
+#[derive(Deserialize, Default)]
+struct BufferTextArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    buffer: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    start_line: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    end_line: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    faces: Option<bool>,
+}
+
+fn buffer_text_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let args: BufferTextArgs = parse_args(args);
+    let lines = match (args.start_line, args.end_line) {
+        (None, None) => None,
+        (s, e) => Some((
+            s.map_or(0, |n| n as usize),
+            e.map_or(usize::MAX, |n| n as usize),
+        )),
+    };
+    reply(backend.buffer_text(args.buffer.as_deref(), lines, args.faces.unwrap_or(false)))
+}
+
+fn list_buffers_tool(_args: &Value, backend: &dyn Backend) -> (String, bool) {
+    reply(backend.list_buffers())
+}
+
+#[derive(Deserialize, Default)]
+struct MessagesArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    count: Option<u64>,
+}
+
+fn messages_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let count = parse_args::<MessagesArgs>(args)
+        .count
+        .map_or(50, |n| n as usize);
+    reply(backend.messages(count.clamp(1, 10_000)))
+}
+
+#[derive(Deserialize, Default)]
+struct PressKeysArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    keys: Option<String>,
+}
+
+fn press_keys_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let Some(keys) = parse_args::<PressKeysArgs>(args).keys else {
+        return missing("keys");
+    };
+    backend.log(format!("press_keys: {}", one_line(&keys, 120)));
+    reply(backend.press_keys(&keys))
+}
+
+#[derive(Deserialize, Default)]
+struct DescribeArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
+}
+
+fn describe_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let Some(name) = parse_args::<DescribeArgs>(args).name else {
+        return missing("name");
+    };
+    let s = crate::script::steel_quote(&name);
+    reply(scheme_text(
+        backend,
+        &format!(
+            "(if (member {s} (option-list))
+                 (string-append {s} \"\\n\\nEditor option. Current value: \"
+                                (option-display (get-option {s})))
+                 (let ((doc (function-doc {s})))
+                   (string-append {s} \"\\n\\n\"
+                                  (if (equal? doc \"\") \"(no documentation)\" doc))))"
+        ),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct ApiArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    category: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    search: Option<String>,
+}
+
+fn api_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let args: ApiArgs = parse_args(args);
+    reply(scheme_text(
+        backend,
+        &format!(
+            "(api-reference {} {})",
+            crate::script::steel_quote(args.category.as_deref().unwrap_or("")),
+            crate::script::steel_quote(args.search.as_deref().unwrap_or(""))
+        ),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct AproposArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    pattern: Option<String>,
+}
+
+fn apropos_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let Some(pattern) = parse_args::<AproposArgs>(args).pattern else {
+        return missing("pattern");
+    };
+    reply(scheme_text(
+        backend,
+        &format!(
+            "(let ((m (apropos-matches {}))) (if (null? m) \"no matches\" (join-lines (map apropos-row m))))",
+            crate::script::steel_quote(&pattern)
+        ),
+    ))
+}
+
+/// Evaluate a Scheme expression that returns a string, and unquote it.
+fn scheme_text(backend: &dyn Backend, expr: &str) -> Result<String, String> {
+    let report = backend.eval(expr);
+    if let Some(e) = report.error {
+        return Err(e);
+    }
+    Ok(report.value.as_deref().map(unquote).unwrap_or_default())
+}
+
+fn format_eval(report: &EvalReport) -> (String, bool) {
+    let mut out = String::new();
+    match (&report.error, &report.value) {
+        (Some(e), _) => out.push_str(&format!("error: {e}")),
+        (None, Some(v)) => out.push_str(&format!("=> {v}")),
+        (None, None) => out.push_str("=> (no value)"),
+    }
+    if report.commands > 0 {
+        out.push_str(&format!(
+            "\n({} editor command(s) applied)",
+            report.commands
+        ));
+    }
+    if !report.messages.is_empty() {
+        out.push_str("\nmessages:");
+        for m in &report.messages {
+            out.push_str("\n  ");
+            out.push_str(m);
+        }
+    }
+    (out, report.error.is_some())
+}
+
+/// The inverse of Steel's printed string form (`"a\nb"` → `a` newline `b`);
+/// anything that isn't a quoted string comes back unchanged.
+pub(super) fn unquote(printed: &str) -> String {
+    let Some(inner) = printed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return printed.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// First line of `s`, cut to `max` chars, for log lines.
+fn one_line(s: &str, max: usize) -> String {
+    let first = s.trim().lines().next().unwrap_or("");
+    let cut: String = first.chars().take(max).collect();
+    if cut.len() < s.trim().len() {
+        format!("{cut} …")
+    } else {
+        cut
+    }
+}

@@ -1,5 +1,6 @@
 use super::helpers::{TestGitRepo, load_with_deps};
 use super::*;
+use crate::git::*;
 
 /// Rename porcelain entries ("OLD -> NEW") split into real pathspecs so git
 /// add/reset/checkout don't get the literal arrow string as one path.

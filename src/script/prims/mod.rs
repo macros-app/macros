@@ -4,6 +4,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+use super::convert::*;
+use super::registry::*;
 use super::*;
 // `motions` shares the regex cache.
 #[cfg(test)]

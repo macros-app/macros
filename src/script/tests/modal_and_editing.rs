@@ -6,12 +6,7 @@ use super::*;
 #[test]
 fn evil_bind_command_by_identity() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
 
     // Bind by IDENTITY: a bare command procedure (a builtin here), not a
     // "name" string — so editor tooling sees a real reference.
@@ -64,13 +59,10 @@ fn evil_bind_command_by_identity() {
 #[test]
 fn evil_ctrl_chords_bound_in_evil_keymap() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    let cmds = engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm")
-        .commands;
+    let cmds: Vec<_> = crate::runtime::script_with_deps("evil")
+        .into_iter()
+        .flat_map(|s| engine.eval(s).expect("evil dep").commands)
+        .collect();
     let bound = |mode: &str, chord: &str, to: &str| {
         cmds.iter().any(|c| {
             matches!(c, EditorCommand::DefineKey(m, s, cmd)
@@ -92,13 +84,10 @@ fn evil_ctrl_chords_bound_in_evil_keymap() {
 #[test]
 fn evil_edit_operators_and_motions_bound() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    let cmds = engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm")
-        .commands;
+    let cmds: Vec<_> = crate::runtime::script_with_deps("evil")
+        .into_iter()
+        .flat_map(|s| engine.eval(s).expect("evil dep").commands)
+        .collect();
     let bound = |mode: &str, chord: &str, to: &str| {
         cmds.iter().any(|c| {
             matches!(c, EditorCommand::DefineKey(m, s, cmd)
@@ -240,12 +229,7 @@ fn fill_string_wraps_indent_and_comment_leaders() {
 #[test]
 fn evil_gq_formats_to_fill_column() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
 
     // gqq — a long line re-wraps at *fill-column* (80).
     let long = "word ".repeat(20).trim_end().to_string(); // 99 chars
@@ -529,12 +513,7 @@ fn emacs_editing_extras_commands() {
 #[test]
 fn evil_find_char_and_search_word() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
     engine.set_snapshot(EditorSnapshot {
         text: Rope::from_str("hello world\n"),
         point: 0,
@@ -637,12 +616,7 @@ fn evil_find_char_and_search_word() {
 #[test]
 fn evil_text_objects() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
     let set = |text: &str, point: usize| {
         engine.set_snapshot(EditorSnapshot {
             text: Rope::from_str(text),
@@ -758,12 +732,7 @@ fn evil_text_objects() {
 fn evil_operator_grammar_ranges() {
     use EditorCommand as C;
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
     let run = |text: &str, point: usize, src: &str| {
         engine.set_snapshot(EditorSnapshot {
             text: Rope::from_str(text),
@@ -944,12 +913,7 @@ fn evil_operator_grammar_ranges() {
 fn evil_tree_sitter_objects_and_extras() {
     use EditorCommand as C;
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
     let src = "fn alpha(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n// one\n// two\nstruct S {\n    x: i32,\n}\n\nfn beta() {}\n";
     let set = |lang: &str, text: &str, point: usize| {
         engine.set_snapshot(EditorSnapshot {
@@ -1175,12 +1139,7 @@ fn evil_lisp_objects_visual_increment_and_folds() {
 #[test]
 fn evil_leader_key_configurable() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
 
     // Default leader is SPC: a global leader binding lands under "space …".
     let cmds = engine
@@ -1245,15 +1204,12 @@ fn evil_leader_key_configurable() {
 #[test]
 fn evil_collection_overlays_special_modes() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
     // evil.scm calls `(evil-collection-init)` at load, populating the
     // `evil-normal:<mode>` overlay keymaps for every special mode.
-    let cmds = engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .unwrap()
-        .commands;
+    let cmds: Vec<_> = crate::runtime::script_with_deps("evil")
+        .into_iter()
+        .flat_map(|s| engine.eval(s).unwrap().commands)
+        .collect();
     for (mode, key, cmd) in [
         ("evil-normal:magit-status", "j", "next-line"),
         ("evil-normal:magit-status", "k", "previous-line"),
@@ -1356,12 +1312,7 @@ fn evil_state_and_composite_operators() {
 #[test]
 fn evil_registers_and_macro_commands() {
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm");
+    load_with_deps(&engine, "evil");
     let c = engine.eval(r#"(evil-use-register "a")"#).unwrap().commands;
     assert!(matches!(c.as_slice(), [EditorCommand::EvilUseRegister(r)] if r == "a"));
     let c = engine.eval(r#"(evil-macro-play "q")"#).unwrap().commands;
@@ -1390,13 +1341,10 @@ fn evil_registers_and_macro_commands() {
 fn evil_marks_and_jump_commands() {
     use EditorCommand as C;
     let (engine, _rx) = ScriptEngine::new();
-    engine
-        .eval(include_str!("../../../scheme/core.scm"))
-        .expect("core.scm");
-    let cmds = engine
-        .eval(include_str!("../../../scheme/evil.scm"))
-        .expect("evil.scm")
-        .commands;
+    let cmds: Vec<_> = crate::runtime::script_with_deps("evil")
+        .into_iter()
+        .flat_map(|s| engine.eval(s).expect("evil dep").commands)
+        .collect();
     let bound = |mode: &str, chord: &str, to: &str| {
         cmds.iter()
             .any(|c| matches!(c, C::DefineKey(m, s, cmd) if m == mode && s == chord && cmd == to))

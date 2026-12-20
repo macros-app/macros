@@ -1,0 +1,1277 @@
+//! Buffer saving, writing, auto-revert, fs-watching, and quit prompts.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{Context, ExternalPaths, Window};
+use notify_debouncer_mini::notify::RecursiveMode;
+
+use crate::buffer::Buffer;
+
+use super::super::*;
+use super::*;
+
+impl Editor {
+    /// Open files dropped onto the window from the OS (Finder, a terminal, etc.).
+    /// Each dropped file is visited in its own buffer, in the pane it was
+    /// dropped on, as `find_file` would open it: CSV/TSV/xlsx as a grid,
+    /// binary files as hex, the rest as text. A dropped folder opens in
+    /// dired (the last one, when several are dropped). Files load in the
+    /// background, so whichever finishes last is shown.
+    pub(in crate::editor) fn on_drop_files(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.pane_at_position(window.mouse_position())
+            && pane != self.selected_pane
+        {
+            self.select_pane(pane, cx);
+        }
+        let (dirs, files): (Vec<_>, Vec<_>) = paths.paths().iter().partition(|p| p.is_dir());
+        for path in files {
+            self.find_file(&path.to_string_lossy(), cx);
+        }
+        // dired shows one directory: the last one dropped.
+        if let Some(dir) = dirs.last() {
+            let dir = format!("{}/", dir.to_string_lossy().trim_end_matches('/'));
+            self.publish_point();
+            self.script.dispatch_action("dired-in", Some(&dir));
+            if dirs.len() > 1 {
+                self.echo(
+                    format!("Showing {dir} — dired shows one folder at a time"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// `:w <file>` — write the buffer's text to a given path (Vim save-as). The
+    /// buffer keeps its own file; this just drops a copy.
+    pub(in crate::editor) fn write_buffer_to(&mut self, path: &str, cx: &mut Context<Self>) {
+        let target = expand_path(path.trim());
+        self.grid_commit_pending(cx);
+        let same = |p: &Path| file_identity(p) == file_identity(Path::new(&target));
+        let own_file = self.active.path.as_deref().is_some_and(same);
+        // A sheet of a workbook with several sheets writes them all: over the
+        // workbook's own file that's a save of it, elsewhere a copy.
+        if let Some(book) = self.active_book()
+            && book.borrow().names.len() > 1
+        {
+            let lossy = self
+                .active
+                .grid
+                .as_deref()
+                .is_some_and(|g| !g.xlsx.lossy.is_empty());
+            let over_book = book.borrow().path.as_deref().is_some_and(same);
+            if over_book && !lossy {
+                self.grid_save_book(&book, cx);
+                return;
+            }
+            self.grid_flush_book(&book);
+        }
+        // A grid written as `.tsv` (from a `.csv`, or the reverse) switches
+        // delimiter to match the new extension.
+        let bytes = match self.active.grid.as_deref() {
+            // Only part of the file is parsed yet: writing now would save
+            // just that part.
+            Some(g) if g.loading.is_some() => Err(std::io::Error::other(
+                "still loading — write it once the load finishes",
+            )),
+            // One sheet of a workbook written over the workbook would drop
+            // its other sheets.
+            Some(g) if g.xlsx.source.as_deref().is_some_and(same) => Err(std::io::Error::other(
+                "this is one sheet of that workbook — writing it there would drop the others; \
+                 save it under another name",
+            )),
+            // A protected .xlsx is never written over itself (save_bytes says
+            // why).
+            Some(g) if own_file && !g.xlsx.lossy.is_empty() => self.active.save_bytes(),
+            Some(g) => g.bytes_for(Path::new(&target)),
+            None => self.active.save_bytes(),
+        };
+        match bytes.and_then(|b| crate::save::write_now(Path::new(&target), &b)) {
+            Ok(()) => {
+                // Writing a grid to its own file is a save.
+                if own_file && let Some(g) = self.active.grid.as_deref_mut() {
+                    g.saved_externally();
+                    self.active.modified = false;
+                }
+                if own_file && let Some(h) = self.active.hex.as_deref_mut() {
+                    h.saved();
+                    self.active.modified = false;
+                }
+                self.echo(format!("Wrote {target}"), cx)
+            }
+            Err(err) => self.echo(format!("Save failed: {err}"), cx),
+        }
+    }
+
+    /// Open `path` in a window *other* than the selected one — the sidebar
+    /// pattern (dired-sidebar/dired): `RET` on a file keeps the tree and shows the
+    /// file in the main editor. Uses the first other pane, or splits if the
+    /// selected pane is the only one. Focus moves to the file's window.
+    pub(in crate::editor) fn open_file_other_window(
+        &mut self,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let other = self
+            .layout
+            .leaves()
+            .into_iter()
+            .find(|&id| id != self.selected_pane);
+        let target = match other {
+            Some(id) => id,
+            None => {
+                // Narrow split: the sidebar (the current pane) keeps this share.
+                const SIDEBAR_SPLIT_RATIO: f32 = 0.22;
+                let new_id = self.next_pane_id; // split assigns this id to the new pane
+                self.split_window_ratio(SplitAxis::Horizontal, SIDEBAR_SPLIT_RATIO, cx);
+                new_id
+            }
+        };
+        self.select_pane(target, cx);
+        self.find_file(&path, cx);
+    }
+
+    /// `:e!` / `M-x revert-buffer`: re-read the visited file from disk,
+    /// discarding unsaved changes. Point is kept (clamped to the new length).
+    pub(in crate::editor) fn revert_buffer(&mut self, cx: &mut Context<Self>) {
+        if self.active.grid.is_some() {
+            self.grid_revert(cx);
+            return;
+        }
+        if self.active.hex.is_some() {
+            self.hex_revert(cx);
+            return;
+        }
+        let Some(path) = self.active.path.clone() else {
+            self.echo("Buffer is not visiting a file", cx);
+            return;
+        };
+        if let Some(remote) = crate::remote::parse_path(&path) {
+            return self.remote_revert(path, remote, cx);
+        }
+        let stamp = crate::save::stamp(&path);
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => {
+                let point = self.point();
+                self.replace_whole_buffer(&contents, point, cx);
+                self.active.modified = false;
+                crate::save::note_synced(&path, stamp, contents.as_bytes());
+                self.echo(format!("Reverted {}", self.active.name), cx);
+            }
+            Err(err) => self.echo(format!("Revert failed: {err}"), cx),
+        }
+    }
+
+    /// Foreground handler for a debounced batch of changed paths. For each path:
+    /// auto-revert the buffer visiting it (when `auto-revert` is on), and, if it
+    /// lives under a watched directory, schedule that dir's `directory-changed-hook`
+    /// (deduped so a 50-file change refreshes dired-sidebar/dired once, not 50 times).
+    pub(in crate::editor) fn on_fs_events(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // An empty batch is a rescan request (the OS watcher missed events):
+        // re-check everything we watch.
+        let paths = if paths.is_empty() {
+            let mut all: Vec<PathBuf> = self.fs.watched.iter().cloned().collect();
+            all.extend(self.fs.trees.iter().cloned());
+            all
+        } else {
+            paths
+        };
+        let auto_revert = cx.global::<crate::settings::Settings>().auto_revert();
+        let mut changed_dirs: Vec<PathBuf> = Vec::new();
+        for path in &paths {
+            if auto_revert {
+                self.auto_revert_file(path, cx);
+            }
+            // A non-recursive dir watch reports its immediate children, so the
+            // watched dir is the changed path's parent — or the path itself if a
+            // watched dir's own entry (rename/attrs) is what fired.
+            for dir in [path.parent(), Some(path.as_path())].into_iter().flatten() {
+                if self.fs.dirs.contains(dir) && !changed_dirs.iter().any(|d| d == dir) {
+                    changed_dirs.push(dir.to_path_buf());
+                }
+            }
+            // Recursive roots: a change anywhere in the subtree fires the hook
+            // with the ROOT, deduped so a bulk change refreshes magit once.
+            for root in &self.fs.trees {
+                if path.starts_with(root) && !changed_dirs.iter().any(|d| d == root) {
+                    changed_dirs.push(root.clone());
+                }
+            }
+        }
+        for dir in changed_dirs {
+            self.dispatch_dir_changed(&dir);
+        }
+    }
+
+    /// React to an external change to `path`: if a file-visiting buffer holds it
+    /// and has no unsaved edits, re-read it from disk. Buffers with unsaved changes
+    /// are left intact (a one-line warning is echoed) so we never lose the user's
+    /// work. Our own saves are absorbed for free: the on-disk text then equals the
+    /// buffer's, so the content check below short-circuits with no revert.
+    pub(in crate::editor) fn auto_revert_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        // Only touch disk if some buffer actually visits this path — a watched
+        // directory reports churn in files we don't have open, and reading those
+        // would be pure waste.
+        let visited = self.docs().any(|d| d.path.as_deref() == Some(path));
+        if !visited {
+            return;
+        }
+        if self.grid_auto_revert(path, cx) || self.hex_auto_revert(path, cx) {
+            return;
+        }
+        let stamp = crate::save::stamp(path);
+        let Ok(disk) = std::fs::read_to_string(path) else {
+            return; // unreadable / mid-rename / deleted — leave the buffer as-is
+        };
+        // The buffer now matches the file (or has just been made to).
+        let synced = || crate::save::note_synced(path, stamp, disk.as_bytes());
+        if self.active.path.as_deref() == Some(path) {
+            if self.active.buffer.full_text() == disk {
+                synced();
+                return; // identical (e.g. our own write) — nothing to revert
+            }
+            if self.active.modified {
+                self.echo(
+                    format!("{} changed on disk (unsaved edits kept)", self.active.name),
+                    cx,
+                );
+                return;
+            }
+            let point = self.point();
+            self.replace_whole_buffer(&disk, point, cx);
+            self.active.modified = false;
+            synced();
+            self.echo(
+                format!("Reverted {} (changed on disk)", self.active.name),
+                cx,
+            );
+            return;
+        }
+        if let Some(idx) = self
+            .inactive
+            .iter()
+            .position(|d| d.path.as_deref() == Some(path))
+        {
+            let doc = &self.inactive[idx];
+            if doc.buffer.full_text() == disk {
+                synced();
+                return;
+            }
+            let name = doc.name.clone();
+            if doc.modified {
+                self.echo(format!("{name} changed on disk (unsaved edits kept)"), cx);
+                return;
+            }
+            // Replace the text in place: rebuilding the document would drop its
+            // buffer-locals, breakpoint dots, overlays and window positions.
+            self.replace_inactive_text(idx, &disk, false);
+            self.inactive[idx].modified = false;
+            synced();
+            self.echo(format!("Reverted {name} (changed on disk)"), cx);
+        }
+    }
+
+    /// Replace inactive document `idx`'s whole text in place, keeping its
+    /// buffer-local state (locals, overlays, gutter dots, mode). `undoable`
+    /// records the change as one undo step (an LSP edit); otherwise history
+    /// restarts (a revert from disk, which old records no longer match). Its
+    /// selection and every window showing it are clamped to the new text, and
+    /// its language servers get the new text, and its highlighting is reparsed.
+    pub(in crate::editor) fn replace_inactive_text(
+        &mut self,
+        idx: usize,
+        new: &str,
+        undoable: bool,
+    ) {
+        let doc = &mut self.inactive[idx];
+        let old = doc.buffer.full_text();
+        if undoable {
+            doc.undo.record(UndoRecord {
+                at: 0,
+                removed: old.clone(),
+                inserted: new.to_string(),
+            });
+            doc.modified = true;
+        } else {
+            doc.undo = UndoTree::default();
+        }
+        doc.buffer.replace(0..old.len(), new);
+        // A window still showing this buffer paints from its tree: reparse
+        // now, or that pane reads stale node ranges against the new text.
+        if let Some(h) = doc.highlighter.as_mut() {
+            h.set_text(doc.buffer.rope());
+        }
+        let snap = |p: usize| doc.buffer.snap(p);
+        doc.selected_range = snap(doc.selected_range.start)..snap(doc.selected_range.end);
+        let (name, uri) = (doc.name.clone(), document_uri(doc));
+        for pane in self.panes.iter_mut().filter(|p| p.buffer == name) {
+            pane.point = self.inactive[idx].buffer.snap(pane.point);
+        }
+        self.lsp_sync_document(&uri, new);
+    }
+
+    /// Fire every `directory-changed-hook` function with `dir` as its argument, so
+    /// a Scheme view (dired-sidebar/dired) can re-render if `dir` is the one it shows.
+    /// No-op — and no thread hop — when nothing is registered on the hook.
+    pub(in crate::editor) fn dispatch_dir_changed(&mut self, dir: &Path) {
+        self.run_hook_arg("directory-changed-hook", &dir.to_string_lossy());
+    }
+
+    /// Call every function registered on `hook` with the single string `arg`
+    /// (`directory-changed-hook`'s dir, `terminal-exit-hook`'s buffer name).
+    /// No-op — and no thread hop — when nothing is registered on the hook.
+    pub(in crate::editor) fn run_hook_arg(&mut self, hook: &str, arg: &str) {
+        let Some(functions) = self.hooks.get(hook).filter(|f| !f.is_empty()).cloned() else {
+            return;
+        };
+        self.publish_point();
+        for function in functions {
+            self.script.dispatch_action(&function, Some(arg));
+        }
+    }
+
+    /// Sync the OS watcher with what should be watched right now: every Scheme-
+    /// requested directory, plus — when `auto-revert` is on — every file-visiting
+    /// buffer. Diffs against `fs_watched` so only the delta is (un)watched. Cheap
+    /// and idempotent; call it whenever the buffer set or the option changes.
+    pub(in crate::editor) fn reconcile_watches(&mut self, cx: &mut Context<Self>) {
+        if self.fs.debouncer.is_none() {
+            return;
+        }
+        let mut desired: HashSet<PathBuf> = self.fs.dirs.clone();
+        if cx.global::<crate::settings::Settings>().auto_revert() {
+            desired.extend(self.docs().filter_map(|d| d.path.clone()));
+        }
+        // Remote files and directories can't be watched (auto-revert and
+        // dired's live refresh are local-only): `g` / `revert-buffer` re-read.
+        desired.retain(|p| !crate::remote::is_remote(p));
+        let debouncer = self.fs.debouncer.as_mut().unwrap();
+        for path in &desired {
+            if !self.fs.watched.contains(path)
+                && debouncer
+                    .watcher()
+                    .watch(path, RecursiveMode::NonRecursive)
+                    .is_ok()
+            {
+                self.fs.watched.insert(path.clone());
+            }
+        }
+        let stale: Vec<PathBuf> = self.fs.watched.difference(&desired).cloned().collect();
+        for path in stale {
+            let _ = debouncer.watcher().unwatch(&path);
+            self.fs.watched.remove(&path);
+        }
+
+        // Recursive roots (magit repo watch) — same delta dance, recursive mode.
+        let want_rec = self.fs.trees.clone();
+        for path in &want_rec {
+            if !self.fs.watched_recursive.contains(path)
+                && debouncer
+                    .watcher()
+                    .watch(path, RecursiveMode::Recursive)
+                    .is_ok()
+            {
+                self.fs.watched_recursive.insert(path.clone());
+            }
+        }
+        let stale_rec: Vec<PathBuf> = self
+            .fs
+            .watched_recursive
+            .difference(&want_rec)
+            .cloned()
+            .collect();
+        for path in stale_rec {
+            let _ = debouncer.watcher().unwatch(&path);
+            self.fs.watched_recursive.remove(&path);
+        }
+    }
+
+    /// `C-x b`: switch to an already-open buffer by name.
+    pub(in crate::editor) fn switch_to_buffer(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.switch_to_buffer_ex(name, true, cx);
+    }
+
+    /// [`switch_to_buffer`](Self::switch_to_buffer) with explicit intent:
+    /// `deliberate` is false when a pane-focus change (`select_pane`) surfaces a
+    /// buffer, so the perspectives title bar doesn't follow that incidental
+    /// activation into another project.
+    pub(in crate::editor) fn switch_to_buffer_ex(
+        &mut self,
+        name: &str,
+        deliberate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.trim();
+        if name == self.active.name {
+            cx.notify();
+            return;
+        }
+        match self.inactive_index(name) {
+            Some(index) => self.activate(index, deliberate, cx),
+            None => self.echo(format!("No buffer named {name}"), cx),
+        }
+    }
+
+    /// `C-x C-s`: write the active buffer back to its file.
+    pub(in crate::editor) fn save_buffer(&mut self, cx: &mut Context<Self>) {
+        self.save_buffer_ex(true, cx);
+    }
+
+    /// [`save_buffer`](Self::save_buffer); with `check_disk`, first ask before
+    /// overwriting a file something else changed since the buffer read it.
+    pub(in crate::editor) fn save_buffer_ex(&mut self, check_disk: bool, cx: &mut Context<Self>) {
+        if !check_disk && let Some(path) = self.active_save_target() {
+            crate::save::allow_overwrite(&path);
+        }
+        if check_disk
+            && let Some(path) = self.active_save_target()
+            && crate::save::changed_on_disk(&path)
+        {
+            let file = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |f| f.to_string_lossy().into_owned(),
+            );
+            self.open_confirm(
+                &format!("{file} changed on disk since it was read; save over it anyway?"),
+                PendingAction::SaveOverChanged(self.active.name.clone()),
+                cx,
+            );
+            return;
+        }
+        if self.active.grid.is_some() {
+            self.grid_save(cx);
+            return;
+        }
+        if self.active.path.is_none() {
+            self.echo("Buffer is not visiting a file", cx);
+            return;
+        }
+        if self.active.hex.is_some() {
+            // Bytes: no formatter runs over them.
+            self.run_hook_blocking("before-save-hook", cx);
+            self.write_active_to_disk(cx);
+            return;
+        }
+        if self.formatting_for_save.contains_key(&self.active_uri()) {
+            // The format's response (or its timeout) writes this buffer.
+            self.echo("Save pending (waiting on formatting)", cx);
+            return;
+        }
+        // Run synchronous before-save hooks (e.g. a shell formatter), then — if
+        // this language formats via LSP on save — kick off the (async) format
+        // and defer the write to its response.
+        self.run_hook_blocking("before-save-hook", cx);
+        if self.start_lsp_format_on_save(cx) {
+            return;
+        }
+        self.write_active_to_disk(cx);
+    }
+
+    /// `(edit-file-text path callback)`: hand `callback` the text of `path` —
+    /// its visiting buffer's when one is open, else the file's — remembering
+    /// what that text was based on, so [`set_file_text`](Self::set_file_text)
+    /// can tell whether it changed in between. `attempt` counts re-runs.
+    pub(in crate::editor) fn edit_file_text(
+        &mut self,
+        path: String,
+        callback: String,
+        attempt: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let file = PathBuf::from(crate::util::expand_tilde(&path));
+        let identity = file_identity(&file);
+        let visiting = self
+            .docs()
+            .find(|d| visits_identity(d, &identity))
+            .map(|d| {
+                (
+                    d.name.clone(),
+                    d.grid.is_some(),
+                    d.hex.is_some(),
+                    d.buffer.tick(),
+                )
+            });
+        let (text, base) = if let Some((name, grid, hex, tick)) = visiting {
+            if grid {
+                self.echo(format!("Not changed: {name} is open as a grid"), cx);
+                return;
+            }
+            if hex {
+                self.echo(format!("Not changed: {name} is open as hex"), cx);
+                return;
+            }
+            let text = self
+                .buffer_named(&name)
+                .map(Buffer::full_text)
+                .unwrap_or_default();
+            (text, FileEditBase::Buffer { name, tick })
+        } else {
+            let stamp = crate::save::stamp(&file);
+            match std::fs::read_to_string(&file) {
+                Ok(text) => (text, FileEditBase::File(stamp)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    (String::new(), FileEditBase::File(None))
+                }
+                Err(err) => {
+                    self.echo(format!("Not changed: {}: {err}", file.display()), cx);
+                    return;
+                }
+            }
+        };
+        self.file_edits.insert(
+            identity,
+            FileEdit {
+                callback: callback.clone(),
+                base,
+                attempt,
+            },
+        );
+        self.publish_point();
+        let call = format!(
+            "({callback} {} {})",
+            crate::script::steel_quote(&path),
+            crate::script::steel_quote(&text)
+        );
+        self.script.dispatch(&call, false);
+    }
+
+    /// `(set-file-text path text)`, the answer to [`edit_file_text`]: write
+    /// `text` into the visiting buffer (one undoable edit, left unsaved) or,
+    /// when no buffer has the file, atomically into the file. If what the
+    /// callback was given has changed since, it is run again on the new text.
+    ///
+    /// [`edit_file_text`]: Self::edit_file_text
+    pub(in crate::editor) fn set_file_text(
+        &mut self,
+        path: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        /// Re-runs before giving up on text that keeps changing underneath.
+        const MAX_ATTEMPTS: u8 = 3;
+        let file = PathBuf::from(crate::util::expand_tilde(&path));
+        let identity = file_identity(&file);
+        let Some(edit) = self.file_edits.remove(&identity) else {
+            self.echo(
+                format!("set-file-text: {path} wasn't read with edit-file-text"),
+                cx,
+            );
+            return;
+        };
+        let visiting = self
+            .docs()
+            .find(|d| visits_identity(d, &identity))
+            .map(|d| (d.name.clone(), d.buffer.tick()));
+        let unchanged = match (&edit.base, &visiting) {
+            (FileEditBase::Buffer { name, tick }, Some((now_name, now_tick))) => {
+                name == now_name && tick == now_tick
+            }
+            (FileEditBase::File(stamp), None) => crate::save::stamp(&file) == *stamp,
+            // Opened or killed in between: the text came from the other one.
+            _ => false,
+        };
+        if !unchanged {
+            if edit.attempt + 1 >= MAX_ATTEMPTS {
+                self.echo(format!("Not changed: {path} kept changing; try again"), cx);
+            } else {
+                self.edit_file_text(path, edit.callback, edit.attempt + 1, cx);
+            }
+            return;
+        }
+        match visiting {
+            Some((name, _)) => self.set_buffer_text(&name, &text, cx),
+            None => {
+                if let Some(dir) = file.parent()
+                    && !dir.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(err) = crate::save::atomic_write(&file, text.as_bytes()) {
+                    self.echo(format!("Not changed: {}: {err}", file.display()), cx);
+                }
+            }
+        }
+    }
+
+    /// Make buffer `name`'s text `new` as one undoable edit that marks it
+    /// modified. The active buffer gets only the span that differs, so point,
+    /// marks and overlays outside it stay where they were.
+    fn set_buffer_text(&mut self, name: &str, new: &str, cx: &mut Context<Self>) {
+        if self.active.name == name {
+            let old = self.active.buffer.full_text();
+            let (start, old_end, new_end) = differing_span(&old, new);
+            if start == old_end && start == new_end {
+                return;
+            }
+            let point = self.point();
+            self.edit(start..old_end, &new[start..new_end]);
+            if point >= old_end {
+                self.collapse_to(point - old_end + new_end);
+            }
+            cx.notify();
+        } else if let Some(idx) = self.inactive_index(name) {
+            self.replace_inactive_text(idx, new, true);
+            cx.notify();
+        }
+    }
+
+    /// The file saving the active buffer writes: its workbook's, for a sheet of
+    /// a workbook that saves whole; otherwise its own.
+    pub(in crate::editor) fn active_save_target(&self) -> Option<PathBuf> {
+        if let Some(book) = self.active_book()
+            && book.borrow().saves_whole(self.active.path.is_some())
+        {
+            return book.borrow().path.clone();
+        }
+        self.active.path.clone()
+    }
+
+    /// Save every modified file-visiting buffer (Emacs `save-some-buffers`).
+    /// Inactive buffers are written synchronously here; the active one goes
+    /// through the normal (async, hook-running) save path.
+    pub(in crate::editor) fn save_some_buffers(&mut self, cx: &mut Context<Self>) {
+        let mut saved = 0;
+        // Failed inactive writes are reported (and keep `modified` set) rather
+        // than being silently dropped from the count.
+        let mut failed: Vec<String> = Vec::new();
+        let mut saved_uris = Vec::new();
+        let mut written: Vec<PathBuf> = Vec::new();
+        // Remote buffers save asynchronously (network I/O stays off the UI
+        // thread), each reporting its own failure.
+        let mut remote = Vec::new();
+        // Workbooks with several sheets save whole, once each.
+        failed.extend(self.grid_save_modified_books(true));
+        for doc in &mut self.inactive {
+            if doc.modified
+                && let Some(path) = doc.path.clone()
+            {
+                if crate::remote::is_remote(&path) && doc.grid.is_none() {
+                    doc.modified = false;
+                    saved += 1;
+                    // A hex buffer's bytes, else the text.
+                    let text = match doc.hex.as_deref_mut() {
+                        Some(h) => {
+                            h.saved();
+                            h.data.bytes().to_vec()
+                        }
+                        None => doc.buffer.full_text().into_bytes(),
+                    };
+                    remote.push((doc.name.clone(), path, text, document_uri(doc)));
+                    continue;
+                }
+                if crate::save::changed_on_disk(&path) {
+                    failed.push(changed_on_disk_failure(&doc.name));
+                    continue;
+                }
+                match doc
+                    .save_bytes()
+                    .and_then(|b| crate::save::write_now(&path, &b))
+                {
+                    Ok(()) => {
+                        doc.mark_saved();
+                        saved += 1;
+                        saved_uris.push(document_uri(doc));
+                        written.push(path);
+                    }
+                    Err(err) => failed.push(format!("{}: {err}", doc.name)),
+                }
+            }
+        }
+        for uri in saved_uris {
+            self.lsp_did_save(&uri);
+        }
+        for (name, path, text, uri) in remote {
+            self.save_remote(name, path, text, uri, cx);
+        }
+        for path in written {
+            self.rewatch_file(&path, cx);
+        }
+        if self.active.path.is_some()
+            && self.active.modified
+            && self
+                .active_save_target()
+                .is_some_and(|p| crate::save::changed_on_disk(&p))
+        {
+            failed.push(changed_on_disk_failure(&self.active.name));
+        } else if self.active.path.is_some() && self.active.modified {
+            // Async; reports its own failure (and restores `modified`) later.
+            if self.active.grid.is_some() {
+                self.grid_save(cx);
+            } else {
+                self.write_active_to_disk(cx);
+            }
+            saved += 1;
+        }
+        let mut message = match saved {
+            0 => "No unsaved buffers".to_string(),
+            1 => "Saved 1 buffer".to_string(),
+            n => format!("Saved {n} buffers"),
+        };
+        if !failed.is_empty() {
+            message.push_str(&format!("; {} failed: {}", failed.len(), failed.join("; ")));
+        }
+        self.echo(message, cx);
+    }
+
+    /// Write the active buffer to its file off the UI thread. Optimistically
+    /// clears `modified`; restores it (and reports) if the write fails.
+    ///
+    /// The write is atomic and ordered per file (see [`crate::save`]): the
+    /// ticket taken here, with the text snapshot, guarantees an older save
+    /// still in flight can't land after this one.
+    pub(in crate::editor) fn write_active_to_disk(&mut self, cx: &mut Context<Self>) {
+        if self.active.grid.is_some() {
+            self.grid_save(cx);
+            return;
+        }
+        let Some(path) = self.active.path.clone() else {
+            return;
+        };
+        // A hex buffer writes its bytes; everything else its text.
+        let text = match self.active.hex.as_deref_mut() {
+            Some(h) => {
+                h.saved();
+                h.data.bytes().to_vec()
+            }
+            None => self.active.buffer.full_text().into_bytes(),
+        };
+        let name = self.active.name.clone();
+        let uri = document_uri(&self.active);
+        self.active.modified = false;
+        if crate::remote::is_remote(&path) {
+            return self.save_remote(name, path, text, uri, cx);
+        }
+        let ticket = crate::save::ticket(&path);
+        // Until the result is handled, a quit waits for this save.
+        let pending = crate::save::begin_pending();
+        let write_path = path.clone();
+        let write = cx.background_executor().spawn(async move {
+            let outcome = crate::save::write_sequenced(&ticket, &write_path, &text);
+            (ticket, outcome)
+        });
+        cx.spawn(async move |this, cx| {
+            let (ticket, result) = write.await;
+            if result.is_err() {
+                pending.failed();
+            }
+            this.update(cx, |editor, cx| match result {
+                Ok(crate::save::SaveOutcome::Written) => {
+                    editor.rewatch_file(&path, cx);
+                    editor.echo(format!("Wrote {name}"), cx);
+                    editor.lsp_did_save(&uri);
+                    editor.run_hook("after-save-hook"); // Emacs after-save-hook
+                }
+                // A newer save of this file already landed and reported.
+                Ok(crate::save::SaveOutcome::Superseded) => {}
+                Err(err) => {
+                    // Re-dirty the buffer that was SAVED (by its file), not
+                    // whatever happens to be active now — and only if no newer
+                    // save owns its state.
+                    if crate::save::is_latest(&ticket) {
+                        editor.mark_path_modified(&path);
+                    }
+                    editor.echo(format!("Save failed: {name}: {err}"), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Re-arm the auto-revert watch on `path` after we saved it. An atomic save
+    /// renames a new inode over the file; inode-based backends (inotify) drop
+    /// the old watch with it, which would silently end auto-revert for this
+    /// file. (Path-based FSEvents doesn't need it, but re-arming is harmless.)
+    pub(in crate::editor) fn rewatch_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !self.fs.watched.remove(path) {
+            return;
+        }
+        if let Some(debouncer) = self.fs.debouncer.as_mut() {
+            let _ = debouncer.watcher().unwatch(path);
+        }
+        self.reconcile_watches(cx);
+    }
+
+    /// Mark whichever buffer visits `path` (active or not) as modified.
+    fn mark_path_modified(&mut self, path: &Path) {
+        if let Some(doc) = self.docs_mut().find(|d| d.path.as_deref() == Some(path)) {
+            doc.modified = true;
+            if let Some(h) = doc.hex.as_deref_mut() {
+                h.data.forget_saved();
+            }
+        }
+    }
+
+    /// If the active buffer's language formats via LSP on save and a server is
+    /// ready, trigger the format (the response's edits re-enter `save_buffer` to
+    /// write). Returns whether a format was started.
+    pub(in crate::editor) fn start_lsp_format_on_save(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(language) = self.active_language() else {
+            return false;
+        };
+        if !self.lsp_format_on_save.contains(&language) {
+            return false;
+        }
+        let uri = self.active_uri();
+        let ready = self
+            .servers
+            .get(&language)
+            .is_some_and(|s| s.ready && s.open.contains(&uri));
+        if !ready {
+            return false;
+        }
+        self.format_save_seq += 1;
+        let token = self.format_save_seq;
+        self.formatting_for_save.insert(uri.clone(), token);
+        if !self.lsp_format_request(Some(token), cx) {
+            self.formatting_for_save.remove(&uri);
+            return false;
+        }
+        // A server that never answers must not wedge the save: after the
+        // timeout, write this document unformatted (unless the response or a
+        // server exit already completed this save — the token tells).
+        let timer = cx.background_executor().timer(FORMAT_ON_SAVE_TIMEOUT);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |editor, cx| {
+                if editor.finish_format_on_save(&uri, token, cx) {
+                    editor.echo("Formatting timed out; saved unformatted", cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// Run a hook's functions synchronously (blocking on the engine thread),
+    /// applying each one's enqueued commands immediately. Used for
+    /// `before-save-hook`, where a formatter must modify the buffer *before* the
+    /// write. Async work a hook starts (e.g. an LSP request) still completes
+    /// later — only the synchronous part is guaranteed done here.
+    pub(in crate::editor) fn run_hook_blocking(&mut self, hook: &str, cx: &mut Context<Self>) {
+        let Some(functions) = self.hooks.get(hook).filter(|f| !f.is_empty()).cloned() else {
+            return;
+        };
+        for function in functions {
+            self.publish_point();
+            let (commands, error) = self.script.call_action_within(&function, SYNC_HOOK_TIMEOUT);
+            for command in commands {
+                self.apply_command(command, cx);
+            }
+            if let Some(error) = error {
+                self.echo(format!("{hook}: {function}: {error}"), cx);
+            }
+        }
+    }
+
+    pub fn any_modified(&self) -> bool {
+        self.docs()
+            .any(|d| d.modified && !is_special_buffer_name(&d.name))
+    }
+
+    pub fn is_modified(&self) -> bool {
+        self.active.modified
+    }
+
+    /// Handle an OS window-close request (the title-bar close button) and
+    /// `C-x C-c`. If any buffer has unsaved changes, offer to save them first:
+    /// `yes` saves all modified file buffers then quits, `no` quits discarding,
+    /// `C-g` cancels. With nothing unsaved, quit straight away. Always returns
+    /// `false` so the bare window-close is cancelled — quitting (`cx.quit()`)
+    /// tears the whole app down rather than leaving a windowless process on
+    /// macOS.
+    pub fn confirm_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.confirm_quit_ex(false, cx)
+    }
+
+    /// The update pill's "relaunch into the staged build": the same unsaved-
+    /// buffer prompt as a normal quit, relaunching only if the quit goes ahead
+    /// (a cancelled prompt leaves no relaunch helper behind).
+    pub fn confirm_quit_and_relaunch(&mut self, cx: &mut Context<Self>) {
+        self.confirm_quit_ex(true, cx);
+    }
+
+    fn confirm_quit_ex(&mut self, relaunch: bool, cx: &mut Context<Self>) -> bool {
+        // A fresh, user-initiated app quit: forget any earlier (cancelled)
+        // quit's per-window answers so every dirty window is asked again.
+        crate::workspace::begin_app_quit(relaunch, cx);
+        self.prompt_quit_save(relaunch, cx);
+        false
+    }
+
+    /// Ask (only if needed) whether to save this window's modified buffers as
+    /// part of an app quit already in progress — the app-wide quit flow
+    /// (`workspace::continue_app_quit`) calls this for each further dirty
+    /// window without resetting the answers already given.
+    pub fn prompt_quit_save(&mut self, relaunch: bool, cx: &mut Context<Self>) {
+        if self.any_modified() {
+            let listing = self.modified_buffer_names().join(", ");
+            self.echo(format!("Modified buffers: {listing}"), cx);
+            self.open_minibuffer(
+                "Save modified buffers before quitting? (yes/no, C-g to cancel) ",
+                MinibufferPurpose::QuitSave { relaunch },
+                "",
+                cx,
+            );
+        } else {
+            self.finish_quit(relaunch, cx);
+        }
+    }
+
+    /// The OS close button on a window with unsaved buffers while other windows
+    /// stay open: the same save/discard/cancel prompt as a quit, but answering
+    /// it closes just this window (see `workspace::quit_confirmed`). Returns
+    /// `false` so the bare close is cancelled until the prompt resolves.
+    pub fn confirm_close_window(&mut self, cx: &mut Context<Self>) -> bool {
+        crate::workspace::begin_window_close(cx.entity_id(), cx);
+        let listing = self.modified_buffer_names().join(", ");
+        self.echo(format!("Modified buffers: {listing}"), cx);
+        self.open_minibuffer(
+            "Save modified buffers before closing this window? (yes/no, C-g to cancel) ",
+            MinibufferPurpose::QuitSave { relaunch: false },
+            "",
+            cx,
+        );
+        false
+    }
+
+    /// The per-window part of quitting: publish session state and run
+    /// `kill-emacs-hook` synchronously (savehist / desktop), without quitting.
+    /// The app-wide quit flow runs this for every window before `cx.quit()`.
+    pub fn prepare_quit(&mut self, cx: &mut Context<Self>) {
+        self.publish_session();
+        self.run_hook_blocking("kill-emacs-hook", cx);
+    }
+
+    /// Names of the buffers [`any_modified`](Self::any_modified) counts as
+    /// unsaved, active first.
+    pub(in crate::editor) fn modified_buffer_names(&self) -> Vec<String> {
+        self.docs()
+            .filter(|d| d.modified && !is_special_buffer_name(&d.name))
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
+    /// This window is cleared to quit (the user has confirmed, or nothing was
+    /// unsaved). This window's answer is handed to the app-wide quit flow
+    /// (`workspace::quit_confirmed`, deferred so no entity is mid-update): it
+    /// either closes just this window (a close-button prompt), or moves on to
+    /// the next window with unsaved buffers, and only once every window is
+    /// resolved runs each window's `kill-emacs-hook` and quits — so another
+    /// window's edits are never discarded unasked. With `relaunch`, the helper
+    /// that reopens the staged update is spawned there, at the very end; if
+    /// that fails the app stays running and says so.
+    pub(in crate::editor) fn finish_quit(&mut self, relaunch: bool, cx: &mut Context<Self>) {
+        self.release_locks(cx);
+        let id = cx.entity_id();
+        cx.defer(move |cx| crate::workspace::quit_confirmed(id, relaunch, cx));
+    }
+
+    /// Write every modified, file-visiting buffer (active + inactive) to disk
+    /// synchronously. Used on quit, so writes are blocking (no UI to keep
+    /// responsive) and skip the async format-on-save path. Buffers not visiting
+    /// a file (e.g. `*scratch*`) can't be saved and are left untouched.
+    ///
+    /// Returns whether every write succeeded; failed buffers keep `modified` set
+    /// and are reported in the echo area, so the quit path can abort rather than
+    /// silently discard the changes. With `check_disk`, a file changed on disk
+    /// since its buffer read it counts as failed rather than being overwritten.
+    pub(in crate::editor) fn save_all_modified(
+        &mut self,
+        check_disk: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.grid_commit_pending(cx);
+        // Workbooks with several sheets save whole, once each.
+        let mut failed: Vec<String> = self.grid_save_modified_books(check_disk);
+        let conflicts = |path: &Path| check_disk && crate::save::changed_on_disk(path);
+        // A modified grid with no file of its own (a sheet of a workbook, an
+        // imported table) can't be saved here: say so rather than quit and
+        // lose it.
+        for doc in self.docs() {
+            if doc.modified && doc.path.is_none() && doc.grid.is_some() {
+                failed.push(format!(
+                    "{}: no file to save to (save it with :w)",
+                    doc.name
+                ));
+            }
+        }
+        for doc in std::iter::once(&mut self.active).chain(self.inactive.iter_mut()) {
+            if doc.modified
+                && let Some(path) = doc.path.clone()
+            {
+                if conflicts(&path) {
+                    failed.push(changed_on_disk_failure(&doc.name));
+                    continue;
+                }
+                match doc
+                    .save_bytes()
+                    .and_then(|b| crate::save::write_now(&path, &b))
+                {
+                    Ok(()) => doc.mark_saved(),
+                    Err(err) => failed.push(format!("{}: {err}", doc.name)),
+                }
+            }
+        }
+        if failed.is_empty() {
+            true
+        } else {
+            self.echo(format!("Save failed — {}", failed.join("; ")), cx);
+            false
+        }
+    }
+
+    /// Write the active buffer to its file synchronously — the quit path
+    /// (`:wq` / `:x`), where the write must complete before `cx.quit()` tears
+    /// the app down (the async `write_active_to_disk` would be cancelled
+    /// mid-flight). Runs the synchronous `before-save-hook` but, like
+    /// [`save_all_modified`](Self::save_all_modified), skips the async LSP
+    /// format-on-save. Returns whether the buffer is now safely on disk. With
+    /// `check_disk`, refuses to overwrite a file changed on disk since it was
+    /// read (`:wq`; `:wq!` overwrites).
+    pub(in crate::editor) fn save_active_sync(
+        &mut self,
+        check_disk: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !check_disk && let Some(path) = self.active_save_target() {
+            crate::save::allow_overwrite(&path);
+        }
+        if check_disk
+            && self
+                .active_save_target()
+                .is_some_and(|p| crate::save::changed_on_disk(&p))
+        {
+            let message = changed_on_disk_failure(&self.active.name);
+            self.echo(format!("Not saved — {message} (! overwrites)"), cx);
+            return false;
+        }
+        if let Some(book) = self.active_book()
+            && book.borrow().saves_whole(self.active.path.is_some())
+        {
+            self.grid_commit_pending(cx);
+            let failed = self.grid_save_modified_books(false);
+            if !failed.is_empty() {
+                self.echo(format!("Save failed — {}", failed.join("; ")), cx);
+            }
+            return failed.is_empty() && !self.active.modified;
+        }
+        let Some(path) = self.active.path.clone() else {
+            self.echo("Buffer is not visiting a file", cx);
+            return false;
+        };
+        self.run_hook_blocking("before-save-hook", cx);
+        self.grid_commit_pending(cx);
+        match self
+            .active
+            .save_bytes()
+            .and_then(|b| crate::save::write_now(&path, &b))
+        {
+            Ok(()) => {
+                self.active.mark_saved();
+                self.echo(format!("Wrote {}", self.active.name), cx);
+                let uri = document_uri(&self.active);
+                self.lsp_did_save(&uri);
+                self.run_hook("after-save-hook");
+                true
+            }
+            Err(err) => {
+                self.echo(format!("Save failed: {err}"), cx);
+                false
+            }
+        }
+    }
+
+    /// Does killing the active buffer need a confirm? See [`doc_needs_kill_confirm`].
+    fn kill_needs_confirm(&self) -> bool {
+        doc_needs_kill_confirm(&self.active)
+    }
+
+    /// `(kill-buffer-named name)` from Scheme — ibuffer's `d`/`x`, helm's "Kill
+    /// buffer", packages: the same unsaved-changes guard as `C-x k`, for any
+    /// buffer rather than just the active one. Internal callers that discard on
+    /// purpose (a grid cell popup, a deleted sheet) use [`Self::kill_buffer_named`].
+    pub(in crate::editor) fn kill_buffer_named_confirming(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc(name).is_some_and(doc_needs_kill_confirm) {
+            self.open_confirm(
+                &format!("Buffer {name} modified; kill anyway?"),
+                PendingAction::KillBuffer(name.to_string()),
+                cx,
+            );
+        } else {
+            self.kill_buffer_named(name, cx);
+        }
+    }
+
+    /// `C-x k`: kill the active buffer (confirming first if it's a modified
+    /// file buffer), then show the most-recent other buffer (or a fresh scratch).
+    pub(in crate::editor) fn kill_buffer(&mut self, cx: &mut Context<Self>) {
+        if self.kill_needs_confirm() {
+            self.open_confirm(
+                "Buffer modified; kill anyway?",
+                PendingAction::KillBuffer(self.active.name.clone()),
+                cx,
+            );
+        } else {
+            self.kill_active_buffer(cx);
+        }
+    }
+
+    /// Kill the active buffer *and* close its window (Emacs `kill-buffer-and-
+    /// window`), confirming first if it's a modified file buffer. With a sole
+    /// window, the buffer is killed and `delete_window` just declines.
+    pub(in crate::editor) fn kill_buffer_and_window(&mut self, cx: &mut Context<Self>) {
+        if self.kill_needs_confirm() {
+            self.open_confirm(
+                "Buffer modified; kill anyway?",
+                PendingAction::KillBufferAndWindow(self.active.name.clone()),
+                cx,
+            );
+        } else {
+            self.kill_active_buffer(cx);
+            self.delete_window(cx);
+        }
+    }
+
+    pub(in crate::editor) fn kill_active_buffer(&mut self, cx: &mut Context<Self>) {
+        let killed = self.active.name.clone();
+        // `didClose` it — which also discards any pending full-sync for it, so
+        // the replacement's text is never flushed under the killed URI (this
+        // path swaps buffers without `snapshot_active`'s flush).
+        let killed_uri = document_uri(&self.active);
+        self.lsp_close_document(&killed_uri);
+        super::server::server_buffer_killed(self.active.path.as_deref());
+        let replacement = self
+            .inactive
+            .pop()
+            .unwrap_or_else(|| make_document("*scratch*".to_string(), None, ""));
+        self.install_active(replacement);
+        // `install_active` re-pointed only the selected window; every other
+        // window that showed the killed buffer follows it to the replacement
+        // instead of keeping a dangling name (which selecting it would later
+        // resurrect as an empty buffer).
+        let shown = self.active.name.clone();
+        let point = self.point();
+        self.repoint_panes_showing(&killed, &shown, point);
+        self.drop_terminal_for_buffer(&killed);
+        // The revealed buffer was activated: its mode hooks (a fresh
+        // `*scratch*`'s first) and the switch hooks fire, as for any switch.
+        self.after_activation(false, cx);
+        self.echo(format!("Killed {killed}"), cx);
+        self.reconcile_watches(cx); // stop watching the killed buffer's file
+    }
+
+    /// Point every window showing the (killed) buffer `from` at buffer `to`,
+    /// with its saved point at `point` and scrolled to the top.
+    fn repoint_panes_showing(&mut self, from: &str, to: &str, point: usize) {
+        for pane in self.panes.iter_mut().filter(|p| p.buffer == from) {
+            pane.buffer = to.to_string();
+            pane.point = point;
+            pane.scroll = px(0.0);
+        }
+    }
+
+    /// Shut down and forget any embedded terminal backing buffer `name` (its
+    /// `Drop` closes the PTY and ends the event-loop thread), and terminate any
+    /// `make-process` child bound to it via `set-process-buffer`.
+    pub(in crate::editor) fn drop_terminal_for_buffer(&mut self, name: &str) {
+        self.kill_processes_for_buffer(name);
+        if let Some(id) = self
+            .terminals
+            .values()
+            .find(|t| t.buffer_name == name)
+            .map(|t| t.id)
+        {
+            self.terminals.remove(&id);
+            self.terminal_geom.remove(&id);
+            if self.terminal_drag == Some(id) {
+                self.terminal_drag = None;
+            }
+        }
+    }
+
+    /// Kill a buffer by name: the active one (via the normal path), or just drop
+    /// an inactive [`Document`] (ibuffer/dired). Last buffer stays as scratch.
+    /// Kill `name` outright, unsaved changes and all (see
+    /// [`Self::kill_buffer_named_confirming`] for the guarded path).
+    pub(in crate::editor) fn kill_buffer_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        if name == self.active.name {
+            self.kill_active_buffer(cx);
+        } else if let Some(idx) = self.inactive_index(name) {
+            let doc = self.inactive.remove(idx);
+            super::server::server_buffer_killed(doc.path.as_deref());
+            self.end_redirect_to(name);
+            self.lsp_close_document(&document_uri(&doc));
+            // Non-selected windows that showed it switch to the most recent
+            // other buffer (or the active one) rather than keep a dangling name.
+            let (shown, point) = match self.inactive.last() {
+                Some(d) => (d.name.clone(), d.selected_range.end),
+                None => (self.active.name.clone(), self.point()),
+            };
+            self.repoint_panes_showing(name, &shown, point);
+            self.drop_terminal_for_buffer(name);
+            self.sync_buffers();
+            self.echo(format!("Killed {name}"), cx);
+            self.reconcile_watches(cx); // stop watching the killed buffer's file
+        }
+    }
+
+    /// `old` was moved to `new` on disk (a dired rename): every buffer visiting
+    /// `old`, or a file under it when it's a directory, now visits the matching
+    /// path under `new`, so saving writes there rather than resurrecting the old
+    /// file. Buffer names are kept (Scheme state is keyed by them — see
+    /// [`Self::unique_buffer_name`]). Language servers forget the old URIs; the
+    /// active buffer reopens under its new one, the rest when next shown.
+    pub(in crate::editor) fn retarget_file_buffers(
+        &mut self,
+        old: &str,
+        new: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let old = PathBuf::from(crate::util::expand_tilde(old.trim_end_matches('/')));
+        let new = PathBuf::from(crate::util::expand_tilde(new.trim_end_matches('/')));
+        if old.as_os_str().is_empty() || new.as_os_str().is_empty() {
+            return; // "" (or "/") would otherwise match every buffer
+        }
+        let mut moved = Vec::new();
+        for doc in self.docs_mut() {
+            let Some(rest) = doc.path.as_deref().and_then(|p| p.strip_prefix(&old).ok()) else {
+                continue;
+            };
+            let target = if rest.as_os_str().is_empty() {
+                new.clone()
+            } else {
+                new.join(rest)
+            };
+            moved.push(document_uri(doc));
+            doc.path = Some(target);
+        }
+        if moved.is_empty() {
+            return;
+        }
+        for uri in &moved {
+            self.lsp_close_document(uri);
+        }
+        if let Some(language) = self.active_language() {
+            self.lsp_open_active(&language);
+        }
+        self.sync_buffers();
+        self.reconcile_watches(cx);
+        cx.notify();
+    }
+
+    /// `C-x C-c` / `cmd-q`: quit, offering to save first if any buffer is
+    /// unsaved (same save/discard/cancel prompt as the title-bar close button).
+    pub(in crate::editor) fn quit(&mut self, cx: &mut Context<Self>) {
+        self.confirm_quit(cx);
+    }
+}

@@ -2,7 +2,6 @@
 
 use regex::Regex;
 
-use super::ex::{ExCmd, parse_ex_line};
 use super::*;
 
 /// A block-wise Visual rectangle: rows `top..=bottom` (0-based lines) and
@@ -691,7 +690,7 @@ impl Editor {
     /// Vim's quit guard for the non-`!` quit commands: when any buffer has
     /// unsaved changes, echo E37 (this buffer) or E162 (another one) and return
     /// `true` — the caller must not quit.
-    fn refuse_quit_if_modified(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn refuse_quit_if_modified(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(name) = self.modified_buffer_names().into_iter().next() else {
             return false;
         };
@@ -704,113 +703,5 @@ impl Editor {
             );
         }
         true
-    }
-
-    /// Run an ex command line (the text after `:`): `%s/…/…/`, `s/…/…/`, `w`,
-    /// `q`, `wq`/`x`, `q!`.
-    pub(super) fn run_ex_command(&mut self, input: &str, cx: &mut Context<Self>) {
-        let cmd = input.trim();
-        if !cmd.is_empty() {
-            self.vim.last_ex = cmd.to_string();
-            self.vim.registers.set(':', cmd, false);
-        }
-        // In a grid, `:12` / `:C7` / `:$` move between cells and line commands
-        // don't apply; everything else (`:w`, `:q`, `:e`, …) runs as usual.
-        if self.grid_ex(cmd, cx) {
-            return;
-        }
-        // Ranges and the line commands (`:%s`, `:'<,'>d`, `:g/…/`, `:12`, …).
-        let parsed = parse_ex_line(cmd);
-        if self.ex_dispatch(&parsed, cx) {
-            return;
-        }
-        if parsed.range.is_some() {
-            self.echo(format!("E481: No range allowed: {cmd}"), cx);
-            return;
-        }
-        // The verb is the first whitespace-separated word (`:e file`,
-        // `:b name`, …). It must be exactly the parsed name plus its `!`: one
-        // glued to its argument (`:b2`, `:e!x`) is unknown.
-        let (verb, arg) = match cmd.split_once(char::is_whitespace) {
-            Some((v, a)) => (v, a.trim()),
-            None => (cmd, ""),
-        };
-        let bang = parsed.bang;
-        let spelled = verb.strip_suffix('!').filter(|_| bang).unwrap_or(verb);
-        let kind = ExCmd::lookup(&parsed.name).filter(|_| spelled == parsed.name);
-        match (kind, bang) {
-            // Write / quit.
-            (Some(ExCmd::Write), false) if !arg.is_empty() => self.write_buffer_to(arg, cx),
-            (Some(ExCmd::Write), false) => self.save_buffer(cx),
-            // `:w!` writes even over a file changed on disk since it was read.
-            (Some(ExCmd::Write), true) if arg.is_empty() => self.save_buffer_ex(false, cx),
-            // Every quit here ends the APP (vim's would close one window),
-            // so the non-`!` forms refuse while ANY buffer is unsaved —
-            // vim's E37/E162 — and `!` is the explicit discard.
-            (Some(ExCmd::Quit), false) => {
-                if !self.refuse_quit_if_modified(cx) {
-                    self.quit_now(cx);
-                }
-            }
-            (Some(ExCmd::Quit), true) => self.quit_now(cx),
-            // Write-then-quit must save *synchronously*: `save_buffer` spawns
-            // a background write that `cx.quit()` would cancel mid-flight
-            // (see `save_all_modified`'s quit-path contract). A failed write
-            // aborts the quit so the error stays visible and no work is lost.
-            (Some(ExCmd::WriteQuit), false) => {
-                if self.save_active_sync(true, cx) && !self.refuse_quit_if_modified(cx) {
-                    self.quit_now(cx);
-                }
-            }
-            // `:wq!` writes this buffer, then quits discarding the others.
-            (Some(ExCmd::WriteQuit), true) => {
-                if self.save_active_sync(false, cx) {
-                    self.quit_now(cx);
-                }
-            }
-            // Still refuses if something couldn't be written (a modified
-            // buffer with no file, e.g. an edited *scratch*-like buffer).
-            (Some(ExCmd::WriteQuitAll), false) => {
-                if self.save_all_modified(true, cx) && !self.refuse_quit_if_modified(cx) {
-                    self.quit_now(cx);
-                }
-            }
-            (Some(ExCmd::WriteQuitAll), true) => {
-                if self.save_all_modified(false, cx) {
-                    self.quit_now(cx);
-                }
-            }
-            // Files.
-            (Some(ExCmd::Edit), true) => self.revert_buffer(cx),
-            (Some(ExCmd::Edit), false) if !arg.is_empty() => self.find_file(arg, cx),
-            (Some(ExCmd::Edit), false) => self.echo("Usage: :e <file>", cx),
-            // Clear search highlighting.
-            (Some(ExCmd::NoHighlight), false) => {
-                self.search_query = None;
-                cx.notify();
-            }
-            // Buffers.
-            (Some(ExCmd::Buffer), false) if !arg.is_empty() => self.switch_to_buffer(arg, cx),
-            (Some(ExCmd::BufferNext), false) => self.next_buffer(cx),
-            (Some(ExCmd::BufferPrev), false) => self.previous_buffer(cx),
-            (Some(ExCmd::BufferDelete), false) => self.kill_buffer(cx),
-            // Windows (Vim abbreviations): :split / :vsplit and friends.
-            (Some(ExCmd::Split), false) => self.split_window(SplitAxis::Vertical, cx),
-            (Some(ExCmd::VSplit), false) => self.split_window(SplitAxis::Horizontal, cx),
-            (Some(ExCmd::Only), false) => self.delete_other_windows(cx),
-            (Some(ExCmd::New), false) => self.new_window_buffer(SplitAxis::Vertical, cx),
-            (Some(ExCmd::VNew), false) => self.new_window_buffer(SplitAxis::Horizontal, cx),
-            (Some(ExCmd::WinCmd), false) => self.run_wincmd(arg, cx),
-            (Some(ExCmd::Close), false) => self.delete_window(cx),
-            (Some(ExCmd::Registers), false) => self.show_registers(arg, cx),
-            (Some(ExCmd::Marks), false) => self.show_marks(arg, cx),
-            (Some(ExCmd::Jumps), false) => self.show_jumps(cx),
-            (Some(ExCmd::ClearJumps), false) => {
-                self.vim.jumps.clear();
-                self.vim.jump_idx = 0;
-            }
-            (Some(ExCmd::DelMarks), bang) => self.delete_marks(arg, bang, cx),
-            _ => self.echo(format!("Unknown ex command: {verb}"), cx),
-        }
     }
 }

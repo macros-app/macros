@@ -561,6 +561,193 @@ impl Editor {
     // --- Async (subprocess streaming, timers) -----------------------------
 }
 
+impl Editor {
+    // --- Overlays / text properties / folds (active buffer) ---------------
+
+    /// The buffer a decoration command (line icons/indents/scales/suffixes,
+    /// images, overlay faces/hides) should land on: the redirected inactive
+    /// [`Document`] while [`render_redirect`](field) is set — a quiet re-render
+    /// of a buffer shown in a *non-selected* pane, whose same-batch decoration
+    /// writes must follow it — otherwise the active buffer. EVERY decoration
+    /// command arm must resolve its stores through this, so a redirected batch
+    /// can never write into the wrong buffer.
+    pub(super) fn redirect_target(&mut self) -> &mut Document {
+        // A redirect whose buffer is no longer inactive falls back to the
+        // active buffer.
+        match self.redirect_index() {
+            Some(i) => &mut self.inactive[i],
+            None => &mut self.active,
+        }
+    }
+
+    /// Whether the cursor should currently be painted: always, unless blinking
+    /// is on and we're in the hidden half of the blink cycle.
+    pub fn cursor_blink_visible(&self) -> bool {
+        self.blink.visible
+    }
+
+    /// Mark cursor activity (a keystroke): show the cursor and restart the blink
+    /// cycle from "shown", so it never blinks off mid-typing. Bumping the token
+    /// kills any in-flight blink timer from the previous cycle.
+    pub(super) fn reset_blink(&mut self, cx: &mut Context<Self>) {
+        if !self.blink.visible {
+            self.blink.visible = true;
+            cx.notify();
+        }
+        self.blink.token = self.blink.token.wrapping_add(1);
+        self.schedule_blink(cx);
+    }
+
+    /// React to the OS window gaining/losing focus. While inactive the cursor
+    /// stops blinking and holds steady (shown); on reactivation it resumes.
+    pub(super) fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.blink.window_active == active {
+            return;
+        }
+        self.blink.window_active = active;
+        if active {
+            self.reset_blink(cx); // shown + restart the blink chain
+        } else {
+            // Kill the in-flight chain and leave the cursor steady.
+            self.blink.token = self.blink.token.wrapping_add(1);
+            if !self.blink.visible {
+                self.blink.visible = true;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Schedule the next blink toggle, if `cursor-blink` is enabled. Each tick
+    /// re-checks the setting and the token (so a disabled cursor or a fresh
+    /// keystroke stops the chain), toggles visibility, and reschedules itself.
+    pub(super) fn schedule_blink(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.global::<crate::settings::Settings>();
+        if !settings.cursor_blink() {
+            return;
+        }
+        let interval = Duration::from_millis(settings.cursor_blink_interval());
+        let token = self.blink.token;
+        let timer = cx.background_executor().timer(interval);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |editor, cx| {
+                if editor.blink.token != token {
+                    return; // superseded by a keystroke (newer chain owns blinking)
+                }
+                // Stop (leaving the cursor shown) when blinking is disabled or the
+                // window is inactive; the chain restarts on enable / reactivation.
+                if !cx.global::<crate::settings::Settings>().cursor_blink()
+                    || !editor.blink.window_active
+                {
+                    if !editor.blink.visible {
+                        editor.blink.visible = true;
+                        cx.notify();
+                    }
+                    return;
+                }
+                editor.blink.visible = !editor.blink.visible;
+                cx.notify();
+                editor.schedule_blink(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Call Steel fn `callback` after `ms` milliseconds (Emacs `run-with-timer`).
+    pub(super) fn run_with_timer(&mut self, ms: u64, callback: String, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(Duration::from_millis(ms));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |editor, _| {
+                // Publish the active buffer so a timer callback reading
+                // `(current-buffer)` sees the real focus, not a stale snapshot
+                // (mirrors `run_script`/`run_hook`). Agent-shell's coalesced
+                // write flush relies on this to avoid stealing focus.
+                editor.publish_point();
+                editor.script.dispatch_action(&callback, None)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn open_transient(
+        &mut self,
+        title: String,
+        columns: Vec<crate::script::TransientColumn>,
+        sticky: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.transient = Some(TransientState {
+            title,
+            columns,
+            sticky,
+        });
+        cx.notify();
+    }
+
+    /// Whether the open transient stays put after a row is selected.
+    pub(super) fn transient_is_sticky(&self) -> bool {
+        self.transient.as_ref().is_some_and(|t| t.sticky)
+    }
+
+    pub(super) fn transient_quit(&mut self, cx: &mut Context<Self>) {
+        if self.transient.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The command bound to `chord` in the open transient, if any (any column).
+    pub(super) fn transient_command(&self, chord: &str) -> Option<String> {
+        self.transient
+            .as_ref()?
+            .columns
+            .iter()
+            .flat_map(|c| c.rows.iter())
+            .find(|r| r.key == chord)
+            .map(|r| r.command.clone())
+    }
+
+    /// A mouse click on a transient row: close the popup and run its command,
+    /// mirroring the keyboard dispatch in `on_key_down`.
+    pub fn transient_click(&mut self, command: &str, cx: &mut Context<Self>) {
+        // A sticky popup stays open on selection (the command re-opens to refresh
+        // or calls `transient-quit`); a normal one closes (`take`) before its
+        // command runs. Either way, bail if there's nothing open.
+        if !self.transient_is_sticky() && self.transient.take().is_none() {
+            return;
+        }
+        cx.notify();
+        // Transient rows store a bare command name (e.g. `magit-do-commit`); wrap
+        // it in parens so it's *called*, matching the keyboard path.
+        self.run_script(&format!("({command})"), cx);
+    }
+
+    /// A render snapshot of the open transient popup.
+    pub fn transient_view(&self) -> Option<TransientView> {
+        self.transient.as_ref().map(|t| TransientView {
+            title: t.title.clone(),
+            columns: t
+                .columns
+                .iter()
+                .map(|c| TransientColumnView {
+                    title: c.title.clone(),
+                    rows: c
+                        .rows
+                        .iter()
+                        .map(|r| TransientRow {
+                            key: pretty_key(&r.key),
+                            label: r.label.clone(),
+                            command: r.command.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -568,7 +755,7 @@ mod tests {
     use super::{shift_fold_ranges, shift_line_map};
 
     #[test]
-    fn shift_line_map_tracks_inserted_and_deleted_lines() {
+    pub(super) fn shift_line_map_tracks_inserted_and_deleted_lines() {
         let base: HashMap<usize, usize> = [(0, 10), (3, 20), (5, 30)].into_iter().collect();
         // Insert 2 lines after line 3: keys <=3 stay, keys >3 shift by +2.
         let mut ins = base.clone();
@@ -594,7 +781,7 @@ mod tests {
     // These fixtures really are one-element vectors OF ranges (fold spans),
     // which the lint would reject as a probable typo for `(a..b).collect()`.
     #[allow(clippy::single_range_in_vec_init)]
-    fn shift_fold_ranges_tracks_edits_above_and_within_a_fold() {
+    pub(super) fn shift_fold_ranges_tracks_edits_above_and_within_a_fold() {
         use std::ops::Range;
         // A folded Org subtree hiding body lines 1..4 (heading on line 0).
         let base: Vec<Range<usize>> = vec![1..4];
@@ -638,7 +825,7 @@ mod editor_tests {
     use super::*;
 
     #[gpui::test]
-    fn gutter_dots_and_line_images_follow_line_edits(cx: &mut TestAppContext) {
+    pub(super) fn gutter_dots_and_line_images_follow_line_edits(cx: &mut TestAppContext) {
         test_context(cx);
         let editor = cx.new(Editor::new);
         editor.update(cx, |e, _| {

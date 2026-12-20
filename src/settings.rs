@@ -487,11 +487,142 @@ impl Settings {
         })
         .unwrap_or_else(|| self.str_of(base).to_string())
     }
+}
 
-    /// Editor font family. A single family name (not a fallback list); the
-    /// named font must be installed or GPUI falls back to its own default.
-    pub fn font_family(&self) -> &str {
-        self.str_of(const { spec("font-family") })
+macro_rules! option_getters {
+    ($($(#[$meta:meta])* $name:ident : $kind:ident ($key:literal);)*) => {
+        $(
+            option_getters!(@one $(#[$meta])* $name : $kind ($key));
+        )*
+    };
+    (@one $(#[$meta:meta])* $name:ident : bool ($key:literal)) => {
+        $(#[$meta])*
+        pub fn $name(&self) -> bool {
+            self.bool_of(const { spec($key) })
+        }
+    };
+    (@one $(#[$meta:meta])* $name:ident : f32 ($key:literal)) => {
+        $(#[$meta])*
+        pub fn $name(&self) -> f32 {
+            self.f32_of(const { spec($key) })
+        }
+    };
+    (@one $(#[$meta:meta])* $name:ident : usize ($key:literal)) => {
+        $(#[$meta])*
+        pub fn $name(&self) -> usize {
+            self.usize_of(const { spec($key) })
+        }
+    };
+    (@one $(#[$meta:meta])* $name:ident : str ($key:literal)) => {
+        $(#[$meta])*
+        pub fn $name(&self) -> &str {
+            self.str_of(const { spec($key) })
+        }
+    };
+    (@one $(#[$meta:meta])* $name:ident : bool_per_mode ($key:literal)) => {
+        $(#[$meta])*
+        pub fn $name(&self, mode: Option<&str>) -> bool {
+            const SPEC: &OptionSpec = spec($key);
+            self.bool_per_mode(SPEC, mode, spec_bool(SPEC))
+        }
+    };
+    (@one $(#[$meta:meta])* $name:ident : usize_per_mode ($key:literal)) => {
+        $(#[$meta])*
+        pub fn $name(&self, mode: Option<&str>) -> usize {
+            self.usize_per_mode(const { spec($key) }, mode)
+        }
+    };
+    (@one $(#[$meta:meta])* $name:ident : str_per_mode ($key:literal)) => {
+        $(#[$meta])*
+        pub fn $name(&self, mode: Option<&str>) -> String {
+            self.str_per_mode(const { spec($key) }, mode)
+        }
+    };
+}
+
+impl Settings {
+    option_getters! {
+        /// Editor font family.
+        font_family: str("font-family");
+        /// Editor font size in pixels.
+        font_size: f32("font-size");
+        /// Line height in pixels.
+        line_height: f32("line-height");
+        /// Spaces per indentation step.
+        tab_width: usize("tab-width");
+        /// Per-language indent step (`tab-width:<mode>`).
+        tab_width_for: usize_per_mode("tab-width");
+        /// Extra completion trigger characters for a language.
+        completion_trigger_chars: str_per_mode("completion-trigger-chars");
+        /// Trailing tokens that indent the next line one step deeper.
+        indent_after: str_per_mode("indent-after");
+        /// Trailing tokens that align the next line to the current line's column.
+        align_after: str_per_mode("align-after");
+        /// Emacs `electric-indent-mode`.
+        electric_indent: bool("electric-indent");
+        /// Chords that a focused terminal hands to the editor instead of the shell.
+        terminal_passthrough_keys: str("terminal-passthrough-keys");
+        /// Whether the completion popup appears automatically as you type.
+        completion_auto: bool("completion-auto");
+        /// Minimum prefix length before auto-completion triggers.
+        completion_auto_prefix: usize("completion-auto-prefix");
+        /// Maximum candidate rows shown in the completion popup.
+        completion_max_rows: usize("completion-max-rows");
+        /// Show the signature / type detail next to each completion candidate.
+        completion_show_detail: bool("completion-show-detail");
+        /// Show the kind tag (`fn`, `var`, …) for each completion candidate.
+        completion_show_kind: bool("completion-show-kind");
+        /// Whether `completion-at-point` consults Scheme CAPFs before LSP.
+        completion_capf: bool("completion-capf");
+        /// Height of the Helm panel as a fraction of the window.
+        helm_height: f32("helm-height");
+        /// Bar-cursor width in pixels.
+        cursor_width: f32("cursor-width");
+        /// Whether the cursor blinks.
+        cursor_blink: bool("cursor-blink");
+        /// Whether winner-mode records window layouts.
+        winner_mode: bool("winner-mode");
+        /// Per-major-mode line-number gutter toggle (`line-numbers[:<mode>]`).
+        line_numbers_for: bool_per_mode("line-numbers");
+        /// Per-major-mode current-line highlight (`hl-line[:<mode>]`).
+        hl_line_for: bool_per_mode("hl-line");
+        /// Per-major-mode cursor visibility (`cursor-visible[:<mode>]`).
+        cursor_visible_for: bool_per_mode("cursor-visible");
+        /// Show a scroll bar on the right edge of each pane.
+        scroll_bar: bool("scroll-bar");
+        /// Per-major-mode soft-wrap toggle (`word-wrap[:<mode>]`).
+        word_wrap_for: bool_per_mode("word-wrap");
+        /// Show colored LSP diagnostic dots in the line-number gutter.
+        diagnostics_gutter: bool("diagnostics-gutter");
+        /// Show working-tree-vs-HEAD change bars in the line-number gutter.
+        magit_gutter: bool("magit-gutter");
+        /// Width (px) of a git-gutter change bar.
+        magit_gutter_width: f32("magit-gutter-width");
+        /// Whether the git-gutter draws a wedge for deleted lines.
+        magit_gutter_deleted: bool("magit-gutter-deleted");
+        /// Pop open `*lsp-log*` when an external language server starts.
+        lsp_log_on_start: bool("lsp-log-on-start");
+        /// Whether Macros checks macros.dev for a newer release at launch.
+        auto_update: bool("auto-update");
+        /// Width (px) of the line dividing split windows.
+        divider_width: f32("divider-width");
+        /// Helm matching: fuzzy (nucleo) vs plain substring.
+        helm_fuzzy: bool("helm-fuzzy");
+        /// Emacs `global-auto-revert-mode`.
+        auto_revert: bool("auto-revert");
+        /// Emacs `make-backup-files`.
+        make_backup_files: bool("make-backup-files");
+        /// Emacs `create-lockfiles`.
+        create_lockfiles: bool("create-lockfiles");
+        /// Whether the local MCP server is enabled.
+        mcp_server: bool("mcp-server");
+        /// Whether the edit server (`macros --client`) is enabled.
+        server: bool("server");
+        /// Bevel edge widths (px) per side.
+        helm_bevel_top: f32("helm-bevel-top");
+        helm_bevel_right: f32("helm-bevel-right");
+        helm_bevel_bottom: f32("helm-bevel-bottom");
+        helm_bevel_left: f32("helm-bevel-left");
     }
 
     /// The editor font: [`Self::font_family`] plus [`symbol_fallbacks`]. Build
@@ -502,69 +633,9 @@ impl Settings {
         font
     }
 
-    /// Editor font size in pixels.
-    pub fn font_size(&self) -> f32 {
-        self.f32_of(const { spec("font-size") })
-    }
-
-    /// Line height in pixels.
-    pub fn line_height(&self) -> f32 {
-        self.f32_of(const { spec("line-height") })
-    }
-
-    /// Spaces per indentation step, used by auto-indent across all languages:
-    /// each tree-sitter structural level is `tab-width` columns, and a Lisp
-    /// special form indents its body `tab-width` past the opener. Set from Scheme
-    /// with `(set-option "tab-width" N)`; default 4.
-    pub fn tab_width(&self) -> usize {
-        self.usize_of(const { spec("tab-width") })
-    }
-
-    /// The indent step for a specific language: a `tab-width:<mode>` override, if
-    /// set, otherwise the global `tab-width`. Bundled `scheme/indent.scm` seeds
-    /// per-language conventions (OCaml/Ruby → 2, …); `(set-option "tab-width:ocaml"
-    /// N)` in `init.scm` (loaded last) overrides them.
-    pub fn tab_width_for(&self, mode: Option<&str>) -> usize {
-        self.usize_per_mode(const { spec("tab-width") }, mode)
-    }
-
-    /// Extra completion trigger characters for a language, *added to* whatever the
-    /// language server advertises. Defaults to `.` everywhere so member access
-    /// auto-opens completion even under a server that under-advertises (e.g.
-    /// ocamllsp, which doesn't list `.`). Override globally or per language with
-    /// `(set-option "completion-trigger-chars[:<lang>]" "…")` ("" disables).
-    pub fn completion_trigger_chars(&self, mode: Option<&str>) -> String {
-        self.str_per_mode(const { spec("completion-trigger-chars") }, mode)
-    }
-
-    /// Trailing-token indent rules for a language (a token-level layer on top of
-    /// the structural tree-sitter indent). `indent-after` lists tokens whose
-    /// presence at the END of a line opens the next line one step deeper (OCaml
-    /// `->`); `align-after` lists tokens that keep the next line at the current
-    /// line's column (OCaml `in` / `with`, which align rather than indent). Each is
-    /// a whitespace-separated token list, set per language, e.g.
-    /// `(set-option "indent-after:ocaml" "->")`.
-    pub fn indent_after(&self, mode: Option<&str>) -> String {
-        self.str_per_mode(const { spec("indent-after") }, mode)
-    }
-
-    pub fn align_after(&self, mode: Option<&str>) -> String {
-        self.str_per_mode(const { spec("align-after") }, mode)
-    }
-
-    /// Whether RET keeps the current indentation (and, in Lisp buffers, indents
-    /// to the enclosing form) and TAB reindents the current Lisp line. Emacs
-    /// `electric-indent-mode`. Set `electric-indent` to `#f` to disable.
-    pub fn electric_indent(&self) -> bool {
-        self.bool_of(const { spec("electric-indent") })
-    }
-
     /// Whether the bracket at (or just before) point and its match are
-    /// highlighted (Emacs `show-paren-mode`). A *per-major-mode* option: on
-    /// everywhere by default except prose/data buffers (`markdown`, `toml`, and
-    /// plain text in `fundamental`), where bracket matching is just noise. A
-    /// `show-paren` / `show-paren:<mode>` option overrides — e.g.
-    /// `(set-option "show-paren:markdown" #t)` to re-enable it there.
+    /// highlighted (Emacs `show-paren-mode`). Off by default for prose/data
+    /// buffers (`markdown`, `toml`, `fundamental`, `text`) unless overridden.
     pub fn show_paren_for(&self, mode: Option<&str>) -> bool {
         const SHOW_PAREN: &OptionSpec = spec("show-paren");
         let default = spec_bool(SHOW_PAREN)
@@ -575,15 +646,7 @@ impl Settings {
         self.bool_per_mode(SHOW_PAREN, mode, default)
     }
 
-    /// Chords (whitespace-separated, e.g. `"ctrl-] alt-o"`) that a focused
-    /// terminal hands to the editor instead of the shell — an escape hatch for
-    /// window/buffer keys beyond the built-in `C-x` prefix and the alt leader.
-    pub fn terminal_passthrough_keys(&self) -> &str {
-        self.str_of(const { spec("terminal-passthrough-keys") })
-    }
-
-    /// How completion candidates are presented: `"popup"` (corfu-style overlay,
-    /// the default) or `"minibuffer"`. Any other value is a popup.
+    /// How completion candidates are presented: `"popup"` (default) or `"minibuffer"`.
     pub fn completion_style(&self) -> CompletionStyle {
         match self.str_of(const { spec("completion-style") }) {
             "minibuffer" => CompletionStyle::Minibuffer,
@@ -591,49 +654,7 @@ impl Settings {
         }
     }
 
-    /// Whether the popup appears automatically as you type (corfu `corfu-auto`).
-    pub fn completion_auto(&self) -> bool {
-        self.bool_of(const { spec("completion-auto") })
-    }
-
-    /// Minimum prefix length before auto-completion triggers
-    /// (corfu `corfu-auto-prefix`): the first word character typed.
-    pub fn completion_auto_prefix(&self) -> usize {
-        self.usize_of(const { spec("completion-auto-prefix") })
-    }
-
-    /// Maximum candidate rows shown in the popup (corfu `corfu-count`). The
-    /// minimum of 1 is enforced when the option is set.
-    pub fn completion_max_rows(&self) -> usize {
-        self.usize_of(const { spec("completion-max-rows") })
-    }
-
-    /// Show the signature / type detail next to each candidate.
-    pub fn completion_show_detail(&self) -> bool {
-        self.bool_of(const { spec("completion-show-detail") })
-    }
-
-    /// Show the kind tag (`fn`, `var`, …) for each candidate.
-    pub fn completion_show_kind(&self) -> bool {
-        self.bool_of(const { spec("completion-show-kind") })
-    }
-
-    /// Whether `completion-at-point` consults the registered Scheme
-    /// completion-at-point-functions before falling back to the language server.
-    /// On by default; set `(set-option "completion-capf" #f)` for strictly
-    /// LSP-driven completion (skipping CAPFs and their engine round-trip).
-    pub fn completion_capf(&self) -> bool {
-        self.bool_of(const { spec("completion-capf") })
-    }
-
-    /// Height of the Helm panel as a fraction of the window (default 0.5). The
-    /// 0.1–0.95 range is enforced when the option is set.
-    pub fn helm_height(&self) -> f32 {
-        self.f32_of(const { spec("helm-height") })
-    }
-
-    /// Cursor shape: `"block"` (default, Zed-style), `"bar"`, or `"auto"`
-    /// (block, but a bar in evil insert mode). Any other value means auto.
+    /// Cursor shape: `"block"`, `"bar"`, or `"auto"`.
     pub fn cursor_style(&self) -> CursorStyle {
         match self.str_of(const { spec("cursor-style") }) {
             "block" => CursorStyle::Block,
@@ -642,149 +663,12 @@ impl Settings {
         }
     }
 
-    /// Bar-cursor width in pixels (default 2; minimum 1 enforced on set).
-    pub fn cursor_width(&self) -> f32 {
-        self.f32_of(const { spec("cursor-width") })
-    }
-
-    /// Whether the cursor blinks. On by default (Zed-style blinking block); set
-    /// `(set-option "cursor-blink" #f)` for a steady cursor (no idle redraw).
-    pub fn cursor_blink(&self) -> bool {
-        self.bool_of(const { spec("cursor-blink") })
-    }
-
-    /// Whether winner-mode records window layouts for `C-c left` / `C-c right`
-    /// (on by default; `(set-option "winner-mode" #f)` turns it off).
-    pub fn winner_mode(&self) -> bool {
-        self.bool_of(const { spec("winner-mode") })
-    }
-
-    /// Cursor blink half-period in milliseconds (time the cursor stays shown,
-    /// then hidden). Default 530, matching Emacs `blink-cursor-interval` (0.53s).
-    /// The 60ms minimum is enforced when the option is set.
+    /// Cursor blink half-period in milliseconds (default 530).
     pub fn cursor_blink_interval(&self) -> u64 {
         self.f32_of(const { spec("cursor-blink-interval") }) as u64
     }
 
-    /// Whether to show the line-number gutter for a buffer whose major mode is
-    /// `mode` (Emacs `display-line-numbers-mode`). It's a *per-major-mode*
-    /// option: a `line-numbers:<mode>` value overrides the global `line-numbers`
-    /// default, which is on for every mode unless a mode (e.g. dired-sidebar) turns
-    /// it off.
-    pub fn line_numbers_for(&self, mode: Option<&str>) -> bool {
-        const LINE_NUMBERS: &OptionSpec = spec("line-numbers");
-        self.bool_per_mode(LINE_NUMBERS, mode, spec_bool(LINE_NUMBERS))
-    }
-
-    /// Highlight the line the cursor is on (Emacs `hl-line-mode`). A *per-major-
-    /// mode* option: a `hl-line:<mode>` value overrides the global `hl-line`
-    /// default, which is off everywhere unless a mode (e.g. magit-status) turns
-    /// it on. Painted as a subtle full-width background band behind the text.
-    pub fn hl_line_for(&self, mode: Option<&str>) -> bool {
-        const HL_LINE: &OptionSpec = spec("hl-line");
-        self.bool_per_mode(HL_LINE, mode, spec_bool(HL_LINE))
-    }
-
-    /// Paint the cursor in a buffer whose major mode is `mode`. A *per-major-
-    /// mode* option: on everywhere unless a mode turns it off — the
-    /// dired-sidebar tree hides it and lets the `hl-line` band mark the row.
-    pub fn cursor_visible_for(&self, mode: Option<&str>) -> bool {
-        const CURSOR_VISIBLE: &OptionSpec = spec("cursor-visible");
-        self.bool_per_mode(CURSOR_VISIBLE, mode, spec_bool(CURSOR_VISIBLE))
-    }
-
-    /// Show a scroll bar on the right edge of each pane (Emacs `scroll-bar-mode`).
-    pub fn scroll_bar(&self) -> bool {
-        self.bool_of(const { spec("scroll-bar") })
-    }
-
-    /// Soft-wrap long lines at the window edge (Emacs `visual-line-mode` /
-    /// `word-wrap`). On by default. When off, long lines are not wrapped and the
-    /// buffer scrolls horizontally to reveal off-screen text. A *per-major-mode*
-    /// option: a `word-wrap:<mode>` value overrides the global `word-wrap`
-    /// default, so a mode (e.g. the dired-sidebar tree) can truncate long lines
-    /// while ordinary buffers keep wrapping.
-    pub fn word_wrap_for(&self, mode: Option<&str>) -> bool {
-        const WORD_WRAP: &OptionSpec = spec("word-wrap");
-        self.bool_per_mode(WORD_WRAP, mode, spec_bool(WORD_WRAP))
-    }
-
-    /// Show a colored dot in the line-number gutter on lines that carry an LSP
-    /// diagnostic (red for an error, orange for a warning, blue for info/hint) —
-    /// the worst severity on the line wins. On by default; set
-    /// `(set-option "diagnostics-gutter" #f)` to hide the dots. Only drawn when
-    /// the line-number gutter itself is shown.
-    pub fn diagnostics_gutter(&self) -> bool {
-        self.bool_of(const { spec("diagnostics-gutter") })
-    }
-
-    /// Show working-tree-vs-HEAD change bars in the line-number gutter (the
-    /// git-gutter / diff-hl feature): a bar for added/modified lines, a wedge
-    /// where lines were deleted. On by default; `(set-option "magit-gutter" #f)`
-    /// hides it (or toggle with `M-x magit-gutter-mode`). Like the diagnostic
-    /// dots, only drawn when the line-number gutter itself is shown.
-    pub fn magit_gutter(&self) -> bool {
-        self.bool_of(const { spec("magit-gutter") })
-    }
-
-    /// Width (px) of a git-gutter change bar. Default 2; `(set-option
-    /// "magit-gutter-width" N)`, clamped to 1–8.
-    pub fn magit_gutter_width(&self) -> f32 {
-        self.f32_of(const { spec("magit-gutter-width") })
-    }
-
-    /// Whether the git-gutter draws a wedge for deleted lines. On by default;
-    /// `(set-option "magit-gutter-deleted" #f)` shows only added/modified bars.
-    pub fn magit_gutter_deleted(&self) -> bool {
-        self.bool_of(const { spec("magit-gutter-deleted") })
-    }
-
-    /// Pop open `*lsp-log*` in a split when an external language server starts,
-    /// streaming its stderr (handy for diagnosing startup). Off by default — the
-    /// log is always captured; open it with `C-h l` (`M-x list-lsp-log`). Only
-    /// fires on an actual server spawn (once per language/session).
-    pub fn lsp_log_on_start(&self) -> bool {
-        self.bool_of(const { spec("lsp-log-on-start") })
-    }
-
-    /// Whether Macros checks macros.dev for a newer release at launch (once a
-    /// day) and, on macOS, stages it in the background so a "restart to update"
-    /// notice can offer a one-click relaunch. On by default; the Scheme
-    /// `(set-auto-update #f)` flips this off (no network check, no notice).
-    pub fn auto_update(&self) -> bool {
-        self.bool_of(const { spec("auto-update") })
-    }
-
-    /// Width (px) of the line dividing split windows. Also its drag-to-resize
-    /// hit area, so bump it if the divider is hard to grab with the mouse. The
-    /// 1px minimum is enforced when the option is set.
-    pub fn divider_width(&self) -> f32 {
-        self.f32_of(const { spec("divider-width") })
-    }
-
-    /// Helm matching: fuzzy (nucleo, fzf-style ranking) vs plain substring.
-    pub fn helm_fuzzy(&self) -> bool {
-        self.bool_of(const { spec("helm-fuzzy") })
-    }
-
-    /// Auto-revert (Emacs `global-auto-revert-mode`): when a file-visiting buffer
-    /// with no unsaved edits changes on disk, re-read it automatically. Off by
-    /// default — enabled with `(set-option "auto-revert" #t)`. Buffers with unsaved
-    /// changes are never clobbered (a warning is echoed instead). Independent of the
-    /// always-on dired-sidebar/dired directory refresh, which watches dirs, not buffers.
-    pub fn auto_revert(&self) -> bool {
-        self.bool_of(const { spec("auto-revert") })
-    }
-
-    /// Emacs `make-backup-files`: the first save of a file in a session copies
-    /// the file as it was into [`Self::backup_directory`]. On by default.
-    pub fn make_backup_files(&self) -> bool {
-        self.bool_of(const { spec("make-backup-files") })
-    }
-
-    /// Where backups go (Emacs `backup-directory-alist` with one entry): the
-    /// `backup-directory` option, `~` expanded, or `backups/` in the
-    /// persistence directory when it's empty.
+    /// Where backups go (`backup-directory` or `<persistence-dir>/backups`).
     pub fn backup_directory(&self) -> std::path::PathBuf {
         let dir = self.str_of(const { spec("backup-directory") });
         if dir.trim().is_empty() {
@@ -794,51 +678,15 @@ impl Settings {
         }
     }
 
-    /// Emacs `create-lockfiles`: hold a `.#name` lock while a buffer has
-    /// unsaved changes to `name`, and warn when another process holds one.
-    /// Off by default.
-    pub fn create_lockfiles(&self) -> bool {
-        self.bool_of(const { spec("create-lockfiles") })
-    }
-
-    /// The MCP server (src/mcp.rs) for debugging and package development: lets
-    /// an AI assistant eval Steel in the live editor. OFF by default — enable
-    /// with `(set-option "mcp-server" #t)` or `M-x mcp-server-start`.
-    pub fn mcp_server(&self) -> bool {
-        self.bool_of(const { spec("mcp-server") })
-    }
-
     /// Loopback port for the MCP server (default 7811).
     pub fn mcp_server_port(&self) -> u16 {
         const PORT: &OptionSpec = spec("mcp-server-port");
         u16::try_from(self.usize_of(PORT)).unwrap_or(spec_usize(PORT) as u16)
     }
 
-    /// A fixed bearer token for the MCP server; `None` (the default) means a
-    /// random one generated once and kept in the config dir's `mcp-token`.
+    /// A fixed bearer token for the MCP server; `None` generates a random one.
     pub fn mcp_server_token(&self) -> Option<&str> {
         Some(self.str_of(const { spec("mcp-server-token") }).trim()).filter(|t| !t.is_empty())
-    }
-
-    /// The edit server (src/server.rs) that `macros --client` hands files to.
-    /// ON by default: it only listens on a socket private to the user, and
-    /// without it every `macros --client` would start a second editor.
-    pub fn server(&self) -> bool {
-        self.bool_of(const { spec("server") })
-    }
-
-    /// Bevel edge widths (px) per side, default 1 (minimum 0 enforced on set).
-    pub fn helm_bevel_top(&self) -> f32 {
-        self.f32_of(const { spec("helm-bevel-top") })
-    }
-    pub fn helm_bevel_right(&self) -> f32 {
-        self.f32_of(const { spec("helm-bevel-right") })
-    }
-    pub fn helm_bevel_bottom(&self) -> f32 {
-        self.f32_of(const { spec("helm-bevel-bottom") })
-    }
-    pub fn helm_bevel_left(&self) -> f32 {
-        self.f32_of(const { spec("helm-bevel-left") })
     }
 }
 

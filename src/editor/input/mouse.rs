@@ -1,0 +1,496 @@
+//! Mouse down/move/up/scroll and selection handling for [`Editor`].
+
+use std::time::Duration;
+
+use gpui::{
+    Bounds, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
+    Window, px,
+};
+
+use super::super::*;
+
+impl Editor {
+    // --- Mouse ------------------------------------------------------------
+
+    pub(in crate::editor) fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A click inside the completion popup picks that candidate (rather than
+        // dismissing the popup and moving the cursor).
+        if let Some(hit) = self.completion_popup_hit
+            && hit.bounds.contains(&event.position)
+        {
+            let row = ((event.position.y - hit.bounds.origin.y) / hit.row_height) as usize;
+            if row < hit.rows {
+                self.completion_click(hit.start + row, cx);
+                return;
+            }
+        }
+        self.completion_popup = None;
+        self.completion_popup_hit = None;
+        // A click on a gutter fold chevron toggles that line's fold. Policy lives
+        // in Scheme: we just route the line to `fold-toggle-at-line`. Checked
+        // before cursor positioning so the click doesn't also move point.
+        if let Some(line) = self
+            .fold_hitboxes
+            .iter()
+            .find(|h| h.bounds.contains(&event.position))
+            .map(|h| h.line)
+        {
+            self.run_script(&format!("(fold-toggle-at-line {line})"), cx);
+            return;
+        }
+        // A click in a grid pane: cell / header / border / formula bar.
+        if self.grid_mouse_down(
+            event.position,
+            event.button,
+            event.click_count,
+            event.modifiers.shift,
+            cx,
+        ) {
+            return;
+        }
+        // A click in a hex pane: put point on that byte, start a selection.
+        if self.hex_mouse_down(event.position, event.button, event.modifiers.shift, cx) {
+            return;
+        }
+        // A click in a terminal pane starts a grid text selection (and focuses it).
+        if self.terminal_selection_begin(event.position, cx) {
+            return;
+        }
+        // A click in another pane focuses it (Emacs: mouse selects the window);
+        // for a normal buffer the cursor is positioned by a *subsequent* click.
+        // Special buffers (dired-sidebar/dired/…) act on the first click, so fall
+        // through to position the cursor and run their `mouse-1` binding below.
+        // A plain click drops any Visual selection back to Normal, as in Vim.
+        // Done before the pane-switch return below: the evil state is shared
+        // across panes, so leaving it Visual would make the next `d` act on
+        // whatever the newly focused pane has selected.
+        if !event.modifiers.shift
+            && matches!(
+                self.evil,
+                EvilState::Visual | EvilState::VisualLine | EvilState::VisualBlock
+            )
+        {
+            self.evil = EvilState::Normal;
+        }
+        if let Some(pane) = self.pane_at_position(event.position)
+            && pane != self.selected_pane
+        {
+            self.select_pane(pane, cx);
+            if self.active.special.is_none() {
+                return;
+            }
+        }
+        self.active.mark_active = false;
+        self.special_click = None;
+        self.special_select_drop();
+        // In a special (read-only) buffer, a plain left press positions the
+        // cursor on the clicked line and starts a drag selection, as in Emacs.
+        // When the mode binds `mouse-1` (dired-sidebar-visit, etc.), the
+        // binding runs on the release if the pointer stayed put (a click); a
+        // press that moves is a drag and selects text instead (see
+        // `SpecialClick`). The line is mapped from pane geometry rather than
+        // `self.lines`, so a click that *also* focuses the pane (cursor was in
+        // another buffer) still lands on the right line this frame instead of
+        // needing a second click.
+        if self.active.special.is_some() && !event.modifiers.shift {
+            // Normally map the click through the painted line layout (handles
+            // wrapped lines exactly). On the frame a click *also* focuses this
+            // pane, `self.lines` was just cleared and isn't repainted yet, so fall
+            // back to mapping straight from pane geometry.
+            let offset = if self.lines.is_empty() {
+                // `self.line_height` is the real height from the last paint;
+                // `window.line_height()` in an event handler is the unstyled
+                // default and would scale every row off (clicks land one line up).
+                self.line_start_for_click_y(event.position.y, self.line_height)
+            } else {
+                Some(self.offset_for_position(event.position))
+            };
+            if let Some(offset) = offset {
+                self.move_to(offset, cx);
+            }
+            match self
+                .keymap
+                .resolve(&self.active.modes, "mouse-1")
+                .map(str::to_string)
+            {
+                // The binding waits for the release; until then the press may
+                // still turn into a drag.
+                Some(expr) => {
+                    self.special_click = Some(SpecialClick {
+                        origin: event.position,
+                        expr,
+                    });
+                }
+                None => {
+                    if let Some(offset) = offset
+                        && event.click_count >= 2
+                    {
+                        self.select_by_click(offset, event.click_count >= 3, cx);
+                        return;
+                    }
+                }
+            }
+            self.is_selecting = true;
+            return;
+        }
+        let offset = self.offset_for_position(event.position);
+        if !event.modifiers.shift && event.click_count >= 2 {
+            // Double-click selects the word, triple-click the line. No drag
+            // after these: pointer jitter would otherwise shrink the selection.
+            self.select_by_click(offset, event.click_count >= 3, cx);
+            return;
+        }
+        self.is_selecting = true;
+        if event.modifiers.shift {
+            self.select_to(offset, cx);
+            self.evil_sync_mouse_selection();
+        } else {
+            // Helix: a click replaces ALL selections with one cursor.
+            if self.modal_helix && self.has_extra_cursors() {
+                self.mc_clear(cx);
+            }
+            self.move_to(offset, cx);
+            self.evil_clamp_cursor();
+        }
+    }
+
+    /// Double-click (`line` false) / triple-click (`line` true) selection. In
+    /// evil Normal this enters Visual / Visual Line like Vim; elsewhere it's a
+    /// plain (exclusive) selection of the word or the whole line + newline.
+    fn select_by_click(&mut self, offset: usize, line: bool, cx: &mut Context<Self>) {
+        // Not in a special buffer: see `evil_sync_mouse_selection`.
+        let evil_visual = !self.modal_helix
+            && matches!(self.evil, EvilState::Normal)
+            && self.active.special.is_none();
+        if self.modal_helix && self.has_extra_cursors() {
+            self.mc_clear(cx);
+        }
+        let buf = &self.active.buffer;
+        let range = if line {
+            let lr = buf.line_range_at(offset);
+            if evil_visual {
+                // Visual Line rounds out to whole lines itself.
+                lr.start..lr.start
+            } else if lr.end < buf.len() {
+                lr.start..buf.next_grapheme(lr.end)
+            } else {
+                lr
+            }
+        } else {
+            let wr = buf.word_range_at(offset);
+            if wr.is_empty() {
+                // Past the end of the line: nothing to select, just a click.
+                self.move_to(offset, cx);
+                return;
+            }
+            if evil_visual {
+                // Visual is inclusive of the char under the cursor: park the
+                // cursor ON the word's last char, not past it.
+                wr.start..buf.prev_grapheme(wr.end).max(wr.start)
+            } else {
+                wr
+            }
+        };
+        self.move_to(range.start, cx);
+        self.select_to(range.end, cx);
+        if evil_visual {
+            self.evil = if line {
+                EvilState::VisualLine
+            } else {
+                EvilState::Visual
+            };
+        }
+        // Visual needs the mark active; so do Helix verbs (`all_selections`).
+        if evil_visual || self.modal_helix || self.active.special.is_some() {
+            self.active.mark_active = true;
+        }
+        cx.notify();
+    }
+
+    /// Vim (`mouse=a`): a mouse-made selection in Normal state enters charwise
+    /// Visual, so `d`/`y`/`c`/… act on the highlighted text instead of starting
+    /// a Normal-state operator (`dd` would otherwise delete the cursor's line).
+    /// Helix keeps selections in Normal, so it's left alone there.
+    fn evil_sync_mouse_selection(&mut self) {
+        if !matches!(self.evil, EvilState::Normal) || self.active.selected_range.is_empty() {
+            return;
+        }
+        // Special buffers bypass the modal layers (their own keymap gets every
+        // key), so Visual would do nothing there and, being shared across
+        // panes, would follow the user into the next buffer. Keep a plain
+        // region the copy commands can read.
+        if self.active.special.is_some() {
+            self.active.mark_active = true;
+            return;
+        }
+        // Helix has no Visual state, but its verbs only see a selection whose
+        // mark is active (`all_selections`), so a drag must activate it.
+        if !self.modal_helix {
+            self.evil = EvilState::Visual;
+            self.dot_unrepeatable();
+        }
+        self.active.mark_active = true;
+    }
+
+    pub(in crate::editor) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Dragging a split divider: set the split's ratio from the pointer's
+        // position within the split's bounds (union of the panes under it).
+        if let Some(drag) = self.resizing.clone() {
+            let leaves = self
+                .layout
+                .node_at(&drag.path)
+                .map(WindowLayout::leaves)
+                .unwrap_or_default();
+            let rects: Vec<Bounds<Pixels>> = leaves
+                .iter()
+                .filter_map(|id| {
+                    self.pane_bounds
+                        .iter()
+                        .find(|(p, _)| p == id)
+                        .map(|(_, b)| *b)
+                })
+                .collect();
+            if let Some(area) = union_bounds(&rects) {
+                let pos = event.position;
+                let ratio = if drag.axis == SplitAxis::Vertical {
+                    (f32::from(pos.y) - f32::from(area.top()))
+                        / f32::from(area.size.height).max(1.0)
+                } else {
+                    (f32::from(pos.x) - f32::from(area.left()))
+                        / f32::from(area.size.width).max(1.0)
+                };
+                if self.layout.set_ratio_at(&drag.path, ratio) {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.terminal_drag.is_some() {
+            self.terminal_selection_drag(event.position, cx);
+            return;
+        }
+        if self.grid_mouse_move(event.position, cx) || self.hex_mouse_move(event.position, cx) {
+            return;
+        }
+        if self.is_selecting {
+            // A special-buffer press stays a click until the pointer leaves
+            // the slop; only then does it start selecting.
+            if let Some(click) = &self.special_click {
+                if !past_click_slop(click.origin, event.position) {
+                    return;
+                }
+                self.special_click = None;
+            }
+            let offset = self.offset_for_position(event.position);
+            self.select_to(offset, cx);
+            self.evil_sync_mouse_selection();
+            // If the pointer is near/past the top or bottom edge, keep scrolling
+            // (and extending the selection) until it comes back inside or the
+            // drag ends — driven by a self-rescheduling timer so it continues
+            // even while the pointer is held still.
+            self.autoscroll.pos = event.position;
+            self.autoscroll.dy = self.drag_autoscroll_velocity(event.position);
+            if self.autoscroll.dy != 0.0 && !self.autoscroll.active {
+                self.autoscroll.active = true;
+                self.schedule_drag_autoscroll(cx);
+            }
+            return;
+        }
+        // Hover: echo the diagnostic under the pointer (only over the selected
+        // pane, so an adjacent pane's text doesn't show the wrong message).
+        let over_selected = self
+            .pane_at_position(event.position)
+            .is_none_or(|p| p == self.selected_pane);
+        let message = if over_selected {
+            let offset = self.offset_for_position(event.position);
+            self.diagnostic_at_offset(offset)
+        } else {
+            None
+        };
+        match message {
+            Some(m) => {
+                // Only re-render when the hovered message actually changes.
+                let changed = self
+                    .hover_message
+                    .as_ref()
+                    .is_none_or(|s| s.as_ref() != m.as_str());
+                if changed {
+                    self.status = m.clone().into();
+                    self.hover_message = Some(m.into());
+                    cx.notify();
+                }
+            }
+            None => {
+                if let Some(prev) = self.hover_message.take() {
+                    if self.status == prev {
+                        self.status = SharedString::default();
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(in crate::editor) fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.grid_mouse_up(cx);
+        self.hex_mouse_up();
+        self.is_selecting = false;
+        // A special-buffer press that never became a drag is a click: run its
+        // `mouse-1` binding now. Selecting has already stopped, so a binding
+        // that switches panes cannot drag a selection along with it.
+        if let Some(click) = self.special_click.take()
+            && !past_click_slop(click.origin, event.position)
+        {
+            self.dispatch_recorded(&click.expr, cx);
+        }
+        // The autoscroll timer chain checks `is_selecting` and stops itself.
+        self.autoscroll.dy = 0.0;
+        self.resizing = None;
+        // End any terminal drag; the selection stays so it can be copied.
+        self.terminal_drag = None;
+    }
+
+    /// Per-tick vertical autoscroll velocity (signed pixels) for a drag-select,
+    /// given the pointer position. Zero when the pointer is comfortably inside
+    /// the text area; otherwise it ramps up the further past the edge the
+    /// pointer is, so flicking well below the view scrolls faster than hugging
+    /// the edge. Negative scrolls up, positive scrolls down.
+    pub(in crate::editor) fn drag_autoscroll_velocity(&self, pos: Point<Pixels>) -> f32 {
+        let Some(bounds) = self.last_bounds else {
+            return 0.0;
+        };
+        let lh = f32::from(self.line_height).max(1.0);
+        // Start scrolling once the pointer is within a line of the edge (so you
+        // don't have to push fully past the window), ramping over ~4 lines.
+        let margin = lh;
+        let ramp = lh * 4.0;
+        let min_speed = lh * 0.4;
+        let max_speed = lh * 2.5;
+        let speed = |over: f32| (min_speed + (over / ramp) * max_speed).min(max_speed);
+        let y = f32::from(pos.y);
+        let top = f32::from(bounds.top());
+        let bottom = f32::from(bounds.bottom());
+        if y > bottom - margin {
+            speed(y - (bottom - margin))
+        } else if y < top + margin {
+            -speed((top + margin) - y)
+        } else {
+            0.0
+        }
+    }
+
+    /// Schedule the next drag-autoscroll tick. Each tick re-checks that a drag
+    /// is still active and the pointer is still off the edge; otherwise it stops
+    /// the chain. Mirrors [`schedule_blink`]'s self-rescheduling timer.
+    pub(in crate::editor) fn schedule_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(Duration::from_millis(16));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |editor, cx| {
+                if !editor.is_selecting || editor.autoscroll.dy == 0.0 {
+                    editor.autoscroll.active = false;
+                    return;
+                }
+                if editor.apply_drag_autoscroll(cx) {
+                    editor.schedule_drag_autoscroll(cx);
+                } else {
+                    // Hit the top/bottom of the buffer — nothing left to reveal.
+                    editor.autoscroll.active = false;
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Apply one autoscroll step: scroll by the current velocity, then re-extend
+    /// the selection to the (now newly revealed) line under the last pointer
+    /// position. Returns `false` when the view can't scroll any further in that
+    /// direction, so the caller can stop the timer chain.
+    pub(in crate::editor) fn apply_drag_autoscroll(&mut self, cx: &mut Context<Self>) -> bool {
+        let vh = f32::from(self.viewport_height);
+        let max = self.max_scroll_offset(vh);
+        let cur = f32::from(self.active.scroll_offset);
+        let next = (cur + self.autoscroll.dy).clamp(0.0, max);
+        if (next - cur).abs() < 0.01 {
+            return false;
+        }
+        self.active.scroll_offset = px(next);
+        // The pointer sits past the edge, so this hit-tests to the first/last
+        // visible line; after the scroll + repaint that line has moved, so the
+        // selection grows by roughly the scrolled distance each tick.
+        let offset = self.offset_for_position(self.autoscroll.pos);
+        self.select_to(offset, cx);
+        cx.notify();
+        true
+    }
+
+    pub(in crate::editor) fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_height = window.line_height();
+        let pixel_delta = event.delta.pixel_delta(line_height);
+        // Over a grid pane, the wheel scrolls the grid (Cmd/Ctrl zooms).
+        if self.grid_scroll(
+            event.position,
+            f32::from(pixel_delta.x),
+            f32::from(pixel_delta.y),
+            event.modifiers.platform || event.modifiers.control,
+            event.modifiers.shift,
+            cx,
+        ) {
+            return;
+        }
+        // Over a hex pane, the wheel scrolls its rows.
+        if self.hex_scroll(event.position, f32::from(pixel_delta.y), cx) {
+            return;
+        }
+        // Over a terminal pane, the wheel scrolls the terminal's scrollback.
+        if let Some(pane) = self.pane_at_position(event.position)
+            && let Some(tid) = self.pane_terminal_id(pane)
+        {
+            let lines = (f32::from(pixel_delta.y) / f32::from(line_height)).round() as i32;
+            if lines != 0 {
+                self.terminal_scroll(tid, lines, cx);
+            }
+            return;
+        }
+        // `window.line_height()` above is only for the wheel's line→pixel delta
+        // conversion; the scroll CLAMP uses the shared display-row helper (real
+        // painted line height, folds collapsed) so the wheel can't over-scroll
+        // into blank space below a folded buffer.
+        let vh = f32::from(self.viewport_height);
+        let max = self.max_scroll_offset(vh);
+        // A downward wheel delta is negative, which scrolls content up.
+        let scroll =
+            (f32::from(self.active.scroll_offset) - f32::from(pixel_delta.y)).clamp(0.0, max);
+        self.active.scroll_offset = px(scroll);
+        // Horizontal scrolling only when word-wrap is off (otherwise lines never
+        // extend past the right edge). The clamp upper bound is generous — the
+        // true line width isn't known here — and h-scroll is re-clamped to the
+        // widest visible line during paint.
+        if !self.word_wrap {
+            let h = (f32::from(self.h_scroll_offset) - f32::from(pixel_delta.x)).max(0.0);
+            self.h_scroll_offset = px(h);
+        }
+        cx.notify();
+    }
+}

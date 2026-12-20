@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use ropey::Rope;
 
 use super::*;
+use crate::git::diff_line_marks;
+use crate::script::convert::fuzzy_rank;
 
 #[test]
 fn diff_line_marks_classifies_add_modify_delete() {
@@ -276,7 +278,7 @@ fn websocket_handshake_over_sock_roundtrips() {
         }
     });
     let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let sock = crate::script::Sock::Plain(tcp);
+    let sock = crate::net::Sock::Plain(tcp);
     let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}/"), sock).unwrap();
     ws.send(Message::Text("hi".into())).unwrap();
     let reply = ws.read().unwrap();
@@ -2942,7 +2944,7 @@ mod audit_fixes {
     fn resolv_conf_lists_every_parseable_nameserver() {
         let conf = "# c\nnameserver 2001:4860:4860::8888\nnameserver fe80::1%en0\n\
                     nameserver 1.1.1.1 # trailing\nsearch lan\n";
-        let ns = parse_resolv_conf_nameservers(conf);
+        let ns = crate::net::parse_resolv_conf_nameservers(conf);
         assert_eq!(
             ns,
             vec![

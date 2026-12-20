@@ -21,36 +21,16 @@
 
 "use strict";
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveAppVersion } from "./read-cargo-version.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webDir = resolve(__dirname, "..");
 const repoRoot = resolve(webDir, "..");
 
-function readCargoVersion() {
-  try {
-    const text = readFileSync(resolve(repoRoot, "Cargo.toml"), "utf8");
-    let inPackage = false;
-    for (const raw of text.split("\n")) {
-      const line = raw.trim();
-      if (line.startsWith("[")) {
-        inPackage = line === "[package]";
-        continue;
-      }
-      if (inPackage) {
-        const m = line.match(/^version\s*=\s*"([^"]+)"/);
-        if (m) return m[1];
-      }
-    }
-  } catch {
-    // Cargo.toml unreadable outside the monorepo — fall through.
-  }
-  return undefined;
-}
-
-const version = process.env.APP_VERSION || readCargoVersion() || "0.1.0";
+const version = resolveAppVersion(repoRoot);
 
 const base = (process.env.DOWNLOAD_BASE || "https://downloads.macros.dev").replace(/\/+$/, "");
 

@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn types_render_scheme_side() {
-        let e = entry::<(String, isize, crate::script::Callback), Vec<String>>("f");
+        let e = entry::<(String, isize, crate::script::convert::Callback), Vec<String>>("f");
         assert_eq!(e.args, ["string", "int", "callback"]);
         assert_eq!(e.ret, "list<string>");
         assert_eq!(rust_signature(&e), "(f string int callback) → list<string>");
@@ -582,7 +582,7 @@ mod tests {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || name == "mod.rs" {
+            if !name.ends_with(".rs") || name == "mod.rs" || name.ends_with("_tests.rs") {
                 continue;
             }
             let path = format!("script/prims/{name}");

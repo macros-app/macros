@@ -15,13 +15,14 @@ use gpui::{
     App, Bounds, ContentMask, CursorStyle, Element, ElementId, ElementInputHandler, Entity, Font,
     FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
     PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, point,
-    prelude::*, px, relative, size,
+    prelude::*, px, relative,
 };
 
 use crate::theme::{rgb, rgba};
 
 use super::Editor;
 use super::grid::{BAR_HEIGHT, GridDoc, GridDrag, GridGeom, NAME_BOX_WIDTH, SHEET};
+use super::surface_element::{char_advance, push_border, rect, run};
 use crate::formula::refs::Axis;
 use crate::grid::cellfmt::{self, CellFmt};
 use crate::grid::scrollbar::{self, ScrollBar};
@@ -186,18 +187,6 @@ fn palette_fill(theme: &Theme, i: u8) -> Hsla {
             alpha: 0.4,
             ..palette_color(theme, i)
         })
-}
-
-fn run(len: usize, font: &Font, color: Hsla) -> TextRun {
-    TextRun {
-        len,
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-        letter_spacing: None,
-    }
 }
 
 /// The first `max_chars` chars of `s`'s first line, with a `↵` marking any
@@ -478,14 +467,6 @@ impl GridElement {
             }
         });
     }
-}
-
-/// One `0`'s advance in `font` at `size`: the grid's character width.
-fn char_advance(window: &mut Window, font: &Font, size: Pixels) -> f32 {
-    let zero = window
-        .text_system()
-        .shape_line("0".into(), size, &[run(1, font, Hsla::default())]);
-    f32::from(zero.x_for_index(1)).max(1.0)
 }
 
 /// The pitch (100% px) of a wrapped cell's lines for editor font size
@@ -1707,10 +1688,6 @@ fn shown_newline_offset(text: &str, i: usize) -> usize {
     i + 2 * text[..i].matches('\n').count()
 }
 
-fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
-    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
-}
-
 /// `text` (a number as shown) rounded to fewer decimal places so it fits in
 /// `width` characters, or `None` when even its whole part doesn't fit (or it
 /// isn't a plain decimal number).
@@ -1776,14 +1753,6 @@ fn coloured_runs(text: &str, spans: &[RefSpan], font: &Font, default: Hsla) -> V
         runs.push(run(text.len() - at, font, default));
     }
     runs
-}
-
-/// Four quads forming a rectangle outline `t` px thick.
-fn push_border(out: &mut Vec<PaintQuad>, x: f32, y: f32, w: f32, h: f32, t: f32, color: Hsla) {
-    out.push(PaintQuad::new(rect(x, y, w, t)).background(color));
-    out.push(PaintQuad::new(rect(x, y + h - t, w, t)).background(color));
-    out.push(PaintQuad::new(rect(x, y, t, h)).background(color));
-    out.push(PaintQuad::new(rect(x + w - t, y, t, h)).background(color));
 }
 
 fn paint_text(t: Text, window: &mut Window, cx: &mut App) {

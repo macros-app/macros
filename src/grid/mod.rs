@@ -26,7 +26,9 @@
 //! reproduces it exactly and saving an edited one changes only edited records.
 
 pub mod cell;
+pub mod cell_edit;
 pub mod cellfmt;
+pub mod clipboard;
 pub mod cmd;
 pub mod dedup;
 pub mod dialect;
@@ -42,6 +44,7 @@ pub mod scrollbar;
 pub mod series;
 pub mod sheet;
 pub mod sidecar;
+pub mod sort;
 pub mod style;
 #[cfg(test)]
 mod testgen;

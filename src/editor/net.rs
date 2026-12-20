@@ -277,7 +277,7 @@ impl Editor {
         std::thread::spawn(move || {
             let emit = |chunk: String| tx.unbounded_send(ProcMsg::Line(chunk)).is_ok();
             if let Err(e) = crate::net::socket_run(&host, port, tls, &cmd_rx, emit) {
-                crate::script::set_last_error(e);
+                crate::net::set_last_error(e);
             }
             let _ = tx.unbounded_send(ProcMsg::Exit);
         });
@@ -357,7 +357,7 @@ impl Editor {
         std::thread::spawn(move || {
             let emit = |text: String| tx.unbounded_send(ProcMsg::Line(text)).is_ok();
             if let Err(e) = crate::net::ws_run(&url, &cmd_rx, emit) {
-                crate::script::set_last_error(e);
+                crate::net::set_last_error(e);
             }
             let _ = tx.unbounded_send(ProcMsg::Exit);
         });

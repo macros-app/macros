@@ -77,48 +77,6 @@ impl Editor {
         self.ensure_cursor_visible();
         cx.notify();
     }
-
-    /// `reindent-region` (Emacs `indent-region`, `C-M-\`): reindent every line
-    /// of the region — the whole buffer with no region — from the language's
-    /// structure, as one undo unit. Unlike `indent-region` (the vim `>` shift),
-    /// this sets each line to its computed depth. Refused for buffers with no
-    /// structural indenter, where it could only flatten the text.
-    pub(super) fn reindent_region(&mut self, cx: &mut Context<Self>) {
-        let structural = self
-            .active_language()
-            .as_deref()
-            .is_some_and(is_lisp_language)
-            || self
-                .active
-                .highlighter
-                .as_ref()
-                .is_some_and(|h| h.has_indent_query());
-        if !structural {
-            self.status = "No indentation rules for this buffer".into();
-            cx.notify();
-            return;
-        }
-        let (first, last) = match self.region() {
-            Some(r) => (
-                self.active.buffer.line_index_at_byte(r.start),
-                self.active
-                    .buffer
-                    .line_index_at_byte(r.end.saturating_sub(1).max(r.start)),
-            ),
-            None => (0, self.active.buffer.line_count().saturating_sub(1)),
-        };
-        // Keep point on its line, the same distance past the first non-blank.
-        let p = self.point();
-        let row = self.active.buffer.line_index_at_byte(p);
-        let fnb = self.first_non_blank(self.active.buffer.line_range(row).start);
-        let past = p.saturating_sub(fnb);
-        self.reindent_lines(first, last, cx);
-        let lr = self.active.buffer.line_range(row);
-        let fnb = self.first_non_blank(lr.start);
-        self.collapse_to((fnb + past).min(lr.end));
-        self.ensure_cursor_visible();
-        cx.notify();
-    }
 }
 
 /// Where `p` (a byte in `old`) lands in `new`, when the two differ only in

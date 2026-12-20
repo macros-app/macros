@@ -1,7 +1,6 @@
-import fs from "node:fs";
 import path from "node:path";
-import matter from "gray-matter";
 import { marked } from "marked";
+import { readMarkdown } from "./markdown";
 
 /* ── Navigation structure ──────────────────────────────────────────────────
    One entry per markdown file in content/docs/. The slug is the filename
@@ -151,11 +150,9 @@ function plainText(md: string): string {
 }
 
 export function getDoc(slug: string): Doc | null {
-  const file = path.join(DOCS_DIR, `${slug}.md`);
-  if (!fs.existsSync(file)) return null;
-
-  const raw = fs.readFileSync(file, "utf8");
-  const { data, content } = matter(raw);
+  const md = readMarkdown(DOCS_DIR, slug);
+  if (!md) return null;
+  const { data, content } = md;
   const nav = navItem(slug);
 
   // Build the TOC (h2 + h3) and the matching heading id sequence.

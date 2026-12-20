@@ -1,6 +1,12 @@
 //! Embedded SQLite (bundled, with FTS5).
 
 use super::*;
+use crate::net::{Handles, last_error, or_report, set_last_error};
+
+/// Open SQLite connections, keyed by the id `sqlite-open` hands to Scheme.
+/// `Connection` is `Send` (engine-thread only), so a Mutex keeps the static
+/// sound. Shares the socket id source so every handle id is globally unique.
+static SQLITE: Handles<rusqlite::Connection> = Handles::new();
 
 pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     reg.section(Section::Sqlite);

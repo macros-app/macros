@@ -2,6 +2,7 @@
 //! on the engine thread.
 
 use super::*;
+use crate::git::*;
 
 pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     reg.section(Section::Git);

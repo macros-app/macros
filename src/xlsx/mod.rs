@@ -25,6 +25,7 @@ pub mod crc32;
 pub mod deflate;
 pub mod inflate;
 pub mod read;
+mod styles;
 pub mod write;
 pub mod xml;
 pub mod zip;

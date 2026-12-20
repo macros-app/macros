@@ -2,35 +2,27 @@
 //!   * [`commands`] — the [`EditorCommand`] queue vocabulary and its payloads.
 //!   * [`state`] — shared editor state published to the engine thread
 //!     (snapshots, markers, options).
-//!   * [`gix`] — pure git backends (log/diff/status/…) with no Steel coupling.
 //!   * [`engine`] — the [`ScriptEngine`] handle and its dedicated thread.
 //!   * [`registry`] — `build_engine`, the [`Registrar`] and its helpers.
 //!   * [`prims`] — the registered Scheme primitives, one module per category.
-//!   * [`search`] — ripgrep-library file walking for the search primitives.
 //!   * [`convert`] — SteelVal parsing/formatting helpers.
-//!   * [`session`] — session-persistence primitives (savehist / desktop).
-//!   * [`sockets`] — socket / SQLite / DNS backends and their handle tables.
 //!   * [`api`] — the package-API reference (categories, types, docs).
 
 mod api;
 mod commands;
 mod convert;
 mod engine;
-mod gix;
 mod prims;
 mod registry;
-mod sockets;
 mod state;
 
 pub(crate) use api::{ApiEntry, Section, render as render_api};
 pub use commands::*;
-pub(crate) use convert::*;
+pub(crate) use convert::{format_value, steel_error_string, steel_quote};
 pub use engine::*;
-pub(crate) use gix::*;
 #[cfg(test)]
 use prims::re_search_forward_in;
-pub(crate) use registry::*;
-pub(crate) use sockets::*;
+pub(crate) use registry::{Registrar, snap_byte};
 pub use state::*;
 
 #[cfg(test)]
