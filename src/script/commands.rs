@@ -1247,6 +1247,57 @@ pub enum EditorCommand {
     RestoreFileBuffers(Vec<(String, usize)>),
     /// Rebuild the window split tree (see [`LayoutSpec`]).
     SetWindowLayout(LayoutSpec),
+    // --- Buffer Multiplexer (scheme/mux.scm) ------------------------------
+    /// Start hosting this Macros session over `"local-https"` or `"tailscale"`.
+    MuxHostStart {
+        transport: String,
+    },
+    /// Stop hosting this Macros session and notify connected clients.
+    MuxHostStop,
+    /// Generate a 5-minute single-use pairing code + crisp inline PNG QR code.
+    MuxHostCreatePairing,
+    /// Revoke any active pairing code and delete its temporary QR PNG.
+    MuxHostRevokePairing,
+    /// Kick a connected client by numeric client id.
+    MuxHostKickClient(u64),
+    /// Update the active host auth policy (`"owner-only"`, `"tailnet-allowlist"`, `"token"`).
+    MuxHostSetAuthPolicy(String),
+    /// Update the Tailnet allowlist CSV (`"alice@ex.com,bob@ex.com:ro"`).
+    MuxHostSetAllowlist(String),
+    /// Explicitly share or hide a buffer by name (`shared = true/false`).
+    MuxHostSetBufferShared {
+        name: String,
+        shared: bool,
+    },
+    /// Connect to a remote Macros mux host.
+    MuxConnect {
+        alias: String,
+        url: String,
+        token: Option<String>,
+        fingerprint: Option<String>,
+        save: bool,
+    },
+    /// Pair with a remote Macros host using a `macros+pair://...` URI.
+    MuxPair {
+        pair_uri: String,
+        alias: Option<String>,
+    },
+    /// Disconnect from a connected remote host by alias.
+    MuxDisconnect(String),
+    /// Remove a saved host from `hosts.json`.
+    MuxRemoveSavedHost(String),
+    /// Open (or switch to) a remote buffer `host:name`.
+    MuxOpenRemoteBuffer {
+        alias: String,
+        remote_name: String,
+    },
+    /// Reply to a remote Special-buffer prompt (`PromptRequest`).
+    MuxPromptAnswer(Option<String>),
+    /// Update one field of persisted `mux/config.json`.
+    MuxSetConfigField {
+        key: String,
+        value: String,
+    },
 }
 
 impl EditorCommand {
@@ -1263,6 +1314,7 @@ impl EditorCommand {
                 | SwitchBuffer
                 | SwitchToBufferNamed(_)
                 | KillBufferNamed(_)
+                | MuxOpenRemoteBuffer { .. }
                 | NextBuffer
                 | PreviousBuffer
                 | SelectWindow(_)

@@ -23,11 +23,41 @@
 ;; buffers from the list, like Emacs `helm-buffers-list`. Special buffers (names
 ;; like *scratch*) carry a dimmed "special" annotation — a marginalia-style hint.
 (define (helm-buffer-candidate b)
-  (if (starts-with? b "*") (list b "special") b))
+  (let ((host (mux-remote-buffer-host b)))
+    (cond ((not (equal? host "")) (list b (string-append "remote:" host)))
+          ((starts-with? b "*")   (list b "special"))
+          (else b))))
+
+;; Open a `host:name` remote buffer candidate from `helm-buffers`.
+(define (helm-open-remote-buffer sel)
+  (let ((parts (split-many sel ":")))
+    (if (>= (length parts) 2)
+        (let* ((alias (car parts))
+               (remote-name (string-join (cdr parts) ":")))
+          (mux-open-remote-buffer alias remote-name))
+        (switch-to-buffer sel))))
+
+;; Build one Helm source per connected remote host, with `host:name` candidates
+;; and dimmed kind marginalia (`text`, `special`, `term`, `grid`, `hex`).
+(define (helm-remote-buffer-sources)
+  (let ((hosts (mux-connected-hosts))
+        (all-remote (mux-remote-buffers)))
+    (map (lambda (h)
+           (let* ((alias (nth h 0))
+                  (cands (map (lambda (rb)
+                                (list (nth rb 1) (nth rb 3)))
+                              (filter (lambda (rb) (equal? (nth rb 0) alias))
+                                      all-remote))))
+             (list (string-append "Remote: " alias)
+                   cands
+                   (list (list "Open remote buffer" 'helm-open-remote-buffer)))))
+         hosts)))
+
 (define (helm-buffers)
-  (helm (list (list "Buffers" (map helm-buffer-candidate (buffer-names))
+  (helm (cons (list "Buffers" (map helm-buffer-candidate (buffer-names))
                     (list (list "Switch to buffer" 'switch-to-buffer)
-                          (list "Kill buffer"      'kill-buffer-named))))))
+                          (list "Kill buffer"      'kill-buffer-named)))
+              (helm-remote-buffer-sources))))
 
 ;; Familiar aliases (Emacs names) for the same picker.
 (define (helm-buffers-list) (helm-buffers))

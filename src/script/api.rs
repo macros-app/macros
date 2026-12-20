@@ -122,6 +122,7 @@ sections! {
     Terminal = "terminal", "Embedded terminals";
     Session = "session", "Session persistence (savehist / desktop)";
     Secrets = "secrets", "The unlocked authinfo.gpg secrets store";
+    Mux = "mux", "HTTPS buffer multiplexer (host, pairing QR, remote hosts/buffers)";
 }
 
 const TYPES_LEGEND: &str = "Types: string, int, number, bool, any (any Steel value), \

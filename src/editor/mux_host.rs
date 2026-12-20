@@ -109,7 +109,7 @@ impl Default for BufferSyncState {
 /// Shared host-side state accessed by both foreground editor hooks and blob reads.
 pub(crate) struct HostSyncStore {
     session_id: String,
-    host_name: String,
+    pub(super) host_name: String,
     cwd: String,
     exclude_patterns: Vec<String>,
     /// Buffers explicitly shared by the user via `mux-share-buffer`, overriding
@@ -396,6 +396,8 @@ impl Editor {
             active_qr_path: None,
             _drain: drain,
         });
+        self.publish_mux_ui_snapshot();
+        self.refresh_mux_dashboard(cx);
         cx.notify();
     }
 
@@ -403,12 +405,13 @@ impl Editor {
     pub(crate) fn stop_mux_host(&mut self, reason: &str, cx: &mut Context<Self>) {
         if let Some(host) = self.mux_host.take() {
             host.server.stop(reason);
+            self.publish_mux_ui_snapshot();
+            self.refresh_mux_dashboard(cx);
             cx.notify();
         }
     }
 
     /// Explicitly share (`share = true`) or hide (`share = false`) a buffer by ID.
-    #[allow(dead_code)]
     pub(crate) fn mux_host_set_buffer_shared(
         &mut self,
         buf_id: BufferId,
@@ -436,14 +439,16 @@ impl Editor {
         } else {
             hub.broadcast_all(ServerMsg::BufferRemoved { buf_id });
         }
+        self.publish_mux_ui_snapshot();
+        self.refresh_mux_dashboard(cx);
         cx.notify();
     }
 
     /// Generate a fresh 5-min pairing code + crisp inline PNG QR file in cache.
-    #[allow(dead_code)]
     pub(crate) fn mux_host_create_pairing(
         &mut self,
         level: AccessLevel,
+        cx: &mut Context<Self>,
     ) -> Result<(ActivePairing, PathBuf), String> {
         let host = self
             .mux_host
@@ -457,23 +462,26 @@ impl Editor {
         {
             let _ = std::fs::remove_file(old);
         }
+        self.publish_mux_ui_snapshot();
+        self.refresh_mux_dashboard(cx);
         Ok((pairing, qr_path))
     }
 
     /// Revoke the active pairing code and remove its temporary QR PNG.
-    #[allow(dead_code)]
-    pub(crate) fn mux_host_revoke_pairing(&mut self) {
+    pub(crate) fn mux_host_revoke_pairing(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.mux_host.as_mut() {
             host.server.pairing().revoke();
             if let Some(p) = host.active_qr_path.take() {
                 let _ = std::fs::remove_file(p);
             }
+            self.publish_mux_ui_snapshot();
+            self.refresh_mux_dashboard(cx);
         }
     }
 
     // ── Document lookup by stable BufferId (active OR inactive) ─────────────
 
-    fn doc_by_id(&self, buf_id: BufferId) -> Option<&Document> {
+    pub(super) fn doc_by_id(&self, buf_id: BufferId) -> Option<&Document> {
         if self.active.id == buf_id {
             Some(&self.active)
         } else {
@@ -481,7 +489,7 @@ impl Editor {
         }
     }
 
-    fn doc_by_id_mut(&mut self, buf_id: BufferId) -> Option<&mut Document> {
+    pub(super) fn doc_by_id_mut(&mut self, buf_id: BufferId) -> Option<&mut Document> {
         if self.active.id == buf_id {
             Some(&mut self.active)
         } else {
@@ -714,7 +722,7 @@ impl Editor {
         }
     }
 
-    fn doc_by_name(&self, name: &str) -> Option<&Document> {
+    pub(super) fn doc_by_name(&self, name: &str) -> Option<&Document> {
         if self.active.name == name {
             Some(&self.active)
         } else {
@@ -787,7 +795,7 @@ impl Editor {
         }
     }
 
-    fn mux_list_buffers(&self) -> Vec<BufferSummary> {
+    pub(super) fn mux_list_buffers(&self) -> Vec<BufferSummary> {
         let Some(host) = &self.mux_host else {
             return Vec::new();
         };

@@ -467,9 +467,12 @@ impl Editor {
             .is_some()
             .then(|| self.active.buffer.slice_to_string(range.clone()));
         let cursor = self.active.buffer.replace(range, new_text);
+        let active_id = self.active.id;
         if let Some(removed) = mux_removed {
-            let id = self.active.id;
-            self.mux_host_on_text_edit(id, start, old_end, &removed, new_text);
+            self.mux_host_on_text_edit(active_id, start, old_end, &removed, new_text);
+        }
+        if self.active.remote.is_some() {
+            self.mux_client_on_local_text_edit(active_id, start, old_end, new_text);
         }
         if let Some(change) = lsp_change {
             self.lsp_did_change(change, new_text);

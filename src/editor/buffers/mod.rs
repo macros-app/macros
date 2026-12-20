@@ -17,9 +17,11 @@ use super::*;
 const SYNC_HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Returns `true` when `name` looks like a special buffer (`*scratch*`,
-/// `*Messages*`, etc.) — i.e. it starts and ends with `*`.
+/// `*Messages*`, or a remote `host:*magit*`) — i.e. the unprefixed name starts
+/// and ends with `*`.
 fn is_special_buffer_name(name: &str) -> bool {
-    name.starts_with('*') && name.ends_with('*') && name.len() > 1
+    let bare = name.split_once(':').map_or(name, |(_, r)| r);
+    bare.starts_with('*') && bare.ends_with('*') && bare.len() > 1
 }
 
 /// Does killing `doc` need a confirm? Emacs semantics: only a FILE-VISITING

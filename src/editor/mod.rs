@@ -88,6 +88,7 @@ mod minibuffer;
 mod modeline;
 #[cfg(test)]
 mod modes_e2e_tests;
+mod mux_client;
 mod mux_host;
 mod narrow;
 #[cfg(test)]
@@ -379,6 +380,8 @@ struct Document {
     /// The accessible portion while narrowed (Emacs `narrow-to-region`), as
     /// byte offsets; `None` when the whole buffer is accessible. See [`narrow`].
     narrow: Option<Range<usize>>,
+    /// Remote multiplexer buffer handle when this buffer proxies a remote host.
+    remote: Option<Box<mux_client::RemoteDocHandle>>,
 }
 
 impl Document {
@@ -685,6 +688,7 @@ pub struct Editor {
     /// The MCP server (src/mcp.rs), when the `mcp-server` option is on.
     mcp: Option<mcp::McpState>,
     mux_host: Option<mux_host::MuxHostState>,
+    mux_clients: mux_client::MuxClientManager,
     /// The window this editor renders in, recorded on first render: the MCP
     /// `press_keys` tool dispatches keystrokes through it.
     window_handle: Option<gpui::AnyWindowHandle>,
@@ -1597,6 +1601,7 @@ impl Editor {
             echo_count: 0,
             mcp: None,
             mux_host: None,
+            mux_clients: mux_client::MuxClientManager::default(),
             window_handle: None,
             mcp_log: BoundedRing::new(mcp::MCP_LOG_CAP),
             lsp_log: BoundedRing::new(lsp_methods::LSP_LOG_CAP),
@@ -2596,6 +2601,7 @@ fn blank_document(
         hex: None,
         repl_input: None,
         narrow: None,
+        remote: None,
     }
 }
 

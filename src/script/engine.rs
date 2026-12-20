@@ -358,6 +358,12 @@ impl ScriptEngine {
         *self.shared.session.lock().unwrap() = state;
     }
 
+    /// Publish live buffer-multiplexer host/client/pairing state for `*mux*`,
+    /// `list-buffers`, and `ibuffer`.
+    pub fn set_mux_ui_snapshot(&self, snap: MuxUiSnapshot) {
+        *self.shared.mux.lock().unwrap() = snap;
+    }
+
     /// Publish the active buffer name and point line for `(current-buffer)` /
     /// `(buffer-line)`. Called just before dispatching so a command reads point
     /// as it was when invoked.

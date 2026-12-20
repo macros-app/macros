@@ -770,6 +770,14 @@ impl Editor {
         {
             return Handled::No;
         }
+        // Remote Special buffers forward domain keys directly to the host.
+        if self.active.remote.is_some() {
+            let chord = chord_string(ks);
+            if self.mux_client_handle_special_key(&chord) {
+                cx.stop_propagation();
+                return Handled::Yes;
+            }
+        }
         self.pending_keys.push(chord_string(ks));
         let sequence = self.pending_keys.join(" ");
         // Emacs keybindings are the default: plain (non-modal) editing

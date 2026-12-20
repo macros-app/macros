@@ -115,12 +115,21 @@ impl Editor {
 
     // --- multiple cursors -------------------------------------------------
 
-    /// Byte positions of the secondary cursors (resolved from their markers).
+    /// Byte positions of the secondary cursors (resolved from their markers),
+    /// plus any remote mux peers viewing this buffer.
     pub fn extra_cursor_positions(&self) -> Vec<usize> {
-        self.extra_cursors
+        let mut out: Vec<usize> = self
+            .extra_cursors
             .iter()
             .filter_map(|s| self.script.marker_pos(s.head))
-            .collect()
+            .collect();
+        if let Some(remote) = self.active.remote.as_deref() {
+            let len = self.active.buffer.len();
+            for peer in &remote.remote_peers {
+                out.push(peer.cursor.point.min(len));
+            }
+        }
+        out
     }
 
     pub(super) fn has_extra_cursors(&self) -> bool {

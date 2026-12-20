@@ -6,13 +6,16 @@
 ;; Rust. Bound to C-x C-b (the traditional list-buffers key).
 
 ;; Buffer names are (possibly uniquified `name<dir>`) basenames, so classify by
-;; the buffer's visited path; fileless buffers have "".
+;; remote mux host first, then the buffer's visited path; fileless buffers have "".
 (define (ibuffer-type name)
-  (let ((path (buffer-file-name-of name)))
-    (cond ((equal? path "") "special")
-          ((file-directory? path) "dir")
-          ((file-exists? path) "file")
-          (else "special"))))
+  (let ((host (mux-remote-buffer-host name)))
+    (if (not (equal? host ""))
+        (string-append "remote (" host ")")
+        (let ((path (buffer-file-name-of name)))
+          (cond ((equal? path "") "special")
+                ((file-directory? path) "dir")
+                ((file-exists? path) "file")
+                (else "special"))))))
 
 ;; Buffers killed from within this view. `kill-buffer-named` is queued, so the
 ;; `buffer-names` snapshot in the same command still lists the killed buffer —

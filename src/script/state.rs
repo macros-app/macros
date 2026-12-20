@@ -391,6 +391,65 @@ pub struct SessionState {
 /// The published [`SessionState`], shared with the engine thread.
 pub(crate) type SharedSession = Arc<Mutex<SessionState>>;
 
+/// One connected client as published to `*mux*` in Scheme.
+#[derive(Default, Clone, Debug)]
+pub struct MuxClientInfoSnap {
+    pub client_id: u64,
+    pub user_label: String,
+    pub device_name: String,
+    pub access: String,
+}
+
+/// One connected remote host as published to `*mux*` and `list-buffers`.
+#[derive(Default, Clone, Debug)]
+pub struct MuxConnectedHostSnap {
+    pub alias: String,
+    pub url: String,
+    pub connected: bool,
+    pub host_name: String,
+    pub buffer_count: usize,
+    pub last_error: String,
+}
+
+/// One remote buffer entry advertised by a connected host.
+#[derive(Default, Clone, Debug)]
+pub struct MuxRemoteBufferSnap {
+    pub alias: String,
+    pub full_name: String,
+    pub remote_name: String,
+    pub kind: String,
+    pub modified: bool,
+    pub read_only: bool,
+    pub buf_id: u64,
+}
+
+/// Live multiplexer host + client UI state published to Scheme (`scheme/mux.scm`,
+/// `scheme/helm.scm`, `scheme/ui-ibuffer.scm`).
+#[derive(Default, Clone, Debug)]
+pub struct MuxUiSnapshot {
+    pub host_active: bool,
+    pub host_name: String,
+    pub host_transport: String,
+    pub host_state: String,
+    pub host_url: String,
+    pub host_auth_url: String,
+    pub host_tailnet_ip: String,
+    pub host_fqdn: String,
+    pub host_fingerprint: String,
+    pub host_clients: Vec<MuxClientInfoSnap>,
+    pub pairing_code: String,
+    pub pairing_uri: String,
+    pub pairing_qr_path: String,
+    pub pairing_ttl_secs: u64,
+    pub shared_count: usize,
+    pub excluded_count: usize,
+    pub connected_hosts: Vec<MuxConnectedHostSnap>,
+    pub remote_buffers: Vec<MuxRemoteBufferSnap>,
+}
+
+/// The published [`MuxUiSnapshot`], shared with the engine thread.
+pub(crate) type SharedMuxUi = Arc<Mutex<MuxUiSnapshot>>;
+
 /// Every handle the engine thread's primitives share with the editor (and
 /// with each other), bundled so they travel as one value: from
 /// [`ScriptEngine::new`] into the engine thread and through registration.
@@ -404,6 +463,7 @@ pub(crate) struct EngineShared {
     pub(crate) markers: Markers,
     pub(crate) options: Options,
     pub(crate) session: SharedSession,
+    pub(crate) mux: SharedMuxUi,
     /// The id source shared by `make-process`, `make-terminal`, `dap-*`,
     /// `make-http-stream` and the async sockets (see [`IdGen`]). Each lives in
     /// its own editor-side map keyed by id, so it needn't share the marker

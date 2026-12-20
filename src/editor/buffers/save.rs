@@ -1150,9 +1150,22 @@ impl Editor {
         // path swaps buffers without `snapshot_active`'s flush).
         let killed_id = self.active.id;
         let killed_uri = document_uri(&self.active);
+        let killed_active_remote = self.active.remote.clone();
         self.lsp_close_document(&killed_uri);
         super::server::server_buffer_killed(self.active.path.as_deref());
         self.mux_host_on_buffer_removed(killed_id);
+        if let Some(remote) = killed_active_remote {
+            if let Some(conn) = self.mux_clients.connections.get(&remote.host_alias) {
+                conn.handle
+                    .send(crate::mux::protocol::ClientMsg::Unsubscribe {
+                        buf_id: remote.remote_buf_id,
+                    });
+            }
+            self.mux_clients
+                .remote_terminals
+                .remove(&(mux_client::REMOTE_TERM_ID_BIT | killed_id));
+            self.publish_mux_ui_snapshot();
+        }
         let replacement = self
             .inactive
             .pop()
@@ -1212,6 +1225,7 @@ impl Editor {
         } else if let Some(idx) = self.inactive_index(name) {
             let doc = self.inactive.remove(idx);
             self.mux_host_on_buffer_removed(doc.id);
+            self.mux_client_on_buffer_killed(&doc);
             super::server::server_buffer_killed(doc.path.as_deref());
             self.end_redirect_to(name);
             self.lsp_close_document(&document_uri(&doc));
