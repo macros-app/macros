@@ -130,11 +130,12 @@ impl LocalHttpsTransport {
 
         let host_label = advertised_host.unwrap_or_else(|| match bind_ip {
             IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST.to_string(),
+            IpAddr::V6(v6) if v6.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.to_string(),
             other => other.to_string(),
         });
         let extra = vec![host_label.clone(), local_addr.ip().to_string()];
         let id = generate_self_signed(&extra).map_err(io::Error::other)?;
-        let tls_config = ServerConfig::builder_with_provider(crate::net::crypto_provider())
+        let tls_config = ServerConfig::builder_with_provider(::tailnet::tls::crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| io::Error::other(format!("rustls versions: {e}")))?
             .with_no_client_auth()
@@ -197,7 +198,11 @@ impl MuxTransport for LocalHttpsTransport {
     }
 
     fn authority(&self) -> String {
-        format!("{}:{}", self.advertised_host, self.local_addr.port())
+        if self.advertised_host.contains(':') && !self.advertised_host.starts_with('[') {
+            format!("[{}]:{}", self.advertised_host, self.local_addr.port())
+        } else {
+            format!("{}:{}", self.advertised_host, self.local_addr.port())
+        }
     }
 
     fn cert_fingerprint(&self) -> Option<String> {

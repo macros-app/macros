@@ -39,6 +39,15 @@ impl Editor {
         // Not shown anywhere: switch the selected window to a fresh buffer.
         let current = self.snapshot_active();
         // Replace any stale buffer of the same name, then install fresh.
+        let replaced_ids: Vec<_> = self
+            .inactive
+            .iter()
+            .filter(|d| d.name == name)
+            .map(|d| d.id)
+            .collect();
+        for old_id in replaced_ids {
+            self.mux_host_on_buffer_removed(old_id);
+        }
         self.inactive.retain(|d| d.name != name);
         self.inactive.push(current);
         self.install_active(make_special_document(name, &mode, &text));
@@ -131,8 +140,11 @@ impl Editor {
             self.render_redirect = Some(name);
             self.mux_host_on_doc_replaced(doc_id);
             cx.notify();
+        } else {
+            // Not shown anywhere -> suppress subsequent decoration/image commands
+            // in this same Scheme batch so they don't land on the active buffer.
+            self.script_batch_stale = true;
         }
-        // Not shown anywhere → nothing to refresh passively.
     }
 
     /// Append `text` to the end of buffer `name` (creating it if needed) and

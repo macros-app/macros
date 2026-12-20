@@ -426,7 +426,12 @@ impl Editor {
     /// overwriting a file something else changed since the buffer read it.
     pub(in crate::editor) fn save_buffer_ex(&mut self, check_disk: bool, cx: &mut Context<Self>) {
         if let Some(remote) = self.active.remote.clone() {
-            if let Some(conn) = self.mux_clients.connections.get(&remote.host_alias) {
+            if let Some(conn) = self
+                .mux_clients
+                .connections
+                .get(&remote.host_alias)
+                .filter(|c| c.connected && !remote.disconnected)
+            {
                 conn.handle
                     .send(crate::mux::protocol::ClientMsg::SaveBuffer {
                         buf_id: remote.remote_buf_id,
@@ -652,13 +657,23 @@ impl Editor {
         // than being silently dropped from the count.
         let mut failed: Vec<String> = Vec::new();
         let mut saved_uris = Vec::new();
+        let mut saved_mux_ids = Vec::new();
         let mut written: Vec<PathBuf> = Vec::new();
+        let mut mux_remote_saves: Vec<(String, u64)> = Vec::new();
         // Remote buffers save asynchronously (network I/O stays off the UI
         // thread), each reporting its own failure.
         let mut remote = Vec::new();
         // Workbooks with several sheets save whole, once each.
         failed.extend(self.grid_save_modified_books(true));
         for doc in &mut self.inactive {
+            if doc.modified
+                && let Some(r) = doc.remote.as_deref()
+            {
+                if !r.disconnected {
+                    mux_remote_saves.push((r.host_alias.clone(), r.remote_buf_id));
+                }
+                continue;
+            }
             if doc.modified
                 && let Some(path) = doc.path.clone()
             {
@@ -688,11 +703,27 @@ impl Editor {
                         doc.mark_saved();
                         saved += 1;
                         saved_uris.push(document_uri(doc));
+                        saved_mux_ids.push(doc.id);
                         written.push(path);
                     }
                     Err(err) => failed.push(format!("{}: {err}", doc.name)),
                 }
             }
+        }
+        for (alias, buf_id) in mux_remote_saves {
+            if let Some(conn) = self
+                .mux_clients
+                .connections
+                .get(&alias)
+                .filter(|c| c.connected)
+            {
+                conn.handle
+                    .send(crate::mux::protocol::ClientMsg::SaveBuffer { buf_id });
+                saved += 1;
+            }
+        }
+        for id in saved_mux_ids {
+            self.mux_host_on_buffer_updated(id);
         }
         for uri in saved_uris {
             self.lsp_did_save(&uri);
@@ -703,7 +734,21 @@ impl Editor {
         for path in written {
             self.rewatch_file(&path, cx);
         }
-        if self.active.path.is_some()
+        if let Some(r) = self.active.remote.clone()
+            && self.active.modified
+            && !r.disconnected
+            && let Some(conn) = self
+                .mux_clients
+                .connections
+                .get(&r.host_alias)
+                .filter(|c| c.connected)
+        {
+            conn.handle
+                .send(crate::mux::protocol::ClientMsg::SaveBuffer {
+                    buf_id: r.remote_buf_id,
+                });
+            saved += 1;
+        } else if self.active.path.is_some()
             && self.active.modified
             && self
                 .active_save_target()
@@ -753,6 +798,7 @@ impl Editor {
             None => self.active.buffer.full_text().into_bytes(),
         };
         let name = self.active.name.clone();
+        let saved_id = self.active.id;
         let uri = document_uri(&self.active);
         self.active.modified = false;
         if crate::remote::is_remote(&path) {
@@ -774,6 +820,7 @@ impl Editor {
             this.update(cx, |editor, cx| match result {
                 Ok(crate::save::SaveOutcome::Written) => {
                     editor.rewatch_file(&path, cx);
+                    editor.mux_host_on_buffer_updated(saved_id);
                     editor.echo(format!("Wrote {name}"), cx);
                     editor.lsp_did_save(&uri);
                     editor.run_hook("after-save-hook"); // Emacs after-save-hook
@@ -1087,6 +1134,8 @@ impl Editor {
         {
             Ok(()) => {
                 self.active.mark_saved();
+                let saved_id = self.active.id;
+                self.mux_host_on_buffer_updated(saved_id);
                 self.echo(format!("Wrote {}", self.active.name), cx);
                 let uri = document_uri(&self.active);
                 self.lsp_did_save(&uri);

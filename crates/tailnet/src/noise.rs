@@ -11,7 +11,6 @@
 use std::io::{self, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use blake2::digest::consts::U32;
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -663,7 +662,11 @@ pub fn bridge_noise_to_tokio<S: Read + Write + Send + 'static>(
                             return;
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                        ) => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
@@ -1155,10 +1158,6 @@ pub fn wg_finish_initiator(
         replay: ReplayWindow::default(),
     })
 }
-
-/// Verify BLAKE2s type alias availability (zero-cost compile check).
-#[allow(dead_code)]
-type _Blake2sMac32 = Blake2sMac<U32>;
 
 #[cfg(test)]
 mod tests {

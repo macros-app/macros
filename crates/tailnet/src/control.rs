@@ -49,9 +49,9 @@ struct StoredIdentity {
 /// crash, immune to PID reuse / TOCTOU races).
 #[derive(Debug)]
 struct ProfileLock {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _file: std::fs::File,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     path: PathBuf,
 }
 
@@ -77,7 +77,30 @@ impl ProfileLock {
             }
             Ok(Self { _file: file })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) {
+                        format!(
+                            "Tailscale profile lock {} is held by another process (use a distinct hostname or ephemeral mode)",
+                            path.display()
+                        )
+                    } else {
+                        format!("lock {}: {e}", path.display())
+                    }
+                })?;
+            let _ = file.write_all(format!("{}\n", std::process::id()).as_bytes());
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let content = format!("{}\n", std::process::id());
             match std::fs::OpenOptions::new()
@@ -99,7 +122,7 @@ impl ProfileLock {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Drop for ProfileLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -409,6 +432,8 @@ pub struct DerpNode {
     pub ipv4: String,
     #[serde(rename = "DERPPort", default)]
     pub derp_port: u16,
+    #[serde(rename = "STUNOnly", default)]
+    pub stun_only: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -538,7 +563,9 @@ impl NetmapState {
         {
             self.cert_domains = dns.cert_domains;
         }
-        if let Some(dm) = resp.derp_map {
+        if let Some(dm) = resp.derp_map
+            && !dm.regions.is_empty()
+        {
             self.derp_regions.clear();
             for region in dm.regions.into_values() {
                 self.derp_regions.insert(region.region_id, region);
@@ -813,6 +840,12 @@ impl Ts2021H2Client {
             while let Some(chunk) = recv.data().await {
                 let bytes = chunk.map_err(|e| format!("H2 read body {path_owned}: {e}"))?;
                 let _ = recv.flow_control().release_capacity(bytes.len());
+                if acc.len().saturating_add(bytes.len()) > MAX_HTTP_BODY {
+                    return Err(format!(
+                        "H2 response {path_owned} exceeded {} byte cap",
+                        MAX_HTTP_BODY
+                    ));
+                }
                 acc.extend_from_slice(&bytes);
             }
             if !status.is_success() {
@@ -871,16 +904,27 @@ impl Ts2021H2Client {
             let mut recv = resp.into_body();
             let mut buf = Vec::new();
             let mut count = 0usize;
+            let mut last_activity = std::time::Instant::now();
+            const MAP_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
             loop {
                 if shutdown.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                if max_frames.is_none() && last_activity.elapsed() > MAP_IDLE_TIMEOUT {
+                    return Err("H2 /machine/map idle timeout (no keepalive for 180s)".into());
+                }
                 let next = tokio::time::timeout(Duration::from_millis(200), recv.data()).await;
                 let chunk = match next {
                     Err(_) => continue,
-                    Ok(None) => break,
+                    Ok(None) => {
+                        if max_frames.is_none() {
+                            return Err("H2 /machine/map stream closed by server".into());
+                        }
+                        break;
+                    }
                     Ok(Some(c)) => c,
                 };
+                last_activity = std::time::Instant::now();
                 let bytes = chunk.map_err(|e| format!("H2 /machine/map read: {e}"))?;
                 let _ = recv.flow_control().release_capacity(bytes.len());
                 buf.extend_from_slice(&bytes);
@@ -1053,13 +1097,18 @@ pub fn publish_acme_txt(
 }
 
 fn maybe_decompress_zstd(data: &[u8]) -> Result<Vec<u8>, String> {
+    const MAX_DECOMPRESSED_MAP_BYTES: u64 = 32 * 1024 * 1024;
     // Zstd magic number: 0xFD2FB528 little-endian -> [0x28, 0xB5, 0x2F, 0xFD].
     if data.len() >= 4 && data[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let mut dec = ruzstd::decoding::StreamingDecoder::new(data)
+        let dec = ruzstd::decoding::StreamingDecoder::new(data)
             .map_err(|e| format!("zstd decoder init: {e}"))?;
         let mut out = Vec::new();
-        dec.read_to_end(&mut out)
+        dec.take(MAX_DECOMPRESSED_MAP_BYTES + 1)
+            .read_to_end(&mut out)
             .map_err(|e| format!("zstd decompress: {e}"))?;
+        if out.len() as u64 > MAX_DECOMPRESSED_MAP_BYTES {
+            return Err("zstd map frame exceeded 32 MiB decompressed cap".into());
+        }
         Ok(out)
     } else {
         Ok(data.to_vec())

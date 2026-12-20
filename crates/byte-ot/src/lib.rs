@@ -74,20 +74,34 @@ pub struct CommittedRevision {
 /// to the right (standard caret behavior when someone else types ahead of or
 /// right at your cursor); when `false`, `pos` stays anchored before the insert.
 pub fn transform_pos(pos: usize, edit: &ByteEdit, bias_right: bool) -> usize {
+    let start = edit.start;
+    let end = edit.end.max(start);
     let inserted_len = edit.text.len();
-    if pos < edit.start {
+    if pos < start {
         pos
-    } else if pos == edit.start {
-        if edit.start == edit.end {
-            if bias_right { pos + inserted_len } else { pos }
+    } else if pos == start {
+        if start == end {
+            if bias_right {
+                pos.saturating_add(inserted_len)
+            } else {
+                pos
+            }
         } else {
-            edit.start
+            start
         }
-    } else if pos >= edit.end {
-        (pos as isize + edit.delta()).max(edit.start as isize) as usize
+    } else if pos >= end {
+        pos.saturating_sub(end - start)
+            .saturating_add(inserted_len)
+            .max(start)
     } else {
-        edit.start
+        start
     }
+}
+
+/// Shift `offset` past an edit spanning `sb..eb` that inserted `tb_len` bytes,
+/// using overflow-safe unsigned saturating arithmetic.
+fn shift_offset(offset: usize, sb: usize, eb: usize, tb_len: usize) -> usize {
+    offset.saturating_sub(eb - sb).saturating_add(tb_len)
 }
 
 /// Transform `incoming` (authored concurrently against the same base document
@@ -105,9 +119,9 @@ pub fn transform_edit(
     prior_client: ClientId,
 ) -> ByteEdit {
     let sa = incoming.start;
-    let ea = incoming.end;
+    let ea = incoming.end.max(sa);
     let sb = prior.start;
-    let eb = prior.end;
+    let eb = prior.end.max(sb);
     let tb_len = prior.text.len();
 
     // Case 1: Both are pure insertions at the exact same offset.
@@ -115,21 +129,20 @@ pub fn transform_edit(
         let pos = if incoming_client < prior_client {
             sa
         } else {
-            sa + tb_len
+            sa.saturating_add(tb_len)
         };
         return ByteEdit::new(pos, pos, incoming.text.clone());
     }
 
     // Case 2: Incoming is completely before (or touches left of) prior.
     if ea <= sb {
-        return incoming.clone();
+        return ByteEdit::new(sa, ea, incoming.text.clone());
     }
 
     // Case 3: Incoming is completely after (or touches right of) prior.
     if sa >= eb {
-        let d = prior.delta();
-        let s = (sa as isize + d).max(0) as usize;
-        let e = (ea as isize + d).max(s as isize) as usize;
+        let s = shift_offset(sa, sb, eb, tb_len);
+        let e = shift_offset(ea, sb, eb, tb_len).max(s);
         return ByteEdit::new(s, e, incoming.text.clone());
     }
 
@@ -141,7 +154,7 @@ pub fn transform_edit(
     if sa < sb && ea > eb {
         // Incoming strictly encloses prior (including prior being a pure insert
         // strictly inside incoming's replaced range). `incoming_before` is true.
-        let new_end = (ea as isize + prior.delta()).max(sa as isize) as usize;
+        let new_end = shift_offset(ea, sb, eb, tb_len).max(sa);
         let mut combined = String::with_capacity(incoming.text.len() + tb_len);
         combined.push_str(&incoming.text);
         combined.push_str(&prior.text);
@@ -149,22 +162,26 @@ pub fn transform_edit(
     } else if sa >= sb && ea <= eb {
         // Prior encloses incoming (including equal range and incoming being a
         // pure insert strictly inside prior's deleted range).
-        let pos = if incoming_before { sb } else { sb + tb_len };
+        let pos = if incoming_before {
+            sb
+        } else {
+            sb.saturating_add(tb_len)
+        };
         ByteEdit::new(pos, pos, incoming.text.clone())
     } else if sa < sb {
         // Incoming overlaps left side of prior (`sa < sb && ea <= eb`).
         ByteEdit::new(sa, sb, incoming.text.clone())
     } else if incoming_before {
         // Same start (`sa == sb`), incoming extends past `eb`, and `ca < cb`.
-        let new_end = (ea as isize + prior.delta()).max(sb as isize) as usize;
+        let new_end = shift_offset(ea, sb, eb, tb_len).max(sb);
         let mut combined = String::with_capacity(incoming.text.len() + tb_len);
         combined.push_str(&incoming.text);
         combined.push_str(&prior.text);
         ByteEdit::new(sb, new_end, combined)
     } else {
         // Incoming overlaps right side of prior (`sa >= sb && ea > eb`, `!incoming_before`).
-        let new_start = sb + tb_len;
-        let new_end = (ea as isize + prior.delta()).max(new_start as isize) as usize;
+        let new_start = sb.saturating_add(tb_len);
+        let new_end = shift_offset(ea, sb, eb, tb_len).max(new_start);
         ByteEdit::new(new_start, new_end, incoming.text.clone())
     }
 }

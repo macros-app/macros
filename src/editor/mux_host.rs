@@ -11,9 +11,6 @@
 //! editing `bar.rs` never disturbs the host user's active buffer, cursor, or
 //! pane focus.
 
-// Temporary while Phases 3–4 wire Scheme primitives & Tailscale UI onto the host API.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -84,6 +81,11 @@ pub(crate) enum MuxHostRequest {
         bytes: Vec<u8>,
     },
     ClientDisconnected(ClientId),
+    OwnerResolved {
+        user_id: Option<u64>,
+        login: Option<String>,
+        is_tagged: bool,
+    },
     StatusChanged,
     Log(String),
 }
@@ -104,6 +106,10 @@ pub(crate) struct HostSyncStore {
     session_id: String,
     pub(super) host_name: String,
     cwd: String,
+    /// Resolved Tailscale owner identity preserved across live auth policy toggles.
+    pub(super) owner_user_id: Option<u64>,
+    pub(super) owner_login: Option<String>,
+    pub(super) host_is_tagged: bool,
     exclude_patterns: Vec<String>,
     /// Buffers explicitly shared by the user via `mux-share-buffer`, overriding
     /// sensitive-buffer exclusion patterns.
@@ -146,6 +152,9 @@ impl HostSyncStore {
             session_id: crate::mux::server::new_session_id(),
             host_name,
             cwd,
+            owner_user_id: None,
+            owner_login: None,
+            host_is_tagged: false,
             exclude_patterns,
             explicit_shared: HashSet::new(),
             explicit_private: HashSet::new(),
@@ -159,6 +168,10 @@ impl HostSyncStore {
     }
 
     fn is_buffer_allowed(&self, doc: &Document) -> bool {
+        // Never re-export remote proxy buffers to other clients (prevents loops).
+        if doc.remote.is_some() {
+            return false;
+        }
         if self.explicit_private.contains(&doc.id) {
             return false;
         }
@@ -349,6 +362,10 @@ impl MuxBackend for EditorMuxBackend {
             .unbounded_send(MuxHostRequest::ClientDisconnected(client_id));
     }
 
+    fn on_status_changed(&self) {
+        let _ = self.tx.unbounded_send(MuxHostRequest::StatusChanged);
+    }
+
     fn log(&self, line: String) {
         let _ = self.tx.unbounded_send(MuxHostRequest::Log(line));
     }
@@ -372,6 +389,7 @@ async fn drain_mux_host(
 
 impl Editor {
     /// Start hosting this Macros session on `transport` with `auth_policy`.
+    #[cfg(test)]
     pub(crate) fn start_mux_host(
         &mut self,
         transport: Arc<dyn MuxTransport>,
@@ -766,12 +784,20 @@ impl Editor {
         );
     }
 
-    /// Broadcast buffer creation/removal to all connected clients.
+    /// Broadcast buffer creation/update/removal to all connected clients.
     pub(super) fn mux_host_on_buffer_added(&self, buf_id: BufferId) {
         if let Some(summary) = self.mux_summary_for_id(buf_id)
             && let Some(host) = &self.mux_host
         {
             host.hub.broadcast_all(ServerMsg::BufferAdded { summary });
+        }
+    }
+
+    pub(super) fn mux_host_on_buffer_updated(&self, buf_id: BufferId) {
+        if let Some(summary) = self.mux_summary_for_id(buf_id)
+            && let Some(host) = &self.mux_host
+        {
+            host.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
         }
     }
 
@@ -880,6 +906,19 @@ impl Editor {
                     {
                         term.resize(c as usize, r as usize, cell_w, cell_h);
                     }
+                }
+                self.mux_ui_changed(cx);
+            }
+            MuxHostRequest::OwnerResolved {
+                user_id,
+                login,
+                is_tagged,
+            } => {
+                if let Some(host) = &self.mux_host {
+                    let mut sync = host.sync.lock().unwrap();
+                    sync.owner_user_id = user_id;
+                    sync.owner_login = login;
+                    sync.host_is_tagged = is_tagged;
                 }
                 self.mux_ui_changed(cx);
             }
@@ -1074,8 +1113,16 @@ impl Editor {
                 edits,
             } => self.mux_apply_text_edit(client_id, buf_id, base_rev, client_op_id, &edits, cx),
 
-            ClientMsg::TextUndo { buf_id, redo: _ } => {
-                self.mux_apply_selective_undo(client_id, buf_id, cx)
+            ClientMsg::TextUndo { buf_id, redo } => {
+                if redo {
+                    vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "remote redo is not supported yet".into(),
+                        client_op_id: None,
+                    }]
+                } else {
+                    self.mux_apply_selective_undo(client_id, buf_id, cx)
+                }
             }
 
             ClientMsg::UpdateViewport { buf_id, viewport } => {
@@ -1141,21 +1188,6 @@ impl Editor {
                         client_op_id: None,
                     }]
                 }
-            }
-
-            ClientMsg::CompletePath { req_id, prefix } => {
-                let entries = file_completions(&prefix);
-                vec![ServerMsg::PathCompletions { req_id, entries }]
-            }
-
-            ClientMsg::SearchProject {
-                req_id,
-                query,
-                root,
-            } => {
-                let dir = root.unwrap_or_else(|| self.process_cwd.clone());
-                let matches = search_project_files(&dir, &query, 100);
-                vec![ServerMsg::SearchResults { req_id, matches }]
             }
 
             ClientMsg::LspRequest {
@@ -1461,6 +1493,13 @@ impl Editor {
 
         if is_active {
             self.lines.clear();
+        }
+        // Keep host language servers in sync with remote edits.
+        if let Some((uri, text)) = self
+            .doc_by_id(buf_id)
+            .map(|d| (document_uri(d), d.buffer.full_text()))
+        {
+            self.lsp_sync_document(&uri, &text);
         }
         inverse.reverse();
         (applied, inverse)
@@ -1894,6 +1933,14 @@ impl Editor {
             (doc.name.clone(), doc.special.clone())
         };
 
+        let wrap_expr = |raw: &str| {
+            let t = raw.trim();
+            if t.starts_with('(') {
+                t.to_string()
+            } else {
+                format!("({t})")
+            }
+        };
         let expr = match action {
             SpecialInput::Command { name } => {
                 if !perms.can_eval_commands {
@@ -1903,7 +1950,7 @@ impl Editor {
                         client_op_id: None,
                     }];
                 }
-                format!("({name})")
+                wrap_expr(&name)
             }
             SpecialInput::Key { chord } => {
                 let Some(cmd) = mode_name
@@ -1913,7 +1960,7 @@ impl Editor {
                 else {
                     return Vec::new();
                 };
-                format!("({cmd})")
+                wrap_expr(&cmd)
             }
         };
 
@@ -1928,6 +1975,11 @@ impl Editor {
             doc.selected_range = clamped_pt..clamped_pt;
         }
         let target_is_active = self.active.id == buf_id;
+        let saved_pane = self
+            .panes
+            .iter()
+            .find(|p| p.id == self.selected_pane)
+            .cloned();
         let saved_active = if !target_is_active {
             if let Some(idx) = self.inactive_index(&target_name) {
                 let target_doc = self.inactive.remove(idx);
@@ -1982,8 +2034,18 @@ impl Editor {
         }
 
         if let Some(orig_active) = saved_active {
-            let mutated_target = std::mem::replace(&mut self.active, orig_active);
-            self.inactive.push(mutated_target);
+            let orig_id = orig_active.id;
+            if self.active.id != orig_id {
+                let mutated_target = std::mem::replace(&mut self.active, orig_active);
+                if !self.inactive.iter().any(|d| d.id == mutated_target.id) {
+                    self.inactive.push(mutated_target);
+                }
+            }
+            if let Some(prev_pane) = saved_pane
+                && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
+            {
+                *pane = prev_pane;
+            }
             self.publish_point();
         }
         cx.notify();
@@ -2015,19 +2077,21 @@ impl Editor {
     /// Open a file into `self.inactive` on behalf of a remote client without
     /// stealing the host user's active buffer or pane focus.
     fn mux_open_file_inactive(&mut self, raw_path: &str, cx: &mut Context<Self>) -> Vec<ServerMsg> {
-        let path = PathBuf::from(raw_path);
+        let expanded = crate::util::expand_tilde(raw_path.trim());
+        let path = PathBuf::from(&expanded);
         let abs = if path.is_absolute() {
             path
         } else {
             PathBuf::from(&self.process_cwd).join(path)
         };
-        let name = abs
+        let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+        let base_name = abs
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| abs.to_string_lossy().to_string());
         if let Some(host) = &self.mux_host
             && is_excluded_buffer(
-                &name,
+                &base_name,
                 Some(&abs.to_string_lossy()),
                 &host.sync.lock().unwrap().exclude_patterns,
             )
@@ -2061,6 +2125,7 @@ impl Editor {
         } else {
             Vec::new()
         };
+        let name = self.unique_buffer_name(&base_name, &abs);
         let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
         let mut doc = if is_binary {
             let mut d = make_document(name, Some(abs.clone()), "");
@@ -2073,6 +2138,7 @@ impl Editor {
         doc.modified = false;
         let new_id = doc.id;
         self.inactive.push(doc);
+        self.reconcile_watches(cx);
         self.mux_host_on_buffer_added(new_id);
         cx.notify();
         Vec::new()
@@ -2131,8 +2197,14 @@ impl Editor {
                 client_op_id: None,
             }];
         }
-        if let Some(doc) = self.doc_by_id_mut(buf_id) {
+        let saved_uri = if let Some(doc) = self.doc_by_id_mut(buf_id) {
             doc.mark_saved();
+            Some(document_uri(doc))
+        } else {
+            None
+        };
+        if let Some(uri) = saved_uri {
+            self.lsp_did_save(&uri);
         }
         self.rewatch_file(&path, cx);
         if let Some(summary) = self.mux_summary_for_id(buf_id)

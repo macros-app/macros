@@ -28,9 +28,9 @@ use super::protocol::{
 };
 use super::transport::{AuthPolicy, MuxStream, MuxTransport, PeerIdentity, TransportStatus};
 use super::{
-    AccessLevel, BufferId, CLIENT_QUEUE_CAP, ClientId, MAX_CLIENTS, MAX_EDIT_BYTES, MAX_HTTP_BODY,
-    MAX_HTTP_HEAD, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, constant_time_eq,
-    random_hex, random_pair_code,
+    AccessLevel, BufferId, CLIENT_QUEUE_CAP, ClientId, MAX_CLIENTS, MAX_EDIT_BYTES, MAX_HTTP_HEAD,
+    PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, constant_time_eq, random_hex,
+    random_pair_code,
 };
 
 /// Default lifetime of a single-use pairing code generated in `*mux*` (5 min).
@@ -206,6 +206,9 @@ pub trait MuxBackend: Send + Sync + 'static {
         bytes: &[u8],
     );
     fn on_client_disconnected(&self, client_id: ClientId);
+    /// Optional notification hook fired when host status changes (e.g. client
+    /// connects/disconnects or a pairing code is redeemed) so UI surfaces can refresh.
+    fn on_status_changed(&self) {}
     fn log(&self, line: String);
 }
 
@@ -271,9 +274,14 @@ impl ClientOutbox {
                 }
             }
             ServerMsg::DecorationsDelta { buf_id, .. } => {
-                if let Some(i) = inner.frames.iter().position(
+                if let Some(i) = inner.frames.iter().rposition(
                     |m| matches!(m, ServerMsg::DecorationsDelta { buf_id: b, .. } if *b == buf_id),
-                ) {
+                ) && !inner
+                    .frames
+                    .iter()
+                    .skip(i + 1)
+                    .any(|m| matches!(m, ServerMsg::TextSnapshot { buf_id: b, .. } if *b == buf_id))
+                {
                     inner.frames[i] = msg;
                     return true;
                 }
@@ -285,15 +293,20 @@ impl ClientOutbox {
                 title,
                 exited,
             } if inner.frames.len() >= CLIENT_QUEUE_CAP / 2 => {
-                if let Some(i) = inner.frames.iter().position(
+                if let Some(i) = inner.frames.iter().rposition(
                     |m| matches!(m, ServerMsg::TermOutput { buf_id: b, .. } if *b == buf_id),
-                ) && let ServerMsg::TermOutput {
-                    rev: ref mut older_rev,
-                    delta: ref mut older,
-                    title: ref mut older_title,
-                    exited: ref mut older_exited,
-                    ..
-                } = inner.frames[i]
+                ) && !inner
+                    .frames
+                    .iter()
+                    .skip(i + 1)
+                    .any(|m| matches!(m, ServerMsg::TermSnapshot { buf_id: b, .. } if *b == buf_id))
+                    && let ServerMsg::TermOutput {
+                        rev: ref mut older_rev,
+                        delta: ref mut older,
+                        title: ref mut older_title,
+                        exited: ref mut older_exited,
+                        ..
+                    } = inner.frames[i]
                 {
                     merge_term_deltas(older, delta);
                     *older_rev = rev;
@@ -519,13 +532,15 @@ impl MuxHub {
         if let ServerMsg::BufferRemoved { buf_id } = &msg {
             self.presence.lock().unwrap().remove(buf_id);
         }
-        let targets: Vec<Arc<ClientOutbox>> = self
-            .clients
-            .lock()
-            .unwrap()
-            .values()
-            .map(|c| c.outbox.clone())
-            .collect();
+        let targets: Vec<Arc<ClientOutbox>> = {
+            let mut clients = self.clients.lock().unwrap();
+            if let ServerMsg::BufferRemoved { buf_id } = &msg {
+                for c in clients.values_mut() {
+                    c.subscriptions.remove(buf_id);
+                }
+            }
+            clients.values().map(|c| c.outbox.clone()).collect()
+        };
         for outbox in targets {
             let _ = outbox.try_push(msg.clone());
         }
@@ -542,7 +557,22 @@ impl MuxHub {
         target.is_some_and(|o| o.try_push(msg))
     }
 
-    /// Force-disconnect a connected client (e.g. `[k] Kick` in `*mux*`).
+    /// Close every connected client's outbox cleanly without injecting a
+    /// `Forbidden` error (used during graceful host shutdown).
+    pub fn close_all_clean(&self) {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .map(|c| c.outbox.clone())
+            .collect();
+        for outbox in targets {
+            outbox.close();
+        }
+    }
+
+    /// Force-disconnect a connected client (e.g. `[K] Kick` in `*mux*`).
     pub fn kick(&self, client_id: ClientId) -> bool {
         if let Some(slot) = self.clients.lock().unwrap().get(&client_id) {
             let _ = slot.outbox.try_push(ServerMsg::Error {
@@ -583,6 +613,7 @@ pub struct MuxServer {
     auth: Arc<Mutex<AuthPolicy>>,
     pairing: Arc<PairingStore>,
     hub: Arc<MuxHub>,
+    stopping: AtomicBool,
     stop: Arc<AtomicBool>,
     accept_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -673,6 +704,7 @@ impl MuxServer {
             auth,
             pairing,
             hub,
+            stopping: AtomicBool::new(false),
             stop,
             accept_thread: Mutex::new(Some(accept_handle)),
         }
@@ -708,30 +740,35 @@ impl MuxServer {
 
     /// Generate a new 5-minute single-use pairing code + URI.
     pub fn create_pairing(&self, level: AccessLevel) -> Result<ActivePairing, String> {
-        let granted_token = match &*self.auth.lock().unwrap() {
-            AuthPolicy::Token { token, .. } => Some(token.clone()),
-            AuthPolicy::OwnerOnly { bearer_token, .. }
-            | AuthPolicy::TailnetAllowlist { bearer_token, .. } => bearer_token.clone(),
+        let (granted_token, effective_level) = match &*self.auth.lock().unwrap() {
+            AuthPolicy::Token {
+                token,
+                level: policy_level,
+            } => (Some(token.clone()), *policy_level),
+            AuthPolicy::OwnerOnly { bearer_token, .. } => {
+                (bearer_token.clone(), AccessLevel::Owner)
+            }
+            AuthPolicy::TailnetAllowlist { bearer_token, .. } => (bearer_token.clone(), level),
         };
         let fp = self.transport.cert_fingerprint();
         self.pairing.generate(
             &self.transport.authority(),
             fp.as_deref(),
             granted_token,
-            level,
+            effective_level,
         )
     }
 
     pub fn stop(&self, reason: &str) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
+        if !self.stopping.swap(true, Ordering::SeqCst) {
             self.hub.broadcast_all(ServerMsg::HostShuttingDown {
                 reason: reason.to_string(),
             });
-            // Brief grace period for shutdown frame flush.
-            std::thread::sleep(Duration::from_millis(25));
-            for c in self.hub.connected_clients() {
-                self.hub.kick(c.client_id);
-            }
+            // Brief grace period so connection threads flush `HostShuttingDown`
+            // before we close outboxes and tear down the transport.
+            std::thread::sleep(Duration::from_millis(40));
+            self.hub.close_all_clean();
+            self.stop.store(true, Ordering::SeqCst);
             self.transport.shutdown();
             if let Some(handle) = self.accept_thread.lock().unwrap().take() {
                 let _ = handle.join();
@@ -756,17 +793,17 @@ struct ParsedHead {
 }
 
 fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let head_end = loop {
-        if Instant::now() >= deadline {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "HTTP header deadline exceeded",
             ));
-        }
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         if buf.len() as u64 > MAX_HTTP_HEAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -780,9 +817,10 @@ fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
                 "eof before header",
             ));
         }
+        let scan_from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        if let Some(pos) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scan_from + pos + 4;
         }
     };
     let head_bytes = &buf[..head_end];
@@ -819,29 +857,35 @@ fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
     })
 }
 
-fn read_body(stream: &mut dyn MuxStream, head: &ParsedHead) -> io::Result<Vec<u8>> {
+fn read_body(
+    stream: &mut dyn MuxStream,
+    head: &ParsedHead,
+    max_body: usize,
+) -> io::Result<Vec<u8>> {
     let content_len: usize = match head.headers.get("content-length") {
         None => 0,
         Some(s) => s
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed Content-Length"))?,
     };
-    if content_len > MAX_HTTP_BODY {
+    if content_len > max_body {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut body = Vec::with_capacity(content_len);
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
     let take_left = head.leftover.len().min(content_len);
     body.extend_from_slice(&head.leftover[..take_left]);
+    let mut tmp = [0u8; 16384];
     while body.len() < content_len {
-        if Instant::now() >= deadline {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "HTTP body deadline exceeded",
             ));
-        }
-        let mut tmp = vec![0u8; (content_len - body.len()).min(16384)];
-        let n = stream.read(&mut tmp)?;
+        };
+        let _ = stream.set_read_timeout(Some(rem));
+        let want = (content_len - body.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..want])?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -938,9 +982,27 @@ fn serve_connection(
         return;
     }
 
+    // Reject browser-initiated requests (`Origin` / `Sec-Fetch-Site`) to prevent
+    // Cross-Site WebSocket Hijacking (CSWSH) and CSRF against ambient tailnet IP auth.
+    // Native `MuxClient` never sends browser origin headers.
+    if head.headers.contains_key("origin") || head.headers.contains_key("sec-fetch-site") {
+        backend.log(format!(
+            "rejected browser-origin request on {path} from {}",
+            peer.display_label()
+        ));
+        let _ = write_http_response(
+            stream.as_mut(),
+            "403 Forbidden",
+            "application/json",
+            &[],
+            br#"{"error":"cross-origin browser requests are not allowed"}"#,
+        );
+        return;
+    }
+
     // 2. Single-use pairing code exchange (authenticated by the one-time code itself).
     if head.method == "POST" && path == "/v1/pair/exchange" {
-        let Ok(body) = read_body(stream.as_mut(), &head) else {
+        let Ok(body) = read_body(stream.as_mut(), &head, 4096) else {
             let _ = write_http_response(
                 stream.as_mut(),
                 "400 Bad Request",
@@ -967,6 +1029,7 @@ fn serve_connection(
                     req.client_name,
                     peer.display_label()
                 ));
+                backend.on_status_changed();
                 let resp = PairExchangeResponse {
                     host_name: backend.host_name(),
                     base_url: format!("https://{}", transport.authority()),
@@ -1274,12 +1337,14 @@ fn serve_websocket(
         "client #{client_id} connected: {client_name} ({})",
         peer.display_label()
     ));
+    backend.on_status_changed();
 
     let welcome = ServerMsg::Welcome {
         protocol: PROTOCOL_VERSION,
         capabilities: backend.capabilities(),
         session_id: backend.session_id(),
         host: backend.host_name(),
+        cwd: backend.cwd(),
         client_id,
         policy: perms.clone(),
     };
@@ -1296,6 +1361,7 @@ fn serve_websocket(
         .inner
         .set_write_timeout(Some(Duration::from_secs(10)));
 
+    let mut last_ping = Instant::now();
     loop {
         // 1. Drain outbound queue first.
         let (batch, closed, slow) = outbox.drain_batch();
@@ -1305,6 +1371,7 @@ fn serve_websocket(
                     if ws.send(frame).is_err() {
                         hub.remove_client(client_id);
                         backend.on_client_disconnected(client_id);
+                        backend.on_status_changed();
                         return;
                     }
                 }
@@ -1330,6 +1397,15 @@ fn serve_websocket(
         if closed || stop.load(Ordering::Relaxed) {
             let _ = ws.close(None);
             break;
+        }
+        if last_ping.elapsed() >= Duration::from_secs(20) {
+            if ws
+                .send(tungstenite::Message::Ping(Vec::new().into()))
+                .is_err()
+            {
+                break;
+            }
+            last_ping = Instant::now();
         }
 
         // 2. Poll inbound frame.
@@ -1400,6 +1476,7 @@ fn serve_websocket(
 
     hub.remove_client(client_id);
     backend.on_client_disconnected(client_id);
+    backend.on_status_changed();
     backend.log(format!("client #{client_id} disconnected"));
 }
 
@@ -1424,21 +1501,32 @@ fn dispatch_client_msg(
             buf_id,
             last_seen_rev,
             viewport,
-        } => match backend.subscribe(client_id, buf_id, last_seen_rev, viewport) {
-            Ok(replies) => {
-                hub.set_subscribed(client_id, buf_id, true);
-                for r in replies {
-                    let _ = outbox.try_push(r);
+        } => {
+            // Subscribe before snapshotting so concurrent broadcasts are never missed.
+            hub.set_subscribed(client_id, buf_id, true);
+            match backend.subscribe(client_id, buf_id, last_seen_rev, viewport.clone()) {
+                Ok(mut replies) => {
+                    // Fall back to a single full snapshot if catchup deltas would crowd the outbox.
+                    if last_seen_rev.is_some()
+                        && replies.len() > CLIENT_QUEUE_CAP / 2
+                        && let Ok(full) = backend.subscribe(client_id, buf_id, None, viewport)
+                    {
+                        replies = full;
+                    }
+                    for r in replies {
+                        let _ = outbox.try_push(r);
+                    }
+                }
+                Err((code, message)) => {
+                    hub.set_subscribed(client_id, buf_id, false);
+                    let _ = outbox.try_push(ServerMsg::Error {
+                        code,
+                        message,
+                        client_op_id: None,
+                    });
                 }
             }
-            Err((code, message)) => {
-                let _ = outbox.try_push(ServerMsg::Error {
-                    code,
-                    message,
-                    client_op_id: None,
-                });
-            }
-        },
+        }
         ClientMsg::Unsubscribe { buf_id } => {
             hub.set_subscribed(client_id, buf_id, false);
         }
@@ -1455,6 +1543,10 @@ fn dispatch_client_msg(
                 | ClientMsg::TermResize { .. }
                 | ClientMsg::PromptResponse { .. }
                 | ClientMsg::KillBuffer { .. } => !perms.can_edit,
+                ClientMsg::LspRequest {
+                    kind: super::protocol::RemoteLspKind::Rename { .. },
+                    ..
+                } => !perms.can_edit,
                 ClientMsg::SpecialAction {
                     action: SpecialInput::Command { .. },
                     ..
@@ -1471,10 +1563,16 @@ fn dispatch_client_msg(
                 _ => false,
             };
             if denied {
+                let op_id = match &other {
+                    ClientMsg::TextEdit { client_op_id, .. }
+                    | ClientMsg::GridOp { client_op_id, .. }
+                    | ClientMsg::HexEdit { client_op_id, .. } => Some(*client_op_id),
+                    _ => None,
+                };
                 let _ = outbox.try_push(ServerMsg::Error {
                     code: ErrorCode::Forbidden,
                     message: "permission denied for this access level".into(),
-                    client_op_id: None,
+                    client_op_id: op_id,
                 });
                 return;
             }

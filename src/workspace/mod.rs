@@ -154,8 +154,12 @@ impl Workspace {
             if target.starts_with("macros+pair://") {
                 editor.mux_pair_and_connect(target, None, cx);
             } else {
+                let norm = crate::mux::client::normalize_base_url(&target).ok();
                 let hosts = crate::mux::config::load_hosts(&crate::mux::mux_state_dir());
-                if let Some(saved) = hosts.into_iter().find(|h| h.alias == target) {
+                if let Some(saved) = hosts
+                    .into_iter()
+                    .find(|h| h.alias == target || norm.as_deref() == Some(h.url.as_str()))
+                {
                     let alias = saved.alias.clone();
                     editor.mux_connect(
                         saved.alias,
@@ -165,12 +169,20 @@ impl Workspace {
                         true,
                         cx,
                     );
-                    editor.mux_set_focused_host(Some(alias), cx);
+                    if editor.mux_has_connection(&alias) {
+                        editor.mux_set_focused_host(Some(alias), cx);
+                    } else {
+                        editor.mux_set_auto_focus_on_attach(false);
+                    }
                 } else {
                     let alias = crate::mux::client::default_alias_for_url(&target);
                     let focus_alias = alias.clone();
                     editor.mux_connect(alias, target, None, None, true, cx);
-                    editor.mux_set_focused_host(Some(focus_alias), cx);
+                    if editor.mux_has_connection(&focus_alias) {
+                        editor.mux_set_focused_host(Some(focus_alias), cx);
+                    } else {
+                        editor.mux_set_auto_focus_on_attach(false);
+                    }
                 }
             }
         });

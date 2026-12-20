@@ -369,30 +369,28 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // (mux-focused-host) → active remote-focused host alias, or `""` in hybrid mode.
     {
         let shared = mux.clone();
-        reg.register_fn("mux-focused-host", move || -> SteelVal {
-            s(&shared.lock().unwrap().focused_host)
+        reg.register_fn("mux-focused-host", move || -> String {
+            shared.lock().unwrap().focused_host.clone()
         });
     }
 
     // (mux-host-cwd alias) → remote host's reported working directory, or `""`.
     {
         let shared = mux.clone();
-        reg.register_fn("mux-host-cwd", move |alias: String| -> SteelVal {
+        reg.register_fn("mux-host-cwd", move |alias: String| -> String {
             let st = shared.lock().unwrap();
-            let cwd = st
-                .connected_hosts
+            st.connected_hosts
                 .iter()
                 .find(|h| h.alias == alias)
-                .map(|h| h.cwd.as_str())
-                .unwrap_or("");
-            s(cwd)
+                .map(|h| h.cwd.clone())
+                .unwrap_or_default()
         });
     }
 
     // (mux-attach-launch?) → `#t` while launching a `macros --attach` session
     // (used by `session.scm` to skip local desktop restore/save).
-    reg.register_fn("mux-attach-launch?", || -> SteelVal {
-        b(crate::launch::is_mux_attach_launch())
+    reg.register_fn("mux-attach-launch?", || -> bool {
+        crate::launch::is_mux_attach_launch()
     });
 
     // (mux-focus-host alias): enter remote-focused mode for `alias`, or pass `""`

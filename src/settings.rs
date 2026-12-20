@@ -246,7 +246,6 @@ const OPTIONS: &[OptionSpec] = &[
     flag("mcp-server", false),
     int("mcp-server-port", 7811, Some(1.0), Some(65535.0)),
     text("mcp-server-token", ""),
-    flag("mux-server", false),
     text("mux-transport", "tailscale"),
     text("mux-hostname", ""),
     text("mux-control-url", "https://controlplane.tailscale.com"),
@@ -635,11 +634,8 @@ impl Settings {
     }
 }
 
-#[allow(dead_code)]
 impl Settings {
     option_getters! {
-        /// Whether the HTTPS buffer multiplexer host is enabled.
-        mux_server: bool("mux-server");
         /// Mux transport backend (`"tailscale"` or `"local-https"`).
         mux_transport: str("mux-transport");
         /// Mux Tailscale device hostname override (empty = default `macros-<host>`).
@@ -773,6 +769,14 @@ mod tests {
         assert!(!s.mcp_server());
         assert_eq!(s.mcp_server_port(), 7811);
         assert_eq!(s.mcp_server_token(), None);
+        assert_eq!(s.mux_transport(), "tailscale");
+        assert_eq!(s.mux_hostname(), "");
+        assert_eq!(s.mux_control_url(), "https://controlplane.tailscale.com");
+        assert!(!s.mux_ephemeral());
+        assert_eq!(s.mux_auth_policy(), "owner-only");
+        assert_eq!(s.mux_terminal_resize_policy(), "active");
+        assert_eq!(s.mux_local_https_port(), 7820);
+        assert_eq!(s.mux_exclude_patterns(), "");
         assert!(s.server());
         assert_eq!(s.helm_bevel_top(), 1.0);
         assert_eq!(s.helm_bevel_right(), 1.0);

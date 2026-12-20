@@ -64,10 +64,10 @@
   (helm (list (helm-remote-source-for alias (mux-remote-buffers)))))
 
 (define (helm-buffers)
-  (let ((focused (mux-focused-host))
-        (local-src (list "Local Buffers" (map helm-buffer-candidate (buffer-names))
-                         (list (list "Switch to buffer" 'switch-to-buffer)
-                               (list "Kill buffer"      'kill-buffer-named)))))
+  (let* ((focused (mux-focused-host))
+         (cands (map helm-buffer-candidate (buffer-names)))
+         (actions (list (list "Switch to buffer" 'switch-to-buffer)
+                        (list "Kill buffer"      'kill-buffer-named))))
     (if (not (equal? focused ""))
         (let* ((all-remote (mux-remote-buffers))
                (focused-src (helm-remote-source-for focused all-remote))
@@ -75,10 +75,10 @@
                                     (mux-connected-hosts)))
                (other-srcs (map (lambda (h) (helm-remote-source-for (nth h 0) all-remote))
                                 other-hosts)))
-          (helm (cons focused-src (append other-srcs (list local-src)))))
-        (helm (cons (list "Buffers" (map helm-buffer-candidate (buffer-names))
-                          (list (list "Switch to buffer" 'switch-to-buffer)
-                                (list "Kill buffer"      'kill-buffer-named)))
+          (helm (cons focused-src
+                      (append other-srcs
+                              (list (list "Local Buffers" cands actions))))))
+        (helm (cons (list "Buffers" cands actions)
                     (helm-remote-buffer-sources))))))
 
 ;; Familiar aliases (Emacs names) for the same picker.
@@ -103,13 +103,21 @@
       (expand-file-name
         (if (equal? pattern "") (path-join (buffer-directory) "") pattern)))))
 
+;; True if remote host `alias` currently has a live connected session.
+(define (helm--mux-host-connected? alias)
+  (any? (lambda (h) (and (equal? (nth h 0) alias) (nth h 2)))
+        (mux-connected-hosts)))
+
 ;; Active remote target for context-aware file commands: explicit remote-focused
-;; host first, else the current buffer's remote host (TRAMP-style), else "".
+;; host first, else the current buffer's connected remote host (TRAMP-style), else "".
 (define (helm--mux-target-host)
   (let ((focused (mux-focused-host)))
     (if (not (equal? focused ""))
         focused
-        (mux-remote-buffer-host (current-buffer)))))
+        (let ((buf-host (mux-remote-buffer-host (current-buffer))))
+          (if (and (not (equal? buf-host "")) (helm--mux-host-connected? buf-host))
+              buf-host
+              "")))))
 
 (define *helm-remote-find-host* "")
 (define (helm--open-remote-file-cb path)
@@ -229,6 +237,7 @@
 (register-command 'helm-mini)
 (register-command 'list-buffers)
 (register-command 'helm-find-files)
+(register-command 'helm-find-file-prompt)
 (register-command 'helm-recentf)
 (register-command 'helm-recentf-live)
 (register-command 'helm-occur)

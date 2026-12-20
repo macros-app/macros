@@ -530,6 +530,7 @@ fn spawn_mock_control(
                                                             host_name: "127.0.0.1".into(),
                                                             ipv4: "127.0.0.1".into(),
                                                             derp_port: 443,
+                                                            stun_only: false,
                                                         }],
                                                     },
                                                 );

@@ -61,16 +61,6 @@ pub fn mux_ephemeral_override() -> bool {
     STATE.lock().unwrap().mux_ephemeral
 }
 
-/// The non-flag command-line arguments, as paths.
-#[allow(dead_code)]
-pub fn args() -> Vec<PathBuf> {
-    std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .map(PathBuf::from)
-        .collect()
-}
-
 /// Queue `paths` for the first window, or — once startup is done — return
 /// them for the caller to open now.
 pub fn queue(paths: Vec<PathBuf>) -> Vec<PathBuf> {

@@ -1,4 +1,4 @@
-;; requires: core fundamental lib-transient helm
+;; requires: core fundamental helm
 
 ;; Buffer Multiplexer (*mux*) — Magit-style dashboard for sharing this Macros
 ;; session over HTTPS (Tailscale device via browser login or Local HTTPS),
@@ -28,10 +28,12 @@
   (set! *mux-line-actions* (cons (list line tag payload) *mux-line-actions*)))
 
 (define (mux--action-at-line line)
-  (let loop ((xs *mux-line-actions*))
-    (cond ((null? xs) #f)
-          ((equal? (car (car xs)) line) (car xs))
-          (else (loop (cdr xs))))))
+  (if (not (equal? (current-buffer) "*mux*"))
+      #f
+      (let loop ((xs *mux-line-actions*))
+        (cond ((null? xs) #f)
+              ((equal? (car (car xs)) line) (car xs))
+              (else (loop (cdr xs)))))))
 
 ;; --- *mux* dashboard renderer -----------------------------------------------
 
@@ -53,10 +55,10 @@
          (url (mux--get st "url" ""))
          (auth-url (mux--get st "auth-url" ""))
          (tailnet-ip (mux--get st "tailnet-ip" ""))
-         (bind-addr (mux--get st "bind-addr" ""))
          (fqdn (mux--get st "fqdn" ""))
          (fp (mux--get st "fingerprint" ""))
          (owner-login (mux--get st "owner-login" ""))
+         (listening (and active (equal? state "listening")))
          (clients (mux--get st "clients" '()))
          (pair-code (mux--get st "pairing-code" ""))
          (pair-uri (mux--get st "pairing-uri" ""))
@@ -82,9 +84,13 @@
     ;; Header
     (add-line "Macros Buffer Multiplexer" "magit-section-heading")
     (add-line
-      (if active
-          "  [p] pair (QR)   [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit"
-          "  [s] start hosting   [t] switch transport   [a] attach   [f] focus   [c] menu   [q] quit")
+      (cond
+        (listening
+         "  [p] pair (QR)   [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit")
+        (active
+         "  [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit")
+        (else
+         "  [s] start hosting   [t] switch transport   [a] attach   [f] focus   [c] menu   [q] quit"))
       "comment")
     (when (not (equal? focused-host ""))
       (add-line (string-append "  Remote-Focused Mode: " focused-host
@@ -141,20 +147,21 @@
        (add-line "  Actions:     [p] pair (QR)   [x] stop hosting" "comment")))
     (add-line "" #f)
 
-    ;; Host-only sections (Pairing, Access & Sharing, Connected Clients) —
-    ;; shown only while hosting is active so the idle dashboard stays clean.
+    ;; Host-only sections (Pairing & Connected Clients while listening; Access &
+    ;; Sharing whenever hosting is active) so idle/waiting screens stay clean.
     (when active
-      ;; Section 2: Pairing (5-min single-use code + crisp inline PNG QR)
-      (add-line "Pairing" "magit-section-heading")
-      (if (not (equal? pair-code ""))
-          (begin
-            (add-line (string-append "  Code:        " pair-code
-                                     "  (single-use, expires in " (int->string pair-ttl) "s)")
-                      "magit-label-new")
-            (add-line (string-append "  URI:         " pair-uri) "magit-branch")
-            (set! qr-line (add-line "  QR Code:     [y] copy URI   [r] revoke" "comment")))
-          (add-line "  Press [p] to generate a 5-min pairing code + QR (auto-copies URI)." "comment"))
-      (add-line "" #f)
+      (when listening
+        ;; Section 2: Pairing (5-min single-use code + crisp inline PNG QR)
+        (add-line "Pairing" "magit-section-heading")
+        (if (not (equal? pair-code ""))
+            (begin
+              (add-line (string-append "  Code:        " pair-code
+                                       "  (single-use, expires in " (int->string pair-ttl) "s)")
+                        "magit-label-new")
+              (add-line (string-append "  URI:         " pair-uri) "magit-branch")
+              (set! qr-line (add-line "  QR Code:     [y] copy URI   [r] revoke" "comment")))
+            (add-line "  Press [p] to generate a 5-min pairing code + QR (auto-copies URI)." "comment"))
+        (add-line "" #f))
 
       ;; Section 3: Access & Sharing
       (add-line "Access & Sharing" "magit-section-heading")
@@ -182,23 +189,24 @@
         "comment")
       (add-line "" #f)
 
-      ;; Section 4: Connected Clients
-      (add-line (string-append "Connected Clients (" (int->string (length clients)) ")")
-                "magit-section-heading")
-      (if (null? clients)
-          (add-line "  (none)" "comment")
-          (for-each
-            (lambda (cl)
-              (let* ((cid (nth cl 0))
-                     (who (nth cl 1))
-                     (dev (nth cl 2))
-                     (acc (nth cl 3))
-                     (row (add-line (string-append "  #" (int->string cid) "  " who
-                                                   "  (" dev ")  [" acc "]   [K] kick")
-                                    #f)))
-                (mux--record-action! row 'client cid)))
-            clients))
-      (add-line "" #f))
+      (when listening
+        ;; Section 4: Connected Clients
+        (add-line (string-append "Connected Clients (" (int->string (length clients)) ")")
+                  "magit-section-heading")
+        (if (null? clients)
+            (add-line "  (none)" "comment")
+            (for-each
+              (lambda (cl)
+                (let* ((cid (nth cl 0))
+                       (who (nth cl 1))
+                       (dev (nth cl 2))
+                       (acc (nth cl 3))
+                       (row (add-line (string-append "  #" (int->string cid) "  " who
+                                                     "  (" dev ")  [" acc "]   [K] kick")
+                                      #f)))
+                  (mux--record-action! row 'client cid)))
+              clients))
+        (add-line "" #f)))
 
     ;; Section 5: Connected & Saved Remote Hosts
     (add-line (string-append "Remote Hosts (" (int->string (length connected)) " connected, "
@@ -234,12 +242,11 @@
     (when (and (null? connected) (null? saved))
       (add-line "  No remote hosts yet. Press [a] to paste a macros+pair:// URI or host URL." "comment"))
 
-    ;; Render into *mux*, clear stale inline images, and attach crisp PNG QR if active.
+    ;; Render into *mux* (clears stale inline images) and attach crisp PNG QR if active.
     (let ((text (string-join lines "\n")))
       (if quiet?
           (render-buffer-quiet "*mux*" "mux-mode" text faces)
           (render-buffer "*mux*" "mux-mode" text faces))
-      (clear-line-images)
       (when (and qr-line (not (equal? pair-qr "")))
         (set-line-image qr-line pair-qr 220)))))
 
@@ -367,10 +374,12 @@
   (let ((cur (mux-focused-host)))
     (if (not (equal? cur ""))
         (mux-focus-host "")
-        (let ((buf-host (mux-remote-buffer-host (current-buffer)))
-              (hosts (mux-connected-hosts)))
+        (let* ((buf-host (mux-remote-buffer-host (current-buffer)))
+               (hosts (mux-connected-hosts))
+               (buf-host-live (and (not (equal? buf-host ""))
+                                   (any? (lambda (h) (equal? (nth h 0) buf-host)) hosts))))
           (cond
-            ((not (equal? buf-host "")) (mux-focus-host buf-host))
+            (buf-host-live (mux-focus-host buf-host))
             ((null? hosts) (message "No connected remote hosts to focus (press [a] in *mux* to attach)"))
             ((null? (cdr hosts)) (mux-focus-host (nth (car hosts) 0)))
             (else (helm (list (list "Focus remote host"

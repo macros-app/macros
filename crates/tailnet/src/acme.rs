@@ -230,7 +230,8 @@ pub fn issue_cert_dns01<F>(
 where
     F: FnMut(&str, &str) -> Result<(), String>,
 {
-    issue_cert_dns01_with_account_dir(directory_url, None, domain, publish_txt)
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    issue_cert_dns01_with_account_dir(directory_url, None, domain, &never_stop, publish_txt)
 }
 
 /// Same as [`issue_cert_dns01`], persisting/reusing the ACME ES256 account key
@@ -239,6 +240,7 @@ pub fn issue_cert_dns01_with_account_dir<F>(
     directory_url: Option<&str>,
     account_dir: Option<&Path>,
     domain: &str,
+    stop: &std::sync::atomic::AtomicBool,
     mut publish_txt: F,
 ) -> Result<(String, String), String>
 where
@@ -369,7 +371,7 @@ where
         .map_err(|e| format!("serialize CSR: {e}"))?;
     let csr_b64 = B64URL.encode(csr.der());
 
-    // 8. Poll order until `ready`, aborting early if `invalid`.
+    // 8. Poll order until `ready`, aborting early if `invalid` or cancelled.
     let poll_step = if is_local_mock {
         Duration::from_millis(100)
     } else {
@@ -377,6 +379,9 @@ where
     };
     let poll_max = if is_local_mock { 30 } else { 45 };
     for _ in 0..poll_max {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("ACME certificate provisioning cancelled".into());
+        }
         if order.status == "ready" || order.status == "valid" {
             break;
         }
@@ -387,6 +392,12 @@ where
         let poll = jws_post_as_get(&order_url, &acct_key, &kid, &mut nonce)?;
         order =
             serde_json::from_slice(&poll.body).map_err(|e| format!("parse polled order: {e}"))?;
+    }
+    if order.status != "ready" && order.status != "valid" {
+        return Err(format!(
+            "ACME DNS-01 order timed out in state '{}' for {domain}",
+            order.status
+        ));
     }
 
     if order.status != "valid" {
@@ -403,6 +414,9 @@ where
     }
 
     for _ in 0..poll_max {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("ACME certificate provisioning cancelled".into());
+        }
         if order.certificate.is_some() && order.status == "valid" {
             break;
         }
@@ -413,6 +427,12 @@ where
         let poll = jws_post_as_get(&order_url, &acct_key, &kid, &mut nonce)?;
         order =
             serde_json::from_slice(&poll.body).map_err(|e| format!("parse final order: {e}"))?;
+    }
+    if order.status != "valid" {
+        return Err(format!(
+            "ACME certificate finalization timed out in state '{}' for {domain}",
+            order.status
+        ));
     }
 
     let cert_url = order

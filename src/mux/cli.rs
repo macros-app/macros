@@ -21,17 +21,28 @@ pub struct MuxCliFlags {
 pub fn parse_gui_args(args: &[String]) -> MuxCliFlags {
     let mut out = MuxCliFlags::default();
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < args.len() {
+        if after_double_dash {
+            out.remaining_files.push(std::path::PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
             "--attach" | "--mux-attach" => {
-                if let Some(val) = args.get(i + 1) {
+                if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
                     out.attach = Some(val.clone());
                     i += 2;
                     continue;
                 }
             }
             "--mux-name" => {
-                if let Some(val) = args.get(i + 1) {
+                if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
                     out.mux_name = Some(val.clone());
                     i += 2;
                     continue;
@@ -111,9 +122,9 @@ pub fn run_mux_list(args: &[String]) -> i32 {
         match pair_exchange(&pair, &client_name) {
             Ok(resp) => (
                 pair.default_alias(),
-                resp.base_url,
+                pair.base_url(),
                 token.or(resp.token),
-                fingerprint.or(resp.cert_fingerprint).or(pair.fingerprint),
+                fingerprint.or(pair.fingerprint).or(resp.cert_fingerprint),
             ),
             Err(e) => {
                 eprintln!("macros --mux-list: pairing exchange failed: {e}");

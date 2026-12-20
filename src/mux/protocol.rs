@@ -661,6 +661,8 @@ pub enum ServerMsg {
         capabilities: Vec<String>,
         session_id: String,
         host: String,
+        #[serde(default)]
+        cwd: String,
         client_id: ClientId,
         policy: PeerPermissions,
     },

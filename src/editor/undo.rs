@@ -275,6 +275,24 @@ impl Editor {
         if self.refuse_read_only(cx) {
             return;
         }
+        if let Some(remote) = self.active.remote.clone() {
+            if remote.kind == crate::mux::BufferKind::Text {
+                if let Some(conn) = self
+                    .mux_clients
+                    .connections
+                    .get(&remote.host_alias)
+                    .filter(|c| c.connected && !remote.disconnected)
+                {
+                    conn.handle.send(crate::mux::protocol::ClientMsg::TextUndo {
+                        buf_id: remote.remote_buf_id,
+                        redo: false,
+                    });
+                } else {
+                    self.echo(format!("mux: not connected to '{}'", remote.host_alias), cx);
+                }
+            }
+            return;
+        }
         let Some((parent, group)) = self.active.undo.undo_group() else {
             self.echo("No further undo information", cx);
             return;
@@ -305,6 +323,24 @@ impl Editor {
     /// (undo-tree semantics — the last branch you came from / created).
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
         if self.refuse_read_only(cx) {
+            return;
+        }
+        if let Some(remote) = self.active.remote.clone() {
+            if remote.kind == crate::mux::BufferKind::Text {
+                if let Some(conn) = self
+                    .mux_clients
+                    .connections
+                    .get(&remote.host_alias)
+                    .filter(|c| c.connected && !remote.disconnected)
+                {
+                    conn.handle.send(crate::mux::protocol::ClientMsg::TextUndo {
+                        buf_id: remote.remote_buf_id,
+                        redo: true,
+                    });
+                } else {
+                    self.echo(format!("mux: not connected to '{}'", remote.host_alias), cx);
+                }
+            }
             return;
         }
         let Some((child, group)) = self.active.undo.redo_child() else {

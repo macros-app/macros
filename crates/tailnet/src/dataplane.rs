@@ -25,8 +25,7 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use crate::control::NetmapState;
 use crate::http::{MaybeTlsStream, connect_endpoint, read_exact_retrying, read_http_head_exact};
 use crate::noise::{
-    Keypair, WG_MSG_INITIATION, WG_MSG_RESPONSE, WG_MSG_TRANSPORT, WgHandshakeInitiator, WgSession,
-    nacl_box_seal, wg_finish_initiator, wg_respond_with_ts,
+    Keypair, WG_MSG_INITIATION, WG_MSG_TRANSPORT, WgSession, nacl_box_seal, wg_respond_with_ts,
 };
 use crate::types::{TailnetConn, TailnetStream};
 
@@ -178,7 +177,12 @@ impl DerpClient {
             Ok((DERP_FRAME_KEEP_ALIVE, _)) => Ok(None),
             Ok(_) => Ok(None),
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
             {
                 Ok(None)
             }
@@ -191,18 +195,20 @@ impl DerpClient {
 
 struct PeerSessionSlot {
     current: WgSession,
+    /// Newly responded rekey session awaiting the initiator's first Type 4
+    /// packet (WireGuard §5.3/§6.2) so outbound TX does not jump ahead of peer.
+    next: Option<WgSession>,
     previous: Option<(WgSession, Instant)>,
 }
 
 /// Manages active WireGuard handshakes & sessions for all Tailnet peers,
-/// supporting seamless 120s rekeying (keeping previous session for 180s) and
-/// anti-replay TAI64N timestamp checks.
+/// supporting seamless 120s rekeying (keeping `next` until confirmed and
+/// `previous` for 180s) and anti-replay TAI64N timestamp checks.
 pub struct WgPeerTable {
     local_key: Keypair,
     next_index: u32,
     sessions_by_peer: HashMap<[u8; 32], PeerSessionSlot>,
     last_tai64n: HashMap<[u8; 32], [u8; 12]>,
-    pending_inits: HashMap<[u8; 32], WgHandshakeInitiator>,
 }
 
 /// Result of processing one incoming WireGuard packet: an optional handshake
@@ -219,7 +225,6 @@ impl WgPeerTable {
             next_index: 100,
             sessions_by_peer: HashMap::new(),
             last_tai64n: HashMap::new(),
-            pending_inits: HashMap::new(),
         }
     }
 
@@ -229,15 +234,17 @@ impl WgPeerTable {
         id
     }
 
-    fn install_session(&mut self, peer_pub: [u8; 32], session: WgSession) {
+    fn install_responder_session(&mut self, peer_pub: [u8; 32], session: WgSession) {
         if let Some(slot) = self.sessions_by_peer.get_mut(&peer_pub) {
-            let old = std::mem::replace(&mut slot.current, session);
-            slot.previous = Some((old, Instant::now()));
+            // Keep transmitting on `current` until the peer proves it installed
+            // `next` by sending a valid Type 4 packet with `next.local_index`.
+            slot.next = Some(session);
         } else {
             self.sessions_by_peer.insert(
                 peer_pub,
                 PeerSessionSlot {
                     current: session,
+                    next: None,
                     previous: None,
                 },
             );
@@ -279,20 +286,9 @@ impl WgPeerTable {
                     return Err("WireGuard initiation replayed TAI64N timestamp".into());
                 }
                 self.last_tai64n.insert(peer_pub, ts);
-                self.install_session(peer_pub, session);
+                self.install_responder_session(peer_pub, session);
                 Ok(WgPacketOutcome {
                     response: Some(resp),
-                    decrypted_ip: None,
-                })
-            }
-            WG_MSG_RESPONSE => {
-                let Some(init) = self.pending_inits.remove(&src_peer) else {
-                    return Err("unexpected WireGuard response without pending init".into());
-                };
-                let session = wg_finish_initiator(init, pkt)?;
-                self.install_session(src_peer, session);
-                Ok(WgPacketOutcome {
-                    response: None,
                     decrypted_ip: None,
                 })
             }
@@ -311,6 +307,23 @@ impl WgPeerTable {
                 }
                 let ip = if recv_idx == slot.current.local_index {
                     slot.current.decapsulate(pkt)?
+                } else if slot
+                    .next
+                    .as_ref()
+                    .is_some_and(|n| recv_idx == n.local_index)
+                {
+                    let mut next = slot.next.take().unwrap();
+                    match next.decapsulate(pkt) {
+                        Ok(ip) => {
+                            let old = std::mem::replace(&mut slot.current, next);
+                            slot.previous = Some((old, Instant::now()));
+                            ip
+                        }
+                        Err(e) => {
+                            slot.next = Some(next);
+                            return Err(e);
+                        }
+                    }
                 } else if let Some((ref mut prev, _)) = slot.previous
                     && recv_idx == prev.local_index
                 {
@@ -416,6 +429,7 @@ struct PipeInner {
     closed_rx: bool,
     closed_tx: bool,
     read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
     nonblocking: bool,
 }
 
@@ -479,6 +493,9 @@ impl ChannelPipe {
 
 impl Read for ChannelPipe {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         let (lock, cv) = &*self.inner;
         let mut g = lock.lock().unwrap();
         let deadline = g.read_timeout.map(|d| Instant::now() + d);
@@ -520,19 +537,55 @@ impl Read for ChannelPipe {
     }
 }
 
+const CHANNEL_PIPE_TX_CAP: usize = 2 * 1024 * 1024;
+const MAX_ACTIVE_TAILNET_CONNS: usize = 128;
+
 impl Write for ChannelPipe {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let (lock, cv) = &*self.inner;
         let mut g = lock.lock().unwrap();
+        let deadline = g.write_timeout.map(|d| Instant::now() + d);
+        while g.tx.len() >= CHANNEL_PIPE_TX_CAP && !g.closed_tx {
+            if g.nonblocking {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "tailnet tx buffer full",
+                ));
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tailnet write timeout",
+                    ));
+                }
+                let (ng, res) = cv.wait_timeout(g, dl - now).unwrap();
+                g = ng;
+                if res.timed_out() && g.tx.len() >= CHANNEL_PIPE_TX_CAP && !g.closed_tx {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tailnet write timeout",
+                    ));
+                }
+            } else {
+                g = cv.wait(g).unwrap();
+            }
+        }
         if g.closed_tx {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "tailnet stream closed",
             ));
         }
-        g.tx.extend(buf);
+        let avail = CHANNEL_PIPE_TX_CAP.saturating_sub(g.tx.len());
+        let n = buf.len().min(avail);
+        g.tx.extend(&buf[..n]);
         cv.notify_all();
-        Ok(buf.len())
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -586,7 +639,10 @@ impl TailnetStream for TailnetTlsStream {
         Ok(())
     }
 
-    fn set_write_timeout(&self, _dur: Option<Duration>) -> io::Result<()> {
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        let (lock, cv) = &*self.inner.sock.inner;
+        lock.lock().unwrap().write_timeout = dur;
+        cv.notify_all();
         Ok(())
     }
 
@@ -618,7 +674,7 @@ pub struct TailnetDataPlane {
     peers: WgPeerTable,
     netmap: Arc<RwLock<NetmapState>>,
     tls_cfg: Arc<ServerConfig>,
-    accept_tx: std::sync::mpsc::Sender<TailnetConn>,
+    accept_tx: std::sync::mpsc::SyncSender<TailnetConn>,
     start_instant: Instant,
 }
 
@@ -630,7 +686,7 @@ impl TailnetDataPlane {
         listen_port: u16,
         netmap: Arc<RwLock<NetmapState>>,
         tls_cfg: Arc<ServerConfig>,
-        accept_tx: std::sync::mpsc::Sender<TailnetConn>,
+        accept_tx: std::sync::mpsc::SyncSender<TailnetConn>,
     ) -> Self {
         let mut device = VirtualIpDevice::new();
         let cfg = IfaceConfig::new(HardwareAddress::Ip);
@@ -700,34 +756,46 @@ impl TailnetDataPlane {
         let now = self.smol_now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
 
-        // 1. Check listener sockets for newly established TCP connections.
+        // 1. Check listener sockets for newly established (or closed/aborted) TCP connections.
         let mut newly_accepted = Vec::new();
         for slot in &mut self.listeners {
             let handle = *slot;
             let sock = self.sockets.get_mut::<TcpSocket>(handle);
+            if sock.state() == TcpState::Closed && sock.remote_endpoint().is_none() {
+                // Replenish listener slot aborted by SYN+RST before handshake completed.
+                self.sockets.remove(handle);
+                *slot = spawn_listener_socket(&mut self.sockets, self.listen_port);
+                continue;
+            }
             if sock.state() != TcpState::Listen && sock.remote_endpoint().is_some() {
                 let remote_ep = sock.remote_endpoint().unwrap();
                 let remote_ip = smol_to_std_ip(remote_ep.addr);
-                let pipe = ChannelPipe::with_initial_read_timeout(Duration::from_secs(10));
-                let peer_identity = self
-                    .netmap
-                    .read()
-                    .unwrap()
-                    .whois_by_ip(remote_ip, remote_ep.port);
-                let accepted_ok = TailnetTlsStream::new(self.tls_cfg.clone(), pipe.clone())
-                    .ok()
-                    .and_then(|tls_stream| {
-                        self.accept_tx
-                            .send(TailnetConn {
-                                stream: Box::new(tls_stream),
-                                peer: peer_identity,
-                            })
+                let accepted_ok =
+                    if self.active.len() + newly_accepted.len() < MAX_ACTIVE_TAILNET_CONNS {
+                        let pipe = ChannelPipe::with_initial_read_timeout(Duration::from_secs(10));
+                        let peer_identity = self
+                            .netmap
+                            .read()
+                            .unwrap()
+                            .whois_by_ip(remote_ip, remote_ep.port);
+                        TailnetTlsStream::new(self.tls_cfg.clone(), pipe.clone())
                             .ok()
-                    })
-                    .is_some();
-                if accepted_ok {
+                            .and_then(|tls_stream| {
+                                self.accept_tx
+                                    .try_send(TailnetConn {
+                                        stream: Box::new(tls_stream),
+                                        peer: peer_identity,
+                                    })
+                                    .ok()
+                                    .map(|()| pipe)
+                            })
+                    } else {
+                        None
+                    };
+                if let Some(pipe) = accepted_ok {
                     newly_accepted.push(ActiveTcpConn { handle, pipe });
                 } else {
+                    sock.abort();
                     self.sockets.remove(handle);
                 }
                 // Replace listener slot with a fresh listening socket.
@@ -746,6 +814,18 @@ impl TailnetDataPlane {
                     (data.len(), ())
                 });
             }
+            if matches!(
+                sock.state(),
+                TcpState::CloseWait
+                    | TcpState::Closing
+                    | TcpState::LastAck
+                    | TcpState::TimeWait
+                    | TcpState::Closed
+            ) && !sock.can_recv()
+            {
+                // Peer closed its send half: wake blocked readers with EOF immediately.
+                conn.pipe.mark_net_closed();
+            }
             if sock.can_send() {
                 let avail = sock.send_capacity().saturating_sub(sock.send_queue());
                 if avail > 0 {
@@ -759,6 +839,8 @@ impl TailnetDataPlane {
                             for &b in out[sent..].iter().rev() {
                                 g.tx.push_front(b);
                             }
+                        } else {
+                            conn.pipe.inner.1.notify_all();
                         }
                     }
                 }
@@ -826,7 +908,9 @@ impl TailnetDataPlane {
             }
 
             if last_keepalive.elapsed() >= Duration::from_secs(30) {
-                let _ = derp.send_keepalive();
+                if derp.send_keepalive().is_err() {
+                    return;
+                }
                 last_keepalive = Instant::now();
             }
         }

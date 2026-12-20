@@ -8191,7 +8191,7 @@ dependencies = [
 name = "tailnet"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake2",
  "bytes",
  "chacha20poly1305",
@@ -8210,7 +8210,7 @@ dependencies = [
  "salsa20",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "smoltcp",
  "tokio",
  "webpki-roots",

@@ -6,13 +6,14 @@
 //! kinds (Text, Special, Terminal, Grid, Hex) through Macros's existing GPUI
 //! renderers without spawning local PTYs or touching remote filesystems directly.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures::StreamExt;
 use gpui::{AsyncApp, Context, Task, WeakEntity};
+use unicode_width::UnicodeWidthChar as _;
 
 use super::*;
 use crate::mux::client::{
@@ -57,12 +58,6 @@ pub(crate) fn remote_buffer_name(host_alias: &str, remote_name: &str) -> String 
     format!("{host_alias}:{remote_name}")
 }
 
-/// Split a `host:name` remote buffer name into `(host, name)` if `doc` is remote.
-#[allow(dead_code)]
-pub(crate) fn split_remote_name(full: &str) -> Option<(&str, &str)> {
-    full.split_once(':')
-}
-
 /// Metadata attached to a [`Document`] that proxies a buffer on a remote host.
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteDocHandle {
@@ -71,8 +66,10 @@ pub(crate) struct RemoteDocHandle {
     pub remote_name: String,
     pub kind: BufferKind,
     pub rev: u64,
-    /// Unacknowledged optimistic local edits `(client_op_id, edits)` for OT reconciliation.
-    pub inflight: VecDeque<(u64, Vec<ByteEdit>)>,
+    /// Single in-flight unacknowledged edit batch `(client_op_id, edits)` (Jupiter OT).
+    pub inflight: Option<(u64, Vec<ByteEdit>)>,
+    /// Local edits queued while `inflight` awaits ACK; flushed on next ACK.
+    pub pending: Vec<ByteEdit>,
     /// Live remote peers editing/viewing this same buffer.
     pub remote_peers: Vec<RemotePeerCursor>,
     /// True while the underlying host connection is disconnected/reconnecting.
@@ -113,6 +110,8 @@ impl RemoteTerminalState {
                 let italic = (run.flags & 2) != 0;
                 let underline = (run.flags & 4) != 0;
                 for ch in run.text.chars() {
+                    let w = ch.width().unwrap_or(1);
+                    let wide = w == 2;
                     if ch != ' ' || bg.is_some() || underline {
                         cells.push(crate::terminal::TermCell {
                             col,
@@ -123,10 +122,10 @@ impl RemoteTerminalState {
                             bold,
                             italic,
                             underline,
-                            wide: false,
+                            wide,
                         });
                     }
-                    col += 1;
+                    col += w.max(1);
                 }
             }
         }
@@ -412,8 +411,17 @@ impl Editor {
             conn.handle.close();
             self.mark_host_docs_disconnected(alias, true);
             self.mux_clients.pending_open_files.remove(alias);
+            if self
+                .mux_clients
+                .active_remote_prompt
+                .as_ref()
+                .is_some_and(|(a, _)| a == alias)
+            {
+                self.mux_clients.active_remote_prompt = None;
+            }
             if self.mux_clients.focused_host.as_deref() == Some(alias) {
                 self.mux_clients.focused_host = None;
+                self.mux_clients.auto_focus_on_attach = false;
                 self.set_mode_line_slot("mux-focus".into(), String::new());
             }
             self.echo(format!("mux: disconnected from {alias}"), cx);
@@ -424,6 +432,11 @@ impl Editor {
     /// Enable one-shot auto-focus + auto-open for a `macros --attach` launch.
     pub(crate) fn mux_set_auto_focus_on_attach(&mut self, enabled: bool) {
         self.mux_clients.auto_focus_on_attach = enabled;
+    }
+
+    /// True if a mux client connection exists under `alias`.
+    pub(crate) fn mux_has_connection(&self, alias: &str) -> bool {
+        self.mux_clients.connections.contains_key(alias)
     }
 
     /// Enter remote-focused mode for `alias`, or exit back to hybrid mode (`None`).
@@ -448,6 +461,7 @@ impl Editor {
             }
             None => {
                 let prev = self.mux_clients.focused_host.take();
+                self.mux_clients.auto_focus_on_attach = false;
                 self.set_mode_line_slot("mux-focus".into(), String::new());
                 if let Some(p) = prev {
                     self.echo(
@@ -546,7 +560,8 @@ impl Editor {
             remote_name: summary.name.clone(),
             kind: summary.kind,
             rev: summary.rev,
-            inflight: VecDeque::new(),
+            inflight: None,
+            pending: Vec::new(),
             remote_peers: Vec::new(),
             disconnected: !conn.connected,
             suppress_send: false,
@@ -595,6 +610,8 @@ impl Editor {
     // ── Local -> Remote forwarding hooks ────────────────────────────────────
 
     /// Called by `apply_tracked_replace` when the local user edits a remote Text buffer.
+    /// Uses single-in-flight Jupiter OT: at most one unacknowledged `TextEdit` is
+    /// in flight per buffer; additional edits accumulate in `pending` and flush on ACK.
     pub(super) fn mux_client_on_local_text_edit(
         &mut self,
         doc_id: BufferId,
@@ -608,19 +625,29 @@ impl Editor {
         let Some(remote) = doc.remote.as_deref() else {
             return;
         };
-        if remote.suppress_send || remote.kind != BufferKind::Text {
+        if remote.suppress_send || remote.kind != BufferKind::Text || remote.disconnected {
             return;
         }
         let alias = remote.host_alias.clone();
         let remote_buf_id = remote.remote_buf_id;
         let base_rev = remote.rev;
-        let op_id = self.mux_clients.alloc_op_id();
+        let has_inflight = remote.inflight.is_some();
         let edit = ByteEdit::new(start, old_end, inserted);
 
+        if has_inflight {
+            if let Some(doc_mut) = self.doc_by_id_mut(doc_id)
+                && let Some(r) = doc_mut.remote.as_deref_mut()
+            {
+                r.pending.push(edit);
+            }
+            return;
+        }
+
+        let op_id = self.mux_clients.alloc_op_id();
         if let Some(doc_mut) = self.doc_by_id_mut(doc_id)
             && let Some(r) = doc_mut.remote.as_deref_mut()
         {
-            r.inflight.push_back((op_id, vec![edit.clone()]));
+            r.inflight = Some((op_id, vec![edit.clone()]));
         }
         if let Some(conn) = self.mux_clients.connections.get(&alias) {
             conn.handle.send(ClientMsg::TextEdit {
@@ -823,13 +850,14 @@ impl Editor {
                 }
             }
             MuxClientUiEvent::PairFailed { reason } => {
+                self.mux_clients.auto_focus_on_attach = false;
                 self.echo(format!("mux: pairing failed: {reason}"), cx);
                 self.refresh_mux_dashboard(cx);
                 cx.notify();
             }
             MuxClientUiEvent::BlobReady { sha256, path } => {
                 self.mux_clients.pending_blobs.remove(&sha256);
-                self.attach_downloaded_blob(&sha256, &path);
+                self.ensure_remote_image_decoded(path, cx);
                 cx.notify();
             }
             MuxClientUiEvent::BlobFailed { sha256 } => {
@@ -888,6 +916,17 @@ impl Editor {
                         if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
                             conn.connected = false;
                             conn.last_error = Some(reason);
+                        }
+                        if self
+                            .mux_clients
+                            .active_remote_prompt
+                            .as_ref()
+                            .is_some_and(|(a, _)| a == &alias)
+                        {
+                            self.mux_clients.active_remote_prompt = None;
+                        }
+                        if self.mux_clients.focused_host.as_deref() == Some(alias.as_str()) {
+                            self.mux_clients.auto_focus_on_attach = false;
                         }
                         self.mark_host_docs_disconnected(&alias, true);
                         self.mux_ui_changed(cx);
@@ -964,6 +1003,7 @@ impl Editor {
                     && let Some(r) = doc.remote.as_deref_mut()
                 {
                     r.disconnected = true;
+                    r.remote_peers.clear();
                 }
                 self.publish_mux_ui_snapshot();
                 self.refresh_mux_dashboard(cx);
@@ -981,15 +1021,31 @@ impl Editor {
                         conn.remote_buffers.push(summary.clone());
                     }
                 }
-                if let Some(doc) = self.remote_doc_mut(alias, summary.buf_id) {
-                    doc.name = full_new;
+                let renamed = if let Some(doc) = self.remote_doc_mut(alias, summary.buf_id) {
+                    let old_name = std::mem::replace(&mut doc.name, full_new.clone());
                     doc.modified = summary.modified;
                     doc.read_only = summary.read_only || summary.kind == BufferKind::Special;
                     if let Some(r) = doc.remote.as_deref_mut() {
                         r.remote_name = summary.name;
                     }
+                    (old_name != full_new).then_some(old_name)
+                } else {
+                    None
+                };
+                if let Some(old_name) = renamed {
+                    for pane in &mut self.panes {
+                        if pane.buffer == old_name {
+                            pane.buffer = full_new.clone();
+                        }
+                    }
+                    for rt in self.mux_clients.remote_terminals.values_mut() {
+                        if rt.buffer_name == old_name {
+                            rt.buffer_name = full_new.clone();
+                        }
+                    }
                 }
                 self.publish_mux_ui_snapshot();
+                cx.notify();
             }
             ServerMsg::TextSnapshot {
                 buf_id,
@@ -1003,11 +1059,13 @@ impl Editor {
                     if let Some(r) = doc.remote.as_deref_mut() {
                         r.suppress_send = true;
                         r.rev = rev;
-                        r.inflight.clear();
+                        r.inflight = None;
+                        r.pending.clear();
                         r.disconnected = false;
                     }
                     let old_len = doc.buffer.len();
                     doc.buffer.replace(0..old_len, &text);
+                    doc.reset_undo();
                     let clamped = doc.selected_range.end.min(doc.buffer.len());
                     doc.selected_range = clamped..clamped;
                     doc.modified = meta.modified;
@@ -1016,14 +1074,16 @@ impl Editor {
                     if meta.special_mode.is_none() && doc.highlighter.is_none() {
                         let hint = meta.path.as_deref().unwrap_or(&meta.name);
                         attach_remote_language(doc, hint);
+                    } else if let Some(h) = doc.highlighter.as_mut() {
+                        h.set_text(doc.buffer.rope());
                     }
                     if let Some(r) = doc.remote.as_deref_mut() {
                         r.suppress_send = false;
                     }
                 }
                 self.apply_remote_decorations(alias, buf_id, *decorations, cx);
-                if is_active && let Some(h) = self.active.highlighter.as_mut() {
-                    h.reparse(self.active.buffer.rope());
+                if is_active {
+                    self.lines.clear();
                 }
                 cx.notify();
             }
@@ -1046,21 +1106,25 @@ impl Editor {
                     .map(|c| c.client_id)
                     .unwrap_or(1);
                 let is_active = self.is_remote_doc_active(alias, buf_id);
+                let mut flush_pending: Option<Vec<ByteEdit>> = None;
                 if let Some(doc) = self.remote_doc_mut(alias, buf_id) {
                     let to_apply: Vec<ByteEdit> = if let Some(r) = doc.remote.as_deref_mut() {
                         r.rev = rev;
                         if origin_client == my_client_id
                             && let Some(ack_id) = ack_client_op
-                            && r.inflight.front().is_some_and(|(id, _)| *id == ack_id)
+                            && r.inflight.as_ref().is_some_and(|(id, _)| *id == ack_id)
                         {
-                            // Our own optimistic edit was acknowledged by the host!
-                            r.inflight.pop_front();
+                            // Our single in-flight edit was acknowledged by the host!
+                            r.inflight = None;
+                            if !r.pending.is_empty() {
+                                flush_pending = Some(std::mem::take(&mut r.pending));
+                            }
                             Vec::new()
                         } else {
-                            // Transform incoming edits against any unacked local edits
-                            // using our real assigned `client_id` & `origin_client` for exact TP1!
+                            // Transform incoming edits against in-flight then queued pending edits
+                            // using our assigned `client_id` & `origin_client` for exact Jupiter OT!
                             let mut incoming = edits;
-                            for (_, local_edits) in r.inflight.iter_mut() {
+                            if let Some((_, local_edits)) = r.inflight.as_mut() {
                                 let (next_local, next_inc) = transform_batch(
                                     local_edits,
                                     &incoming,
@@ -1068,6 +1132,16 @@ impl Editor {
                                     origin_client,
                                 );
                                 *local_edits = next_local;
+                                incoming = next_inc;
+                            }
+                            if !r.pending.is_empty() {
+                                let (next_pending, next_inc) = transform_batch(
+                                    &r.pending,
+                                    &incoming,
+                                    my_client_id,
+                                    origin_client,
+                                );
+                                r.pending = next_pending;
                                 incoming = next_inc;
                             }
                             incoming
@@ -1085,7 +1159,45 @@ impl Editor {
                             let len = doc.buffer.len();
                             let start = doc.buffer.snap(edit.start.min(len));
                             let end = doc.buffer.snap(edit.end.min(len)).max(start);
+                            let positions = doc.highlighter.is_some().then(|| {
+                                (
+                                    start,
+                                    end,
+                                    doc.buffer.point_at(start),
+                                    doc.buffer.point_at(end),
+                                )
+                            });
+                            let removed_newlines = doc.buffer.line_index_at_byte(end)
+                                - doc.buffer.line_index_at_byte(start);
                             doc.buffer.replace(start..end, &edit.text);
+                            let line_delta = edit.text.matches('\n').count() as isize
+                                - removed_newlines as isize;
+                            let start_line = doc.buffer.byte_to_position(start).0;
+                            doc.overlays.adjust_for_edit(
+                                start,
+                                end,
+                                edit.text.len(),
+                                line_delta,
+                                start_line,
+                                false,
+                            );
+                            if let Some((start_byte, old_end_byte, start_point, old_end_point)) =
+                                positions
+                            {
+                                let new_end_byte = start_byte + edit.text.len();
+                                let new_end_point = doc.buffer.point_at(new_end_byte);
+                                if let Some(h) = doc.highlighter.as_mut() {
+                                    h.apply_edit(&crate::highlight::Edit {
+                                        start_byte,
+                                        old_end_byte,
+                                        new_end_byte,
+                                        start_point,
+                                        old_end_point,
+                                        new_end_point,
+                                    });
+                                    h.reparse(doc.buffer.rope());
+                                }
+                            }
                             pt = transform_pos(pt, edit, true).min(doc.buffer.len());
                         }
                         doc.selected_range = pt..pt;
@@ -1094,8 +1206,24 @@ impl Editor {
                         }
                     }
                 }
-                if is_active && let Some(h) = self.active.highlighter.as_mut() {
-                    h.reparse(self.active.buffer.rope());
+                if let Some(pending_edits) = flush_pending {
+                    let next_op_id = self.mux_clients.alloc_op_id();
+                    if let Some(doc) = self.remote_doc_mut(alias, buf_id)
+                        && let Some(r) = doc.remote.as_deref_mut()
+                    {
+                        r.inflight = Some((next_op_id, pending_edits.clone()));
+                    }
+                    if let Some(conn) = self.mux_clients.connections.get(alias) {
+                        conn.handle.send(ClientMsg::TextEdit {
+                            buf_id,
+                            base_rev: rev,
+                            client_op_id: next_op_id,
+                            edits: pending_edits,
+                        });
+                    }
+                }
+                if is_active {
+                    self.lines.clear();
                 }
                 cx.notify();
             }
@@ -1267,10 +1395,14 @@ impl Editor {
                 cx.notify();
             }
             ServerMsg::PresenceUpdate { buf_id, peers } => {
+                let my_client_id = self.mux_clients.connections.get(alias).map(|c| c.client_id);
                 if let Some(doc) = self.remote_doc_mut(alias, buf_id)
                     && let Some(r) = doc.remote.as_deref_mut()
                 {
-                    r.remote_peers = peers;
+                    r.remote_peers = peers
+                        .into_iter()
+                        .filter(|p| Some(p.client_id) != my_client_id)
+                        .collect();
                 }
                 cx.notify();
             }
@@ -1281,7 +1413,8 @@ impl Editor {
                 prompt,
                 candidates: _,
             } => {
-                self.mux_clients.active_remote_prompt = Some((alias.to_string(), prompt_id));
+                // Open the minibuffer FIRST so its stale-prompt cleanup cancels
+                // any prior prompt rather than the new one we are about to record.
                 match kind {
                     PromptKind::Confirm => {
                         self.open_minibuffer(
@@ -1300,6 +1433,7 @@ impl Editor {
                         );
                     }
                 }
+                self.mux_clients.active_remote_prompt = Some((alias.to_string(), prompt_id));
                 cx.notify();
             }
             ServerMsg::HostShuttingDown { reason } => {
@@ -1315,15 +1449,16 @@ impl Editor {
                 client_op_id,
             } => {
                 if let Some(op_id) = client_op_id {
-                    // Roll back rejected optimistic edit by clearing inflight and
-                    // requesting a clean snapshot from the host!
+                    // Roll back rejected optimistic edit by clearing inflight/pending
+                    // and requesting a clean snapshot from the host!
                     let mut to_resync = Vec::new();
                     for doc in self.docs_mut() {
                         if let Some(r) = doc.remote.as_deref_mut()
                             && r.host_alias == alias
-                            && r.inflight.iter().any(|(id, _)| *id == op_id)
+                            && r.inflight.as_ref().is_some_and(|(id, _)| *id == op_id)
                         {
-                            r.inflight.clear();
+                            r.inflight = None;
+                            r.pending.clear();
                             to_resync.push(r.remote_buf_id);
                         }
                     }
@@ -1362,6 +1497,7 @@ impl Editor {
         let _ = std::fs::create_dir_all(&blob_dir);
 
         let mut to_fetch: Vec<String> = Vec::new();
+        let mut to_decode: Vec<PathBuf> = Vec::new();
         if let Some(doc) = self.remote_doc_mut(alias, buf_id) {
             doc.line_faces = dec
                 .line_faces
@@ -1418,14 +1554,22 @@ impl Editor {
             doc.overlays.fold_markers = dec.fold_markers;
             doc.line_images.clear();
             for img in dec.line_images {
-                let cached = blob_dir.join(format!("{}.png", img.sha256));
+                if img.sha256.len() != 64 || !img.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let sha = img.sha256.to_ascii_lowercase();
+                let cached = blob_dir.join(format!("{sha}.png"));
                 if cached.exists() {
+                    to_decode.push(cached.clone());
                     doc.line_images.insert(img.line, (cached, img.width));
                 } else {
                     doc.line_images.insert(img.line, (cached, img.width));
-                    to_fetch.push(img.sha256);
+                    to_fetch.push(sha);
                 }
             }
+        }
+        for path in to_decode {
+            self.ensure_remote_image_decoded(path, cx);
         }
 
         if !to_fetch.is_empty()
@@ -1461,9 +1605,26 @@ impl Editor {
         }
     }
 
-    fn attach_downloaded_blob(&mut self, _sha256: &str, _path: &std::path::Path) {
-        // The placeholder path was already inserted into `doc.line_images`; calling
-        // `cx.notify()` causes GPUI to re-load the freshly written PNG file!
+    fn ensure_remote_image_decoded(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.image_cache.contains_key(&path) {
+            return;
+        }
+        let decode_path = path.clone();
+        let decode = cx
+            .background_executor()
+            .spawn(async move { load_inline_image(&decode_path) });
+        cx.spawn(async move |this, cx| {
+            let decoded = decode.await;
+            this.update(cx, |editor, cx| {
+                if let Some(img) = decoded {
+                    editor.image_cache.insert(path, img);
+                    editor.ensure_cursor_visible();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn apply_remote_grid_snapshot(
@@ -1608,6 +1769,9 @@ impl Editor {
                 && r.host_alias == alias
             {
                 r.disconnected = disconnected;
+                if disconnected {
+                    r.remote_peers.clear();
+                }
             }
         }
     }
@@ -1618,9 +1782,10 @@ impl Editor {
             if let Some(r) = doc.remote.as_deref_mut()
                 && r.host_alias == alias
             {
-                let need_full = force_snapshot || !r.inflight.is_empty();
+                let need_full = force_snapshot || r.inflight.is_some() || !r.pending.is_empty();
                 if need_full {
-                    r.inflight.clear();
+                    r.inflight = None;
+                    r.pending.clear();
                 }
                 to_sub.push((r.remote_buf_id, (!need_full).then_some(r.rev)));
             }
@@ -1669,7 +1834,9 @@ impl Editor {
         {
             cfg.local_https_port = settings.mux_local_https_port() as u16;
         }
-        if !settings.mux_control_url().trim().is_empty() {
+        if settings.mux_control_url() != defaults.mux_control_url()
+            && !settings.mux_control_url().trim().is_empty()
+        {
             cfg.control_url = settings.mux_control_url().trim().to_string();
         }
         if settings.mux_ephemeral() || crate::launch::mux_ephemeral_override() {
@@ -1709,7 +1876,7 @@ impl Editor {
                 alias: h.alias,
                 url: h.url,
                 fingerprint: h.cert_fingerprint.unwrap_or_default(),
-                has_token: h.token.is_some(),
+                has_token: h.token.as_deref().is_some_and(|t| !t.is_empty()),
             })
             .collect();
 

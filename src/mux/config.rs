@@ -212,14 +212,8 @@ pub fn save_hosts(base_dir: &Path, hosts: &[SavedHost]) -> Result<(), String> {
 /// Upsert a saved host by `alias` (or `url`) and persist to `<state_dir>/mux/hosts.json`.
 pub fn upsert_host(base_dir: &Path, host: SavedHost) -> Result<Vec<SavedHost>, String> {
     let mut hosts = load_hosts(base_dir);
-    if let Some(existing) = hosts
-        .iter_mut()
-        .find(|h| h.alias == host.alias || h.url == host.url)
-    {
-        *existing = host;
-    } else {
-        hosts.push(host);
-    }
+    hosts.retain(|h| h.alias != host.alias && h.url != host.url);
+    hosts.push(host);
     save_hosts(base_dir, &hosts)?;
     Ok(hosts)
 }
@@ -236,10 +230,7 @@ pub fn default_config() -> SavedMuxConfig {
     load_config(&mux_state_dir())
 }
 
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let body = serde_json::to_string_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
-    super::write_bytes_atomic_private(path, format!("{body}\n").as_bytes())
-}
+pub use super::write_json_atomic;
 
 fn os_hostname() -> Option<String> {
     if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME"))

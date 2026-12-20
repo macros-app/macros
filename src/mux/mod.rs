@@ -35,8 +35,10 @@ pub mod server;
 pub mod transport;
 
 pub use byte_ot::{ClientId, HOST_CLIENT_ID};
-pub use tailnet::fs::{constant_time_eq, random_hex, write_bytes_atomic_private};
-pub use tailnet::http;
+pub use tailnet::fs::{
+    constant_time_eq, random_hex, write_bytes_atomic_private, write_json_atomic,
+};
+pub use tailnet::http::{self, MAX_HTTP_BODY, MAX_HTTP_HEAD};
 
 /// Current wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -45,10 +47,6 @@ pub const PROTOCOL_MIN_VERSION: u32 = 1;
 
 /// Maximum single text/hex edit payload accepted from a client (16 MiB).
 pub const MAX_EDIT_BYTES: usize = 16 << 20;
-/// Maximum HTTP request body accepted by the mux router (16 MiB).
-pub const MAX_HTTP_BODY: usize = 16 << 20;
-/// Maximum HTTP header block size (64 KiB).
-pub const MAX_HTTP_HEAD: u64 = 64 << 10;
 /// Maximum simultaneous connected clients on one mux host.
 pub const MAX_CLIENTS: usize = 32;
 /// Bounded per-client outbound WebSocket message queue capacity.
@@ -176,10 +174,21 @@ pub fn mux_state_dir() -> PathBuf {
 
 /// Default per-user cache directory for transient mux files (such as QR PNGs).
 pub fn mux_cache_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("macros")
-        .join("mux")
+    if let Some(dir) = dirs::cache_dir() {
+        return dir.join("macros").join("mux");
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is a trivial, always-safe POSIX syscall.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir()
+            .join(format!("macros-{uid}"))
+            .join("mux")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("macros").join("mux")
+    }
 }
 
 /// Default sensitive-buffer exclusion globs (hidden from mux unless explicitly
@@ -234,7 +243,9 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
 /// Returns `true` if a buffer name or path matches any sensitive exclusion pattern.
 pub fn is_excluded_buffer(name: &str, path: Option<&str>, patterns: &[String]) -> bool {
     let basename = path
+        .map(|p| p.trim_end_matches(['/', '\\']))
         .and_then(|p| p.rsplit(['/', '\\']).next())
+        .filter(|b| !b.is_empty())
         .unwrap_or(name);
     patterns
         .iter()

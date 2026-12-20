@@ -426,6 +426,8 @@ pub fn http1_request(
     let mut head_bytes = 0usize;
     let max_head = MAX_HTTP_HEAD as usize;
     head_bytes += reader
+        .by_ref()
+        .take((max_head + 1) as u64)
         .read_line(&mut status_line)
         .map_err(|e| format!("HTTP read status failed: {e}"))?;
     if head_bytes > max_head {
@@ -440,7 +442,10 @@ pub fn http1_request(
     let mut headers = Vec::new();
     loop {
         let mut line = String::new();
+        let rem = max_head.saturating_sub(head_bytes).saturating_add(1);
         let n = reader
+            .by_ref()
+            .take(rem as u64)
             .read_line(&mut line)
             .map_err(|e| format!("HTTP header read failed: {e}"))?;
         head_bytes = head_bytes.saturating_add(n);
@@ -502,10 +507,15 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
     loop {
         let mut size_line = String::new();
         let n = reader
+            .by_ref()
+            .take(1025)
             .read_line(&mut size_line)
             .map_err(|e| format!("read chunk size: {e}"))?;
         if n == 0 {
             return Err("unexpected EOF in chunked body".into());
+        }
+        if n > 1024 {
+            return Err("HTTP chunk size line too long".into());
         }
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16)

@@ -79,27 +79,37 @@
   (set! *ibuffer-killed* '())
   (ibuffer-refresh))
 
-;; d / x : kill the buffer on the current line, then refresh in place.
+;; d / x : kill the open local/subscribed buffer on the current line, then refresh.
 (define (ibuffer-kill)
   (let ((row (tabulated-row-at-point)))
     (when row
-      (kill-buffer-named (row-id row))
-      (set! *ibuffer-killed* (cons (row-id row) *ibuffer-killed*))
-      (ibuffer-refresh))))
+      (let ((id (row-id row)))
+        (if (member id (buffer-names))
+            (begin
+              (kill-buffer-named id)
+              (set! *ibuffer-killed* (cons id *ibuffer-killed*))
+              (ibuffer-refresh))
+            (message (string-append id " is not open locally (not killed on host)")))))))
 
 ;; Open the buffer manager (fresh — forget any prior kills).
 (define (ibuffer)
   (set! *ibuffer-killed* '())
   (ibuffer-refresh))
 
-;; f : toggle remote-focused mode (*Ibuffer* refreshes once focus updates).
+;; f : toggle remote-focused mode (focuses the remote host of the row under point
+;; when on a remote buffer row, otherwise the first connected host).
 (define (ibuffer-toggle-focus)
   (if (not (equal? (mux-focused-host) ""))
       (mux-focus-host "")
-      (let ((hosts (mux-connected-hosts)))
-        (if (null? hosts)
-            (message "No connected remote hosts to focus")
-            (mux-focus-host (nth (car hosts) 0))))))
+      (let* ((hosts (mux-connected-hosts))
+             (row (tabulated-row-at-point))
+             (row-host (if row (mux-remote-buffer-host (row-id row)) ""))
+             (row-host-live (and (not (equal? row-host ""))
+                                 (any? (lambda (h) (equal? (nth h 0) row-host)) hosts))))
+        (cond
+          (row-host-live (mux-focus-host row-host))
+          ((null? hosts) (message "No connected remote hosts to focus"))
+          (else (mux-focus-host (nth (car hosts) 0)))))))
 
 (tabulated-setup-keys "ibuffer-mode")
 (define-key "ibuffer-mode" "d" 'ibuffer-kill)

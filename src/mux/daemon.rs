@@ -56,6 +56,81 @@ fn install_daemon_signal_handlers() {
     }
 }
 
+/// Maximum file size the headless daemon will load into memory (64 MiB).
+const MAX_DAEMON_FILE_BYTES: u64 = 64 << 20;
+
+/// Resolve a path relative to `cwd` and canonicalize either the file itself or
+/// its existing parent directory so symlinked/relative paths (`..`) cannot
+/// bypass sensitive exclusion patterns.
+fn resolve_canonical_path(cwd: &str, path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        PathBuf::from(cwd).join(path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    abs
+}
+
+/// Read a regular file with a 64 MiB cap (rejects directories, FIFOs, devices).
+fn read_daemon_file_checked(abs: &Path) -> Result<Vec<u8>, String> {
+    if !abs.exists() {
+        return Ok(Vec::new());
+    }
+    let meta = std::fs::metadata(abs).map_err(|e| format!("stat {}: {e}", abs.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing to open non-regular file {}",
+            abs.display()
+        ));
+    }
+    if meta.len() > MAX_DAEMON_FILE_BYTES {
+        return Err(format!(
+            "file {} exceeds {} MiB limit",
+            abs.display(),
+            MAX_DAEMON_FILE_BYTES >> 20
+        ));
+    }
+    std::fs::read(abs).map_err(|e| format!("read {}: {e}", abs.display()))
+}
+
+/// Atomically save a user file via temp file + rename in the same directory.
+fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let suffix = random_hex(6).unwrap_or_else(|_| format!("{}", std::process::id()));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("macros-save");
+    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("create temp for {}: {e}", path.display()))?;
+    if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", path.display()));
+    }
+    drop(f);
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp, perms);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
 /// One headless buffer managed by [`SessionCore`].
 pub struct HeadlessDoc {
     pub id: BufferId,
@@ -125,23 +200,22 @@ impl SessionCore {
     }
 
     pub fn open_file(&mut self, path: &Path) -> Result<BufferId, String> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            PathBuf::from(&self.cwd).join(path)
-        };
+        let abs = resolve_canonical_path(&self.cwd, path);
         if let Some(existing) = self.docs.values().find(|d| d.path.as_deref() == Some(&abs)) {
             return Ok(existing.id);
+        }
+        let bytes = read_daemon_file_checked(&abs)?;
+        Ok(self.insert_loaded_file(abs, bytes))
+    }
+
+    pub fn insert_loaded_file(&mut self, abs: PathBuf, bytes: Vec<u8>) -> BufferId {
+        if let Some(existing) = self.docs.values().find(|d| d.path.as_deref() == Some(&abs)) {
+            return existing.id;
         }
         let name = abs
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| abs.to_string_lossy().to_string());
-        let bytes = if abs.exists() {
-            std::fs::read(&abs).map_err(|e| format!("read {}: {e}", abs.display()))?
-        } else {
-            Vec::new()
-        };
         let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
         if is_binary {
             let id = self.next_id;
@@ -161,11 +235,11 @@ impl SessionCore {
                     rev_log: RevisionLog::new(0),
                 },
             );
-            Ok(id)
+            id
         } else {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let mode = guess_mode(&abs);
-            Ok(self.add_text_buffer(name, Some(abs), text, mode))
+            self.add_text_buffer(name, Some(abs), text, mode)
         }
     }
 
@@ -227,6 +301,10 @@ impl MuxBackend for HeadlessMuxBackend {
 
     fn cwd(&self) -> String {
         self.core.lock().unwrap().cwd.clone()
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        vec!["text".into(), "hex".into(), "deflate".into()]
     }
 
     fn list_buffers(&self) -> Vec<BufferSummary> {
@@ -371,6 +449,13 @@ impl MuxBackend for HeadlessMuxBackend {
                     }];
                 }
                 let doc = core.docs.get_mut(&buf_id).unwrap();
+                if doc.kind != BufferKind::Text {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "buffer is not a text buffer".into(),
+                        client_op_id: Some(client_op_id),
+                    }];
+                }
                 if doc.read_only {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::ReadOnlyOrNarrowed,
@@ -409,6 +494,91 @@ impl MuxBackend for HeadlessMuxBackend {
                     edits: applied,
                 }]
             }
+            ClientMsg::TextUndo { buf_id, redo } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: None,
+                    }];
+                }
+                if redo {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "remote redo is not supported yet".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let mut core = self.core.lock().unwrap();
+                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                if !allowed {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                }
+                let doc = core.docs.get_mut(&buf_id).unwrap();
+                if doc.kind != BufferKind::Text || doc.read_only {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::ReadOnlyOrNarrowed,
+                        message: "buffer cannot be undone".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let Some(undo_edits) = doc.rev_log.prepare_selective_undo(client_id) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "no recent edit to undo".into(),
+                        client_op_id: None,
+                    }];
+                };
+                let (applied, inverse) = apply_edits_to_buffer(&mut doc.buffer, &undo_edits);
+                doc.modified = true;
+                let rev = doc.rev_log.push_undo(client_id, applied.clone(), inverse);
+                drop(core);
+
+                let delta = ServerMsg::TextDelta {
+                    buf_id,
+                    rev,
+                    origin_client: client_id,
+                    ack_client_op: None,
+                    edits: applied,
+                };
+                self.hub
+                    .broadcast_to_subscribers_except(buf_id, Some(client_id), delta.clone());
+                vec![delta]
+            }
+            ClientMsg::UpdateViewport { buf_id, viewport } => {
+                let core = self.core.lock().unwrap();
+                let Some(doc) = core.docs.get(&buf_id).filter(|d| core.is_allowed(d)) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                if let (
+                    BufferKind::Hex,
+                    ViewportHint::Hex {
+                        byte_offset,
+                        byte_len,
+                    },
+                ) = (doc.kind, viewport)
+                {
+                    let bytes = doc.hex_bytes.as_deref().unwrap_or(&[]);
+                    let start = byte_offset.min(bytes.len());
+                    let end = (start + byte_len.min(256 * 1024)).min(bytes.len());
+                    return vec![ServerMsg::HexSnapshot {
+                        buf_id,
+                        rev: doc.rev_log.current_rev(),
+                        byte_len: bytes.len(),
+                        page_offset: start,
+                        bytes_b64: B64.encode(&bytes[start..end]),
+                    }];
+                }
+                vec![]
+            }
             ClientMsg::HexEdit {
                 buf_id,
                 base_rev: _,
@@ -442,6 +612,13 @@ impl MuxBackend for HeadlessMuxBackend {
                     }];
                 }
                 let doc = core.docs.get_mut(&buf_id).unwrap();
+                if doc.kind != BufferKind::Text {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "buffer is not a text buffer".into(),
+                        client_op_id: Some(client_op_id),
+                    }];
+                }
                 if doc.read_only {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::ReadOnlyOrNarrowed,
@@ -491,32 +668,53 @@ impl MuxBackend for HeadlessMuxBackend {
                         client_op_id: None,
                     }];
                 }
-                let mut core = self.core.lock().unwrap();
-                let p = Path::new(&path);
-                let basename = p
+                let (cwd, exclude_patterns) = {
+                    let core = self.core.lock().unwrap();
+                    (core.cwd.clone(), core.exclude_patterns.clone())
+                };
+                let abs = resolve_canonical_path(&cwd, Path::new(&path));
+                let abs_str = abs.to_string_lossy();
+                let basename = abs
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.clone());
-                if is_excluded_buffer(&basename, Some(&path), &core.exclude_patterns) {
+                    .unwrap_or_else(|| abs_str.to_string());
+                if is_excluded_buffer(&basename, Some(&abs_str), &exclude_patterns)
+                    || is_excluded_buffer(&basename, Some(&path), &exclude_patterns)
+                {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::Forbidden,
                         message: format!("path '{path}' matches sensitive exclusion pattern"),
                         client_op_id: None,
                     }];
                 }
-                match core.open_file(p) {
-                    Ok(id) => {
-                        let summary = SessionCore::summary_of(&core.docs[&id]);
-                        drop(core);
-                        self.hub.broadcast_all(ServerMsg::BufferAdded { summary });
-                        vec![]
-                    }
-                    Err(e) => vec![ServerMsg::Error {
-                        code: ErrorCode::InvalidRequest,
-                        message: e,
-                        client_op_id: None,
-                    }],
+                // Check if already open before doing disk I/O.
+                if let Some(existing) = self
+                    .core
+                    .lock()
+                    .unwrap()
+                    .docs
+                    .values()
+                    .find(|d| d.path.as_deref() == Some(abs.as_path()))
+                    .map(SessionCore::summary_of)
+                {
+                    return vec![ServerMsg::BufferAdded { summary: existing }];
                 }
+                let bytes = match read_daemon_file_checked(&abs) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: e,
+                            client_op_id: None,
+                        }];
+                    }
+                };
+                let mut core = self.core.lock().unwrap();
+                let id = core.insert_loaded_file(abs, bytes);
+                let summary = SessionCore::summary_of(&core.docs[&id]);
+                drop(core);
+                self.hub.broadcast_all(ServerMsg::BufferAdded { summary });
+                vec![]
             }
             ClientMsg::SaveBuffer { buf_id } => {
                 if !perms.can_save {
@@ -526,37 +724,45 @@ impl MuxBackend for HeadlessMuxBackend {
                         client_op_id: None,
                     }];
                 }
-                let mut core = self.core.lock().unwrap();
-                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
-                if !allowed {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::BufferNotFound,
-                        message: format!("buffer {buf_id} not found"),
-                        client_op_id: None,
-                    }];
-                }
-                let doc = core.docs.get_mut(&buf_id).unwrap();
-                let Some(path) = doc.path.clone() else {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::InvalidRequest,
-                        message: "buffer has no visited file path".into(),
-                        client_op_id: None,
-                    }];
+                let (path, data, saved_rev) = {
+                    let core = self.core.lock().unwrap();
+                    let Some(doc) = core.docs.get(&buf_id).filter(|d| core.is_allowed(d)) else {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::BufferNotFound,
+                            message: format!("buffer {buf_id} not found"),
+                            client_op_id: None,
+                        }];
+                    };
+                    let Some(path) = doc.path.clone() else {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: "buffer has no visited file path".into(),
+                            client_op_id: None,
+                        }];
+                    };
+                    let data = doc
+                        .hex_bytes
+                        .clone()
+                        .unwrap_or_else(|| doc.buffer.full_text().into_bytes());
+                    (path, data, doc.rev_log.current_rev())
                 };
-                let data = doc
-                    .hex_bytes
-                    .clone()
-                    .unwrap_or_else(|| doc.buffer.full_text().into_bytes());
-                if let Err(e) = std::fs::write(&path, data) {
+                if let Err(e) = write_file_atomic(&path, &data) {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::Internal,
                         message: format!("save {}: {e}", path.display()),
                         client_op_id: None,
                     }];
                 }
-                doc.modified = false;
-                let summary = SessionCore::summary_of(doc);
-                drop(core);
+                let summary = {
+                    let mut core = self.core.lock().unwrap();
+                    let Some(doc) = core.docs.get_mut(&buf_id) else {
+                        return vec![];
+                    };
+                    if doc.rev_log.current_rev() == saved_rev {
+                        doc.modified = false;
+                    }
+                    SessionCore::summary_of(doc)
+                };
                 self.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
                 vec![]
             }
@@ -583,7 +789,11 @@ impl MuxBackend for HeadlessMuxBackend {
                 }
                 vec![]
             }
-            _ => vec![],
+            _ => vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "operation not supported by headless mux daemon".into(),
+                client_op_id: None,
+            }],
         }
     }
 
@@ -619,13 +829,17 @@ pub fn run_serve(args: &[String]) -> i32 {
             "--tailscale" => transport_mode = TransportMode::Tailnet,
             "--local-https" => transport_mode = TransportMode::LocalHttps,
             "--ephemeral" | "--mux-ephemeral" => ephemeral = true,
-            "--name" | "--mux-name" => {
-                if let Some(v) = args.get(i + 1) {
+            "--name" | "--mux-name" => match args.get(i + 1) {
+                Some(v) => {
                     hostname = v.clone();
                     i += 2;
                     continue;
                 }
-            }
+                None => {
+                    eprintln!("macros --serve: missing value for {}", args[i]);
+                    return 2;
+                }
+            },
             "--port" => match args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
                 Some(v) => {
                     port = v;
@@ -648,20 +862,28 @@ pub fn run_serve(args: &[String]) -> i32 {
                     return 2;
                 }
             },
-            "--auth-key" => {
-                if let Some(v) = args.get(i + 1) {
+            "--auth-key" => match args.get(i + 1) {
+                Some(v) => {
                     auth_key = Some(v.clone());
                     i += 2;
                     continue;
                 }
-            }
-            "--token" => {
-                if let Some(v) = args.get(i + 1) {
+                None => {
+                    eprintln!("macros --serve: missing value for --auth-key");
+                    return 2;
+                }
+            },
+            "--token" => match args.get(i + 1) {
+                Some(v) => {
                     token = Some(v.clone());
                     i += 2;
                     continue;
                 }
-            }
+                None => {
+                    eprintln!("macros --serve: missing value for --token");
+                    return 2;
+                }
+            },
             "-h" | "--help" => {
                 println!(
                     "Usage: macros --serve [--tailscale | --local-https] [--name <hostname>] \
@@ -690,7 +912,12 @@ pub fn run_serve(args: &[String]) -> i32 {
     }
 
     let shared_names: Vec<String> = {
-        let mut names: Vec<String> = core.docs.values().map(|d| d.name.clone()).collect();
+        let mut names: Vec<String> = core
+            .docs
+            .values()
+            .filter(|d| core.is_allowed(d))
+            .map(|d| d.name.clone())
+            .collect();
         names.sort();
         names
     };
@@ -834,18 +1061,25 @@ pub fn run_serve(args: &[String]) -> i32 {
 
     let server = MuxServer::start_with_auth_handle(transport.clone(), auth_handle, backend, hub);
     *pairing_slot.lock().unwrap() = Some(server.pairing().clone());
-    if transport_mode == TransportMode::LocalHttps
+    if transport_mode == TransportMode::LocalHttps {
+        if let Ok(pairing) = server.create_pairing(AccessLevel::Owner) {
+            println!("Host:        {hostname}");
+            println!("Buffers:     {}", shared_names.join(", "));
+            println!("Endpoint:    https://{}", server.authority());
+            println!("Pairing URI: {}", pairing.uri);
+            println!("Pair Code:   {} (valid 5 min, single-use)", pairing.code);
+            println!(
+                "Connect:     macros --attach '{}'  (or M-x mux -> a)",
+                pairing.uri
+            );
+        }
+    } else if let TransportStatus::Online { base_url, .. } = transport.status()
+        && server.pairing().active().is_none()
         && let Ok(pairing) = server.create_pairing(AccessLevel::Owner)
     {
-        println!("Host:        {hostname}");
-        println!("Buffers:     {}", shared_names.join(", "));
-        println!("Endpoint:    https://{}", server.authority());
+        println!("Macros headless mux server online at {base_url}");
         println!("Pairing URI: {}", pairing.uri);
         println!("Pair Code:   {} (valid 5 min, single-use)", pairing.code);
-        println!(
-            "Connect:     macros --attach '{}'  (or M-x mux -> a)",
-            pairing.uri
-        );
     }
 
     // Block until Ctrl-C / SIGTERM cleanly stops the server.

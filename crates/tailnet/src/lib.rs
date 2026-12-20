@@ -13,7 +13,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -105,7 +105,7 @@ impl TailnetTransport {
     pub fn start(cfg: TailnetConfig) -> Self {
         let status = Arc::new(RwLock::new(TransportStatus::Disconnected));
         let authority = Arc::new(RwLock::new(format!("{}.ts.net", cfg.hostname)));
-        let (accept_tx, accept_rx) = mpsc::channel();
+        let (accept_tx, accept_rx) = mpsc::sync_channel(64);
         let stop = Arc::new(AtomicBool::new(false));
         let netmap = Arc::new(RwLock::new(NetmapState::default()));
         let cert_resolver = Arc::new(HotCertResolver::default());
@@ -167,6 +167,7 @@ impl TailnetTransport {
                             "tailnet transport stopped",
                         ));
                     }
+                    thread::sleep(Duration::from_millis(50));
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "tailnet not ready",
@@ -202,10 +203,16 @@ fn fail_status(slot: &Arc<RwLock<TransportStatus>>, cb: &Option<StatusCallback>,
     set_status(slot, cb, TransportStatus::Error { message });
 }
 
-fn select_local_addrs_and_derp(
+struct DerpCandidate {
+    region_id: u16,
+    url: String,
+    region_code: Option<String>,
+}
+
+fn select_local_addrs_and_derp_candidates(
     cfg: &TailnetConfig,
     netmap: &Arc<RwLock<NetmapState>>,
-) -> (Ipv4Addr, Option<Ipv6Addr>, u16, String, Option<String>) {
+) -> (Ipv4Addr, Option<Ipv6Addr>, Vec<DerpCandidate>) {
     let nm = netmap.read().unwrap();
     let addrs = nm
         .self_node
@@ -225,38 +232,51 @@ fn select_local_addrs_and_derp(
     });
     if let Some(ov) = &cfg.derp_url_override {
         let rid = nm.derp_regions.keys().copied().min().unwrap_or(900);
-        return (v4, v6, rid, ov.clone(), Some("custom".to_string()));
+        return (
+            v4,
+            v6,
+            vec![DerpCandidate {
+                region_id: rid,
+                url: ov.clone(),
+                region_code: Some("custom".to_string()),
+            }],
+        );
     }
     let mut regions: Vec<_> = nm.derp_regions.values().collect();
     regions.sort_by_key(|r| r.region_id);
-    let (region_id, url, region_code) = regions
-        .into_iter()
-        .find_map(|r| {
-            let node = r.nodes.first()?;
+    let mut candidates = Vec::new();
+    for r in regions {
+        for node in &r.nodes {
+            if node.stun_only {
+                continue;
+            }
+            let host = if !node.host_name.is_empty() {
+                &node.host_name
+            } else if !node.ipv4.is_empty() {
+                &node.ipv4
+            } else {
+                continue;
+            };
             let port = if node.derp_port == 0 {
                 443
             } else {
                 node.derp_port
             };
-            let host = if !node.host_name.is_empty() {
-                &node.host_name
-            } else {
-                &node.ipv4
-            };
-            Some((
-                r.region_id,
-                format!("https://{host}:{port}"),
-                Some(r.region_code.clone()),
-            ))
-        })
-        .unwrap_or_else(|| {
-            (
-                1,
-                "https://derp1.tailscale.com:443".into(),
-                Some("nyc".into()),
-            )
+            candidates.push(DerpCandidate {
+                region_id: r.region_id,
+                url: format!("https://{host}:{port}"),
+                region_code: Some(r.region_code.clone()),
+            });
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(DerpCandidate {
+            region_id: 1,
+            url: "https://derp1.tailscale.com:443".into(),
+            region_code: Some("nyc".into()),
         });
-    (v4, v6, region_id, url, region_code)
+    }
+    (v4, v6, candidates)
 }
 
 fn provision_tls_config(
@@ -265,6 +285,7 @@ fn provision_tls_config(
     control_client: &Ts2021H2Client,
     domain: &str,
     cert_resolver: &Arc<HotCertResolver>,
+    stop: &AtomicBool,
 ) -> Result<Arc<ServerConfig>, String> {
     let certs_dir = profile.certs_dir();
     let (cert_pem, key_pem) = if !cfg.ephemeral
@@ -277,6 +298,7 @@ fn provision_tls_config(
             cfg.acme_directory.as_deref(),
             acct_dir,
             domain,
+            stop,
             |dom, txt| publish_acme_txt(control_client, profile, dom, txt),
         )
         .map_err(|e| format!("HTTPS certificate provisioning failed for {domain}: {e}"))?;
@@ -301,42 +323,82 @@ fn provision_tls_config(
         })
 }
 
-fn spawn_map_watcher(
-    cfg: &TailnetConfig,
-    profile: &TailnetProfile,
+struct MapWatcherArgs {
+    ctrl_url: String,
+    pinned_fp: Option<String>,
+    acme_dir: Option<String>,
+    ephemeral: bool,
+    profile: TailnetProfile,
     server_pub: [u8; 32],
-    initial_client: Ts2021H2Client,
+    shared_client: Arc<RwLock<Ts2021H2Client>>,
     netmap: Arc<RwLock<NetmapState>>,
-    preferred_derp: u16,
+    preferred_derp: Arc<std::sync::atomic::AtomicU16>,
+    domain: String,
+    cert_resolver: Arc<HotCertResolver>,
     stop: Arc<AtomicBool>,
-) {
-    let ctrl_url = cfg.control_url.clone();
-    let pinned_fp = cfg.pinned_control_fingerprint.clone();
-    let prof_watch = profile.clone_unlocked();
+}
+
+fn spawn_map_watcher(args: MapWatcherArgs) {
+    let MapWatcherArgs {
+        ctrl_url,
+        pinned_fp,
+        acme_dir,
+        ephemeral,
+        profile: prof_watch,
+        server_pub,
+        shared_client,
+        netmap,
+        preferred_derp,
+        domain,
+        cert_resolver,
+        stop,
+    } = args;
     let _ = thread::Builder::new()
         .name("tailnet-mapwatch".into())
         .spawn(move || {
-            let mut client = initial_client;
+            let mut last_cert_check = std::time::Instant::now();
             while !stop.load(Ordering::SeqCst) {
-                if fetch_and_apply_map_stream(&client, &prof_watch, &netmap, preferred_derp, None)
-                    .is_err()
-                {
-                    if stop.load(Ordering::SeqCst) {
-                        break;
+                let client = shared_client.read().unwrap().clone();
+                let derp_id = preferred_derp.load(Ordering::Relaxed);
+                let _ = fetch_and_apply_map_stream(&client, &prof_watch, &netmap, derp_id, None);
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                // Periodically check whether the cached ACME certificate is due
+                // for 60-day renewal and hot-swap `HotCertResolver` zero-downtime.
+                if !ephemeral && last_cert_check.elapsed() >= Duration::from_secs(12 * 3600) {
+                    last_cert_check = std::time::Instant::now();
+                    let certs_dir = prof_watch.certs_dir();
+                    if load_cached_cert(&certs_dir, &domain).is_none() {
+                        let cur_client = shared_client.read().unwrap().clone();
+                        if let Ok((cert_pem, key_pem)) = issue_cert_dns01_with_account_dir(
+                            acme_dir.as_deref(),
+                            Some(certs_dir.as_path()),
+                            &domain,
+                            &stop,
+                            |dom, txt| publish_acme_txt(&cur_client, &prof_watch, dom, txt),
+                        ) {
+                            let _ = save_cached_cert(&certs_dir, &domain, &cert_pem, &key_pem);
+                            let _ = cert_resolver.update_from_pem(&cert_pem, &key_pem);
+                        }
                     }
-                    thread::sleep(Duration::from_secs(2));
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if let Ok(reconnected) = Ts2021H2Client::connect(
-                        &ctrl_url,
-                        prof_watch.machine_key.clone(),
-                        server_pub,
-                        pinned_fp.as_deref(),
-                        stop.clone(),
-                    ) {
-                        client = reconnected;
-                    }
+                }
+
+                thread::sleep(Duration::from_secs(2));
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(reconnected) = Ts2021H2Client::connect(
+                    &ctrl_url,
+                    prof_watch.machine_key.clone(),
+                    server_pub,
+                    pinned_fp.as_deref(),
+                    stop.clone(),
+                ) {
+                    let derp_id = preferred_derp.load(Ordering::Relaxed);
+                    let _ = publish_preferred_derp(&reconnected, &prof_watch, &netmap, derp_id);
+                    *shared_client.write().unwrap() = reconnected;
                 }
             }
         });
@@ -348,7 +410,7 @@ fn run_tailnet_lifecycle(
     authority: Arc<RwLock<String>>,
     netmap: Arc<RwLock<NetmapState>>,
     cert_resolver: Arc<HotCertResolver>,
-    accept_tx: Sender<TailnetConn>,
+    accept_tx: SyncSender<TailnetConn>,
     stop: Arc<AtomicBool>,
 ) {
     let profile = match TailnetProfile::open(&cfg.state_dir, &cfg.hostname, cfg.ephemeral) {
@@ -466,75 +528,112 @@ fn run_tailnet_lifecycle(
         },
     );
 
-    let tls_cfg =
-        match provision_tls_config(&cfg, &profile, &control_client, &domain, &cert_resolver) {
-            Ok(c) => c,
-            Err(e) => {
-                if !stop.load(Ordering::SeqCst) {
-                    fail_status(&status, &cfg.on_status, e);
-                }
-                return;
+    let tls_cfg = match provision_tls_config(
+        &cfg,
+        &profile,
+        &control_client,
+        &domain,
+        &cert_resolver,
+        &stop,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            if !stop.load(Ordering::SeqCst) {
+                fail_status(&status, &cfg.on_status, e);
             }
-        };
+            return;
+        }
+    };
     if stop.load(Ordering::SeqCst) {
         return;
     }
 
-    let (local_v4, local_v6, preferred_derp, derp_url, derp_region) =
-        select_local_addrs_and_derp(&cfg, &netmap);
+    let (local_v4, local_v6, initial_candidates) =
+        select_local_addrs_and_derp_candidates(&cfg, &netmap);
+    let initial_derp = initial_candidates[0].region_id;
+    let preferred_derp = Arc::new(std::sync::atomic::AtomicU16::new(initial_derp));
 
     // Publish our chosen `PreferredDERP` via a non-streaming `/machine/map`
     // update (Tailscale ignores `Hostinfo` on streaming map requests >= v68).
-    let _ = publish_preferred_derp(&control_client, &profile, &netmap, preferred_derp);
+    let _ = publish_preferred_derp(&control_client, &profile, &netmap, initial_derp);
 
-    spawn_map_watcher(
-        &cfg,
-        &profile,
+    let shared_client = Arc::new(RwLock::new(control_client));
+    spawn_map_watcher(MapWatcherArgs {
+        ctrl_url: cfg.control_url.clone(),
+        pinned_fp: cfg.pinned_control_fingerprint.clone(),
+        acme_dir: cfg.acme_directory.clone(),
+        ephemeral: cfg.ephemeral,
+        profile: profile.clone_unlocked(),
         server_pub,
-        control_client,
-        netmap.clone(),
-        preferred_derp,
-        stop.clone(),
-    );
+        shared_client: shared_client.clone(),
+        netmap: netmap.clone(),
+        preferred_derp: preferred_derp.clone(),
+        domain: domain.clone(),
+        cert_resolver,
+        stop: stop.clone(),
+    });
 
     let mut dp = TailnetDataPlane::new(
         profile.node_key.clone(),
         local_v4,
         local_v6,
         443,
-        netmap,
+        netmap.clone(),
         tls_cfg,
         accept_tx,
     );
 
     let mut announced_online = false;
     while !stop.load(Ordering::SeqCst) {
-        match DerpClient::connect(&derp_url, &profile.node_key, None) {
-            Ok(derp) => {
-                if !announced_online {
-                    announced_online = true;
-                    set_status(
-                        &status,
-                        &cfg.on_status,
-                        TransportStatus::Online {
-                            fqdn: domain.clone(),
-                            base_url: format!("https://{domain}"),
-                            bind_addr: local_v4.to_string(),
-                            cert_fingerprint: None,
-                            cert_valid_days: Some(90),
-                            derp_region: derp_region.clone(),
-                        },
-                    );
-                }
-                dp.run_with_derp(derp, stop.clone());
+        let (_, _, candidates) = select_local_addrs_and_derp_candidates(&cfg, &netmap);
+        let mut connected_any = false;
+        let mut last_err = String::new();
+        for cand in candidates {
+            if stop.load(Ordering::SeqCst) {
+                break;
             }
-            Err(e) => {
-                if !announced_online {
-                    fail_status(&status, &cfg.on_status, format!("DERP connect failed: {e}"));
-                    return;
+            match DerpClient::connect(&cand.url, &profile.node_key, None) {
+                Ok(derp) => {
+                    connected_any = true;
+                    let prev = preferred_derp.swap(cand.region_id, Ordering::Relaxed);
+                    if prev != cand.region_id {
+                        let c = shared_client.read().unwrap().clone();
+                        let _ = publish_preferred_derp(&c, &profile, &netmap, cand.region_id);
+                    }
+                    if !announced_online {
+                        announced_online = true;
+                        set_status(
+                            &status,
+                            &cfg.on_status,
+                            TransportStatus::Online {
+                                fqdn: domain.clone(),
+                                base_url: format!("https://{domain}"),
+                                bind_addr: local_v4.to_string(),
+                                cert_fingerprint: None,
+                                cert_valid_days: Some(90),
+                                derp_region: cand.region_code.clone(),
+                            },
+                        );
+                    }
+                    dp.run_with_derp(derp, stop.clone());
+                    break;
                 }
-                thread::sleep(Duration::from_secs(2));
+                Err(e) => {
+                    last_err = e;
+                }
             }
+        }
+        if !connected_any && !stop.load(Ordering::SeqCst) {
+            if !announced_online {
+                stop.store(true, Ordering::SeqCst);
+                fail_status(
+                    &status,
+                    &cfg.on_status,
+                    format!("DERP connect failed: {last_err}"),
+                );
+                return;
+            }
+            thread::sleep(Duration::from_secs(2));
         }
     }
     set_status(&status, &cfg.on_status, TransportStatus::Disconnected);

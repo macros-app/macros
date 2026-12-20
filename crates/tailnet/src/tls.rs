@@ -91,32 +91,42 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
 ///   exact certificate DER SHA-256 fingerprint.
 /// - When `None`, verifies against WebPKI + OS native trust roots.
 pub fn client_tls_config(pinned_fingerprint: Option<&str>) -> Result<Arc<ClientConfig>, String> {
-    let provider = crypto_provider();
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("rustls client versions: {e}"))?;
-
-    let cfg = if let Some(fp) = pinned_fingerprint {
+    if let Some(fp) = pinned_fingerprint {
         let expected = fp.trim().to_ascii_lowercase();
         if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid SHA-256 certificate fingerprint (expected 64 hex chars)".into());
         }
-        builder
+        let provider = crypto_provider();
+        let cfg = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("rustls client versions: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedFingerprintVerifier {
                 expected_sha256_hex: expected,
                 provider,
             }))
-            .with_no_client_auth()
-    } else {
-        let mut roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            let _ = roots.add(cert);
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
-    };
+            .with_no_client_auth();
+        return Ok(Arc::new(cfg));
+    }
 
-    Ok(Arc::new(cfg))
+    // Cache WebPKI + OS native trust roots once per process instead of reloading
+    // Keychain / OS certs on every HTTPS request.
+    static DEFAULT_CFG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    DEFAULT_CFG
+        .get_or_init(|| {
+            let provider = crypto_provider();
+            let mut roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let native = rustls_native_certs::load_native_certs();
+            for cert in native.certs {
+                let _ = roots.add(cert);
+            }
+            let cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("rustls client versions: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
 }

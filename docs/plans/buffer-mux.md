@@ -1,6 +1,8 @@
 # Macros Buffer Multiplexer (`mux`) — Architecture & Implementation Plan (Rev 5)
 
 > **Goal:** Bring a [Rex](https://superlogical.com)-style multiplexing architecture to **Macros**: allow a live Macros session to register itself as a dedicated Tailscale device (using a pure-Rust Tailscale userspace stack — no Go toolchain), expose a mutually authenticated **HTTPS + WebSocket** server (`https://<name>.<tailnet>.ts.net`), and multiplex **full read/write buffers** (Text, Special, Terminal, Grid, and Hex) to any connected client — starting with native Macros-to-Macros attachment and cleanly extensible to CLI/agent and browser clients, followed by a headless `macros --serve` daemon mode.
+>
+> **Implementation note:** The reusable OT engine and pure-Rust Tailscale userspace node were extracted into standalone workspace crates ([`crates/byte-ot`](../../crates/byte-ot) and [`crates/tailnet`](../../crates/tailnet)), and clients also support **Remote-Focused Mode** (auto-enabled on `macros --attach`, toggleable anytime via `f` in `*mux*`/`*Ibuffer*` or `M-x mux-toggle-focus`).
 
 ---
 

@@ -1701,6 +1701,18 @@ impl Editor {
             let Some(host) = &editor.mux_host else {
                 return;
             };
+            // LocalHttps always enforces bearer-token authentication (no Tailscale peer identity).
+            if host.transport_mode == TransportMode::LocalHttps {
+                return;
+            }
+            let (stored_uid, stored_login, stored_tagged) = {
+                let sync = host.sync.lock().unwrap();
+                (
+                    sync.owner_user_id,
+                    sync.owner_login.clone(),
+                    sync.host_is_tagged,
+                )
+            };
             let auth = host.server.auth_handle();
             let mut guard = auth.lock().unwrap();
             let (uid, login, tagged, existing_tok) = match &*guard {
@@ -1710,9 +1722,9 @@ impl Editor {
                     host_is_tagged,
                     bearer_token,
                 } => (
-                    *owner_user_id,
-                    owner_login.clone(),
-                    *host_is_tagged,
+                    stored_uid.or(*owner_user_id),
+                    stored_login.or_else(|| owner_login.clone()),
+                    stored_tagged || *host_is_tagged,
                     bearer_token.clone(),
                 ),
                 AuthPolicy::TailnetAllowlist {
@@ -1720,8 +1732,15 @@ impl Editor {
                     host_is_tagged,
                     bearer_token,
                     ..
-                } => (*owner_user_id, None, *host_is_tagged, bearer_token.clone()),
-                AuthPolicy::Token { token, .. } => (None, None, false, Some(token.clone())),
+                } => (
+                    stored_uid.or(*owner_user_id),
+                    stored_login,
+                    stored_tagged || *host_is_tagged,
+                    bearer_token.clone(),
+                ),
+                AuthPolicy::Token { token, .. } => {
+                    (stored_uid, stored_login, stored_tagged, Some(token.clone()))
+                }
             };
             if let Ok(updated) = build_auth_policy(cfg, uid, login, tagged, existing_tok) {
                 *guard = updated;
@@ -1751,7 +1770,11 @@ impl Editor {
                     return Ok(());
                 }
                 cfg.transport = requested;
-                let _ = save_config(&state_dir, &cfg);
+                // Persist only the selected transport mode onto disk config so
+                // one-shot CLI overrides (`--mux-name`, `--mux-ephemeral`) are not saved.
+                let mut persisted = load_config(&state_dir);
+                persisted.transport = requested;
+                let _ = save_config(&state_dir, &persisted);
 
                 let host_name = if cfg.hostname.trim().is_empty() {
                     "macros".to_string()
@@ -1778,6 +1801,7 @@ impl Editor {
                     let auth_for_owner = auth_handle.clone();
                     let (req_tx, req_rx) = futures::channel::mpsc::unbounded();
                     let tx_for_status = req_tx.clone();
+                    let tx_for_owner = req_tx.clone();
 
                     let ts_cfg = crate::mux::transport::tailnet::TailnetConfig {
                         hostname: host_name.clone(),
@@ -1791,28 +1815,37 @@ impl Editor {
                                 .unbounded_send(super::mux_host::MuxHostRequest::StatusChanged);
                         })),
                         on_owner: Some(std::sync::Arc::new(move |uid, login, is_tagged| {
-                            let mut guard = auth_for_owner.lock().unwrap();
-                            match &mut *guard {
-                                AuthPolicy::OwnerOnly {
-                                    owner_user_id,
-                                    owner_login,
-                                    host_is_tagged,
-                                    ..
-                                } => {
-                                    *owner_user_id = uid;
-                                    *owner_login = login;
-                                    *host_is_tagged = is_tagged;
+                            {
+                                let mut guard = auth_for_owner.lock().unwrap();
+                                match &mut *guard {
+                                    AuthPolicy::OwnerOnly {
+                                        owner_user_id,
+                                        owner_login,
+                                        host_is_tagged,
+                                        ..
+                                    } => {
+                                        *owner_user_id = uid;
+                                        *owner_login = login.clone();
+                                        *host_is_tagged = is_tagged;
+                                    }
+                                    AuthPolicy::TailnetAllowlist {
+                                        owner_user_id,
+                                        host_is_tagged,
+                                        ..
+                                    } => {
+                                        *owner_user_id = uid;
+                                        *host_is_tagged = is_tagged;
+                                    }
+                                    AuthPolicy::Token { .. } => {}
                                 }
-                                AuthPolicy::TailnetAllowlist {
-                                    owner_user_id,
-                                    host_is_tagged,
-                                    ..
-                                } => {
-                                    *owner_user_id = uid;
-                                    *host_is_tagged = is_tagged;
-                                }
-                                AuthPolicy::Token { .. } => {}
                             }
+                            let _ = tx_for_owner.unbounded_send(
+                                super::mux_host::MuxHostRequest::OwnerResolved {
+                                    user_id: uid,
+                                    login,
+                                    is_tagged,
+                                },
+                            );
                         })),
                         ..Default::default()
                     };

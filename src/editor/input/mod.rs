@@ -770,9 +770,28 @@ impl Editor {
         {
             return Handled::No;
         }
-        // Remote Special buffers forward domain keys directly to the host.
+        // Remote Special buffers keep cursor movement and `q` (quit local view)
+        // local, and forward domain action keys directly to the host.
         if self.active.remote.is_some() {
             let chord = chord_string(ks);
+            let local_cmd = match chord.as_str() {
+                "j" | "n" | "down" => Some(EditorCommand::NextLine),
+                "k" | "p" | "up" => Some(EditorCommand::PreviousLine),
+                "left" => Some(EditorCommand::BackwardChar),
+                "right" => Some(EditorCommand::ForwardChar),
+                "home" => Some(EditorCommand::BeginningOfLine),
+                "end" => Some(EditorCommand::EndOfLine),
+                "pagedown" => Some(EditorCommand::ScrollUp),
+                "pageup" => Some(EditorCommand::ScrollDown),
+                "q" => Some(EditorCommand::KillBuffer),
+                _ => None,
+            };
+            if let Some(cmd) = local_cmd {
+                self.pending_keys.clear();
+                self.apply_command(cmd, cx);
+                cx.stop_propagation();
+                return Handled::Yes;
+            }
             if self.mux_client_handle_special_key(&chord) {
                 cx.stop_propagation();
                 return Handled::Yes;

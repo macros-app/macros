@@ -289,9 +289,21 @@ impl Editor {
         );
     }
 
-    /// If the active buffer is read-only, say so and return `true` — the
-    /// check every text change makes first.
+    /// If the active buffer is read-only (or a disconnected remote buffer), say
+    /// so and return `true` — the check every text change makes first.
     pub(super) fn refuse_read_only(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .active
+            .remote
+            .as_deref()
+            .is_some_and(|r| r.disconnected)
+        {
+            self.echo(
+                format!("Remote buffer is disconnected: {}", self.active.name),
+                cx,
+            );
+            return true;
+        }
         if self.active.read_only {
             self.echo(format!("Buffer is read-only: {}", self.active.name), cx);
         }

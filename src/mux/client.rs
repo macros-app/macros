@@ -6,7 +6,7 @@ use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,11 +68,17 @@ enum OutboundItem {
     Shutdown,
 }
 
+/// Bounded client outbound queue capacity to prevent unbounded memory growth
+/// if a connection stalls or disconnects while edits are queued.
+const CLIENT_OUTBOUND_CAP: usize = 256;
+/// Periodic WebSocket Ping keepalive interval.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+
 /// Handle to a running background [`MuxClient`] connection with auto-reconnect.
 #[derive(Clone)]
 pub struct MuxClientHandle {
     cfg: MuxClientConfig,
-    tx: Sender<OutboundItem>,
+    tx: SyncSender<OutboundItem>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -82,7 +88,7 @@ impl MuxClientHandle {
     where
         F: Fn(MuxClientEvent) + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<OutboundItem>();
+        let (tx, rx) = mpsc::sync_channel::<OutboundItem>(CLIENT_OUTBOUND_CAP);
         let shutdown = Arc::new(AtomicBool::new(false));
         let cfg_bg = cfg.clone();
         let shutdown_bg = shutdown.clone();
@@ -100,14 +106,14 @@ impl MuxClientHandle {
         &self.cfg
     }
 
-    /// Queue a JSON [`ClientMsg`] for transmission.
+    /// Queue a JSON [`ClientMsg`] for transmission (non-blocking; drops if full).
     pub fn send(&self, msg: ClientMsg) {
-        let _ = self.tx.send(OutboundItem::Msg(msg));
+        let _ = self.tx.try_send(OutboundItem::Msg(msg));
     }
 
     /// Queue raw binary terminal keystrokes (`BIN_TAG_TERM_INPUT`).
     pub fn send_term_input(&self, buf_id: BufferId, bytes: Vec<u8>) {
-        let _ = self.tx.send(OutboundItem::TermInput { buf_id, bytes });
+        let _ = self.tx.try_send(OutboundItem::TermInput { buf_id, bytes });
     }
 
     /// Fetch a byte range of a remote Hex/binary buffer over HTTPS.
@@ -140,7 +146,7 @@ impl MuxClientHandle {
     /// Close the connection and stop reconnecting.
     pub fn close(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(OutboundItem::Shutdown);
+        let _ = self.tx.try_send(OutboundItem::Shutdown);
     }
 }
 
@@ -154,8 +160,15 @@ fn http_request_tls(
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<HttpResp, String> {
+    let ep = parse_endpoint(url)?;
+    if ep.is_plain {
+        return Err("refusing cleartext HTTP for mux request; use https://".into());
+    }
     let mut headers: Vec<(&str, String)> = Vec::new();
     if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        if tok.contains(['\r', '\n']) {
+            return Err("invalid bearer token: contains CR/LF".into());
+        }
         headers.push(("Authorization", format!("Bearer {tok}")));
     }
     if let Some(ct) = content_type {
@@ -278,17 +291,31 @@ pub fn fetch_buffer_bytes(
     Ok((resp.body, total))
 }
 
-/// Fetch a content-addressed binary blob from `/v1/blobs/{sha256}`.
+/// Fetch a content-addressed binary blob from `/v1/blobs/{sha256}` and verify its SHA-256 digest.
 pub fn fetch_blob(
     url: &str,
     token: Option<&str>,
     pinned_fingerprint: Option<&str>,
     sha256: &str,
 ) -> Result<Vec<u8>, String> {
-    let path = format!("/v1/blobs/{sha256}");
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid blob sha256 digest".into());
+    }
+    let expected = sha256.to_ascii_lowercase();
+    let path = format!("/v1/blobs/{expected}");
     let resp = http_request_tls(url, "GET", &path, token, pinned_fingerprint, None, &[])?;
     if resp.status != 200 {
         return Err(format!("GET {path} failed (HTTP {})", resp.status));
+    }
+    use sha2::Digest as _;
+    let actual: String = sha2::Sha256::digest(&resp.body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected {
+        return Err(format!(
+            "blob sha256 mismatch: expected {expected}, got {actual}"
+        ));
     }
     Ok(resp.body)
 }
@@ -298,6 +325,12 @@ fn connect_ws(
     cfg: &MuxClientConfig,
 ) -> Result<WebSocket<StreamOwned<ClientConnection, TcpStream>>, String> {
     let ep = parse_endpoint(&cfg.url)?;
+    if ep.is_plain {
+        return Err("refusing cleartext WebSocket for mux; use https://".into());
+    }
+    if cfg.client_name.contains(['\r', '\n']) {
+        return Err("invalid client_name: contains CR/LF".into());
+    }
     let stream = connect_tls(
         &ep,
         cfg.pinned_fingerprint.as_deref(),
@@ -318,6 +351,9 @@ fn connect_ws(
         .header("X-Macros-Client-Name", &cfg.client_name);
 
     if let Some(tok) = cfg.token.as_deref().filter(|t| !t.is_empty()) {
+        if tok.contains(['\r', '\n']) {
+            return Err("invalid bearer token: contains CR/LF".into());
+        }
         builder = builder.header("Authorization", format!("Bearer {tok}"));
     }
 
@@ -404,6 +440,39 @@ fn complete_hello_handshake(
     Err("timed out waiting for server Welcome".into())
 }
 
+/// Returns `true` if a connection error is permanent (auth failure, TLS pin
+/// mismatch, protocol version mismatch, or invalid URL) and should not retry.
+fn is_fatal_connect_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("fingerprint mismatch")
+        || lower.contains("certificate")
+        || lower.contains("refusing cleartext")
+        || lower.contains("server rejected hello")
+}
+
+/// Drain any stale outbound items queued while disconnected; returns `true` if
+/// a `Shutdown` sentinel or channel disconnect was observed.
+fn drain_stale_outbound(rx: &Receiver<OutboundItem>, shutdown: &AtomicBool) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(OutboundItem::Shutdown) => {
+                shutdown.store(true, Ordering::SeqCst);
+                return true;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => return shutdown.load(Ordering::SeqCst),
+            Err(TryRecvError::Disconnected) => {
+                shutdown.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+    }
+}
+
 /// Persistent client worker loop with exponential backoff reconnect.
 fn run_client_loop<F>(
     cfg: MuxClientConfig,
@@ -419,6 +488,13 @@ fn run_client_loop<F>(
         let mut ws = match connect_ws(&cfg) {
             Ok(ws) => ws,
             Err(err) => {
+                if is_fatal_connect_error(&err) {
+                    on_event(MuxClientEvent::Disconnected {
+                        alias: cfg.alias.clone(),
+                        reason: err,
+                    });
+                    break;
+                }
                 attempt = attempt.saturating_add(1);
                 on_event(MuxClientEvent::Reconnecting {
                     alias: cfg.alias.clone(),
@@ -443,6 +519,13 @@ fn run_client_loop<F>(
                     });
                     break;
                 }
+                if is_fatal_connect_error(&err) {
+                    on_event(MuxClientEvent::Disconnected {
+                        alias: cfg.alias.clone(),
+                        reason: err,
+                    });
+                    break;
+                }
                 attempt = attempt.saturating_add(1);
                 on_event(MuxClientEvent::Reconnecting {
                     alias: cfg.alias.clone(),
@@ -462,6 +545,7 @@ fn run_client_loop<F>(
                 capabilities,
                 session_id,
                 host,
+                cwd,
                 policy,
                 ..
             } => SessionInfo {
@@ -469,7 +553,7 @@ fn run_client_loop<F>(
                 session_id: session_id.clone(),
                 host: host.clone(),
                 macros_version: env!("CARGO_PKG_VERSION").to_string(),
-                cwd: String::new(),
+                cwd: cwd.clone(),
                 capabilities: capabilities.clone(),
                 buffer_count: 0,
                 client_count: 1,
@@ -479,6 +563,17 @@ fn run_client_loop<F>(
             },
             _ => unreachable!(),
         };
+
+        // Discard any stale edits/requests queued while disconnected before we
+        // announce Connected (which triggers fresh Subscribe requests).
+        if drain_stale_outbound(&rx, &shutdown) {
+            let _ = ws.close(None);
+            on_event(MuxClientEvent::Disconnected {
+                alias: cfg.alias.clone(),
+                reason: "closed".into(),
+            });
+            break;
+        }
 
         attempt = 0;
         on_event(MuxClientEvent::ServerMsg {
@@ -496,6 +591,7 @@ fn run_client_loop<F>(
 
         let disconnect_reason = pump_ws(&cfg.alias, &mut ws, &rx, &shutdown, &on_event);
         let _ = ws.close(None);
+        let _ = drain_stale_outbound(&rx, &shutdown);
 
         if shutdown.load(Ordering::SeqCst) {
             on_event(MuxClientEvent::Disconnected {
@@ -531,9 +627,16 @@ fn pump_ws<F>(
 where
     F: Fn(MuxClientEvent),
 {
+    let mut last_ping = Instant::now();
     loop {
         if shutdown.load(Ordering::SeqCst) {
             return "closed".into();
+        }
+        if last_ping.elapsed() >= WS_PING_INTERVAL {
+            if let Err(e) = ws.send(Message::Ping(Vec::new().into())) {
+                return format!("ping error: {e}");
+            }
+            last_ping = Instant::now();
         }
         // Drain any queued outbound items before waiting on socket read.
         loop {

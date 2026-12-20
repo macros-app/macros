@@ -30,33 +30,43 @@ Open the interactive Magit-style dashboard with **`M-x mux`**:
 - **`r`** — Revoke the active pairing code
 - **`a`** — Attach or pair to a remote host (accepts `https://...` with optional bearer token, or `macros+pair://...`)
 - **`RET`** — On a connected host, browse its remote buffers; on a saved host, reconnect
+- **`f`** — Toggle **Remote-Focused Mode** for the host on the current line (or any connected host)
 - **`d` / `D`** — Disconnect from / forget the remote host on the current line
 - **`A`** — Cycle access policy (`owner-only`, `tailnet-allowlist`, `token`)
 - **`L`** — Edit the Tailnet allowlist CSV (`alice@example.com,bob@example.com:ro`)
 - **`S` / `H`** — Explicitly share or hide a buffer from mux
-- **`k`** — Kick the connected client on the current line
+- **`K`** — Kick the connected client on the current line
 - **`c` / `?`** — Open the Magit-style transient menu
 - **`g` / `q`** — Refresh / close `*mux*`
 
-## Remote Buffer Naming (`host:name`)
+## Remote Buffer Naming (`host:name`) & Remote-Focused Mode
 
 Once connected to one or more remote hosts, remote buffers appear with a **`host:name`** prefix (for example `workstation:main.rs`, `workstation:*magit*`, `workstation:*terminal*`):
 
-- **`C-x b` (`list-buffers` / `helm-buffers`)** displays your local `Buffers` source plus a **`Remote: <host>`** source for each connected host, with dimmed kind annotations (`text`, `special`, `term`, `grid`, `hex`).
-- **`C-x C-b` (`ibuffer`)** classifies remote buffers as `remote (<host>)`.
+- **Hybrid mode (default after `M-x mux` attach)**: work seamlessly across local and remote buffers. **`C-x b` (`list-buffers` / `helm-buffers`)** displays your local `Buffers` source plus a **`Remote: <host>`** source for each connected host, with dimmed kind annotations (`text`, `special`, `term`, `grid`, `hex`).
+- **Remote-Focused Mode (default on `macros --attach`, toggleable anytime)**: press **`f`** in `*mux*` or `*Ibuffer*`, press **`c` → `f`** in the mux menu, or run **`M-x mux-toggle-focus`** / **`M-x mux-unfocus`** anywhere:
+  - A green **`[mux:<host>]`** badge appears on the modeline.
+  - **`C-x b`** prioritizes the focused host's buffers at the top (local buffers stay accessible below).
+  - **`C-x C-b` (`ibuffer`)** shows a clean view of the focused host's buffers.
+  - **`C-x C-f` / `C-x f`** opens files directly on the focused remote host (and also targets a remote host implicitly when called from a `host:name` buffer).
+  - Launching with `macros --attach` skips local desktop restore/save so remote sessions don't clobber your local workspace, automatically enters remote-focused mode, and opens the first shared remote buffer.
 - Editing a remote buffer never disturbs the host user's active buffer, cursor, or pane focus.
 
 ## Security & Tailscale Access Control
 
 - **Owner-only by default (`mux-auth-policy = "owner-only"`)**: Once you approve the Macros device via Tailscale browser login, only devices logged into **your own Tailscale account** (`Peer.User == SelfNode.User`) can connect.
 - **Fail-closed for `tagged-devices`**: If a node is registered with a `tag:...` auth key (where Tailscale assigns the shared `tagged-devices` pseudo-user), `owner-only` refuses all Tailnet connections until you configure an explicit `tailnet-allowlist` or bearer `token`.
-- **Sensitive buffers are excluded by default**: Buffers matching `*authinfo*`, `*secrets*`, `.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, and `*gpg*` are never listed or served unless explicitly shared via `M-x mux-share-buffer`.
+- **Browser origin protection**: Cross-origin browser requests (`Origin` / `Sec-Fetch-Site` headers) are rejected with `403 Forbidden` to prevent CSWSH/CSRF against ambient tailnet peer auth.
+- **Sensitive buffers are excluded by default**: Buffers matching `*authinfo*`, `*secret*`, `*token*`, `*credential*`, `mcp-token`, `*gpg*`, `*.gpg`, `.env*`, `*.env`, `*.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*mcp-server*`, and `*mux*` are never listed or served unless explicitly shared via `M-x mux-share-buffer`.
 
 ## CLI & Headless Daemon Mode
 
 ```bash
-# Launch GUI and immediately pair/connect to a remote host
+# Launch GUI in remote-focused mode and pair/connect to a remote host
 macros --attach "macros+pair://macros-workstation.tailnet.ts.net?code=K7M4-Q9PX"
+
+# Override Tailscale device name or register an ephemeral node for this launch
+macros --mux-name devbox --mux-ephemeral
 
 # List remote buffers in host:name format from the terminal
 macros --mux-list workstation
@@ -65,6 +75,13 @@ macros --mux-list workstation
 macros --serve --tailscale --name buildbox src/main.rs
 macros --serve --local-https --port 7820 notes.md
 ```
+
+## Reusable Rust Crates
+
+The standalone operational-transform engine and pure-Rust Tailscale userspace transport live in workspace crates that other Rust projects can depend on directly:
+
+- `crates/byte-ot` — 1D byte-range operational transformation, cursor shifting, bounded revision ring, and selective undo.
+- `crates/tailnet` — Pure-Rust Tailscale userspace node (TS2021 Noise, WireGuard, DERP, `smoltcp` TCP/IP, Let's Encrypt DNS-01 ACME `*.ts.net` certs).
 
 ## Configuration Options (`init.scm`)
 

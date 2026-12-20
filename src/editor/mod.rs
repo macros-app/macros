@@ -1195,6 +1195,7 @@ struct ResizeDrag {
 /// shared pool, windows are views — adapted to Macros' single-active-buffer
 /// editor: only the selected pane is "live" (editable); switching panes
 /// (`other-window`) makes that pane's buffer active.
+#[derive(Clone)]
 struct Pane {
     id: usize,
     buffer: String,
