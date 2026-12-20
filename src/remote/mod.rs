@@ -49,12 +49,14 @@ pub use path::{Host, RemotePath, canonical, is_remote, parent_of, parse, parse_p
 use script::{EXIT_CHANGED, command_script, kind_script, list_script, read_script, write_script};
 #[cfg(test)]
 pub use script::{login_command, sh_path, sh_quote};
-#[cfg(test)]
+#[cfg(all(test, unix))]
+use ssh::NEXT_OP;
+#[cfg(all(test, unix))]
 pub(crate) use ssh::TEST_HOST;
 use ssh::script_error;
-#[cfg(test)]
-use ssh::{NEXT_OP, ssh_command, ssh_failure};
 pub use ssh::{cancel_all, exec, report, spawn, subscribe};
+#[cfg(test)]
+use ssh::{ssh_command, ssh_failure};
 
 // --- File operations -------------------------------------------------------------
 

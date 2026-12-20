@@ -11,9 +11,9 @@ use std::time::Duration;
 use super::protocol::{
     MAX_REQUEST, REQUEST_TIMEOUT, Reply, Request, WRITE_TIMEOUT, encode, parse_request,
 };
-use super::transport::{
-    Stream, Transport, bind_tcp, bind_unix, default_path, read_tcp_file, token_matches,
-};
+#[cfg(unix)]
+use super::transport::bind_unix;
+use super::transport::{Stream, Transport, bind_tcp, default_path, read_tcp_file, token_matches};
 
 // ── Server ──────────────────────────────────────────────────────────────────
 
