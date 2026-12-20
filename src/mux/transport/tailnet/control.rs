@@ -89,7 +89,7 @@ impl ProfileLock {
                     let _ = f.write_all(content.as_bytes());
                     Ok(Self { path })
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
                     "Tailscale profile lock {} is held by another Macros process — use --mux-name or --mux-ephemeral",
                     path.display()
                 )),
