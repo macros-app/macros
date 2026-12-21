@@ -437,6 +437,26 @@ mod display_modes {
             [EditorCommand::ToggleScrollBar]
         ));
         assert!(matches!(
+            engine.eval("(mode-line-mode)").unwrap().commands.as_slice(),
+            [EditorCommand::ToggleModeLine]
+        ));
+        assert!(matches!(
+            engine
+                .eval("(buffer-header-mode)")
+                .unwrap()
+                .commands
+                .as_slice(),
+            [EditorCommand::ToggleBufferHeader]
+        ));
+        assert!(matches!(
+            engine
+                .eval("(toggle-mode-line-position)")
+                .unwrap()
+                .commands
+                .as_slice(),
+            [EditorCommand::ToggleModeLinePosition]
+        ));
+        assert!(matches!(
             engine.eval("(word-wrap-mode)").unwrap().commands.as_slice(),
             [EditorCommand::ToggleWordWrap]
         ));

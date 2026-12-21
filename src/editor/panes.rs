@@ -1,6 +1,8 @@
 //! Window/pane (split) methods for [`Editor`], plus the split-layout tree
 //! ([`WindowLayout`]) and its methods.
 
+use gpui::ColorExt;
+
 use super::*;
 
 /// The axis a split divides its area along.
@@ -800,9 +802,193 @@ impl Editor {
         }
     }
 
+    /// Split a specific pane along `axis` (invoked from its header button),
+    /// honoring the `split-action[:<mode>]` option:
+    /// - `"same"` / `"clone"` (default for regular buffers): mirror the buffer
+    /// - `"new"` / `"empty"`: open a fresh empty `[No Name]` buffer
+    /// - `"scratch"`: switch the new pane to `*scratch*`
+    /// - `"term"` (default for terminal panes) or any other command name:
+    ///   focus the new split pane and dispatch that command.
+    fn pane_header_split(&mut self, pane_id: usize, axis: SplitAxis, cx: &mut Context<Self>) {
+        self.select_pane(pane_id, cx);
+        let major = if self.pane_terminal_id(pane_id).is_some() {
+            Some("term".to_string())
+        } else {
+            self.pane_major_mode(pane_id).map(str::to_string)
+        };
+        let action = cx
+            .global::<crate::settings::Settings>()
+            .split_action_for(major.as_deref());
+        match action.trim() {
+            "" | "same" | "clone" => self.split_window(axis, cx),
+            "new" | "empty" => self.new_window_buffer(axis, cx),
+            "scratch" => {
+                let new_id = self.next_pane_id;
+                self.split_window(axis, cx);
+                self.select_pane(new_id, cx);
+                self.switch_to_buffer("*scratch*", cx);
+            }
+            cmd => {
+                let cmd = if cmd == "new-terminal" { "term" } else { cmd };
+                let new_id = self.next_pane_id;
+                self.split_window(axis, cx);
+                self.select_pane(new_id, cx);
+                self.script.dispatch_action(cmd, None);
+            }
+        }
+    }
+
+    /// Collapse all other panes, leaving only `pane_id` (invoked from its
+    /// header button — same as `C-x 1` / `delete-other-windows`).
+    fn pane_header_collapse(&mut self, pane_id: usize, cx: &mut Context<Self>) {
+        self.select_pane(pane_id, cx);
+        self.delete_other_windows(cx);
+    }
+
+    /// Close `pane_id`: deletes the split when other panes remain, or kills the
+    /// buffer when it is the sole window.
+    fn pane_header_close(&mut self, pane_id: usize, cx: &mut Context<Self>) {
+        self.select_pane(pane_id, cx);
+        if self.layout.leaves().len() >= 2 {
+            self.delete_window(cx);
+        } else {
+            self.kill_buffer(cx);
+        }
+    }
+
+    /// Per-buffer title header bar inside a beveled buffer card: displays that
+    /// pane's mode-line segments on the left and split-right / split-down /
+    /// collapse / close icon buttons on the right.
+    fn render_pane_header(
+        &self,
+        pane_id: usize,
+        pane_count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        let mode_line_fg = theme.color("mode-line-fg", foreground);
+        let dark = theme.background().lightness < 0.5;
+        let base_fg = mode_line_fg;
+        let icon_fg = foreground.opacity(0.55);
+        let collapse_fg = if pane_count > 1 {
+            icon_fg
+        } else {
+            foreground.opacity(0.22)
+        };
+        let icon_hover_fg = foreground.opacity(0.95);
+        let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
+
+        let segments = self.pane_mode_line_segments(pane_id);
+        let mut title_row = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(12.))
+            .text_color(base_fg);
+        for (text, face) in segments {
+            let color = face
+                .as_ref()
+                .map(|f| theme.color(f, base_fg))
+                .unwrap_or(base_fg);
+            title_row = title_row.child(div().flex().flex_none().text_color(color).child(text));
+        }
+
+        let icon_btn =
+            |id_tag: &'static str,
+             icon: &'static str,
+             color: gpui::Hsla,
+             action: fn(&mut Editor, usize, &mut Context<Editor>)| {
+                let group: SharedString = format!("pane-hdr-{pane_id}-{id_tag}").into();
+                div()
+                    .id((id_tag, pane_id))
+                    .group(group.clone())
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(icon_hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            action(this, pane_id, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        gpui::svg()
+                            .path(icon)
+                            .size(px(13.))
+                            .text_color(color)
+                            .group_hover(group, move |s| s.text_color(icon_hover_fg)),
+                    )
+            };
+
+        let actions = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .child(icon_btn(
+                "pane-split-right",
+                "icons/split-right.svg",
+                icon_fg,
+                |this, id, cx| this.pane_header_split(id, SplitAxis::Horizontal, cx),
+            ))
+            .child(icon_btn(
+                "pane-split-down",
+                "icons/split-down.svg",
+                icon_fg,
+                |this, id, cx| this.pane_header_split(id, SplitAxis::Vertical, cx),
+            ))
+            .child(icon_btn(
+                "pane-collapse",
+                "icons/maximize-2.svg",
+                collapse_fg,
+                Self::pane_header_collapse,
+            ))
+            .child(icon_btn(
+                "pane-close",
+                "icons/x.svg",
+                icon_fg,
+                Self::pane_header_close,
+            ));
+
+        div()
+            .h(px(30.))
+            .w_full()
+            .flex_none()
+            .px(px(10.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .cursor(CursorStyle::Arrow)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.select_pane(pane_id, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(title_row)
+            .child(actions)
+            .into_any_element()
+    }
+
     /// Recursively render the split layout into nested flex containers. `path`
-    /// (a/b descents from the root) identifies each split so its divider can
-    /// start a resize drag.
+    /// (a/b descents from the root) identifies each split so its gap can start
+    /// a resize drag. Each leaf pane renders as its own rounded, beveled buffer
+    /// card over the outer chrome so vertical and horizontal splits appear as
+    /// independent buffers rather than separated by a line.
     pub(super) fn render_layout(
         &self,
         layout: &WindowLayout,
@@ -810,8 +996,19 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.global::<Theme>();
-        let divider = theme.color("window-divider", theme.color("dim", theme.foreground()));
-        let divider_w = px(cx.global::<crate::settings::Settings>().divider_width());
+        let background = theme.background();
+        let title_bar_bg = theme.title_bar_bg();
+        let bevel_outer = theme.buffer_bevel_outer();
+        let bevel_inner = theme.buffer_bevel_inner();
+        let buffer_shadow_alpha = if title_bar_bg.lightness < 0.5 {
+            0.35
+        } else {
+            0.07
+        };
+        let settings = cx.global::<crate::settings::Settings>();
+        let show_header = settings.buffer_header();
+        let split_gap = px(6.).max(px(settings.divider_width()));
+        let pane_count = self.layout.leaves().len();
         match layout {
             WindowLayout::Leaf(id) => {
                 // A terminal pane draws the grid via `TerminalElement`; everything
@@ -843,34 +1040,111 @@ impl Editor {
                     .into_any_element()
                 };
                 // `C-x C-+` scales this pane's buffer text (Emacs text-scale).
-                let cell = div().size_full();
+                let cell = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(8.))
+                    .pt(px(if show_header { 6. } else { 8. }))
+                    .pb(px(8.))
+                    .cursor(CursorStyle::IBeam);
                 let cell = match self.buffer_text_style(&self.pane_doc(*id).name, cx) {
                     Some((size, height)) => cell.text_size(px(size)).line_height(px(height)),
                     None => cell,
                 };
-                cell.child(content).into_any_element()
+                let selected = self.pane_is_selected(*id);
+                let dark = title_bar_bg.lightness < 0.5;
+                // Subtle white top highlight along the upper lip of the buffer
+                // card — slightly brighter on the focused pane.
+                let top_highlight = if dark {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(6.))
+                        .border_t_1()
+                        .border_color(gpui::white().opacity(if selected { 0.14 } else { 0.06 }))
+                        .bg(gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(
+                                gpui::white().opacity(if selected { 0.055 } else { 0.025 }),
+                                0.,
+                            ),
+                            gpui::linear_color_stop(gpui::transparent_black(), 1.),
+                        ))
+                } else {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(4.))
+                        .border_t_1()
+                        .border_color(gpui::white().opacity(if selected { 0.95 } else { 0.6 }))
+                };
+                // Dim unfocused split panes slightly so focus reads at a glance.
+                let mut body = div().flex_1().min_h_0().flex().flex_col();
+                if show_header {
+                    body = body.child(self.render_pane_header(*id, pane_count, cx));
+                }
+                body = body.child(cell.child(content));
+                if pane_count > 1 && !selected {
+                    body = body.opacity(0.68);
+                }
+                let inner = div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .relative()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(bevel_inner)
+                    .bg(background)
+                    .overflow_hidden()
+                    .child(top_highlight)
+                    .child(body);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(bevel_outer)
+                    .shadow(vec![gpui::BoxShadow {
+                        color: gpui::black().opacity(buffer_shadow_alpha).into(),
+                        blur_radius: px(4.),
+                        spread_radius: px(0.),
+                        offset: gpui::point(px(0.), px(1.)),
+                        inset: false,
+                    }])
+                    .child(inner)
+                    .into_any_element()
             }
             WindowLayout::Split { axis, ratio, a, b } => {
                 let axis = *axis;
                 let vertical = axis == SplitAxis::Vertical;
                 let a = self.render_layout(a, &[path, &[Child::A]].concat(), cx);
                 let b = self.render_layout(b, &[path, &[Child::B]].concat(), cx);
-                // A grabbable divider (4px hit area) that begins a drag-resize of
-                // this split; the editor's mouse-move then tracks the ratio.
+                // Transparent chrome gap between independent buffer cards that
+                // still serves as the draggable resize handle for this split.
                 let drag_path = path.to_vec();
-                let divider_bar = {
+                let divider_gap = {
                     let bar = if vertical {
                         div()
-                            .h(divider_w)
+                            .flex_none()
+                            .h(split_gap)
                             .w_full()
                             .cursor(CursorStyle::ResizeUpDown)
                     } else {
                         div()
-                            .w(divider_w)
+                            .flex_none()
+                            .w(split_gap)
                             .h_full()
                             .cursor(CursorStyle::ResizeLeftRight)
                     };
-                    bar.bg(divider).on_mouse_down(
+                    bar.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _window, cx| {
                             this.resizing = Some(ResizeDrag {
@@ -886,17 +1160,24 @@ impl Editor {
                 } else {
                     div().flex().flex_row()
                 };
-                // Child `a` takes `ratio` of the extent; `b` fills the remainder.
-                let first = if vertical {
-                    div().w_full().h(gpui::relative(*ratio))
-                } else {
-                    div().h_full().w(gpui::relative(*ratio))
+                // Split the space remaining after `split_gap` proportionally by
+                // `ratio` so a 50/50 split produces identical card sizes.
+                let slot = |weight: f32, child: gpui::AnyElement| {
+                    let s = div()
+                        .flex_grow(weight.max(0.0))
+                        .flex_shrink(1.)
+                        .flex_basis(px(0.))
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .flex()
+                        .flex_col();
+                    if vertical { s.w_full() } else { s.h_full() }.child(child)
                 };
                 container
                     .size_full()
-                    .child(first.min_w(px(0.)).min_h(px(0.)).child(a))
-                    .child(divider_bar)
-                    .child(div().flex_1().min_w(px(0.)).min_h(px(0.)).child(b))
+                    .child(slot(*ratio, a))
+                    .child(divider_gap)
+                    .child(slot(1.0 - *ratio, b))
                     .into_any_element()
             }
         }

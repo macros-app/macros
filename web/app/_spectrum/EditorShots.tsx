@@ -64,28 +64,71 @@ function rust(src: string): Line[] {
   });
 }
 
+function ChevronIcon() {
+  return (
+    <svg className={s.chevron} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  );
+}
+
+function HeaderIcons() {
+  return (
+    <span className={s.bufActions}>
+      <span className={s.bufBtn}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect width="18" height="18" x="3" y="3" rx="2" />
+          <path d="M12 3v18" />
+        </svg>
+      </span>
+      <span className={s.bufBtn}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect width="18" height="18" x="3" y="3" rx="2" />
+          <path d="M3 12h18" />
+        </svg>
+      </span>
+      <span className={`${s.bufBtn} ${s.bufBtnMuted}`}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <polyline points="15 3 21 3 21 9" />
+          <polyline points="9 21 3 21 3 15" />
+          <line x1="21" x2="14" y1="3" y2="10" />
+          <line x1="3" x2="10" y1="21" y2="14" />
+        </svg>
+      </span>
+      <span className={s.bufBtn}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
+        </svg>
+      </span>
+    </span>
+  );
+}
+
 function Window({
   title,
   label,
   mode,
-  pos,
-  state = "NORMAL",
+  branch,
+  modified = "--",
   lines,
   numbers = true,
   current,
   echo,
   overlay,
+  pillActive = false,
 }: {
   title: string;
   label: string;
   mode: string;
-  pos: string;
-  state?: string;
+  branch?: string;
+  modified?: string;
   lines: Line[];
   numbers?: boolean;
   current?: number;
   echo?: ReactNode;
   overlay?: ReactNode;
+  pillActive?: boolean;
 }) {
   return (
     <figure className={s.win} role="img" aria-label={label}>
@@ -95,34 +138,50 @@ function Window({
           <i />
           <i />
         </span>
-        <span className={s.title}>{title}</span>
+        <span className={s.dropdowns}>
+          <span className={`${s.trigger} ${pillActive ? s.triggerPill : ""}`}>
+            macros
+            <ChevronIcon />
+          </span>
+        </span>
       </div>
-      <div className={s.body} aria-hidden="true">
-        {lines.map((line, i) => (
-          <div key={i} className={`${s.line} ${current === i ? s.current : ""}`}>
-            {numbers && <span className={s.ln}>{i + 1}</span>}
-            <span className={s.text}>
-              {line.length === 0
-                ? " "
-                : line.map(([t, tone], j) => (
-                    <span key={j} className={tone ? s[tone] : undefined}>
-                      {t}
-                    </span>
-                  ))}
-            </span>
+      <div className={`${s.cardWrap} ${echo ? s.cardWrapEcho : ""}`} aria-hidden="true">
+        <div className={s.cardOuter}>
+          <div className={s.cardInner}>
+            <div className={s.bufHeader}>
+              <span className={s.bufMeta}>
+                <span>{modified}</span>
+                <span className={s.file}>{title}</span>
+                <span className={s.mode}>{mode}</span>
+                {branch && <span className={s.mBranch}>git:{branch}</span>}
+              </span>
+              <HeaderIcons />
+            </div>
+            <div className={s.body}>
+              {lines.map((line, i) => (
+                <div key={i} className={`${s.line} ${current === i ? s.current : ""}`}>
+                  {numbers && <span className={s.ln}>{i + 1}</span>}
+                  <span className={s.text}>
+                    {line.length === 0
+                      ? " "
+                      : line.map(([t, tone], j) => (
+                          <span key={j} className={tone ? s[tone] : undefined}>
+                            {t}
+                          </span>
+                        ))}
+                  </span>
+                </div>
+              ))}
+              {overlay}
+            </div>
           </div>
-        ))}
-        {overlay}
+        </div>
       </div>
-      <div className={s.modeline} aria-hidden="true">
-        <span className={s.state}>{state}</span>
-        <span className={s.file}>{title}</span>
-        <span className={s.mode}>{mode}</span>
-        <span className={s.pos}>{pos}</span>
-      </div>
-      <div className={s.echo} aria-hidden="true">
-        {echo ?? " "}
-      </div>
+      {echo && (
+        <div className={s.echo} aria-hidden="true">
+          {echo}
+        </div>
+      )}
     </figure>
   );
 }
@@ -211,9 +270,10 @@ export function EditorShots() {
     <div className={s.grid}>
       <Window
         title="plot.scm"
-        label="Macros editing scheme/plot.scm, Steel Scheme with syntax highlighting. The echo area shows M-: (plot--percent 0.6826894) evaluating to 68.3% in the running editor."
+        label="Macros editing scheme/plot.scm, Steel Scheme with syntax highlighting. The buffer header shows the mode line and split/close buttons, and the echo area shows M-: (plot--percent 0.6826894) evaluating to 68.3% in the running editor."
         mode="(Steel Macros LSP)"
-        pos="L7  C2  Top"
+        branch="main"
+        pillActive
         lines={scheme(PLOT_SCM)}
         current={6}
         echo={
@@ -230,7 +290,8 @@ export function EditorShots() {
         title="magit: macros"
         label="A Magit status buffer for the Macros repository: branch feat/text-plotting, unstaged changes with an expanded diff hunk in scheme/session.scm, and recent commits."
         mode="(Magit evil)"
-        pos="L9  Top"
+        branch="feat/text-plotting"
+        modified="%%"
         lines={MAGIT}
         numbers={false}
         current={8}
@@ -246,8 +307,8 @@ export function EditorShots() {
         title="release.org"
         label="An Org mode file: a release checklist with TODO and DONE headings, progress cookies, tags, a deadline, checkboxes and a table."
         mode="(Org)"
-        pos="L7  C9  All"
-        state="INSERT"
+        branch="main"
+        modified="**"
         lines={ORG}
         current={6}
         echo={
@@ -261,8 +322,8 @@ export function EditorShots() {
         title="textplot.rs"
         label="Rust in Macros with a language server: src/textplot.rs open, a completion popup offering format_number and format_compact while typing format_, with a diagnostic on the line."
         mode="(Rust LSP rust-analyzer)"
-        pos="L15  C12  Bot"
-        state="INSERT"
+        branch="main"
+        modified="**"
         lines={rustLines}
         current={14}
         echo={
@@ -272,7 +333,7 @@ export function EditorShots() {
           </>
         }
         overlay={
-          <div className={s.popup} style={{ top: `calc(${15} * var(--lh) + 6px)` }}>
+          <div className={s.popup} style={{ top: `calc(${15} * var(--lh) + 4px)` }}>
             <div className={`${s.item} ${s.sel}`}>
               <span className={s.kind}>fn</span> format_compact<span className={s.sig}>(v: f64) → String</span>
             </div>

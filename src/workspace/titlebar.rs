@@ -22,21 +22,84 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.global::<Theme>();
-        let dim = theme.color("dim", theme.foreground());
-        let mut hover_bg = dim;
-        hover_bg.alpha = 0.15;
+        let foreground = theme.foreground();
+        let resting_fg = foreground.opacity(0.85);
+        let pill_bg = theme.title_bar_pill_bg();
+        let pill_border = theme.title_bar_pill_border();
+        let dark = pill_bg.lightness < 0.5;
+        let chevron_color = foreground.opacity(0.65);
+
+        // Soft glass capsule gradient revealed on hover or while open: a subtle
+        // top-to-bottom sheen paired with an inset glow around the rim that
+        // fades into a deeper velvety center (matching native macOS pills).
+        let mut top = pill_bg;
+        let mut bottom = pill_bg;
+        if dark {
+            top.lightness = (pill_bg.lightness + 0.025).min(1.0);
+            bottom.lightness = (pill_bg.lightness - 0.015).max(0.0);
+        } else {
+            top.lightness = (pill_bg.lightness + 0.03).min(1.0);
+            bottom.lightness = (pill_bg.lightness - 0.025).max(0.0);
+        }
+        let pill_fill = gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(top, 0.),
+            gpui::linear_color_stop(bottom, 1.),
+        );
+
+        let shadows = if dark {
+            vec![
+                // Outer contact shadow separating the luminous rim from the bar.
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.35))
+                    .blur_radius(px(3.)),
+                // Soft inner glass glow fading inward from the entire capsule edge.
+                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.13))
+                    .blur_radius(px(7.))
+                    .inset(),
+                // Crisp top-edge specular catchlight.
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.11))
+                    .blur_radius(px(1.))
+                    .inset(),
+            ]
+        } else {
+            vec![
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.08))
+                    .blur_radius(px(3.)),
+                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.75))
+                    .blur_radius(px(6.))
+                    .inset(),
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.9))
+                    .blur_radius(px(1.))
+                    .inset(),
+            ]
+        };
+
+        let hover_shadows = shadows.clone();
         let key = dropdown.key.clone();
         let mut trigger = div()
             .id(("titlebar-dropdown-trigger", index))
-            .hover(move |style| style.bg(hover_bg))
+            // Keep the 1px border box reserved at rest so hovering never shifts
+            // the label by a pixel.
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .hover(move |style| {
+                style
+                    .bg(pill_fill)
+                    .border_color(pill_border)
+                    .shadow(hover_shadows.clone())
+                    .text_color(foreground)
+            })
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
-            .px_2()
-            .py(px(1.))
-            .rounded_md()
-            .text_size(px(12.))
+            .gap(px(6.))
+            .h(px(28.))
+            .pl(px(12.))
+            .pr(px(10.))
+            .rounded_full()
+            .text_size(px(12.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(resting_fg)
             .cursor(gpui::CursorStyle::PointingHand)
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -47,9 +110,18 @@ impl Workspace {
                 }),
             )
             .child(dropdown.trigger.clone())
-            .child(div().text_color(dim).child(SharedString::from("▾")));
+            .child(
+                gpui::svg()
+                    .path("icons/chevron-down.svg")
+                    .size(px(12.))
+                    .text_color(chevron_color),
+            );
         if dropdown.open {
-            trigger = trigger.bg(hover_bg);
+            trigger = trigger
+                .bg(pill_fill)
+                .border_color(pill_border)
+                .shadow(shadows)
+                .text_color(foreground);
         }
         trigger
     }
@@ -251,7 +323,7 @@ impl Workspace {
             div()
                 .occlude()
                 .absolute()
-                .top(px(30.))
+                .top(TITLE_BAR_HEIGHT - px(2.))
                 .left_0()
                 .child(panel),
         )

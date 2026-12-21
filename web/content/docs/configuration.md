@@ -64,7 +64,10 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 ;; Gutter & chrome
 (set-option "line-numbers"  #t)
 (set-option "scroll-bar"    #t)
-(set-option "divider-width" 1)      ; width of the split-window divider
+(set-option "buffer-header" #t)     ; show each buffer's mode-line header + split/close buttons
+(set-option "mode-line"     #f)     ; classic bottom mode line (toggle live with M-x toggle-mode-line-position)
+(set-option "split-action"  "same") ; what header split buttons open: "same", "new", "scratch", "term", or any command
+(set-option "divider-width" 1)      ; minimum width (px) of the draggable gap between split cards
 
 ;; Files on disk
 (set-option "auto-revert"   #f)     ; re-read a buffer when its file changes on disk

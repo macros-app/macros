@@ -4,18 +4,23 @@
 ;; mapped from its UI colors. A theme is just a set of faces.
 
 ;; UI / chrome
-(set-face "background" "#fcfcfc")        ; editor.background
+(set-face "background" "#fcfcfc")        ; inset buffer background
 (set-face "foreground" "#141414")        ; editor.foreground
 (set-face "cursor" "#141414")
 (set-face "region" "#e8e8e8")            ; selection (alpha-blended in Cursor)
-(set-face "mode-line-bg" "#f3f3f3")      ; statusBar.background
+(set-face "mode-line-bg" "#ececee")      ; outer chrome status bar
 (set-face "mode-line-fg" "#555555")      ; darker foreground
 (set-face "minibuffer-prompt" "#3c7cab") ; link / accent blue
-(set-face "dim" "#999999")               ; line numbers
+(set-face "dim" "#8e8e96")               ; line numbers
 (set-face "ghost" "#a3a9b5")             ; inline suggestion (ghost text): lighter than comments, cool tint
-;; Window title bar — defaults to the window background; override for contrast.
-(set-face "title-bar-bg" "#fcfcfc")
-(set-face "title-bar-fg" "#999999")
+;; Window chrome: cool-neutral shell around the white buffer card.
+(set-face "title-bar-bg" "#ececee")
+(set-face "title-bar-fg" "#555555")
+(set-face "title-bar-pill-bg" "#f5f5f7")
+(set-face "title-bar-pill-border" "#0000001a")
+;; Buffer card bevel: subtle outer edge + crisp white inner highlight.
+(set-face "buffer-bevel-outer" "#d2d2d7")
+(set-face "buffer-bevel-inner" "#ffffff")
 
 ;; Completion popup (corfu-style)
 (set-face "completion-bg" "#f3f3f3")             ; floating windows background

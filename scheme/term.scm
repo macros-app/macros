@@ -48,6 +48,11 @@
 (define (term-kill-on-exit name) (kill-buffer-named name))
 (add-hook "terminal-exit-hook" "term-kill-on-exit")
 
+;; When clicking a terminal header's split icon, spawn a fresh terminal in the
+;; new split rather than mirroring the same PTY. Override in init.scm with e.g.
+;; (set-option "split-action:term" "same").
+(set-option "split-action:term" "term")
+
 ;; A convenient default binding (Emacs uses no global key for term; pick the
 ;; project leader prefix). Users can rebind in init.scm.
 (define-key "fundamental" "ctrl-c ctrl-t" 'term)

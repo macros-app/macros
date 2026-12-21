@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use gpui::{Global, Hsla};
+use gpui::{ColorExt, Global, Hsla};
 
 /// Hex `0xRRGGBB` → [`Hsla`], wrapping `gpui::rgb_to_hsla(gpui::rgb(hex))`.
 pub fn rgb(hex: u32) -> Hsla {
@@ -102,6 +102,55 @@ impl Theme {
     /// Title-bar text color. Defaults to the dimmed foreground.
     pub fn title_bar_fg(&self) -> Hsla {
         self.color("title-bar-fg", self.color("dim", self.foreground()))
+    }
+
+    /// Title-bar dropdown pill fill. Defaults to a subtle lightness step off
+    /// `title-bar-bg` so third-party themes still get distinct pills.
+    pub fn title_bar_pill_bg(&self) -> Hsla {
+        let base = self.title_bar_bg();
+        let mut fallback = base;
+        fallback.lightness = if base.lightness < 0.5 {
+            (base.lightness + 0.055).min(1.0)
+        } else if base.lightness > 0.92 {
+            (base.lightness - 0.05).max(0.0)
+        } else {
+            (base.lightness + 0.045).min(1.0)
+        };
+        self.color("title-bar-pill-bg", fallback)
+    }
+
+    /// Title-bar dropdown pill hairline border.
+    pub fn title_bar_pill_border(&self) -> Hsla {
+        let fallback = if self.title_bar_bg().lightness < 0.5 {
+            gpui::white().opacity(0.20)
+        } else {
+            gpui::black().opacity(0.10)
+        };
+        self.color("title-bar-pill-border", fallback)
+    }
+
+    /// Outer 1px groove around the inset buffer card.
+    pub fn buffer_bevel_outer(&self) -> Hsla {
+        let fallback = if self.title_bar_bg().lightness < 0.5 {
+            gpui::black().opacity(0.45)
+        } else {
+            let mut c = self.color("dim", self.foreground());
+            c.alpha *= 0.35;
+            c
+        };
+        self.color("buffer-bevel-outer", fallback)
+    }
+
+    /// Inner 1px catchlight rim around the rounded buffer card.
+    pub fn buffer_bevel_inner(&self) -> Hsla {
+        let fallback = if self.title_bar_bg().lightness < 0.5 {
+            let mut c = self.foreground();
+            c.alpha *= 0.12;
+            c
+        } else {
+            gpui::white().opacity(0.85)
+        };
+        self.color("buffer-bevel-inner", fallback)
     }
 
     /// Set (or override) a face color — drives `set-face` from Steel.

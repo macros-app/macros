@@ -272,7 +272,8 @@ impl Workspace {
         let foreground = theme.foreground();
         let dim = theme.color("dim", foreground);
         let accent = theme.color("minibuffer-prompt", foreground);
-        let panel_bg = theme.color("mode-line-bg", theme.background());
+        let panel_bg = theme.title_bar_pill_bg();
+        let pill_border = theme.title_bar_pill_border();
 
         // The label, plus whether a click does anything in this phase.
         let (label, interactive): (SharedString, bool) = match &status.phase {
@@ -286,7 +287,7 @@ impl Workspace {
         let border = if matches!(status.phase, UpdatePhase::Ready) {
             accent
         } else {
-            dim
+            pill_border
         };
 
         // The label is its own click target (download / restart) so the trailing
@@ -320,18 +321,58 @@ impl Workspace {
                 }),
             );
 
+        let dark = panel_bg.lightness < 0.5;
+        let mut top = panel_bg;
+        let mut bottom = panel_bg;
+        if dark {
+            top.lightness = (panel_bg.lightness + 0.025).min(1.0);
+            bottom.lightness = (panel_bg.lightness - 0.015).max(0.0);
+        } else {
+            top.lightness = (panel_bg.lightness + 0.03).min(1.0);
+            bottom.lightness = (panel_bg.lightness - 0.025).max(0.0);
+        }
+        let pill_fill = gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(top, 0.),
+            gpui::linear_color_stop(bottom, 1.),
+        );
+        let shadows = if dark {
+            vec![
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.35))
+                    .blur_radius(px(3.)),
+                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.13))
+                    .blur_radius(px(7.))
+                    .inset(),
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.11))
+                    .blur_radius(px(1.))
+                    .inset(),
+            ]
+        } else {
+            vec![
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.08))
+                    .blur_radius(px(3.)),
+                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.75))
+                    .blur_radius(px(6.))
+                    .inset(),
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.9))
+                    .blur_radius(px(1.))
+                    .inset(),
+            ]
+        };
         let pill = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
-            .px_2()
-            .py(px(1.))
-            .bg(panel_bg)
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(11.))
+            .bg(pill_fill)
             .border_1()
             .border_color(border)
-            .rounded_md()
-            .text_size(px(11.))
+            .shadow(shadows)
+            .rounded_full()
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(if interactive { foreground } else { dim })
             .child(label_el)
             .child(close);

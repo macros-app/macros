@@ -446,6 +446,37 @@ impl Editor {
                 let on = cx.global::<crate::settings::Settings>().scroll_bar();
                 self.toggle_setting("scroll-bar", on, "Scroll bar", cx);
             }
+            ToggleModeLine => {
+                let on = cx.global::<crate::settings::Settings>().mode_line();
+                self.toggle_setting("mode-line", on, "Mode line", cx);
+            }
+            ToggleBufferHeader => {
+                let on = cx.global::<crate::settings::Settings>().buffer_header();
+                self.toggle_setting("buffer-header", on, "Buffer header", cx);
+            }
+            ToggleModeLinePosition => {
+                let in_header = cx.global::<crate::settings::Settings>().buffer_header();
+                cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                    s.set(
+                        "buffer-header".to_string(),
+                        crate::settings::OptionValue::Bool(!in_header),
+                    );
+                    s.set(
+                        "mode-line".to_string(),
+                        crate::settings::OptionValue::Bool(in_header),
+                    );
+                });
+                self.script
+                    .set_options(cx.global::<crate::settings::Settings>().snapshot());
+                self.echo(
+                    if in_header {
+                        "Mode line moved to bottom"
+                    } else {
+                        "Mode line moved to buffer header"
+                    },
+                    cx,
+                );
+            }
             ToggleWordWrap => {
                 // Toggle for the current buffer's major mode, mirroring Emacs's
                 // per-mode `visual-line-mode`.

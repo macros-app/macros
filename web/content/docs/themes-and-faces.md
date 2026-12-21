@@ -51,9 +51,12 @@ Some features paint **overlay faces** — sub-line color spans layered on top of
 The display chrome is controlled with options (see [Configuration](/docs/configuration)):
 
 ```scheme
-(set-option "line-numbers" #t)       ; gutter (per major mode)
-(set-option "scroll-bar"   #t)
-(set-option "cursor-style" "auto")   ; "auto" | "bar" | "block"
+(set-option "line-numbers"  #t)     ; gutter (per major mode)
+(set-option "scroll-bar"    #t)
+(set-option "buffer-header" #t)     ; per-buffer header bar with mode line + split/collapse/close buttons
+(set-option "mode-line"     #f)     ; classic bottom mode line
+(set-option "split-action"  "same") ; per-mode header split action ("same" | "new" | "scratch" | "term" | command)
+(set-option "cursor-style"  "auto") ; "auto" | "bar" | "block"
 ```
 
 Line numbers are a per-mode option — toggle the current mode live with <kbd>M-x</kbd> `line-numbers-mode`, or scope it to one mode:
@@ -62,7 +65,9 @@ Line numbers are a per-mode option — toggle the current mode live with <kbd>M-
 (set-option "line-numbers:dired-sidebar-mode" #f)
 ```
 
-`scroll-bar-mode` similarly toggles the scroll bar live.
+`scroll-bar-mode` similarly toggles the scroll bar live. For the mode line, `buffer-header-mode` and `mode-line-mode` toggle the per-buffer header bar and classic bottom mode line independently, and `toggle-mode-line-position` swaps between them in one step.
+
+Themes can also style the outer window chrome, title-bar hover pills, and beveled buffer cards with `title-bar-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks).
 
 ## Rainbow palette
 

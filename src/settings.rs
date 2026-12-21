@@ -219,12 +219,15 @@ const OPTIONS: &[OptionSpec] = &[
     text("cursor-style", "block"),
     text("font-family", "Lilex"),
     text("terminal-passthrough-keys", ""),
+    text("split-action", "same"),
     flag("completion-auto", true),
     flag("completion-show-detail", true),
     flag("completion-show-kind", true),
     flag("completion-capf", true),
     flag("cursor-blink", true),
     flag("scroll-bar", true),
+    flag("mode-line", false),
+    flag("buffer-header", true),
     flag("diagnostics-gutter", true),
     flag("magit-gutter", true),
     float("magit-gutter-width", 2.0, Some(1.0), Some(8.0)),
@@ -590,6 +593,12 @@ impl Settings {
         cursor_visible_for: bool_per_mode("cursor-visible");
         /// Show a scroll bar on the right edge of each pane.
         scroll_bar: bool("scroll-bar");
+        /// Show the classic bottom mode-line strip (off by default while
+        /// `buffer-header` displays the mode line in each buffer's header).
+        mode_line: bool("mode-line");
+        /// Show each buffer card's title header bar (carrying mode-line info
+        /// and split/collapse/close action icons). On by default.
+        buffer_header: bool("buffer-header");
         /// Per-major-mode soft-wrap toggle (`word-wrap[:<mode>]`).
         word_wrap_for: bool_per_mode("word-wrap");
         /// Show colored LSP diagnostic dots in the line-number gutter.
@@ -644,6 +653,34 @@ impl Settings {
                 None | Some("markdown" | "toml" | "fundamental" | "text")
             );
         self.bool_per_mode(SHOW_PAREN, mode, default)
+    }
+
+    /// What clicking a buffer header's split icon does (`split-action[:<mode>]`).
+    /// Defaults to `"same"` for regular buffers and `"term"` for terminal panes
+    /// (`term` major mode) unless overridden per mode or globally.
+    ///
+    /// Recognized values:
+    /// - `"same"` / `"clone"`: split showing the same buffer (default)
+    /// - `"new"` / `"empty"`: split and open a new empty buffer
+    /// - `"scratch"`: split and switch the new pane to `*scratch*`
+    /// - `"term"` (or any registered command name): split, focus the new pane,
+    ///   and dispatch that command (e.g. `"term"`, `"find-file"`, `"switch-buffer"`).
+    pub fn split_action_for(&self, mode: Option<&str>) -> String {
+        const SPLIT_ACTION: &OptionSpec = spec("split-action");
+        if let Some(m) = mode
+            && let Some(OptionValue::Str(s)) =
+                self.values.get(&format!("{}:{m}", SPLIT_ACTION.name))
+        {
+            return s.clone();
+        }
+        if let Some(OptionValue::Str(s)) = self.values.get(SPLIT_ACTION.name) {
+            return s.clone();
+        }
+        if mode == Some("term") {
+            "term".to_string()
+        } else {
+            self.str_of(SPLIT_ACTION).to_string()
+        }
     }
 
     /// How completion candidates are presented: `"popup"` (default) or `"minibuffer"`.
@@ -725,6 +762,8 @@ mod tests {
         assert!(s.line_numbers_for(None));
         assert!(!s.hl_line_for(None));
         assert!(s.scroll_bar());
+        assert!(!s.mode_line());
+        assert!(s.buffer_header());
         assert!(s.word_wrap_for(None));
         assert!(s.diagnostics_gutter());
         assert!(s.magit_gutter());
@@ -896,5 +935,28 @@ mod tests {
         s.set("tab-width".into(), OptionValue::Int(8));
         assert_eq!(s.tab_width_for(Some("go")), 8);
         assert_eq!(s.tab_width_for(Some("ocaml")), 2); // override still wins
+    }
+
+    #[test]
+    fn split_action_defaults_for_term_and_allows_overrides() {
+        let mut s = Settings::default();
+        assert_eq!(s.split_action_for(None), "same");
+        assert_eq!(s.split_action_for(Some("rust-mode")), "same");
+        assert_eq!(s.split_action_for(Some("term")), "term");
+
+        // Global override applies to non-term modes.
+        s.set("split-action".into(), OptionValue::Str("new".into()));
+        assert_eq!(s.split_action_for(Some("rust-mode")), "new");
+
+        // Per-mode override wins over the global value.
+        s.set("split-action:term".into(), OptionValue::Str("term".into()));
+        assert_eq!(s.split_action_for(Some("term")), "term");
+        s.set("split-action:term".into(), OptionValue::Str("same".into()));
+        assert_eq!(s.split_action_for(Some("term")), "same");
+        s.set(
+            "split-action:rust-mode".into(),
+            OptionValue::Str("find-file".into()),
+        );
+        assert_eq!(s.split_action_for(Some("rust-mode")), "find-file");
     }
 }

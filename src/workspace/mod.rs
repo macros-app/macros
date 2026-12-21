@@ -32,8 +32,9 @@ fn echo_row(text: SharedString, color: gpui::Hsla, bg: gpui::Hsla) -> impl IntoE
     // `max_h` + `overflow_hidden` cap the growth at a few lines.
     let mut col = div()
         .w_full()
-        .px_2()
-        .py(px(2.))
+        .px(px(8.))
+        .pt(px(1.))
+        .pb(px(4.))
         .max_h(px(160.))
         .overflow_hidden()
         .bg(bg)
@@ -239,13 +240,14 @@ impl Render for Workspace {
         let titlebar_dropdowns = self.editor.read(cx).titlebar_dropdown_views();
 
         // The bottom region is, in priority order: a transient popup, the Helm
-        // selection panel, the minibuffer, or the status / mode line.
+        // selection panel, the minibuffer, or the status / mode line (absent
+        // when `mode-line` is off and nothing is in the echo area).
         let bottom = if let Some(transient) = transient {
-            self.render_transient(transient, colors, cx)
+            Some(self.render_transient(transient, colors, cx))
         } else if let Some(helm) = helm {
-            self.render_helm(helm, colors, cx)
+            Some(self.render_helm(helm, colors, cx))
         } else if let Some(mb) = minibuffer {
-            self.render_minibuffer(mb, colors, cx)
+            Some(self.render_minibuffer(mb, colors, cx))
         } else {
             self.render_status_line(colors, cx)
         };
@@ -262,15 +264,14 @@ impl Render for Workspace {
 
         // Custom title-bar strip. The system title bar is transparent (see
         // `main.rs`), so we paint this ourselves in the theme's `title-bar-bg`
-        // and leave room on the left for the macOS traffic lights. The centered
-        // title lives on a draggable layer; the update pill (if any) floats on
-        // the right, above and outside that drag area so it stays clickable.
-        // Under a Linux system title bar the strip carries only the pill and
-        // perspectives dropdown, and is dropped when it has neither.
+        // and leave room on the left for the macOS traffic lights. The full bar
+        // is a draggable layer; the dropdown pills sit on the left and the
+        // update pill (if any) floats on the right, both above and outside that
+        // drag area so clicks never start a window drag. Under a Linux system
+        // title bar the strip carries only the pills and is dropped when empty.
         let theme = cx.global::<Theme>();
         let title_bar_bg = theme.title_bar_bg();
         let title_bar_fg = theme.title_bar_fg();
-        let title: SharedString = format!("Macros — {}", self.editor.read(cx).buffer_name()).into();
         let update_pill = self.render_update_pill(cx);
         let caption = if cfg!(target_os = "windows") {
             Some((
@@ -282,21 +283,10 @@ impl Render for Workspace {
         } else {
             None
         };
-        // Keep the title centered, clear of whatever sits at either edge.
-        let title_inset = px(72.).max(caption.as_ref().map_or(px(0.), |(w, _)| *w));
         let mut drag_layer = div()
             .absolute()
             .inset_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .pl(title_inset)
-            .pr(title_inset)
             .window_control_area(gpui::WindowControlArea::Drag);
-        if !system_title_bar {
-            drag_layer = drag_layer.child(title);
-        }
         if client_tiling.is_some() {
             // Linux has no hit-testing for `WindowControlArea::Drag`, so drive
             // the compositor's move / maximize / window menu from mouse events.
@@ -336,7 +326,7 @@ impl Render for Workspace {
         }
         let mut title_bar = div()
             .w_full()
-            .h(px(28.))
+            .h(TITLE_BAR_HEIGHT)
             .flex_none()
             .relative()
             .bg(title_bar_bg)
@@ -350,20 +340,19 @@ impl Render for Workspace {
         if let Some((_, buttons)) = caption {
             title_bar = title_bar.child(buttons);
         }
-        // The dropdown triggers float left of the centered title, just past
-        // the traffic lights (the same layering as the update pill); an open
-        // menu hangs beneath its own trigger.
+        // The dropdown pills float just past the traffic lights (same layering
+        // as the update pill); an open menu hangs beneath its own pill.
         if !titlebar_dropdowns.is_empty() {
             let mut row = div()
                 .occlude()
                 .absolute()
-                .left(TITLE_LEFT_INSET + px(8.))
+                .left(TITLE_LEFT_INSET + px(4.))
                 .top_0()
                 .h_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1();
+                .gap(px(4.));
             for (index, dropdown) in titlebar_dropdowns.iter().enumerate() {
                 let mut slot = div()
                     .relative()
@@ -379,21 +368,34 @@ impl Render for Workspace {
             title_bar = title_bar.child(row);
         }
 
-        // The editor fills the central region.
-        let editor_area = div().flex_1().relative().child(self.editor.clone());
+        // The editor fills the central region with side/bottom spacing against
+        // the outer chrome; each leaf pane in `Editor::render_layout` draws its
+        // own rounded, beveled card so vertical and horizontal splits read as
+        // independent buffers separated by chrome gaps.
+        let has_bottom = bottom.is_some();
+        let editor_area = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .px(px(6.))
+            .pb(px(if has_bottom { 3. } else { 6. }))
+            .font(font.clone())
+            .child(self.editor.clone());
 
         let mut root = div()
             .flex()
             .flex_col()
             .size_full()
             .relative()
-            .bg(background)
-            .font(font)
+            .bg(title_bar_bg)
             .when(!system_title_bar || title_bar_has_content, |root| {
                 root.child(title_bar)
             })
             .child(editor_area)
-            .child(bottom);
+            .when_some(bottom, |root, bottom| {
+                root.child(div().w_full().font(font).child(bottom))
+            });
         // Behind an unfolded title-bar menu (itself deferred above
         // everything), a backdrop folds it on a stray click.
         if titlebar_dropdowns.iter().any(|d| d.open) {

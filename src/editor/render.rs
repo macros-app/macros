@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, EntityInputHandler, FocusHandle, Focusable, MouseButton,
-    Pixels, Point, SharedString, UTF16Selection, Window, div, px,
+    App, Bounds, Context, EntityInputHandler, FocusHandle, Focusable, MouseButton, Pixels, Point,
+    SharedString, UTF16Selection, Window, div, px,
 };
 
 use crate::buffer::utf16_to_byte_in;
@@ -34,7 +34,6 @@ impl Render for Editor {
                 }));
         }
         let theme = cx.global::<Theme>();
-        let background = theme.background();
         let foreground = theme.foreground();
         // Font size / line height are Scheme-configurable via `(set-option ...)`;
         // the custom element inherits them from `window.text_style()`.
@@ -45,10 +44,7 @@ impl Render for Editor {
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
-            .cursor(CursorStyle::IBeam)
             .size_full()
-            .p(px(8.))
-            .bg(background)
             .text_color(foreground)
             .font(font)
             .text_size(px(font_size))

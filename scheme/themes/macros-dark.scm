@@ -4,18 +4,23 @@
 ;; A theme is just a set of faces: (set-face "<face>" "#rrggbb[aa]").
 
 ;; UI / chrome
-(set-face "background" "#1a1a1a")        ; editor.background
+(set-face "background" "#18181a")        ; inset buffer background
 (set-face "foreground" "#d8dee9")        ; editor.foreground
 (set-face "cursor" "#ffffff")            ; editorCursor.foreground
 (set-face "region" "#40404099")          ; editor.selectionBackground (translucent gray)
-(set-face "mode-line-bg" "#141414")      ; statusBar.background
-(set-face "mode-line-fg" "#cccccc")      ; statusBar.foreground (full opacity for legibility)
+(set-face "mode-line-bg" "#242426")      ; outer chrome status bar
+(set-face "mode-line-fg" "#b8b8c0")      ; statusBar.foreground (full opacity for legibility)
 (set-face "minibuffer-prompt" "#87c3ff")
-(set-face "dim" "#505050")               ; editorLineNumber.foreground
+(set-face "dim" "#64646c")               ; editorLineNumber.foreground
 (set-face "ghost" "#5f6672")             ; inline suggestion (ghost text): dimmer than comments, cool tint
-;; Window title bar — defaults to the window background; override for contrast.
-(set-face "title-bar-bg" "#141414")      ; titleBar.activeBackground
-(set-face "title-bar-fg" "#cccccc82")    ; titleBar.activeForeground
+;; Window chrome: elevated charcoal shell around the recessed buffer card.
+(set-face "title-bar-bg" "#242426")
+(set-face "title-bar-fg" "#ccccccb8")
+(set-face "title-bar-pill-bg" "#3c3c40")
+(set-face "title-bar-pill-border" "#ffffff33")
+;; Buffer card bevel: dark outer groove + subtle lighter inner catchlight.
+(set-face "buffer-bevel-outer" "#101012")
+(set-face "buffer-bevel-inner" "#343438")
 
 ;; Completion popup (corfu-style)
 (set-face "completion-bg" "#141414")             ; editorSuggestWidget.background

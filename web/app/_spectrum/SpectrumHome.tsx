@@ -446,26 +446,53 @@ export default function SpectrumHome() {
                   <i />
                   <i />
                 </span>
-                <span className={s.windowTitle}>*latency*</span>
-              </div>
-              <div className={s.windowBody}>
-                <Art
-                  rows={[
-                    [{ t: "latency (ms)", fg: "#f2eff7" }],
-                    [],
-                    ...charts.find((c) => c.key === "hist")!.rows,
-                  ]}
-                  label="The *latency* buffer showing the histogram titled latency (ms)."
-                />
-              </div>
-              <figcaption className={s.modeline}>
-                <span className={s.modeState}>NORMAL</span>
-                <span>*latency*</span>
-                <span className={s.modeSpark}>
-                  <ArtLine row={sparkline(walk(41, 14, 0, 100))} decorative />
+                <span className={s.windowPill}>
+                  macros
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
                 </span>
-                <span className={s.modeRight}>plot-mode</span>
-              </figcaption>
+              </div>
+              <div className={s.windowCardWrap}>
+                <div className={s.windowCardOuter}>
+                  <div className={s.windowCardInner}>
+                    <figcaption className={s.windowHeader}>
+                      <span className={s.windowMeta}>
+                        <span>%%</span>
+                        <span className={s.windowBufName}>*latency*</span>
+                        <span className={s.modeRight}>(plot-mode)</span>
+                        <span className={s.modeSpark}>
+                          <ArtLine row={sparkline(walk(41, 14, 0, 100))} decorative />
+                        </span>
+                      </span>
+                      <span className={s.windowActions} aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <rect width="18" height="18" x="3" y="3" rx="2" />
+                          <path d="M12 3v18" />
+                        </svg>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <rect width="18" height="18" x="3" y="3" rx="2" />
+                          <path d="M3 12h18" />
+                        </svg>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M18 6 6 18" />
+                          <path d="m6 6 12 12" />
+                        </svg>
+                      </span>
+                    </figcaption>
+                    <div className={s.windowBody}>
+                      <Art
+                        rows={[
+                          [{ t: "latency (ms)", fg: "#f2eff7" }],
+                          [],
+                          ...charts.find((c) => c.key === "hist")!.rows,
+                        ]}
+                        label="The *latency* buffer showing the histogram titled latency (ms)."
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
             </figure>
           </div>
         </section>

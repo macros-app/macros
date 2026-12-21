@@ -41,6 +41,18 @@
 ;; Scroll bar on each pane's right edge (Emacs scroll-bar-mode). On by default.
 ;; Toggle live with M-x scroll-bar-mode.
 (set-option "scroll-bar" #t)
+;; Mode line location: by default each buffer card has a title header bar
+;; carrying its mode-line info plus split/collapse/close buttons (`buffer-header`),
+;; and the classic bottom mode line (`mode-line`) is hidden. Toggle either
+;; independently with M-x buffer-header-mode / M-x mode-line-mode, or swap
+;; between them with M-x toggle-mode-line-position.
+(set-option "buffer-header" #t)
+(set-option "mode-line" #f)
+;; What clicking a buffer header's split icon opens in the new pane. Per major
+;; mode (`split-action:<mode>`): "same" (default: same buffer), "new" (empty
+;; buffer), "scratch", "term" (default for terminal panes via term.scm), or any
+;; command name (e.g. "find-file", "switch-buffer").
+(set-option "split-action" "same")
 ;; Width (px) of the line between split windows. Also the drag-to-resize hit
 ;; area — raise it (e.g. 3) if the divider is hard to grab with the mouse.
 (set-option "divider-width" 1)

@@ -62,7 +62,13 @@ A terminal whose program has exited releases the keyboard, so normal editor keys
 
 ## Multiple terminals
 
-Each terminal gets a distinct buffer name, so you can run several at once. `make-terminal` reuses an existing terminal buffer if the name is already taken, so binding a key to a named terminal gives you a toggle-style "pop to my terminal".
+Each terminal gets a distinct buffer name, so you can run several at once. Clicking the **split right** or **split down** icon in a terminal buffer's header spawns a fresh terminal in the new split by default (configured via `split-action:term`). To mirror the existing terminal instead, override it in `init.scm`:
+
+```scheme
+(set-option "split-action:term" "same")
+```
+
+`make-terminal` reuses an existing terminal buffer if the name is already taken, so binding a key to a named terminal gives you a toggle-style "pop to my terminal".
 
 ## Customizing
 

@@ -127,67 +127,113 @@ pub(super) fn parse_mode_line_format(tokens: Vec<String>) -> Vec<MlSeg> {
 }
 
 impl Editor {
-    /// Resolve the mode-line format into rendered `(text, face)` spans, in
-    /// order, dropping any segment whose value is empty (so optional fields and
-    /// their separators vanish when there's nothing to show). The live fields
-    /// (`modified`, `modes`, …) read current editor state, so the bar never goes
-    /// stale between the sparse Scheme hooks; `face` is `None` for the default
-    /// mode-line color and a face name for the renderer to resolve otherwise.
+    /// Resolve the mode-line format into rendered `(text, face)` spans for the
+    /// currently selected pane.
     pub fn mode_line_segments(&self) -> Vec<(SharedString, Option<SharedString>)> {
+        self.pane_mode_line_segments(self.selected_pane)
+    }
+
+    /// Resolve the mode-line format into rendered `(text, face)` spans for
+    /// pane `id`, dropping any segment whose value is empty (so optional fields
+    /// and their separators vanish when there's nothing to show). Per-buffer
+    /// fields (`modified`, `buffer-name`, `modes`, `grid*`) reflect pane `id`'s
+    /// own document; global/active-only fields (`evil-mode`, `lsp`,
+    /// `diagnostics`, Scheme slots) render on the selected pane so unfocused
+    /// splits don't display another buffer's git branch or diagnostics.
+    pub fn pane_mode_line_segments(&self, id: usize) -> Vec<(SharedString, Option<SharedString>)> {
+        let doc = self.pane_doc(id);
+        let is_selected = id == self.selected_pane;
         self.mode_line_format
             .iter()
             .filter_map(|seg| {
                 let value = match &seg.field {
                     MlField::Literal(s) => s.clone(),
                     // Emacs's `%%` / `%*` for a read-only buffer.
-                    MlField::Modified => match (self.active.read_only, self.is_modified()) {
-                        (true, false) => "%%",
-                        (true, true) => "%*",
-                        (false, true) => "**",
-                        (false, false) => "--",
+                    MlField::Modified => {
+                        let modified = if is_selected {
+                            self.is_modified()
+                        } else {
+                            doc.modified
+                        };
+                        match (doc.read_only, modified) {
+                            (true, false) => "%%",
+                            (true, true) => "%*",
+                            (false, true) => "**",
+                            (false, false) => "--",
+                        }
+                        .to_string()
                     }
-                    .to_string(),
-                    MlField::BufferName => self.buffer_name().to_string(),
+                    MlField::BufferName => {
+                        if is_selected {
+                            self.buffer_name().to_string()
+                        } else {
+                            doc.name.clone()
+                        }
+                    }
                     MlField::Modes => {
                         // Majors render their name; minors their lighter
                         // (fallback: the name).
-                        let mut modes = self.active.modes.names_with_lighters();
-                        // `:global` minors render after the buffer's own.
-                        modes.extend(self.global_minor_lighters());
-                        if self.is_narrowed() {
+                        let mut modes = doc.modes.names_with_lighters();
+                        if is_selected {
+                            // `:global` minors render after the buffer's own.
+                            modes.extend(self.global_minor_lighters());
+                            if self.is_narrowed() {
+                                modes.push("Narrow".to_string());
+                            }
+                            if self.overwrite_mode_active() {
+                                modes.push("Ovwrt".to_string());
+                            }
+                        } else if doc.narrow.is_some() {
                             modes.push("Narrow".to_string());
-                        }
-                        if self.overwrite_mode_active() {
-                            modes.push("Ovwrt".to_string());
                         }
                         modes.join(" ")
                     }
-                    MlField::EvilMode => self.evil_mode_name().unwrap_or("").to_string(),
-                    MlField::Lsp => self.active_lsp_servers().join(" "),
-                    MlField::Diagnostics => self.diagnostic_summary().unwrap_or_default(),
-                    MlField::Grid => self
-                        .active
+                    MlField::EvilMode => {
+                        if is_selected {
+                            self.evil_mode_name().unwrap_or("").to_string()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    MlField::Lsp => {
+                        if is_selected {
+                            self.active_lsp_servers().join(" ")
+                        } else {
+                            String::new()
+                        }
+                    }
+                    MlField::Diagnostics => {
+                        if is_selected {
+                            self.diagnostic_summary().unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    MlField::Grid => doc
                         .grid
                         .as_ref()
                         .map(|g| g.summary.clone())
                         .unwrap_or_default(),
-                    MlField::GridCell => self
-                        .active
+                    MlField::GridCell => doc
                         .grid
                         .as_ref()
                         .map(|g| g.cell_status())
                         .unwrap_or_default(),
-                    MlField::GridFilter => self
-                        .active
+                    MlField::GridFilter => doc
                         .grid
                         .as_ref()
                         .map(|g| g.filter_status())
                         .unwrap_or_default(),
-                    MlField::Slot(key) => self
-                        .mode_line_slots
-                        .get(key)
-                        .map(|s| s.to_string())
-                        .unwrap_or_default(),
+                    MlField::Slot(key) => {
+                        if is_selected {
+                            self.mode_line_slots
+                                .get(key)
+                                .map(|s| s.to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    }
                 };
                 if value.is_empty() {
                     return None;

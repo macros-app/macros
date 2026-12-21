@@ -119,7 +119,9 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("Macros".into()),
                     appears_transparent: true,
-                    ..Default::default()
+                    // Vertically center the 12px macOS traffic lights inside
+                    // the 40px custom title bar (`(40 - 12) / 2 = 14`).
+                    traffic_light_position: Some(gpui::point(px(14.), px(14.))),
                 }),
                 // Linux ignores `appears_transparent`; the equivalent is asking
                 // to draw our own decorations. `Workspace::render` then paints

@@ -274,18 +274,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.global::<Theme>();
-        let background = colors.background;
         let foreground = theme.foreground();
         let prompt_color = colors.prompt_color;
         let cursor_color = colors.cursor_color;
         let dim = colors.dim;
+        let chrome_bg = colors.mode_line_bg;
         // The input line (prompt + split input + caret) stays one fixed row;
         // any trailing message wraps onto its own echo row below it so long
         // text (e.g. completion hints) is readable instead of clipped.
         let input = div()
             .h(px(24.))
             .w_full()
-            .px_2()
+            .px(px(8.))
             .flex()
             .flex_row()
             .items_center()
@@ -310,34 +310,48 @@ impl Workspace {
             .w_full()
             .flex()
             .flex_col()
-            .bg(background)
+            .bg(chrome_bg)
             .text_color(foreground)
             .text_size(px(13.))
             .child(input);
         if !mb.message.is_empty() {
-            col = col.child(echo_row(mb.message.into(), dim, background));
+            col = col.child(echo_row(mb.message.into(), dim, chrome_bg));
         }
         col.into_any_element()
     }
 
-    /// The default bottom region: a fixed-height mode line carrying the
-    /// buffer/mode/diagnostic summary, with the echo message (e.g. the LSP
-    /// diagnostic at point) on its own wrapping row below it.
+    /// The default bottom region: when `mode-line` is enabled, a fixed-height
+    /// mode line carrying the buffer/mode/diagnostic summary with the echo row
+    /// below it; when `mode-line` is off (the default, since the mode line
+    /// lives in each buffer's header), only the echo row is shown when there is
+    /// a live status message or Evil mode indicator to display.
     pub(super) fn render_status_line(
         &self,
         colors: Colors,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Option<gpui::AnyElement> {
+        let show_mode_line = cx.global::<crate::settings::Settings>().mode_line();
         let theme = cx.global::<Theme>();
         let foreground = theme.foreground();
         let editor = self.editor.read(cx);
+        let message = editor.status.clone();
+        let evil_mode = editor.evil_mode_name();
+
+        if !show_mode_line {
+            let echo_text = if !message.is_empty() {
+                message
+            } else {
+                SharedString::from(evil_mode?)
+            };
+            return Some(echo_row(echo_text, foreground, colors.mode_line_bg).into_any_element());
+        }
+
         // The mode-line content is defined in Scheme (`scheme/modeline.scm`) as an
         // ordered list of segments; the editor resolves it to `(text, face)` spans
         // against live state. We paint each span as its own colored child so a
         // segment can carry its own face (e.g. the git slot), falling back to the
         // default mode-line foreground.
         let segments = editor.mode_line_segments();
-        let message = editor.status.clone();
         // Mode line: fixed-height strip carrying buffer/mode/diagnostic summary.
         // The echo message (e.g. the LSP diagnostic at point) lives on its own
         // wrapping row below, Emacs-style, so it no longer fights the mode line
@@ -345,7 +359,7 @@ impl Workspace {
         let mut mode_line = div()
             .h(px(24.))
             .w_full()
-            .px_2()
+            .px(px(8.))
             .flex()
             .flex_row()
             .items_center()
@@ -369,7 +383,7 @@ impl Workspace {
         // which reserves exactly one line of height instead of collapsing.
         let echo_text = if !message.is_empty() {
             message
-        } else if let Some(name) = editor.evil_mode_name() {
+        } else if let Some(name) = evil_mode {
             SharedString::from(name)
         } else {
             SharedString::from(" ")
@@ -379,7 +393,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(mode_line)
-            .child(echo_row(echo_text, foreground, colors.background));
-        col.into_any_element()
+            .child(echo_row(echo_text, foreground, colors.mode_line_bg));
+        Some(col.into_any_element())
     }
 }
