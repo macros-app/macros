@@ -6,6 +6,42 @@ use super::*;
 
 /// Key of the built-in buffer-list title-bar dropdown (`scheme/buffer-menu.scm`).
 pub(crate) const BUFFER_DROPDOWN_KEY: &str = "Buffers";
+/// Maximum visible rows in a title-bar dropdown before it begins to scroll.
+pub(crate) const TITLEBAR_DROPDOWN_MAX_ROWS: usize = 10;
+/// Fixed height (px) of one item row in a title-bar dropdown.
+pub(crate) const TITLEBAR_DROPDOWN_ROW_HEIGHT: f32 = 24.0;
+/// Fixed height (px) of the search bar at the top of a title-bar dropdown.
+pub(crate) const TITLEBAR_DROPDOWN_SEARCH_HEIGHT: f32 = 30.0;
+/// Fixed height (px) of the dim section heading above the rows.
+pub(crate) const TITLEBAR_DROPDOWN_SECTION_HEIGHT: f32 = 22.0;
+/// Vertical chrome overhead (px): top/bottom borders (2) + bottom padding (4) +
+/// bottom viewport margin (12) so the menu never clips past the window edge.
+const TITLEBAR_DROPDOWN_CHROME_PADDING: f32 = 18.0;
+
+/// Maximum rows a title-bar dropdown can show without scrolling in a window of
+/// height `window_height` when anchored `top_offset` px from the top: the
+/// lesser of [`TITLEBAR_DROPDOWN_MAX_ROWS`] (10) and however many rows fit on
+/// screen (at least 1).
+pub(crate) fn titlebar_dropdown_max_rows(window_height: f32, top_offset: f32) -> usize {
+    let chrome = top_offset
+        + TITLEBAR_DROPDOWN_SEARCH_HEIGHT
+        + TITLEBAR_DROPDOWN_SECTION_HEIGHT
+        + TITLEBAR_DROPDOWN_CHROME_PADDING;
+    let available = (window_height - chrome).max(0.0);
+    let screen_rows = (available / TITLEBAR_DROPDOWN_ROW_HEIGHT).floor().max(1.0) as usize;
+    screen_rows.min(TITLEBAR_DROPDOWN_MAX_ROWS)
+}
+
+/// Maximum vertical scroll offset (px) for `item_count` rows in a viewport of
+/// `max_visible` rows (`0.0` when all rows fit).
+pub(crate) fn titlebar_dropdown_max_scroll(item_count: usize, max_visible: usize) -> f32 {
+    let max_visible = max_visible.max(1);
+    if item_count <= max_visible {
+        0.0
+    } else {
+        (item_count - max_visible) as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT
+    }
+}
 
 impl Editor {
     // --- Title-bar dropdowns (buffer switcher + Scheme menus) ----------------
@@ -35,6 +71,7 @@ impl Editor {
         d.filter.clear();
         d.cursor = 0;
         d.selected = None;
+        d.scroll_offset = 0.0;
     }
 
     /// Whether a title-bar dropdown menu is currently unfolded (and thus
@@ -56,7 +93,14 @@ impl Editor {
     /// Render snapshots of the visible (non-empty) title-bar menus, left to
     /// right. When `show_buffer_dropdown` is false (`(set-option "buffer-dropdown" #f)`),
     /// the built-in `"Buffers"` menu is omitted while user-defined menus remain.
-    pub fn titlebar_dropdown_views(&self, show_buffer_dropdown: bool) -> Vec<TitlebarDropdownView> {
+    /// `max_visible` caps visible rows (see [`titlebar_dropdown_max_rows`]).
+    pub fn titlebar_dropdown_views(
+        &self,
+        show_buffer_dropdown: bool,
+        max_visible: usize,
+    ) -> Vec<TitlebarDropdownView> {
+        let max_visible = max_visible.max(1);
+        self.titlebar_dropdown_max_visible.set(max_visible);
         self.titlebar_dropdowns
             .iter()
             .filter(|d| {
@@ -64,6 +108,7 @@ impl Editor {
             })
             .map(|d| {
                 let items = Self::titlebar_dropdown_filtered(d);
+                let max_scroll = titlebar_dropdown_max_scroll(items.len(), max_visible);
                 TitlebarDropdownView {
                     key: d.key.clone(),
                     trigger: if d.active.is_empty() {
@@ -74,6 +119,8 @@ impl Editor {
                     section: d.section.clone(),
                     placeholder: d.placeholder.clone(),
                     selected: d.selected.map(|s| s.min(items.len().saturating_sub(1))),
+                    scroll_offset: d.scroll_offset.clamp(0.0, max_scroll),
+                    max_visible,
                     items,
                     active: d.active.clone(),
                     open: d.open,
@@ -86,8 +133,9 @@ impl Editor {
 
     /// Insert or replace the menu keyed `state.key`, keeping its position
     /// and — when it is unfolded (a find-file-hook re-publishing mid-browse) —
-    /// its open state, filter, caret, and selection. A menu emptied of items
-    /// stays in the list (hidden, and folded) so it keeps its slot.
+    /// its open state, filter, caret, selection, and scroll position. A menu
+    /// emptied of items stays in the list (hidden, and folded) so it keeps its
+    /// slot.
     pub(super) fn titlebar_dropdown_publish(&mut self, mut state: TitlebarDropdownState) {
         match self
             .titlebar_dropdowns
@@ -101,6 +149,7 @@ impl Editor {
                     state.filter = old.filter.clone();
                     state.cursor = old.cursor;
                     state.selected = old.selected;
+                    state.scroll_offset = old.scroll_offset;
                 }
                 self.titlebar_dropdowns[i] = state;
             }
@@ -112,10 +161,21 @@ impl Editor {
     /// folding any other. The search field starts empty on every unfold, and
     /// no row is highlighted until an arrow key summons the keyboard selection.
     pub fn titlebar_dropdown_toggle(&mut self, key: &str, cx: &mut Context<Self>) {
+        let max_visible = self.titlebar_dropdown_max_visible.get().max(1);
         for d in &mut self.titlebar_dropdowns {
             let open = d.key == key && !d.open;
             Self::titlebar_dropdown_fold(d);
             d.open = open;
+            if open && !d.active.is_empty() {
+                let max_scroll = titlebar_dropdown_max_scroll(d.items.len(), max_visible);
+                if let Some(pos) = d.items.iter().position(|item| *item == d.active) {
+                    let viewport_h = max_visible as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
+                    let row_bottom = (pos + 1) as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
+                    if row_bottom > viewport_h {
+                        d.scroll_offset = (row_bottom - viewport_h).min(max_scroll);
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -168,16 +228,44 @@ impl Editor {
         }
     }
 
+    /// Scroll the open dropdown `key` vertically by `delta_y` pixels (negative
+    /// scrolls down, matching `ScrollWheelEvent::delta`).
+    pub fn titlebar_dropdown_scroll(
+        &mut self,
+        key: &str,
+        delta_y: f32,
+        max_visible: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let max_visible = max_visible.max(1);
+        self.titlebar_dropdown_max_visible.set(max_visible);
+        let Some(d) = self
+            .titlebar_dropdowns
+            .iter_mut()
+            .find(|d| d.key == key && d.open)
+        else {
+            return;
+        };
+        let len = Self::titlebar_dropdown_filtered(d).len();
+        let max_scroll = titlebar_dropdown_max_scroll(len, max_visible);
+        let next = (d.scroll_offset - delta_y).clamp(0.0, max_scroll);
+        if (next - d.scroll_offset).abs() > f32::EPSILON {
+            d.scroll_offset = next;
+            cx.notify();
+        }
+    }
+
     /// Typed text while a menu is open (routed from the IME, like Helm's
-    /// filter): insert at the caret. The keyboard selection resets — the
-    /// narrowed list has no highlight until arrows summon one (Enter still
-    /// picks the top match).
+    /// filter): insert at the caret. The keyboard selection and scroll reset —
+    /// the narrowed list starts at the top with no highlight until arrows
+    /// summon one (Enter still picks the top match).
     pub(super) fn titlebar_dropdown_input(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(d) = self.titlebar_dropdown_open_mut() {
             let at = Self::titlebar_dropdown_byte_at(&d.filter, d.cursor);
             d.filter.insert_str(at, text);
             d.cursor += text.chars().count();
             d.selected = None;
+            d.scroll_offset = 0.0;
             cx.notify();
         }
     }
@@ -191,6 +279,7 @@ impl Editor {
             let at = Self::titlebar_dropdown_byte_at(&d.filter, d.cursor);
             d.filter.remove(at);
             d.selected = None;
+            d.scroll_offset = 0.0;
             cx.notify();
         }
     }
@@ -203,6 +292,7 @@ impl Editor {
             let at = Self::titlebar_dropdown_byte_at(&d.filter, d.cursor);
             d.filter.remove(at);
             d.selected = None;
+            d.scroll_offset = 0.0;
             cx.notify();
         }
     }
@@ -225,19 +315,33 @@ impl Editor {
         }
     }
 
-    /// Move the keyboard selection by `delta` within the filtered rows. The
-    /// first press summons the highlight at the top row.
+    /// Move the keyboard selection by `delta` within the filtered rows,
+    /// scrolling to keep the selected row in view. The first press summons the
+    /// highlight at the top row.
     pub(super) fn titlebar_dropdown_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let max_visible = self.titlebar_dropdown_max_visible.get().max(1);
         if let Some(d) = self.titlebar_dropdown_open_mut() {
             let len = Self::titlebar_dropdown_filtered(d).len();
             if len == 0 {
                 return;
             }
             let max = len - 1;
-            d.selected = Some(match d.selected {
+            let next = match d.selected {
                 None => 0,
                 Some(s) => s.min(max).saturating_add_signed(delta).min(max),
-            });
+            };
+            d.selected = Some(next);
+            let max_scroll = titlebar_dropdown_max_scroll(len, max_visible);
+            let viewport_h = max_visible as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
+            let row_top = next as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
+            let row_bottom = row_top + TITLEBAR_DROPDOWN_ROW_HEIGHT;
+            let mut scroll = d.scroll_offset.clamp(0.0, max_scroll);
+            if row_top < scroll {
+                scroll = row_top;
+            } else if row_bottom > scroll + viewport_h {
+                scroll = (row_bottom - viewport_h).min(max_scroll);
+            }
+            d.scroll_offset = scroll;
             cx.notify();
         }
     }
@@ -283,6 +387,7 @@ mod tests {
             filter: String::new(),
             cursor: 0,
             selected: None,
+            scroll_offset: 0.0,
         });
     }
 
@@ -297,7 +402,7 @@ mod tests {
             // Default: both Buffers and user menus are visible.
             let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
             assert!(show);
-            let views = e.titlebar_dropdown_views(show);
+            let views = e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS);
             assert_eq!(views.len(), 2);
             assert_eq!(views[0].key, BUFFER_DROPDOWN_KEY);
             assert_eq!(views[0].trigger.as_ref(), "main.rs");
@@ -316,7 +421,7 @@ mod tests {
             assert!(!e.titlebar_dropdown_open());
             let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
             assert!(!show);
-            let views = e.titlebar_dropdown_views(show);
+            let views = e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS);
             assert_eq!(views.len(), 1);
             assert_eq!(views[0].key, "Tools");
 
@@ -324,7 +429,11 @@ mod tests {
             e.apply_command(EditorCommand::ToggleBufferDropdown, cx);
             let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
             assert!(show);
-            assert_eq!(e.titlebar_dropdown_views(show).len(), 2);
+            assert_eq!(
+                e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS)
+                    .len(),
+                2
+            );
 
             // Toggling again turns it off and folds if open.
             e.titlebar_dropdown_toggle(BUFFER_DROPDOWN_KEY, cx);
@@ -350,7 +459,7 @@ mod tests {
 
         // Initial startup buffer (*scratch*) is already published.
         ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true);
+            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
             assert_eq!(views.len(), 1);
             assert_eq!(views[0].key, BUFFER_DROPDOWN_KEY);
             assert_eq!(views[0].trigger.as_ref(), "*scratch*");
@@ -362,7 +471,7 @@ mod tests {
         });
         headless_settle(&ed, cx, 4);
         ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true);
+            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
             let labels: Vec<&str> = views[0].items.iter().map(|(_, s)| s.as_ref()).collect();
             assert_eq!(labels, ["alpha.rs", "*scratch*"]);
             assert_eq!(views[0].active.as_ref(), "alpha.rs");
@@ -376,7 +485,7 @@ mod tests {
         headless_settle(&ed, cx, 4);
         ed.read_with(cx, |e, _| {
             assert_eq!(e.buffer_name(), "*scratch*");
-            let views = e.titlebar_dropdown_views(true);
+            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
             assert_eq!(views[0].trigger.as_ref(), "*scratch*");
             assert_eq!(views[0].active.as_ref(), "*scratch*");
         });
@@ -387,7 +496,7 @@ mod tests {
         });
         headless_settle(&ed, cx, 4);
         ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true);
+            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
             let labels: Vec<&str> = views[0].items.iter().map(|(_, s)| s.as_ref()).collect();
             assert_eq!(labels, ["notes.txt", "alpha.rs"]);
             assert_eq!(views[0].trigger.as_ref(), "notes.txt");
@@ -399,7 +508,7 @@ mod tests {
         });
         headless_settle(&ed, cx, 4);
         ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true);
+            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
             let labels: Vec<&str> = views[0].items.iter().map(|(_, s)| s.as_ref()).collect();
             assert!(
                 !labels.contains(&"alpha.rs"),
@@ -420,7 +529,10 @@ mod tests {
         ed.read_with(cx, |e, cx| {
             let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
             assert!(!show);
-            assert!(e.titlebar_dropdown_views(show).is_empty());
+            assert!(
+                e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS)
+                    .is_empty()
+            );
         });
         ed.update(cx, |e, cx| {
             e.apply_command(EditorCommand::ToggleBufferDropdown, cx);
@@ -429,9 +541,105 @@ mod tests {
         ed.read_with(cx, |e, cx| {
             let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
             assert!(show);
-            let views = e.titlebar_dropdown_views(show);
+            let views = e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS);
             assert_eq!(views.len(), 1);
             assert_eq!(views[0].trigger.as_ref(), "notes.txt");
+        });
+    }
+
+    #[test]
+    fn max_rows_caps_at_ten_and_adapts_to_short_windows() {
+        let top = 38.0;
+        // Tall screen: capped at 10 rows.
+        assert_eq!(
+            titlebar_dropdown_max_rows(900.0, top),
+            TITLEBAR_DROPDOWN_MAX_ROWS
+        );
+        // Short screen (260px - 108px chrome = 152px => 6 rows of 24px).
+        assert_eq!(titlebar_dropdown_max_rows(260.0, top), 6);
+        // Tiny screen never drops below 1 row.
+        assert_eq!(titlebar_dropdown_max_rows(100.0, top), 1);
+
+        // Exactly max_visible rows fit without scrolling; one more starts scrolling.
+        assert_eq!(titlebar_dropdown_max_scroll(10, 10), 0.0);
+        assert_eq!(
+            titlebar_dropdown_max_scroll(11, 10),
+            TITLEBAR_DROPDOWN_ROW_HEIGHT
+        );
+        assert_eq!(
+            titlebar_dropdown_max_scroll(7, 6),
+            TITLEBAR_DROPDOWN_ROW_HEIGHT
+        );
+    }
+
+    #[gpui::test]
+    fn dropdown_scrolls_with_wheel_arrows_filter_and_resize(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        let names: Vec<String> = (0..15).map(|i| format!("buf-{i:02}.rs")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        ed.update(cx, |e, cx| {
+            publish_menu(e, BUFFER_DROPDOWN_KEY, &refs, "buf-00.rs");
+            e.titlebar_dropdown_toggle(BUFFER_DROPDOWN_KEY, cx);
+
+            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
+            assert_eq!(views[0].max_visible, 10);
+            assert_eq!(views[0].scroll_offset, 0.0);
+
+            // Wheel scroll down (negative delta_y) and clamp at bottom/top.
+            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -48.0, 10, cx);
+            assert_eq!(e.titlebar_dropdown_views(true, 10)[0].scroll_offset, 48.0);
+            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -1000.0, 10, cx);
+            assert_eq!(
+                e.titlebar_dropdown_views(true, 10)[0].scroll_offset,
+                5.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
+            );
+            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, 1000.0, 10, cx);
+            assert_eq!(e.titlebar_dropdown_views(true, 10)[0].scroll_offset, 0.0);
+
+            // Keyboard Down past row 9 scrolls to keep the selected row in view.
+            for _ in 0..12 {
+                e.titlebar_dropdown_move(1, cx);
+            }
+            let view = &e.titlebar_dropdown_views(true, 10)[0];
+            assert_eq!(view.selected, Some(11));
+            assert_eq!(view.scroll_offset, 2.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT);
+
+            // Keyboard Up back to row 0 scrolls back to top.
+            for _ in 0..11 {
+                e.titlebar_dropdown_move(-1, cx);
+            }
+            let view = &e.titlebar_dropdown_views(true, 10)[0];
+            assert_eq!(view.selected, Some(0));
+            assert_eq!(view.scroll_offset, 0.0);
+
+            // Filtering resets scroll_offset and disables scrolling when <= max_visible.
+            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -72.0, 10, cx);
+            e.titlebar_dropdown_input("1", cx); // matches buf-01, buf-10..buf-14 (6 items)
+            let view = &e.titlebar_dropdown_views(true, 10)[0];
+            assert_eq!(view.items.len(), 6);
+            assert_eq!(view.scroll_offset, 0.0);
+
+            // Clear filter, shrink screen cap to 5 rows, scroll to bottom, then expand back to 10.
+            e.titlebar_dropdown_backspace(cx);
+            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -1000.0, 5, cx);
+            assert_eq!(
+                e.titlebar_dropdown_views(true, 5)[0].scroll_offset,
+                10.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
+            );
+            assert_eq!(
+                e.titlebar_dropdown_views(true, 10)[0].scroll_offset,
+                5.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
+            );
+
+            // Re-opening a menu whose active item is past row 10 scrolls it into view.
+            publish_menu(e, BUFFER_DROPDOWN_KEY, &refs, "buf-13.rs");
+            e.titlebar_dropdown_close(cx);
+            e.titlebar_dropdown_toggle(BUFFER_DROPDOWN_KEY, cx);
+            assert_eq!(
+                e.titlebar_dropdown_views(true, 10)[0].scroll_offset,
+                4.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
+            );
         });
     }
 }

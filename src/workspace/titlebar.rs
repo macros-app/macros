@@ -4,7 +4,10 @@ use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
 };
 
-use crate::editor::TitlebarDropdownView;
+use crate::editor::{
+    TITLEBAR_DROPDOWN_ROW_HEIGHT, TITLEBAR_DROPDOWN_SEARCH_HEIGHT,
+    TITLEBAR_DROPDOWN_SECTION_HEIGHT, TitlebarDropdownView,
+};
 
 use super::*;
 
@@ -137,6 +140,7 @@ impl Workspace {
             .occlude()
             .absolute()
             .inset_0()
+            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
@@ -185,8 +189,9 @@ impl Workspace {
         };
         let filter_chars: Vec<char> = dropdown.filter.chars().collect();
         let mut search_row = div()
+            .h(px(TITLEBAR_DROPDOWN_SEARCH_HEIGHT))
+            .flex_none()
             .px_3()
-            .py(px(6.))
             .border_b_1()
             .border_color(hairline)
             .flex()
@@ -241,9 +246,12 @@ impl Workspace {
 
         // Dim section label over the row list, per the reference design.
         let section_label = div()
+            .h(px(TITLEBAR_DROPDOWN_SECTION_HEIGHT))
+            .flex_none()
             .px_3()
-            .pt(px(6.))
             .pb(px(2.))
+            .flex()
+            .items_end()
             .text_size(px(10.))
             .text_color(colors.dim)
             .child(dropdown.section.clone());
@@ -264,52 +272,11 @@ impl Workspace {
             .overflow_hidden()
             .text_size(px(12.))
             .text_color(foreground)
+            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
             .child(search_row)
             .child(section_label);
-        for (row_index, (item_index, item)) in dropdown.items.iter().enumerate() {
-            let active = !dropdown.active.is_empty() && *item == dropdown.active;
-            let item_index = *item_index;
-            let key = dropdown.key.clone();
-            // Rows are inset (mx_1 + rounded) so the highlight reads as a pill
-            // inside the panel; the keyboard-selected row is filled the same
-            // way a hover is. The id makes the row stateful so gpui tracks its
-            // hover state across frames.
-            let mut row = div()
-                .id(row_index)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .mx_1()
-                .px_1p5()
-                .py(px(2.))
-                .rounded_md()
-                .cursor(gpui::CursorStyle::PointingHand)
-                .hover(move |style| style.bg(hover_bg))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        this.editor.update(cx, |editor, cx| {
-                            editor.titlebar_dropdown_click(&key, item_index, cx)
-                        });
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(item.clone());
-            if Some(row_index) == dropdown.selected {
-                row = row.bg(hover_bg);
-            }
-            if active {
-                row = row.child(
-                    div()
-                        .text_color(colors.prompt_color)
-                        .text_size(px(11.))
-                        .child(SharedString::from("✓")),
-                );
-            }
-            panel = panel.child(row);
-        }
+
+        let scrollable = dropdown.items.len() > dropdown.max_visible;
         if dropdown.items.is_empty() {
             panel = panel.child(
                 div()
@@ -318,6 +285,104 @@ impl Workspace {
                     .text_color(colors.dim)
                     .child(SharedString::from("No matches")),
             );
+        } else {
+            let mut rows_col = div().w_full().flex().flex_col().flex_none();
+            if scrollable {
+                rows_col = rows_col.pr(px(8.)).mt(px(-dropdown.scroll_offset));
+            }
+            for (row_index, (item_index, item)) in dropdown.items.iter().enumerate() {
+                let active = !dropdown.active.is_empty() && *item == dropdown.active;
+                let item_index = *item_index;
+                let key = dropdown.key.clone();
+                // Rows are inset (mx_1 + rounded) so the highlight reads as a pill
+                // inside the panel; the keyboard-selected row is filled the same
+                // way a hover is. The id makes the row stateful so gpui tracks its
+                // hover state across frames.
+                let mut row = div()
+                    .id(row_index)
+                    .h(px(TITLEBAR_DROPDOWN_ROW_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .mx_1()
+                    .px_1p5()
+                    .rounded_md()
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .hover(move |style| style.bg(hover_bg))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.editor.update(cx, |editor, cx| {
+                                editor.titlebar_dropdown_click(&key, item_index, cx)
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(item.clone());
+                if Some(row_index) == dropdown.selected {
+                    row = row.bg(hover_bg);
+                }
+                if active {
+                    row = row.child(
+                        div()
+                            .text_color(colors.prompt_color)
+                            .text_size(px(11.))
+                            .child(SharedString::from("✓")),
+                    );
+                }
+                rows_col = rows_col.child(row);
+            }
+            if scrollable {
+                let viewport_h = dropdown.max_visible as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
+                let total_h = dropdown.items.len() as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
+                let max_scroll = (total_h - viewport_h).max(1.0);
+                let thumb_h = ((viewport_h / total_h) * viewport_h).clamp(20.0, viewport_h);
+                let thumb_top = (dropdown.scroll_offset / max_scroll) * (viewport_h - thumb_h);
+                let mut thumb_color = colors.dim;
+                thumb_color.alpha = (thumb_color.alpha * 0.65).max(0.25);
+                let scroll_key = dropdown.key.clone();
+                let max_visible = dropdown.max_visible;
+                panel = panel.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .h(px(viewport_h))
+                        .overflow_hidden()
+                        .on_scroll_wheel(cx.listener(
+                            move |this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+                                let delta_y = f32::from(
+                                    ev.delta.pixel_delta(px(TITLEBAR_DROPDOWN_ROW_HEIGHT)).y,
+                                );
+                                this.editor.update(cx, |editor, cx| {
+                                    editor.titlebar_dropdown_scroll(
+                                        &scroll_key,
+                                        delta_y,
+                                        max_visible,
+                                        cx,
+                                    )
+                                });
+                                cx.stop_propagation();
+                            },
+                        ))
+                        .child(rows_col)
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(thumb_top))
+                                .right(px(3.))
+                                .w(px(4.))
+                                .h(px(thumb_h))
+                                .rounded_full()
+                                .bg(thumb_color),
+                        ),
+                );
+            } else {
+                panel = panel.child(rows_col);
+            }
         }
         gpui::deferred(
             div()

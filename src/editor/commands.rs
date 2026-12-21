@@ -1384,6 +1384,7 @@ impl Editor {
                     filter: String::new(),
                     cursor: 0,
                     selected: None,
+                    scroll_offset: 0.0,
                 });
                 cx.notify();
             }

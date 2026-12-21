@@ -940,9 +940,13 @@ pub struct Editor {
     /// The open transient popup, if any (the magit / `transient.el` pattern).
     transient: Option<TransientState>,
     /// The title-bar menus (`set-titlebar-menu`, scheme/titlebar-menu.scm),
-    /// left to right in first-publish order — the perspectives switcher
-    /// registers first. Empty ones are kept (hidden) so they hold their place.
+    /// left to right in first-publish order — the buffer switcher registers
+    /// first. Empty ones are kept (hidden) so they hold their place.
     titlebar_dropdowns: Vec<TitlebarDropdownState>,
+    /// Most recently computed visible-row cap for title-bar dropdowns (from
+    /// the window's viewport height, capped at [`TITLEBAR_DROPDOWN_MAX_ROWS`]),
+    /// used by keyboard navigation to scroll the selected row into view.
+    titlebar_dropdown_max_visible: std::cell::Cell<usize>,
     /// Named mode-line registers written from Scheme (`set-mode-line-slot`),
     /// e.g. "project" → "macros", "git" → "main". A `Slot` segment in
     /// `mode_line_format` looks up its value here; absent/empty = renders nothing.
@@ -1110,6 +1114,9 @@ pub(crate) struct TitlebarDropdownState {
     /// until an arrow key summons it — a freshly opened menu shows no
     /// highlight (the checkmark marks the active item; hover marks the mouse).
     pub(crate) selected: Option<usize>,
+    /// Vertical scroll offset in pixels over the filtered row list (clamped to
+    /// `0.0..=max_scroll`). Reset whenever the menu opens, closes, or filters.
+    pub(crate) scroll_offset: f32,
 }
 
 /// A render snapshot of one title-bar dropdown for `Workspace::render`. The
@@ -1130,7 +1137,16 @@ pub struct TitlebarDropdownView {
     pub cursor: usize,
     /// Index into `items` of the keyboard-selected row, if arrows summoned one.
     pub selected: Option<usize>,
+    /// Vertical scroll offset in pixels into `items` (already clamped).
+    pub scroll_offset: f32,
+    /// Maximum rows shown without scrolling (`min(10, screen_fit)`).
+    pub max_visible: usize,
 }
+
+pub(crate) use titlebar_menu::{
+    TITLEBAR_DROPDOWN_ROW_HEIGHT, TITLEBAR_DROPDOWN_SEARCH_HEIGHT,
+    TITLEBAR_DROPDOWN_SECTION_HEIGHT, titlebar_dropdown_max_rows,
+};
 
 /// A message from an async worker (HTTP stream, socket, …): one output line,
 /// or the stream closing.
@@ -1699,6 +1715,9 @@ impl Editor {
             image_cache: HashMap::new(),
             transient: None,
             titlebar_dropdowns: Vec::new(),
+            titlebar_dropdown_max_visible: std::cell::Cell::new(
+                titlebar_menu::TITLEBAR_DROPDOWN_MAX_ROWS,
+            ),
             mode_line_slots: HashMap::new(),
             mode_line_format: default_mode_line_format(),
             panes: vec![Pane {
