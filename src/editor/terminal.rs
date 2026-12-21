@@ -109,13 +109,17 @@ impl Editor {
         };
         // Prefer an explicit directory (term.scm passes the current project's
         // root so terminals follow the title-bar project); otherwise fall back
-        // to the active buffer's directory, then the process cwd.
+        // to the active buffer's directory, then the resolved startup cwd
+        // (which already maps `/` to `$HOME` for Dock/Finder launches).
         let cwd = if directory.trim().is_empty() {
             self.active
                 .path
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf)
+                .or_else(|| {
+                    (!self.process_cwd.is_empty()).then(|| PathBuf::from(&self.process_cwd))
+                })
         } else {
             Some(std::path::PathBuf::from(directory))
         };

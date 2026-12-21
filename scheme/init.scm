@@ -53,6 +53,13 @@
 ;; buffer), "scratch", "term" (default for terminal panes via term.scm), or any
 ;; command name (e.g. "find-file", "switch-buffer").
 (set-option "split-action" "same")
+;; Initial buffer opened when Macros launches with no files and no restored
+;; session: "terminal" (default), "welcome", or "scratch".
+(set-option "startup-buffer" "terminal")
+;; A live terminal grabs the keyboard; let M-x and M-: through to the editor
+;; (C-x, Cmd chords, and the alt leader always pass through; set to "" to send
+;; M-x/M-: to the shell as well).
+(set-option "terminal-passthrough-keys" "alt-x alt-:")
 ;; Width (px) of the line between split windows. Also the drag-to-resize hit
 ;; area — raise it (e.g. 3) if the divider is hard to grab with the mouse.
 (set-option "divider-width" 1)

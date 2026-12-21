@@ -1,7 +1,7 @@
-;; requires: core helm projectile tutorial
+;; requires: core helm hooks projectile session term tutorial
 
-;; welcome.scm — the startup splash. A read-only special buffer (welcome-mode)
-;; shown on launch instead of *scratch*: a Macros ASCII banner over a
+;; welcome.scm — the welcome screen (`M-x welcome`) and startup-buffer dispatch.
+;; A read-only special buffer (welcome-mode) with a Macros ASCII banner over a
 ;; getting-started menu. Each menu line carries an action via per-line metadata;
 ;; RET or a left click runs it (the dired-sidebar/tabulated pattern):
 ;;
@@ -260,7 +260,20 @@
 
 (register-command 'welcome)
 
-;; Show it on launch, replacing the initial *scratch* view. To disable, add
-;; `(switch-to-buffer "*scratch*")` to your ~/.config/macros/init.scm (loaded
-;; after this file).
-(welcome)
+;; Open the configured `startup-buffer` ("terminal" by default, or "welcome" /
+;; "scratch") after init and desktop restore complete. Runs lazily from
+;; `after-init-hook` (after `session-startup`) so CLI file launches, `--attach`,
+;; restored desktop sessions, and any buffer opened by the user's `init.scm`
+;; never spawn an unused terminal PTY.
+(define (startup-open-initial-buffer)
+  (when (and (null? (session-launch-files))
+             (not (mux-attach-launch?))
+             (equal? (current-buffer) "*scratch*"))
+    (let ((choice (or (get-option "startup-buffer") "terminal")))
+      (cond
+        ((or (equal? choice "terminal") (equal? choice "term")) (term))
+        ((equal? choice "welcome") (welcome))
+        ((equal? choice "scratch") #f)
+        (else (term))))))
+
+(add-hook "after-init-hook" 'startup-open-initial-buffer)

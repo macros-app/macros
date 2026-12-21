@@ -68,6 +68,8 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "mode-line"     #f)     ; classic bottom mode line (toggle live with M-x toggle-mode-line-position)
 (set-option "split-action"  "same") ; what header split buttons open: "same", "new", "scratch", "term", or any command
 (set-option "divider-width" 1)      ; minimum width (px) of the draggable gap between split cards
+(set-option "startup-buffer" "terminal") ; initial buffer on empty launch: "terminal", "welcome", or "scratch"
+(set-option "terminal-passthrough-keys" "alt-x alt-:") ; chords a live terminal hands to the editor
 
 ;; Files on disk
 (set-option "auto-revert"   #f)     ; re-read a buffer when its file changes on disk

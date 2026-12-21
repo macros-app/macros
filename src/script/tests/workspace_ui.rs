@@ -2054,3 +2054,149 @@ mod bookmarks_lib {
         );
     }
 }
+
+mod startup_buffer {
+    use super::*;
+    use crate::settings::OptionValue;
+
+    /// Build an engine with `welcome.scm` and its declared deps, with a
+    /// `*scratch*` snapshot active so `startup-open-initial-buffer` sees the
+    /// real pre-hook state.
+    fn engine() -> (ScriptEngine, UnboundedReceiver<ScriptOutcome>) {
+        let (engine, rx) = ScriptEngine::new();
+        engine.set_snapshot(EditorSnapshot {
+            name: "*scratch*".to_string(),
+            directory: "/tmp/proj".to_string(),
+            ..EditorSnapshot::default()
+        });
+        for src in crate::runtime::script_with_deps("welcome") {
+            engine.eval(src).expect("welcome + deps should load");
+        }
+        (engine, rx)
+    }
+
+    #[test]
+    fn welcome_registers_after_init_hook_after_session_without_eager_spawn() {
+        let (engine, _rx) = ScriptEngine::new();
+        engine.set_snapshot(EditorSnapshot {
+            name: "*scratch*".to_string(),
+            ..EditorSnapshot::default()
+        });
+        let mut after_init_hooks = Vec::new();
+        for src in crate::runtime::script_with_deps("welcome") {
+            let out = engine.eval(src).expect("startup script");
+            // Loading startup scripts must not eagerly spawn a PTY or render
+            // `*welcome*` before user config, session restore, and CLI files.
+            assert!(
+                !out.commands
+                    .iter()
+                    .any(|c| matches!(c, EditorCommand::MakeTerminal(_))),
+                "startup script eagerly spawned a terminal"
+            );
+            assert!(
+                !out.commands.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::RenderBuffer { name, .. } if name == "*welcome*"
+                )),
+                "startup script eagerly rendered *welcome*"
+            );
+            for cmd in out.commands {
+                if let EditorCommand::AddHook(hook, fn_name) = cmd
+                    && hook == "after-init-hook"
+                {
+                    after_init_hooks.push(fn_name);
+                }
+            }
+        }
+        let session_pos = after_init_hooks
+            .iter()
+            .position(|f| f == "session-startup")
+            .expect("session-startup hook registered");
+        let startup_pos = after_init_hooks
+            .iter()
+            .position(|f| f == "startup-open-initial-buffer")
+            .expect("startup-open-initial-buffer hook registered");
+        assert!(
+            session_pos < startup_pos,
+            "session-startup must run before startup-open-initial-buffer: {after_init_hooks:?}"
+        );
+    }
+
+    #[test]
+    fn startup_buffer_honors_option_and_skips_when_files_or_restored_buffer_present() {
+        let (engine, _rx) = engine();
+
+        // Default ("terminal") opens a terminal in the project/buffer directory.
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name == "*terminal*")),
+            "expected default startup-buffer to open *terminal*: {:?}",
+            out.commands
+        );
+
+        // Explicit "welcome" renders `*welcome*` instead of a terminal.
+        engine.set_options(std::collections::HashMap::from([(
+            "startup-buffer".to_string(),
+            OptionValue::Str("welcome".to_string()),
+        )]));
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::RenderBuffer { name, .. } if name == "*welcome*"
+            )),
+            "expected startup-buffer=\"welcome\" to render *welcome*: {:?}",
+            out.commands
+        );
+        assert!(
+            !out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::MakeTerminal(_))),
+            "welcome mode should not spawn a terminal"
+        );
+
+        // Explicit "scratch" leaves `*scratch*` untouched.
+        engine.set_options(std::collections::HashMap::from([(
+            "startup-buffer".to_string(),
+            OptionValue::Str("scratch".to_string()),
+        )]));
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands.is_empty(),
+            "startup-buffer=\"scratch\" should emit no commands: {:?}",
+            out.commands
+        );
+
+        // Back to default "terminal": launching with explicit CLI files skips it.
+        engine.set_options(std::collections::HashMap::from([(
+            "startup-buffer".to_string(),
+            OptionValue::Str("terminal".to_string()),
+        )]));
+        engine
+            .eval(r#"(session-set-launch-files! (list "README.md"))"#)
+            .unwrap();
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands.is_empty(),
+            "CLI file launch should not spawn startup terminal: {:?}",
+            out.commands
+        );
+        engine.eval("(session-set-launch-files! #f)").unwrap();
+
+        // When desktop restore or init.scm already switched away from `*scratch*`,
+        // skip spawning a startup terminal.
+        engine.set_snapshot(EditorSnapshot {
+            name: "Cargo.toml".to_string(),
+            directory: "/tmp/proj".to_string(),
+            ..EditorSnapshot::default()
+        });
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands.is_empty(),
+            "restored/active file buffer should not be replaced by startup terminal: {:?}",
+            out.commands
+        );
+    }
+}

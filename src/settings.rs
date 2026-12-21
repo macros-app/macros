@@ -218,7 +218,8 @@ const OPTIONS: &[OptionSpec] = &[
     text("align-after", ""),
     text("cursor-style", "block"),
     text("font-family", "Lilex"),
-    text("terminal-passthrough-keys", ""),
+    text("terminal-passthrough-keys", "alt-x alt-:"),
+    text("startup-buffer", "terminal"),
     text("split-action", "same"),
     flag("completion-auto", true),
     flag("completion-show-detail", true),
@@ -777,7 +778,8 @@ mod tests {
         assert_eq!(s.align_after(None), "");
         assert!(s.electric_indent());
         assert!(s.show_paren_for(Some("rust")));
-        assert_eq!(s.terminal_passthrough_keys(), "");
+        assert_eq!(s.terminal_passthrough_keys(), "alt-x alt-:");
+        assert!(KNOWN_OPTIONS.contains(&"startup-buffer"));
         assert_eq!(s.completion_style(), CompletionStyle::Popup);
         assert!(s.completion_auto());
         assert_eq!(s.completion_auto_prefix(), 1);

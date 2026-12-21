@@ -1329,6 +1329,14 @@ mod tests {
         // User pass-through list.
         assert!(to_editor("alt-o", false, "ctrl-] alt-o"));
         assert!(!to_editor("alt-p", false, "ctrl-] alt-o"));
+        // Default pass-through list hands M-x and M-: to the editor while
+        // keeping ordinary shell keys in the terminal.
+        let default_pass = crate::settings::Settings::default();
+        let default_pass = default_pass.terminal_passthrough_keys();
+        assert!(to_editor("alt-x", false, default_pass));
+        assert!(to_editor("alt-:", false, default_pass));
+        assert!(!to_editor("ctrl-c", false, default_pass));
+        assert!(!to_editor("alt-o", false, default_pass));
     }
 
     #[test]

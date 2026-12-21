@@ -5,9 +5,9 @@
 ;; `M-x term` (or `ansi-term`) opens a full VT/ANSI terminal running your login
 ;; shell in a read-only `term-mode` buffer. While that buffer is focused, almost
 ;; every key — including C-c, C-r, arrows, Tab — is sent straight to the shell;
-;; the one exception is the editor prefix `C-x`, so window/buffer commands still
-;; work (`C-x o` to switch panes, `C-x k` to kill the terminal, etc.). The mouse
-;; wheel scrolls the terminal's scrollback.
+;; `C-x`, `Cmd` chords, the alt leader, and `terminal-passthrough-keys` (`alt-x`
+;; and `alt-:` by default) stay with the editor so window, buffer, and command
+;; shortcuts still work. The mouse wheel scrolls the terminal's scrollback.
 
 ;; Distinct buffer names so multiple terminals can run at once. `make-terminal`
 ;; reuses an existing terminal buffer if the name is already taken.
@@ -22,7 +22,7 @@
     ;; Launch in the SELECTED project (title-bar perspective), not whatever
     ;; buffer is current, so switching projects repoints new terminals too.
     (make-terminal name program args (project-directory))
-    (message (string-append "Terminal " name " — keys go to the shell; C-x is the editor prefix"))))
+    (message (string-append "Terminal " name " — keys go to the shell; C-x, M-x, and M-: go to the editor"))))
 
 ;; The login shell ("" = the backend picks $SHELL / the default shell).
 (define (term) (term-open ""))

@@ -9,6 +9,12 @@ Macros embeds a real terminal emulator (backed by **alacritty**'s VT engine). Un
 
 ## Opening a terminal
 
+When Macros launches with no files and no restored desktop session (including new <kbd>Cmd-N</kbd> windows), it opens straight into a terminal buffer by default. To start on the welcome screen or `*scratch*` instead, set `startup-buffer` in your `init.scm`:
+
+```scheme
+(set-option "startup-buffer" "welcome")  ; or "scratch"
+```
+
 | Key | Command | Action |
 | --- | --- | --- |
 | <kbd>C-c C-t</kbd> | `term` | Open a terminal running your login shell |
@@ -21,21 +27,23 @@ Macros embeds a real terminal emulator (backed by **alacritty**'s VT engine). Un
 
 While a terminal buffer is focused, **almost every key is sent straight to the shell** — including <kbd>C-c</kbd>, <kbd>C-r</kbd>, the arrow keys, and <kbd>Tab</kbd>. The mouse wheel scrolls the terminal's scrollback.
 
-The one exception is the editor prefix <kbd>C-x</kbd>, which is reserved so window and buffer commands still work:
+The exceptions that stay with the editor so window, buffer, and command shortcuts still work:
 
 | Key | Action |
 | --- | --- |
 | <kbd>C-x o</kbd> | switch to another pane |
 | <kbd>C-x k</kbd> | kill the terminal buffer |
 | <kbd>C-x 2</kbd> / <kbd>C-x 3</kbd> | split, e.g. to keep code and a terminal side by side |
+| <kbd>M-x</kbd> | run any editor command (via `terminal-passthrough-keys`) |
+| <kbd>M-:</kbd> | evaluate a Steel expression (via `terminal-passthrough-keys`) |
 
 Two more ways out of the shell:
 
 - **The alt leader.** Under evil-mode, <kbd>M-SPC</kbd> starts any chord you bound with `evil-leader-set` — <kbd>M-SPC n o</kbd> runs your <kbd>SPC n o</kbd>. See [Modal editing](/docs/modal-editing).
-- **Pass-through keys.** List any other chords the terminal should hand to the editor:
+- **Pass-through keys.** `terminal-passthrough-keys` defaults to `"alt-x alt-:"`. Customize it to add more chords (or set it to `""` to send <kbd>M-x</kbd> and <kbd>M-:</kbd> to the shell as well):
 
 ```scheme
-(set-option "terminal-passthrough-keys" "alt-o ctrl-]")
+(set-option "terminal-passthrough-keys" "alt-x alt-: alt-o ctrl-]")
 (define-key "fundamental" "alt-o" 'other-window)
 ```
 
