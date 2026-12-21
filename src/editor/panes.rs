@@ -1055,14 +1055,21 @@ impl Editor {
                 let selected = self.pane_is_selected(*id);
                 let dark = title_bar_bg.lightness < 0.5;
                 // Subtle white top highlight along the upper lip of the buffer
-                // card — slightly brighter on the focused pane.
+                // card — slightly brighter on the focused pane. GPUI's
+                // `overflow_hidden()` clips to a rectangle rather than the
+                // parent's rounded corners, so match `inner`'s inner radius
+                // (`10 - 1 = 9px`) and keep the element tall enough (`>= 2*r`,
+                // capped to the card height) that GPUI doesn't clamp the corner
+                // radius down.
                 let top_highlight = if dark {
                     div()
                         .absolute()
                         .top_0()
                         .left_0()
                         .right_0()
-                        .h(px(6.))
+                        .h(px(18.))
+                        .max_h_full()
+                        .rounded_t(px(9.))
                         .border_t_1()
                         .border_color(gpui::white().opacity(if selected { 0.14 } else { 0.06 }))
                         .bg(gpui::linear_gradient(
@@ -1071,7 +1078,7 @@ impl Editor {
                                 gpui::white().opacity(if selected { 0.055 } else { 0.025 }),
                                 0.,
                             ),
-                            gpui::linear_color_stop(gpui::transparent_black(), 1.),
+                            gpui::linear_color_stop(gpui::transparent_black(), 6. / 18.),
                         ))
                 } else {
                     div()
@@ -1079,7 +1086,9 @@ impl Editor {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .h(px(4.))
+                        .h(px(18.))
+                        .max_h_full()
+                        .rounded_t(px(9.))
                         .border_t_1()
                         .border_color(gpui::white().opacity(if selected { 0.95 } else { 0.6 }))
                 };
