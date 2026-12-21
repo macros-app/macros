@@ -46,6 +46,10 @@ pub(super) enum WindowLayout {
         axis: SplitAxis,
         /// Fraction `[0.1, 0.9]` of the area given to `a`.
         ratio: f32,
+        /// Explicit creation ratio when split with a non-50/50 default (e.g. a
+        /// narrow sidebar at `0.2`). `None` means balanced along `axis`
+        /// (`na / (na + nb)`, i.e. `0.5` for two panes).
+        default_ratio: Option<f32>,
         a: Box<WindowLayout>,
         b: Box<WindowLayout>,
     },
@@ -117,6 +121,7 @@ impl WindowLayout {
             ratio,
             a,
             b,
+            ..
         } = self
         else {
             return false;
@@ -167,6 +172,38 @@ impl WindowLayout {
         }
     }
 
+    /// Reset the Split node at `path` back to its default proportion — its
+    /// explicit creation ratio when created with a custom ratio (e.g. a
+    /// sidebar), otherwise balanced along its axis (`na / (na + nb)`, i.e.
+    /// `0.5` for two panes). Returns whether it hit a Split there.
+    pub(super) fn reset_ratio_at(&mut self, path: &[Child]) -> bool {
+        match (path.split_first(), self) {
+            (
+                None,
+                WindowLayout::Split {
+                    axis,
+                    ratio,
+                    default_ratio,
+                    a,
+                    b,
+                },
+            ) => {
+                let target = default_ratio.unwrap_or_else(|| {
+                    let na = a.count_along(*axis) as f32;
+                    let nb = b.count_along(*axis) as f32;
+                    na / (na + nb)
+                });
+                *ratio = target.clamp(0.1, 0.9);
+                true
+            }
+            (Some((&child, rest)), WindowLayout::Split { a, b, .. }) => match child {
+                Child::A => a.reset_ratio_at(rest),
+                Child::B => b.reset_ratio_at(rest),
+            },
+            (_, WindowLayout::Leaf(_)) => false,
+        }
+    }
+
     /// Replace the leaf for `target` with a split of `target` (ratio
     /// `split_ratio`) and `new_id`.
     pub(super) fn split(
@@ -176,10 +213,12 @@ impl WindowLayout {
         new_id: usize,
         split_ratio: f32,
     ) -> WindowLayout {
+        let default_ratio = ((split_ratio - 0.5).abs() > 1e-4).then_some(split_ratio);
         match self {
             WindowLayout::Leaf(id) if id == target => WindowLayout::Split {
                 axis,
                 ratio: split_ratio,
+                default_ratio,
                 a: Box::new(WindowLayout::Leaf(id)),
                 b: Box::new(WindowLayout::Leaf(new_id)),
             },
@@ -187,11 +226,13 @@ impl WindowLayout {
             WindowLayout::Split {
                 axis: own,
                 ratio,
+                default_ratio,
                 a,
                 b,
             } => WindowLayout::Split {
                 axis: own,
                 ratio,
+                default_ratio,
                 a: Box::new(a.split(target, axis, new_id, split_ratio)),
                 b: Box::new(b.split(target, axis, new_id, split_ratio)),
             },
@@ -204,10 +245,17 @@ impl WindowLayout {
         match self {
             WindowLayout::Leaf(x) if x == id => None,
             WindowLayout::Leaf(x) => Some(WindowLayout::Leaf(x)),
-            WindowLayout::Split { axis, ratio, a, b } => match (a.remove(id), b.remove(id)) {
+            WindowLayout::Split {
+                axis,
+                ratio,
+                default_ratio,
+                a,
+                b,
+            } => match (a.remove(id), b.remove(id)) {
                 (Some(a), Some(b)) => Some(WindowLayout::Split {
                     axis,
                     ratio,
+                    default_ratio,
                     a: Box::new(a),
                     b: Box::new(b),
                 }),
@@ -227,7 +275,9 @@ impl WindowLayout {
     fn collect_rects(&self, r: URect, out: &mut Vec<(usize, URect)>) {
         match self {
             WindowLayout::Leaf(id) => out.push((*id, r)),
-            WindowLayout::Split { axis, ratio, a, b } => {
+            WindowLayout::Split {
+                axis, ratio, a, b, ..
+            } => {
                 let (l, t, rt, bt) = r;
                 match axis {
                     SplitAxis::Vertical => {
@@ -307,7 +357,10 @@ impl WindowLayout {
     /// `C-w =` / `balance-windows`: make every window in a row/column the same
     /// size.
     pub(super) fn balance(&mut self) {
-        if let WindowLayout::Split { axis, ratio, a, b } = self {
+        if let WindowLayout::Split {
+            axis, ratio, a, b, ..
+        } = self
+        {
             let na = a.count_along(*axis) as f32;
             let nb = b.count_along(*axis) as f32;
             *ratio = na / (na + nb);
@@ -323,6 +376,7 @@ impl WindowLayout {
             ratio,
             a,
             b,
+            ..
         } = self
         {
             let in_a = a.contains(cur);
@@ -351,6 +405,7 @@ impl WindowLayout {
         WindowLayout::Split {
             axis,
             ratio: 0.5,
+            default_ratio: None,
             a,
             b,
         }
@@ -647,6 +702,14 @@ impl Editor {
         let target = if last { leaves.last() } else { leaves.first() };
         if let Some(&id) = target {
             self.select_pane(id, cx);
+        }
+    }
+
+    /// Reset the split at `path` back to its default proportion (double-click
+    /// on the divider gap between two buffers).
+    pub(super) fn reset_split_ratio(&mut self, path: &[Child], cx: &mut Context<Self>) {
+        if self.layout.reset_ratio_at(path) {
+            cx.notify();
         }
     }
 
@@ -1131,7 +1194,9 @@ impl Editor {
                     .child(inner)
                     .into_any_element()
             }
-            WindowLayout::Split { axis, ratio, a, b } => {
+            WindowLayout::Split {
+                axis, ratio, a, b, ..
+            } => {
                 let axis = *axis;
                 let vertical = axis == SplitAxis::Vertical;
                 let a = self.render_layout(a, &[path, &[Child::A]].concat(), cx);
@@ -1155,11 +1220,16 @@ impl Editor {
                     };
                     bar.on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _ev, _window, cx| {
-                            this.resizing = Some(ResizeDrag {
-                                path: drag_path.clone(),
-                                axis,
-                            });
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                            if ev.click_count >= 2 {
+                                this.resizing = None;
+                                this.reset_split_ratio(&drag_path, cx);
+                            } else {
+                                this.resizing = Some(ResizeDrag {
+                                    path: drag_path.clone(),
+                                    axis,
+                                });
+                            }
                             cx.stop_propagation();
                         }),
                     )
@@ -1355,10 +1425,12 @@ mod tests {
         let mut l = Split {
             axis: SplitAxis::Horizontal,
             ratio: 0.3,
+            default_ratio: None,
             a: Box::new(Leaf(1)),
             b: Box::new(Split {
                 axis: SplitAxis::Vertical,
                 ratio: 0.5,
+                default_ratio: None,
                 a: Box::new(Leaf(2)),
                 b: Box::new(Leaf(3)),
             }),
@@ -1378,10 +1450,12 @@ mod tests {
         let mut three = Split {
             axis: SplitAxis::Horizontal,
             ratio: 0.8,
+            default_ratio: None,
             a: Box::new(Leaf(1)),
             b: Box::new(Split {
                 axis: SplitAxis::Horizontal,
                 ratio: 0.2,
+                default_ratio: None,
                 a: Box::new(Leaf(2)),
                 b: Box::new(Leaf(3)),
             }),
@@ -1415,5 +1489,189 @@ mod tests {
         assert_eq!(u.right(), px(30.));
         assert_eq!(u.bottom(), px(40.));
         assert!(union_bounds(&[]).is_none());
+    }
+
+    #[test]
+    fn reset_ratio_at_restores_equal_and_custom_default_ratios() {
+        // Standard 50/50 horizontal split dragged to 0.78 resets to 0.5.
+        let mut h = WindowLayout::Leaf(0).split(0, SplitAxis::Horizontal, 1, 0.5);
+        assert!(h.set_ratio_at(&[], 0.78));
+        assert!(h.reset_ratio_at(&[]));
+        assert!(matches!(h, WindowLayout::Split { ratio, .. } if (ratio - 0.5).abs() < 1e-6));
+
+        // Standard 50/50 vertical split dragged to 0.25 resets to 0.5.
+        let mut v = WindowLayout::Leaf(0).split(0, SplitAxis::Vertical, 1, 0.5);
+        assert!(v.set_ratio_at(&[], 0.25));
+        assert!(v.reset_ratio_at(&[]));
+        assert!(matches!(v, WindowLayout::Split { ratio, .. } if (ratio - 0.5).abs() < 1e-6));
+
+        // Three same-axis panes: outer reset balances 1:2 (1/3), inner reset balances 1:1 (0.5).
+        let mut three = WindowLayout::Leaf(0)
+            .split(0, SplitAxis::Horizontal, 1, 0.5)
+            .split(1, SplitAxis::Horizontal, 2, 0.5);
+        assert!(three.set_ratio_at(&[], 0.75));
+        assert!(three.set_ratio_at(&[Child::B], 0.2));
+        assert!(three.reset_ratio_at(&[]));
+        assert!(three.reset_ratio_at(&[Child::B]));
+        for (_, (l, _, r, _)) in three.rects() {
+            assert!(((r - l) - 1.0 / 3.0).abs() < 1e-5);
+        }
+
+        // Custom-ratio split (e.g. sidebar at 0.22) resets back to 0.22.
+        let mut sidebar = WindowLayout::Leaf(0).split(0, SplitAxis::Horizontal, 1, 0.22);
+        assert!(sidebar.set_ratio_at(&[], 0.48));
+        assert!(sidebar.reset_ratio_at(&[]));
+        assert!(
+            matches!(sidebar, WindowLayout::Split { ratio, .. } if (ratio - 0.22).abs() < 1e-6)
+        );
+
+        // Leaf path is a no-op.
+        assert!(!sidebar.reset_ratio_at(&[Child::A]));
+    }
+
+    #[gpui::test]
+    fn double_clicking_split_divider_resets_ratio_to_default(cx: &mut gpui::TestAppContext) {
+        use crate::editor::Editor;
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+        };
+
+        crate::editor::test_context(cx);
+        let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+
+        let double_click = |vcx: &mut gpui::VisualTestContext, pos: Point<Pixels>| {
+            vcx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 2,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 2,
+                    }),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+        };
+
+        // 1. Horizontal split (side-by-side buffers) resized to 0.75 -> double-click resets to 0.5.
+        ed.update(vcx, |e, cx| {
+            e.split_window(SplitAxis::Horizontal, cx);
+            assert!(e.layout.set_ratio_at(&[], 0.75));
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        let gap_mid = ed.read_with(vcx, |e, _| {
+            let b0 = e.pane_bounds.iter().find(|(id, _)| *id == 0).unwrap().1;
+            let b1 = e.pane_bounds.iter().find(|(id, _)| *id == 1).unwrap().1;
+            point(
+                px((f32::from(b0.right()) + f32::from(b1.left())) * 0.5),
+                px((f32::from(b0.top()) + f32::from(b0.bottom())) * 0.5),
+            )
+        });
+        double_click(vcx, gap_mid);
+        ed.read_with(vcx, |e, _| {
+            assert!(e.resizing.is_none());
+            assert!(
+                matches!(e.layout, WindowLayout::Split { ratio, .. } if (ratio - 0.5).abs() < 1e-6),
+                "expected horizontal split reset to 0.5"
+            );
+        });
+
+        // 2. Vertical split (stacked buffers) resized to 0.3 -> double-click resets to 0.5.
+        ed.update(vcx, |e, cx| {
+            e.delete_other_windows(cx);
+            e.split_window(SplitAxis::Vertical, cx);
+            assert!(e.layout.set_ratio_at(&[], 0.3));
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        let gap_mid = ed.read_with(vcx, |e, _| {
+            let leaves = e.layout.leaves();
+            let mut sorted: Vec<_> = e
+                .pane_bounds
+                .iter()
+                .copied()
+                .filter(|(id, _)| leaves.contains(id))
+                .collect();
+            sorted.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap());
+            let top = sorted[0].1;
+            // Below `top`'s text bounds: 8px cell bottom padding + 2px double
+            // bevel border, then the 6px horizontal divider gap (+3px center).
+            point(
+                px((f32::from(top.left()) + f32::from(top.right())) * 0.5),
+                top.bottom() + px(13.),
+            )
+        });
+        double_click(vcx, gap_mid);
+        ed.read_with(vcx, |e, _| {
+            assert!(e.resizing.is_none());
+            assert!(
+                matches!(e.layout, WindowLayout::Split { ratio, .. } if (ratio - 0.5).abs() < 1e-6),
+                "expected vertical split reset to 0.5"
+            );
+        });
+
+        // 3. Custom-ratio split (sidebar 0.22) resized to 0.5 -> double-click resets to 0.22.
+        ed.update(vcx, |e, cx| {
+            e.delete_other_windows(cx);
+            e.split_window_ratio(SplitAxis::Horizontal, 0.22, cx);
+            assert!(e.layout.set_ratio_at(&[], 0.5));
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        let gap_mid = ed.read_with(vcx, |e, _| {
+            let leaves = e.layout.leaves();
+            let mut sorted: Vec<_> = e
+                .pane_bounds
+                .iter()
+                .copied()
+                .filter(|(id, _)| leaves.contains(id))
+                .collect();
+            sorted.sort_by(|a, b| a.1.left().partial_cmp(&b.1.left()).unwrap());
+            let left = sorted[0].1;
+            let right = sorted[1].1;
+            point(
+                px((f32::from(left.right()) + f32::from(right.left())) * 0.5),
+                px((f32::from(left.top()) + f32::from(left.bottom())) * 0.5),
+            )
+        });
+        double_click(vcx, gap_mid);
+        ed.read_with(vcx, |e, _| {
+            assert!(e.resizing.is_none());
+            assert!(
+                matches!(e.layout, WindowLayout::Split { ratio, .. } if (ratio - 0.22).abs() < 1e-6),
+                "expected sidebar split reset to 0.22"
+            );
+        });
     }
 }

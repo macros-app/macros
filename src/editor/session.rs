@@ -197,7 +197,9 @@ impl Editor {
                     selected: *id == self.selected_pane,
                 }
             }
-            WindowLayout::Split { axis, ratio, a, b } => LayoutSpec::Split {
+            WindowLayout::Split {
+                axis, ratio, a, b, ..
+            } => LayoutSpec::Split {
                 vertical: axis.is_vertical(),
                 ratio: *ratio,
                 a: Box::new(self.session_layout(a)),
@@ -430,6 +432,7 @@ impl Editor {
                 WindowLayout::Split {
                     axis: SplitAxis::from_vertical(*vertical),
                     ratio: ratio.clamp(0.1, 0.9),
+                    default_ratio: None,
                     a: Box::new(a),
                     b: Box::new(b),
                 }
