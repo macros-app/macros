@@ -168,6 +168,7 @@ pub trait MuxBackend: Send + Sync + 'static {
             "hex".into(),
             "lsp".into(),
             "prompts".into(),
+            "transients".into(),
             "deflate".into(),
         ]
     }
@@ -1542,6 +1543,8 @@ fn dispatch_client_msg(
                 | ClientMsg::HexEdit { .. }
                 | ClientMsg::TermResize { .. }
                 | ClientMsg::PromptResponse { .. }
+                | ClientMsg::TransientInvoke { .. }
+                | ClientMsg::TransientDismiss { .. }
                 | ClientMsg::KillBuffer { .. } => !perms.can_edit,
                 ClientMsg::LspRequest {
                     kind: super::protocol::RemoteLspKind::Rename { .. },

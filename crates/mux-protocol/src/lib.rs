@@ -598,6 +598,43 @@ pub enum PromptKind {
     Choice,
 }
 
+/// One selectable row in a remote transient popup menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTransientRow {
+    /// Raw key/chord string for keyboard dispatch (e.g. `"c"`, `"shift-p"`, `"n"`).
+    pub key: String,
+    /// Human-friendly key label (e.g. `"P"`, `"C-c"`), omitted when identical to `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_display: Option<String>,
+    /// Human-readable display label (e.g. `"Commit"`, `"[x] Amend HEAD"`).
+    pub label: String,
+    /// Scheme command name dispatched when this row is activated.
+    pub command: String,
+    /// Switch state (`Some(true)` for `[x] ` / `[*] `, `Some(false)` for `[ ] `),
+    /// enabling touch/mobile clients to render native toggle rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_state: Option<bool>,
+}
+
+/// One titled or untitled column of rows in a remote transient popup menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTransientColumn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub rows: Vec<WireTransientRow>,
+}
+
+/// Detect Macros's transient switch prefix (`"[x] "`, `"[*] "`, or `"[ ] "`).
+pub fn parse_transient_switch(label: &str) -> Option<bool> {
+    if label.starts_with("[x] ") || label.starts_with("[*] ") {
+        Some(true)
+    } else if label.starts_with("[ ] ") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub path: String,
@@ -705,6 +742,17 @@ pub enum ClientMsg {
     PromptResponse {
         prompt_id: u64,
         answer: Option<String>,
+    },
+    /// Invoke a row inside an open remote transient menu.
+    TransientInvoke {
+        transient_id: u64,
+        buf_id: BufferId,
+        command: String,
+        point: usize,
+    },
+    /// Dismiss an open remote transient menu without running a command.
+    TransientDismiss {
+        transient_id: u64,
     },
     TermResize {
         buf_id: BufferId,
@@ -873,6 +921,19 @@ pub enum ServerMsg {
         prompt: String,
         #[serde(default)]
         candidates: Vec<String>,
+    },
+    /// Open or refresh a remote transient popup menu for the requesting client.
+    TransientOpen {
+        transient_id: u64,
+        buf_id: BufferId,
+        title: String,
+        #[serde(default)]
+        sticky: bool,
+        columns: Vec<WireTransientColumn>,
+    },
+    /// Close an open remote transient popup menu on the client.
+    TransientClose {
+        transient_id: u64,
     },
     PresenceUpdate {
         buf_id: BufferId,
@@ -1058,5 +1119,105 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(legacy_welcome, ServerMsg::Welcome { cwd, .. } if cwd.is_empty()));
+
+        // Transient switch prefix helper.
+        assert_eq!(parse_transient_switch("[x] Amend HEAD"), Some(true));
+        assert_eq!(parse_transient_switch("[*] --force"), Some(true));
+        assert_eq!(parse_transient_switch("[ ] Sign off (-s)"), Some(false));
+        assert_eq!(parse_transient_switch("Commit"), None);
+
+        // Golden JSON for TransientOpen / TransientClose / TransientInvoke / TransientDismiss.
+        let open_msg = ServerMsg::TransientOpen {
+            transient_id: 7,
+            buf_id: 5,
+            title: "Commit".into(),
+            sticky: false,
+            columns: vec![
+                WireTransientColumn {
+                    title: Some("Switches".into()),
+                    rows: vec![WireTransientRow {
+                        key: "a".into(),
+                        key_display: None,
+                        label: "[x] Amend HEAD".into(),
+                        command: "magit-commit-toggle-amend".into(),
+                        switch_state: Some(true),
+                    }],
+                },
+                WireTransientColumn {
+                    title: Some("Actions".into()),
+                    rows: vec![WireTransientRow {
+                        key: "shift-p".into(),
+                        key_display: Some("P".into()),
+                        label: "Push".into(),
+                        command: "magit-push-popup".into(),
+                        switch_state: None,
+                    }],
+                },
+            ],
+        };
+        let open_json = serde_json::to_value(&open_msg).unwrap();
+        assert_eq!(open_json["type"], "transient_open");
+        assert_eq!(open_json["transient_id"], 7);
+        assert_eq!(open_json["buf_id"], 5);
+        assert_eq!(open_json["sticky"], false);
+        assert_eq!(open_json["columns"][0]["title"], "Switches");
+        assert_eq!(open_json["columns"][0]["rows"][0]["switch_state"], true);
+        assert!(
+            open_json["columns"][0]["rows"][0]
+                .get("key_display")
+                .is_none()
+        );
+        assert_eq!(open_json["columns"][1]["rows"][0]["key_display"], "P");
+        assert!(
+            open_json["columns"][1]["rows"][0]
+                .get("switch_state")
+                .is_none()
+        );
+        let decoded_open: ServerMsg = serde_json::from_value(open_json).unwrap();
+        assert_eq!(decoded_open, open_msg);
+
+        let close_msg = ServerMsg::TransientClose { transient_id: 7 };
+        let close_json = serde_json::to_value(&close_msg).unwrap();
+        assert_eq!(close_json["type"], "transient_close");
+        assert_eq!(close_json["transient_id"], 7);
+        assert_eq!(
+            serde_json::from_value::<ServerMsg>(close_json).unwrap(),
+            close_msg
+        );
+
+        let invoke: ClientMsg = serde_json::from_str(
+            r#"{"type":"transient_invoke","transient_id":7,"buf_id":5,"command":"magit-do-commit","point":42}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            invoke,
+            ClientMsg::TransientInvoke {
+                transient_id: 7,
+                buf_id: 5,
+                command: "magit-do-commit".into(),
+                point: 42,
+            }
+        );
+
+        let dismiss: ClientMsg =
+            serde_json::from_str(r#"{"type":"transient_dismiss","transient_id":7}"#).unwrap();
+        assert_eq!(dismiss, ClientMsg::TransientDismiss { transient_id: 7 });
+
+        // PromptRequest with PromptKind::Choice + candidates.
+        let choice_msg = ServerMsg::PromptRequest {
+            prompt_id: 3,
+            buf_id: 5,
+            kind: PromptKind::Choice,
+            prompt: "Checkout: ".into(),
+            candidates: vec!["main".into(), "feat/ios".into()],
+        };
+        let choice_json = serde_json::to_value(&choice_msg).unwrap();
+        assert_eq!(choice_json["type"], "prompt_request");
+        assert_eq!(choice_json["kind"], "choice");
+        assert_eq!(choice_json["candidates"][0], "main");
+        assert_eq!(
+            serde_json::from_value::<ServerMsg>(choice_json).unwrap(),
+            choice_msg
+        );
     }
 }

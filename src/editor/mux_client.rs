@@ -207,6 +207,8 @@ pub(crate) struct MuxClientManager {
     pending_blobs: HashSet<String>,
     /// `(host_alias, prompt_id)` for an active remote prompt shown locally.
     pub active_remote_prompt: Option<(String, u64)>,
+    /// `(host_alias, transient_id, remote_buf_id)` for an active remote transient shown locally.
+    pub active_remote_transient: Option<(String, u64, BufferId)>,
 }
 
 impl MuxClientManager {
@@ -418,6 +420,15 @@ impl Editor {
                 .is_some_and(|(a, _)| a == alias)
             {
                 self.mux_clients.active_remote_prompt = None;
+            }
+            if self
+                .mux_clients
+                .active_remote_transient
+                .as_ref()
+                .is_some_and(|(a, _, _)| a == alias)
+            {
+                self.mux_clients.active_remote_transient = None;
+                self.transient = None;
             }
             if self.mux_clients.focused_host.as_deref() == Some(alias) {
                 self.mux_clients.focused_host = None;
@@ -829,6 +840,46 @@ impl Editor {
         }
     }
 
+    /// If a remote transient menu is active, dispatch `command` to the host
+    /// instead of evaluating it locally. Returns `true` when handled remotely.
+    pub(super) fn mux_client_invoke_transient(&mut self, command: &str, sticky: bool) -> bool {
+        let Some((alias, transient_id, remote_buf_id)) = (if sticky {
+            self.mux_clients.active_remote_transient.clone()
+        } else {
+            self.mux_clients.active_remote_transient.take()
+        }) else {
+            return false;
+        };
+        let point = self
+            .docs()
+            .find(|d| {
+                d.remote
+                    .as_deref()
+                    .is_some_and(|r| r.host_alias == alias && r.remote_buf_id == remote_buf_id)
+            })
+            .map(|d| d.selected_range.end)
+            .unwrap_or(0);
+        if let Some(conn) = self.mux_clients.connections.get(&alias) {
+            conn.handle.send(ClientMsg::TransientInvoke {
+                transient_id,
+                buf_id: remote_buf_id,
+                command: command.to_string(),
+                point,
+            });
+        }
+        true
+    }
+
+    /// Dismiss any active remote transient menu, notifying the host.
+    pub(super) fn mux_client_dismiss_transient(&mut self) {
+        if let Some((alias, transient_id, _)) = self.mux_clients.active_remote_transient.take()
+            && let Some(conn) = self.mux_clients.connections.get(&alias)
+        {
+            conn.handle
+                .send(ClientMsg::TransientDismiss { transient_id });
+        }
+    }
+
     // ── Inbound event dispatcher (GPUI foreground) ──────────────────────────
 
     fn handle_mux_client_event(&mut self, ev: MuxClientUiEvent, cx: &mut Context<Self>) {
@@ -925,6 +976,15 @@ impl Editor {
                         {
                             self.mux_clients.active_remote_prompt = None;
                         }
+                        if self
+                            .mux_clients
+                            .active_remote_transient
+                            .as_ref()
+                            .is_some_and(|(a, _, _)| a == &alias)
+                        {
+                            self.mux_clients.active_remote_transient = None;
+                            self.transient = None;
+                        }
                         if self.mux_clients.focused_host.as_deref() == Some(alias.as_str()) {
                             self.mux_clients.auto_focus_on_attach = false;
                         }
@@ -939,7 +999,12 @@ impl Editor {
         }
     }
 
-    fn handle_remote_server_msg(&mut self, alias: &str, msg: ServerMsg, cx: &mut Context<Self>) {
+    pub(super) fn handle_remote_server_msg(
+        &mut self,
+        alias: &str,
+        msg: ServerMsg,
+        cx: &mut Context<Self>,
+    ) {
         match msg {
             ServerMsg::BufferList { buffers } => {
                 let first_to_open = if self.mux_clients.auto_focus_on_attach
@@ -1411,9 +1476,9 @@ impl Editor {
                 buf_id: _,
                 kind,
                 prompt,
-                candidates: _,
+                candidates,
             } => {
-                // Open the minibuffer FIRST so its stale-prompt cleanup cancels
+                // Open the minibuffer/Helm FIRST so its stale-prompt cleanup cancels
                 // any prior prompt rather than the new one we are about to record.
                 match kind {
                     PromptKind::Confirm => {
@@ -1423,6 +1488,26 @@ impl Editor {
                             "",
                             cx,
                         );
+                    }
+                    PromptKind::Choice if !candidates.is_empty() => {
+                        let source_name = prompt.trim_end_matches(": ").trim().to_string();
+                        let source = HelmSource {
+                            name: if source_name.is_empty() {
+                                "Choose".into()
+                            } else {
+                                source_name
+                            },
+                            candidates,
+                            annotations: HashMap::new(),
+                            dynamic: None,
+                            raw: false,
+                            action: HelmAction::Scheme(vec![(
+                                "Select".into(),
+                                "mux--prompt-answer".into(),
+                            )]),
+                            preview: None,
+                        };
+                        self.helm_open(prompt, vec![source], String::new(), cx);
                     }
                     PromptKind::Minibuffer | PromptKind::Choice => {
                         self.open_minibuffer(
@@ -1436,8 +1521,70 @@ impl Editor {
                 self.mux_clients.active_remote_prompt = Some((alias.to_string(), prompt_id));
                 cx.notify();
             }
+            ServerMsg::TransientOpen {
+                transient_id,
+                buf_id,
+                title,
+                sticky,
+                columns,
+            } => {
+                if self
+                    .mux_clients
+                    .active_remote_transient
+                    .as_ref()
+                    .is_some_and(|(a, _, _)| a != alias)
+                {
+                    self.mux_client_dismiss_transient();
+                }
+                let script_columns: Vec<crate::script::TransientColumn> = columns
+                    .into_iter()
+                    .map(|col| crate::script::TransientColumn {
+                        title: col.title,
+                        rows: col
+                            .rows
+                            .into_iter()
+                            .map(|r| crate::script::TransientItem {
+                                key: r.key,
+                                label: r.label,
+                                command: r.command,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                self.mux_clients.active_remote_transient =
+                    Some((alias.to_string(), transient_id, buf_id));
+                self.open_transient(title, script_columns, sticky, cx);
+            }
+            ServerMsg::TransientClose { transient_id } => {
+                if self
+                    .mux_clients
+                    .active_remote_transient
+                    .as_ref()
+                    .is_some_and(|(a, id, _)| a == alias && *id == transient_id)
+                {
+                    self.mux_clients.active_remote_transient = None;
+                    self.transient_quit(cx);
+                }
+            }
             ServerMsg::HostShuttingDown { reason } => {
                 self.echo(format!("mux({alias}): host shutting down ({reason})"), cx);
+                if self
+                    .mux_clients
+                    .active_remote_prompt
+                    .as_ref()
+                    .is_some_and(|(a, _)| a == alias)
+                {
+                    self.mux_clients.active_remote_prompt = None;
+                }
+                if self
+                    .mux_clients
+                    .active_remote_transient
+                    .as_ref()
+                    .is_some_and(|(a, _, _)| a == alias)
+                {
+                    self.mux_clients.active_remote_transient = None;
+                    self.transient = None;
+                }
                 self.mark_host_docs_disconnected(alias, true);
                 self.publish_mux_ui_snapshot();
                 self.refresh_mux_dashboard(cx);

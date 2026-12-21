@@ -804,7 +804,10 @@ impl Editor {
                 title,
                 columns,
                 sticky,
-            } => self.open_transient(title, columns, sticky, cx),
+            } => {
+                self.mux_client_dismiss_transient();
+                self.open_transient(title, columns, sticky, cx);
+            }
             TransientQuit => self.transient_quit(cx),
             SplitWindowBelow => self.split_window(SplitAxis::Vertical, cx),
             SplitWindowRight => self.split_window(SplitAxis::Horizontal, cx),

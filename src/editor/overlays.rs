@@ -693,6 +693,7 @@ impl Editor {
     }
 
     pub(super) fn transient_quit(&mut self, cx: &mut Context<Self>) {
+        self.mux_client_dismiss_transient();
         if self.transient.take().is_some() {
             cx.notify();
         }
@@ -715,10 +716,14 @@ impl Editor {
         // A sticky popup stays open on selection (the command re-opens to refresh
         // or calls `transient-quit`); a normal one closes (`take`) before its
         // command runs. Either way, bail if there's nothing open.
-        if !self.transient_is_sticky() && self.transient.take().is_none() {
+        let sticky = self.transient_is_sticky();
+        if !sticky && self.transient.take().is_none() {
             return;
         }
         cx.notify();
+        if self.mux_client_invoke_transient(command, sticky) {
+            return;
+        }
         // Transient rows store a bare command name (e.g. `magit-do-commit`); wrap
         // it in parens so it's *called*, matching the keyboard path.
         self.run_script(&format!("({command})"), cx);

@@ -32,7 +32,7 @@ use crate::mux::protocol::{
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
     RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, ViewportHint, WireCellStyle,
     WireDiagnostic, WireGridCell, WireLineImage, WireTermDelta, WireTermRow, WireTermRun,
-    WireTermSnapshot,
+    WireTermSnapshot, WireTransientColumn, WireTransientRow, parse_transient_switch,
 };
 use crate::mux::server::{ActivePairing, ConnectedClientInfo, MuxBackend, MuxHub, MuxServer};
 use crate::mux::transport::{AuthPolicy, MuxTransport, TransportStatus};
@@ -101,6 +101,41 @@ struct BufferSyncState {
     term_client_sizes: HashMap<ClientId, (u16, u16)>,
 }
 
+/// Pending remote prompt awaiting `ClientMsg::PromptResponse`.
+enum PendingRemotePrompt {
+    Minibuffer {
+        client_id: ClientId,
+        buf_id: BufferId,
+        kind: PromptKind,
+        callback: String,
+    },
+    HelmChoice {
+        client_id: ClientId,
+        buf_id: BufferId,
+        candidate_callbacks: HashMap<String, String>,
+        default_callback: String,
+        execute_command: bool,
+    },
+}
+
+impl PendingRemotePrompt {
+    fn client_id(&self) -> ClientId {
+        match self {
+            Self::Minibuffer { client_id, .. } | Self::HelmChoice { client_id, .. } => *client_id,
+        }
+    }
+}
+
+/// Active remote transient menu awaiting `ClientMsg::TransientInvoke` / `TransientDismiss`.
+struct PendingRemoteTransient {
+    client_id: ClientId,
+    buf_id: BufferId,
+    sticky: bool,
+    /// Allowlist of command names offered in this transient's rows, preventing
+    /// non-owner clients from invoking arbitrary commands via `TransientInvoke`.
+    allowed_commands: HashSet<String>,
+}
+
 /// Shared host-side state accessed by both foreground editor hooks and blob reads.
 pub(crate) struct HostSyncStore {
     session_id: String,
@@ -122,9 +157,12 @@ pub(crate) struct HostSyncStore {
     buffers: HashMap<BufferId, BufferSyncState>,
     /// Resize policy for multiplexed terminals.
     resize_policy: TerminalResizePolicy,
-    /// Pending remote prompts (`prompt_id -> (client_id, callback_expr)`).
-    pending_prompts: HashMap<u64, (ClientId, String)>,
+    /// Pending remote prompts (`prompt_id -> PendingRemotePrompt`).
+    pending_prompts: HashMap<u64, PendingRemotePrompt>,
     next_prompt_id: u64,
+    /// Active remote transient menus (`transient_id -> PendingRemoteTransient`).
+    pending_transients: HashMap<u64, PendingRemoteTransient>,
+    next_transient_id: u64,
     /// Guard flag: while applying a remote edit on the foreground, suppress
     /// re-broadcasting it as a host-originated edit.
     suppress_host_broadcast: bool,
@@ -163,6 +201,8 @@ impl HostSyncStore {
             resize_policy,
             pending_prompts: HashMap::new(),
             next_prompt_id: 1,
+            pending_transients: HashMap::new(),
+            next_transient_id: 1,
             suppress_host_broadcast: false,
         }
     }
@@ -895,7 +935,10 @@ impl Editor {
                             resizes.push((buf_id, min_c, min_r));
                         }
                     }
-                    sync.pending_prompts.retain(|_, (cid, _)| *cid != client_id);
+                    sync.pending_prompts
+                        .retain(|_, p| p.client_id() != client_id);
+                    sync.pending_transients
+                        .retain(|_, t| t.client_id != client_id);
                 }
                 let cell_w = (f32::from(self.char_width).max(1.0)) as u16;
                 let cell_h = (f32::from(self.line_height).max(1.0)) as u16;
@@ -1162,7 +1205,25 @@ impl Editor {
             } => self.mux_apply_special_action(client_id, perms, buf_id, action, point, cx),
 
             ClientMsg::PromptResponse { prompt_id, answer } => {
-                self.mux_handle_prompt_response(client_id, prompt_id, answer, cx);
+                self.mux_handle_prompt_response(client_id, perms, prompt_id, answer, cx)
+            }
+
+            ClientMsg::TransientInvoke {
+                transient_id,
+                buf_id,
+                command,
+                point,
+            } => self.mux_handle_transient_invoke(
+                client_id,
+                transient_id,
+                buf_id,
+                &command,
+                point,
+                cx,
+            ),
+
+            ClientMsg::TransientDismiss { transient_id } => {
+                self.mux_handle_transient_dismiss(client_id, transient_id);
                 Vec::new()
             }
 
@@ -1207,8 +1268,8 @@ impl Editor {
                     let quoted: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
                     format!("({command} {})", quoted.join(" "))
                 };
-                self.run_script(&expr, cx);
-                Vec::new()
+                let buf_id = self.active.id;
+                self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
             }
 
             _ => Vec::new(),
@@ -1900,7 +1961,240 @@ impl Editor {
         }
     }
 
-    // ── Special buffer actions + non-hijacking prompt forwarding ────────────
+    // ── Special buffer actions + non-hijacking prompt/transient forwarding ─
+
+    /// Evaluate `expr` on behalf of remote `client_id` against `buf_id` (if
+    /// present and allowed) without hijacking the host user's active buffer,
+    /// minibuffer, Helm picker, or transient popup. Any UI surface opened by
+    /// `expr` is intercepted and returned as `ServerMsg`s for the requesting
+    /// client.
+    fn mux_eval_and_intercept(
+        &mut self,
+        client_id: ClientId,
+        buf_id: BufferId,
+        point_override: Option<usize>,
+        expr: &str,
+        invoked_transient: Option<(u64, bool)>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let target_name = if buf_id != 0 {
+            self.doc_by_id(buf_id).and_then(|doc| {
+                let allowed = self
+                    .mux_host
+                    .as_ref()
+                    .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
+                allowed.then(|| doc.name.clone())
+            })
+        } else {
+            None
+        };
+
+        // Snapshot host-local UI panels before running remote Scheme so any
+        // panel opened during `expr` is unambiguously remote-originated and
+        // never disrupts the host user's own minibuffer, Helm, or transient.
+        let saved_mb = self.minibuffer.take();
+        let saved_completing = std::mem::take(&mut self.completing_candidates);
+        let saved_helm = self.helm.take();
+        let saved_transient = self.transient.take();
+
+        if let Some(point) = point_override
+            && target_name.is_some()
+            && let Some(doc) = self.doc_by_id_mut(buf_id)
+        {
+            let clamped_pt = point.min(doc.buffer.len());
+            doc.selected_range = clamped_pt..clamped_pt;
+        }
+        let target_is_active = self.active.id == buf_id;
+        let saved_pane = self
+            .panes
+            .iter()
+            .find(|p| p.id == self.selected_pane)
+            .cloned();
+        let saved_active = if !target_is_active
+            && let Some(name) = &target_name
+            && let Some(idx) = self.inactive_index(name)
+        {
+            let target_doc = self.inactive.remove(idx);
+            Some(std::mem::replace(&mut self.active, target_doc))
+        } else {
+            None
+        };
+
+        self.publish_point();
+        let (cmds, _err) = self
+            .script
+            .eval_collecting_within(expr, Duration::from_secs(3));
+        let mut saw_transient_quit = false;
+        for cmd in cmds {
+            if matches!(cmd, crate::script::EditorCommand::TransientQuit) {
+                saw_transient_quit = true;
+            }
+            self.apply_command(cmd, cx);
+        }
+
+        // Intercept any transient, minibuffer, or Helm picker opened by the
+        // remote command before restoring host-local UI state.
+        let mut replies = Vec::new();
+        let opened_transient = self.transient.take();
+        let opened_mb = self.minibuffer.take();
+        let opened_completing = std::mem::take(&mut self.completing_candidates);
+        let opened_helm = self.helm.take();
+
+        if let Some(host) = &self.mux_host {
+            let mut sync = host.sync.lock().unwrap();
+
+            if let Some(tr) = opened_transient {
+                if let Some((old_id, _)) = invoked_transient {
+                    sync.pending_transients.remove(&old_id);
+                }
+                let transient_id = sync.next_transient_id;
+                sync.next_transient_id += 1;
+                let mut allowed_commands = HashSet::new();
+                let columns: Vec<WireTransientColumn> = tr
+                    .columns
+                    .into_iter()
+                    .map(|col| WireTransientColumn {
+                        title: col.title,
+                        rows: col
+                            .rows
+                            .into_iter()
+                            .map(|r| {
+                                allowed_commands.insert(r.command.clone());
+                                let pretty = pretty_key(&r.key);
+                                let key_display = (pretty != r.key).then_some(pretty);
+                                let switch_state = parse_transient_switch(&r.label);
+                                WireTransientRow {
+                                    key: r.key,
+                                    key_display,
+                                    label: r.label,
+                                    command: r.command,
+                                    switch_state,
+                                }
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                sync.pending_transients.insert(
+                    transient_id,
+                    PendingRemoteTransient {
+                        client_id,
+                        buf_id,
+                        sticky: tr.sticky,
+                        allowed_commands,
+                    },
+                );
+                replies.push(ServerMsg::TransientOpen {
+                    transient_id,
+                    buf_id,
+                    title: tr.title,
+                    sticky: tr.sticky,
+                    columns,
+                });
+            } else if let Some((old_id, was_sticky)) = invoked_transient
+                && (!was_sticky || saw_transient_quit)
+            {
+                sync.pending_transients.remove(&old_id);
+                replies.push(ServerMsg::TransientClose {
+                    transient_id: old_id,
+                });
+            }
+
+            if let Some(mb) = opened_mb {
+                let prompt_id = sync.next_prompt_id;
+                sync.next_prompt_id += 1;
+                let (kind, callback, candidates) = match &mb.purpose {
+                    MinibufferPurpose::SchemeCompleting(cb) => {
+                        let k = if opened_completing.is_empty() {
+                            PromptKind::Minibuffer
+                        } else {
+                            PromptKind::Choice
+                        };
+                        (k, cb.clone(), opened_completing)
+                    }
+                    MinibufferPurpose::SchemeCallback(cb)
+                    | MinibufferPurpose::SchemeCompletingDynamic(cb)
+                    | MinibufferPurpose::SchemeReadFile(cb) => {
+                        (PromptKind::Minibuffer, cb.clone(), Vec::new())
+                    }
+                    MinibufferPurpose::SchemeYesNo(cb) => {
+                        (PromptKind::Confirm, cb.clone(), Vec::new())
+                    }
+                    _ => (PromptKind::Minibuffer, String::new(), Vec::new()),
+                };
+                if !callback.is_empty() {
+                    sync.pending_prompts.insert(
+                        prompt_id,
+                        PendingRemotePrompt::Minibuffer {
+                            client_id,
+                            buf_id,
+                            kind,
+                            callback,
+                        },
+                    );
+                }
+                replies.push(ServerMsg::PromptRequest {
+                    prompt_id,
+                    buf_id,
+                    kind,
+                    prompt: mb.prompt.to_string(),
+                    candidates,
+                });
+            }
+
+            if let Some(helm) = opened_helm
+                && let Some(choice) = helm.into_remote_choice()
+            {
+                let prompt_id = sync.next_prompt_id;
+                sync.next_prompt_id += 1;
+                let kind = if choice.candidates.is_empty() {
+                    PromptKind::Minibuffer
+                } else {
+                    PromptKind::Choice
+                };
+                sync.pending_prompts.insert(
+                    prompt_id,
+                    PendingRemotePrompt::HelmChoice {
+                        client_id,
+                        buf_id,
+                        candidate_callbacks: choice.candidate_callbacks,
+                        default_callback: choice.default_callback,
+                        execute_command: choice.execute_command,
+                    },
+                );
+                replies.push(ServerMsg::PromptRequest {
+                    prompt_id,
+                    buf_id,
+                    kind,
+                    prompt: choice.prompt,
+                    candidates: choice.candidates,
+                });
+            }
+        }
+
+        // Restore host-local UI panels and active buffer/pane focus.
+        self.minibuffer = saved_mb;
+        self.completing_candidates = saved_completing;
+        self.helm = saved_helm;
+        self.transient = saved_transient;
+
+        if let Some(orig_active) = saved_active {
+            let orig_id = orig_active.id;
+            if self.active.id != orig_id {
+                let mutated_target = std::mem::replace(&mut self.active, orig_active);
+                if !self.inactive.iter().any(|d| d.id == mutated_target.id) {
+                    self.inactive.push(mutated_target);
+                }
+            }
+            if let Some(prev_pane) = saved_pane
+                && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
+            {
+                *pane = prev_pane;
+            }
+            self.publish_point();
+        }
+        cx.notify();
+        replies
+    }
 
     fn mux_apply_special_action(
         &mut self,
@@ -1911,7 +2205,7 @@ impl Editor {
         point: usize,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let (target_name, mode_name) = {
+        let mode_name = {
             let Some(doc) = self.doc_by_id(buf_id) else {
                 return vec![ServerMsg::Error {
                     code: ErrorCode::BufferNotFound,
@@ -1930,7 +2224,7 @@ impl Editor {
                     client_op_id: None,
                 }];
             }
-            (doc.name.clone(), doc.special.clone())
+            doc.special.clone()
         };
 
         let wrap_expr = |raw: &str| {
@@ -1964,113 +2258,149 @@ impl Editor {
             }
         };
 
-        // Run synchronously against the target buffer's snapshot so we never
-        // mutate `self.panes`, never fire focus/switch hooks, and atomically
-        // intercept any minibuffer/Helm prompt before it can touch the host GUI!
-        let prev_mb_was_none = self.minibuffer.is_none();
-        let prev_helm_was_none = self.helm.is_none();
+        self.mux_eval_and_intercept(client_id, buf_id, Some(point), &expr, None, cx)
+    }
 
-        if let Some(doc) = self.doc_by_id_mut(buf_id) {
-            let clamped_pt = point.min(doc.buffer.len());
-            doc.selected_range = clamped_pt..clamped_pt;
-        }
-        let target_is_active = self.active.id == buf_id;
-        let saved_pane = self
-            .panes
-            .iter()
-            .find(|p| p.id == self.selected_pane)
-            .cloned();
-        let saved_active = if !target_is_active {
-            if let Some(idx) = self.inactive_index(&target_name) {
-                let target_doc = self.inactive.remove(idx);
-                Some(std::mem::replace(&mut self.active, target_doc))
-            } else {
-                return Vec::new();
+    fn mux_handle_transient_invoke(
+        &mut self,
+        client_id: ClientId,
+        transient_id: u64,
+        buf_id: BufferId,
+        command: &str,
+        point: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let Some(host) = &self.mux_host else {
+            return Vec::new();
+        };
+        let (target_buf_id, sticky) = {
+            let mut sync = host.sync.lock().unwrap();
+            let Some(entry) = sync.pending_transients.get(&transient_id) else {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("unknown or expired transient {transient_id}"),
+                    client_op_id: None,
+                }];
+            };
+            if entry.client_id != client_id {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "transient belongs to another client".into(),
+                    client_op_id: None,
+                }];
             }
-        } else {
-            None
+            if !entry.allowed_commands.contains(command) {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: format!("command '{command}' is not in transient {transient_id}"),
+                    client_op_id: None,
+                }];
+            }
+            let target_buf_id = if buf_id != 0 { buf_id } else { entry.buf_id };
+            let sticky = entry.sticky;
+            if !sticky {
+                sync.pending_transients.remove(&transient_id);
+            }
+            (target_buf_id, sticky)
         };
 
-        self.publish_point();
-        let (cmds, _err) = self
-            .script
-            .eval_collecting_within(&expr, Duration::from_secs(3));
-        for cmd in cmds {
-            self.apply_command(cmd, cx);
-        }
+        let expr = format!("({command})");
+        self.mux_eval_and_intercept(
+            client_id,
+            target_buf_id,
+            Some(point),
+            &expr,
+            Some((transient_id, sticky)),
+            cx,
+        )
+    }
 
-        // Intercept any minibuffer / Helm prompt opened by the remote action so
-        // it never hijacks the host user's GUI!
-        let mut replies = Vec::new();
-        if prev_mb_was_none
-            && let Some(mb) = self.minibuffer.take()
-            && let Some(host) = &self.mux_host
-        {
+    fn mux_handle_transient_dismiss(&mut self, client_id: ClientId, transient_id: u64) {
+        if let Some(host) = &self.mux_host {
             let mut sync = host.sync.lock().unwrap();
-            let prompt_id = sync.next_prompt_id;
-            sync.next_prompt_id += 1;
-            let (kind, callback) = match &mb.purpose {
-                MinibufferPurpose::SchemeCallback(cb)
-                | MinibufferPurpose::SchemeCompleting(cb)
-                | MinibufferPurpose::SchemeCompletingDynamic(cb)
-                | MinibufferPurpose::SchemeReadFile(cb) => (PromptKind::Minibuffer, cb.clone()),
-                MinibufferPurpose::SchemeYesNo(cb) => (PromptKind::Confirm, cb.clone()),
-                _ => (PromptKind::Minibuffer, String::new()),
-            };
-            if !callback.is_empty() {
-                sync.pending_prompts
-                    .insert(prompt_id, (client_id, callback));
-            }
-            replies.push(ServerMsg::PromptRequest {
-                prompt_id,
-                buf_id,
-                kind,
-                prompt: mb.prompt.to_string(),
-                candidates: Vec::new(),
-            });
-        }
-        if prev_helm_was_none && self.helm.is_some() {
-            self.helm = None;
-        }
-
-        if let Some(orig_active) = saved_active {
-            let orig_id = orig_active.id;
-            if self.active.id != orig_id {
-                let mutated_target = std::mem::replace(&mut self.active, orig_active);
-                if !self.inactive.iter().any(|d| d.id == mutated_target.id) {
-                    self.inactive.push(mutated_target);
-                }
-            }
-            if let Some(prev_pane) = saved_pane
-                && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
+            if sync
+                .pending_transients
+                .get(&transient_id)
+                .is_some_and(|e| e.client_id == client_id)
             {
-                *pane = prev_pane;
+                sync.pending_transients.remove(&transient_id);
             }
-            self.publish_point();
         }
-        cx.notify();
-        replies
     }
 
     fn mux_handle_prompt_response(
         &mut self,
         client_id: ClientId,
+        perms: &PeerPermissions,
         prompt_id: u64,
         answer: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Vec<ServerMsg> {
         let Some(host) = &self.mux_host else {
-            return;
+            return Vec::new();
         };
         let entry = host.sync.lock().unwrap().pending_prompts.remove(&prompt_id);
-        let Some((expected_client, callback)) = entry else {
-            return;
+        let Some(entry) = entry else {
+            return Vec::new();
         };
-        if expected_client != client_id || callback.is_empty() {
-            return;
+        if entry.client_id() != client_id {
+            return Vec::new();
         }
-        if let Some(ans) = answer {
-            self.run_script(&format!("({callback} {ans:?})"), cx);
+        let Some(ans) = answer else {
+            return Vec::new();
+        };
+        match entry {
+            PendingRemotePrompt::Minibuffer {
+                buf_id,
+                kind,
+                callback,
+                ..
+            } => {
+                if callback.is_empty() {
+                    return Vec::new();
+                }
+                let final_ans = if kind == PromptKind::Confirm {
+                    if matches!(
+                        ans.trim().to_ascii_lowercase().as_str(),
+                        "y" | "yes" | "true" | "1"
+                    ) {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    }
+                } else {
+                    ans
+                };
+                let expr = format!("({callback} {final_ans:?})");
+                self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+            }
+            PendingRemotePrompt::HelmChoice {
+                buf_id,
+                candidate_callbacks,
+                default_callback,
+                execute_command,
+                ..
+            } => {
+                if let Some(cb) = candidate_callbacks.get(&ans) {
+                    let expr = format!("({cb} {ans:?})");
+                    self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                } else if !default_callback.is_empty() {
+                    let expr = format!("({default_callback} {ans:?})");
+                    self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                } else if execute_command {
+                    if !perms.can_eval_commands {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::Forbidden,
+                            message: "command evaluation requires owner permissions".into(),
+                            client_op_id: None,
+                        }];
+                    }
+                    let expr = format!("({ans})");
+                    self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -2946,6 +3276,407 @@ mod tests {
                 &[0xCA, 0xAD, 0xBE, 0xEF]
             );
             e.stop_mux_host("test done", cx);
+        });
+    }
+
+    #[gpui::test]
+    fn host_intercepts_remote_transient_switches_sticky_and_helm_choice(cx: &mut TestAppContext) {
+        test_context(cx);
+        let editor = cx.new(Editor::new);
+
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+
+        let special_id = editor.update(cx, |e, cx| {
+            // Register a self-contained test special mode synchronously so keymaps
+            // and Scheme definitions are installed before the client connects.
+            let (setup_cmds, setup_err) = e.script.eval_collecting(
+                r#"
+                (define *mux-test-amend* #f)
+                (define *mux-test-steps* 0)
+                (define *mux-test-picked* "")
+
+                (define (mux-test-menu)
+                  (transient "Test Menu"
+                    (list
+                      (list "Switches"
+                            (list "a"
+                                  (if *mux-test-amend* "[x] Amend" "[ ] Amend")
+                                  'mux-test-toggle-amend))
+                      (list "Actions"
+                            (list "shift-p" "Pick" 'mux-test-pick-helm)
+                            (list "x" "Run" 'mux-test-run)))))
+
+                (define (mux-test-toggle-amend)
+                  (set! *mux-test-amend* (not *mux-test-amend*))
+                  (mux-test-menu))
+
+                (define (mux-test-pick-helm)
+                  (helm (list (list "Pick target" (list "alpha" "beta") 'mux-test-on-pick))))
+
+                (define (mux-test-on-pick choice)
+                  (set! *mux-test-picked* choice))
+
+                (define (mux-test-run)
+                  (set! *mux-test-picked* "ran"))
+
+                (define (mux-test-sticky)
+                  (transient-sticky "Debug"
+                    (list
+                      (list "n" "Next" 'mux-test-step)
+                      (list "q" "Quit" 'mux-test-quit))))
+
+                (define (mux-test-step)
+                  (set! *mux-test-steps* (+ *mux-test-steps* 1)))
+
+                (define (mux-test-quit)
+                  (transient-quit))
+
+                (define-key "mux-test-special" "?" 'mux-test-menu)
+                (define-key "mux-test-special" "d" 'mux-test-sticky)
+                "#,
+            );
+            assert!(setup_err.is_none(), "setup eval error: {setup_err:?}");
+            for cmd in setup_cmds {
+                e.apply_command(cmd, cx);
+            }
+
+            let mut sdoc = make_document("*test-special*".into(), None, "special content");
+            sdoc.special = Some("mux-test-special".into());
+            sdoc.read_only = true;
+            let special_id = sdoc.id;
+            e.switch_to_doc(sdoc);
+
+            // Switch host active buffer elsewhere AND open a host-local transient so we
+            // verify remote actions never clobber the host user's open transient UI!
+            e.switch_to_doc(make_document("host.rs".into(), None, "fn main() {}"));
+            e.open_transient(
+                "Host Local".into(),
+                vec![crate::script::TransientColumn {
+                    title: None,
+                    rows: vec![crate::script::TransientItem {
+                        key: "h".into(),
+                        label: "Local".into(),
+                        command: "noop".into(),
+                    }],
+                }],
+                false,
+                cx,
+            );
+
+            // Use ReadWrite (non-Owner!) permissions to prove normal edit peers can use
+            // host-offered transients & Helm choices while forged commands are rejected.
+            e.start_mux_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "t-rw".into(),
+                    level: AccessLevel::ReadWrite,
+                },
+                "workstation".into(),
+                cx,
+            );
+            special_id
+        });
+
+        let fp_c = fp.clone();
+        let client_thread = std::thread::spawn(move || {
+            let cfg = client_tls_config(Some(&fp_c)).unwrap();
+            let sock = TcpStream::connect(addr).unwrap();
+            let conn =
+                rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let tls = StreamOwned::new(conn, sock);
+            let req = tungstenite::http::Request::builder()
+                .uri(format!("wss://localhost:{}/v1/mux", addr.port()))
+                .header("Host", format!("localhost:{}", addr.port()))
+                .header("Authorization", "Bearer t-rw")
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header(
+                    "Sec-WebSocket-Key",
+                    tungstenite::handshake::client::generate_key(),
+                )
+                .body(())
+                .unwrap();
+            let (mut ws, _) = tungstenite::client(req, tls).unwrap();
+            let send = |ws: &mut tungstenite::WebSocket<
+                StreamOwned<rustls::ClientConnection, TcpStream>,
+            >,
+                        msg: &ClientMsg| {
+                ws.send(tungstenite::Message::Text(
+                    serde_json::to_string(msg).unwrap().into(),
+                ))
+                .unwrap();
+            };
+            let recv = |ws: &mut tungstenite::WebSocket<
+                StreamOwned<rustls::ClientConnection, TcpStream>,
+            >|
+             -> ServerMsg {
+                serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
+            };
+
+            send(
+                &mut ws,
+                &ClientMsg::Hello {
+                    protocol_min: 1,
+                    protocol_max: 1,
+                    client_name: "ios-test".into(),
+                    capabilities: vec![],
+                },
+            );
+            let ServerMsg::Welcome { capabilities, .. } = recv(&mut ws) else {
+                panic!("expected Welcome");
+            };
+            assert!(
+                capabilities.iter().any(|c| c == "transients"),
+                "expected 'transients' capability, got {capabilities:?}"
+            );
+
+            // 1. Press `?` on inactive special buffer -> TransientOpen with switch + key_display.
+            send(
+                &mut ws,
+                &ClientMsg::SpecialAction {
+                    buf_id: special_id,
+                    action: SpecialInput::Key { chord: "?".into() },
+                    point: 0,
+                },
+            );
+            let ServerMsg::TransientOpen {
+                transient_id: tid1,
+                buf_id,
+                title,
+                sticky,
+                columns,
+            } = recv(&mut ws)
+            else {
+                panic!("expected TransientOpen");
+            };
+            assert_eq!(buf_id, special_id);
+            assert_eq!(title, "Test Menu");
+            assert!(!sticky);
+            assert_eq!(columns.len(), 2);
+            assert_eq!(columns[0].rows[0].switch_state, Some(false));
+            assert_eq!(columns[1].rows[0].key, "shift-p");
+            assert_eq!(columns[1].rows[0].key_display.as_deref(), Some("P"));
+
+            // 2. Forged command NOT in transient allowlist -> ErrorCode::Forbidden!
+            send(
+                &mut ws,
+                &ClientMsg::TransientInvoke {
+                    transient_id: tid1,
+                    buf_id: special_id,
+                    command: "shell-command".into(),
+                    point: 0,
+                },
+            );
+            assert!(matches!(
+                recv(&mut ws),
+                ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }
+            ));
+
+            // 3. Toggle switch row -> receives refreshed TransientOpen with switch_state: Some(true).
+            send(
+                &mut ws,
+                &ClientMsg::TransientInvoke {
+                    transient_id: tid1,
+                    buf_id: special_id,
+                    command: "mux-test-toggle-amend".into(),
+                    point: 0,
+                },
+            );
+            let ServerMsg::TransientOpen {
+                transient_id: tid2,
+                columns: cols2,
+                ..
+            } = recv(&mut ws)
+            else {
+                panic!("expected refreshed TransientOpen");
+            };
+            assert_ne!(tid2, tid1);
+            assert_eq!(cols2[0].rows[0].switch_state, Some(true));
+            assert_eq!(cols2[0].rows[0].label, "[x] Amend");
+
+            // 4. Invoke Helm-choice row -> TransientClose + PromptRequest { Choice, candidates }.
+            send(
+                &mut ws,
+                &ClientMsg::TransientInvoke {
+                    transient_id: tid2,
+                    buf_id: special_id,
+                    command: "mux-test-pick-helm".into(),
+                    point: 0,
+                },
+            );
+            assert_eq!(
+                recv(&mut ws),
+                ServerMsg::TransientClose { transient_id: tid2 }
+            );
+            let ServerMsg::PromptRequest {
+                prompt_id,
+                kind,
+                prompt,
+                candidates,
+                ..
+            } = recv(&mut ws)
+            else {
+                panic!("expected PromptRequest for Helm choice");
+            };
+            assert_eq!(kind, PromptKind::Choice);
+            assert_eq!(prompt, "Pick target: ");
+            assert_eq!(candidates, vec!["alpha", "beta"]);
+
+            // 5. Answer Helm choice prompt with "beta".
+            send(
+                &mut ws,
+                &ClientMsg::PromptResponse {
+                    prompt_id,
+                    answer: Some("beta".into()),
+                },
+            );
+
+            // 6. Open sticky transient (`d`), step twice on same transient_id, then quit.
+            send(
+                &mut ws,
+                &ClientMsg::SpecialAction {
+                    buf_id: special_id,
+                    action: SpecialInput::Key { chord: "d".into() },
+                    point: 0,
+                },
+            );
+            let ServerMsg::TransientOpen {
+                transient_id: sticky_id,
+                title: sticky_title,
+                sticky: is_sticky,
+                ..
+            } = recv(&mut ws)
+            else {
+                panic!("expected sticky TransientOpen");
+            };
+            assert_eq!(sticky_title, "Debug");
+            assert!(is_sticky);
+
+            for seq in 1..=2 {
+                send(
+                    &mut ws,
+                    &ClientMsg::TransientInvoke {
+                        transient_id: sticky_id,
+                        buf_id: special_id,
+                        command: "mux-test-step".into(),
+                        point: 0,
+                    },
+                );
+                // Ping confirms the sticky invoke finished without closing.
+                send(&mut ws, &ClientMsg::Ping { seq });
+                assert_eq!(recv(&mut ws), ServerMsg::Pong { seq });
+            }
+
+            // Quit row calls (transient-quit) -> TransientClose.
+            send(
+                &mut ws,
+                &ClientMsg::TransientInvoke {
+                    transient_id: sticky_id,
+                    buf_id: special_id,
+                    command: "mux-test-quit".into(),
+                    point: 0,
+                },
+            );
+            assert_eq!(
+                recv(&mut ws),
+                ServerMsg::TransientClose {
+                    transient_id: sticky_id
+                }
+            );
+
+            let _ = ws.close(None);
+        });
+
+        while !client_thread.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client_thread.join().unwrap();
+
+        editor.update(cx, |e, cx| {
+            // Host active buffer AND host-local transient were never disturbed!
+            assert_eq!(e.active.name, "host.rs");
+            assert_eq!(
+                e.transient_view().map(|v| v.title),
+                Some("Host Local".to_string())
+            );
+            // Verify Scheme state mutated by remote Helm choice & sticky steps!
+            let picked = e.script.eval("*mux-test-picked*").unwrap().value;
+            assert_eq!(picked.as_deref(), Some("\"beta\""));
+            let steps = e.script.eval("*mux-test-steps*").unwrap().value;
+            assert_eq!(steps.as_deref(), Some("2"));
+            e.stop_mux_host("test done", cx);
+        });
+    }
+
+    #[gpui::test]
+    fn client_handles_remote_transient_and_choice_prompt(cx: &mut TestAppContext) {
+        test_context(cx);
+        let editor = cx.new(Editor::new);
+
+        editor.update(cx, |e, cx| {
+            // 1. Remote TransientOpen renders locally and tracks remote ownership.
+            e.handle_remote_server_msg(
+                "box",
+                ServerMsg::TransientOpen {
+                    transient_id: 9,
+                    buf_id: 4,
+                    title: "Magit".into(),
+                    sticky: false,
+                    columns: vec![WireTransientColumn {
+                        title: Some("Changes".into()),
+                        rows: vec![WireTransientRow {
+                            key: "c".into(),
+                            key_display: None,
+                            label: "Commit".into(),
+                            command: "magit-commit-popup".into(),
+                            switch_state: None,
+                        }],
+                    }],
+                },
+                cx,
+            );
+            let tv = e.transient_view().expect("transient should be open");
+            assert_eq!(tv.title, "Magit");
+            assert_eq!(tv.columns.len(), 1);
+            assert_eq!(tv.columns[0].rows[0].command, "magit-commit-popup");
+            assert_eq!(
+                e.mux_clients.active_remote_transient,
+                Some(("box".into(), 9, 4))
+            );
+
+            // 2. Remote TransientClose closes local transient and clears state.
+            e.handle_remote_server_msg("box", ServerMsg::TransientClose { transient_id: 9 }, cx);
+            assert!(e.transient_view().is_none());
+            assert!(e.mux_clients.active_remote_transient.is_none());
+
+            // 3. Remote PromptRequest { Choice, candidates } opens Helm locally.
+            e.handle_remote_server_msg(
+                "box",
+                ServerMsg::PromptRequest {
+                    prompt_id: 12,
+                    buf_id: 4,
+                    kind: PromptKind::Choice,
+                    prompt: "Checkout: ".into(),
+                    candidates: vec!["main".into(), "feat/ios".into()],
+                },
+                cx,
+            );
+            assert_eq!(e.helm_match_count(), 2);
+            assert_eq!(e.mux_clients.active_remote_prompt, Some(("box".into(), 12)));
+
+            // Aborting Helm clears remote prompt tracking cleanly.
+            e.helm_abort(cx);
+            assert_eq!(e.helm_match_count(), 0);
+            assert!(e.mux_clients.active_remote_prompt.is_none());
         });
     }
 }

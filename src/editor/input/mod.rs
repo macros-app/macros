@@ -261,14 +261,17 @@ impl Editor {
             // A sticky popup stays open after a row runs (the command re-opens
             // it to refresh, or calls `transient-quit`); a normal one closes
             // first so its command runs without the menu in the way.
-            if !self.transient_is_sticky() {
+            let sticky = self.transient_is_sticky();
+            if !sticky {
                 self.transient = None;
             }
             cx.notify();
-            // Transient rows store a bare command name (e.g. `magit-do-commit`);
-            // wrap it in parens so it's *called*, not just evaluated to the
-            // closure — the same convention `DefineKey` uses for keymaps.
-            self.run_script(&format!("({command})"), cx);
+            if !self.mux_client_invoke_transient(&command, sticky) {
+                // Transient rows store a bare command name (e.g. `magit-do-commit`);
+                // wrap it in parens so it's *called*, not just evaluated to the
+                // closure — the same convention `DefineKey` uses for keymaps.
+                self.run_script(&format!("({command})"), cx);
+            }
         }
         cx.stop_propagation();
         Handled::Yes

@@ -254,7 +254,78 @@ impl AsRef<str> for Indexed<'_> {
     }
 }
 
+/// Extracted remote-prompt representation of an intercepted [`HelmSession`],
+/// forwarded over mux as `PromptRequest { kind: PromptKind::Choice, .. }`.
+pub(super) struct RemoteHelmChoice {
+    pub(super) prompt: String,
+    pub(super) candidates: Vec<String>,
+    pub(super) candidate_callbacks: HashMap<String, String>,
+    pub(super) default_callback: String,
+    pub(super) execute_command: bool,
+}
+
 impl HelmSession {
+    /// Convert an intercepted Helm session into a flat candidate choice list
+    /// plus callback routing metadata for remote mux clients.
+    pub(super) fn into_remote_choice(self) -> Option<RemoteHelmChoice> {
+        let mut candidates = Vec::new();
+        let mut candidate_callbacks = HashMap::new();
+        let mut default_callback = String::new();
+        let mut execute_command = false;
+        let mut first_source_name = String::new();
+
+        for source in self.sources {
+            if first_source_name.is_empty() && !source.name.is_empty() {
+                first_source_name = source.name;
+            }
+            let source_cb = match source.action {
+                HelmAction::Scheme(actions) => {
+                    actions.into_iter().next().map(|(_, fn_name)| fn_name)
+                }
+                HelmAction::ExecuteCommand => {
+                    execute_command = true;
+                    None
+                }
+                HelmAction::ActionMenu { .. }
+                | HelmAction::GotoLocation(_)
+                | HelmAction::ApplyCodeAction(_) => None,
+            };
+            if default_callback.is_empty()
+                && let Some(cb) = &source_cb
+            {
+                default_callback = cb.clone();
+            }
+            for cand in source.candidates {
+                if let Some(cb) = &source_cb {
+                    candidate_callbacks
+                        .entry(cand.clone())
+                        .or_insert_with(|| cb.clone());
+                }
+                candidates.push(cand);
+            }
+        }
+
+        if default_callback.is_empty() && !execute_command {
+            return None;
+        }
+
+        let prompt = if (self.prompt.is_empty() || self.prompt == "Helm: ")
+            && !first_source_name.is_empty()
+        {
+            format!("{first_source_name}: ")
+        } else {
+            self.prompt
+        };
+
+        Some(RemoteHelmChoice {
+            prompt,
+            candidates,
+            candidate_callbacks,
+            default_callback,
+            execute_command,
+        })
+    }
+
     /// The prompt followed by what's been typed (for the MCP `press_keys` report).
     pub(super) fn prompt_and_pattern(&self) -> String {
         format!("{}{}", self.prompt, self.pattern)
@@ -371,6 +442,9 @@ impl Editor {
         initial: String,
         cx: &mut Context<Self>,
     ) {
+        if self.mux_clients.active_remote_prompt.is_some() {
+            self.mux_client_submit_prompt_response(None, cx);
+        }
         self.completion_popup = None;
         self.helm_query_counter += 1;
         let query_id = self.helm_query_counter;
@@ -613,6 +687,9 @@ impl Editor {
 
     pub(super) fn helm_abort(&mut self, cx: &mut Context<Self>) {
         self.helm = None;
+        if self.mux_clients.active_remote_prompt.is_some() {
+            self.mux_client_submit_prompt_response(None, cx);
+        }
         cx.notify();
     }
 
