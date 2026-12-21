@@ -98,16 +98,16 @@ impl SettingsWindow {
             cx,
         );
 
-        let mut status_details = div().flex().flex_col().gap(px(4.)).child(
+        let mut status_details = div().flex().flex_col().gap(px(2.)).child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
-                .child(div().size(px(9.)).rounded_full().bg(dot_color))
+                .gap(px(7.))
+                .child(div().size(px(8.)).rounded_full().bg(dot_color))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(12.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.fg)
                         .child(status_label),
@@ -122,13 +122,13 @@ impl SettingsWindow {
             status_details = status_details
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(11.5))
                         .text_color(p.accent)
                         .child(endpoint.clone()),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(10.5))
                         .text_color(p.fg_dim)
                         .child(format!(
                             "{clients_n} connected client(s) · {shared_n} shared, {excl_n} private buffer(s)"
@@ -137,13 +137,13 @@ impl SettingsWindow {
         } else if is_active && !snap.host_auth_url.is_empty() {
             status_details = status_details.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(10.5))
                     .text_color(p.accent)
                     .child(snap.host_auth_url.clone()),
             );
         } else if !is_active {
             status_details =
-                status_details.child(div().text_size(px(11.5)).text_color(p.fg_dim).child(
+                status_details.child(div().text_size(px(10.5)).text_color(p.fg_dim).child(
                     "Share buffers, terminals, and grids securely with other Macros instances.",
                 ));
         }
@@ -455,11 +455,11 @@ impl SettingsWindow {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(7.))
-                .child(div().size(px(8.)).rounded_full().bg(dot))
+                .gap(px(6.))
+                .child(div().size(px(7.)).rounded_full().bg(dot))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(12.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.fg)
                         .child(alias.clone()),
@@ -467,11 +467,11 @@ impl SettingsWindow {
             if is_focused {
                 title_row = title_row.child(
                     div()
-                        .px(px(6.))
-                        .py(px(1.))
+                        .px(px(5.))
+                        .py(px(0.5))
                         .rounded_full()
                         .bg(p.accent.opacity(0.2))
-                        .text_size(px(10.))
+                        .text_size(px(9.5))
                         .text_color(p.accent)
                         .child("Focused"),
                 );
@@ -483,16 +483,16 @@ impl SettingsWindow {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(1.))
                         .child(title_row)
-                        .child(div().text_size(px(11.5)).text_color(p.fg_dim).child(detail)),
+                        .child(div().text_size(px(10.5)).text_color(p.fg_dim).child(detail)),
                 )
                 .child(
                     div()
@@ -585,17 +585,17 @@ impl SettingsWindow {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(1.))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(7.))
-                                .child(div().size(px(8.)).rounded_full().bg(p.fg_dim.opacity(0.5)))
+                                .gap(px(6.))
+                                .child(div().size(px(7.)).rounded_full().bg(p.fg_dim.opacity(0.5)))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(p.fg)
                                         .child(alias.clone()),
@@ -603,7 +603,7 @@ impl SettingsWindow {
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(10.5))
                                 .text_color(p.fg_dim)
                                 .child(SharedString::from(url.clone())),
                         ),
@@ -659,7 +659,7 @@ impl SettingsWindow {
         if host_rows.is_empty() {
             host_rows.push(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(11.))
                     .text_color(p.fg_dim)
                     .child("No saved remote hosts yet. Paste a pairing URI or host URL below to connect.")
                     .into_any_element(),
@@ -671,10 +671,10 @@ impl SettingsWindow {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(5.))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(11.5))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(p.fg)
                     .child("Attach or Pair Remote Host"),

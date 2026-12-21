@@ -110,17 +110,17 @@ impl Palette {
 
 /// A titled group of setting rows inside a soft rounded card.
 pub(super) fn section_card(p: &Palette, title: &'static str, rows: Vec<AnyElement>) -> Div {
-    let mut card = div().mb(px(18.)).flex().flex_col().gap(px(6.)).child(
+    let mut card = div().mb(px(13.)).flex().flex_col().gap(px(4.)).child(
         div()
             .px(px(2.))
-            .text_size(px(11.5))
+            .text_size(px(10.5))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(p.fg_muted)
             .child(title),
     );
 
     let mut body = div()
-        .rounded(px(8.))
+        .rounded(px(7.))
         .bg(p.card_bg)
         .border_1()
         .border_color(p.border)
@@ -129,7 +129,7 @@ pub(super) fn section_card(p: &Palette, title: &'static str, rows: Vec<AnyElemen
 
     let count = rows.len();
     for (i, row) in rows.into_iter().enumerate() {
-        let mut wrap = div().px(px(14.)).py(px(11.));
+        let mut wrap = div().px(px(11.)).py(px(7.));
         if i + 1 < count {
             wrap = wrap.border_b_1().border_color(p.border.opacity(0.65));
         }
@@ -150,9 +150,9 @@ pub(super) fn setting_row(
     reset_btn: Option<AnyElement>,
     control: impl IntoElement,
 ) -> AnyElement {
-    let mut title_row = div().flex().flex_row().items_center().gap(px(6.)).child(
+    let mut title_row = div().flex().flex_row().items_center().gap(px(5.)).child(
         div()
-            .text_size(px(13.))
+            .text_size(px(12.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(p.fg)
             .child(label),
@@ -164,14 +164,14 @@ pub(super) fn setting_row(
     let left = div()
         .flex_1()
         .min_w_0()
-        .pr(px(14.))
+        .pr(px(12.))
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(1.))
         .child(title_row)
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(10.5))
                 .text_color(p.fg_dim)
                 .child(if overridden {
                     SharedString::from(format!("{description} (overridden by init.scm on restart)"))
@@ -185,7 +185,7 @@ pub(super) fn setting_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.));
+        .gap(px(6.));
     if let Some(reset) = reset_btn {
         right = right.child(reset);
     }
@@ -205,13 +205,13 @@ pub(super) fn setting_row(
 /// Subtle pill indicating `init.scm` sets this option.
 pub(super) fn override_badge(p: &Palette) -> impl IntoElement {
     div()
-        .px(px(6.))
-        .py(px(1.))
+        .px(px(5.))
+        .py(px(0.5))
         .rounded_full()
         .bg(p.warning.opacity(0.18))
         .border_1()
         .border_color(p.warning.opacity(0.45))
-        .text_size(px(10.))
+        .text_size(px(9.5))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p.warning)
         .child("init.scm")
@@ -226,10 +226,10 @@ pub(super) fn reset_button(
 ) -> AnyElement {
     div()
         .id(id.into())
-        .px(px(6.))
-        .py(px(3.))
+        .px(px(5.))
+        .py(px(2.))
         .rounded(px(4.))
-        .text_size(px(11.))
+        .text_size(px(10.5))
         .text_color(p.fg_dim)
         .hover(|s| s.bg(p.hover_bg).text_color(p.fg))
         .cursor(gpui::CursorStyle::PointingHand)
@@ -254,8 +254,8 @@ pub(super) fn toggle_switch(
 
     div()
         .id(id.into())
-        .w(px(38.))
-        .h(px(21.))
+        .w(px(34.))
+        .h(px(19.))
         .rounded_full()
         .bg(track_bg)
         .border_1()
@@ -272,7 +272,7 @@ pub(super) fn toggle_switch(
             this.close_dropdown(cx);
             on_toggle(this, !checked, cx);
         }))
-        .child(div().size(px(15.)).rounded_full().bg(knob_bg))
+        .child(div().size(px(13.)).rounded_full().bg(knob_bg))
         .into_any_element()
 }
 
@@ -291,12 +291,12 @@ pub(super) fn number_stepper(
     let btn = |suffix: &'static str, enabled: bool| {
         div()
             .id(SharedString::from(format!("{id_prefix}-{suffix}")))
-            .w(px(26.))
-            .h(px(26.))
+            .w(px(23.))
+            .h(px(22.))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(13.))
+            .text_size(px(12.))
             .when(enabled, |d| {
                 d.text_color(p.fg)
                     .hover(|s| s.bg(p.hover_bg))
@@ -306,8 +306,8 @@ pub(super) fn number_stepper(
     };
 
     div()
-        .h(px(28.))
-        .rounded(px(6.))
+        .h(px(24.))
+        .rounded(px(5.))
         .bg(p.control_bg)
         .border_1()
         .border_color(p.border)
@@ -330,12 +330,12 @@ pub(super) fn number_stepper(
         )
         .child(
             div()
-                .min_w(px(46.))
-                .px(px(8.))
+                .min_w(px(40.))
+                .px(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(px(11.5))
                 .text_color(p.fg)
                 .child(display_value),
         )
@@ -381,9 +381,9 @@ pub(super) fn dropdown(
     let trigger = div()
         .id(("settings-dropdown-trigger", id as usize))
         .w(px(width))
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(6.))
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(5.))
         .bg(p.control_bg)
         .border_1()
         .border_color(trigger_border)
@@ -392,7 +392,7 @@ pub(super) fn dropdown(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(px(5.))
         .cursor(gpui::CursorStyle::PointingHand)
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -408,14 +408,14 @@ pub(super) fn dropdown(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(12.5))
+                .text_size(px(11.5))
                 .text_color(p.fg)
                 .child(current_label.clone()),
         )
         .child(
             gpui::svg()
                 .path("icons/chevron-down.svg")
-                .size(px(12.))
+                .size(px(11.))
                 .text_color(p.fg_muted),
         );
 
@@ -448,10 +448,10 @@ pub(super) fn dropdown(
             .occlude()
             .absolute()
             .right_0()
-            .top(px(32.))
-            .w(px(width.max(200.)))
-            .max_h(px(260.))
-            .rounded(px(8.))
+            .top(px(28.))
+            .w(px(width.max(190.)))
+            .max_h(px(240.))
+            .rounded(px(7.))
             .bg(p.card_bg)
             .border_1()
             .border_color(p.border)
@@ -495,9 +495,9 @@ pub(super) fn dropdown(
         if filtered.is_empty() {
             list = list.child(
                 div()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .text_size(px(12.))
+                    .px(px(7.))
+                    .py(px(5.))
+                    .text_size(px(11.))
                     .text_color(p.fg_dim)
                     .child("No matches"),
             );
@@ -509,10 +509,10 @@ pub(super) fn dropdown(
                 list = list.child(
                     div()
                         .id(("settings-dropdown-item", (id as usize) * 1000 + idx))
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(5.))
-                        .text_size(px(12.5))
+                        .px(px(7.))
+                        .py(px(4.5))
+                        .rounded(px(4.))
+                        .text_size(px(11.5))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -575,13 +575,13 @@ fn render_text_box(
 ) -> AnyElement {
     let border_col = if focused { p.accent } else { p.border };
     let chars: Vec<char> = state.text.chars().collect();
-    let caret = || div().flex_none().w(px(1.5)).h(px(14.)).bg(p.accent);
+    let caret = || div().flex_none().w(px(1.5)).h(px(12.)).bg(p.accent);
 
     let mut box_el = div()
         .id(("settings-field", id as usize))
-        .h(px(28.))
-        .px(px(8.))
-        .rounded(px(6.))
+        .h(px(24.))
+        .px(px(7.))
+        .rounded(px(5.))
         .bg(p.control_bg)
         .border_1()
         .border_color(border_col)
@@ -589,7 +589,7 @@ fn render_text_box(
         .flex()
         .flex_row()
         .items_center()
-        .text_size(px(12.5))
+        .text_size(px(11.5))
         .text_color(p.fg)
         .cursor(gpui::CursorStyle::IBeam)
         .on_mouse_down(
@@ -659,9 +659,9 @@ pub(super) fn action_button(
 
     div()
         .id(id.into())
-        .h(px(28.))
-        .px(px(11.))
-        .rounded(px(6.))
+        .h(px(24.))
+        .px(px(9.))
+        .rounded(px(5.))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -669,7 +669,7 @@ pub(super) fn action_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.))
+        .text_size(px(11.5))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .cursor(gpui::CursorStyle::PointingHand)

@@ -1102,7 +1102,7 @@ impl Render for SettingsWindow {
 
         // Sidebar navigation + footer actions.
         let mut nav = div()
-            .w(px(196.))
+            .w(px(176.))
             .flex_none()
             .h_full()
             .bg(p.sidebar_bg)
@@ -1111,9 +1111,9 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .justify_between()
-            .p(px(12.));
+            .p(px(10.));
 
-        let mut nav_items = div().flex().flex_col().gap(px(4.));
+        let mut nav_items = div().flex().flex_col().gap(px(2.));
         if !custom_title_bar {
             nav_items = nav_items.child(
                 div()
@@ -1144,10 +1144,10 @@ impl Render for SettingsWindow {
             let active = self.active_tab == tab;
             let item = div()
                 .id(("settings-tab", tab as usize))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .text_size(px(13.))
+                .px(px(9.))
+                .py(px(5.5))
+                .rounded(px(5.))
+                .text_size(px(12.))
                 .cursor(gpui::CursorStyle::PointingHand)
                 .when(active, |d| {
                     d.bg(p.active_bg)
@@ -1179,21 +1179,21 @@ impl Render for SettingsWindow {
         let footer = div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .pt(px(12.))
+            .gap(px(5.))
+            .pt(px(10.))
             .border_t_1()
             .border_color(p.border)
             .child(
                 div()
                     .id("settings-open-init-scm")
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(6.))
+                    .px(px(8.))
+                    .py(px(5.5))
+                    .rounded(px(5.))
                     .border_1()
                     .border_color(p.border)
                     .bg(p.control_bg)
                     .hover(|s| s.bg(p.hover_bg))
-                    .text_size(px(12.))
+                    .text_size(px(11.5))
                     .text_color(p.fg)
                     .cursor(gpui::CursorStyle::PointingHand)
                     .flex()
@@ -1207,7 +1207,7 @@ impl Render for SettingsWindow {
                     .child(
                         gpui::svg()
                             .path("icons/file-code.svg")
-                            .size(px(13.))
+                            .size(px(12.))
                             .text_color(p.fg_muted),
                     )
                     .child("Open init.scm"),
@@ -1216,10 +1216,10 @@ impl Render for SettingsWindow {
                 col.child(
                     div()
                         .id("settings-reset-all")
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(6.))
-                        .text_size(px(11.5))
+                        .px(px(8.))
+                        .py(px(4.5))
+                        .rounded(px(5.))
+                        .text_size(px(11.))
                         .text_color(p.fg_muted)
                         .hover(|s| s.bg(p.hover_bg).text_color(p.fg))
                         .cursor(gpui::CursorStyle::PointingHand)
@@ -1236,8 +1236,8 @@ impl Render for SettingsWindow {
             })
             .child(
                 div()
-                    .px(px(4.))
-                    .text_size(px(10.5))
+                    .px(px(3.))
+                    .text_size(px(10.))
                     .text_color(p.fg_dim)
                     .child("init.scm runs after GUI settings and can override them."),
             );
@@ -1277,18 +1277,18 @@ impl Render for SettingsWindow {
         let header = div()
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .pb(px(16.))
+            .gap(px(2.))
+            .pb(px(11.))
             .child(
                 div()
-                    .text_size(px(18.))
+                    .text_size(px(15.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(p.fg)
                     .child(self.active_tab.label()),
             )
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(11.5))
                     .text_color(p.fg_muted)
                     .child(self.active_tab.subtitle()),
             );
@@ -1300,8 +1300,8 @@ impl Render for SettingsWindow {
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
-            .px(px(24.))
-            .py(px(20.))
+            .px(px(18.))
+            .py(px(14.))
             .flex()
             .flex_col()
             .child(header)
@@ -1310,14 +1310,14 @@ impl Render for SettingsWindow {
                 |d, note| {
                     d.child(
                         div()
-                            .mb(px(14.))
-                            .px(px(12.))
-                            .py(px(8.))
-                            .rounded(px(6.))
+                            .mb(px(10.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(5.))
                             .bg(p.card_bg)
                             .border_1()
                             .border_color(p.accent.opacity(0.5))
-                            .text_size(px(12.))
+                            .text_size(px(11.5))
                             .text_color(p.fg)
                             .flex()
                             .flex_row()
