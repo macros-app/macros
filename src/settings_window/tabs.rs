@@ -1,0 +1,836 @@
+//! General, Appearance, and Editing tabs for the Settings OS window.
+
+use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div};
+
+use crate::gui_settings::{EditingMode, GuiSettingsState};
+use crate::settings::{CompletionStyle, CursorStyle, OptionValue, Settings};
+
+use super::controls::{
+    DropdownItem, Palette, dropdown, number_stepper, reset_button, section_card, setting_row,
+    toggle_switch,
+};
+use super::{
+    DropdownId, SettingsWindow, apply_editing_mode_all_windows, apply_option_all_windows,
+    apply_theme_all_windows, reset_editing_mode_all_windows, reset_option_all_windows,
+    reset_theme_all_windows,
+};
+
+impl SettingsWindow {
+    pub(super) fn is_overridden(&self, key: &str, cx: &Context<Self>) -> bool {
+        cx.try_global::<GuiSettingsState>()
+            .is_some_and(|s| s.is_option_overridden(key))
+    }
+
+    fn is_modified(&self, key: &str, cx: &Context<Self>) -> bool {
+        cx.try_global::<GuiSettingsState>()
+            .is_some_and(|s| s.is_option_modified(key))
+    }
+
+    fn opt_reset_btn(
+        &self,
+        p: &Palette,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.is_modified(key, cx) {
+            return None;
+        }
+        Some(reset_button(
+            p,
+            format!("reset-{key}"),
+            move |_, cx| reset_option_all_windows(key, cx),
+            cx,
+        ))
+    }
+
+    fn bool_row(
+        &self,
+        p: &Palette,
+        key: &'static str,
+        label: &'static str,
+        description: &'static str,
+        value: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let overridden = self.is_overridden(key, cx);
+        let reset = self.opt_reset_btn(p, key, cx);
+        let toggle = toggle_switch(
+            p,
+            format!("toggle-{key}"),
+            value,
+            move |_, next, cx| {
+                apply_option_all_windows(key, OptionValue::Bool(next), cx);
+            },
+            cx,
+        );
+        setting_row(p, label, description, overridden, reset, toggle)
+    }
+
+    pub(super) fn render_general_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let settings = cx.global::<Settings>();
+        let startup_buffer = settings.startup_buffer().to_string();
+        let split_action = settings.split_action_for(None);
+        let auto_update = settings.auto_update();
+        let server = settings.server();
+        let auto_revert = settings.auto_revert();
+        let mcp_server = settings.mcp_server();
+        let mcp_port = settings.mcp_server_port();
+
+        let editing_mode = self.current_editing_mode(cx);
+        let mode_overridden = cx
+            .try_global::<GuiSettingsState>()
+            .is_some_and(|s| s.is_editing_mode_overridden());
+        let mode_modified = cx
+            .try_global::<GuiSettingsState>()
+            .is_some_and(|s| s.saved.editing_mode.is_some());
+        let mode_reset = mode_modified.then(|| {
+            reset_button(
+                p,
+                "reset-editing-mode",
+                |_, cx| reset_editing_mode_all_windows(cx),
+                cx,
+            )
+        });
+
+        let editing_mode_row = setting_row(
+            p,
+            "Editing Mode",
+            "Keybinding paradigm applied to all open windows (Emacs, Vim-style Evil, or Helix)",
+            mode_overridden,
+            mode_reset,
+            dropdown(
+                self,
+                p,
+                DropdownId::EditingMode,
+                editing_mode.label().to_string(),
+                EditingMode::ALL
+                    .iter()
+                    .map(|m| DropdownItem {
+                        value: m.as_str().to_string(),
+                        label: m.label().to_string(),
+                    })
+                    .collect(),
+                false,
+                168.,
+                |_, val, cx| {
+                    if let Some(mode) = EditingMode::parse(&val) {
+                        apply_editing_mode_all_windows(mode, cx);
+                    }
+                },
+                cx,
+            ),
+        );
+
+        let startup_label = match startup_buffer.as_str() {
+            "welcome" => "Welcome Screen",
+            "scratch" => "Scratch Buffer",
+            _ => "Terminal",
+        };
+        let startup_row = setting_row(
+            p,
+            "Startup Buffer",
+            "Initial buffer opened when launching with no files or restored session",
+            self.is_overridden("startup-buffer", cx),
+            self.opt_reset_btn(p, "startup-buffer", cx),
+            dropdown(
+                self,
+                p,
+                DropdownId::StartupBuffer,
+                startup_label.to_string(),
+                vec![
+                    DropdownItem {
+                        value: "terminal".into(),
+                        label: "Terminal".into(),
+                    },
+                    DropdownItem {
+                        value: "welcome".into(),
+                        label: "Welcome Screen".into(),
+                    },
+                    DropdownItem {
+                        value: "scratch".into(),
+                        label: "Scratch Buffer".into(),
+                    },
+                ],
+                false,
+                168.,
+                |_, val, cx| {
+                    apply_option_all_windows("startup-buffer", OptionValue::Str(val), cx);
+                },
+                cx,
+            ),
+        );
+
+        let split_label = match split_action.as_str() {
+            "new" | "empty" => "New Empty Buffer",
+            "scratch" => "Scratch Buffer",
+            "term" => "Terminal",
+            _ => "Same Buffer",
+        };
+        let split_row = setting_row(
+            p,
+            "Split Pane Action",
+            "What opens when clicking a buffer header's split icon",
+            self.is_overridden("split-action", cx),
+            self.opt_reset_btn(p, "split-action", cx),
+            dropdown(
+                self,
+                p,
+                DropdownId::SplitAction,
+                split_label.to_string(),
+                vec![
+                    DropdownItem {
+                        value: "same".into(),
+                        label: "Same Buffer".into(),
+                    },
+                    DropdownItem {
+                        value: "new".into(),
+                        label: "New Empty Buffer".into(),
+                    },
+                    DropdownItem {
+                        value: "scratch".into(),
+                        label: "Scratch Buffer".into(),
+                    },
+                    DropdownItem {
+                        value: "term".into(),
+                        label: "Terminal".into(),
+                    },
+                ],
+                false,
+                168.,
+                |_, val, cx| {
+                    apply_option_all_windows("split-action", OptionValue::Str(val), cx);
+                },
+                cx,
+            ),
+        );
+
+        let mut services_rows = vec![
+            self.bool_row(
+                p,
+                "auto-update",
+                "Check for Updates",
+                "Check for newer Macros releases daily on launch",
+                auto_update,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "server",
+                "Edit Server",
+                "Allow opening files in this instance via `macros --client`",
+                server,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "auto-revert",
+                "Auto-Revert Files",
+                "Automatically reload unmodified buffers when files change on disk",
+                auto_revert,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "mcp-server",
+                "Local MCP Server",
+                "Expose Macros tools over localhost for external AI clients",
+                mcp_server,
+                cx,
+            ),
+        ];
+
+        if mcp_server {
+            services_rows.push(setting_row(
+                p,
+                "MCP Server Port",
+                "Localhost port used by the built-in MCP server",
+                self.is_overridden("mcp-server-port", cx),
+                self.opt_reset_btn(p, "mcp-server-port", cx),
+                number_stepper(
+                    p,
+                    "mcp-port",
+                    mcp_port.to_string(),
+                    mcp_port > 1024,
+                    mcp_port < 65535,
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "mcp-server-port",
+                            OptionValue::Int((mcp_port as i64 - 1).max(1024)),
+                            cx,
+                        );
+                    },
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "mcp-server-port",
+                            OptionValue::Int((mcp_port as i64 + 1).min(65535)),
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+            ));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section_card(
+                p,
+                "WORKFLOW & STARTUP",
+                vec![editing_mode_row, startup_row, split_row],
+            ))
+            .child(section_card(p, "SYSTEM & SERVICES", services_rows))
+            .into_any_element()
+    }
+
+    pub(super) fn render_appearance_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let settings = cx.global::<Settings>();
+        let font_family = settings.font_family().to_string();
+        let font_size = settings.font_size();
+        let line_height = settings.line_height();
+        let cursor_style = settings.cursor_style();
+        let cursor_width = settings.cursor_width();
+        let cursor_blink = settings.cursor_blink();
+        let line_numbers = settings.line_numbers_for(None);
+        let scroll_bar = settings.scroll_bar();
+        let buffer_header = settings.buffer_header();
+        let buffer_dropdown = settings.buffer_dropdown();
+        let mode_line = settings.mode_line();
+        let hl_line = settings.hl_line_for(None);
+        let magit_gutter = settings.magit_gutter();
+        let diagnostics_gutter = settings.diagnostics_gutter();
+
+        let theme_name = self.current_theme_name(cx);
+        let theme_overridden = cx
+            .try_global::<GuiSettingsState>()
+            .is_some_and(|s| s.is_theme_overridden());
+        let theme_modified = cx
+            .try_global::<GuiSettingsState>()
+            .is_some_and(|s| s.saved.theme.is_some());
+        let theme_reset = theme_modified
+            .then(|| reset_button(p, "reset-theme", |_, cx| reset_theme_all_windows(cx), cx));
+
+        let theme_row = setting_row(
+            p,
+            "Color Theme",
+            "Bundled color palette applied across all windows",
+            theme_overridden,
+            theme_reset,
+            dropdown(
+                self,
+                p,
+                DropdownId::Theme,
+                theme_name,
+                crate::runtime::theme_names()
+                    .into_iter()
+                    .map(|n| DropdownItem {
+                        value: n.clone(),
+                        label: n,
+                    })
+                    .collect(),
+                false,
+                180.,
+                |_, val, cx| apply_theme_all_windows(val, cx),
+                cx,
+            ),
+        );
+
+        let font_family_row = setting_row(
+            p,
+            "Font Family",
+            "Editor typeface (defaults to bundled Lilex; search any installed font)",
+            self.is_overridden("font-family", cx),
+            self.opt_reset_btn(p, "font-family", cx),
+            dropdown(
+                self,
+                p,
+                DropdownId::FontFamily,
+                font_family,
+                self.installed_fonts
+                    .iter()
+                    .map(|f| DropdownItem {
+                        value: f.clone(),
+                        label: f.clone(),
+                    })
+                    .collect(),
+                true,
+                210.,
+                |_, val, cx| {
+                    apply_option_all_windows("font-family", OptionValue::Str(val), cx);
+                },
+                cx,
+            ),
+        );
+
+        let font_size_row = setting_row(
+            p,
+            "Font Size",
+            "Editor text size in pixels",
+            self.is_overridden("font-size", cx),
+            self.opt_reset_btn(p, "font-size", cx),
+            number_stepper(
+                p,
+                "font-size",
+                format!("{} px", font_size.round() as i64),
+                font_size > 6.0,
+                font_size < 48.0,
+                move |_, cx| {
+                    let next = (font_size - 1.0).max(6.0);
+                    apply_option_all_windows("font-size", OptionValue::Float(next as f64), cx);
+                },
+                move |_, cx| {
+                    let next = (font_size + 1.0).min(48.0);
+                    apply_option_all_windows("font-size", OptionValue::Float(next as f64), cx);
+                },
+                cx,
+            ),
+        );
+
+        let line_height_row = setting_row(
+            p,
+            "Line Height",
+            "Vertical line spacing in pixels",
+            self.is_overridden("line-height", cx),
+            self.opt_reset_btn(p, "line-height", cx),
+            number_stepper(
+                p,
+                "line-height",
+                format!("{} px", line_height.round() as i64),
+                line_height > 8.0,
+                line_height < 72.0,
+                move |_, cx| {
+                    let next = (line_height - 1.0).max(8.0);
+                    apply_option_all_windows("line-height", OptionValue::Float(next as f64), cx);
+                },
+                move |_, cx| {
+                    let next = (line_height + 1.0).min(72.0);
+                    apply_option_all_windows("line-height", OptionValue::Float(next as f64), cx);
+                },
+                cx,
+            ),
+        );
+
+        let cursor_label = match cursor_style {
+            CursorStyle::Auto => "Auto (Block / Bar)",
+            CursorStyle::Block => "Block",
+            CursorStyle::Bar => "Bar",
+        };
+        let mut cursor_rows = vec![
+            setting_row(
+                p,
+                "Cursor Style",
+                "Auto shows a block in Normal/Visual and a bar in Insert",
+                self.is_overridden("cursor-style", cx),
+                self.opt_reset_btn(p, "cursor-style", cx),
+                dropdown(
+                    self,
+                    p,
+                    DropdownId::CursorStyle,
+                    cursor_label.to_string(),
+                    vec![
+                        DropdownItem {
+                            value: "auto".into(),
+                            label: "Auto (Block / Bar)".into(),
+                        },
+                        DropdownItem {
+                            value: "block".into(),
+                            label: "Block".into(),
+                        },
+                        DropdownItem {
+                            value: "bar".into(),
+                            label: "Bar".into(),
+                        },
+                    ],
+                    false,
+                    180.,
+                    |_, val, cx| {
+                        apply_option_all_windows("cursor-style", OptionValue::Str(val), cx);
+                    },
+                    cx,
+                ),
+            ),
+            self.bool_row(
+                p,
+                "cursor-blink",
+                "Cursor Blink",
+                "Blink the cursor while idle (disable for a steady cursor)",
+                cursor_blink,
+                cx,
+            ),
+        ];
+
+        if cursor_style != CursorStyle::Block {
+            cursor_rows.insert(
+                1,
+                setting_row(
+                    p,
+                    "Bar Cursor Width",
+                    "Thickness of the bar cursor in pixels",
+                    self.is_overridden("cursor-width", cx),
+                    self.opt_reset_btn(p, "cursor-width", cx),
+                    number_stepper(
+                        p,
+                        "cursor-width",
+                        format!("{} px", cursor_width.round() as i64),
+                        cursor_width > 1.0,
+                        cursor_width < 8.0,
+                        move |_, cx| {
+                            let next = (cursor_width - 1.0).max(1.0);
+                            apply_option_all_windows(
+                                "cursor-width",
+                                OptionValue::Float(next as f64),
+                                cx,
+                            );
+                        },
+                        move |_, cx| {
+                            let next = (cursor_width + 1.0).min(8.0);
+                            apply_option_all_windows(
+                                "cursor-width",
+                                OptionValue::Float(next as f64),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ),
+                ),
+            );
+        }
+
+        let chrome_rows = vec![
+            self.bool_row(
+                p,
+                "line-numbers",
+                "Line Numbers",
+                "Show line numbers in the left gutter",
+                line_numbers,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "scroll-bar",
+                "Scroll Bar",
+                "Show a vertical scroll bar on each pane's right edge",
+                scroll_bar,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "buffer-header",
+                "Buffer Header Bar",
+                "Show each pane's top title bar with mode info and split buttons",
+                buffer_header,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "buffer-dropdown",
+                "Title-Bar Buffers Dropdown",
+                "Show the open buffers switcher pill in the window title bar",
+                buffer_dropdown,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "mode-line",
+                "Bottom Mode Line",
+                "Show the classic Emacs-style status bar at the bottom of the frame",
+                mode_line,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "hl-line",
+                "Highlight Current Line",
+                "Subtly tint the line containing the cursor",
+                hl_line,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "magit-gutter",
+                "Git Diff Gutter",
+                "Display added, modified, and deleted line markers in the gutter",
+                magit_gutter,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "diagnostics-gutter",
+                "Diagnostics Gutter",
+                "Show LSP error and warning markers in the gutter",
+                diagnostics_gutter,
+                cx,
+            ),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section_card(
+                p,
+                "THEME & FONT",
+                vec![theme_row, font_family_row, font_size_row, line_height_row],
+            ))
+            .child(section_card(p, "CURSOR", cursor_rows))
+            .child(section_card(p, "WINDOW CHROME & GUTTERS", chrome_rows))
+            .into_any_element()
+    }
+
+    pub(super) fn render_editing_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let settings = cx.global::<Settings>();
+        let tab_width = settings.tab_width();
+        let word_wrap = settings.word_wrap_for(None);
+        let electric_indent = settings.electric_indent();
+        let show_paren = settings.show_paren_for(Some("rust"));
+        let completion_auto = settings.completion_auto();
+        let completion_style = settings.completion_style();
+        let completion_prefix = settings.completion_auto_prefix();
+        let completion_max_rows = settings.completion_max_rows();
+        let completion_detail = settings.completion_show_detail();
+        let completion_kind = settings.completion_show_kind();
+        let helm_fuzzy = settings.helm_fuzzy();
+        let helm_height = settings.helm_height();
+        let make_backups = settings.make_backup_files();
+        let create_lockfiles = settings.create_lockfiles();
+
+        let editing_rows = vec![
+            setting_row(
+                p,
+                "Tab Width",
+                "Spaces per indentation step",
+                self.is_overridden("tab-width", cx),
+                self.opt_reset_btn(p, "tab-width", cx),
+                number_stepper(
+                    p,
+                    "tab-width",
+                    tab_width.to_string(),
+                    tab_width > 1,
+                    tab_width < 16,
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "tab-width",
+                            OptionValue::Int((tab_width as i64 - 1).max(1)),
+                            cx,
+                        );
+                    },
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "tab-width",
+                            OptionValue::Int((tab_width as i64 + 1).min(16)),
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+            ),
+            self.bool_row(
+                p,
+                "word-wrap",
+                "Word Wrap",
+                "Soft-wrap long lines instead of truncating horizontally",
+                word_wrap,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "electric-indent",
+                "Electric Indent",
+                "Auto-indent on Enter and reindent on Tab",
+                electric_indent,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "show-paren",
+                "Show Matching Brackets",
+                "Highlight matching parentheses, brackets, and braces at point",
+                show_paren,
+                cx,
+            ),
+        ];
+
+        let comp_style_label = match completion_style {
+            CompletionStyle::Popup => "In-Buffer Popup",
+            CompletionStyle::Minibuffer => "Minibuffer",
+        };
+        let completion_rows = vec![
+            self.bool_row(
+                p,
+                "completion-auto",
+                "Auto-Completion",
+                "Show completion candidates automatically while typing",
+                completion_auto,
+                cx,
+            ),
+            setting_row(
+                p,
+                "Completion Style",
+                "Where completion candidates appear",
+                self.is_overridden("completion-style", cx),
+                self.opt_reset_btn(p, "completion-style", cx),
+                dropdown(
+                    self,
+                    p,
+                    DropdownId::CompletionStyle,
+                    comp_style_label.to_string(),
+                    vec![
+                        DropdownItem {
+                            value: "popup".into(),
+                            label: "In-Buffer Popup".into(),
+                        },
+                        DropdownItem {
+                            value: "minibuffer".into(),
+                            label: "Minibuffer".into(),
+                        },
+                    ],
+                    false,
+                    168.,
+                    |_, val, cx| {
+                        apply_option_all_windows("completion-style", OptionValue::Str(val), cx);
+                    },
+                    cx,
+                ),
+            ),
+            setting_row(
+                p,
+                "Auto-Popup Prefix Length",
+                "Minimum characters typed before opening auto-completion",
+                self.is_overridden("completion-auto-prefix", cx),
+                self.opt_reset_btn(p, "completion-auto-prefix", cx),
+                number_stepper(
+                    p,
+                    "comp-prefix",
+                    completion_prefix.to_string(),
+                    completion_prefix > 0,
+                    completion_prefix < 10,
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "completion-auto-prefix",
+                            OptionValue::Int((completion_prefix as i64 - 1).max(0)),
+                            cx,
+                        );
+                    },
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "completion-auto-prefix",
+                            OptionValue::Int((completion_prefix as i64 + 1).min(10)),
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+            ),
+            setting_row(
+                p,
+                "Max Popup Rows",
+                "Maximum visible candidates in the completion popup",
+                self.is_overridden("completion-max-rows", cx),
+                self.opt_reset_btn(p, "completion-max-rows", cx),
+                number_stepper(
+                    p,
+                    "comp-rows",
+                    completion_max_rows.to_string(),
+                    completion_max_rows > 3,
+                    completion_max_rows < 30,
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "completion-max-rows",
+                            OptionValue::Int((completion_max_rows as i64 - 1).max(3)),
+                            cx,
+                        );
+                    },
+                    move |_, cx| {
+                        apply_option_all_windows(
+                            "completion-max-rows",
+                            OptionValue::Int((completion_max_rows as i64 + 1).min(30)),
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+            ),
+            self.bool_row(
+                p,
+                "completion-show-detail",
+                "Show Completion Signatures",
+                "Display type/signature details alongside candidates",
+                completion_detail,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "completion-show-kind",
+                "Show Completion Kind Tags",
+                "Display kind tags (fn, var, kw, …) in the popup",
+                completion_kind,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "helm-fuzzy",
+                "Fuzzy Helm Matching",
+                "Use fzf-style fuzzy matching in M-x and buffer/file pickers",
+                helm_fuzzy,
+                cx,
+            ),
+            setting_row(
+                p,
+                "Helm Panel Height",
+                "Fraction of window height used by Helm selection panels",
+                self.is_overridden("helm-height", cx),
+                self.opt_reset_btn(p, "helm-height", cx),
+                number_stepper(
+                    p,
+                    "helm-height",
+                    format!("{}%", (helm_height * 100.0).round() as i64),
+                    helm_height > 0.15,
+                    helm_height < 0.90,
+                    move |_, cx| {
+                        let next = ((helm_height - 0.05) * 20.0).round() / 20.0;
+                        apply_option_all_windows(
+                            "helm-height",
+                            OptionValue::Float(next.clamp(0.1, 0.95) as f64),
+                            cx,
+                        );
+                    },
+                    move |_, cx| {
+                        let next = ((helm_height + 0.05) * 20.0).round() / 20.0;
+                        apply_option_all_windows(
+                            "helm-height",
+                            OptionValue::Float(next.clamp(0.1, 0.95) as f64),
+                            cx,
+                        );
+                    },
+                    cx,
+                ),
+            ),
+        ];
+
+        let file_rows = vec![
+            self.bool_row(
+                p,
+                "make-backup-files",
+                "Create Backup Files",
+                "Save backup copies (~) before overwriting files on disk",
+                make_backups,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "create-lockfiles",
+                "Create Lockfiles",
+                "Create .# lockfiles to guard against concurrent edits",
+                create_lockfiles,
+                cx,
+            ),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section_card(p, "TEXT & INDENTATION", editing_rows))
+            .child(section_card(p, "COMPLETION & PICKERS", completion_rows))
+            .child(section_card(p, "FILES", file_rows))
+            .into_any_element()
+    }
+}

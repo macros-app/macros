@@ -20,6 +20,7 @@ mod git;
 mod grammar;
 mod grid;
 mod grid_fn;
+mod gui_settings;
 mod hexview;
 mod highlight;
 mod json_format;
@@ -39,6 +40,7 @@ mod script;
 mod secure_input;
 mod server;
 mod settings;
+mod settings_window;
 mod sexp;
 mod spell;
 mod terminal;
@@ -78,9 +80,9 @@ const MACROS_PLOT_REGULAR: &[u8] = include_bytes!("../assets/fonts/MacrosPlot-Re
 use workspace::Workspace;
 
 // App-level actions, driven by the native menu bar / dock menu (and their
-// `cmd-n` / `cmd-q` key equivalents). Distinct from the editor's `actions!`
-// (OS-special keys) — these are handled globally, not per-editor.
-actions!(macros, [NewWindow, Quit]);
+// `cmd-n` / `cmd-,` / `cmd-q` key equivalents). Distinct from the editor's
+// `actions!` (OS-special keys) — these are handled globally, not per-editor.
+actions!(macros, [NewWindow, OpenSettings, Quit]);
 
 /// The native application menu bar. macOS always renders the *first* menu as
 /// the bold "application" menu (its title is replaced by the bundle name), so
@@ -89,7 +91,11 @@ fn app_menus() -> Vec<Menu> {
     vec![
         Menu {
             name: "Macros".into(),
-            items: vec![MenuItem::action("Quit Macros", Quit)],
+            items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Macros", Quit),
+            ],
             disabled: false,
         },
         Menu {
@@ -199,6 +205,38 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 // Embedded runtime (keymaps, default theme, options).
                 for source in runtime::startup_scripts() {
                     workspace.update(cx, |w, cx| w.eval(source, cx)).ok();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
+                }
+                // Snapshot the built-in defaults (Rust OPTIONS + scheme/init.scm)
+                // before GUI settings or init.scm modify anything, so the
+                // Settings GUI's "Reset" restores Macros' true shipped defaults.
+                cx.update(|_, cx| {
+                    let builtin_options = cx.global::<settings::Settings>().snapshot();
+                    let builtin_theme = cx
+                        .global::<theme::Theme>()
+                        .active_name()
+                        .unwrap_or("macros-dark")
+                        .to_string();
+                    let saved = gui_settings::load();
+                    cx.update_global::<gui_settings::GuiSettingsState, _>(|state, _| {
+                        state.builtin_options = builtin_options;
+                        state.builtin_theme = builtin_theme;
+                        state.saved = saved;
+                    });
+                })
+                .ok();
+                // GUI settings (`settings.json`): runs after built-in defaults
+                // and before the user's `init.scm`, so `init.scm` can override
+                // anything set in the Settings window.
+                let gui_saved = cx
+                    .update(|_, cx| cx.global::<gui_settings::GuiSettingsState>().saved.clone())
+                    .unwrap_or_default();
+                if !gui_saved.is_empty() {
+                    workspace
+                        .update(cx, |w, cx| w.apply_gui_settings(&gui_saved, cx))
+                        .ok();
                     cx.background_executor()
                         .timer(Duration::from_millis(1))
                         .await;
@@ -448,6 +486,7 @@ fn start_app(
     // gpui global; defaults live in Rust, overrides come from Scheme
     // `(set-option …)` in init.scm.
     cx.set_global(settings::Settings::default());
+    cx.set_global(gui_settings::GuiSettingsState::default());
 
     // OS-special keys are captured as GPUI actions and delegated to the
     // same commands. The `Ctrl-`/`Alt-`/prefix keymap lives in Scheme
@@ -456,8 +495,12 @@ fn start_app(
     cx.bind_keys([
         // App-level shortcuts (no context → dispatched regardless of
         // focus). These also become the key equivalents the menu bar
-        // displays next to `New Window` / `Quit Macros`.
+        // displays next to `New Window` / `Settings…` / `Quit Macros`.
         KeyBinding::new("cmd-n", NewWindow, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 
@@ -468,6 +511,9 @@ fn start_app(
 
     cx.on_action::<NewWindow>(|_, cx| {
         open_workspace_window(cx, false);
+    });
+    cx.on_action::<OpenSettings>(|_, cx| {
+        settings_window::open_settings_window_async(cx);
     });
     cx.on_action::<Quit>(|_, cx| {
         // Route through the focused window so unsaved buffers still

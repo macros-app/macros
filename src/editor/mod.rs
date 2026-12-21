@@ -907,6 +907,10 @@ pub struct Editor {
     /// `(evil-mode)` runs — the window can be revealed by the load watchdog before
     /// config finishes, and a stray `j`/`k` in that gap must not land as text.
     config_pending: bool,
+    /// True while evaluating the user's `init.scm` so any `set-option`,
+    /// `load-theme`, or modal-mode calls are recorded as `UserConfigOverrides`
+    /// for the Settings GUI.
+    evaluating_user_config: bool,
     /// The last `/`/`?` or `C-s` regex, for `n`/`N` repeat and match highlight.
     search_query: Option<String>,
     /// The compiled `search_query`, reused across frames (the match highlight
@@ -1686,6 +1690,7 @@ impl Editor {
             read_key_pending: None,
             undo_amalgamate: None,
             config_pending: true,
+            evaluating_user_config: false,
             search_query: None,
             search_regex: std::cell::RefCell::new(None),
             evil_search_forward: true,

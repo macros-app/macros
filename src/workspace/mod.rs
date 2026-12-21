@@ -10,6 +10,7 @@ mod chrome;
 mod quit;
 mod update;
 
+pub(crate) use chrome::caption_buttons;
 use chrome::*;
 pub use quit::*;
 use update::*;
@@ -88,6 +89,7 @@ impl Workspace {
         // Re-render the frame (status/mode line, minibuffer) whenever the editor
         // changes, so it reflects status messages, mode state, and theme edits.
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        crate::settings_window::register_editor(&editor, cx);
         Self {
             editor,
             update_status: None,
@@ -116,6 +118,22 @@ impl Workspace {
         self.editor.update(cx, |editor, cx| {
             editor.run_script_blocking(&source, cx);
         });
+    }
+
+    /// The underlying [`Editor`] entity owned by this workspace window.
+    pub fn editor(&self) -> Entity<Editor> {
+        self.editor.clone()
+    }
+
+    /// Apply persisted GUI settings (`settings.json`) after bundled scripts and
+    /// before the user's `init.scm`.
+    pub fn apply_gui_settings(
+        &self,
+        gui: &crate::gui_settings::GuiSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor
+            .update(cx, |editor, cx| editor.apply_gui_settings(gui, cx));
     }
 
     /// Run the user's config (`init.scm`) like [`Self::eval`], but interrupt it

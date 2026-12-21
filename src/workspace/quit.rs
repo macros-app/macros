@@ -21,7 +21,7 @@ struct QuitFlow {
 impl gpui::Global for QuitFlow {}
 
 /// Every open [`Workspace`] window.
-fn workspace_windows(cx: &App) -> Vec<gpui::WindowHandle<Workspace>> {
+pub fn workspace_windows(cx: &App) -> Vec<gpui::WindowHandle<Workspace>> {
     cx.windows()
         .into_iter()
         .filter_map(|w| w.downcast::<Workspace>())

@@ -275,13 +275,162 @@ impl Editor {
         timeout: std::time::Duration,
         cx: &mut Context<Self>,
     ) {
+        if cx.has_global::<crate::gui_settings::GuiSettingsState>() {
+            cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|state, _| {
+                state.user_overrides = crate::gui_settings::UserConfigOverrides::default();
+            });
+        }
         let (commands, error) = self.script.eval_collecting_within(source, timeout);
+        self.evaluating_user_config = true;
         for command in commands {
             self.apply_command(command, cx);
         }
+        self.evaluating_user_config = false;
         if let Some(err) = error {
             self.echo(format!("error in init.scm: {err}"), cx);
         }
+    }
+
+    /// The editor's active top-level editing mode (Emacs / Evil / Helix).
+    pub(crate) fn editing_mode(&self) -> crate::gui_settings::EditingMode {
+        if self.evil == EvilState::Disabled {
+            crate::gui_settings::EditingMode::Emacs
+        } else if self.modal_helix {
+            crate::gui_settings::EditingMode::Helix
+        } else {
+            crate::gui_settings::EditingMode::Evil
+        }
+    }
+
+    /// Switch editing mode without toggling (`quiet = true` suppresses echo
+    /// area noise during startup or cross-window Settings broadcasts).
+    pub(crate) fn set_editing_mode(
+        &mut self,
+        mode: crate::gui_settings::EditingMode,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::gui_settings::EditingMode;
+        match mode {
+            EditingMode::Emacs => {
+                if self.modal_helix {
+                    self.modal_helix = false;
+                    if self.has_extra_cursors() {
+                        self.mc_clear(cx);
+                    }
+                }
+                self.evil = EvilState::Disabled;
+                if !quiet {
+                    self.echo("Emacs mode enabled", cx);
+                }
+                cx.notify();
+            }
+            EditingMode::Evil => {
+                self.evil_enable(cx);
+                if !quiet {
+                    self.echo("Evil mode enabled", cx);
+                }
+            }
+            EditingMode::Helix => {
+                self.modal_helix = true;
+                self.evil = EvilState::Normal;
+                self.active.mark_active = false;
+                if !quiet {
+                    self.echo("Helix mode enabled", cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Load a built-in theme synchronously (used when applying GUI settings at
+    /// startup and when switching themes live from the Settings window).
+    pub(crate) fn load_theme_blocking(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let Some(source) = crate::runtime::theme_script(name) else {
+            return false;
+        };
+        let owned = crate::runtime::theme_face_names();
+        cx.update_global::<Theme, ()>(|theme, _| {
+            theme.clear_faces(|face| owned.contains(face));
+            theme.set_active_name(name.to_string());
+        });
+        self.run_script_blocking(source, cx);
+        cx.notify();
+        true
+    }
+
+    /// Apply persisted GUI settings (`settings.json`). Called at startup right
+    /// after bundled scripts and right before the user's `init.scm`.
+    pub(crate) fn apply_gui_settings(
+        &mut self,
+        gui: &crate::gui_settings::GuiSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(theme) = &gui.theme {
+            self.load_theme_blocking(theme, cx);
+        }
+        for (key, value) in gui.option_entries() {
+            self.apply_command(EditorCommand::SetOption(key, value), cx);
+        }
+        if let Some(mode) = gui.editing_mode {
+            self.set_editing_mode(mode, true, cx);
+        }
+    }
+
+    /// Synchronize this window's script engine snapshot and option side-effects
+    /// after the global [`crate::settings::Settings`] changed (e.g. from the
+    /// Settings window).
+    pub(crate) fn sync_settings_from_global(
+        &mut self,
+        touched_key: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.script
+            .set_options(cx.global::<crate::settings::Settings>().snapshot());
+        if touched_key.is_none() || touched_key == Some("buffer-dropdown") {
+            if cx.global::<crate::settings::Settings>().buffer_dropdown() {
+                if self.titlebar_dropdown_is_empty(titlebar_menu::BUFFER_DROPDOWN_KEY) {
+                    self.script.dispatch_action("buffer-menu-show", None);
+                }
+            } else {
+                self.titlebar_dropdown_close_key(titlebar_menu::BUFFER_DROPDOWN_KEY);
+            }
+        }
+        if touched_key.is_none() || touched_key == Some("auto-revert") {
+            self.reconcile_watches(cx);
+        }
+        if touched_key.is_none() || touched_key.is_some_and(|k| k.starts_with("mcp-server")) {
+            self.reconcile_mcp_server(cx);
+        }
+        self.sync_file_options(cx);
+        if touched_key.is_none() || touched_key == Some("server") {
+            self.reconcile_server(true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Execute a single [`EditorCommand`] directly from Rust UI callers (such as
+    /// the Settings window's Mux tab).
+    pub(crate) fn run_editor_command(&mut self, cmd: EditorCommand, cx: &mut Context<Self>) {
+        self.apply_command(cmd, cx);
+    }
+
+    /// Whether this editor window currently owns an active mux host session.
+    pub(crate) fn mux_has_active_host(&self) -> bool {
+        self.mux_host.is_some()
+    }
+
+    /// Open (or create with a helpful template) `~/.config/macros/init.scm`.
+    pub(crate) fn open_init_scm(&mut self, cx: &mut Context<Self>) {
+        let dir = crate::runtime::config_directory();
+        let path = dir.join("init.scm");
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, crate::gui_settings::INIT_SCM_TEMPLATE);
+        }
+        self.visit_files(&[path], cx);
     }
 
     /// Evaluate Steel source interactively (steel-mode): dispatch to the engine

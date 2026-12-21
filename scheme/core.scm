@@ -1138,3 +1138,7 @@
 (define-syntax persistence-file
   (syntax-rules ()
     ((_ name) (string-append (persistence-dir) "/" name))))
+
+;; Open the native Settings GUI window (also bound to Cmd-, / Macros → Settings…).
+(define-command (settings) (open-settings))
+(define-command (preferences) (open-settings))

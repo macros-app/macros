@@ -15,7 +15,7 @@ pub(super) const CAPTION_BUTTONS_WIDTH: gpui::Pixels = px(if cfg!(target_os = "w
 /// (see `main.rs`) drops the system-drawn caption buttons there, so we paint
 /// them; each tags a `WindowControlArea`, and gpui answers `WM_NCHITTEST`
 /// with the matching `HT*BUTTON`, so the OS handles the click itself.
-pub(super) fn caption_buttons(window: &Window, fg: gpui::Hsla) -> impl IntoElement {
+pub(crate) fn caption_buttons(window: &Window, fg: gpui::Hsla) -> impl IntoElement {
     // Segoe Fluent Icons (Windows 11) / MDL2 Assets (Windows 10) glyphs.
     let max_glyph = if window.is_maximized() {
         "\u{e923}"

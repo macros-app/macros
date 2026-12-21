@@ -145,7 +145,7 @@ pub(crate) struct HostSyncStore {
     pub(super) owner_user_id: Option<u64>,
     pub(super) owner_login: Option<String>,
     pub(super) host_is_tagged: bool,
-    exclude_patterns: Vec<String>,
+    pub(super) exclude_patterns: Vec<String>,
     /// Buffers explicitly shared by the user via `mux-share-buffer`, overriding
     /// sensitive-buffer exclusion patterns.
     explicit_shared: HashSet<BufferId>,
@@ -156,7 +156,7 @@ pub(crate) struct HostSyncStore {
     /// Per-buffer revision logs & terminal diff caches.
     buffers: HashMap<BufferId, BufferSyncState>,
     /// Resize policy for multiplexed terminals.
-    resize_policy: TerminalResizePolicy,
+    pub(super) resize_policy: TerminalResizePolicy,
     /// Pending remote prompts (`prompt_id -> PendingRemotePrompt`).
     pending_prompts: HashMap<u64, PendingRemotePrompt>,
     next_prompt_id: u64,

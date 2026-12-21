@@ -428,6 +428,12 @@ impl Settings {
         self.values.insert(key, stored);
     }
 
+    /// Remove an explicitly set option so it falls back to its built-in Rust
+    /// default.
+    pub fn remove(&mut self, key: &str) {
+        self.values.remove(key);
+    }
+
     fn f32_of(&self, spec: &OptionSpec) -> f32 {
         match self.values.get(spec.name) {
             Some(OptionValue::Float(f)) => *f as f32,
@@ -623,6 +629,8 @@ impl Settings {
         magit_gutter_deleted: bool("magit-gutter-deleted");
         /// Pop open `*lsp-log*` when an external language server starts.
         lsp_log_on_start: bool("lsp-log-on-start");
+        /// Initial buffer opened when launching with no files or restored session.
+        startup_buffer: str("startup-buffer");
         /// Whether Macros checks macros.dev for a newer release at launch.
         auto_update: bool("auto-update");
         /// Width (px) of the line dividing split windows.

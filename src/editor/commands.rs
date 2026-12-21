@@ -970,10 +970,37 @@ impl Editor {
     ) -> Result<(), EditorCommand> {
         use EditorCommand::*;
         match command {
-            HelixMode => self.helix_enable(cx),
-            HelixDisable => self.helix_disable(cx),
+            HelixMode => {
+                if self.evaluating_user_config
+                    && cx.has_global::<crate::gui_settings::GuiSettingsState>()
+                {
+                    cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
+                        s.user_overrides.editing_mode = true;
+                    });
+                }
+                self.helix_enable(cx);
+            }
+            HelixDisable => {
+                if self.evaluating_user_config
+                    && cx.has_global::<crate::gui_settings::GuiSettingsState>()
+                {
+                    cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
+                        s.user_overrides.editing_mode = true;
+                    });
+                }
+                self.helix_disable(cx);
+            }
             HelixNormalState => self.helix_normal_state(cx),
-            EvilMode => self.evil_enable(cx),
+            EvilMode => {
+                if self.evaluating_user_config
+                    && cx.has_global::<crate::gui_settings::GuiSettingsState>()
+                {
+                    cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
+                        s.user_overrides.editing_mode = true;
+                    });
+                }
+                self.evil_enable(cx);
+            }
             EvilNormalState => self.evil_normal_state(cx),
             EvilInsertState => self.evil_insert_state(cx),
             EvilVisualState => self.evil_visual_state(cx),
@@ -986,7 +1013,16 @@ impl Editor {
             EvilBlockDelete => self.evil_block_delete(cx),
             EvilBlockChange => self.evil_block_change(cx),
             EvilBlockYank => self.evil_block_yank(cx),
-            EvilDisable => self.evil_disable(cx),
+            EvilDisable => {
+                if self.evaluating_user_config
+                    && cx.has_global::<crate::gui_settings::GuiSettingsState>()
+                {
+                    cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
+                        s.user_overrides.editing_mode = true;
+                    });
+                }
+                self.evil_disable(cx);
+            }
             EvilScrollDown => self.scroll_half(1, cx),
             EvilScrollUp => self.scroll_half(-1, cx),
             EvilSearchForward => self.evil_search_forward(cx),
@@ -1451,6 +1487,14 @@ impl Editor {
                 cx.notify();
             }
             SetOption(key, value) => {
+                if self.evaluating_user_config
+                    && cx.has_global::<crate::gui_settings::GuiSettingsState>()
+                {
+                    let overridden = key.clone();
+                    cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
+                        s.user_overrides.options.insert(overridden);
+                    });
+                }
                 // Toggling auto-revert changes which buffer files we watch.
                 let touched_auto_revert = key == "auto-revert";
                 // The mcp-server* options start/stop/restart the MCP server.
@@ -1595,17 +1639,29 @@ impl Editor {
             SpellLearnWord(word) => crate::spell::learn_async(word),
             LoadTheme(name) => match crate::runtime::theme_script(&name) {
                 Some(source) => {
+                    if self.evaluating_user_config
+                        && cx.has_global::<crate::gui_settings::GuiSettingsState>()
+                    {
+                        cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
+                            s.user_overrides.theme = true;
+                        });
+                    }
                     // Clear the theme-owned faces, then apply the theme's set-face
                     // calls, so switching themes never leaves stale faces —
                     // while faces only a module or the config sets are kept.
                     let owned = crate::runtime::theme_face_names();
+                    let theme_name = name.clone();
                     cx.update_global::<Theme, ()>(|theme, _| {
-                        theme.clear_faces(|name| owned.contains(name))
+                        theme.clear_faces(|face| owned.contains(face));
+                        theme.set_active_name(theme_name);
                     });
                     self.run_script(source, cx);
                 }
                 None => self.echo(format!("No theme named {name}"), cx),
             },
+            OpenSettings => {
+                crate::settings_window::open_settings_window_async(cx);
+            }
             ReadString {
                 prompt,
                 initial,
@@ -2074,6 +2130,19 @@ impl Editor {
                     }
                     "control-url" => cfg.control_url = value,
                     "ephemeral" => cfg.ephemeral = value == "true" || value == "1",
+                    "resize-policy" => {
+                        cfg.resize_policy = crate::mux::TerminalResizePolicy::parse(&value);
+                        if let Some(host) = &self.mux_host {
+                            host.sync.lock().unwrap().resize_policy = cfg.resize_policy;
+                        }
+                    }
+                    "exclude-patterns" => {
+                        cfg.exclude_patterns = parse_allowlist_csv(&value);
+                        if let Some(host) = &self.mux_host {
+                            host.sync.lock().unwrap().exclude_patterns =
+                                cfg.exclude_patterns.clone();
+                        }
+                    }
                     _ => {
                         self.echo(format!("mux: unknown config key '{key}'"), cx);
                         return Ok(());

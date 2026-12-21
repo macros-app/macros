@@ -61,4 +61,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
     }
+    // `(open-settings)` — open (or focus) the native Settings GUI window.
+    register_nullary(reg, queue, "open-settings", EditorCommand::OpenSettings);
 }

@@ -805,6 +805,8 @@ pub enum EditorCommand {
     /// which the core.scm `load-theme` wrapper calls for `(load-theme 'macros-light)`
     /// or `(load-theme "macros-light")` (a symbol or string).
     LoadTheme(String),
+    /// Open (or focus) the native Settings OS window (`M-x settings` / `Cmd-,`).
+    OpenSettings,
     // Special (read-only, program-generated) buffers — the magit pattern.
     /// Render `text` into a read-only buffer `name` with major mode `mode` and
     /// per-line faces `(line, face)`, switching to it (creating it if needed,

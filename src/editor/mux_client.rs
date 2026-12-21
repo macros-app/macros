@@ -1957,37 +1957,70 @@ impl Editor {
         cx.notify();
     }
 
-    /// Resolve effective mux config by merging `config.json` with any non-default
-    /// `Settings` (`init.scm`) and CLI (`--mux-name`, `--mux-ephemeral`) overrides.
+    /// Resolve effective mux config by merging `config.json` with any explicit
+    /// `init.scm` (`Settings`) and CLI (`--mux-name`, `--mux-ephemeral`) overrides.
     pub(crate) fn effective_mux_config(&self, cx: &Context<Self>) -> SavedMuxConfig {
         let mut cfg = load_config(&mux_state_dir());
         let settings = cx.global::<crate::settings::Settings>();
         let defaults = crate::settings::Settings::default();
+        let has_override = |key: &str| {
+            cx.try_global::<crate::gui_settings::GuiSettingsState>()
+                .is_some_and(|s| s.is_option_overridden(key))
+        };
 
-        if settings.mux_transport() != defaults.mux_transport() {
+        if has_override("mux-transport") || settings.mux_transport() != defaults.mux_transport() {
             cfg.transport = TransportMode::parse(settings.mux_transport());
         }
-        if !settings.mux_hostname().trim().is_empty() {
+        if (has_override("mux-hostname") || !settings.mux_hostname().trim().is_empty())
+            && !settings.mux_hostname().trim().is_empty()
+        {
             cfg.hostname = settings.mux_hostname().trim().to_string();
         }
         if let Some(cli_name) = crate::launch::mux_name_override() {
             cfg.hostname = cli_name;
         }
-        if settings.mux_auth_policy() != defaults.mux_auth_policy() {
+        if has_override("mux-auth-policy")
+            || settings.mux_auth_policy() != defaults.mux_auth_policy()
+        {
             cfg.auth_policy = AuthPolicyKind::parse(settings.mux_auth_policy());
         }
-        if settings.mux_local_https_port() != defaults.mux_local_https_port()
+        if (has_override("mux-local-https-port")
+            || settings.mux_local_https_port() != defaults.mux_local_https_port())
             && settings.mux_local_https_port() > 0
         {
             cfg.local_https_port = settings.mux_local_https_port() as u16;
         }
-        if settings.mux_control_url() != defaults.mux_control_url()
+        if (has_override("mux-control-url")
+            || settings.mux_control_url() != defaults.mux_control_url())
             && !settings.mux_control_url().trim().is_empty()
         {
             cfg.control_url = settings.mux_control_url().trim().to_string();
         }
+        if has_override("mux-ephemeral") {
+            cfg.ephemeral = settings.mux_ephemeral();
+        }
         if settings.mux_ephemeral() || crate::launch::mux_ephemeral_override() {
             cfg.ephemeral = true;
+        }
+        if has_override("mux-terminal-resize-policy")
+            || settings.mux_terminal_resize_policy() != defaults.mux_terminal_resize_policy()
+        {
+            cfg.resize_policy =
+                crate::mux::TerminalResizePolicy::parse(settings.mux_terminal_resize_policy());
+        }
+        if has_override("mux-exclude-patterns")
+            || !settings.mux_exclude_patterns().trim().is_empty()
+        {
+            let extra: Vec<String> = settings
+                .mux_exclude_patterns()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !extra.is_empty() {
+                cfg.exclude_patterns = extra;
+            }
         }
         cfg
     }
@@ -1998,6 +2031,14 @@ impl Editor {
     }
 
     fn publish_mux_ui_snapshot_with_config(&self, eff_cfg: Option<SavedMuxConfig>) {
+        let snap = self.build_mux_ui_snapshot(eff_cfg);
+        self.script.set_mux_ui_snapshot(snap);
+    }
+
+    pub(crate) fn build_mux_ui_snapshot(
+        &self,
+        eff_cfg: Option<SavedMuxConfig>,
+    ) -> crate::script::MuxUiSnapshot {
         let mut snap = crate::script::MuxUiSnapshot::default();
         let state_dir = mux_state_dir();
         let cfg = eff_cfg.unwrap_or_else(|| load_config(&state_dir));
@@ -2200,7 +2241,7 @@ impl Editor {
                 .then(a.remote_name.cmp(&b.remote_name))
         });
 
-        self.script.set_mux_ui_snapshot(snap);
+        snap
     }
 
     /// Ask `*mux*` in Scheme to redraw itself if it's currently open.

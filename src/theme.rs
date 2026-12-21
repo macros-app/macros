@@ -26,6 +26,8 @@ pub fn rgba(hex: u32) -> Hsla {
 #[derive(Default)]
 pub struct Theme {
     faces: HashMap<String, Face>,
+    /// Name of the most recently loaded bundled theme (e.g. `"macros-dark"`).
+    active_name: Option<String>,
 }
 
 /// One face's attributes. Every attribute is independent: a face may have
@@ -65,6 +67,16 @@ pub enum Underline {
 impl Global for Theme {}
 
 impl Theme {
+    /// Record the active theme name when `load-theme` runs.
+    pub fn set_active_name(&mut self, name: impl Into<String>) {
+        self.active_name = Some(name.into());
+    }
+
+    /// The most recently loaded theme's name, if any.
+    pub fn active_name(&self) -> Option<&str> {
+        self.active_name.as_deref()
+    }
+
     /// Drop every face whose name `owned` says belongs to a theme, keeping the
     /// rest (faces a module or the user's config set, e.g. `diff-added`).
     pub fn clear_faces(&mut self, owned: impl Fn(&str) -> bool) {
