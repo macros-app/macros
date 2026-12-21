@@ -4,13 +4,14 @@
 ;; Each menu is named by its title (the trigger's label) and holds rows of
 ;; (label . command); clicking a row runs its command. Menus appear left to
 ;; right in the order they were first defined, rows in insertion order. The
-;; built-in "Projects" switcher (perspectives.scm) is one of these menus.
+;; built-in "Buffers" switcher (buffer-menu.scm) is one of these menus.
 ;;
 ;;   (titlebar-menu-add "Dashboards" "Postgres"   'psql-dashboard)
 ;;   (titlebar-menu-add "Dashboards" "Kubernetes" 'k8s-dashboard)
 ;;   (titlebar-menu-add "Tools" "Scratch" (lambda () (switch-to-buffer "*scratch*")))
 ;;
-;;   (titlebar-menu-hide "Projects")   ; turn off the projects switcher
+;;   (titlebar-menu-hide "Buffers")    ; turn off the buffer list switcher
+;;   (titlebar-menu-show "Projects")   ; opt back into the projects switcher
 ;;
 ;; A command is a function name (symbol or string) or a no-argument procedure.
 ;; Prefer a name for anything a package defines: it's looked up when the row is
@@ -18,7 +19,7 @@
 ;; resolved when the lambda is written, so it may only call functions that
 ;; already exist.
 ;;
-;; Generated menus (like Projects) replace their rows wholesale with
+;; Generated menus (like Buffers) replace their rows wholesale with
 ;; `titlebar-menu-set!`, pairing labels with "" commands and an 'on-select
 ;; function that receives the picked label (see `titlebar-menu-configure!`).
 ;;
@@ -26,11 +27,12 @@
 ;; calls the clicked row's command by name (`set-titlebar-menu`).
 
 ;; alist: title -> settings alist with keys
-;;   rows      list of (label . command-name)
-;;   active    the checkmarked label, also shown on the trigger ("" for none)
-;;   section   the heading over the rows ("" = the title)
-;;   on-select function name called with the label of a row whose command is ""
-;;   hidden    #t keeps the menu out of the title bar
+;;   rows          list of (label . command-name)
+;;   active        the checkmarked label, also shown on the trigger ("" for none)
+;;   section       the heading over the rows ("" = the title)
+;;   on-select     function name called with the label of a row whose command is ""
+;;   on-visibility optional procedure called with #t/#f on show/hide
+;;   hidden        #t keeps the menu out of the title bar
 (define *titlebar-menus* '())
 
 (define (titlebar-menu-get title key default)
@@ -111,5 +113,10 @@
 
 ;; Hide / show the menu `title` without touching its rows. A hidden menu stays
 ;; hidden however its owner refreshes it.
-(define (titlebar-menu-hide title) (titlebar-menu-update! title (list 'hidden #t)))
-(define (titlebar-menu-show title) (titlebar-menu-update! title (list 'hidden #f)))
+(define (titlebar-menu-set-hidden! title hidden)
+  (titlebar-menu-update! title (list 'hidden hidden))
+  (let ((cb (titlebar-menu-get title 'on-visibility #f)))
+    (when cb (cb (not hidden)))))
+
+(define (titlebar-menu-hide title) (titlebar-menu-set-hidden! title #t))
+(define (titlebar-menu-show title) (titlebar-menu-set-hidden! title #f))

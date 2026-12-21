@@ -455,6 +455,19 @@ impl Editor {
                 let on = cx.global::<crate::settings::Settings>().buffer_header();
                 self.toggle_setting("buffer-header", on, "Buffer header", cx);
             }
+            ToggleBufferDropdown => {
+                // Treat the dropdown as currently visible only when both the
+                // `buffer-dropdown` option is on and the menu wasn't hidden via
+                // `(titlebar-menu-hide "Buffers")`.
+                let visible = cx.global::<crate::settings::Settings>().buffer_dropdown()
+                    && !self.titlebar_dropdown_is_empty(titlebar_menu::BUFFER_DROPDOWN_KEY);
+                self.toggle_setting("buffer-dropdown", visible, "Buffer dropdown", cx);
+                if visible {
+                    self.titlebar_dropdown_close_key(titlebar_menu::BUFFER_DROPDOWN_KEY);
+                } else if self.titlebar_dropdown_is_empty(titlebar_menu::BUFFER_DROPDOWN_KEY) {
+                    self.script.dispatch_action("buffer-menu-show", None);
+                }
+            }
             ToggleModeLinePosition => {
                 let in_header = cx.global::<crate::settings::Settings>().buffer_header();
                 cx.update_global::<crate::settings::Settings, _>(|s, _| {
@@ -1441,11 +1454,22 @@ impl Editor {
                 let touched_mcp = key.starts_with("mcp-server");
                 // `server` starts/stops the edit server (src/server.rs).
                 let touched_server = key == "server";
+                // `buffer-dropdown` toggles visibility of the built-in Buffers menu.
+                let touched_buffer_dropdown = key == "buffer-dropdown";
                 cx.update_global::<crate::settings::Settings, _>(|settings, _| {
                     settings.set(key, value);
                 });
                 self.script
                     .set_options(cx.global::<crate::settings::Settings>().snapshot());
+                if touched_buffer_dropdown {
+                    if cx.global::<crate::settings::Settings>().buffer_dropdown() {
+                        if self.titlebar_dropdown_is_empty(titlebar_menu::BUFFER_DROPDOWN_KEY) {
+                            self.script.dispatch_action("buffer-menu-show", None);
+                        }
+                    } else {
+                        self.titlebar_dropdown_close_key(titlebar_menu::BUFFER_DROPDOWN_KEY);
+                    }
+                }
                 if touched_auto_revert {
                     self.reconcile_watches(cx);
                 }

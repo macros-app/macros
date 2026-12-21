@@ -280,7 +280,11 @@ impl Render for Workspace {
         );
         let helm = self.editor.read(cx).helm_view(helm_lines);
         let minibuffer = self.editor.read(cx).minibuffer_view();
-        let titlebar_dropdowns = self.editor.read(cx).titlebar_dropdown_views();
+        let show_buffer_dropdown = cx.global::<crate::settings::Settings>().buffer_dropdown();
+        let titlebar_dropdowns = self
+            .editor
+            .read(cx)
+            .titlebar_dropdown_views(show_buffer_dropdown);
 
         // The bottom region is, in priority order: a transient popup, the Helm
         // selection panel, the minibuffer, or the status / mode line (absent

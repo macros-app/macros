@@ -361,6 +361,8 @@ pub enum EditorCommand {
     ToggleModeLine,
     /// Toggle the per-buffer title header bar (`buffer-header` option).
     ToggleBufferHeader,
+    /// Toggle the built-in "Buffers" title-bar dropdown (`buffer-dropdown` option).
+    ToggleBufferDropdown,
     /// Swap between per-buffer header mode lines (`buffer-header` on, bottom
     /// `mode-line` off) and the classic bottom mode line (`mode-line` on,
     /// `buffer-header` off).

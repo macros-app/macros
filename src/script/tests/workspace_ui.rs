@@ -448,6 +448,18 @@ mod display_modes {
                 .as_slice(),
             [EditorCommand::ToggleBufferHeader]
         ));
+        assert_eq!(
+            v(r#"(if (member "buffer-dropdown-mode" (command-list)) "y" "n")"#),
+            "\"y\""
+        );
+        assert!(matches!(
+            engine
+                .eval("(buffer-dropdown-mode)")
+                .unwrap()
+                .commands
+                .as_slice(),
+            [EditorCommand::ToggleBufferDropdown]
+        ));
         assert!(matches!(
             engine
                 .eval("(toggle-mode-line-position)")
@@ -700,8 +712,9 @@ mod perspectives_lib {
         );
     }
 
-    /// Syncing pushes the full label list, the current root's label, and the
-    /// `perspective-select` callback to the title bar.
+    /// The "Projects" title-bar dropdown is hidden by default (replaced by the
+    /// buffer list dropdown) and publishes the full label list once shown via
+    /// `(titlebar-menu-show "Projects")`.
     #[test]
     fn perspective_sync_pushes_titlebar_dropdown() {
         let (engine, _rx) = engine();
@@ -714,8 +727,24 @@ mod perspectives_lib {
         engine
             .eval(r#"(set! *perspective-current* "/w/other")"#)
             .unwrap();
+        // Hidden by default: publishes no rows.
         match engine
             .eval("(perspective-sync-titlebar)")
+            .unwrap()
+            .commands
+            .as_slice()
+        {
+            [EditorCommand::SetTitlebarMenu(m)] => {
+                assert_eq!(m.title, "Projects");
+                assert!(m.items.is_empty());
+                assert_eq!(m.active, "other");
+                assert_eq!(m.callback, "perspective-select");
+            }
+            other => panic!("expected SetTitlebarMenu, got {other:?}"),
+        }
+        // Opting in shows the full perspective list.
+        match engine
+            .eval(r#"(titlebar-menu-show "Projects")"#)
             .unwrap()
             .commands
             .as_slice()
@@ -1418,6 +1447,132 @@ mod titlebar_menu_lib {
             }
             other => panic!("expected one SetTitlebarMenu, got {other:?}"),
         }
+    }
+}
+
+mod buffer_menu_lib {
+    use super::*;
+
+    fn engine() -> ScriptEngine {
+        let (engine, _rx) = ScriptEngine::new();
+        load_with_deps(&engine, "buffer-menu");
+        engine
+    }
+
+    #[test]
+    fn sync_publishes_open_buffers_with_active_marked() {
+        let engine = engine();
+        engine.set_buffer_names(vec![
+            "main.rs".into(),
+            "Cargo.toml".into(),
+            "*scratch*".into(),
+        ]);
+        engine.set_snapshot(EditorSnapshot {
+            name: "main.rs".into(),
+            ..Default::default()
+        });
+        match engine
+            .eval("(buffer-menu-sync)")
+            .unwrap()
+            .commands
+            .as_slice()
+        {
+            [EditorCommand::SetTitlebarMenu(m)] => {
+                assert_eq!(m.title, "Buffers");
+                assert_eq!(m.items, ["main.rs", "Cargo.toml", "*scratch*"]);
+                assert_eq!(m.commands, ["", "", ""]);
+                assert_eq!(m.active, "main.rs");
+                assert_eq!(m.section, "Open Buffers");
+                assert_eq!(m.callback, "buffer-menu-select");
+            }
+            other => panic!("expected SetTitlebarMenu, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_dispatches_switch_to_buffer() {
+        let engine = engine();
+        let commands = engine.call_action("buffer-menu-select", Some("Cargo.toml"));
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [EditorCommand::SwitchToBufferNamed(name)] if name == "Cargo.toml"
+            ),
+            "expected SwitchToBufferNamed, got {commands:?}"
+        );
+    }
+
+    #[test]
+    fn hide_and_show_survive_refresh_and_sync_option() {
+        let engine = engine();
+        engine.set_buffer_names(vec!["a.rs".into(), "b.rs".into()]);
+        engine.eval("(buffer-menu-sync)").unwrap();
+
+        let hide_cmds = engine
+            .eval(r#"(titlebar-menu-hide "Buffers")"#)
+            .unwrap()
+            .commands;
+        assert!(hide_cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetTitlebarMenu(m) if m.title == "Buffers" && m.items.is_empty()
+        )));
+        assert!(hide_cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetOption(k, crate::settings::OptionValue::Bool(false))
+                if k == "buffer-dropdown"
+        )));
+
+        // Refreshing the buffer list keeps the menu hidden.
+        engine.set_buffer_names(vec!["c.rs".into(), "a.rs".into()]);
+        match engine
+            .eval("(buffer-menu-sync)")
+            .unwrap()
+            .commands
+            .as_slice()
+        {
+            [EditorCommand::SetTitlebarMenu(m)] => assert!(m.items.is_empty()),
+            other => panic!("expected empty SetTitlebarMenu, got {other:?}"),
+        }
+
+        // Showing restores the latest buffer list and flips the option back on.
+        let show_cmds = engine
+            .eval(r#"(titlebar-menu-show "Buffers")"#)
+            .unwrap()
+            .commands;
+        assert!(show_cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetTitlebarMenu(m)
+                if m.title == "Buffers" && m.items == ["c.rs", "a.rs"]
+        )));
+        assert!(show_cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetOption(k, crate::settings::OptionValue::Bool(true))
+                if k == "buffer-dropdown"
+        )));
+    }
+
+    #[test]
+    fn hooks_buffer_list_update_and_after_init() {
+        let (engine, _rx) = ScriptEngine::new();
+        load_with_deps(&engine, "titlebar-menu");
+        let out = engine
+            .eval(include_str!("../../../scheme/buffer-menu.scm"))
+            .unwrap();
+        let hooks: Vec<String> = out
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                EditorCommand::AddHook(hook, fn_name) if fn_name == "buffer-menu-sync" => {
+                    Some(hook.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            hooks.contains(&"buffer-list-update-hook".to_string()),
+            "{hooks:?}"
+        );
+        assert!(hooks.contains(&"after-init-hook".to_string()), "{hooks:?}");
     }
 }
 

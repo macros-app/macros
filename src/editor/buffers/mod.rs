@@ -129,8 +129,10 @@ impl Editor {
     }
 
     /// Publish the buffer list to Scheme (for `(buffer-names)`), plus the
-    /// name → absolute path map for file-visiting buffers (`buffer-file-name-of`).
-    pub(super) fn sync_buffers(&self) {
+    /// name → absolute path map for file-visiting buffers (`buffer-file-name-of`),
+    /// and notify `buffer-list-update-hook` listeners (e.g. the title-bar
+    /// buffer dropdown).
+    pub(super) fn sync_buffers(&mut self) {
         self.script.set_buffer_names(self.buffer_names());
         let abs = |p: &Path| -> String {
             if p.is_absolute() || crate::remote::is_remote(p) {
@@ -149,6 +151,7 @@ impl Editor {
             .filter_map(|d| Some((d.name.clone(), abs(d.path.as_deref()?))))
             .collect();
         self.script.set_buffer_paths(paths);
+        self.run_hook("buffer-list-update-hook");
     }
 
     pub fn buffer_name(&self) -> &str {

@@ -66,6 +66,7 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "scroll-bar"    #t)
 (set-option "buffer-header" #t)     ; show each buffer's mode-line header + split/close buttons
 (set-option "mode-line"     #f)     ; classic bottom mode line (toggle live with M-x toggle-mode-line-position)
+(set-option "buffer-dropdown" #t)   ; show the "Buffers" dropdown in the title bar (toggle with M-x buffer-dropdown-mode)
 (set-option "split-action"  "same") ; what header split buttons open: "same", "new", "scratch", "term", or any command
 (set-option "divider-width" 1)      ; minimum width (px) of the draggable gap between split cards
 
