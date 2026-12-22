@@ -18,6 +18,7 @@ mod element;
 mod filelock;
 mod formula;
 mod git;
+mod glass;
 mod grammar;
 mod grid;
 mod grid_fn;
@@ -89,49 +90,52 @@ use workspace::Workspace;
 /// first window runs the launch-time update check (`run_update_check`).
 fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<Workspace> {
     let bounds = Bounds::centered(None, size(px(900.0), px(640.0)), cx);
+    let initial_glass = cx
+        .try_global::<settings::Settings>()
+        .map(|s| s.liquid_glass())
+        .unwrap_or(true);
+    let mut window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The window/title-bar name.
+        // `appears_transparent` hides the system-drawn title bar so
+        // we can paint our own strip in the theme's color (see
+        // `Workspace::render`). The window stays a titled window, so
+        // the top strip is still OS-draggable and the macOS traffic
+        // lights still render in their default position.
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("Macros".into()),
+            appears_transparent: true,
+            // Vertically center the 12px macOS traffic lights inside
+            // the 40px custom title bar (`(40 - 12) / 2 = 14`).
+            traffic_light_position: Some(gpui::point(px(14.), px(14.))),
+        }),
+        // Linux ignores `appears_transparent`; the equivalent is asking
+        // to draw our own decorations. `Workspace::render` then paints
+        // the title bar, caption buttons, and resize border, and falls
+        // back to a bare strip when the compositor insists on drawing
+        // its own (e.g. X11 with no compositing manager).
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        // Matches `StartupWMClass` and the `.desktop` file name, so the
+        // dock shows our icon and groups the window with its launcher
+        // (Wayland `app_id` / X11 `WM_CLASS`). No-op on macOS/Windows.
+        app_id: Some("macros".into()),
+        // Open hidden so the runtime + user config (which set the
+        // theme via `load-theme`) run before the window is ever
+        // presented. Otherwise the first frame paints with the dark
+        // bootstrap palette and then visibly "blinks" to the user's
+        // theme. We reveal the window with `activate_window()` once
+        // theming is applied — the same trick Zed uses to avoid a
+        // flash-of-unstyled-window.
+        show: false,
+        ..Default::default()
+    };
+    glass::configure_window_options(&mut window_options, initial_glass);
     let window = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // The window/title-bar name.
-                // `appears_transparent` hides the system-drawn title bar so
-                // we can paint our own strip in the theme's color (see
-                // `Workspace::render`). The window stays a titled window, so
-                // the top strip is still OS-draggable and the macOS traffic
-                // lights still render in their default position.
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Macros".into()),
-                    appears_transparent: true,
-                    // Vertically center the 12px macOS traffic lights inside
-                    // the 40px custom title bar (`(40 - 12) / 2 = 14`).
-                    traffic_light_position: Some(gpui::point(px(14.), px(14.))),
-                }),
-                // Linux ignores `appears_transparent`; the equivalent is asking
-                // to draw our own decorations. `Workspace::render` then paints
-                // the title bar, caption buttons, and resize border, and falls
-                // back to a bare strip when the compositor insists on drawing
-                // its own (e.g. X11 with no compositing manager).
-                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                window_decorations: Some(gpui::WindowDecorations::Client),
-                // Matches `StartupWMClass` and the `.desktop` file name, so the
-                // dock shows our icon and groups the window with its launcher
-                // (Wayland `app_id` / X11 `WM_CLASS`). No-op on macOS/Windows.
-                app_id: Some("macros".into()),
-                // Open hidden so the runtime + user config (which set the
-                // theme via `load-theme`) run before the window is ever
-                // presented. Otherwise the first frame paints with the dark
-                // bootstrap palette and then visibly "blinks" to the user's
-                // theme. We reveal the window with `activate_window()` once
-                // theming is applied — the same trick Zed uses to avoid a
-                // flash-of-unstyled-window.
-                show: false,
-                ..Default::default()
-            },
-            |_, cx| {
-                let editor = cx.new(editor::Editor::new);
-                cx.new(|cx| Workspace::new(editor, cx))
-            },
-        )
+        .open_window(window_options, |_, cx| {
+            let editor = cx.new(editor::Editor::new);
+            cx.new(|cx| Workspace::new(editor, cx))
+        })
         .unwrap();
 
     // The window is opened hidden (`show: false`); it's revealed only once

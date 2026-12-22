@@ -66,18 +66,34 @@ impl Workspace {
                 transient.title
             )))
         });
-        div()
-            .w_full()
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let dark = crate::glass::is_dark(panel_bg);
+        let mut box_el = div()
             .flex()
             .flex_col()
-            .bg(panel_bg)
             .text_color(foreground)
             .text_size(px(13.))
             .px_2()
             .py_1()
             .children(header)
-            .child(columns_row)
-            .into_any_element()
+            .child(columns_row);
+        if glass {
+            box_el = box_el
+                .mx(px(6.))
+                .mb(px(6.))
+                .rounded(px(12.))
+                .rounded_smoothing_ios()
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(panel_bg, true))
+                .border_1()
+                .border_color(crate::glass::floating_border(dark, dim.opacity(0.35), true))
+                .shadow(crate::glass::floating_shadows(dark))
+                .px_3()
+                .py_2();
+        } else {
+            box_el = box_el.w_full().bg(panel_bg);
+        }
+        box_el.into_any_element()
     }
 
     /// How many rows (candidates and source headers) fit in the Helm panel for
@@ -121,6 +137,13 @@ impl Workspace {
         // panel a raised look. Set both faces to the panel bg for a flat one.
         let bevel_light = theme.color("helm-bevel-light", panel_bg);
         let bevel_shadow = theme.color("helm-bevel-shadow", panel_bg);
+        let glass = settings.liquid_glass();
+        let dark = crate::glass::is_dark(panel_bg);
+        let inner_bg = if glass {
+            gpui::transparent_black()
+        } else {
+            panel_bg
+        };
         // Optional preview pane (right half) for the current selection.
         let preview_pane = helm.preview.map(|text| {
             div()
@@ -129,7 +152,7 @@ impl Workspace {
                 .py_1()
                 .text_size(px(13.))
                 .text_color(dim)
-                .bg(panel_bg)
+                .bg(inner_bg)
                 .child(SharedString::from(text))
         });
 
@@ -138,7 +161,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(panel_bg)
+            .bg(inner_bg)
             .text_color(foreground)
             .text_size(px(13.))
             // Prompt + live filter pattern.
@@ -237,31 +260,50 @@ impl Workspace {
             };
             content = content.child(line.h(px(HELM_ROW_HEIGHT)).flex_none());
         }
-        // Beveled frame: light top/left edges, dark bottom/right edges, each a
-        // configurable-width colored strip. The panel takes `helm-height` of
-        // the window; the editor (flex) fills the rest.
-        div()
-            .w_full()
-            .h(relative(helm_height))
-            .flex()
-            .flex_col()
-            // Fill the whole box so empty space below the rows is panel bg.
-            .bg(panel_bg)
-            .child(div().w_full().h(px(helm_bevel_top)).bg(bevel_light))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .child(div().w(px(helm_bevel_left)).bg(bevel_light))
-                    .child(content)
-                    .children(preview_pane)
-                    .child(div().w(px(helm_bevel_right)).bg(bevel_shadow))
-                    // The content row fills the panel; its bg shows under rows.
-                    .bg(panel_bg),
-            )
-            .child(div().w_full().h(px(helm_bevel_bottom)).bg(bevel_shadow))
-            .into_any_element()
+        // Beveled frame: in Liquid Glass mode render as a floating frosted
+        // glass card; otherwise keep the classic beveled edge strips.
+        if glass {
+            div()
+                .h(relative(helm_height))
+                .mx(px(6.))
+                .mb(px(6.))
+                .rounded(px(12.))
+                .rounded_smoothing_ios()
+                .overflow_hidden()
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(panel_bg, true))
+                .border_1()
+                .border_color(crate::glass::floating_border(dark, bevel_light, true))
+                .shadow(crate::glass::floating_shadows(dark))
+                .flex()
+                .flex_row()
+                .child(content)
+                .children(preview_pane)
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h(relative(helm_height))
+                .flex()
+                .flex_col()
+                // Fill the whole box so empty space below the rows is panel bg.
+                .bg(panel_bg)
+                .child(div().w_full().h(px(helm_bevel_top)).bg(bevel_light))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .child(div().w(px(helm_bevel_left)).bg(bevel_light))
+                        .child(content)
+                        .children(preview_pane)
+                        .child(div().w(px(helm_bevel_right)).bg(bevel_shadow))
+                        // The content row fills the panel; its bg shows under rows.
+                        .bg(panel_bg),
+                )
+                .child(div().w_full().h(px(helm_bevel_bottom)).bg(bevel_shadow))
+                .into_any_element()
+        }
     }
 
     /// The minibuffer: a fixed-height input row (prompt + split input + caret),
@@ -278,7 +320,12 @@ impl Workspace {
         let prompt_color = colors.prompt_color;
         let cursor_color = colors.cursor_color;
         let dim = colors.dim;
-        let chrome_bg = colors.mode_line_bg;
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let chrome_bg = if glass {
+            gpui::transparent_black()
+        } else {
+            colors.mode_line_bg
+        };
         // The input line (prompt + split input + caret) stays one fixed row;
         // any trailing message wraps onto its own echo row below it so long
         // text (e.g. completion hints) is readable instead of clipped.
@@ -330,7 +377,14 @@ impl Workspace {
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let show_mode_line = cx.global::<crate::settings::Settings>().mode_line();
+        let settings = cx.global::<crate::settings::Settings>();
+        let show_mode_line = settings.mode_line();
+        let glass = settings.liquid_glass();
+        let chrome_bg = if glass {
+            gpui::transparent_black()
+        } else {
+            colors.mode_line_bg
+        };
         let theme = cx.global::<Theme>();
         let foreground = theme.foreground();
         let editor = self.editor.read(cx);
@@ -343,7 +397,7 @@ impl Workspace {
             } else {
                 SharedString::from(evil_mode?)
             };
-            return Some(echo_row(echo_text, foreground, colors.mode_line_bg).into_any_element());
+            return Some(echo_row(echo_text, foreground, chrome_bg).into_any_element());
         }
 
         // The mode-line content is defined in Scheme (`scheme/modeline.scm`) as an
@@ -365,7 +419,7 @@ impl Workspace {
             .items_center()
             .whitespace_nowrap()
             .overflow_hidden()
-            .bg(colors.mode_line_bg)
+            .bg(chrome_bg)
             .text_color(colors.mode_line_fg)
             .text_size(px(13.));
         for (text, face) in segments {
@@ -393,7 +447,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(mode_line)
-            .child(echo_row(echo_text, foreground, colors.mode_line_bg));
+            .child(echo_row(echo_text, foreground, chrome_bg));
         Some(col.into_any_element())
     }
 }

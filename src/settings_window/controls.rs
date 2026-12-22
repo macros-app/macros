@@ -29,13 +29,14 @@ pub(super) struct Palette {
     pub warning: Hsla,
     pub danger: Hsla,
     pub dark: bool,
+    pub glass: bool,
 }
 
 impl Palette {
-    pub fn from_theme(theme: &Theme) -> Self {
-        let bg = theme.background();
+    pub fn from_theme(theme: &Theme, glass: bool) -> Self {
+        let base_bg = theme.background();
         let fg = theme.foreground();
-        let dark = bg.lightness < 0.5;
+        let dark = base_bg.lightness < 0.5;
         let dim = theme.color("dim", fg.opacity(0.6));
         let accent = theme.color(
             "minibuffer-prompt",
@@ -51,33 +52,35 @@ impl Palette {
             c
         };
 
-        let sidebar_bg = if dark {
-            shift(bg, -0.025)
+        let raw_sidebar_bg = if dark {
+            shift(base_bg, -0.025)
         } else {
-            shift(bg, -0.03)
+            shift(base_bg, -0.03)
         };
+        let bg = crate::glass::buffer_card_bg(base_bg, glass);
+        let sidebar_bg = crate::glass::sidebar_bg(raw_sidebar_bg, glass);
         let card_bg = if dark {
-            shift(bg, 0.03)
+            shift(base_bg, 0.035)
         } else {
-            shift(bg, -0.015)
+            shift(base_bg, -0.015)
         };
         let control_bg = if dark {
-            shift(bg, 0.06)
+            shift(base_bg, 0.065)
         } else {
-            shift(bg, 0.03)
+            shift(base_bg, 0.03)
         };
         let hover_bg = if dark {
-            gpui::white().opacity(0.07)
+            gpui::white().opacity(0.08)
         } else {
             gpui::black().opacity(0.05)
         };
         let active_bg = if dark {
-            gpui::white().opacity(0.11)
+            gpui::white().opacity(0.12)
         } else {
             gpui::black().opacity(0.08)
         };
         let border = if dark {
-            gpui::white().opacity(0.11)
+            gpui::white().opacity(if glass { 0.14 } else { 0.11 })
         } else {
             gpui::black().opacity(0.12)
         };
@@ -96,14 +99,15 @@ impl Palette {
             active_bg,
             border,
             fg,
-            fg_muted: fg.opacity(0.74),
-            fg_dim: dim.opacity(0.75),
+            fg_muted: fg.opacity(0.76),
+            fg_dim: dim.opacity(0.78),
             accent,
             accent_fg,
             success,
             warning,
             danger,
             dark,
+            glass,
         }
     }
 }
@@ -124,12 +128,19 @@ pub(super) fn section_card(
     );
 
     let mut body = div()
-        .rounded(px(7.))
-        .bg(p.card_bg)
+        .rounded(px(if p.glass { 9. } else { 7. }))
         .border_1()
         .border_color(p.border)
         .flex()
         .flex_col();
+    if p.glass {
+        body = body
+            .rounded_smoothing_ios()
+            .bg(crate::glass::card_fill(p.card_bg, true))
+            .shadow(crate::glass::card_shadows(p.dark));
+    } else {
+        body = body.bg(p.card_bg);
+    }
 
     let count = rows.len();
     for (i, row) in rows.into_iter().enumerate() {
@@ -447,13 +458,6 @@ pub(super) fn dropdown(
             .take(60)
             .collect();
 
-        let shadow = gpui::BoxShadow::new(
-            px(0.),
-            px(6.),
-            gpui::black().opacity(if p.dark { 0.45 } else { 0.16 }),
-        )
-        .blur_radius(px(16.));
-
         let mut panel = div()
             .occlude()
             .absolute()
@@ -461,11 +465,9 @@ pub(super) fn dropdown(
             .top(px(28.))
             .w(px(width.max(190.)))
             .max_h(px(240.))
-            .rounded(px(7.))
-            .bg(p.card_bg)
+            .rounded(px(if p.glass { 10. } else { 7. }))
             .border_1()
-            .border_color(p.border)
-            .shadow(vec![shadow])
+            .border_color(crate::glass::floating_border(p.dark, p.border, p.glass))
             .p(px(4.))
             .flex()
             .flex_col()
@@ -475,6 +477,21 @@ pub(super) fn dropdown(
                     cx.stop_propagation();
                 }),
             );
+        if p.glass {
+            panel = panel
+                .rounded_smoothing_ios()
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(p.card_bg, true))
+                .shadow(crate::glass::floating_shadows(p.dark));
+        } else {
+            let shadow = gpui::BoxShadow::new(
+                px(0.),
+                px(6.),
+                gpui::black().opacity(if p.dark { 0.45 } else { 0.16 }),
+            )
+            .blur_radius(px(16.));
+            panel = panel.bg(p.card_bg).shadow(vec![shadow]);
+        }
 
         if searchable {
             let filter_state = this
@@ -710,8 +727,13 @@ pub(super) fn action_button(
         .id(id.into())
         .h(px(24.))
         .px(px(9.))
-        .rounded(px(5.))
-        .bg(bg)
+        .rounded(px(if p.glass { 6. } else { 5. }))
+        .when(p.glass, |d| {
+            d.rounded_smoothing_ios()
+                .bg(crate::glass::pill_fill(bg, p.dark))
+                .shadow(crate::glass::pill_shadows(p.dark))
+        })
+        .when(!p.glass, |d| d.bg(bg))
         .border_1()
         .border_color(border)
         .hover(move |s| s.bg(hover_bg))

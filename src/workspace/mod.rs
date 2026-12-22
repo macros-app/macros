@@ -85,6 +85,9 @@ pub struct Workspace {
     /// rather than the press, since handing the pointer to the compositor
     /// swallows the release — and with it, double-click-to-maximize.
     title_drag_pending: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Last `liquid-glass` setting applied to this window's OS backdrop, so
+    /// toggling it in Settings updates `set_background_appearance` live.
+    last_glass: Option<bool>,
 }
 
 impl Workspace {
@@ -98,6 +101,7 @@ impl Workspace {
             update_status: None,
             open_app_menu: None,
             title_drag_pending: Default::default(),
+            last_glass: None,
         }
     }
 
@@ -281,7 +285,13 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let font = cx.global::<crate::settings::Settings>().font();
+        let settings = cx.global::<crate::settings::Settings>();
+        let font = settings.font();
+        let glass = settings.liquid_glass();
+        if self.last_glass != Some(glass) {
+            crate::glass::apply_window_background(window, glass);
+            self.last_glass = Some(glass);
+        }
         let theme = cx.global::<Theme>();
         let background = theme.background();
         let colors = Colors {
@@ -344,6 +354,7 @@ impl Render for Workspace {
         // title bar the strip carries only the pills and is dropped when empty.
         let theme = cx.global::<Theme>();
         let title_bar_bg = theme.title_bar_bg();
+        let frame_fill = crate::glass::frame_fill(title_bar_bg, glass);
         let title_bar_fg = theme.title_bar_fg();
         let update_pill = self.render_update_pill(cx);
         let caption = if cfg!(target_os = "windows") {
@@ -402,7 +413,11 @@ impl Render for Workspace {
             .h(TITLE_BAR_HEIGHT)
             .flex_none()
             .relative()
-            .bg(title_bar_bg)
+            .bg(if glass {
+                gpui::transparent_black()
+            } else {
+                title_bar_bg
+            })
             .text_color(title_bar_fg)
             .text_size(px(13.))
             .child(drag_layer);
@@ -482,7 +497,7 @@ impl Render for Workspace {
             .flex_col()
             .size_full()
             .relative()
-            .bg(title_bar_bg)
+            .bg(frame_fill)
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
                 if this.open_app_menu.is_some() && ev.keystroke.key == "escape" {
                     this.close_app_menu(cx);

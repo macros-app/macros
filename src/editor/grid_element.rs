@@ -249,6 +249,7 @@ impl Element for GridElement {
             rows: settings.completion_max_rows(),
             detail: settings.completion_show_detail(),
             kind: settings.completion_show_kind(),
+            glass: settings.liquid_glass(),
         };
         let editor = self.editor.read(cx);
         let g = editor.pane_grid(self.pane)?;
@@ -398,20 +399,8 @@ impl Element for GridElement {
         );
         if let Some(popup) = p.popup.take() {
             // Over everything, unclipped by the cells area.
-            for quad in popup.quads {
-                window.paint_quad(quad);
-            }
-            for (line, origin) in popup.labels {
-                line.paint(
-                    origin,
-                    popup.hit.row_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .ok();
-            }
+            let rh = popup.hit.row_height;
+            popup.paint(rh, window, cx);
         }
         for (hitbox, style) in &p.hitboxes {
             window.set_cursor_style(*style, hitbox);
@@ -428,6 +417,7 @@ struct PopupSettings {
     rows: usize,
     detail: bool,
     kind: bool,
+    glass: bool,
 }
 
 impl GridElement {
@@ -1203,6 +1193,7 @@ impl<'a> Frame<'a> {
                 popup.rows,
                 popup.detail,
                 popup.kind,
+                popup.glass,
                 &self.regular,
                 px((self.base_size).max(3.0)),
                 px(row_h),

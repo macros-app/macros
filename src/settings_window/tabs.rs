@@ -285,6 +285,7 @@ impl SettingsWindow {
 
     pub(super) fn render_appearance_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<Settings>();
+        let liquid_glass = settings.liquid_glass();
         let font_family = settings.font_family().to_string();
         let font_size = settings.font_size();
         let line_height = settings.line_height();
@@ -563,13 +564,28 @@ impl SettingsWindow {
             ),
         ];
 
+        let liquid_glass_row = self.bool_row(
+            p,
+            "liquid-glass",
+            "Liquid Glass",
+            "Translucent window chrome, frosted backdrop blur on floating overlays, and specular glass rims",
+            liquid_glass,
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
             .child(section_card(
                 p,
                 "THEME & FONT",
-                vec![theme_row, font_family_row, font_size_row, line_height_row],
+                vec![
+                    theme_row,
+                    liquid_glass_row,
+                    font_family_row,
+                    font_size_row,
+                    line_height_row,
+                ],
             ))
             .child(section_card(p, "CURSOR", cursor_rows))
             .child(section_card(p, "WINDOW CHROME & GUTTERS", chrome_rows))

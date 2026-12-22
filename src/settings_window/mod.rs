@@ -145,38 +145,41 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, size(px(820.0), px(620.0)), cx);
-    let Ok(handle) = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Settings".into()),
-                appears_transparent: true,
-                // Vertically center the 12px macOS traffic lights inside the
-                // 40px custom title bar (`(40 - 12) / 2 = 14`), matching the
-                // main Workspace window.
-                traffic_light_position: Some(gpui::point(px(14.), px(14.))),
-            }),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            app_id: Some("macros".into()),
-            focus: true,
-            show: true,
-            ..Default::default()
-        },
-        |window, cx| {
-            cx.new(|cx| {
-                let mut view = SettingsWindow::new(window, cx);
-                if let Some(tab) = initial_tab {
-                    view.active_tab = tab;
-                    if tab == SettingsTab::Languages {
-                        view.trigger_lsp_path_scan(cx);
-                    } else if tab == SettingsTab::Secrets {
-                        view.refresh_gpg_status(cx);
-                    }
+    let initial_glass = cx
+        .try_global::<Settings>()
+        .map(|s| s.liquid_glass())
+        .unwrap_or(true);
+    let mut window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("Settings".into()),
+            appears_transparent: true,
+            // Vertically center the 12px macOS traffic lights inside the
+            // 40px custom title bar (`(40 - 12) / 2 = 14`), matching the
+            // main Workspace window.
+            traffic_light_position: Some(gpui::point(px(14.), px(14.))),
+        }),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        app_id: Some("macros".into()),
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+    crate::glass::configure_window_options(&mut window_options, initial_glass);
+    let Ok(handle) = cx.open_window(window_options, |window, cx| {
+        cx.new(|cx| {
+            let mut view = SettingsWindow::new(window, cx);
+            if let Some(tab) = initial_tab {
+                view.active_tab = tab;
+                if tab == SettingsTab::Languages {
+                    view.trigger_lsp_path_scan(cx);
+                } else if tab == SettingsTab::Secrets {
+                    view.refresh_gpg_status(cx);
                 }
-                view
-            })
-        },
-    ) else {
+            }
+            view
+        })
+    }) else {
         return;
     };
 
@@ -940,6 +943,7 @@ pub struct SettingsWindow {
     pub(super) revealed_secret: Option<(String, String, String)>,
     pub(super) scroll_handle: ScrollHandle,
     pub(super) status_note: Option<StatusNote>,
+    last_glass: Option<bool>,
     _editor_subs: Vec<Subscription>,
 }
 
@@ -972,6 +976,7 @@ impl SettingsWindow {
             revealed_secret: None,
             scroll_handle: ScrollHandle::new(),
             status_note: None,
+            last_glass: None,
             _editor_subs: Vec::new(),
         };
         this.sync_from_disk_and_editors(cx);
@@ -1447,11 +1452,17 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = cx.global::<Settings>();
+        let ui_font = settings.font();
+        let glass = settings.liquid_glass();
+        if self.last_glass != Some(glass) {
+            crate::glass::apply_window_background(window, glass);
+            self.last_glass = Some(glass);
+        }
         let theme = cx.global::<Theme>();
-        let title_bar_bg = theme.title_bar_bg();
+        let title_bar_bg = crate::glass::frame_bg(theme.title_bar_bg(), glass);
         let title_bar_fg = theme.title_bar_fg();
-        let p = Palette::from_theme(theme);
-        let ui_font = cx.global::<Settings>().font();
+        let p = Palette::from_theme(theme, glass);
 
         let custom_title_bar = cfg!(any(target_os = "macos", target_os = "windows"));
         let title_bar = if custom_title_bar {
@@ -1544,20 +1555,30 @@ impl Render for SettingsWindow {
 
         for &tab in SettingsTab::ALL {
             let active = self.active_tab == tab;
-            let item = div()
+            let mut item = div()
                 .id(("settings-tab", tab as usize))
                 .px(px(9.))
                 .py(px(5.5))
-                .rounded(px(5.))
+                .rounded(px(if glass { 7. } else { 5. }))
                 .text_size(px(12.))
                 .cursor(gpui::CursorStyle::PointingHand)
                 .when(active, |d| {
-                    d.bg(p.active_bg)
-                        .text_color(p.fg)
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                    let mut d = d.text_color(p.fg).font_weight(gpui::FontWeight::MEDIUM);
+                    if glass {
+                        d = d
+                            .bg(crate::glass::pill_fill(p.control_bg, p.dark))
+                            .border_1()
+                            .border_color(crate::glass::floating_border(p.dark, p.border, true))
+                            .shadow(crate::glass::pill_shadows(p.dark));
+                    } else {
+                        d = d.bg(p.active_bg);
+                    }
+                    d
                 })
                 .when(!active, |d| {
-                    d.text_color(p.fg_muted)
+                    d.border_1()
+                        .border_color(gpui::transparent_black())
+                        .text_color(p.fg_muted)
                         .hover(|s| s.bg(p.hover_bg).text_color(p.fg))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1582,6 +1603,9 @@ impl Render for SettingsWindow {
                     cx.notify();
                 }))
                 .child(tab.label());
+            if glass {
+                item = item.rounded_smoothing_ios();
+            }
             nav_items = nav_items.child(item);
         }
 
@@ -1729,8 +1753,13 @@ impl Render for SettingsWindow {
                             .mb(px(10.))
                             .px(px(10.))
                             .py(px(6.))
-                            .rounded(px(5.))
-                            .bg(p.card_bg)
+                            .rounded(px(if glass { 8. } else { 5. }))
+                            .when(glass, |el| {
+                                el.rounded_smoothing_ios()
+                                    .bg(crate::glass::card_fill(p.card_bg, true))
+                                    .shadow(crate::glass::card_shadows(p.dark))
+                            })
+                            .when(!glass, |el| el.bg(p.card_bg))
                             .border_1()
                             .border_color(p.accent.opacity(0.5))
                             .text_size(px(11.5))

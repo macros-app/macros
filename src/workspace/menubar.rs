@@ -140,21 +140,35 @@ impl Workspace {
         let mut hover_bg = colors.dim;
         hover_bg.alpha = 0.16;
 
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let dark = crate::glass::is_dark(colors.mode_line_bg);
         let mut panel = div()
             .flex()
             .flex_col()
             .py_1()
             .min_w(px(210.))
             .whitespace_nowrap()
-            .bg(colors.mode_line_bg)
-            .border_1()
-            .border_color(hairline)
-            .rounded_lg()
-            .shadow_md()
             .overflow_hidden()
             .text_size(px(12.))
             .text_color(fg)
             .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation());
+        if glass {
+            panel = panel
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
+                .border_1()
+                .border_color(crate::glass::floating_border(dark, hairline, true))
+                .rounded(px(11.))
+                .rounded_smoothing_ios()
+                .shadow(crate::glass::floating_shadows(dark));
+        } else {
+            panel = panel
+                .bg(colors.mode_line_bg)
+                .border_1()
+                .border_color(hairline)
+                .rounded_lg()
+                .shadow_md();
+        }
 
         for (item_idx, item) in menu.items.iter().enumerate() {
             match item {

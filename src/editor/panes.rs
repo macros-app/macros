@@ -1070,6 +1070,8 @@ impl Editor {
         };
         let settings = cx.global::<crate::settings::Settings>();
         let show_header = settings.buffer_header();
+        let glass = settings.liquid_glass();
+        let card_bg = crate::glass::buffer_card_bg(background, glass);
         let split_gap = px(6.).max(px(settings.divider_width()));
         let pane_count = self.layout.leaves().len();
         match layout {
@@ -1164,7 +1166,7 @@ impl Editor {
                 if pane_count > 1 && !selected {
                     body = body.opacity(0.68);
                 }
-                let inner = div()
+                let mut inner = div()
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -1172,27 +1174,40 @@ impl Editor {
                     .relative()
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(bevel_inner)
-                    .bg(background)
+                    .border_color(if glass && dark {
+                        gpui::white().opacity(if selected { 0.16 } else { 0.09 })
+                    } else {
+                        bevel_inner
+                    })
+                    .bg(card_bg)
                     .overflow_hidden()
                     .child(top_highlight)
                     .child(body);
-                div()
+                if glass {
+                    inner = inner.rounded_smoothing_ios();
+                }
+                let mut outer = div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .rounded(px(11.))
                     .border_1()
                     .border_color(bevel_outer)
-                    .shadow(vec![gpui::BoxShadow {
+                    .child(inner);
+                if glass {
+                    outer = outer
+                        .rounded_smoothing_ios()
+                        .shadow(crate::glass::card_shadows(dark));
+                } else {
+                    outer = outer.shadow(vec![gpui::BoxShadow {
                         color: gpui::black().opacity(buffer_shadow_alpha).into(),
                         blur_radius: px(4.),
                         spread_radius: px(0.),
                         offset: gpui::point(px(0.), px(1.)),
                         inset: false,
-                    }])
-                    .child(inner)
-                    .into_any_element()
+                    }]);
+                }
+                outer.into_any_element()
             }
             WindowLayout::Split {
                 axis, ratio, a, b, ..

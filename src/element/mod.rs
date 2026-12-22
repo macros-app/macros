@@ -1108,6 +1108,7 @@ impl Element for EditorElement {
                     popup_max_rows,
                     popup_show_detail,
                     popup_show_kind,
+                    settings.liquid_glass(),
                     &editor_font,
                     font_size,
                     line_height,
@@ -1335,13 +1336,7 @@ impl Element for EditorElement {
                     window.paint_quad(cursor);
                 }
                 if let Some(popup) = prepaint.popup.take() {
-                    for quad in popup.quads {
-                        window.paint_quad(quad);
-                    }
-                    for (line, origin) in popup.labels {
-                        line.paint(origin, line_height, TextAlign::Left, None, window, cx)
-                            .ok();
-                    }
+                    popup.paint(line_height, window, cx);
                 }
                 // Secondary cursors (multiple-cursors), drawn whenever focused.
                 if focus_handle.is_focused(window) {

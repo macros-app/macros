@@ -1,6 +1,8 @@
 //! The completion popup [`EditorElement`] (and the grid view) draw below the
 //! cursor: candidate rows plus the doc side-panel.
 
+use gpui::ColorExt;
+
 use super::*;
 
 /// Inner padding of the completion popup (and its doc side-panel).
@@ -10,12 +12,32 @@ const DOC_WRAP_COLS: usize = 64;
 /// Maximum rows shown in the completion doc side-panel.
 const DOC_MAX_ROWS: usize = 16;
 
-/// A laid-out completion popup: background/border/selection quads plus the
-/// shaped candidate lines and where to paint each.
+/// A laid-out completion popup: optional frosted-glass backdrop regions,
+/// background/border/selection quads, plus the shaped candidate lines and where
+/// to paint each.
 pub(crate) struct PopupLayout {
+    pub(crate) backdrops: Vec<(Bounds<Pixels>, gpui::Corners<Pixels>)>,
     pub(crate) quads: Vec<PaintQuad>,
     pub(crate) labels: Vec<(ShapedLine, Point<Pixels>)>,
     pub(crate) hit: crate::editor::PopupHit,
+}
+
+impl PopupLayout {
+    /// Paint backdrop blurs, background/border/selection quads, and candidate
+    /// labels in order.
+    pub(crate) fn paint(self, line_height: Pixels, window: &mut Window, cx: &mut App) {
+        let blur = [gpui::Filter::Blur(crate::glass::POPUP_BLUR)];
+        for (bounds, corners) in self.backdrops {
+            window.paint_backdrop_filter(bounds, corners, crate::glass::SQUIRCLE, &blur);
+        }
+        for quad in self.quads {
+            window.paint_quad(quad);
+        }
+        for (line, origin) in self.labels {
+            line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .ok();
+        }
+    }
 }
 
 /// Lay out the completion popup below `anchor` (the cursor cell's top-left):
@@ -28,6 +50,7 @@ pub(crate) fn build_popup(
     max_rows: usize,
     show_detail: bool,
     show_kind: bool,
+    glass: bool,
     font: &Font,
     font_size: Pixels,
     line_height: Pixels,
@@ -128,18 +151,51 @@ pub(crate) fn build_popup(
         left = editor_bounds.left();
     }
 
+    let mut backdrops = Vec::new();
     let mut quads = Vec::new();
-    push_bordered_box(&mut quads, left, top, width, height, border, bg);
+    push_bordered_box(
+        &mut backdrops,
+        &mut quads,
+        left,
+        top,
+        width,
+        height,
+        border,
+        bg,
+        glass,
+    );
     // Selected-row highlight.
     let selected_row = view.selected - start;
     let sy = top + line_height * selected_row as f32;
-    quads.push(
-        PaintQuad::new(Bounds::from_corners(
-            point(left, sy),
-            point(left + width, sy + line_height),
-        ))
-        .background(selected_bg),
-    );
+    let mut sel_quad = PaintQuad::new(Bounds::from_corners(
+        point(
+            if glass { left + px(3.) } else { left },
+            if glass { sy + px(1.) } else { sy },
+        ),
+        point(
+            if glass {
+                left + width - px(3.)
+            } else {
+                left + width
+            },
+            if glass {
+                sy + line_height - px(1.)
+            } else {
+                sy + line_height
+            },
+        ),
+    ))
+    .background(if glass {
+        selected_bg.opacity(0.82)
+    } else {
+        selected_bg
+    });
+    if glass {
+        sel_quad = sel_quad
+            .corner_radii(gpui::Corners::all(px(5.)))
+            .corner_smoothing(crate::glass::SQUIRCLE);
+    }
+    quads.push(sel_quad);
 
     let hit = crate::editor::PopupHit {
         bounds: Bounds::from_corners(point(left, top), point(left + width, top + height)),
@@ -216,7 +272,15 @@ pub(crate) fn build_popup(
                 (left, top + height + gap)
             };
             push_bordered_box(
-                &mut quads, dleft, dtop, doc_width, doc_height, border, doc_bg,
+                &mut backdrops,
+                &mut quads,
+                dleft,
+                dtop,
+                doc_width,
+                doc_height,
+                border,
+                doc_bg,
+                glass,
             );
             for (i, line) in shaped_doc.into_iter().enumerate() {
                 labels.push((line, point(dleft + padding, dtop + line_height * i as f32)));
@@ -224,11 +288,19 @@ pub(crate) fn build_popup(
         }
     }
 
-    PopupLayout { quads, labels, hit }
+    PopupLayout {
+        backdrops,
+        quads,
+        labels,
+        hit,
+    }
 }
 
-/// Push a 1px border quad and its inset background quad.
+/// Push a 1px border quad and its inset background quad (plus a rounded
+/// backdrop blur region and specular rim when `glass` is enabled).
+#[allow(clippy::too_many_arguments)]
 fn push_bordered_box(
+    backdrops: &mut Vec<(Bounds<Pixels>, gpui::Corners<Pixels>)>,
     quads: &mut Vec<PaintQuad>,
     left: Pixels,
     top: Pixels,
@@ -236,19 +308,35 @@ fn push_bordered_box(
     height: Pixels,
     border: Hsla,
     bg: Hsla,
+    glass: bool,
 ) {
-    quads.push(
-        PaintQuad::new(Bounds::from_corners(
-            point(left - px(1.), top - px(1.)),
-            point(left + width + px(1.), top + height + px(1.)),
-        ))
-        .background(border),
-    );
-    quads.push(
-        PaintQuad::new(Bounds::from_corners(
-            point(left, top),
-            point(left + width, top + height),
-        ))
-        .background(bg),
-    );
+    if glass {
+        let dark = crate::glass::is_dark(bg);
+        let bounds = Bounds::from_corners(point(left, top), point(left + width, top + height));
+        let radii = gpui::Corners::all(px(8.));
+        backdrops.push((bounds, radii));
+        quads.push(
+            PaintQuad::new(bounds)
+                .background(crate::glass::floating_fill(bg, true))
+                .border_widths(gpui::Edges::all(px(1.)))
+                .border_color(crate::glass::floating_border(dark, border, true))
+                .corner_radii(radii)
+                .corner_smoothing(crate::glass::SQUIRCLE),
+        );
+    } else {
+        quads.push(
+            PaintQuad::new(Bounds::from_corners(
+                point(left - px(1.), top - px(1.)),
+                point(left + width + px(1.), top + height + px(1.)),
+            ))
+            .background(border),
+        );
+        quads.push(
+            PaintQuad::new(Bounds::from_corners(
+                point(left, top),
+                point(left + width, top + height),
+            ))
+            .background(bg),
+        );
+    }
 }

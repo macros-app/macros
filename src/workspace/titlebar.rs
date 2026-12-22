@@ -265,17 +265,31 @@ impl Workspace {
             // Laid out inside the trigger's narrow slot: without nowrap, text
             // measures as wrapped (tall) but paints on one line, leaving gaps.
             .whitespace_nowrap()
-            .bg(colors.mode_line_bg)
-            .border_1()
-            .border_color(hairline)
-            .rounded_lg()
-            .shadow_md()
             .overflow_hidden()
             .text_size(px(12.))
             .text_color(foreground)
-            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
-            .child(search_row)
-            .child(section_label);
+            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation());
+
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let dark = crate::glass::is_dark(colors.mode_line_bg);
+        if glass {
+            panel = panel
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
+                .border_1()
+                .border_color(crate::glass::floating_border(dark, hairline, true))
+                .rounded(px(12.))
+                .rounded_smoothing_ios()
+                .shadow(crate::glass::floating_shadows(dark));
+        } else {
+            panel = panel
+                .bg(colors.mode_line_bg)
+                .border_1()
+                .border_color(hairline)
+                .rounded_lg()
+                .shadow_md();
+        }
+        panel = panel.child(search_row).child(section_label);
 
         let scrollable = dropdown.items.len() > dropdown.max_visible;
         if dropdown.items.is_empty() {

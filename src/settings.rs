@@ -230,6 +230,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("mode-line", false),
     flag("buffer-header", true),
     flag("buffer-dropdown", true),
+    flag("liquid-glass", true),
     flag("diagnostics-gutter", true),
     flag("magit-gutter", true),
     float("magit-gutter-width", 2.0, Some(1.0), Some(8.0)),
@@ -623,6 +624,9 @@ impl Settings {
         buffer_header: bool("buffer-header");
         /// Show the built-in "Buffers" dropdown in the title bar. On by default.
         buffer_dropdown: bool("buffer-dropdown");
+        /// Cross-platform Liquid Glass styling: translucent window chrome,
+        /// GPU backdrop-blurred floating overlays, and specular rim highlights.
+        liquid_glass: bool("liquid-glass");
         /// Per-major-mode soft-wrap toggle (`word-wrap[:<mode>]`).
         word_wrap_for: bool_per_mode("word-wrap");
         /// Show colored LSP diagnostic dots in the line-number gutter.
