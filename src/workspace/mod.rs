@@ -69,6 +69,7 @@ struct Colors {
 /// The top-level frame: an editor filling the window above a status line. This
 /// is the root view GPUI renders, analogous to an Emacs frame containing one
 /// window and the mode line.
+mod menubar;
 mod panels;
 mod titlebar;
 
@@ -77,6 +78,8 @@ pub struct Workspace {
     /// Set by the launch-time update check; rendered as a pill on the right of
     /// the title bar that the user clicks to download, then restart.
     update_status: Option<UpdateStatus>,
+    /// Open top-level menu index for the Windows/Linux in-window menu bar.
+    open_app_menu: Option<usize>,
     /// Linux client decorations: the left button went down on the title bar
     /// and hasn't moved yet. The window move starts on the first drag motion
     /// rather than the press, since handing the pointer to the compositor
@@ -93,6 +96,7 @@ impl Workspace {
         Self {
             editor,
             update_status: None,
+            open_app_menu: None,
             title_drag_pending: Default::default(),
         }
     }
@@ -402,16 +406,25 @@ impl Render for Workspace {
             .text_color(title_bar_fg)
             .text_size(px(13.))
             .child(drag_layer);
-        let title_bar_has_content = update_pill.is_some() || !titlebar_dropdowns.is_empty();
+        let app_menus = if Self::shows_in_window_menubar() {
+            cx.get_menus().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let has_in_window_menubar = !app_menus.is_empty();
+        let title_bar_has_content =
+            update_pill.is_some() || !titlebar_dropdowns.is_empty() || has_in_window_menubar;
         if let Some(pill) = update_pill {
             title_bar = title_bar.child(pill);
         }
         if let Some((_, buttons)) = caption {
             title_bar = title_bar.child(buttons);
         }
-        // The dropdown pills float just past the traffic lights (same layering
-        // as the update pill); an open menu hangs beneath its own pill.
-        if !titlebar_dropdowns.is_empty() {
+        // Left title-bar strip: on Windows and Linux, the in-window menu bar
+        // sits leftmost (from `cx.get_menus()`), followed by a hairline divider
+        // and the title-bar dropdown pills (`Buffers`, etc.). On macOS only the
+        // dropdown pills appear here, just past the traffic lights.
+        if has_in_window_menubar || !titlebar_dropdowns.is_empty() {
             let mut row = div()
                 .occlude()
                 .absolute()
@@ -422,6 +435,18 @@ impl Render for Workspace {
                 .flex_row()
                 .items_center()
                 .gap(px(4.));
+            if has_in_window_menubar {
+                row = row.child(self.render_app_menubar(&app_menus, colors, cx));
+                if !titlebar_dropdowns.is_empty() {
+                    row = row.child(
+                        div()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .mx(px(4.))
+                            .bg(colors.dim.opacity(0.35)),
+                    );
+                }
+            }
             for (index, dropdown) in titlebar_dropdowns.iter().enumerate() {
                 let mut slot = div()
                     .relative()
@@ -458,6 +483,12 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .bg(title_bar_bg)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
+                if this.open_app_menu.is_some() && ev.keystroke.key == "escape" {
+                    this.close_app_menu(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .when(!system_title_bar || title_bar_has_content, |root| {
                 root.child(title_bar)
             })
@@ -465,9 +496,11 @@ impl Render for Workspace {
             .when_some(bottom, |root, bottom| {
                 root.child(div().w_full().font(font).child(bottom))
             });
-        // Behind an unfolded title-bar menu (itself deferred above
-        // everything), a backdrop folds it on a stray click.
-        if titlebar_dropdowns.iter().any(|d| d.open) {
+        // Behind an unfolded title-bar menu or in-window app menu (itself
+        // deferred above everything), a backdrop folds it on a stray click.
+        if self.open_app_menu.is_some() {
+            root = root.child(self.render_app_menubar_backdrop(cx));
+        } else if titlebar_dropdowns.iter().any(|d| d.open) {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));
         }
         match client_tiling {

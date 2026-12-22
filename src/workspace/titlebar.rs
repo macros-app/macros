@@ -107,6 +107,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
+                    this.open_app_menu = None;
                     this.editor
                         .update(cx, |editor, cx| editor.titlebar_dropdown_toggle(&key, cx));
                     cx.stop_propagation();

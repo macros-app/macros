@@ -174,6 +174,40 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Run an on-demand update check (`Macros → Check for Updates…`), bypassing
+    /// the once-a-day launch gate and reporting the outcome in the echo area.
+    pub fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
+        self.log_message("Checking for updates…", cx);
+        cx.spawn(async move |workspace, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async { crate::update::check() })
+                .await;
+            let _ = workspace.update(cx, |ws, cx| match found {
+                Ok(Some(available)) => {
+                    ws.log_message(
+                        format!(
+                            "Macros {} is available — click the update pill in the title bar to install.",
+                            available.version
+                        ),
+                        cx,
+                    );
+                    ws.show_update_available(available, cx);
+                }
+                Ok(None) => {
+                    ws.log_message(
+                        format!("Macros is up to date (v{}).", crate::update::current_version()),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    ws.log_message(format!("Update check failed: {err}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Advance the pill to a new phase and repaint.
     pub(super) fn set_update_phase(&mut self, phase: UpdatePhase, cx: &mut Context<Self>) {
         if let Some(status) = self.update_status.as_mut() {

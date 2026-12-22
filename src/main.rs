@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod a1;
+mod about_window;
 mod analyze;
 mod anvil;
 mod assets;
@@ -28,6 +29,7 @@ mod jsonrpc;
 mod launch;
 mod lsp;
 mod mcp;
+mod menus;
 mod mode;
 mod mux;
 mod net;
@@ -60,8 +62,7 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowHandle, WindowOptions, actions,
-    prelude::*, px, size,
+    App, Bounds, MenuItem, WindowBounds, WindowHandle, WindowOptions, prelude::*, px, size,
 };
 
 /// Bundled editor font (SIL OFL — see assets/fonts/Lilex-OFL.txt).
@@ -78,33 +79,6 @@ const LILEX_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lilex-Regular.ttf")
 const MACROS_PLOT_REGULAR: &[u8] = include_bytes!("../assets/fonts/MacrosPlot-Regular.ttf");
 
 use workspace::Workspace;
-
-// App-level actions, driven by the native menu bar / dock menu (and their
-// `cmd-n` / `cmd-,` / `cmd-q` key equivalents). Distinct from the editor's
-// `actions!` (OS-special keys) — these are handled globally, not per-editor.
-actions!(macros, [NewWindow, OpenSettings, Quit]);
-
-/// The native application menu bar. macOS always renders the *first* menu as
-/// the bold "application" menu (its title is replaced by the bundle name), so
-/// its items are the app-level ones; the "File" menu carries `New Window`.
-fn app_menus() -> Vec<Menu> {
-    vec![
-        Menu {
-            name: "Macros".into(),
-            items: vec![
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::separator(),
-                MenuItem::action("Quit Macros", Quit),
-            ],
-            disabled: false,
-        },
-        Menu {
-            name: "File".into(),
-            items: vec![MenuItem::action("New Window", NewWindow)],
-            disabled: false,
-        },
-    ]
-}
 
 /// Open a fresh editor window and drive it through the same hidden-until-themed
 /// reveal dance as the first one. Each window owns an independent Steel engine
@@ -492,43 +466,14 @@ fn start_app(
     // same commands. The `Ctrl-`/`Alt-`/prefix keymap lives in Scheme
     // (FUNDAMENTAL_KEYMAP) and is dispatched inside the editor.
     cx.bind_keys(editor::key_bindings());
-    cx.bind_keys([
-        // App-level shortcuts (no context → dispatched regardless of
-        // focus). These also become the key equivalents the menu bar
-        // displays next to `New Window` / `Settings…` / `Quit Macros`.
-        KeyBinding::new("cmd-n", NewWindow, None),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
+    menus::bind_app_keys(cx);
 
-    // Native menu bar + dock (macOS; no-ops elsewhere). Both `New Window`
-    // entries dispatch the same `NewWindow` action.
-    cx.set_menus(app_menus());
-    cx.set_dock_menu(vec![MenuItem::action("New Window", NewWindow)]);
-
-    cx.on_action::<NewWindow>(|_, cx| {
-        open_workspace_window(cx, false);
-    });
-    cx.on_action::<OpenSettings>(|_, cx| {
-        settings_window::open_settings_window_async(cx);
-    });
-    cx.on_action::<Quit>(|_, cx| {
-        // Route through the focused window so unsaved buffers still
-        // prompt, matching the title-bar close button and C-x C-c; the
-        // quit flow then visits every other window with unsaved buffers
-        // before quitting. No active window → start that flow directly.
-        if let Some(window) = cx.active_window().and_then(|w| w.downcast::<Workspace>()) {
-            window
-                .update(cx, |workspace, _window, cx| workspace.confirm_quit(cx))
-                .ok();
-        } else {
-            workspace::begin_app_quit(false, cx);
-            workspace::continue_app_quit(cx);
-        }
-    });
+    // Application menu bar: macOS installs it as the OS top menu bar; Windows
+    // and Linux read the same menus back via `cx.get_menus()` to paint the
+    // in-window title-bar menu bar.
+    cx.set_menus(menus::app_menus());
+    cx.set_dock_menu(vec![MenuItem::action("New Window", menus::NewWindow)]);
+    menus::register_menu_actions(cx, open_workspace_window);
 
     open_workspace_window(cx, true);
 

@@ -2087,6 +2087,65 @@ impl Editor {
         self.echo(message, cx);
     }
 
+    /// Execute an [`EditorCommand`] triggered from a native OS or in-window menu.
+    pub(crate) fn run_menu_command(&mut self, cmd: EditorCommand, cx: &mut Context<Self>) {
+        self.apply_command(cmd, cx);
+        cx.notify();
+    }
+
+    /// Dispatch a named Scheme command triggered from a native OS or in-window menu.
+    pub(crate) fn run_scheme_command(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.publish_point();
+        self.script.dispatch_action(name, None);
+        cx.notify();
+    }
+
+    /// Create and switch to a fresh empty `[No Name]` buffer in the selected pane.
+    pub(crate) fn new_empty_buffer(&mut self, cx: &mut Context<Self>) {
+        let mut n = 1;
+        let name = loop {
+            let candidate = if n == 1 {
+                "[No Name]".to_string()
+            } else {
+                format!("[No Name]<{n}>")
+            };
+            if !self.has_buffer(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.switch_to_doc(make_document(name, None, ""));
+        cx.notify();
+    }
+
+    /// Directory and suggested filename for a native Save As dialog on the
+    /// active buffer.
+    pub(crate) fn active_directory_and_name(&self) -> (PathBuf, Option<String>) {
+        if let Some(path) = self.active.path.as_deref() {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(&self.process_cwd));
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .or_else(|| Some(self.active.name.clone()));
+            (dir, name)
+        } else {
+            let suggested = (!self.active.name.starts_with('*')
+                && !self.active.name.starts_with('['))
+            .then(|| self.active.name.clone());
+            (PathBuf::from(&self.process_cwd), suggested)
+        }
+    }
+
+    /// Write the active buffer to `path` (called after the OS Save As dialog
+    /// already confirmed overwrite).
+    pub(crate) fn write_active_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.write_file(&path.to_string_lossy(), true, cx);
+    }
+
     fn echo(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.status = message.into();
         let line = self.status.to_string();

@@ -85,6 +85,15 @@ pub fn open_settings_window_async(cx: &mut App) {
     .detach();
 }
 
+/// Schedule opening (or focusing) the native Settings OS window directly on
+/// `tab` (e.g. `Window → Buffer Multiplexer…`).
+pub(crate) fn open_settings_window_tab_async(tab: SettingsTab, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.update(move |cx| open_settings_window_tab(tab, cx));
+    })
+    .detach();
+}
+
 /// Tracks the open singleton Settings OS window (if any).
 #[derive(Default)]
 struct SettingsWindowSlot {
@@ -96,11 +105,25 @@ impl Global for SettingsWindowSlot {}
 /// Open the native Settings OS window, or bring it to the front if it is
 /// already open.
 pub fn open_settings_window(cx: &mut App) {
+    open_settings_window_inner(None, cx);
+}
+
+/// Open the native Settings OS window focused on `tab`.
+pub(crate) fn open_settings_window_tab(tab: SettingsTab, cx: &mut App) {
+    open_settings_window_inner(Some(tab), cx);
+}
+
+fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
     if let Some(handle) = cx
         .try_global::<SettingsWindowSlot>()
         .and_then(|slot| slot.handle)
         && handle
             .update(cx, |view, window, cx| {
+                if let Some(tab) = initial_tab {
+                    view.active_tab = tab;
+                    view.open_dropdown = None;
+                    view.active_field = None;
+                }
                 view.sync_from_disk_and_editors(cx);
                 window.activate();
                 cx.notify();
@@ -129,7 +152,15 @@ pub fn open_settings_window(cx: &mut App) {
             show: true,
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)),
+        |window, cx| {
+            cx.new(|cx| {
+                let mut view = SettingsWindow::new(window, cx);
+                if let Some(tab) = initial_tab {
+                    view.active_tab = tab;
+                }
+                view
+            })
+        },
     ) else {
         return;
     };
@@ -428,7 +459,7 @@ pub(crate) fn open_mux_dashboard_in_workspace(cx: &mut App) {
 // --- SettingsWindow view state -----------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SettingsTab {
+pub(crate) enum SettingsTab {
     General,
     Appearance,
     Editing,
