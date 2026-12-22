@@ -218,6 +218,14 @@ pub fn option_to_json(val: &OptionValue) -> Option<serde_json::Value> {
         OptionValue::Int(i) => Some(serde_json::Value::Number((*i).into())),
         OptionValue::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
         OptionValue::Str(s) | OptionValue::Symbol(s) => Some(serde_json::Value::String(s.clone())),
+        // Only the (host, user, port) reference is persisted — never the secret.
+        OptionValue::Secret(r) => Some(serde_json::json!({
+            "$secret": {
+                "host": r.host,
+                "user": r.user,
+                "port": r.port,
+            }
+        })),
         _ => None,
     }
 }
@@ -233,6 +241,25 @@ pub fn json_to_option(val: &serde_json::Value) -> Option<OptionValue> {
             }
         }
         serde_json::Value::String(s) => Some(OptionValue::Str(s.clone())),
+        serde_json::Value::Object(map) => {
+            let inner = map.get("$secret")?.as_object()?;
+            let host = inner.get("host")?.as_str()?.to_string();
+            let user = inner
+                .get("user")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let port = inner
+                .get("port")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(OptionValue::Secret(crate::authinfo::SecretRef {
+                host,
+                user,
+                port,
+            }))
+        }
         _ => None,
     }
 }
@@ -348,6 +375,28 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_ref_round_trips_without_storing_plaintext() {
+        let mut cfg = GuiSettings::default();
+        let secret_ref = crate::authinfo::SecretRef {
+            host: "api.example.com".into(),
+            user: "kyle".into(),
+            port: "443".into(),
+        };
+        cfg.set_option("my-api-key", &OptionValue::Secret(secret_ref.clone()));
+
+        let json_str = serde_json::to_string(&cfg).unwrap();
+        assert!(json_str.contains("\"$secret\""));
+        assert!(json_str.contains("api.example.com"));
+        assert!(!json_str.contains("password"));
+
+        let entries: HashMap<String, OptionValue> = cfg.option_entries().into_iter().collect();
+        assert!(matches!(
+            entries.get("my-api-key"),
+            Some(OptionValue::Secret(r)) if r == &secret_ref
+        ));
     }
 
     #[test]

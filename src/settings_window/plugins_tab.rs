@@ -963,21 +963,80 @@ impl SettingsWindow {
                 cx,
             ),
             PluginOptionKind::Secret => {
-                let label = match raw_val {
-                    Some(OptionValue::Secret(r)) => format!("Secret: {}", r.label()),
-                    _ => "Configure via authinfo.gpg / init.scm".to_string(),
+                let vault_entries = cx
+                    .try_global::<crate::authinfo::SecretsVault>()
+                    .map(crate::authinfo::SecretsVault::entries)
+                    .unwrap_or_default();
+                let current_label = match raw_val {
+                    Some(OptionValue::Secret(r)) => r.label(),
+                    _ => "Not linked".to_string(),
                 };
-                div()
-                    .px(px(7.))
-                    .py(px(3.))
-                    .rounded(px(5.))
-                    .bg(p.control_bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .text_size(px(10.5))
-                    .text_color(p.fg_muted)
-                    .child(label)
-                    .into_any_element()
+                let mut row = div().flex().flex_row().items_center().gap(px(6.));
+                if !vault_entries.is_empty() {
+                    let items: Vec<DropdownItem> = vault_entries
+                        .iter()
+                        .map(|e| DropdownItem {
+                            value: format!("{}\t{}\t{}", e.host, e.user, e.port),
+                            label: e.label(),
+                        })
+                        .collect();
+                    let k = key.clone();
+                    row = row.child(dropdown(
+                        self,
+                        p,
+                        DropdownId::PluginSecret(key.clone()),
+                        current_label,
+                        items,
+                        false,
+                        180.,
+                        move |_, encoded, cx| {
+                            let mut parts = encoded.splitn(3, '\t');
+                            let host = parts.next().unwrap_or("").to_string();
+                            let user = parts.next().unwrap_or("").to_string();
+                            let port = parts.next().unwrap_or("").to_string();
+                            apply_option_all_windows(
+                                &k,
+                                OptionValue::Secret(crate::authinfo::SecretRef {
+                                    host,
+                                    user,
+                                    port,
+                                }),
+                                cx,
+                            );
+                        },
+                        cx,
+                    ));
+                } else {
+                    row = row.child(
+                        div()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(p.control_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .text_size(px(10.5))
+                            .text_color(p.fg_muted)
+                            .child(current_label),
+                    );
+                }
+                let hint_host = key.clone();
+                row = row.child(action_button(
+                    p,
+                    format!("plugin-opt-secret-manage-{key}"),
+                    "Secrets…",
+                    ButtonStyle::Secondary,
+                    move |this, cx| {
+                        this.active_tab = super::SettingsTab::Secrets;
+                        this.fields
+                            .entry(FieldId::SecretHost)
+                            .or_insert_with(|| TextFieldState::new(hint_host.clone()));
+                        this.refresh_gpg_status(cx);
+                        cx.notify();
+                    },
+                    cx,
+                ));
+                row.into_any_element()
             }
         };
 

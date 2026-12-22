@@ -464,6 +464,7 @@ fn start_app(
     cx.set_global(settings::Settings::default());
     cx.set_global(gui_settings::GuiSettingsState::default());
     cx.set_global(plugins::PluginRegistry::default());
+    cx.set_global(authinfo::SecretsVault::default());
 
     // OS-special keys are captured as GPUI actions and delegated to the
     // same commands. The `Ctrl-`/`Alt-`/prefix keymap lives in Scheme

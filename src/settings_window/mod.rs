@@ -32,6 +32,7 @@ mod controls;
 mod languages_tab;
 mod mux_tab;
 mod plugins_tab;
+mod secrets_tab;
 mod tabs;
 
 use controls::Palette;
@@ -129,6 +130,8 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                     view.active_field = None;
                     if tab == SettingsTab::Languages {
                         view.trigger_lsp_path_scan(cx);
+                    } else if tab == SettingsTab::Secrets {
+                        view.refresh_gpg_status(cx);
                     }
                 }
                 view.sync_from_disk_and_editors(cx);
@@ -166,6 +169,8 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                     view.active_tab = tab;
                     if tab == SettingsTab::Languages {
                         view.trigger_lsp_path_scan(cx);
+                    } else if tab == SettingsTab::Secrets {
+                        view.refresh_gpg_status(cx);
                     }
                 }
                 view
@@ -675,6 +680,7 @@ pub(crate) enum SettingsTab {
     Editing,
     Languages,
     Plugins,
+    Secrets,
     Mux,
 }
 
@@ -685,6 +691,7 @@ impl SettingsTab {
         SettingsTab::Editing,
         SettingsTab::Languages,
         SettingsTab::Plugins,
+        SettingsTab::Secrets,
         SettingsTab::Mux,
     ];
 
@@ -695,6 +702,7 @@ impl SettingsTab {
             SettingsTab::Editing => "Editing",
             SettingsTab::Languages => "Languages & LSP",
             SettingsTab::Plugins => "Plugins",
+            SettingsTab::Secrets => "Secrets",
             SettingsTab::Mux => "Server",
         }
     }
@@ -709,6 +717,9 @@ impl SettingsTab {
             }
             SettingsTab::Plugins => {
                 "Install Git or local Steel plugins and configure their options"
+            }
+            SettingsTab::Secrets => {
+                "Encrypted authinfo.gpg credentials store for plugins and packages"
             }
             SettingsTab::Mux => "Remote buffer sharing, Tailscale/HTTPS hosting, and saved hosts",
         }
@@ -729,6 +740,7 @@ pub(super) enum DropdownId {
     MuxAuthPolicy,
     MuxResizePolicy,
     PluginOption(String),
+    PluginSecret(String),
 }
 
 impl DropdownId {
@@ -745,6 +757,7 @@ impl DropdownId {
             Self::MuxAuthPolicy => "mux-auth-policy".into(),
             Self::MuxResizePolicy => "mux-resize-policy".into(),
             Self::PluginOption(k) => format!("plugin-opt-{k}"),
+            Self::PluginSecret(k) => format!("plugin-secret-{k}"),
         }
     }
 }
@@ -758,6 +771,14 @@ pub(super) enum FieldId {
     PluginUrl,
     PluginRef,
     PluginOption(String),
+    SecretsPassphrase,
+    SecretsFilter,
+    SecretHost,
+    SecretUser,
+    SecretPort,
+    SecretPassword,
+    SecretsNewPassphrase,
+    SecretsConfirmPassphrase,
     MuxHostname,
     MuxLocalPort,
     MuxAllowlist,
@@ -776,6 +797,14 @@ impl FieldId {
             Self::PluginUrl => "plugin-url".into(),
             Self::PluginRef => "plugin-ref".into(),
             Self::PluginOption(k) => format!("plugin-opt-{k}"),
+            Self::SecretsPassphrase => "secrets-passphrase".into(),
+            Self::SecretsFilter => "secrets-filter".into(),
+            Self::SecretHost => "secret-host".into(),
+            Self::SecretUser => "secret-user".into(),
+            Self::SecretPort => "secret-port".into(),
+            Self::SecretPassword => "secret-password".into(),
+            Self::SecretsNewPassphrase => "secrets-new-passphrase".into(),
+            Self::SecretsConfirmPassphrase => "secrets-confirm-passphrase".into(),
             Self::MuxHostname => "mux-hostname".into(),
             Self::MuxLocalPort => "mux-local-port".into(),
             Self::MuxAllowlist => "mux-allowlist".into(),
@@ -905,6 +934,10 @@ pub struct SettingsWindow {
     pub(super) expanded_plugin: Option<String>,
     pub(super) pending_plugin_install: Option<PendingPluginInstall>,
     pub(super) plugin_busy: Option<String>,
+    pub(super) secrets_gpg_status: Option<Result<PathBuf, String>>,
+    pub(super) secrets_busy: bool,
+    pub(super) secrets_show_change_pass: bool,
+    pub(super) revealed_secret: Option<(String, String, String)>,
     pub(super) scroll_handle: ScrollHandle,
     pub(super) status_note: Option<StatusNote>,
     _editor_subs: Vec<Subscription>,
@@ -933,6 +966,10 @@ impl SettingsWindow {
             expanded_plugin: None,
             pending_plugin_install: None,
             plugin_busy: None,
+            secrets_gpg_status: None,
+            secrets_busy: false,
+            secrets_show_change_pass: false,
+            revealed_secret: None,
             scroll_handle: ScrollHandle::new(),
             status_note: None,
             _editor_subs: Vec::new(),
@@ -1110,7 +1147,18 @@ impl SettingsWindow {
             .map(|f| f.text.trim().to_string())
             .unwrap_or_default();
         match id {
-            FieldId::FontFilter | FieldId::LspFilter | FieldId::PluginUrl | FieldId::PluginRef => {}
+            FieldId::FontFilter
+            | FieldId::LspFilter
+            | FieldId::PluginUrl
+            | FieldId::PluginRef
+            | FieldId::SecretsPassphrase
+            | FieldId::SecretsFilter
+            | FieldId::SecretHost
+            | FieldId::SecretUser
+            | FieldId::SecretPort
+            | FieldId::SecretPassword
+            | FieldId::SecretsNewPassphrase
+            | FieldId::SecretsConfirmPassphrase => {}
             FieldId::LspCommand => {
                 if let Some(lang) = self.expanded_lsp.clone() {
                     let mut next = self.effective_lsp_config(&lang, None, cx);
@@ -1344,6 +1392,18 @@ impl SettingsWindow {
                     self.submit_mux_attach(cx);
                 } else if field_id == FieldId::PluginUrl || field_id == FieldId::PluginRef {
                     self.stage_git_plugin_from_fields(cx);
+                } else if field_id == FieldId::SecretsPassphrase {
+                    self.submit_secrets_unlock(cx);
+                } else if field_id == FieldId::SecretHost
+                    || field_id == FieldId::SecretUser
+                    || field_id == FieldId::SecretPort
+                    || field_id == FieldId::SecretPassword
+                {
+                    self.submit_secret_save(cx);
+                } else if field_id == FieldId::SecretsNewPassphrase
+                    || field_id == FieldId::SecretsConfirmPassphrase
+                {
+                    self.submit_change_passphrase(cx);
                 } else if field_id == FieldId::FontFilter {
                     // Pick the first filtered font on Enter.
                     let q = self
@@ -1503,12 +1563,17 @@ impl Render for SettingsWindow {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.blur_active_field(cx);
                     this.close_dropdown(cx);
+                    if this.active_tab == SettingsTab::Secrets && tab != SettingsTab::Secrets {
+                        this.clear_sensitive_secret_fields();
+                    }
                     this.active_tab = tab;
                     this.status_note = None;
                     if tab == SettingsTab::Mux {
                         this.load_mux_field_buffers(cx);
                     } else if tab == SettingsTab::Languages {
                         this.trigger_lsp_path_scan(cx);
+                    } else if tab == SettingsTab::Secrets {
+                        this.refresh_gpg_status(cx);
                     } else if tab == SettingsTab::Plugins
                         && let Some(pid) = this.expanded_plugin.clone()
                     {
@@ -1621,6 +1686,7 @@ impl Render for SettingsWindow {
             SettingsTab::Editing => self.render_editing_tab(&p, cx),
             SettingsTab::Languages => self.render_languages_tab(&p, cx),
             SettingsTab::Plugins => self.render_plugins_tab(&p, cx),
+            SettingsTab::Secrets => self.render_secrets_tab(&p, cx),
             SettingsTab::Mux => self.render_mux_tab(&p, cx),
         };
 

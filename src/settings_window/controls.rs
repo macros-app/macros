@@ -575,7 +575,21 @@ pub(super) fn text_input(
 ) -> AnyElement {
     let focused = this.active_field.as_ref() == Some(&id);
     let state = this.fields.get(&id).cloned().unwrap_or_default();
-    render_text_box(p, id, &state, placeholder.into(), focused, width, cx)
+    render_text_box_inner(p, id, &state, placeholder.into(), focused, false, width, cx)
+}
+
+/// Single-line masked password input box (renders bullets instead of plaintext).
+pub(super) fn password_input(
+    this: &SettingsWindow,
+    p: &Palette,
+    id: FieldId,
+    placeholder: impl Into<SharedString>,
+    width: Option<f32>,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let focused = this.active_field.as_ref() == Some(&id);
+    let state = this.fields.get(&id).cloned().unwrap_or_default();
+    render_text_box_inner(p, id, &state, placeholder.into(), focused, true, width, cx)
 }
 
 fn render_text_box(
@@ -587,8 +601,26 @@ fn render_text_box(
     width: Option<f32>,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
+    render_text_box_inner(p, id, state, placeholder, focused, false, width, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_box_inner(
+    p: &Palette,
+    id: FieldId,
+    state: &super::TextFieldState,
+    placeholder: impl Into<SharedString>,
+    focused: bool,
+    masked: bool,
+    width: Option<f32>,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
     let border_col = if focused { p.accent } else { p.border };
-    let chars: Vec<char> = state.text.chars().collect();
+    let chars: Vec<char> = if masked {
+        vec!['•'; state.text.chars().count()]
+    } else {
+        state.text.chars().collect()
+    };
     let caret = || div().flex_none().w(px(1.5)).h(px(12.)).bg(p.accent);
     let field_el_id = SharedString::from(format!("settings-field-{}", id.id_key()));
     let focus_id = id.clone();
@@ -629,7 +661,8 @@ fn render_text_box(
         }
         box_el = box_el.child(div().text_color(p.fg_dim).child(placeholder.into()));
     } else if !focused {
-        box_el = box_el.child(SharedString::from(state.text.clone()));
+        let display: String = chars.iter().collect();
+        box_el = box_el.child(SharedString::from(display));
     } else {
         let split = state.cursor.min(chars.len());
         let left: String = chars[..split].iter().collect();

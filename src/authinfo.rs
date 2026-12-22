@@ -561,6 +561,255 @@ impl SecretRef {
     }
 }
 
+// --- Settings GUI vault helpers ---------------------------------------------
+
+/// Metadata for one saved entry in `authinfo.gpg` (never carries the password).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecretEntrySummary {
+    pub host: String,
+    pub user: String,
+    pub port: String,
+}
+
+impl SecretEntrySummary {
+    pub fn label(&self) -> String {
+        SecretRef {
+            host: self.host.clone(),
+            user: self.user.clone(),
+            port: self.port.clone(),
+        }
+        .label()
+    }
+
+    pub fn key(&self) -> (String, String, String) {
+        (self.host.clone(), self.user.clone(), self.port.clone())
+    }
+}
+
+/// Validate `(host, user, port, password)` before writing a netrc entry.
+pub(crate) fn validate_secret_fields(
+    host: &str,
+    user: &str,
+    port: &str,
+    password: &str,
+) -> Result<(), String> {
+    if host.trim().is_empty() {
+        return Err("Host / machine name is required".to_string());
+    }
+    if host.contains(['\r', '\n']) || user.contains(['\r', '\n']) || port.contains(['\r', '\n']) {
+        return Err("Host, user, and port must be single-line values".to_string());
+    }
+    let trimmed_pw = password.trim_end_matches(['\r', '\n']);
+    if trimmed_pw.is_empty() {
+        return Err("Password / token is required".to_string());
+    }
+    if trimmed_pw.contains(['\r', '\n']) {
+        return Err(AuthError::MultiLineSecret.to_string());
+    }
+    Ok(())
+}
+
+/// Mask a secret value for UI display (fixed minimum bullet width so short
+/// passwords don't leak exact length trivially).
+pub(crate) fn mask_secret_display(len: usize) -> String {
+    "•".repeat(len.clamp(8, 24))
+}
+
+/// Resolve the active `authinfo.gpg` path from editor options (defaulting to
+/// `<config_dir>/authinfo.gpg`, matching `scheme/secrets.scm`).
+pub(crate) fn default_authinfo_path(settings: &crate::settings::Settings) -> PathBuf {
+    if let Some(crate::settings::OptionValue::Str(s)) = settings.get_raw("authinfo-file")
+        && !s.trim().is_empty()
+    {
+        return PathBuf::from(crate::util::expand_tilde(s.trim()));
+    }
+    crate::runtime::config_directory().join("authinfo.gpg")
+}
+
+/// Resolve the configured `gpg-command` option (empty = auto-detect).
+pub(crate) fn default_gpg_command(settings: &crate::settings::Settings) -> String {
+    if let Some(crate::settings::OptionValue::Str(s)) = settings.get_raw("gpg-command") {
+        s.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Check whether `gpg` is executable (intended for background execution).
+pub(crate) fn check_gpg_available(gpg_command: &str) -> Result<PathBuf, String> {
+    let gpg = resolve_gpg(gpg_command);
+    let mut cmd = Command::new(&gpg);
+    crate::process::apply_global(&mut cmd);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .hide_console();
+    match cmd.status() {
+        Ok(st) if st.success() => Ok(gpg),
+        Ok(_) => Err(format!("{} returned an error", gpg.display())),
+        Err(e) => Err(format!("can't run {}: {e}", gpg.display())),
+    }
+}
+
+/// In-memory unlocked `authinfo.gpg` store owned by the Settings GUI session.
+/// Never persisted to `settings.json`; cleared immediately on Lock or Drop.
+pub(crate) struct UnlockedVault {
+    store: Store,
+    gpg_command: String,
+}
+
+impl Drop for UnlockedVault {
+    fn drop(&mut self) {
+        // Best-effort clear of in-memory passphrase & entries when locking.
+        self.store.passphrase.clear();
+        self.store.lines.clear();
+    }
+}
+
+impl UnlockedVault {
+    /// Unlock (or initialize in memory if the file doesn't exist yet) the
+    /// encrypted store at `path`. Runs gpg synchronously; call off-thread from UI.
+    pub fn unlock(path: PathBuf, gpg_command: String, passphrase: String) -> Result<Self, String> {
+        check_passphrase(&passphrase).map_err(|e| e.to_string())?;
+        let gpg = resolve_gpg(&gpg_command);
+        let gnupg_home = primitive_gnupg_home();
+        let lines = if path.exists() {
+            parse(
+                &decrypt(&gpg, &path, &passphrase, gnupg_home.as_deref())
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            store: Store {
+                path,
+                gpg,
+                passphrase,
+                lines,
+                gnupg_home,
+            },
+            gpg_command,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.store.path
+    }
+
+    pub fn gpg_command(&self) -> &str {
+        &self.gpg_command
+    }
+
+    pub fn passphrase(&self) -> &str {
+        &self.store.passphrase
+    }
+
+    /// List every credential entry (without passwords) in file order.
+    pub fn entries(&self) -> Vec<SecretEntrySummary> {
+        self.store
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let host = line.get("machine")?;
+                line.get("password")?;
+                Some(SecretEntrySummary {
+                    host: host.to_string(),
+                    user: line.get("login").unwrap_or("").to_string(),
+                    port: line.get("port").unwrap_or("").to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// Look up the password for an exact `(host, user, port)` entry.
+    pub fn lookup_exact(&self, host: &str, user: &str, port: &str) -> Option<String> {
+        self.store
+            .lines
+            .iter()
+            .find(|l| {
+                l.get("machine") == Some(host)
+                    && l.get("login").unwrap_or("") == user
+                    && l.get("port").unwrap_or("") == port
+            })
+            .and_then(|l| l.get("password"))
+            .map(str::to_string)
+    }
+
+    /// Add or replace an entry and atomically re-encrypt `authinfo.gpg`.
+    pub fn upsert_and_save(
+        &mut self,
+        host: &str,
+        user: &str,
+        port: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        validate_secret_fields(host, user, port, password)?;
+        let password = password.trim_end_matches(['\r', '\n']);
+        let before = self.store.lines.clone();
+        upsert(
+            &mut self.store.lines,
+            Query::new(host.trim(), user.trim(), port.trim()),
+            password,
+        );
+        self.store
+            .write()
+            .inspect_err(|_| self.store.lines = before)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Delete an exact `(host, user, port)` entry and re-encrypt `authinfo.gpg`.
+    pub fn delete_and_save(&mut self, host: &str, user: &str, port: &str) -> Result<bool, String> {
+        let before = self.store.lines.clone();
+        self.store.lines.retain(|l| {
+            !(l.get("machine") == Some(host)
+                && l.get("login").unwrap_or("") == user
+                && l.get("port").unwrap_or("") == port)
+        });
+        if self.store.lines.len() == before.len() {
+            return Ok(false);
+        }
+        self.store
+            .write()
+            .inspect_err(|_| self.store.lines = before)
+            .map(|()| true)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Re-encrypt `authinfo.gpg` with a new master passphrase.
+    pub fn change_passphrase(&mut self, new_passphrase: &str) -> Result<(), String> {
+        check_passphrase(new_passphrase).map_err(|e| e.to_string())?;
+        let old = std::mem::replace(&mut self.store.passphrase, new_passphrase.to_string());
+        self.store
+            .write()
+            .inspect_err(|_| self.store.passphrase = old)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Process-wide GPUI global holding the Settings UI's unlocked vault for the
+/// current session only. Locking clears it immediately.
+#[derive(Default)]
+pub(crate) struct SecretsVault {
+    pub vault: Option<UnlockedVault>,
+}
+
+impl gpui::Global for SecretsVault {}
+
+impl SecretsVault {
+    pub fn is_unlocked(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    pub fn entries(&self) -> Vec<SecretEntrySummary> {
+        self.vault
+            .as_ref()
+            .map(UnlockedVault::entries)
+            .unwrap_or_default()
+    }
+}
+
 /// Register the `authinfo-*` primitives (the Rust half of scheme/secrets.scm).
 /// Fallible ones return "" on success or an error message — never containing
 /// the passphrase or a password.
@@ -662,6 +911,31 @@ mod tests {
         );
         assert_eq!(find("", ""), Some("one"), "empty user/port match the first");
         assert!(!lines[0].matches(Query::new("other", "a", "1")));
+    }
+
+    #[test]
+    fn secret_validation_and_masking() {
+        assert!(validate_secret_fields("api.example.com", "kyle", "443", "tok_123").is_ok());
+        assert!(validate_secret_fields("", "kyle", "", "tok_123").is_err());
+        assert!(validate_secret_fields("api.example.com", "kyle", "", "").is_err());
+        assert!(validate_secret_fields("api.example.com", "kyle", "", "line1\nline2").is_err());
+        assert!(validate_secret_fields("bad\nhost", "kyle", "", "tok_123").is_err());
+
+        // Trailing newline (common when pasting) is accepted cleanly.
+        assert!(validate_secret_fields("api.example.com", "", "", "tok_123\n").is_ok());
+
+        // Mask length clamps to [8, 24] bullets and never leaks characters.
+        assert_eq!(mask_secret_display(3).chars().count(), 8);
+        assert_eq!(mask_secret_display(12).chars().count(), 12);
+        assert_eq!(mask_secret_display(100).chars().count(), 24);
+        assert!(mask_secret_display(10).chars().all(|c| c == '•'));
+
+        let summary = SecretEntrySummary {
+            host: "db.example.com".into(),
+            user: "alice".into(),
+            port: "5432".into(),
+        };
+        assert_eq!(summary.label(), "alice@db.example.com:5432");
     }
 
     /// Full cycle through real gpg: create, save, re-unlock, wrong passphrase,

@@ -596,6 +596,24 @@ impl Editor {
         cx.notify();
     }
 
+    /// Synchronize this editor's ScriptEngine `authinfo.gpg` store with an
+    /// unlock performed in the Settings window (never echoes or logs).
+    pub(crate) fn sync_authinfo_unlock(&self, path: &str, gpg_cmd: &str, passphrase: &str) {
+        let expr = format!(
+            "(authinfo-unlock {} {} {})",
+            crate::script::steel_quote(path),
+            crate::script::steel_quote(gpg_cmd),
+            crate::script::steel_quote(passphrase),
+        );
+        let _ = self.script.eval_collecting(&expr);
+    }
+
+    /// Lock this editor's ScriptEngine `authinfo.gpg` store and wipe session
+    /// passwords in memory.
+    pub(crate) fn sync_authinfo_lock(&self) {
+        let _ = self.script.eval_collecting("(authinfo-lock)");
+    }
+
     /// Execute a single [`EditorCommand`] directly from Rust UI callers (such as
     /// the Settings window's Mux tab).
     pub(crate) fn run_editor_command(&mut self, cmd: EditorCommand, cx: &mut Context<Self>) {
