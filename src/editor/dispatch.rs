@@ -375,6 +375,187 @@ impl Editor {
         if let Some(mode) = gui.editing_mode {
             self.set_editing_mode(mode, true, cx);
         }
+        for (lang, cfg) in &gui.lsp_languages {
+            self.apply_lsp_config(lang, cfg, cx);
+        }
+        if !gui.plugins.is_empty() {
+            self.apply_gui_plugins(&gui.plugins, cx);
+        }
+    }
+
+    /// Snapshot live LSP server configuration and runtime state for the
+    /// Settings → Languages & LSP tab.
+    pub(crate) fn lsp_status_snapshot(
+        &self,
+    ) -> HashMap<String, crate::lsp_catalog::LspRuntimeStatus> {
+        let mut out = HashMap::new();
+        for (lang, cmd) in &self.lsp_commands {
+            let server = self.servers.get(lang);
+            out.insert(
+                lang.clone(),
+                crate::lsp_catalog::LspRuntimeStatus {
+                    command: cmd.command.clone(),
+                    running: server.is_some_and(|s| !s.exited),
+                    ready: server.is_some_and(|s| !s.exited && s.ready),
+                    format_on_save: self.lsp_format_on_save.contains(lang),
+                },
+            );
+        }
+        for (lang, server) in &self.servers {
+            out.entry(lang.clone())
+                .or_insert_with(|| crate::lsp_catalog::LspRuntimeStatus {
+                    command: String::new(),
+                    running: !server.exited,
+                    ready: !server.exited && server.ready,
+                    format_on_save: self.lsp_format_on_save.contains(lang),
+                });
+        }
+        out
+    }
+
+    /// Apply one language's GUI LSP config live by running `(lsp-language …)`.
+    /// When enabled, starts the server immediately if the active buffer uses it.
+    pub(crate) fn apply_lsp_config(
+        &mut self,
+        lang: &str,
+        cfg: &crate::gui_settings::SavedLspConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let form = crate::lsp_catalog::lsp_language_scheme(lang, cfg);
+        self.run_script_blocking(&form, cx);
+        if cfg.enabled {
+            if !self.config_pending && self.active_language().as_deref() == Some(lang) {
+                self.maybe_start_lsp(cx);
+            }
+        } else {
+            self.servers.remove(lang);
+        }
+        cx.notify();
+    }
+
+    /// Restart a specific language's running LSP server (if configured).
+    pub(crate) fn restart_lsp_language(&mut self, lang: &str, cx: &mut Context<Self>) {
+        self.servers.remove(lang);
+        if self.active_language().as_deref() == Some(lang) {
+            self.maybe_start_lsp(cx);
+        }
+        cx.notify();
+    }
+
+    /// Load GUI-managed plugins in topological dependency order.
+    fn apply_gui_plugins(
+        &mut self,
+        plugins: &[crate::plugins::SavedPlugin],
+        cx: &mut Context<Self>,
+    ) {
+        let mut manifests = HashMap::new();
+        for plugin in plugins {
+            let dir = crate::plugins::plugin_dir(plugin);
+            let manifest = crate::plugins::load_manifest(&dir, &plugin.id);
+            if cx.has_global::<crate::plugins::PluginRegistry>() {
+                cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
+                    reg.register_manifest(plugin.id.clone(), manifest.clone());
+                    if !plugin.enabled {
+                        reg.statuses
+                            .insert(plugin.id.clone(), crate::plugins::PluginStatus::Disabled);
+                    }
+                });
+            }
+            for opt in &manifest.options {
+                if let Some(def_val) = opt.default_option_value()
+                    && cx
+                        .global::<crate::settings::Settings>()
+                        .get_raw(&opt.key)
+                        .is_none()
+                {
+                    cx.update_global::<crate::settings::Settings, _>(|settings, _| {
+                        settings.set(opt.key.clone(), def_val);
+                    });
+                }
+            }
+            manifests.insert(plugin.id.clone(), manifest);
+        }
+        self.script
+            .set_options(cx.global::<crate::settings::Settings>().snapshot());
+
+        for plugin in crate::plugins::order_plugins(plugins, &manifests) {
+            let _ = self.load_gui_plugin(&plugin, cx);
+        }
+    }
+
+    /// Load (or re-load) a single GUI-managed plugin into this editor window
+    /// and update [`crate::plugins::PluginRegistry`].
+    pub(crate) fn load_gui_plugin(
+        &mut self,
+        plugin: &crate::plugins::SavedPlugin,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let dir = crate::plugins::plugin_dir(plugin);
+        let manifest = crate::plugins::load_manifest(&dir, &plugin.id);
+        if cx.has_global::<crate::plugins::PluginRegistry>() {
+            cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
+                reg.register_manifest(plugin.id.clone(), manifest.clone());
+            });
+        }
+        for opt in &manifest.options {
+            if let Some(def_val) = opt.default_option_value()
+                && cx
+                    .global::<crate::settings::Settings>()
+                    .get_raw(&opt.key)
+                    .is_none()
+            {
+                cx.update_global::<crate::settings::Settings, _>(|settings, _| {
+                    settings.set(opt.key.clone(), def_val);
+                });
+            }
+        }
+        self.script
+            .set_options(cx.global::<crate::settings::Settings>().snapshot());
+
+        let (resolved_dir, entry) = match crate::plugins::resolve_plugin_entry(plugin, &manifest) {
+            Ok(v) => v,
+            Err(err) => {
+                if cx.has_global::<crate::plugins::PluginRegistry>() {
+                    cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
+                        let status = if !dir.is_dir() {
+                            crate::plugins::PluginStatus::NotInstalled
+                        } else {
+                            crate::plugins::PluginStatus::Failed(err.clone())
+                        };
+                        reg.statuses.insert(plugin.id.clone(), status);
+                    });
+                }
+                return Err(err);
+            }
+        };
+
+        let scheme = crate::plugins::plugin_load_scheme(plugin, &resolved_dir, &entry);
+        let (commands, error) = self.script.eval_collecting(&scheme);
+        for cmd in commands {
+            self.apply_command(cmd, cx);
+        }
+        if let Some(err) = error {
+            if cx.has_global::<crate::plugins::PluginRegistry>() {
+                cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
+                    reg.statuses.insert(
+                        plugin.id.clone(),
+                        crate::plugins::PluginStatus::Failed(err.clone()),
+                    );
+                });
+            }
+            self.echo(format!("plugin {}: {err}", plugin.id), cx);
+            cx.notify();
+            return Err(err);
+        }
+
+        if cx.has_global::<crate::plugins::PluginRegistry>() {
+            cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
+                reg.statuses
+                    .insert(plugin.id.clone(), crate::plugins::PluginStatus::Loaded);
+            });
+        }
+        cx.notify();
+        Ok(())
     }
 
     /// Synchronize this window's script engine snapshot and option side-effects
@@ -387,6 +568,12 @@ impl Editor {
     ) {
         self.script
             .set_options(cx.global::<crate::settings::Settings>().snapshot());
+        if !self.config_pending
+            && let Some(key) = touched_key
+        {
+            self.script
+                .dispatch_action("run-option-watchers", Some(key));
+        }
         if touched_key.is_none() || touched_key == Some("buffer-dropdown") {
             if cx.global::<crate::settings::Settings>().buffer_dropdown() {
                 if self.titlebar_dropdown_is_empty(titlebar_menu::BUFFER_DROPDOWN_KEY) {

@@ -255,12 +255,15 @@
 (define (lsp-language lang . opts)
   (let ((exts     (lsp--plist-get opts 'extensions))
         (cmd      (lsp--plist-get opts 'command))
+        (has-fos  (lsp--plist-has? opts 'format-on-save))
         (fos      (lsp--plist-get opts 'format-on-save))
         ;; Inlay hints are on by default; pass 'inlay-hints #f to opt out.
         (inlay    (if (lsp--plist-has? opts 'inlay-hints)
                       (lsp--plist-get opts 'inlay-hints)
                       #t))
+        (has-lens (lsp--plist-has? opts 'code-lens))
         (lenses   (lsp--plist-get opts 'code-lens))
+        (has-sem  (lsp--plist-has? opts 'semantic-tokens))
         (semantic (lsp--plist-get opts 'semantic-tokens))
         ;; Optional per-extension wire languageId overrides, as an alist of
         ;; (ext . id) — e.g. '(("tsx" . "typescriptreact")). When an extension
@@ -268,22 +271,43 @@
         (lang-ids (lsp--plist-get opts 'language-ids)))
     (when exts
       (for-each (lambda (e) (set-extension e lang)) exts)
-      (set! *lsp-lang-exts* (cons (cons lang exts) *lsp-lang-exts*)))
+      (set! *lsp-lang-exts* (alist-set *lsp-lang-exts* lang exts)))
     (when lang-ids
       (for-each (lambda (pair) (set-language-id (car pair) (cdr pair))) lang-ids))
     (when cmd (set-lsp lang cmd))
-    (when fos (lsp--configure-formatter lang fos))
-    (when inlay    (lsp--auto-feature lang "lsp-inlay-hints"))
-    (when lenses   (lsp--auto-feature lang "lsp-code-lens"))
-    (when semantic (lsp--auto-feature lang "lsp-semantic-tokens-apply"))))
+    (when has-fos
+      (if fos
+          (lsp--configure-formatter lang fos)
+          (lsp--clear-formatter lang)))
+    (if inlay
+        (lsp--auto-feature lang "lsp-inlay-hints")
+        (lsp--remove-auto-feature lang "lsp-inlay-hints"))
+    (when has-lens
+      (if lenses
+          (lsp--auto-feature lang "lsp-code-lens")
+          (lsp--remove-auto-feature lang "lsp-code-lens")))
+    (when has-sem
+      (if semantic
+          (lsp--auto-feature lang "lsp-semantic-tokens-apply")
+          (lsp--remove-auto-feature lang "lsp-semantic-tokens-apply")))))
 
 (define (lsp--configure-formatter lang spec)
   (if (equal? spec 'lsp)
       (set-lsp-format-on-save lang #t)         ; async LSP format, handled in Rust
-      ;; Replace, don't stack: re-declaring a language must not leave the old
-      ;; formatter running too.
-      (for-each (lambda (e) (set! *lsp-formatters* (alist-set *lsp-formatters* e spec)))
-                (or (alist-ref *lsp-lang-exts* lang) '()))))
+      (begin
+        (set-lsp-format-on-save lang #f)
+        ;; Replace, don't stack: re-declaring a language must not leave the old
+        ;; formatter running too.
+        (for-each (lambda (e) (set! *lsp-formatters* (alist-set *lsp-formatters* e spec)))
+                  (or (alist-ref *lsp-lang-exts* lang) '())))))
+
+(define (lsp--clear-formatter lang)
+  (set-lsp-format-on-save lang #f)
+  (for-each (lambda (e)
+              (set! *lsp-formatters*
+                    (filter (lambda (pair) (not (equal? (car pair) e)))
+                            *lsp-formatters*)))
+            (or (alist-ref *lsp-lang-exts* lang) '())))
 
 ;; Each (ext . fn) once: re-declaring a language used to add the feature again,
 ;; so it ran N times per open / save / edit.
@@ -293,6 +317,14 @@
                 (when (not (member entry *lsp-auto-features*))
                   (set! *lsp-auto-features* (cons entry *lsp-auto-features*)))))
             (or (alist-ref *lsp-lang-exts* lang) '())))
+
+(define (lsp--remove-auto-feature lang fnname)
+  (let ((exts (or (alist-ref *lsp-lang-exts* lang) '())))
+    (set! *lsp-auto-features*
+          (filter (lambda (entry)
+                    (not (and (equal? (cdr entry) fnname)
+                              (member (car entry) exts))))
+                  *lsp-auto-features*))))
 
 ;; The current buffer's visited path — its NAME may be uniquified
 ;; (`mod.rs<parser>`), which hides the extension. Fileless buffers: the name.

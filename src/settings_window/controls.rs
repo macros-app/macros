@@ -109,14 +109,18 @@ impl Palette {
 }
 
 /// A titled group of setting rows inside a soft rounded card.
-pub(super) fn section_card(p: &Palette, title: &'static str, rows: Vec<AnyElement>) -> Div {
+pub(super) fn section_card(
+    p: &Palette,
+    title: impl Into<SharedString>,
+    rows: Vec<AnyElement>,
+) -> Div {
     let mut card = div().mb(px(13.)).flex().flex_col().gap(px(4.)).child(
         div()
             .px(px(2.))
             .text_size(px(10.5))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(p.fg_muted)
-            .child(title),
+            .child(title.into()),
     );
 
     let mut body = div()
@@ -144,12 +148,14 @@ pub(super) fn section_card(p: &Palette, title: &'static str, rows: Vec<AnyElemen
 /// the left, optional reset link + control widget on the right.
 pub(super) fn setting_row(
     p: &Palette,
-    label: &'static str,
-    description: &'static str,
+    label: impl Into<SharedString>,
+    description: impl Into<SharedString>,
     overridden: bool,
     reset_btn: Option<AnyElement>,
     control: impl IntoElement,
 ) -> AnyElement {
+    let label = label.into();
+    let description = description.into();
     let mut title_row = div().flex().flex_row().items_center().gap(px(5.)).child(
         div()
             .text_size(px(12.))
@@ -176,7 +182,7 @@ pub(super) fn setting_row(
                 .child(if overridden {
                     SharedString::from(format!("{description} (overridden by init.scm on restart)"))
                 } else {
-                    SharedString::from(description)
+                    description
                 }),
         );
 
@@ -280,7 +286,7 @@ pub(super) fn toggle_switch(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn number_stepper(
     p: &Palette,
-    id_prefix: &'static str,
+    id_prefix: &str,
     display_value: String,
     can_dec: bool,
     can_inc: bool,
@@ -375,11 +381,15 @@ pub(super) fn dropdown(
     on_select: impl Fn(&mut SettingsWindow, String, &mut Context<SettingsWindow>) + Clone + 'static,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let is_open = this.open_dropdown == Some(id);
+    let is_open = this.open_dropdown.as_ref() == Some(&id);
     let trigger_border = if is_open { p.accent } else { p.border };
+    let id_key = id.id_key();
+    let toggle_id = id.clone();
 
     let trigger = div()
-        .id(("settings-dropdown-trigger", id as usize))
+        .id(SharedString::from(format!(
+            "settings-dropdown-trigger-{id_key}"
+        )))
         .w(px(width))
         .h(px(24.))
         .px(px(8.))
@@ -397,7 +407,7 @@ pub(super) fn dropdown(
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
-                this.toggle_dropdown(id, cx);
+                this.toggle_dropdown(toggle_id.clone(), cx);
                 cx.stop_propagation();
             }),
         )
@@ -484,7 +494,9 @@ pub(super) fn dropdown(
         }
 
         let mut list = div()
-            .id(("settings-dropdown-list", id as usize))
+            .id(SharedString::from(format!(
+                "settings-dropdown-list-{id_key}"
+            )))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -508,7 +520,9 @@ pub(super) fn dropdown(
                 let cb = on_select.clone();
                 list = list.child(
                     div()
-                        .id(("settings-dropdown-item", (id as usize) * 1000 + idx))
+                        .id(SharedString::from(format!(
+                            "settings-dropdown-item-{id_key}-{idx}"
+                        )))
                         .px(px(7.))
                         .py(px(4.5))
                         .rounded(px(4.))
@@ -555,20 +569,20 @@ pub(super) fn text_input(
     this: &SettingsWindow,
     p: &Palette,
     id: FieldId,
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     width: Option<f32>,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let focused = this.active_field == Some(id);
+    let focused = this.active_field.as_ref() == Some(&id);
     let state = this.fields.get(&id).cloned().unwrap_or_default();
-    render_text_box(p, id, &state, placeholder, focused, width, cx)
+    render_text_box(p, id, &state, placeholder.into(), focused, width, cx)
 }
 
 fn render_text_box(
     p: &Palette,
     id: FieldId,
     state: &super::TextFieldState,
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     focused: bool,
     width: Option<f32>,
     cx: &mut Context<SettingsWindow>,
@@ -576,9 +590,11 @@ fn render_text_box(
     let border_col = if focused { p.accent } else { p.border };
     let chars: Vec<char> = state.text.chars().collect();
     let caret = || div().flex_none().w(px(1.5)).h(px(12.)).bg(p.accent);
+    let field_el_id = SharedString::from(format!("settings-field-{}", id.id_key()));
+    let focus_id = id.clone();
 
     let mut box_el = div()
-        .id(("settings-field", id as usize))
+        .id(field_el_id)
         .h(px(24.))
         .px(px(7.))
         .rounded(px(5.))
@@ -596,7 +612,7 @@ fn render_text_box(
             gpui::MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus_handle, cx);
-                this.focus_field(id, cx);
+                this.focus_field(focus_id.clone(), cx);
                 cx.stop_propagation();
             }),
         );
@@ -611,7 +627,7 @@ fn render_text_box(
         if focused {
             box_el = box_el.child(caret());
         }
-        box_el = box_el.child(div().text_color(p.fg_dim).child(placeholder));
+        box_el = box_el.child(div().text_color(p.fg_dim).child(placeholder.into()));
     } else if !focused {
         box_el = box_el.child(SharedString::from(state.text.clone()));
     } else {

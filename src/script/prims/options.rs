@@ -56,4 +56,79 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             .map(|s| s.to_string())
             .collect()
     });
+    // `(register-option-spec plugin key label desc kind default choices min max step)`
+    // Backing primitive for Scheme's `(define-option …)`.
+    {
+        let q = queue.clone();
+        reg.register_fn(
+            "register-option-spec",
+            move |plugin: String,
+                  key: String,
+                  label: String,
+                  description: String,
+                  kind_str: String,
+                  default_str: String,
+                  choices_nl: String,
+                  min_str: String,
+                  max_str: String,
+                  step_str: String| {
+                let kind = crate::plugins::PluginOptionKind::parse(&kind_str)
+                    .unwrap_or(crate::plugins::PluginOptionKind::String);
+                let default = if default_str.is_empty()
+                    && !matches!(kind, crate::plugins::PluginOptionKind::String)
+                {
+                    None
+                } else {
+                    match kind {
+                        crate::plugins::PluginOptionKind::Bool => Some(serde_json::Value::Bool(
+                            matches!(
+                                default_str.trim().to_ascii_lowercase().as_str(),
+                                "true" | "t" | "yes" | "1" | "on"
+                            ),
+                        )),
+                        crate::plugins::PluginOptionKind::Int => default_str
+                            .trim()
+                            .parse::<i64>()
+                            .ok()
+                            .map(|n| serde_json::Value::Number(n.into())),
+                        crate::plugins::PluginOptionKind::Float => default_str
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .and_then(serde_json::Number::from_f64)
+                            .map(serde_json::Value::Number),
+                        crate::plugins::PluginOptionKind::String
+                        | crate::plugins::PluginOptionKind::Enum => {
+                            Some(serde_json::Value::String(default_str))
+                        }
+                        crate::plugins::PluginOptionKind::Secret => None,
+                    }
+                };
+                let choices: Vec<String> = choices_nl
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let spec = crate::plugins::PluginOptionSpec {
+                    key,
+                    label,
+                    description,
+                    kind,
+                    default,
+                    choices,
+                    min: min_str.trim().parse::<f64>().ok(),
+                    max: max_str.trim().parse::<f64>().ok(),
+                    step: step_str.trim().parse::<f64>().ok(),
+                    section: None,
+                };
+                q.push(EditorCommand::DefineOption(Box::new(
+                    crate::plugins::DefinedOption {
+                        plugin_id: plugin,
+                        spec,
+                    },
+                )));
+            },
+        );
+    }
 }

@@ -25,6 +25,8 @@ actions!(
         AboutMacros,
         CheckForUpdates,
         OpenSettings,
+        OpenLanguagesSettings,
+        OpenPluginsSettings,
         OpenInitScm,
         Quit,
         NewWindow,
@@ -80,6 +82,8 @@ pub fn app_menus() -> Vec<Menu> {
         MenuItem::action("Check for Updates…", CheckForUpdates),
         MenuItem::separator(),
         MenuItem::action("Settings…", OpenSettings),
+        MenuItem::action("Languages & LSP…", OpenLanguagesSettings),
+        MenuItem::action("Plugins…", OpenPluginsSettings),
         MenuItem::action("Open init.scm", OpenInitScm),
     ];
     if cfg!(target_os = "macos") {
@@ -254,6 +258,12 @@ pub fn register_menu_actions(
     });
     cx.on_action::<OpenSettings>(|_, cx| {
         open_settings_window_async(cx);
+    });
+    cx.on_action::<OpenLanguagesSettings>(|_, cx| {
+        open_settings_window_tab_async(SettingsTab::Languages, cx);
+    });
+    cx.on_action::<OpenPluginsSettings>(|_, cx| {
+        open_settings_window_tab_async(SettingsTab::Plugins, cx);
     });
     cx.on_action::<OpenInitScm>(move |_, cx| {
         if active_workspace_window(cx).is_none() {
@@ -491,6 +501,8 @@ mod tests {
         assert!(has_item("Macros", "About Macros"));
         assert!(has_item("Macros", "Check for Updates…"));
         assert!(has_item("Macros", "Settings…"));
+        assert!(has_item("Macros", "Languages & LSP…"));
+        assert!(has_item("Macros", "Plugins…"));
         assert!(has_item("Macros", "Quit Macros"));
         assert!(has_item("File", "New Window"));
         assert!(has_item("File", "Open…"));

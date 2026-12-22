@@ -58,6 +58,37 @@ impl EditingMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// GUI-managed per-language LSP configuration persisted in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedLspConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub format_on_save: bool,
+    #[serde(default = "default_true")]
+    pub inlay_hints: bool,
+    pub code_lens: bool,
+    pub semantic_tokens: bool,
+}
+
+impl Default for SavedLspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: None,
+            format_on_save: false,
+            inlay_hints: true,
+            code_lens: false,
+            semantic_tokens: false,
+        }
+    }
+}
+
 /// Sparse GUI-managed settings persisted to `<config_dir>/settings.json`.
 /// Only fields explicitly changed in the Settings UI are serialized so
 /// untouched keys continue picking up future built-in default improvements.
@@ -70,6 +101,10 @@ pub struct GuiSettings {
     pub theme: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lsp_languages: BTreeMap<String, SavedLspConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<crate::plugins::SavedPlugin>,
 }
 
 impl GuiSettings {
@@ -84,7 +119,11 @@ impl GuiSettings {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.editing_mode.is_none() && self.theme.is_none() && self.options.is_empty()
+        self.editing_mode.is_none()
+            && self.theme.is_none()
+            && self.options.is_empty()
+            && self.lsp_languages.is_empty()
+            && self.plugins.is_empty()
     }
 
     /// Iterate over saved options converted to [`OptionValue`].
@@ -102,6 +141,7 @@ pub struct UserConfigOverrides {
     pub editing_mode: bool,
     pub theme: bool,
     pub options: HashSet<String>,
+    pub lsp_languages: HashSet<String>,
 }
 
 /// Process-wide GPUI global holding the persisted GUI settings, the built-in
@@ -120,6 +160,10 @@ impl Global for GuiSettingsState {}
 impl GuiSettingsState {
     pub fn is_option_overridden(&self, key: &str) -> bool {
         self.user_overrides.options.contains(key)
+    }
+
+    pub fn is_lsp_overridden(&self, lang: &str) -> bool {
+        self.user_overrides.lsp_languages.contains(lang)
     }
 
     pub fn is_theme_overridden(&self) -> bool {
@@ -266,6 +310,44 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(load_from(&dir), GuiSettings::default());
+    }
+
+    #[test]
+    fn lsp_and_plugins_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "macros-gui-settings-lsp-plugins-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = GuiSettings::default();
+        cfg.lsp_languages.insert(
+            "rust".into(),
+            SavedLspConfig {
+                enabled: true,
+                command: Some("rust-analyzer".into()),
+                format_on_save: true,
+                inlay_hints: true,
+                code_lens: false,
+                semantic_tokens: true,
+            },
+        );
+        cfg.plugins.push(crate::plugins::SavedPlugin {
+            id: "macros-feeds".into(),
+            source: crate::plugins::PluginSource::Git {
+                url: "https://github.com/macros-app/feeds".into(),
+                git_ref: Some("v1.0.0".into()),
+            },
+            enabled: true,
+            entry: None,
+        });
+        assert!(!cfg.is_empty());
+
+        save_to(&dir, &cfg).expect("save should succeed");
+        let loaded = load_from(&dir);
+        assert_eq!(loaded, cfg);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

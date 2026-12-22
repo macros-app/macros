@@ -848,8 +848,21 @@ impl Editor {
         use EditorCommand::*;
         match command {
             SetLsp(language, command, env) => {
-                self.lsp_commands
-                    .insert(language, super::lsp_methods::LspCommand { command, env });
+                if self.evaluating_user_config
+                    && cx.has_global::<crate::gui_settings::GuiSettingsState>()
+                {
+                    let overridden = language.clone();
+                    cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
+                        s.user_overrides.lsp_languages.insert(overridden);
+                    });
+                }
+                if command.trim().is_empty() {
+                    self.lsp_commands.remove(&language);
+                    self.servers.remove(&language);
+                } else {
+                    self.lsp_commands
+                        .insert(language, super::lsp_methods::LspCommand { command, env });
+                }
             }
             SetLanguageId(ext, language_id) => {
                 self.language_ids.insert(ext, language_id);
@@ -1504,11 +1517,16 @@ impl Editor {
                 let touched_server = key == "server";
                 // `buffer-dropdown` toggles visibility of the built-in Buffers menu.
                 let touched_buffer_dropdown = key == "buffer-dropdown";
+                let notify_key = (!self.config_pending).then(|| key.clone());
                 cx.update_global::<crate::settings::Settings, _>(|settings, _| {
                     settings.set(key, value);
                 });
                 self.script
                     .set_options(cx.global::<crate::settings::Settings>().snapshot());
+                if let Some(ref k) = notify_key {
+                    self.script
+                        .dispatch_action("run-option-watchers", Some(k.as_str()));
+                }
                 if touched_buffer_dropdown {
                     if cx.global::<crate::settings::Settings>().buffer_dropdown() {
                         if self.titlebar_dropdown_is_empty(titlebar_menu::BUFFER_DROPDOWN_KEY) {
@@ -1527,6 +1545,30 @@ impl Editor {
                 self.sync_file_options(cx);
                 if touched_server {
                     self.reconcile_server(true, cx);
+                }
+                cx.notify();
+            }
+            DefineOption(defined) => {
+                let defined = *defined;
+                let default_opt = defined.spec.default_option_value();
+                let opt_key = defined.spec.key.clone();
+                if cx.has_global::<crate::plugins::PluginRegistry>() {
+                    cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
+                        reg.register_dynamic_option(defined);
+                    });
+                }
+                if let Some(def_val) = default_opt {
+                    let needs_seed = cx
+                        .global::<crate::settings::Settings>()
+                        .get_raw(&opt_key)
+                        .is_none();
+                    if needs_seed {
+                        cx.update_global::<crate::settings::Settings, _>(|settings, _| {
+                            settings.set(opt_key, def_val);
+                        });
+                        self.script
+                            .set_options(cx.global::<crate::settings::Settings>().snapshot());
+                    }
                 }
                 cx.notify();
             }

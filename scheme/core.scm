@@ -1142,3 +1142,65 @@
 ;; Open the native Settings GUI window (also bound to Cmd-, / Macros → Settings…).
 (define-command (settings) (open-settings))
 (define-command (preferences) (open-settings))
+
+;; --- Plugin option declarations & live option-change watchers ----------------
+;;
+;; Plugins can declare typed options directly in Scheme (as an alternative or
+;; supplement to `plugin.json`):
+;;   (define-option "my-plugin-limit"
+;;     'plugin      "my-plugin"
+;;     'label       "Max items"
+;;     'description "Maximum items to display"
+;;     'type        "int"
+;;     'default     25
+;;     'min         1
+;;     'max         200
+;;     'step        5)
+(define (define-option key . opts)
+  (let* ((plugin  (or (plist-get opts 'plugin) "custom"))
+         (label   (or (plist-get opts 'label) key))
+         (desc    (or (plist-get opts 'description) ""))
+         (kind    (let ((t (plist-get opts 'type)))
+                    (cond ((string? t) t)
+                          ((symbol? t) (symbol->string t))
+                          (else "string"))))
+         (has-def (plist-has? opts 'default))
+         (def     (plist-get opts 'default))
+         (def-str (cond ((not has-def) "")
+                        ((boolean? def) (if def "true" "false"))
+                        ((number? def) (number->string def))
+                        ((string? def) def)
+                        ((symbol? def) (symbol->string def))
+                        (else "")))
+         (choices (let ((cs (plist-get opts 'choices)))
+                    (if (list? cs)
+                        (string-join (map (lambda (c)
+                                            (cond ((string? c) c)
+                                                  ((symbol? c) (symbol->string c))
+                                                  ((number? c) (number->string c))
+                                                  ((boolean? c) (if c "true" "false"))
+                                                  (else "")))
+                                          cs)
+                                     "\n")
+                        "")))
+         (min-s   (let ((m (plist-get opts 'min))) (if (number? m) (number->string m) "")))
+         (max-s   (let ((m (plist-get opts 'max))) (if (number? m) (number->string m) "")))
+         (step-s  (let ((s (plist-get opts 'step))) (if (number? s) (number->string s) ""))))
+    (register-option-spec plugin key label desc kind def-str choices min-s max-s step-s)))
+
+;; Watchers notified whenever an option changes live (via Settings GUI or
+;; interactive `set-option`). `(add-option-watcher "my-opt" (lambda (val) ...))`
+(define *option-watchers* '())
+
+(define (add-option-watcher key callback)
+  (set! *option-watchers* (cons (cons key callback) *option-watchers*)))
+
+(define (run-option-watchers key)
+  (let ((val (get-option key)))
+    (for-each
+      (lambda (pair)
+        (when (or (equal? (car pair) key) (equal? (car pair) "*"))
+          (with-handler
+            (lambda (_) #f)
+            ((cdr pair) val))))
+      *option-watchers*)))

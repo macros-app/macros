@@ -7,6 +7,7 @@
 //! all open [`Workspace`] windows.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use gpui::{
     App, Bounds, ColorExt, Context, Entity, FocusHandle, Global, KeyDownEvent, ScrollHandle,
@@ -15,19 +16,22 @@ use gpui::{
 };
 
 use crate::editor::Editor;
-use crate::gui_settings::{EditingMode, GuiSettings, GuiSettingsState};
+use crate::gui_settings::{EditingMode, GuiSettings, GuiSettingsState, SavedLspConfig};
 use crate::mux::config::{
     AuthPolicyKind, SavedMuxConfig, TransportMode, load_config as load_mux_config,
     save_config as save_mux_config,
 };
 use crate::mux::mux_state_dir;
+use crate::plugins::{PluginRegistry, PluginSource, PluginStatus, SavedPlugin};
 use crate::script::EditorCommand;
 use crate::settings::{OptionValue, Settings};
 use crate::theme::Theme;
 use crate::workspace::workspace_windows;
 
 mod controls;
+mod languages_tab;
 mod mux_tab;
+mod plugins_tab;
 mod tabs;
 
 use controls::Palette;
@@ -123,6 +127,9 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                     view.active_tab = tab;
                     view.open_dropdown = None;
                     view.active_field = None;
+                    if tab == SettingsTab::Languages {
+                        view.trigger_lsp_path_scan(cx);
+                    }
                 }
                 view.sync_from_disk_and_editors(cx);
                 window.activate();
@@ -157,6 +164,9 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                 let mut view = SettingsWindow::new(window, cx);
                 if let Some(tab) = initial_tab {
                     view.active_tab = tab;
+                    if tab == SettingsTab::Languages {
+                        view.trigger_lsp_path_scan(cx);
+                    }
                 }
                 view
             })
@@ -199,12 +209,16 @@ pub(crate) fn apply_option_all_windows(key: &str, value: OptionValue, cx: &mut A
     cx.refresh_windows();
 }
 
-/// Remove an option from `settings.json` and restore its built-in default
-/// across all open [`Workspace`] windows.
+/// Remove an option from `settings.json` and restore its built-in (or plugin)
+/// default across all open [`Workspace`] windows.
 pub(crate) fn reset_option_all_windows(key: &str, cx: &mut App) {
     let builtin = cx
         .try_global::<GuiSettingsState>()
-        .and_then(|s| s.builtin_options.get(key).cloned());
+        .and_then(|s| s.builtin_options.get(key).cloned())
+        .or_else(|| {
+            cx.try_global::<PluginRegistry>()
+                .and_then(|r| r.option_defaults.get(key).cloned())
+        });
     cx.update_global::<Settings, _>(|settings, _| {
         if let Some(val) = builtin {
             settings.set(key.to_string(), val);
@@ -456,6 +470,202 @@ pub(crate) fn open_mux_dashboard_in_workspace(cx: &mut App) {
     .detach();
 }
 
+/// Open the `*lsp-log*` buffer in the primary Workspace window.
+pub(crate) fn open_lsp_log_in_workspace(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            if let Some(win) = workspace_windows(cx).into_iter().next() {
+                let _ = win.update(cx, |ws, window, cx| {
+                    ws.editor().update(cx, |ed, cx| {
+                        ed.run_editor_command(EditorCommand::ListLspLog, cx)
+                    });
+                    window.activate();
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+/// Persist one language's LSP config to `settings.json` and apply it live
+/// across all open editors.
+pub(crate) fn apply_lsp_all_windows(lang: &str, cfg: SavedLspConfig, cx: &mut App) {
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            state
+                .saved
+                .lsp_languages
+                .insert(lang.to_string(), cfg.clone());
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    for ed in live_editors(cx) {
+        ed.update(cx, |ed, cx| ed.apply_lsp_config(lang, &cfg, cx));
+    }
+    cx.refresh_windows();
+}
+
+/// Remove a language's LSP override from `settings.json` and restore catalog
+/// defaults across all open editors.
+pub(crate) fn reset_lsp_all_windows(lang: &str, cx: &mut App) {
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            state.saved.lsp_languages.remove(lang);
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    let default_cfg = crate::lsp_catalog::default_config_for(lang);
+    for ed in live_editors(cx) {
+        ed.update(cx, |ed, cx| ed.apply_lsp_config(lang, &default_cfg, cx));
+    }
+    cx.refresh_windows();
+}
+
+/// Restart a language's running LSP server across all open editors.
+pub(crate) fn restart_lsp_all_windows(lang: &str, cx: &mut App) {
+    for ed in live_editors(cx) {
+        ed.update(cx, |ed, cx| ed.restart_lsp_language(lang, cx));
+    }
+    cx.refresh_windows();
+}
+
+/// Persist the updated `plugins` list to `settings.json`.
+pub(crate) fn save_plugins_list(plugins: Vec<SavedPlugin>, cx: &mut App) {
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            state.saved.plugins = plugins;
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Load a plugin into every open editor window.
+pub(crate) fn load_plugin_all_windows(plugin: &SavedPlugin, cx: &mut App) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    let editors = live_editors(cx);
+    if editors.is_empty() {
+        let dir = crate::plugins::plugin_dir(plugin);
+        let manifest = crate::plugins::load_manifest(&dir, &plugin.id);
+        if cx.has_global::<PluginRegistry>() {
+            cx.update_global::<PluginRegistry, _>(|reg, _| {
+                reg.register_manifest(plugin.id.clone(), manifest);
+            });
+        }
+        return Ok(());
+    }
+    for ed in editors {
+        let res = ed.update(cx, |ed, cx| ed.load_gui_plugin(plugin, cx));
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    cx.refresh_windows();
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Enable or disable a saved plugin, persisting to `settings.json` and either
+/// loading it live (on enable) or marking it `Restart to unload` (on disable).
+pub(crate) fn set_plugin_enabled_all_windows(id: &str, enabled: bool, cx: &mut App) -> String {
+    let mut target: Option<SavedPlugin> = None;
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            if let Some(p) = state.saved.plugins.iter_mut().find(|p| p.id == id) {
+                p.enabled = enabled;
+                target = Some(p.clone());
+            }
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    let Some(plugin) = target else {
+        return format!("Plugin \"{id}\" not found");
+    };
+    if enabled {
+        match load_plugin_all_windows(&plugin, cx) {
+            Ok(()) => format!("Enabled and loaded \"{id}\""),
+            Err(err) => format!("Enabled \"{id}\", but load reported: {err}"),
+        }
+    } else {
+        let was_loaded = cx
+            .try_global::<PluginRegistry>()
+            .and_then(|r| r.statuses.get(id))
+            .is_some_and(|s| matches!(s, PluginStatus::Loaded));
+        if cx.has_global::<PluginRegistry>() {
+            cx.update_global::<PluginRegistry, _>(|reg, _| {
+                reg.statuses.insert(
+                    id.to_string(),
+                    if was_loaded {
+                        PluginStatus::PendingRestart
+                    } else {
+                        PluginStatus::Disabled
+                    },
+                );
+            });
+        }
+        cx.refresh_windows();
+        if was_loaded {
+            format!("Disabled \"{id}\" (restart Macros to unload its bindings)")
+        } else {
+            format!("Disabled \"{id}\"")
+        }
+    }
+}
+
+/// Remove a plugin from `settings.json` (and delete its cloned directory under
+/// `<config_dir>/packages` for Git plugins; local folders are never deleted).
+pub(crate) fn remove_plugin_all_windows(id: &str, cx: &mut App) -> String {
+    let mut removed: Option<SavedPlugin> = None;
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            if let Some(pos) = state.saved.plugins.iter().position(|p| p.id == id) {
+                removed = Some(state.saved.plugins.remove(pos));
+            }
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    let Some(plugin) = removed else {
+        return format!("Plugin \"{id}\" not found");
+    };
+    if matches!(plugin.source, PluginSource::Git { .. })
+        && let Err(err) = crate::plugins::remove_git_plugin_dir(&plugin.id)
+    {
+        return format!("Removed \"{id}\" from settings, but failed to delete folder: {err}");
+    }
+    if cx.has_global::<PluginRegistry>() {
+        cx.update_global::<PluginRegistry, _>(|reg, _| {
+            reg.statuses.remove(id);
+            reg.manifests.remove(id);
+        });
+    }
+    cx.refresh_windows();
+    format!("Removed plugin \"{id}\" (restart Macros to fully unload if it was active)")
+}
+
 // --- SettingsWindow view state -----------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +673,8 @@ pub(crate) enum SettingsTab {
     General,
     Appearance,
     Editing,
+    Languages,
+    Plugins,
     Mux,
 }
 
@@ -471,6 +683,8 @@ impl SettingsTab {
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Editing,
+        SettingsTab::Languages,
+        SettingsTab::Plugins,
         SettingsTab::Mux,
     ];
 
@@ -479,6 +693,8 @@ impl SettingsTab {
             SettingsTab::General => "General",
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Editing => "Editing",
+            SettingsTab::Languages => "Languages & LSP",
+            SettingsTab::Plugins => "Plugins",
             SettingsTab::Mux => "Server",
         }
     }
@@ -488,13 +704,19 @@ impl SettingsTab {
             SettingsTab::General => "Editing paradigm, startup behavior, and background services",
             SettingsTab::Appearance => "Theme, typography, cursor style, and window chrome",
             SettingsTab::Editing => "Indentation, wrapping, completion, and file handling",
+            SettingsTab::Languages => {
+                "Language servers, PATH detection, formatting, and live code intelligence"
+            }
+            SettingsTab::Plugins => {
+                "Install Git or local Steel plugins and configure their options"
+            }
             SettingsTab::Mux => "Remote buffer sharing, Tailscale/HTTPS hosting, and saved hosts",
         }
     }
 }
 
 /// Identifier for dropdown popups in the Settings window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum DropdownId {
     EditingMode,
     StartupBuffer,
@@ -506,12 +728,36 @@ pub(super) enum DropdownId {
     MuxTransport,
     MuxAuthPolicy,
     MuxResizePolicy,
+    PluginOption(String),
+}
+
+impl DropdownId {
+    pub(super) fn id_key(&self) -> String {
+        match self {
+            Self::EditingMode => "editing-mode".into(),
+            Self::StartupBuffer => "startup-buffer".into(),
+            Self::SplitAction => "split-action".into(),
+            Self::Theme => "theme".into(),
+            Self::FontFamily => "font-family".into(),
+            Self::CursorStyle => "cursor-style".into(),
+            Self::CompletionStyle => "completion-style".into(),
+            Self::MuxTransport => "mux-transport".into(),
+            Self::MuxAuthPolicy => "mux-auth-policy".into(),
+            Self::MuxResizePolicy => "mux-resize-policy".into(),
+            Self::PluginOption(k) => format!("plugin-opt-{k}"),
+        }
+    }
 }
 
 /// Identifier for editable text inputs in the Settings window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum FieldId {
     FontFilter,
+    LspFilter,
+    LspCommand,
+    PluginUrl,
+    PluginRef,
+    PluginOption(String),
     MuxHostname,
     MuxLocalPort,
     MuxAllowlist,
@@ -519,6 +765,33 @@ pub(super) enum FieldId {
     MuxExcludePatterns,
     MuxAttachTarget,
     MuxAttachAlias,
+}
+
+impl FieldId {
+    pub(super) fn id_key(&self) -> String {
+        match self {
+            Self::FontFilter => "font-filter".into(),
+            Self::LspFilter => "lsp-filter".into(),
+            Self::LspCommand => "lsp-command".into(),
+            Self::PluginUrl => "plugin-url".into(),
+            Self::PluginRef => "plugin-ref".into(),
+            Self::PluginOption(k) => format!("plugin-opt-{k}"),
+            Self::MuxHostname => "mux-hostname".into(),
+            Self::MuxLocalPort => "mux-local-port".into(),
+            Self::MuxAllowlist => "mux-allowlist".into(),
+            Self::MuxControlUrl => "mux-control-url".into(),
+            Self::MuxExcludePatterns => "mux-exclude-patterns".into(),
+            Self::MuxAttachTarget => "mux-attach-target".into(),
+            Self::MuxAttachAlias => "mux-attach-alias".into(),
+        }
+    }
+}
+
+/// Staged plugin installation awaiting explicit user trust confirmation.
+#[derive(Debug, Clone)]
+pub(super) struct PendingPluginInstall {
+    pub id: String,
+    pub source: PluginSource,
 }
 
 /// Minimal single-line text field buffer with char-indexed caret.
@@ -626,6 +899,12 @@ pub struct SettingsWindow {
     pub(super) active_field: Option<FieldId>,
     pub(super) fields: HashMap<FieldId, TextFieldState>,
     pub(super) installed_fonts: Vec<String>,
+    pub(super) lsp_detected_paths: HashMap<String, Option<PathBuf>>,
+    pub(super) lsp_scanning: bool,
+    pub(super) expanded_lsp: Option<String>,
+    pub(super) expanded_plugin: Option<String>,
+    pub(super) pending_plugin_install: Option<PendingPluginInstall>,
+    pub(super) plugin_busy: Option<String>,
     pub(super) scroll_handle: ScrollHandle,
     pub(super) status_note: Option<StatusNote>,
     _editor_subs: Vec<Subscription>,
@@ -648,6 +927,12 @@ impl SettingsWindow {
             active_field: None,
             fields: HashMap::new(),
             installed_fonts: fonts,
+            lsp_detected_paths: HashMap::new(),
+            lsp_scanning: false,
+            expanded_lsp: None,
+            expanded_plugin: None,
+            pending_plugin_install: None,
+            plugin_busy: None,
             scroll_handle: ScrollHandle::new(),
             status_note: None,
             _editor_subs: Vec::new(),
@@ -671,46 +956,49 @@ impl SettingsWindow {
     pub(super) fn load_mux_field_buffers(&mut self, cx: &Context<Self>) {
         let cfg = self.current_mux_config(cx);
         let set_if_idle = |fields: &mut HashMap<FieldId, TextFieldState>,
-                           active: Option<FieldId>,
+                           active: &Option<FieldId>,
                            id: FieldId,
                            val: String| {
-            if active != Some(id) {
+            if active.as_ref() != Some(&id) {
                 fields.insert(id, TextFieldState::new(val));
             }
         };
         set_if_idle(
             &mut self.fields,
-            self.active_field,
+            &self.active_field,
             FieldId::MuxHostname,
             cfg.hostname,
         );
         set_if_idle(
             &mut self.fields,
-            self.active_field,
+            &self.active_field,
             FieldId::MuxLocalPort,
             cfg.local_https_port.to_string(),
         );
         set_if_idle(
             &mut self.fields,
-            self.active_field,
+            &self.active_field,
             FieldId::MuxAllowlist,
             cfg.allowlist.join(", "),
         );
         set_if_idle(
             &mut self.fields,
-            self.active_field,
+            &self.active_field,
             FieldId::MuxControlUrl,
             cfg.control_url,
         );
         set_if_idle(
             &mut self.fields,
-            self.active_field,
+            &self.active_field,
             FieldId::MuxExcludePatterns,
             cfg.exclude_patterns.join(", "),
         );
         self.fields.entry(FieldId::MuxAttachTarget).or_default();
         self.fields.entry(FieldId::MuxAttachAlias).or_default();
         self.fields.entry(FieldId::FontFilter).or_default();
+        self.fields.entry(FieldId::LspFilter).or_default();
+        self.fields.entry(FieldId::PluginUrl).or_default();
+        self.fields.entry(FieldId::PluginRef).or_default();
     }
 
     pub(super) fn current_editing_mode(&self, cx: &Context<Self>) -> EditingMode {
@@ -772,13 +1060,13 @@ impl SettingsWindow {
     }
 
     pub(super) fn focus_field(&mut self, id: FieldId, cx: &mut Context<Self>) {
-        if let Some(prev) = self.active_field
+        if let Some(prev) = self.active_field.clone()
             && prev != id
         {
             self.commit_field(prev, cx);
         }
         self.open_dropdown = None;
-        self.active_field = Some(id);
+        self.active_field = Some(id.clone());
         self.fields.entry(id).or_default().move_end();
         cx.notify();
     }
@@ -792,11 +1080,12 @@ impl SettingsWindow {
 
     pub(super) fn toggle_dropdown(&mut self, id: DropdownId, cx: &mut Context<Self>) {
         self.blur_active_field(cx);
-        if self.open_dropdown == Some(id) {
+        if self.open_dropdown.as_ref() == Some(&id) {
             self.open_dropdown = None;
         } else {
+            let is_font = id == DropdownId::FontFamily;
             self.open_dropdown = Some(id);
-            if id == DropdownId::FontFamily {
+            if is_font {
                 self.fields
                     .insert(FieldId::FontFilter, TextFieldState::default());
                 self.active_field = Some(FieldId::FontFilter);
@@ -821,7 +1110,18 @@ impl SettingsWindow {
             .map(|f| f.text.trim().to_string())
             .unwrap_or_default();
         match id {
-            FieldId::FontFilter => {}
+            FieldId::FontFilter | FieldId::LspFilter | FieldId::PluginUrl | FieldId::PluginRef => {}
+            FieldId::LspCommand => {
+                if let Some(lang) = self.expanded_lsp.clone() {
+                    let mut next = self.effective_lsp_config(&lang, None, cx);
+                    next.command = (!value.is_empty()).then_some(value);
+                    apply_lsp_all_windows(&lang, next, cx);
+                    self.trigger_lsp_path_scan(cx);
+                }
+            }
+            FieldId::PluginOption(key) => {
+                apply_option_all_windows(&key, OptionValue::Str(value), cx);
+            }
             FieldId::MuxHostname => {
                 dispatch_mux_command(
                     EditorCommand::MuxSetConfigField {
@@ -970,14 +1270,17 @@ impl SettingsWindow {
             return;
         }
 
-        let Some(field_id) = self.active_field else {
+        let Some(field_id) = self.active_field.clone() else {
             return;
         };
 
         // Handle editing keys inside the active single-line input field.
         if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("v") {
             if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                self.fields.entry(field_id).or_default().insert_str(&clip);
+                self.fields
+                    .entry(field_id.clone())
+                    .or_default()
+                    .insert_str(&clip);
                 cx.notify();
             }
             cx.stop_propagation();
@@ -988,7 +1291,7 @@ impl SettingsWindow {
             // or move to end; Backspace after Cmd+A clears cleanly. Let's clear
             // on Cmd+Backspace / Ctrl+U and keep Cmd+A non-destructive unless
             // followed by typing — for minimal single-line fields, Ctrl+U clears.
-            self.fields.entry(field_id).or_default().move_end();
+            self.fields.entry(field_id.clone()).or_default().move_end();
             cx.notify();
             cx.stop_propagation();
             return;
@@ -996,7 +1299,7 @@ impl SettingsWindow {
         if (ks.modifiers.control && ks.key.eq_ignore_ascii_case("u"))
             || (cmd_or_ctrl && ks.key == "backspace")
         {
-            self.fields.entry(field_id).or_default().clear();
+            self.fields.entry(field_id.clone()).or_default().clear();
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1004,38 +1307,43 @@ impl SettingsWindow {
 
         match ks.key.as_str() {
             "backspace" => {
-                self.fields.entry(field_id).or_default().backspace();
+                self.fields.entry(field_id.clone()).or_default().backspace();
                 cx.notify();
                 cx.stop_propagation();
             }
             "delete" => {
-                self.fields.entry(field_id).or_default().delete();
+                self.fields.entry(field_id.clone()).or_default().delete();
                 cx.notify();
                 cx.stop_propagation();
             }
             "left" => {
-                self.fields.entry(field_id).or_default().move_left();
+                self.fields.entry(field_id.clone()).or_default().move_left();
                 cx.notify();
                 cx.stop_propagation();
             }
             "right" => {
-                self.fields.entry(field_id).or_default().move_right();
+                self.fields
+                    .entry(field_id.clone())
+                    .or_default()
+                    .move_right();
                 cx.notify();
                 cx.stop_propagation();
             }
             "home" => {
-                self.fields.entry(field_id).or_default().move_home();
+                self.fields.entry(field_id.clone()).or_default().move_home();
                 cx.notify();
                 cx.stop_propagation();
             }
             "end" => {
-                self.fields.entry(field_id).or_default().move_end();
+                self.fields.entry(field_id.clone()).or_default().move_end();
                 cx.notify();
                 cx.stop_propagation();
             }
             "enter" => {
                 if field_id == FieldId::MuxAttachTarget || field_id == FieldId::MuxAttachAlias {
                     self.submit_mux_attach(cx);
+                } else if field_id == FieldId::PluginUrl || field_id == FieldId::PluginRef {
+                    self.stage_git_plugin_from_fields(cx);
                 } else if field_id == FieldId::FontFilter {
                     // Pick the first filtered font on Enter.
                     let q = self
@@ -1065,7 +1373,10 @@ impl SettingsWindow {
                     && !ch.is_empty()
                     && ch.chars().all(|c| !c.is_control())
                 {
-                    self.fields.entry(field_id).or_default().insert_str(ch);
+                    self.fields
+                        .entry(field_id.clone())
+                        .or_default()
+                        .insert_str(ch);
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -1196,6 +1507,12 @@ impl Render for SettingsWindow {
                     this.status_note = None;
                     if tab == SettingsTab::Mux {
                         this.load_mux_field_buffers(cx);
+                    } else if tab == SettingsTab::Languages {
+                        this.trigger_lsp_path_scan(cx);
+                    } else if tab == SettingsTab::Plugins
+                        && let Some(pid) = this.expanded_plugin.clone()
+                    {
+                        this.sync_plugin_option_fields(&pid, cx);
                     }
                     cx.notify();
                 }))
@@ -1302,6 +1619,8 @@ impl Render for SettingsWindow {
             SettingsTab::General => self.render_general_tab(&p, cx),
             SettingsTab::Appearance => self.render_appearance_tab(&p, cx),
             SettingsTab::Editing => self.render_editing_tab(&p, cx),
+            SettingsTab::Languages => self.render_languages_tab(&p, cx),
+            SettingsTab::Plugins => self.render_plugins_tab(&p, cx),
             SettingsTab::Mux => self.render_mux_tab(&p, cx),
         };
 

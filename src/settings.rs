@@ -414,6 +414,12 @@ impl Settings {
         self.values.clone()
     }
 
+    /// Raw stored value for an option key (including plugin-defined options),
+    /// or `None` if it has not been explicitly set.
+    pub fn get_raw(&self, key: &str) -> Option<&OptionValue> {
+        self.values.get(key)
+    }
+
     /// Set an option, coercing the raw value to the option's declared type. A
     /// value that can't be coerced is dropped (the option keeps its default); an
     /// unknown option name is stored as-is.

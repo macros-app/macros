@@ -28,11 +28,13 @@ mod json_format;
 mod jsonrpc;
 mod launch;
 mod lsp;
+mod lsp_catalog;
 mod mcp;
 mod menus;
 mod mode;
 mod mux;
 mod net;
+mod plugins;
 mod process;
 mod rect;
 mod remote;
@@ -461,6 +463,7 @@ fn start_app(
     // `(set-option …)` in init.scm.
     cx.set_global(settings::Settings::default());
     cx.set_global(gui_settings::GuiSettingsState::default());
+    cx.set_global(plugins::PluginRegistry::default());
 
     // OS-special keys are captured as GPUI actions and delegated to the
     // same commands. The `Ctrl-`/`Alt-`/prefix keymap lives in Scheme

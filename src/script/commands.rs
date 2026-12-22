@@ -762,6 +762,8 @@ pub enum EditorCommand {
     /// number, boolean, or string; it is coerced to the option's declared type
     /// when applied (see [`crate::settings::Settings::set`]).
     SetOption(String, crate::settings::OptionValue),
+    /// Declare a typed plugin option for the Settings GUI (via `define-option`).
+    DefineOption(Box<crate::plugins::DefinedOption>),
     Message(String),
     /// Bind a key sequence to a command in a named mode's keymap:
     /// `(define-key "steel" "ctrl-c ctrl-e" "eval-last-sexp")`.
