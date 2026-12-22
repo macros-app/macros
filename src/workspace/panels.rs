@@ -2,7 +2,6 @@
 
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
-    relative,
 };
 
 use super::*;
@@ -102,10 +101,13 @@ impl Workspace {
         window_height: f32,
         settings: &crate::settings::Settings,
     ) -> usize {
-        let panel = window_height * settings.helm_height()
-            - settings.helm_bevel_top()
-            - settings.helm_bevel_bottom()
-            - HELM_PROMPT_HEIGHT;
+        let chrome_overhead = if settings.liquid_glass() {
+            // 6px bottom margin + 2px top/bottom border + 4px bottom inner pad.
+            12.0
+        } else {
+            settings.helm_bevel_top() + settings.helm_bevel_bottom()
+        };
+        let panel = window_height * settings.helm_height() - chrome_overhead - HELM_PROMPT_HEIGHT;
         (panel / HELM_ROW_HEIGHT).floor().max(0.) as usize
     }
 
@@ -115,6 +117,7 @@ impl Workspace {
     pub(super) fn render_helm(
         &self,
         helm: crate::editor::HelmView,
+        window_height: f32,
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -261,12 +264,18 @@ impl Workspace {
             content = content.child(line.h(px(HELM_ROW_HEIGHT)).flex_none());
         }
         // Beveled frame: in Liquid Glass mode render as a floating frosted
-        // glass card; otherwise keep the classic beveled edge strips.
+        // glass card filling the full bottom portion (minus its 6px bottom
+        // margin); otherwise keep the classic beveled edge strips. Using an
+        // explicit pixel height avoids `relative(...)` collapsing to a fraction
+        // of the wrapper div's auto height when `overflow_hidden()` clips rows.
+        let panel_px = (window_height * helm_height).round();
         if glass {
+            let card_h = (panel_px - 6.0).max(HELM_PROMPT_HEIGHT + HELM_ROW_HEIGHT);
             div()
-                .h(relative(helm_height))
+                .h(px(card_h))
                 .mx(px(6.))
                 .mb(px(6.))
+                .pb(px(4.))
                 .rounded(px(12.))
                 .rounded_smoothing_ios()
                 .overflow_hidden()
@@ -281,9 +290,10 @@ impl Workspace {
                 .children(preview_pane)
                 .into_any_element()
         } else {
+            let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
             div()
                 .w_full()
-                .h(relative(helm_height))
+                .h(px(box_h))
                 .flex()
                 .flex_col()
                 // Fill the whole box so empty space below the rows is panel bg.

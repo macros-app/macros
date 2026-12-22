@@ -306,10 +306,9 @@ impl Render for Workspace {
         // Pull the active bottom-region view (owned) before building it, so no
         // `&Editor` borrow is held across the `cx.listener` calls in the helpers.
         let transient = self.editor.read(cx).transient_view();
-        let helm_lines = Self::helm_max_lines(
-            f32::from(window.viewport_size().height),
-            cx.global::<crate::settings::Settings>(),
-        );
+        let viewport_height = f32::from(window.viewport_size().height);
+        let helm_lines =
+            Self::helm_max_lines(viewport_height, cx.global::<crate::settings::Settings>());
         let helm = self.editor.read(cx).helm_view(helm_lines);
         let minibuffer = self.editor.read(cx).minibuffer_view();
         let show_buffer_dropdown = cx.global::<crate::settings::Settings>().buffer_dropdown();
@@ -328,7 +327,7 @@ impl Render for Workspace {
         let bottom = if let Some(transient) = transient {
             Some(self.render_transient(transient, colors, cx))
         } else if let Some(helm) = helm {
-            Some(self.render_helm(helm, colors, cx))
+            Some(self.render_helm(helm, viewport_height, colors, cx))
         } else if let Some(mb) = minibuffer {
             Some(self.render_minibuffer(mb, colors, cx))
         } else {
