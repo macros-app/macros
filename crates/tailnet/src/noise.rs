@@ -104,9 +104,9 @@ fn blake2s_hash2(a: &[u8], b: &[u8]) -> [u8; 32] {
 }
 
 fn blake2s_mac16(key: &[u8], data: &[u8]) -> [u8; 16] {
-    use blake2::digest::Mac;
+    use blake2::digest::{KeyInit as _, Mac};
     type Mac16 = Blake2sMac<blake2::digest::consts::U16>;
-    let mut mac = <Mac16 as Mac>::new_from_slice(key).expect("blake2s mac key <= 32 bytes");
+    let mut mac = Mac16::new_from_slice(key).expect("blake2s mac key <= 32 bytes");
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
@@ -173,34 +173,34 @@ fn chacha_nonce_be(counter: u64) -> [u8; 12] {
 }
 
 fn aead_encrypt(key: &[u8; 32], counter: u64, aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let nonce_bytes = chacha_nonce_le(counter);
     cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: pt, aad })
+        .encrypt(&Nonce::from(nonce_bytes), Payload { msg: pt, aad })
         .map_err(|_| "AEAD encrypt failed".to_string())
 }
 
 fn aead_decrypt(key: &[u8; 32], counter: u64, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let nonce_bytes = chacha_nonce_le(counter);
     cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: ct, aad })
+        .decrypt(&Nonce::from(nonce_bytes), Payload { msg: ct, aad })
         .map_err(|_| "AEAD decrypt/auth failed".to_string())
 }
 
 fn aead_encrypt_be(key: &[u8; 32], counter: u64, aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let nonce_bytes = chacha_nonce_be(counter);
     cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: pt, aad })
+        .encrypt(&Nonce::from(nonce_bytes), Payload { msg: pt, aad })
         .map_err(|_| "AEAD encrypt failed".to_string())
 }
 
 fn aead_decrypt_be(key: &[u8; 32], counter: u64, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let nonce_bytes = chacha_nonce_be(counter);
     cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: ct, aad })
+        .decrypt(&Nonce::from(nonce_bytes), Payload { msg: ct, aad })
         .map_err(|_| "AEAD decrypt/auth failed".to_string())
 }
 
@@ -810,12 +810,13 @@ pub fn nacl_box_seal(
     peer_public: &[u8; 32],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
+    use crypto_secretbox::KeyInit as SecretBoxKeyInit;
+    use crypto_secretbox::aead::Aead as SecretBoxAead;
     let key = nacl_beforenm(my_secret, peer_public);
     let mut nonce = [0u8; 24];
     random_bytes(&mut nonce)?;
-    let cipher = XSalsa20Poly1305::new(GenericArray::from_slice(&key));
-    let ct = cipher
-        .encrypt(GenericArray::from_slice(&nonce), plaintext)
+    let cipher = <XSalsa20Poly1305 as SecretBoxKeyInit>::new(GenericArray::from_slice(&key));
+    let ct = SecretBoxAead::encrypt(&cipher, GenericArray::from_slice(&nonce), plaintext)
         .map_err(|_| "nacl box encrypt failed".to_string())?;
     let mut out = Vec::with_capacity(24 + ct.len());
     out.extend_from_slice(&nonce);
@@ -829,14 +830,19 @@ pub fn nacl_box_open(
     peer_public: &[u8; 32],
     sealed: &[u8],
 ) -> Result<Vec<u8>, String> {
+    use crypto_secretbox::KeyInit as SecretBoxKeyInit;
+    use crypto_secretbox::aead::Aead as SecretBoxAead;
     if sealed.len() < 24 + 16 {
         return Err("nacl box ciphertext too short".into());
     }
     let key = nacl_beforenm(my_secret, peer_public);
-    let cipher = XSalsa20Poly1305::new(GenericArray::from_slice(&key));
-    cipher
-        .decrypt(GenericArray::from_slice(&sealed[..24]), &sealed[24..])
-        .map_err(|_| "nacl box decrypt/auth failed".to_string())
+    let cipher = <XSalsa20Poly1305 as SecretBoxKeyInit>::new(GenericArray::from_slice(&key));
+    SecretBoxAead::decrypt(
+        &cipher,
+        GenericArray::from_slice(&sealed[..24]),
+        &sealed[24..],
+    )
+    .map_err(|_| "nacl box decrypt/auth failed".to_string())
 }
 
 // ── Pure-Rust WireGuard (Noise_IKpsk2 + Type 1/2/4 packets) ─────────────────
