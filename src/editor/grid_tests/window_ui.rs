@@ -77,7 +77,9 @@ fn dragging_the_vertical_thumb_scrolls_without_moving_the_cursor(cx: &mut TestAp
     mouse(&ed, vcx, "down", x, grab);
     mouse(&ed, vcx, "move", x, grab + 100.0);
     let want = bar.offset_at(bar.thumb_start() + 100.0);
-    assert!((scroll(&ed, vcx).1 - want).abs() < 1e-6);
+    // `gpui::Pixels` is `f32`, so `(grab + 100.0) - (grab - thumb_start)` can
+    // differ from `thumb_start + 100.0` by 1 ULP (~1e-5 px, scaled by extent/travel).
+    assert!((scroll(&ed, vcx).1 - want).abs() < 1e-3);
     assert!(
         want > 100.0,
         "the drag moves further than the pointer ({want})"
