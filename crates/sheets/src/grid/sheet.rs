@@ -454,7 +454,7 @@ impl Sheet {
         None
     }
 
-    /// Fields a re-serialized row is padded to: [`Self::min_width`] or, if a
+    /// Fields a re-serialized row is padded to: `min_width` or, if a
     /// value sits further right, up to and including that column.
     pub fn write_width(&self) -> usize {
         for col in (self.min_width..self.columns.len()).rev() {

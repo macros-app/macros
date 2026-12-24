@@ -240,7 +240,7 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand)> {
     // Grid buffer commands (scheme/grid.scm binds them) — one table so the
     // command set lives with the grid code.
     out.extend(
-        crate::grid::cmd::GRID_COMMANDS
+        sheets::grid::cmd::GRID_COMMANDS
             .iter()
             .map(|&(name, cmd)| (name, Grid(cmd.into()))),
     );

@@ -7,10 +7,10 @@ use gpui::{Context, Keystroke, MouseButton, Pixels, Point};
 use super::super::input::Handled;
 use super::super::*;
 use super::*;
-use crate::formula::refs::Axis;
-use crate::grid::cmd::{GridCmd, GridInvocation};
-use crate::grid::scrollbar::BarHit;
-use crate::grid::view::{self, CellEdit, Pos, SelKind, Spread};
+use sheets::formula::refs::Axis;
+use sheets::grid::cmd::{GridCmd, GridInvocation};
+use sheets::grid::scrollbar::BarHit;
+use sheets::grid::view::{self, CellEdit, Pos, SelKind, Spread};
 
 impl Editor {
     // --- Cell editing ------------------------------------------------------------

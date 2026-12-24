@@ -30,7 +30,6 @@ pub enum Ev {
 
 /// Evaluate a formula to one value (implicit intersection at the top, as
 /// pre-dynamic-array Excel shows every formula).
-#[cfg(test)]
 pub fn eval_cell(expr: &Expr, ctx: &mut dyn Ctx) -> Value {
     let ev = eval(expr, ctx);
     shown(to_scalar(ev, ctx))

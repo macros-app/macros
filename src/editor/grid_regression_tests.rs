@@ -581,14 +581,14 @@ fn regression_arrowing_back_through_a_formula_moves_the_caret(cx: &mut TestAppCo
 
 #[test]
 fn regression_unclosed_parens_quoted_sheet() {
-    use crate::formula::engine::store_formula;
+    use sheets::formula::engine::store_formula;
     let got = super::grid_formula::stored_input("=SUM('Q (1)'!A1:A3");
     assert_eq!(got, store_formula("=SUM('Q (1)'!A1:A3)"));
 }
 
 #[test]
 fn regression_call_context_quoted_sheet() {
-    use crate::formula::parse::call_context;
+    use sheets::formula::parse::call_context;
     let t = "=VLOOKUP(A1,'Q (1)'!A:B,";
     assert_eq!(call_context(t, t.len()), Some(("VLOOKUP".into(), 2)));
     let t = "=SUM('a,b'!A1,";
@@ -623,7 +623,7 @@ fn regression_grid_fn_char_literal() {
             match o {
                 GridFnOutcome::DefineFailed { error } => panic!("define failed: {error}"),
                 GridFnOutcome::Called { result, .. } => {
-                    assert_eq!(result, Ok(crate::formula::value::Value::text("\t")));
+                    assert_eq!(result, Ok(sheets::formula::value::Value::text("\t")));
                     break;
                 }
             }

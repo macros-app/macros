@@ -13,17 +13,17 @@
 //! (`:w copy.xlsx`), but never written back over itself, so the original is
 //! never silently damaged.
 
-use crate::formula::engine::{MARK, display_text, is_formula, store_formula};
+use sheets::formula::engine::{MARK, display_text, is_formula, store_formula};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::formula::engine::SheetValues;
-use crate::formula::value::{ErrorKind, Value};
-use crate::grid::cellfmt::{self, CellFmt, NumCode};
-use crate::grid::model::Workbook;
-use crate::xlsx::{self, WriteCell, XFormula, XRow, XStyle, XValue};
+use sheets::formula::engine::SheetValues;
+use sheets::formula::value::{ErrorKind, Value};
+use sheets::grid::cellfmt::{self, CellFmt, NumCode};
+use sheets::grid::model::Workbook;
+use sheets::xlsx::{self, WriteCell, XFormula, XRow, XStyle, XValue};
 
 use gpui::Context;
 
@@ -180,8 +180,8 @@ fn value_text(v: &XValue) -> String {
 /// Scheme `define-grid-function`s in `externals`. Empty if it doesn't parse
 /// (the cell then loads as it always did).
 fn unsupported_names(text: &str, externals: &HashSet<String>) -> Vec<String> {
-    use crate::formula::ast::Expr;
-    use crate::formula::func;
+    use sheets::formula::ast::Expr;
+    use sheets::formula::func;
     fn walk(e: &Expr, externals: &HashSet<String>, out: &mut Vec<String>) {
         match e {
             Expr::Call(name, _)
@@ -197,7 +197,7 @@ fn unsupported_names(text: &str, externals: &HashSet<String>) -> Vec<String> {
         e.for_each_child(&mut |c| walk(c, externals, out));
     }
     let mut out = Vec::new();
-    if let Ok(expr) = crate::formula::parse::parse(text) {
+    if let Ok(expr) = sheets::formula::parse::parse(text) {
         walk(&expr, externals, &mut out);
     }
     out
@@ -207,24 +207,24 @@ fn unsupported_names(text: &str, externals: &HashSet<String>) -> Vec<String> {
 /// prefixes and the file forms of `@` and `#` read back. Other text is kept
 /// as written (spacing included), as is text that doesn't parse.
 fn file_formula(text: &str) -> String {
-    match crate::formula::parse::parse(text) {
-        Ok(e) if text.to_ascii_lowercase().contains("_xl") => crate::formula::print::print(&e),
+    match sheets::formula::parse::parse(text) {
+        Ok(e) if text.to_ascii_lowercase().contains("_xl") => sheets::formula::print::print(&e),
         _ => text.to_string(),
     }
 }
 
 /// A formula from a file that isn't a dynamic-array one: as dynamic-array
 /// Excel reads it, with `@` where it intersects instead of spilling (see
-/// [`crate::formula::implicit`]).
+/// [`sheets::formula::implicit`]).
 fn legacy_formula(text: &str) -> String {
-    match crate::formula::parse::parse(text) {
+    match sheets::formula::parse::parse(text) {
         Ok(mut e) => {
             let before = e.clone();
-            crate::formula::implicit::mark(&mut e);
+            sheets::formula::implicit::mark(&mut e);
             if e == before {
                 file_formula(text)
             } else {
-                crate::formula::print::print(&e)
+                sheets::formula::print::print(&e)
             }
         }
         Err(_) => text.to_string(),
@@ -288,7 +288,7 @@ pub(super) fn load(
     let (rows, cols) = shown.cells.iter().fold((0, 0), |(r, c), (row, col, _)| {
         (r.max(row + 1), c.max(col + 1))
     });
-    if !crate::grid::model::fits(rows, cols) {
+    if !sheets::grid::model::fits(rows, cols) {
         return Err(format!(
             "sheet \"{}\" spans {rows} rows × {cols} columns, too large to open",
             sheet.name
@@ -751,7 +751,7 @@ type OwnedCell = (
 
 /// A formula as the file stores it: its text, and for a dynamic-array
 /// formula the range it spills into (`spill`, else its own cell; see
-/// [`crate::formula::implicit`]).
+/// [`sheets::formula::implicit`]).
 fn file_formula_of(
     r: usize,
     c: usize,
@@ -759,16 +759,16 @@ fn file_formula_of(
     spill: Option<(usize, usize, usize, usize)>,
 ) -> (String, Option<String>) {
     let typed = || display_text(raw).trim_start_matches('=').to_string();
-    let Ok(e) = crate::formula::parse::parse(display_text(raw)) else {
+    let Ok(e) = sheets::formula::parse::parse(display_text(raw)) else {
         // It didn't parse: as typed.
         return (typed(), None);
     };
-    if crate::formula::implicit::is_legacy(&e) {
+    if sheets::formula::implicit::is_legacy(&e) {
         let mut old = e.clone();
-        crate::formula::implicit::strip(&mut old);
-        let text = crate::formula::print::print_file(&old);
+        sheets::formula::implicit::strip(&mut old);
+        let text = sheets::formula::print::print_file(&old);
         // Nothing to spell differently: as typed (spacing included).
-        if old == e && text == crate::formula::print::print(&e)[1..] {
+        if old == e && text == sheets::formula::print::print(&e)[1..] {
             return (typed(), None);
         }
         return (text, None);
@@ -776,12 +776,12 @@ fn file_formula_of(
     let range = match spill {
         Some((r0, c0, r1, c1)) => format!(
             "{}:{}",
-            crate::xlsx::cell_name(r0, c0),
-            crate::xlsx::cell_name(r1, c1)
+            sheets::xlsx::cell_name(r0, c0),
+            sheets::xlsx::cell_name(r1, c1)
         ),
-        None => crate::xlsx::cell_name(r, c),
+        None => sheets::xlsx::cell_name(r, c),
     };
-    (crate::formula::print::print_file(&e), Some(range))
+    (sheets::formula::print::print_file(&e), Some(range))
 }
 
 /// A sheet's cells as written: formulas with their results cached, cells the
@@ -929,7 +929,7 @@ mod tests {
 
     /// Load `bytes` as a grid and save it again, through the grid's own
     /// save path.
-    fn resave_grid(bytes: &[u8]) -> crate::xlsx::Book {
+    fn resave_grid(bytes: &[u8]) -> sheets::xlsx::Book {
         let l = load(bytes, 0, &HashSet::new()).unwrap();
         assert!(l.lossy.is_empty(), "{:?}", l.lossy);
         let opts = super::super::grid::GridOptions::default();

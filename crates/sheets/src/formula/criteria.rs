@@ -224,7 +224,6 @@ impl Criterion {
     /// Read a criterion value. Partial dates (`"<3/1"`) need a year and so
     /// stay text; full dates (`">=3/1/2024"`) compare as their serials in
     /// the 1900 system — use [`Criterion::parse_with`] to choose.
-    #[cfg(test)]
     pub fn parse(v: &Value) -> Criterion {
         Self::parse_with(v, false)
     }

@@ -8,7 +8,7 @@
 //! relationship outright.
 //!
 //! Alongside the cells, every part and every worksheet element is checked
-//! against what [`write`](super::write) reproduces, and anything else
+//! against what [`write`](super::write()) reproduces, and anything else
 //! becomes a reason in [`Book::not_preserved`]. The checks err toward
 //! reporting: an unknown part or sheet element is listed by name. A few
 //! things Excel writes into every file and that carry no user content are

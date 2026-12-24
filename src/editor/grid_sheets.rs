@@ -27,10 +27,10 @@ use gpui::Context;
 use super::grid::{GridDoc, SHEET, bytes_hash};
 use super::grid_xlsx::{Book, BookStore, SheetData};
 use super::{Editor, MinibufferPurpose};
-use crate::formula::ast::Expr;
-use crate::formula::engine::{display_text, is_formula, store_formula};
-use crate::formula::{parse, print, refs};
-use crate::grid::model::Workbook;
+use sheets::formula::ast::Expr;
+use sheets::formula::engine::{display_text, is_formula, store_formula};
+use sheets::formula::{parse, print, refs};
+use sheets::grid::model::Workbook;
 
 /// A cell a sheet operation rewrote outside the buffer its undo step lives
 /// in: in an open sheet buffer, or in the store's copy of a sheet.
@@ -326,7 +326,7 @@ impl Editor {
         let (rows, cols) = data.cells.iter().fold((0, 0), |(r, c), (row, col, _)| {
             (r.max(row + 1), c.max(col + 1))
         });
-        if !crate::grid::model::fits(rows, cols) {
+        if !sheets::grid::model::fits(rows, cols) {
             self.echo(
                 format!("Sheet {sheet} spans {rows} rows × {cols} columns, too large to open"),
                 cx,

@@ -98,6 +98,11 @@ impl StringPool {
         self.starts.len().saturating_sub(1)
     }
 
+    /// Whether the pool holds no interned strings.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Total bytes of string data held (the arena size).
     #[cfg(test)]
     pub fn bytes(&self) -> usize {

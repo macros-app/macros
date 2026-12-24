@@ -143,8 +143,8 @@ pub struct TitlebarMenuArgs {
 #[derive(Debug, Clone)]
 pub enum EditorCommand {
     /// A grid-buffer command (scheme/grid.scm), with the count or `C-u`
-    /// flag its key carried; see [`crate::grid::cmd`].
-    Grid(crate::grid::cmd::GridInvocation),
+    /// flag its key carried; see [`sheets::grid::cmd`].
+    Grid(sheets::grid::cmd::GridInvocation),
     /// A hex-buffer command (scheme/hex.scm); see [`crate::hexview::cmd`].
     Hex(crate::hexview::cmd::HexCmd),
     /// A hex operation with arguments from the Scheme API.
@@ -159,9 +159,9 @@ pub enum EditorCommand {
     /// `(grid-goto-address "C7")`: move the grid cursor (or select a range).
     GridGotoAddress(String),
     /// A grid operation with arguments from the Scheme API.
-    GridOp(crate::grid::cmd::GridOp),
+    GridOp(sheets::grid::cmd::GridOp),
     /// An editor-wide grid setting (`grid-default-column-width`, …).
-    GridOption(crate::grid::cmd::GridOption),
+    GridOption(sheets::grid::cmd::GridOption),
     /// `define-grid-function` / `define-grid-helper`: share a definition with
     /// the grid-function interpreter; a function also becomes callable from
     /// formulas under its upper-cased name.

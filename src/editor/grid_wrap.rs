@@ -14,9 +14,9 @@ use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
 use super::grid::{GridDoc, SHEET};
-use crate::formula::value::Value;
-use crate::grid::cellfmt::CellFmt;
-use crate::grid::wrap::{self, Metrics};
+use sheets::formula::value::Value;
+use sheets::grid::cellfmt::CellFmt;
+use sheets::grid::wrap::{self, Metrics};
 
 /// Cached row heights kept before the cache is dropped and refilled.
 const CACHE_LIMIT: usize = 10_000;
@@ -40,7 +40,7 @@ impl GridDoc {
         };
         let numeric = match self.formula_value(r, c) {
             Some(v) => matches!(v, Value::Number(_)),
-            None => crate::grid::infer::cell_number(&text).is_some(),
+            None => sheets::grid::infer::cell_number(&text).is_some(),
         } && !header_row;
         (text, numeric)
     }
@@ -118,7 +118,7 @@ impl GridDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grid::view::DEFAULT_ROW_HEIGHT;
+    use sheets::grid::view::DEFAULT_ROW_HEIGHT;
 
     const M: Metrics = Metrics {
         char_px: 8.0,
@@ -127,7 +127,7 @@ mod tests {
     };
 
     fn doc(csv: &str) -> GridDoc {
-        let wb = crate::grid::parse::parse_now(csv.as_bytes().to_vec(), Some("csv")).unwrap();
+        let wb = sheets::grid::parse::parse_now(csv.as_bytes().to_vec(), Some("csv")).unwrap();
         GridDoc::new(wb, Some("csv".into()), 0, &Default::default())
     }
 

@@ -60,6 +60,10 @@ impl Area<'_> {
         self.rows() * self.cols()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// One row or one column.
     pub fn is_vector(&self) -> bool {
         self.rows() == 1 || self.cols() == 1

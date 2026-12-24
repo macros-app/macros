@@ -1649,7 +1649,7 @@ impl Editor {
             } => {
                 sheet_idx = sheet;
                 let stored = grid_formula::stored_input(&input);
-                if crate::formula::engine::is_formula(&stored) {
+                if sheets::formula::engine::is_formula(&stored) {
                     grid.had_formulas = true;
                 }
                 grid.wb.set_cell(sheet, row, col, &stored);
@@ -2810,12 +2810,12 @@ fn diff_term_rows(prev: Option<&[WireTermRow]>, next: &[WireTermRow]) -> Vec<Wir
 /// (replaces duplicated `HostGridSource` / `ClientGridSource` and properly
 /// implements `sheet_name()` and case-insensitive `other_sheet()`!).
 pub(super) struct MuxGridSource<'a> {
-    pub wb: &'a crate::grid::model::Workbook,
+    pub wb: &'a sheets::grid::model::Workbook,
     pub sheet: usize,
-    pub others: &'a HashMap<String, crate::formula::engine::SheetValues>,
+    pub others: &'a HashMap<String, sheets::formula::engine::SheetValues>,
 }
 
-impl crate::formula::engine::Source for MuxGridSource<'_> {
+impl sheets::formula::engine::Source for MuxGridSource<'_> {
     fn text(&self, row: usize, col: usize) -> &str {
         self.wb.cell(self.sheet, row, col)
     }
@@ -2825,7 +2825,7 @@ impl crate::formula::engine::Source for MuxGridSource<'_> {
     fn sheet_name(&self) -> &str {
         &self.wb.sheet(self.sheet).name
     }
-    fn other_sheet(&self, name: &str) -> Option<&crate::formula::engine::SheetValues> {
+    fn other_sheet(&self, name: &str) -> Option<&sheets::formula::engine::SheetValues> {
         self.others.get(&name.to_lowercase())
     }
     fn for_each_in_column(
@@ -2842,7 +2842,7 @@ impl crate::formula::engine::Source for MuxGridSource<'_> {
 
 /// Shared wire style applicator used by both `mux_host` and `mux_client`.
 pub(super) fn apply_wire_cell_style(
-    fmt: &mut crate::grid::cellfmt::CellFmt,
+    fmt: &mut sheets::grid::cellfmt::CellFmt,
     style: &WireCellStyle,
 ) {
     fmt.bold = style.bold;
@@ -2850,7 +2850,7 @@ pub(super) fn apply_wire_cell_style(
     fmt.num = style
         .num_fmt
         .as_deref()
-        .and_then(crate::grid::cellfmt::NumCode::intern);
+        .and_then(sheets::grid::cellfmt::NumCode::intern);
 }
 
 fn build_grid_meta(grid: &grid::GridDoc, modified: bool, read_only: bool) -> GridMeta {
@@ -2875,7 +2875,7 @@ fn build_grid_meta(grid: &grid::GridDoc, modified: bool, read_only: bool) -> Gri
 
 fn wire_grid_cell(grid: &grid::GridDoc, sheet: usize, row: usize, col: usize) -> WireGridCell {
     let raw_stored = grid.wb.cell(sheet, row, col);
-    let raw_shown = crate::formula::engine::display_text(raw_stored);
+    let raw_shown = sheets::formula::engine::display_text(raw_stored);
     let display = if let Some(shown) = grid.formulas.shown(row, col) {
         shown.to_string()
     } else if let Some(val) = grid.formulas.result(row, col) {
@@ -2885,15 +2885,15 @@ fn wire_grid_cell(grid: &grid::GridDoc, sheet: usize, row: usize, col: usize) ->
     };
     let raw = (display != raw_shown).then(|| raw_shown.to_string());
     let f = grid.formats.get(row, col);
-    let style = (f != crate::grid::cellfmt::CellFmt::default()).then(|| WireCellStyle {
+    let style = (f != sheets::grid::cellfmt::CellFmt::default()).then(|| WireCellStyle {
         bold: f.bold,
         fg: f.text.and_then(|i| {
-            crate::grid::cellfmt::ARGB
+            sheets::grid::cellfmt::ARGB
                 .get(i as usize)
                 .map(|&c| c & 0x00FF_FFFF)
         }),
         bg: f.fill.and_then(|i| {
-            crate::grid::cellfmt::ARGB
+            sheets::grid::cellfmt::ARGB
                 .get(i as usize)
                 .map(|&c| c & 0x00FF_FFFF)
         }),
@@ -3035,12 +3035,12 @@ mod tests {
             let text_id = text_doc.id;
             e.switch_to_doc(text_doc);
 
-            let wb = crate::grid::model::Workbook::from_cells(
+            let wb = sheets::grid::model::Workbook::from_cells(
                 "Sheet1",
                 vec![
                     (0, 0, "10".into()),
                     (1, 0, "20".into()),
-                    (2, 0, crate::formula::engine::store_formula("=SUM(A1:A2)")),
+                    (2, 0, sheets::formula::engine::store_formula("=SUM(A1:A2)")),
                 ],
             );
             let mut gdoc = make_document("sheet.csv".into(), None, "");

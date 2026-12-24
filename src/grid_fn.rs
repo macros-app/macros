@@ -24,8 +24,8 @@ use steel::rvals::SteelVal;
 use steel::steel_vm::ThreadStateController;
 use steel::steel_vm::engine::Engine;
 
-use crate::formula::value::{ErrorKind, Value};
 use crate::script::steel_error_string;
+use sheets::formula::value::{ErrorKind, Value};
 
 /// The default `grid-function-timeout`, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -133,13 +133,13 @@ impl GridFnEngine {
 
     /// Queue a call of `function` with `args`; the result comes back under
     /// `id`. Arguments are formula values or ranges (rows of values).
-    pub fn call(&self, id: u64, function: &str, args: &[crate::formula::engine::ExternalArg]) {
+    pub fn call(&self, id: u64, function: &str, args: &[sheets::formula::engine::ExternalArg]) {
         let mut expr = format!("({function}");
         for a in args {
             expr.push(' ');
             match a {
-                crate::formula::engine::ExternalArg::Value(v) => expr.push_str(&literal(v)),
-                crate::formula::engine::ExternalArg::Rows(rows) => {
+                sheets::formula::engine::ExternalArg::Value(v) => expr.push_str(&literal(v)),
+                sheets::formula::engine::ExternalArg::Rows(rows) => {
                     expr.push_str("(list");
                     for row in rows {
                         expr.push_str(" (list");
@@ -265,7 +265,7 @@ pub fn write_datum(v: &SteelVal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formula::engine::ExternalArg;
+    use sheets::formula::engine::ExternalArg;
 
     fn wait(rx: &mut UnboundedReceiver<GridFnOutcome>) -> GridFnOutcome {
         let start = Instant::now();

@@ -1,4 +1,4 @@
-//! Formulas in grid buffers: wiring the [`crate::formula`] engine into
+//! Formulas in grid buffers: wiring the [`sheets::formula`] engine into
 //! [`GridDoc`] and the editor (see `docs/plans/formula-engine.md`).
 //!
 //! A formula cell's stored text is [`MARK`]`=…`; its *result* lives in the
@@ -16,14 +16,13 @@ use gpui::Context;
 
 use super::grid::{GridDoc, SHEET};
 use super::*;
-use crate::formula::ast::Expr;
-use crate::formula::engine::{
-    Engine, SheetValues, Source, display_text, is_formula, store_formula,
-};
-use crate::formula::refs::{self, Axis};
-use crate::formula::value::Value;
-use crate::grid::model::{Change, Workbook};
-use crate::grid::view::{CellRange, Pos};
+use sheets::WorkbookSource;
+use sheets::formula::ast::Expr;
+use sheets::formula::engine::{Engine, display_text, is_formula, store_formula};
+use sheets::formula::refs::{self, Axis};
+use sheets::formula::value::Value;
+use sheets::grid::model::Change;
+use sheets::grid::view::{CellRange, Pos};
 
 /// How long one recalculation slice may run before yielding a frame.
 const SLICE: Duration = Duration::from_millis(8);
@@ -37,7 +36,7 @@ pub(super) struct GridFnState {
     /// Formula name (upper case) → the Scheme function's own name.
     pub names: HashMap<String, String>,
     /// In-flight calls: id → (the grid's epoch, the call).
-    pub calls: HashMap<u64, (u64, crate::formula::engine::ExternalCall)>,
+    pub calls: HashMap<u64, (u64, sheets::formula::engine::ExternalCall)>,
     pub next_id: u64,
     /// `grid-function-timeout`, in seconds.
     pub timeout: u64,
@@ -56,52 +55,22 @@ impl Default for GridFnState {
     }
 }
 
-/// The engine's view of a workbook sheet.
-pub(super) struct WbSource<'a> {
-    pub wb: &'a Workbook,
-    /// The workbook's other sheets, by lower-case name.
-    pub others: &'a HashMap<String, SheetValues>,
-}
-
-impl Source for WbSource<'_> {
-    fn text(&self, row: usize, col: usize) -> &str {
-        self.wb.cell(SHEET, row, col)
-    }
-    fn extent(&self) -> (usize, usize) {
-        (self.wb.used_rows(SHEET), self.wb.used_cols(SHEET))
-    }
-    fn for_each_in_column(
-        &self,
-        col: usize,
-        rows: std::ops::Range<usize>,
-        f: &mut dyn FnMut(usize, &str),
-    ) {
-        self.wb.for_each_in_column(SHEET, col, rows, |r, t| f(r, t));
-    }
-    fn sheet_name(&self) -> &str {
-        &self.wb.sheet(SHEET).name
-    }
-    fn other_sheet(&self, name: &str) -> Option<&SheetValues> {
-        self.others.get(&name.to_lowercase())
-    }
-}
-
 /// What a user-entered cell text is stored as: `=…` (more than just `=`)
 /// becomes a formula, in Excel's canonical form when it parses (`=sum(a1)`
 /// → `=SUM(A1)`); `'=…` is the literal text `=…` (Excel's escape); anything
 /// else is stored as typed.
 pub(super) fn stored_input(text: &str) -> String {
     if text.len() > 1 && text.starts_with('=') {
-        let parsed = crate::formula::parse::parse(text).or_else(|err| {
+        let parsed = sheets::formula::parse::parse(text).or_else(|err| {
             // Excel closes parentheses left open (`=SUM(B4,B5` → `…)`).
             let open = unclosed_parens(text);
             if open == 0 {
                 return Err(err);
             }
-            crate::formula::parse::parse(&format!("{text}{}", ")".repeat(open)))
+            sheets::formula::parse::parse(&format!("{text}{}", ")".repeat(open)))
         });
         match parsed {
-            Ok(e) => store_formula(&crate::formula::print::print(&e)),
+            Ok(e) => store_formula(&sheets::formula::print::print(&e)),
             Err(_) => store_formula(text),
         }
     } else if let Some(rest) = text.strip_prefix('\'')
@@ -257,7 +226,7 @@ impl GridDoc {
         &self,
         r: usize,
         c: usize,
-        code: crate::grid::cellfmt::NumCode,
+        code: sheets::grid::cellfmt::NumCode,
     ) -> Option<(String, bool)> {
         if self.view.show_formulas && self.is_formula_at(r, c) {
             return None;
@@ -273,21 +242,21 @@ impl GridDoc {
         let numeric = match &value {
             Value::Number(_) => true,
             Value::Text(s) => {
-                crate::formula::value::parse_number(s.trim()).is_some()
-                    || crate::formula::date::parse_datetime(s, None, false).is_some()
+                sheets::formula::value::parse_number(s.trim()).is_some()
+                    || sheets::formula::date::parse_datetime(s, None, false).is_some()
             }
             _ => false,
         };
-        let shown = crate::formula::textfmt::format_value(&value, &code.code(), false).ok()?;
+        let shown = sheets::formula::textfmt::format_value(&value, &code.code(), false).ok()?;
         Some((shown, numeric))
     }
 
     /// The text to edit for a cell — what typing it recreates the cell
-    /// ([`crate::formula::engine::input_text`]): a formula's source
+    /// ([`sheets::formula::engine::input_text`]): a formula's source
     /// (`=SUM(A1:A3)`), literal text starting with `=` as `'=…`, anything
     /// else as stored.
     pub(super) fn source(&self, r: usize, c: usize) -> std::borrow::Cow<'_, str> {
-        crate::formula::engine::input_text(self.wb.cell(SHEET, r, c))
+        sheets::formula::engine::input_text(self.wb.cell(SHEET, r, c))
     }
 
     /// Whether `(r, c)` holds a formula.
@@ -426,7 +395,11 @@ impl GridDoc {
             .filter(|it| it.dirty)
             .map(|it| {
                 let (r, c) = it.pos;
-                (r, c, store_formula(&crate::formula::print::print(&it.expr)))
+                (
+                    r,
+                    c,
+                    store_formula(&sheets::formula::print::print(&it.expr)),
+                )
             })
             .collect();
         if !writes.is_empty() {
@@ -461,10 +434,7 @@ impl GridDoc {
         let changes = self.wb.take_changes();
         if !changes.is_empty() {
             let structural = changes.iter().any(|c| !matches!(c, Change::Cells(_)));
-            let src = WbSource {
-                wb: &self.wb,
-                others: &self.xlsx.other_sheets,
-            };
+            let src = WorkbookSource::with_other_sheets(&self.wb, SHEET, &self.xlsx.other_sheets);
             if structural {
                 // Positions shifted: re-index from the cells (only once a
                 // formula has ever existed here — plain CSVs skip the scan).
@@ -489,10 +459,7 @@ impl GridDoc {
     /// Re-index every formula from scratch (a load or reload).
     pub(super) fn rebuild_formulas(&mut self) {
         self.wb.take_changes();
-        let src = WbSource {
-            wb: &self.wb,
-            others: &self.xlsx.other_sheets,
-        };
+        let src = WorkbookSource::with_other_sheets(&self.wb, SHEET, &self.xlsx.other_sheets);
         self.formulas = Engine::new();
         self.formulas.rebuild(&src);
         self.had_formulas = self.formulas.formula_count() > 0;
@@ -504,10 +471,7 @@ impl GridDoc {
         if !self.formulas.busy() {
             return false;
         }
-        let src = WbSource {
-            wb: &self.wb,
-            others: &self.xlsx.other_sheets,
-        };
+        let src = WorkbookSource::with_other_sheets(&self.wb, SHEET, &self.xlsx.other_sheets);
         !self.formulas.recalc(&src, Some(Instant::now() + SLICE))
     }
 }
@@ -675,8 +639,8 @@ impl Editor {
             let upper = name.to_uppercase();
             // A built-in's name always calls the built-in: say so, rather
             // than define a function no formula can reach.
-            if crate::formula::func::lookup(&upper).is_some()
-                || crate::formula::func::special(&upper).is_some()
+            if sheets::formula::func::lookup(&upper).is_some()
+                || sheets::formula::func::special(&upper).is_some()
             {
                 self.echo(
                     format!("{name}: a built-in function has that name — formulas keep calling the built-in; choose another name"),
@@ -758,8 +722,8 @@ impl Editor {
         outcome: crate::grid_fn::GridFnOutcome,
         cx: &mut Context<Self>,
     ) {
-        use crate::formula::value::ErrorKind;
         use crate::grid_fn::GridFnOutcome;
+        use sheets::formula::value::ErrorKind;
         match outcome {
             GridFnOutcome::DefineFailed { error } => {
                 self.echo(format!("grid function definition failed: {error}"), cx);
@@ -843,11 +807,11 @@ impl Editor {
         let what = if precedents { "reads" } else { "is read by" };
         self.echo(
             if n == 0 {
-                format!("{} {what} nothing", crate::grid::view::cell_name(r, c))
+                format!("{} {what} nothing", sheets::grid::view::cell_name(r, c))
             } else {
                 format!(
                     "{} {what} {n} {} (outlined)",
-                    crate::grid::view::cell_name(r, c),
+                    sheets::grid::view::cell_name(r, c),
                     if precedents {
                         "reference(s)"
                     } else {
@@ -906,10 +870,10 @@ impl Editor {
     /// Function names a formula can call: built-ins, the evaluator's forms,
     /// and Scheme functions.
     fn formula_function_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = crate::formula::func::all()
+        let mut names: Vec<String> = sheets::formula::func::all()
             .map(|f| f.name.to_string())
             .chain(
-                crate::formula::func::SPECIAL
+                sheets::formula::func::SPECIAL
                     .iter()
                     .map(|s| s.0.to_string()),
             )
@@ -927,7 +891,7 @@ impl Editor {
         if !e.text.starts_with('=') {
             return None;
         }
-        let (start, word) = crate::formula::parse::word_before(&e.text, e.caret)?;
+        let (start, word) = sheets::formula::parse::word_before(&e.text, e.caret)?;
         // Already a complete call name followed by `(`: nothing to complete.
         if e.text[e.caret..].starts_with('(') {
             return None;
@@ -968,7 +932,7 @@ impl Editor {
                     .as_ref()
                     .and_then(|old| names.iter().position(|n| *n == old.names[old.selected]))
                     .unwrap_or(0);
-                Some(crate::grid::view::FormulaCompletion {
+                Some(sheets::grid::view::FormulaCompletion {
                     start,
                     names,
                     selected,
@@ -1048,7 +1012,7 @@ impl Editor {
     /// highlighted one's full signature in the side panel.
     pub(super) fn grid_completion_view(g: &GridDoc) -> Option<super::CompletionView> {
         let c = g.view.edit.as_ref()?.completion.as_ref()?;
-        let sig = |n: &str| crate::formula::func::sigs::signature(n);
+        let sig = |n: &str| sheets::formula::func::sigs::signature(n);
         let items = c
             .names
             .iter()
@@ -1088,8 +1052,8 @@ impl Editor {
         if e.completion.is_some() {
             return None; // the dropdown says it
         }
-        let (name, arg) = crate::formula::parse::call_context(&e.text, e.caret)?;
-        crate::formula::func::sigs::hint(&name, arg).or_else(|| {
+        let (name, arg) = sheets::formula::parse::call_context(&e.text, e.caret)?;
+        sheets::formula::func::sigs::hint(&name, arg).or_else(|| {
             self.grid_fns
                 .names
                 .contains_key(&name)
@@ -1115,10 +1079,10 @@ pub(super) fn translated(source: &str, dr: isize, dc: isize) -> String {
     if !source.starts_with('=') {
         return source.to_string();
     }
-    match crate::formula::parse::parse(source) {
+    match sheets::formula::parse::parse(source) {
         Ok(mut e) => {
             refs::translate(&mut e, dr, dc);
-            crate::formula::print::print(&e)
+            sheets::formula::print::print(&e)
         }
         Err(_) => source.to_string(),
     }
@@ -1137,7 +1101,7 @@ pub(super) struct FormulaClip {
     /// (see [`GridDoc::value_input`]); the clipboard has what they show.
     pub values: Vec<String>,
     /// Hand-set formatting of the copied cells: `(block row, block col, fmt)`.
-    pub formats: Vec<(usize, usize, crate::grid::cellfmt::CellFmt)>,
+    pub formats: Vec<(usize, usize, sheets::grid::cellfmt::CellFmt)>,
 }
 
 impl GridDoc {
@@ -1160,7 +1124,7 @@ impl GridDoc {
                 // pastes back as text, not a formula); a spilled value
                 // pastes as itself, exactly, even with its formula.
                 let stored = self.wb.cell(SHEET, r, c);
-                if stored.starts_with(['=', crate::formula::engine::MARK]) {
+                if stored.starts_with(['=', sheets::formula::engine::MARK]) {
                     clip.cells
                         .push((bi, c - sel.c0, r, c, self.source(r, c).into_owned()));
                     clip.values.push(self.value_input(r, c));
@@ -1197,10 +1161,10 @@ impl GridDoc {
         };
         match value {
             Some(Value::Number(n)) => exact_number(*n),
-            Some(Value::Text(s)) => crate::formula::engine::input_text(s).into_owned(),
+            Some(Value::Text(s)) => sheets::formula::engine::input_text(s).into_owned(),
             Some(v) => v.to_string(),
             None if formula => self.cell(r, c).to_string(),
-            None => crate::formula::engine::input_text(stored).into_owned(),
+            None => sheets::formula::engine::input_text(stored).into_owned(),
         }
     }
 
@@ -1216,7 +1180,7 @@ impl GridDoc {
 /// cell showed when that is exact (`0.5`, `1E+20`), else every digit needed
 /// (`0.30000000000000004` for `=0.1+0.2`), as Excel keeps the full double.
 pub(super) fn exact_number(n: f64) -> String {
-    use crate::formula::value::{general_format, parse_number};
+    use sheets::formula::value::{general_format, parse_number};
     let shown = general_format(n);
     if parse_number(&shown) == Some(n) {
         return shown;
@@ -1289,17 +1253,17 @@ mod tests {
             start: 1,
             perm: vec![2, 1],
         };
-        let mut e = crate::formula::parse::parse("=SUM(A1:A3)").unwrap();
+        let mut e = sheets::formula::parse::parse("=SUM(A1:A3)").unwrap();
         let moved = IndexMap::new(&change);
         let map = |i: usize| moved.map(i, Axis::Rows).unwrap_or(i);
         refs::remap(&mut e, "Sheet1", Axis::Rows, &map);
-        assert_eq!(crate::formula::print::print(&e), "=SUM(A1:A3)");
+        assert_eq!(sheets::formula::print::print(&e), "=SUM(A1:A3)");
     }
 
     #[test]
     fn grouped_structural_edits_rewrite_correctly() {
         let csv: String = (1..=7).map(|i| format!("{i}\n")).collect();
-        let wb = crate::grid::parse::parse_now(csv.into_bytes(), Some("csv")).unwrap();
+        let wb = sheets::grid::parse::parse_now(csv.into_bytes(), Some("csv")).unwrap();
         let mut g = GridDoc::new(wb, Some("csv".into()), 0, &Default::default());
         let edits: Vec<(usize, usize, String)> = (0..7)
             .map(|r| (r, 1, stored_input(&format!("=A{}*{}", r + 1, r + 1))))

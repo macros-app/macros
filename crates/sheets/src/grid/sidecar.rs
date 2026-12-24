@@ -24,17 +24,24 @@ pub struct Sidecar {
 }
 
 impl Sidecar {
-    /// The settings saved for `file`, if any (a missing or unreadable
-    /// sidecar is no settings).
-    pub fn load(file: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path_for(file)).ok()?;
+    /// Where `file`'s sidecar lives inside `layout_dir`.
+    pub fn path_in(layout_dir: &Path, file: &Path) -> PathBuf {
+        let canon = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let key = super::bytes_hash(canon.to_string_lossy().as_bytes());
+        layout_dir.join(format!("{key:016x}.json"))
+    }
+
+    /// Load the settings saved for `file` inside `layout_dir`, if any (a
+    /// missing or unreadable sidecar returns `None`).
+    pub fn load_in(layout_dir: &Path, file: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(Self::path_in(layout_dir, file)).ok()?;
         serde_json::from_str(&text).ok()
     }
 
-    /// Save these settings for `file` (best effort: a failure only loses
-    /// the layout).
-    pub fn store(&self, file: &Path) {
-        let path = path_for(file);
+    /// Save these settings for `file` inside `layout_dir` (best effort: a
+    /// failure only loses the layout).
+    pub fn store_in(&self, layout_dir: &Path, file: &Path) {
+        let path = Self::path_in(layout_dir, file);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -42,15 +49,6 @@ impl Sidecar {
             let _ = std::fs::write(path, text);
         }
     }
-}
-
-/// Where `file`'s sidecar lives.
-fn path_for(file: &Path) -> PathBuf {
-    let canon = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let key = super::bytes_hash(canon.to_string_lossy().as_bytes());
-    crate::runtime::config_directory()
-        .join("grid-layouts")
-        .join(format!("{key:016x}.json"))
 }
 
 #[cfg(test)]
@@ -81,5 +79,21 @@ mod tests {
                 ..Sidecar::default()
             }
         );
+    }
+
+    #[test]
+    fn store_and_load_in_directory() {
+        let dir = std::env::temp_dir().join(format!("sheets-sidecar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sample.csv");
+        let sc = Sidecar {
+            cols: vec![(0, 120.0)],
+            zoom: Some(1.25),
+            freeze: Some(1),
+            ..Sidecar::default()
+        };
+        sc.store_in(&dir, &file);
+        assert_eq!(Sidecar::load_in(&dir, &file), Some(sc));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

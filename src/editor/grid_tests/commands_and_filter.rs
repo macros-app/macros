@@ -224,7 +224,7 @@ fn extended_styling_api(cx: &mut TestAppContext) {
         assert_eq!(s.face(1, 1, "1", row(1)), None);
         assert_eq!(s.face(1, 0, "a", row(1)), Some("warning"), "cell face");
         assert_eq!(s.stripe.as_deref(), Some("grid-stripe"));
-        assert_eq!(s.align(0), Some(crate::grid::style::Align::Center));
+        assert_eq!(s.align(0), Some(sheets::grid::style::Align::Center));
         assert!(!g.view.cols.shown(2));
     });
     // Columnar rules follow edits.
@@ -313,7 +313,7 @@ fn org_table_to_grid_and_mode_hooks(cx: &mut TestAppContext) {
         e.install_active(doc);
         e.move_to(10, cx);
         e.apply_command(
-            EditorCommand::Grid(crate::grid::cmd::GridCmd::OrgTableToGrid.into()),
+            EditorCommand::Grid(sheets::grid::cmd::GridCmd::OrgTableToGrid.into()),
             cx,
         );
     });

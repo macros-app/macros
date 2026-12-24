@@ -5,7 +5,7 @@ use super::*;
 /// `book.xlsx` beside `csv`: First (A1 "one", B1 =Second!A1*2, C1 ='Q1
 /// Sales'!A1+1), Second (A1 5, B1 =First!A1), Q1 Sales (A1 7).
 fn write_sheets_fixture(csv: &std::path::Path) -> PathBuf {
-    use crate::xlsx::{WriteCell, XValue};
+    use sheets::xlsx::{WriteCell, XValue};
     let path = csv.with_file_name("book.xlsx");
     type Cells<'a> = Vec<(usize, usize, XValue, Option<&'a str>)>;
     let first: Cells = vec![
@@ -28,7 +28,7 @@ fn write_sheets_fixture(csv: &std::path::Path) -> PathBuf {
         ("Second", cells(&second)),
         ("Q1 Sales", cells(&q1)),
     ];
-    let bytes = crate::xlsx::write_book(
+    let bytes = sheets::xlsx::write_book(
         sheets
             .iter()
             .map(|(name, cells)| {
@@ -82,7 +82,7 @@ fn doc_cell(
         let raw = g.wb.cell(SHEET, r, c);
         (
             g.cell(r, c).to_string(),
-            crate::formula::engine::display_text(raw).to_string(),
+            sheets::formula::engine::display_text(raw).to_string(),
         )
     })
 }
@@ -105,7 +105,7 @@ fn active_name(ed: &Entity<Editor>, cx: &mut TestAppContext) -> String {
 
 #[gpui::test]
 fn a_workbook_with_several_sheets_saves_them_all(cx: &mut TestAppContext) {
-    use crate::xlsx::{XFormula, XValue};
+    use sheets::xlsx::{XFormula, XValue};
     let (ed, _csv, book) = open_sheets_fixture(cx);
     let lossy = ed.read_with(cx, |e, _| {
         e.active.grid.as_ref().unwrap().xlsx.lossy.clone()
@@ -129,7 +129,7 @@ fn a_workbook_with_several_sheets_saves_them_all(cx: &mut TestAppContext) {
         "{:?}",
         modified_buffers(&ed, cx)
     );
-    let read = crate::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
+    let read = sheets::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
     let names: Vec<&str> = read.sheets.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["First", "Second", "Q1 Sales"]);
     assert!(read.not_preserved.is_empty(), "{:?}", read.not_preserved);
@@ -146,7 +146,7 @@ fn a_workbook_with_several_sheets_saves_them_all(cx: &mut TestAppContext) {
     scheme(&ed, cx, "(grid-open-sheet \"Second\")");
     save(&ed, cx);
     assert!(modified_buffers(&ed, cx).is_empty());
-    let read = crate::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
+    let read = sheets::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
     assert_eq!(read.sheets[0].cells.len(), 4, "{:?}", read.sheets[0].cells);
 }
 
@@ -154,7 +154,7 @@ fn a_workbook_with_several_sheets_saves_them_all(cx: &mut TestAppContext) {
 fn unsupported_content_still_protects_a_workbook(cx: &mut TestAppContext) {
     let (ed, path) = setup(cx, NUMS, false);
     let book = path.with_file_name("multi.xlsx");
-    let orig = include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").to_vec();
+    let orig = include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").to_vec();
     std::fs::write(&book, &orig).unwrap();
     let b = book.clone();
     ed.update(cx, |e, cx| {
@@ -228,7 +228,7 @@ fn renaming_a_sheet_rewrites_references_everywhere(cx: &mut TestAppContext) {
     scheme(&ed, cx, "(grid-rename-sheet \"top\")");
     assert!(ed.read_with(cx, |e, _| e.status.contains("Not renamed")));
     save(&ed, cx);
-    let read = crate::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
+    let read = sheets::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
     let names: Vec<&str> = read.sheets.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Top", "Second", "Costs"]);
     assert!(modified_buffers(&ed, cx).is_empty());
@@ -270,12 +270,12 @@ fn deleting_a_sheet_breaks_references_and_undoes(cx: &mut TestAppContext) {
     scheme(&ed, cx, "(grid-delete-sheet \"First\")");
     assert!(ed.read_with(cx, |e, _| e.status.contains("at least one sheet")));
     save(&ed, cx);
-    let read = crate::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
+    let read = sheets::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
     let names: Vec<&str> = read.sheets.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["First"]);
     assert_eq!(
         read.sheets[0].cells[1].formula,
-        Some(crate::xlsx::XFormula::Normal("#REF!*2".into()))
+        Some(sheets::xlsx::XFormula::Normal("#REF!*2".into()))
     );
 }
 
@@ -297,7 +297,7 @@ fn moving_and_adding_sheets(cx: &mut TestAppContext) {
     scheme(&ed, cx, "(grid-set-cell 0 0 \"=First!A1\")");
     assert_eq!(cell(&ed, cx, 0, 0), "one");
     save(&ed, cx);
-    let read = crate::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
+    let read = sheets::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
     let names: Vec<&str> = read.sheets.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["First", "Second", "Q1 Sales", "Sheet4"]);
 }
@@ -332,12 +332,12 @@ fn a_csv_grows_a_sheet_and_saves_as_xlsx(cx: &mut TestAppContext) {
     ed.update(cx, |e, cx| e.grid_save_as_xlsx(&xlsx.to_string_lossy(), cx));
     settle(&ed, cx);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), NUMS);
-    let read = crate::xlsx::read(&std::fs::read(&xlsx).unwrap()).unwrap();
+    let read = sheets::xlsx::read(&std::fs::read(&xlsx).unwrap()).unwrap();
     let names: Vec<&str> = read.sheets.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Sheet1", "Extra"]);
     assert_eq!(
         read.sheets[1].cells[0].formula,
-        Some(crate::xlsx::XFormula::Normal("Sheet1!B3*2".into()))
+        Some(sheets::xlsx::XFormula::Normal("Sheet1!B3*2".into()))
     );
     assert_eq!(read.sheets[0].cells.len(), 15);
     assert_eq!(active_name(&ed, cx), "data.xlsx<Extra>");
@@ -352,6 +352,6 @@ fn a_csv_grows_a_sheet_and_saves_as_xlsx(cx: &mut TestAppContext) {
     // From then on a save writes the .xlsx.
     scheme(&ed, cx, "(grid-set-cell 1 0 \"more\")");
     save(&ed, cx);
-    let read = crate::xlsx::read(&std::fs::read(&xlsx).unwrap()).unwrap();
+    let read = sheets::xlsx::read(&std::fs::read(&xlsx).unwrap()).unwrap();
     assert_eq!(read.sheets[1].cells.len(), 2);
 }

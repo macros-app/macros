@@ -23,12 +23,12 @@ use crate::theme::{rgb, rgba};
 use super::Editor;
 use super::grid::{BAR_HEIGHT, GridDoc, GridDrag, GridGeom, NAME_BOX_WIDTH, SHEET};
 use super::surface_element::{char_advance, push_border, rect, run};
-use crate::formula::refs::Axis;
-use crate::grid::cellfmt::{self, CellFmt};
-use crate::grid::scrollbar::{self, ScrollBar};
-use crate::grid::view::{self, CellEdit, CellRange, VisibleLine, col_name};
-use crate::grid::wrap;
 use crate::theme::Theme;
+use sheets::formula::refs::Axis;
+use sheets::grid::cellfmt::{self, CellFmt};
+use sheets::grid::scrollbar::{self, ScrollBar};
+use sheets::grid::view::{self, CellEdit, CellRange, VisibleLine, col_name};
+use sheets::grid::wrap;
 
 /// Horizontal padding inside a cell, unzoomed px.
 const CELL_PAD: f32 = 3.0;
@@ -855,12 +855,12 @@ impl<'a> Frame<'a> {
         let result = g.formula_value(r, c);
         let right = match (&by_cell, result) {
             (Some((_, numeric)), _) => *numeric,
-            (None, Some(v)) => matches!(v, crate::formula::value::Value::Number(_)),
+            (None, Some(v)) => matches!(v, sheets::formula::value::Value::Number(_)),
             (None, None) => g.right_aligned(c),
         } && !header_row;
-        let center = !header_row && g.style.align(c) == Some(crate::grid::style::Align::Center);
+        let center = !header_row && g.style.align(c) == Some(sheets::grid::style::Align::Center);
         let mut color = face.map_or(pal.fg, |f| theme.color(f, pal.fg));
-        if face.is_none() && matches!(result, Some(crate::formula::value::Value::Error(_))) {
+        if face.is_none() && matches!(result, Some(sheets::formula::value::Value::Error(_))) {
             color = theme.color("error", pal.warn);
         }
         if let Some(i) = fmt.text {
@@ -874,8 +874,8 @@ impl<'a> Frame<'a> {
         let cell_font = if fmt.bold { &self.bold } else { row_font };
         let is_numeric = match (&by_cell, result) {
             (Some((_, numeric)), _) => *numeric,
-            (None, Some(v)) => matches!(v, crate::formula::value::Value::Number(_)),
-            (None, None) => crate::grid::infer::cell_number(value).is_some(),
+            (None, Some(v)) => matches!(v, sheets::formula::value::Value::Number(_)),
+            (None, None) => sheets::grid::infer::cell_number(value).is_some(),
         } && !header_row;
         if fmt.wrap && !is_numeric {
             let lines = wrap::wrap_lines(value, self.wrap.chars(self.v.cols.size(c)));
@@ -932,8 +932,8 @@ impl<'a> Frame<'a> {
         // A number too wide shrinks or turns to ###; text (right-aligned by
         // its column) is clipped like any text.
         let numeric = match result {
-            Some(v) => matches!(v, crate::formula::value::Value::Number(_)),
-            None => crate::grid::infer::cell_number(&shown).is_some(),
+            Some(v) => matches!(v, sheets::formula::value::Value::Number(_)),
+            None => sheets::grid::infer::cell_number(&shown).is_some(),
         };
         if right && numeric && shown.chars().count() as f32 * char_w > avail {
             let n = (avail / char_w).floor().max(1.0) as usize;
@@ -1691,7 +1691,7 @@ fn fit_number(text: &str, width: usize) -> Option<String> {
     (0..frac.len()).rev().find_map(|d| {
         // Half away from zero on the decimal value, as Excel rounds
         // (`format!` alone rounds half to even), and never "-0".
-        let r = crate::formula::decimal::round(n, d as i32, crate::formula::decimal::Mode::Half);
+        let r = sheets::formula::decimal::round(n, d as i32, sheets::formula::decimal::Mode::Half);
         let r = if r == 0.0 { 0.0 } else { r };
         let s = format!("{r:.d$}");
         (s.chars().count() <= width).then_some(s)
@@ -1714,7 +1714,7 @@ fn formula_refs(text: &str, pal: &Palette) -> Vec<RefSpan> {
     if !text.starts_with('=') || text.contains('\n') {
         return Vec::new();
     }
-    crate::formula::parse::ref_spans(text)
+    sheets::formula::parse::ref_spans(text)
         .into_iter()
         .filter(|(_, r)| r.sheet.is_none())
         .enumerate()

@@ -7,7 +7,7 @@
 //! step, on commit (see [`Spread`]). A formula follows each cell the way a
 //! copy-down moves it: unanchored references shift.
 //!
-//! [`GridView::cursors`]: crate::grid::view::GridView::cursors
+//! [`GridView::cursors`]: sheets::grid::view::GridView::cursors
 
 use std::borrow::Cow;
 
@@ -15,9 +15,9 @@ use gpui::Context;
 
 use super::grid::GridDoc;
 use super::*;
-use crate::formula::refs::Axis;
-use crate::grid::cmd::{Dir, GridCmd};
-use crate::grid::view::{CellEdit, CellRange, Pos, Spread};
+use sheets::formula::refs::Axis;
+use sheets::grid::cmd::{Dir, GridCmd};
+use sheets::grid::view::{CellEdit, CellRange, Pos, Spread};
 
 /// Most cursors `s` makes (each is drawn and edited).
 const MAX_CURSORS: usize = 10_000;

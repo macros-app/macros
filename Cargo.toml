@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/byte-ot", "crates/mux-protocol", "crates/rustty", "crates/tailnet"]
+members = [".", "crates/byte-ot", "crates/mux-protocol", "crates/rustty", "crates/sheets", "crates/tailnet"]
 
 [package]
 name = "macros"
@@ -122,6 +122,9 @@ codebook-tree-sitter-typst = "0.12.1"
 # VT500/xterm/Kitty parser, 12-byte packed cell grid with scrollback reflow,
 # and cross-platform PTY driver (POSIX PTY on Unix, ConPTY on Windows).
 rustty = { version = "0.1", path = "crates/rustty" }
+# Pure-Rust spreadsheet data model (CSV/TSV), Excel formula engine, and
+# from-scratch .xlsx reader/writer.
+sheets = { version = "0.1", path = "crates/sheets" }
 # Decode raster images (PNG/JPEG/GIF/WebP) for Org inline-image display. Same
 # version GPUI uses, so `image::Frame` matches what `RenderImage::new` expects.
 # default-features off: the default format set also compiles bmp, ico, pnm,
@@ -156,14 +159,9 @@ encoding_rs = "0.8"
 # Grid buffer (src/grid/): SIMD byte search for the CSV record scanner
 # (`memchr3` over delimiter + CR + LF). Already in the tree via regex.
 memchr = "2"
-# Grid buffer string interner: FxHash is fast on the short keys typical of
-# spreadsheet cells. Already in the tree transitively.
+# Fast FxHash for content fingerprints and wrapped-row caches. Already in the
+# tree transitively.
 rustc-hash = "2"
-# Grid buffer string interner: `HashTable<u32>` stores only ids and re-hashes
-# from the arena on demand, so each distinct cell string is stored once (std's
-# HashMap would need the string — a second copy — as its key). Same version is
-# already in the tree; no default hasher needed since we bring FxHash.
-hashbrown = { version = "0.17", default-features = false }
 # Blocking TLS client sockets for the `tls-*` Scheme primitives (IMAP/SMTP
 # protocol code in Steel — macros-email-client) and our internal HTTP/1.1 client.
 # default-features off: the default provider is aws-lc-rs; we use ring for
@@ -265,12 +263,6 @@ gpui = { version = "0.3.0", package = "gpui-ce", features = ["test-support"] }
 gpui-platform = { version = "0.3.0", package = "gpui_ce_platform", features = [
     "test-support",
 ] }
-# Reference CSV reader for the grid parser's tests: generated inputs go through
-# both and the field values are compared. Not a runtime dependency — the grid
-# parser needs each field's and each record's exact source byte range (for
-# zero-copy Span cells and byte-exact saves), which csv-core's copy-into-an-
-# output-buffer API doesn't expose, and csv-core silently skips blank lines.
-csv-core = "0.1"
 # Mock control-plane / DERP / smoltcp client stack for offline tailnet integration tests.
 bytes = "1"
 h2 = "0.4"

@@ -78,7 +78,7 @@ fn undoing_a_column_move_restores_widths(cx: &mut TestAppContext) {
         let g = e.active.grid.as_ref().unwrap();
         assert_eq!(
             (g.view.cols.size(0), g.view.cols.size(1)),
-            (200.0, crate::grid::view::DEFAULT_COL_WIDTH)
+            (200.0, sheets::grid::view::DEFAULT_COL_WIDTH)
         );
     });
 }
@@ -205,7 +205,7 @@ fn same_named_workbooks_get_their_own_sheet_buffers(cx: &mut TestAppContext) {
     for p in [&a, &b] {
         std::fs::write(
             p,
-            include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").as_slice(),
+            include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").as_slice(),
         )
         .unwrap();
     }
@@ -327,7 +327,7 @@ fn hiding_columns_is_an_undo_step_in_order_with_inserts(cx: &mut TestAppContext)
 fn regression_sheet_buffer_write_over_its_workbook(cx: &mut TestAppContext) {
     let (ed, path) = setup(cx, NUMS, true);
     let book = path.with_file_name("multi.xlsx");
-    let orig = include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").to_vec();
+    let orig = include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").to_vec();
     std::fs::write(&book, &orig).unwrap();
     let b = book.clone();
     ed.update(cx, |e, cx| {
@@ -347,7 +347,7 @@ fn regression_sheet_buffer_write_over_its_workbook(cx: &mut TestAppContext) {
     let target = book.to_string_lossy().to_string();
     ed.update(cx, |e, cx| e.write_buffer_to(&target, cx));
     settle(&ed, cx);
-    let after = crate::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
+    let after = sheets::xlsx::read(&std::fs::read(&book).unwrap()).unwrap();
     let names: Vec<String> = after.sheets.iter().map(|s| s.name.clone()).collect();
     assert_eq!(
         names,
@@ -429,7 +429,7 @@ fn editing_waits_for_the_background_load(cx: &mut TestAppContext) {
         // RET / F2 is refused like typing: the prefix is replaced when the
         // load lands, and an edit made to it would be lost.
         e.grid_goto_address("B2", cx);
-        e.grid_command(crate::grid::cmd::GridCmd::EditEnd, cx);
+        e.grid_command(sheets::grid::cmd::GridCmd::EditEnd, cx);
         assert!(e.active.grid.as_ref().unwrap().view.edit.is_none());
         assert!(e.status.contains("Still loading"), "{}", e.status);
         assert!(!e.active.modified);
@@ -442,7 +442,7 @@ fn regression_quit_save_after_edit_during_load_truncates(cx: &mut TestAppContext
     let (big, s) = regression_big(&path);
     ed.update(cx, |e, cx| {
         e.open_grid("big.csv".into(), big.clone(), s.clone().into_bytes(), cx);
-        e.grid_command(crate::grid::cmd::GridCmd::EditEnd, cx);
+        e.grid_command(sheets::grid::cmd::GridCmd::EditEnd, cx);
         e.grid_edit_input("X", cx);
         e.grid_commit_edit(0, 0, cx);
         // C-x C-c → "yes" (and `:wqa`).
@@ -528,7 +528,7 @@ fn regression_sheet_buffer_goes_stale_when_the_workbook_changes_on_disk(cx: &mut
     let book = path.with_file_name("multi.xlsx");
     std::fs::write(
         &book,
-        include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").as_slice(),
+        include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").as_slice(),
     )
     .unwrap();
     let b = book.clone();
@@ -547,7 +547,7 @@ fn regression_sheet_buffer_goes_stale_when_the_workbook_changes_on_disk(cx: &mut
     std::fs::copy(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/xlsx/testdata/pkg/multi_changed.xlsx"
+            "/crates/sheets/src/xlsx/testdata/pkg/multi_changed.xlsx"
         ),
         &book,
     )
@@ -573,7 +573,7 @@ fn regression_quit_save_yes_discards_edited_sheet_buffer(cx: &mut TestAppContext
     let book = path.with_file_name("multi.xlsx");
     std::fs::write(
         &book,
-        include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").as_slice(),
+        include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").as_slice(),
     )
     .unwrap();
     let b = book.clone();
@@ -632,17 +632,17 @@ fn regression_before_save_hook_switching_buffers_writes_wrong_grid(cx: &mut Test
 fn regression_formula_book(n: usize) -> Vec<u8> {
     let mut cells = Vec::new();
     for i in 0..n {
-        cells.push((i, 0, crate::xlsx::XValue::Number(i as f64), None));
+        cells.push((i, 0, sheets::xlsx::XValue::Number(i as f64), None));
         cells.push((
             i,
             1,
-            crate::xlsx::XValue::Number(0.0),
+            sheets::xlsx::XValue::Number(0.0),
             Some(format!("A{}*2", i + 1)),
         ));
     }
-    crate::xlsx::write(
+    sheets::xlsx::write(
         "Data",
-        cells.iter().map(|(r, c, v, f)| crate::xlsx::WriteCell {
+        cells.iter().map(|(r, c, v, f)| sheets::xlsx::WriteCell {
             row: *r,
             col: *c,
             value: v,
@@ -707,7 +707,7 @@ fn regression_sheet_opened_after_an_edit_reads_the_file_not_the_edit(cx: &mut Te
     let book = path.with_file_name("multi.xlsx");
     std::fs::write(
         &book,
-        include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").as_slice(),
+        include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").as_slice(),
     )
     .unwrap();
     let b = book.clone();
@@ -735,10 +735,10 @@ fn regression_sheet_opened_after_an_edit_reads_the_file_not_the_edit(cx: &mut Te
 fn regression_revert_to_unreadable_xlsx_claims_success(cx: &mut TestAppContext) {
     let (ed, path) = setup(cx, "a\n1\n", false);
     let x = path.with_extension("xlsx");
-    let cells = [(0, 0, crate::xlsx::XValue::Text("n".into()), None::<&str>)];
-    let bytes = crate::xlsx::write(
+    let cells = [(0, 0, sheets::xlsx::XValue::Text("n".into()), None::<&str>)];
+    let bytes = sheets::xlsx::write(
         "Data",
-        cells.iter().map(|(r, c, v, f)| crate::xlsx::WriteCell {
+        cells.iter().map(|(r, c, v, f)| sheets::xlsx::WriteCell {
             row: *r,
             col: *c,
             value: v,
@@ -811,12 +811,12 @@ fn regression_write_xlsx_grid_as_csv_writes_a_zip(cx: &mut TestAppContext) {
     let (ed, path) = setup(cx, "a\n1\n", false);
     let x = path.with_extension("xlsx");
     let cells = [
-        (0, 0, crate::xlsx::XValue::Text("n".into()), None::<&str>),
-        (1, 0, crate::xlsx::XValue::Number(4.0), None),
+        (0, 0, sheets::xlsx::XValue::Text("n".into()), None::<&str>),
+        (1, 0, sheets::xlsx::XValue::Number(4.0), None),
     ];
-    let bytes = crate::xlsx::write(
+    let bytes = sheets::xlsx::write(
         "Data",
-        cells.iter().map(|(r, c, v, f)| crate::xlsx::WriteCell {
+        cells.iter().map(|(r, c, v, f)| sheets::xlsx::WriteCell {
             row: *r,
             col: *c,
             value: v,

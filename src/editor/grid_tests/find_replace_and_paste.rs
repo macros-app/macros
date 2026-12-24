@@ -287,7 +287,7 @@ fn paste_values_across_sheets(cx: &mut TestAppContext) {
     let book = path.with_file_name("multi.xlsx");
     std::fs::write(
         &book,
-        include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").as_slice(),
+        include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").as_slice(),
     )
     .unwrap();
     let b = book.clone();

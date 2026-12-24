@@ -8,8 +8,8 @@ use gpui::Context;
 
 use super::super::*;
 use super::*;
-use crate::grid::model::Workbook;
-use crate::grid::view::cell_name;
+use sheets::grid::model::Workbook;
+use sheets::grid::view::cell_name;
 
 impl Editor {
     // --- Opening ---------------------------------------------------------------
@@ -93,7 +93,7 @@ impl Editor {
                 }
             }
         } else if total <= SYNC_PARSE_LIMIT {
-            match crate::grid::parse::parse_now(bytes, ext.as_deref()) {
+            match sheets::grid::parse::parse_now(bytes, ext.as_deref()) {
                 Ok(wb) => (wb, None),
                 Err(err) => {
                     self.echo(format!("Could not open {name} as a grid: {err}"), cx);
@@ -101,7 +101,7 @@ impl Editor {
                 }
             }
         } else {
-            let prefix = crate::grid::parse::parse_prefix(&bytes, ext.as_deref(), PREFIX_ROWS);
+            let prefix = sheets::grid::parse::parse_prefix(&bytes, ext.as_deref(), PREFIX_ROWS);
             (prefix, Some(bytes))
         };
         let mut grid = GridDoc::new(wb, ext.clone(), hash, &self.grid_ui.opts);
@@ -202,7 +202,7 @@ impl Editor {
     ) {
         let parse_cancel = cancel.clone();
         let task = cx.background_executor().spawn(async move {
-            crate::grid::parse::parse(bytes, ext.as_deref(), &parse_cancel, &progress)
+            sheets::grid::parse::parse(bytes, ext.as_deref(), &parse_cancel, &progress)
         });
         // A ticking repaint so the "Loading… 45%" indicator moves.
         let ticker_cancel = cancel.clone();
@@ -246,7 +246,7 @@ impl Editor {
         &mut self,
         name: &str,
         cancel: &Arc<AtomicBool>,
-        result: Result<Workbook, crate::grid::parse::ParseError>,
+        result: Result<Workbook, sheets::grid::parse::ParseError>,
         cx: &mut Context<Self>,
     ) {
         let opts = self.grid_ui.opts.clone();
@@ -302,7 +302,7 @@ impl Editor {
         let text = self.active.buffer.full_text();
         let ext = self.active.path.as_deref().and_then(ext_of);
         let modified = self.active.modified;
-        match crate::grid::parse::parse_now(text.into_bytes(), ext.as_deref()) {
+        match sheets::grid::parse::parse_now(text.into_bytes(), ext.as_deref()) {
             Ok(wb) => {
                 let disk = self
                     .active
@@ -524,7 +524,7 @@ impl Editor {
             )?))
         } else if total <= SYNC_PARSE_LIMIT {
             Parsed::Csv(Box::new(
-                crate::grid::parse::parse_now(bytes.clone(), ext.as_deref())
+                sheets::grid::parse::parse_now(bytes.clone(), ext.as_deref())
                     .map_err(|e| e.to_string())?,
             ))
         } else {
@@ -585,7 +585,7 @@ impl Editor {
                 }
             }
             Parsed::Big => {
-                g.wb = crate::grid::parse::parse_prefix(&bytes, ext.as_deref(), PREFIX_ROWS);
+                g.wb = sheets::grid::parse::parse_prefix(&bytes, ext.as_deref(), PREFIX_ROWS);
                 let cancel = Arc::new(AtomicBool::new(false));
                 let progress = Arc::new(AtomicUsize::new(0));
                 // A save requested during the previous load still applies.
@@ -717,7 +717,7 @@ impl Editor {
         }
         // A text buffer saves UTF-8; a UTF-16 / Windows-1252 file would come
         // back re-encoded, so those stay grid-only.
-        if g.wb.dialect().encoding != crate::grid::dialect::Encoding::Utf8 {
+        if g.wb.dialect().encoding != sheets::grid::dialect::Encoding::Utf8 {
             self.echo(
                 "Raw view needs a UTF-8 file (this one is re-encoded on save only by the grid)",
                 cx,

@@ -45,7 +45,7 @@ pub fn argb_index(argb: u32) -> Option<u8> {
 }
 
 /// One cell's hand-set formatting. A color is an index into [`COLORS`]; a
-/// number format is an interned format code (see [`code`]).
+/// number format is an interned format code (see [`NumCode`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CellFmt {
     pub bold: bool,

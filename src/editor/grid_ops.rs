@@ -8,13 +8,13 @@ use gpui::Context;
 
 use super::grid::{GridDoc, PasteMode, RowFilter, SHEET, YankState};
 use super::*;
-use crate::formula::refs::Axis;
-use crate::grid::cellfmt::{self, CellFmt, NumCode};
-use crate::grid::cmd::GridCmd;
-use crate::grid::export;
-use crate::grid::series::next_in_series;
-use crate::grid::style::RuleTest;
-use crate::grid::view::{self, CellRange, Pos, SelKind, cell_name, col_name};
+use sheets::formula::refs::Axis;
+use sheets::grid::cellfmt::{self, CellFmt, NumCode};
+use sheets::grid::cmd::GridCmd;
+use sheets::grid::export;
+use sheets::grid::series::next_in_series;
+use sheets::grid::style::RuleTest;
+use sheets::grid::view::{self, CellRange, Pos, SelKind, cell_name, col_name};
 
 /// Distinct values offered by `grid-complete-cell` when a column has no
 /// declared choices.
@@ -185,7 +185,7 @@ impl GridDoc {
     /// first. The rows looked at are the selection's when it spans more
     /// than one row, else the whole sheet's; the header row never takes
     /// part, and neither do rows a filter hides (so nothing you can't see
-    /// is deleted). Values compare as [`crate::grid::dedup`] describes.
+    /// is deleted). Values compare as [`sheets::grid::dedup`] describes.
     /// Whole rows go, as one undo step: formulas and formatting follow as
     /// for a row delete. Returns the message for the echo area.
     pub(super) fn remove_duplicates(&mut self, keys: Option<Vec<usize>>) -> Result<String, String> {
@@ -213,7 +213,7 @@ impl GridDoc {
         }
         let first = r0.max(usize::from(self.wb.header(SHEET)));
         let checked: Vec<usize> = (first..=r1).filter(|&r| self.row_shown(r)).collect();
-        let dups = crate::grid::dedup::duplicate_rows(checked.iter().copied(), &keys, |r, c| {
+        let dups = sheets::grid::dedup::duplicate_rows(checked.iter().copied(), &keys, |r, c| {
             self.cell(r, c)
         });
         if !dups.is_empty() {
@@ -728,7 +728,7 @@ impl Editor {
         let formula = (text.len() > 1 && text.starts_with('='))
             .then(|| {
                 let stored = super::grid_formula::stored_input(&text);
-                crate::formula::engine::input_text(&stored).into_owned()
+                sheets::formula::engine::input_text(&stored).into_owned()
             })
             .filter(|f| f.starts_with('='));
         let edits: Vec<(usize, usize, String)> = cells
@@ -1122,7 +1122,7 @@ impl Editor {
             return;
         };
         let csv = export::to_csv(&rows);
-        let wb = match crate::grid::parse::parse_now(csv.into_bytes(), Some("csv")) {
+        let wb = match sheets::grid::parse::parse_now(csv.into_bytes(), Some("csv")) {
             Ok(mut wb) => {
                 wb.set_header(SHEET, header);
                 wb
@@ -1346,7 +1346,7 @@ mod tests {
     #[test]
     fn narrowing_follows_moved_rows() {
         let wb =
-            crate::grid::parse::parse_now(b"k\n0\n1\n2\n3\n4\n5\n".to_vec(), Some("csv")).unwrap();
+            sheets::grid::parse::parse_now(b"k\n0\n1\n2\n3\n4\n5\n".to_vec(), Some("csv")).unwrap();
         let mut g = GridDoc::new(wb, Some("csv".into()), 0, &Default::default());
         g.filters.push(RowFilter::Rows {
             rows: vec![2, 3, 5],

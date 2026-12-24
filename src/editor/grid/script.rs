@@ -4,11 +4,11 @@ use gpui::Context;
 
 use super::super::*;
 use super::*;
-use crate::formula::refs::Axis;
-use crate::grid::cellfmt::{self, CellFmt, NumCode};
-use crate::grid::cmd::{GridCmd, GridInvocation, GridOp};
-use crate::grid::style::RuleTest;
-use crate::grid::view::{SelKind, cell_name, parse_address};
+use sheets::formula::refs::Axis;
+use sheets::grid::cellfmt::{self, CellFmt, NumCode};
+use sheets::grid::cmd::{GridCmd, GridInvocation, GridOp};
+use sheets::grid::style::RuleTest;
+use sheets::grid::view::{SelKind, cell_name, parse_address};
 
 impl Editor {
     // --- After every command --------------------------------------------------
@@ -33,7 +33,7 @@ impl Editor {
             self.echo(
                 format!(
                     "Not written: that would stretch the sheet past {} cells",
-                    group_thousands(crate::grid::model::MAX_CELLS as f64)
+                    group_thousands(sheets::grid::model::MAX_CELLS as f64)
                 ),
                 cx,
             );
@@ -383,9 +383,9 @@ impl Editor {
                     "grid-highlight-rule"
                 };
                 let added = RuleTest::parse(&op, &value).and_then(|test| {
-                    g.style.add_rule(crate::grid::style::Rule {
+                    g.style.add_rule(sheets::grid::style::Rule {
                         row,
-                        ..crate::grid::style::Rule::new(col, test, face)
+                        ..sheets::grid::style::Rule::new(col, test, face)
                     })
                 });
                 match added {
@@ -424,7 +424,7 @@ impl Editor {
                 bad_color: Some(name),
                 ..
             } => {
-                let names = crate::grid::cellfmt::COLORS.join(" ");
+                let names = sheets::grid::cellfmt::COLORS.join(" ");
                 error = Some(format!(
                     "grid: unknown color {name:?} (one of: {names}, or #f)"
                 ));
@@ -445,7 +445,7 @@ impl Editor {
             Align {
                 col: Some(c),
                 align,
-            } => match crate::grid::style::Align::parse(&align) {
+            } => match sheets::grid::style::Align::parse(&align) {
                 Ok(a) => g.style.set_align(c, a),
                 Err(e) => error = Some(format!("grid-column-align: {e}")),
             },
@@ -496,7 +496,7 @@ impl Editor {
             }
             Choices { col: None, .. } => error = Some("grid-column-choices: invalid column".into()),
             RemoveDuplicates(names) => {
-                use crate::grid::cmd::ColName;
+                use sheets::grid::cmd::ColName;
                 let mut keys = Vec::new();
                 for name in names.iter().flatten() {
                     match name {
@@ -572,7 +572,7 @@ impl Editor {
                 helper,
             } => self.grid_register_function(name, source, helper, cx),
             E::GridOption(opt) => {
-                use crate::grid::cmd::GridOption as O;
+                use sheets::grid::cmd::GridOption as O;
                 match opt {
                     O::DefaultColumnWidth(px) if px.is_finite() && px > 0.0 => {
                         self.grid_ui.opts.default_col_width = px

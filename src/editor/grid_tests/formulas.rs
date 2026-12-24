@@ -111,7 +111,7 @@ fn csv_with_formulas_must_be_saved_as_xlsx(cx: &mut TestAppContext) {
     });
     assert_eq!(std::fs::read_to_string(&path).unwrap(), CSV);
     // The .xlsx reads back with the formula and its value.
-    let book = crate::xlsx::read(&std::fs::read(&xlsx).unwrap()).unwrap();
+    let book = sheets::xlsx::read(&std::fs::read(&xlsx).unwrap()).unwrap();
     let f = book.sheets[0]
         .cells
         .iter()
@@ -119,9 +119,9 @@ fn csv_with_formulas_must_be_saved_as_xlsx(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(
         f.formula,
-        Some(crate::xlsx::XFormula::Normal("B2*2".into()))
+        Some(sheets::xlsx::XFormula::Normal("B2*2".into()))
     );
-    assert_eq!(f.value, crate::xlsx::XValue::Number(6.0));
+    assert_eq!(f.value, sheets::xlsx::XValue::Number(6.0));
     let text = book.sheets[0]
         .cells
         .iter()
@@ -129,7 +129,7 @@ fn csv_with_formulas_must_be_saved_as_xlsx(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(
         text.value,
-        crate::xlsx::XValue::Text("007".into()),
+        sheets::xlsx::XValue::Text("007".into()),
         "kept as typed"
     );
     // Further saves write the .xlsx in place.
@@ -144,13 +144,13 @@ fn xlsx_files_open_with_formulas(cx: &mut TestAppContext) {
     // Write an .xlsx beside the CSV and open it.
     let x = path.with_extension("xlsx");
     let cells = [
-        (0, 0, crate::xlsx::XValue::Text("n".into()), None),
-        (1, 0, crate::xlsx::XValue::Number(4.0), None),
-        (2, 0, crate::xlsx::XValue::Number(0.0), Some("A2*A2")),
+        (0, 0, sheets::xlsx::XValue::Text("n".into()), None),
+        (1, 0, sheets::xlsx::XValue::Number(4.0), None),
+        (2, 0, sheets::xlsx::XValue::Number(0.0), Some("A2*A2")),
     ];
-    let bytes = crate::xlsx::write(
+    let bytes = sheets::xlsx::write(
         "Data",
-        cells.iter().map(|(r, c, v, f)| crate::xlsx::WriteCell {
+        cells.iter().map(|(r, c, v, f)| sheets::xlsx::WriteCell {
             row: *r,
             col: *c,
             value: v,
@@ -216,7 +216,7 @@ fn dynamic_arrays_spill_block_and_round_trip_through_xlsx(cx: &mut TestAppContex
     ed.update(cx, |e, cx| e.grid_save_as_xlsx(&xlsx.to_string_lossy(), cx));
     settle(&ed, cx);
     let bytes = std::fs::read(&xlsx).unwrap();
-    let book = crate::xlsx::read(&bytes).unwrap();
+    let book = sheets::xlsx::read(&bytes).unwrap();
     assert!(book.not_preserved.is_empty(), "{:?}", book.not_preserved);
     let at = |r: usize, c: usize| {
         book.sheets[0]
@@ -228,17 +228,17 @@ fn dynamic_arrays_spill_block_and_round_trip_through_xlsx(cx: &mut TestAppContex
     };
     assert_eq!(
         at(0, 3).formula,
-        Some(crate::xlsx::XFormula::Dynamic {
+        Some(sheets::xlsx::XFormula::Dynamic {
             text: "_xlfn._xlws.SORT(A2:B4,2)".into(),
             range: "D1:E3".into()
         })
     );
-    assert_eq!(at(0, 3).value, crate::xlsx::XValue::Text("a".into()));
+    assert_eq!(at(0, 3).value, sheets::xlsx::XValue::Text("a".into()));
     assert_eq!(at(1, 4).formula, None);
-    assert_eq!(at(1, 4).value, crate::xlsx::XValue::Number(2.0));
+    assert_eq!(at(1, 4).value, sheets::xlsx::XValue::Number(2.0));
     assert_eq!(
         at(0, 6).formula,
-        Some(crate::xlsx::XFormula::Dynamic {
+        Some(sheets::xlsx::XFormula::Dynamic {
             text: "SUM(_xlfn.ANCHORARRAY(D1))".into(),
             range: "G1".into()
         })
@@ -260,15 +260,15 @@ fn xlsx_formulas_from_before_dynamic_arrays_keep_intersecting(cx: &mut TestAppCo
     let (ed, path) = setup(cx, "a\n1\n", true);
     let x = path.with_extension("xlsx");
     let cells = [
-        (0, 0, crate::xlsx::XValue::Number(1.0), None),
-        (1, 0, crate::xlsx::XValue::Number(2.0), None),
-        (2, 0, crate::xlsx::XValue::Number(3.0), None),
-        (1, 1, crate::xlsx::XValue::Number(20.0), Some("A1:A3*10")),
-        (1, 2, crate::xlsx::XValue::Number(6.0), Some("SUM(A1:A3)")),
+        (0, 0, sheets::xlsx::XValue::Number(1.0), None),
+        (1, 0, sheets::xlsx::XValue::Number(2.0), None),
+        (2, 0, sheets::xlsx::XValue::Number(3.0), None),
+        (1, 1, sheets::xlsx::XValue::Number(20.0), Some("A1:A3*10")),
+        (1, 2, sheets::xlsx::XValue::Number(6.0), Some("SUM(A1:A3)")),
     ];
-    let bytes = crate::xlsx::write(
+    let bytes = sheets::xlsx::write(
         "Data",
-        cells.iter().map(|(r, c, v, f)| crate::xlsx::WriteCell {
+        cells.iter().map(|(r, c, v, f)| sheets::xlsx::WriteCell {
             row: *r,
             col: *c,
             value: v,
@@ -290,7 +290,7 @@ fn xlsx_formulas_from_before_dynamic_arrays_keep_intersecting(cx: &mut TestAppCo
     assert_eq!(source(&ed, cx, 1, 2), "=SUM(A1:A3)");
     // Saved back the old way.
     save(&ed, cx);
-    let book = crate::xlsx::read(&std::fs::read(&x).unwrap()).unwrap();
+    let book = sheets::xlsx::read(&std::fs::read(&x).unwrap()).unwrap();
     let b2 = book.sheets[0]
         .cells
         .iter()
@@ -298,7 +298,7 @@ fn xlsx_formulas_from_before_dynamic_arrays_keep_intersecting(cx: &mut TestAppCo
         .unwrap();
     assert_eq!(
         b2.formula,
-        Some(crate::xlsx::XFormula::Normal("A1:A3*10".into()))
+        Some(sheets::xlsx::XFormula::Normal("A1:A3*10".into()))
     );
 }
 
@@ -401,7 +401,7 @@ fn show_formulas_and_trace(cx: &mut TestAppContext) {
     keys(&ed, cx, "g [");
     ed.read_with(cx, |e, _| {
         let g = e.active.grid.as_ref().unwrap();
-        let cell = crate::grid::view::CellRange::cell;
+        let cell = sheets::grid::view::CellRange::cell;
         assert_eq!(g.view.trace, vec![cell((1, 1)), cell((2, 1))]);
     });
     ed.update(cx, |e, cx| e.grid_goto_address("B3", cx));
@@ -409,7 +409,7 @@ fn show_formulas_and_trace(cx: &mut TestAppContext) {
     ed.read_with(cx, |e, _| {
         assert_eq!(
             e.active.grid.as_ref().unwrap().view.trace,
-            vec![crate::grid::view::CellRange::cell((1, 3))]
+            vec![sheets::grid::view::CellRange::cell((1, 3))]
         );
     });
 }
@@ -429,7 +429,7 @@ fn enter_closes_open_parentheses(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn formatting_by_hand_cycles_undoes_and_follows_sorts(cx: &mut TestAppContext) {
-    use crate::grid::cellfmt::color_index;
+    use sheets::grid::cellfmt::color_index;
     let (ed, path) = setup(cx, NUMS, false);
     let red = color_index("red");
     let orange = color_index("orange");
@@ -494,7 +494,7 @@ fn evil_formatting_keys_and_repeat(cx: &mut TestAppContext) {
     assert!(f.bold);
     assert_eq!(
         f.fill,
-        crate::grid::cellfmt::color_index("yellow"),
+        sheets::grid::cellfmt::color_index("yellow"),
         "three steps"
     );
     keys(&ed, cx, "alt-o d");
@@ -507,7 +507,7 @@ fn xlsx_sheets_list_and_open_as_buffers(cx: &mut TestAppContext) {
     let book = path.with_file_name("multi.xlsx");
     std::fs::write(
         &book,
-        include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").as_slice(),
+        include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").as_slice(),
     )
     .unwrap();
     let b = book.clone();
@@ -566,7 +566,7 @@ fn formulas_read_other_sheets_live(cx: &mut TestAppContext) {
     let book = path.with_file_name("multi.xlsx");
     std::fs::write(
         &book,
-        include_bytes!("../../xlsx/testdata/pkg/multi.xlsx").as_slice(),
+        include_bytes!("../../../crates/sheets/src/xlsx/testdata/pkg/multi.xlsx").as_slice(),
     )
     .unwrap();
     let b = book.clone();

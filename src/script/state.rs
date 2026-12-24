@@ -270,9 +270,9 @@ pub struct GridSnapshot {
     /// Every cell, for the synchronous `grid-cell` / `grid-column-values`
     /// reads; `None` when the grid is too large to copy per change (those
     /// reads then report an error and `grid-read-range` remains).
-    pub cells: Option<Arc<crate::grid::model::CellsSnapshot>>,
+    pub cells: Option<Arc<sheets::grid::model::CellsSnapshot>>,
     /// The active row filter, for `(grid-row-visible? r)`.
-    pub filter: Option<Arc<crate::grid::view::Only>>,
+    pub filter: Option<Arc<sheets::grid::view::Only>>,
     /// Rows shown (all rows when unfiltered).
     pub visible_rows: usize,
     /// An `.xlsx`'s sheet names (empty for CSV), and the one shown.

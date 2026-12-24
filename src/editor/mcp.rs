@@ -859,8 +859,8 @@ const GRID_TEXT_ROWS: usize = 1000;
 /// the grid shows (a formula's result); the formulas follow, and with
 /// `faces`, the cells formatted by hand.
 fn grid_text(g: &super::grid::GridDoc, lines: Option<(usize, usize)>, faces: bool) -> String {
-    use crate::grid::cellfmt::color_name;
-    use crate::grid::view::{cell_name, col_name, range_name};
+    use sheets::grid::cellfmt::color_name;
+    use sheets::grid::view::{cell_name, col_name, range_name};
     let (rows, cols) = g.used();
     let mut out = format!(
         "grid: {rows} rows x {cols} columns, header row: {}\n",

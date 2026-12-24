@@ -11,7 +11,7 @@
 //! **Dependencies.** Each formula's precedents are the rectangles its
 //! references cover. A reverse index answers "which formulas read cell
 //! (r, c)?": a hash map for single cells, per-column interval lists for
-//! ranges up to [`WIDE`] columns wide, and a short list for wider ones
+//! ranges up to `WIDE` columns wide, and a short list for wider ones
 //! (`1:1`, `A1:ZZ9`).
 //!
 //! **Recalculation.** An edit marks the formulas downstream of the changed

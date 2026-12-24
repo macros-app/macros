@@ -5011,7 +5011,6 @@ dependencies = [
  "cc",
  "codebook-tree-sitter-latex",
  "codebook-tree-sitter-typst",
- "csv-core",
  "encoding_rs",
  "flate2",
  "futures",
@@ -5022,7 +5021,6 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "h2",
- "hashbrown 0.17.2",
  "http",
  "ignore",
  "image",
@@ -5047,6 +5045,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "sheets",
  "smoltcp",
  "steel-core",
  "streaming-iterator",
@@ -7510,6 +7509,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "673aacfea9afcf271e69d700140dc2a3e2ff44b1092dd0de71fdd4e5c26672a2"
 dependencies = [
  "allocator-api2",
+]
+
+[[package]]
+name = "sheets"
+version = "0.1.0"
+dependencies = [
+ "csv-core",
+ "encoding_rs",
+ "hashbrown 0.17.2",
+ "memchr",
+ "regex",
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

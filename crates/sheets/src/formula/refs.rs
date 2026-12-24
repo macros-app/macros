@@ -6,7 +6,7 @@
 //! - Copying, filling, pasting, and sorting move a formula: its *unanchored*
 //!   coordinates move with it ([`translate`]), `$` ones stay.
 //! - Moving rows or columns (org-table `M-arrows`) moves cells, so every
-//!   reference *to* a moved cell follows it ([`remap_rows`], [`remap_cols`]).
+//!   reference *to* a moved cell follows it ([`remap`]).
 //!
 //! Each function edits the expression in place and returns whether anything
 //! changed (so callers only rewrite cells whose text actually changes).

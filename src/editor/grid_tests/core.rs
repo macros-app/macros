@@ -129,11 +129,11 @@ fn resize_widen_autofit_and_undo(cx: &mut TestAppContext) {
     let width = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
         ed.read_with(cx, |e, _| e.active.grid.as_ref().unwrap().view.cols.size(2))
     };
-    assert_eq!(width(&ed, cx), crate::grid::view::DEFAULT_COL_WIDTH);
+    assert_eq!(width(&ed, cx), sheets::grid::view::DEFAULT_COL_WIDTH);
     keys(&ed, cx, "l l >");
-    assert!(width(&ed, cx) > crate::grid::view::DEFAULT_COL_WIDTH);
+    assert!(width(&ed, cx) > sheets::grid::view::DEFAULT_COL_WIDTH);
     keys(&ed, cx, "u");
-    assert_eq!(width(&ed, cx), crate::grid::view::DEFAULT_COL_WIDTH);
+    assert_eq!(width(&ed, cx), sheets::grid::view::DEFAULT_COL_WIDTH);
 }
 
 #[gpui::test]
@@ -264,7 +264,7 @@ fn frozen_columns_stay_while_scrolling_and_the_cursor_stays_visible(cx: &mut Tes
     };
     let (a, b, x0, x1, fw, vw) = visible(&ed, cx);
     assert_eq!(cursor(&ed, cx).1, 39);
-    assert_eq!((a, b), (0.0, crate::grid::view::DEFAULT_COL_WIDTH));
+    assert_eq!((a, b), (0.0, sheets::grid::view::DEFAULT_COL_WIDTH));
     assert!(
         x0 >= fw && x1 <= vw + 1e-6,
         "cursor at {x0}..{x1}, band {fw}"

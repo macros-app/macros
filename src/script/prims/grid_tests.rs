@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::grid::cmd::{ColName, GridOp, GridOption};
-use crate::grid::model::{SortKind, Workbook};
+use sheets::grid::cmd::{ColName, GridOp, GridOption};
+use sheets::grid::model::{SortKind, Workbook};
 use crate::script::{EditorCommand, EditorSnapshot, GridSnapshot, ScriptEngine};
 
 /// An engine whose active buffer is a 3×2 grid with a header row.
@@ -35,7 +35,7 @@ fn grid_engine() -> ScriptEngine {
             zoom: 125.0,
             formula: Some("=B2*2".into()),
             cells: Some(Arc::new(wb.cells_snapshot(0))),
-            filter: Some(Arc::new(crate::grid::view::Only {
+            filter: Some(Arc::new(sheets::grid::view::Only {
                 shown: vec![0, 2],
                 end: 3,
             })),

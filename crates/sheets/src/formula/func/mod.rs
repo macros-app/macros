@@ -175,7 +175,7 @@ pub struct FuncDef {
     /// typed (see [`sigs`]).
     pub sig: &'static str,
     /// The body, its result already converted to a cell value (see
-    /// [`args::def`]).
+    /// `args::def`).
     pub f: fn(&[Arg], &mut dyn Ctx) -> Value,
     /// For a dynamic-array function (`FILTER`, `SEQUENCE`, …), the body
     /// returning its whole array, which a formula spills; `f` then gives

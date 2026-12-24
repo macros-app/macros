@@ -41,7 +41,7 @@ fn default_client_name() -> String {
 fn wire_cell_to_stored(cell: &WireGridCell) -> (String, bool) {
     if let Some(raw) = cell.raw.as_deref() {
         if raw.starts_with('=') {
-            (crate::formula::engine::store_formula(raw), true)
+            (sheets::formula::engine::store_formula(raw), true)
         } else {
             (raw.to_string(), false)
         }
@@ -1795,7 +1795,7 @@ impl Editor {
                 (c.row, c.col, stored)
             })
             .collect();
-        let wb = crate::grid::model::Workbook::from_cells(sheet_name, cells);
+        let wb = sheets::grid::model::Workbook::from_cells(sheet_name, cells);
         let mut gd = grid::GridDoc::new(wb, Some("csv".into()), 0, &self.grid_ui.opts);
         if let Some(s) = meta.sheets.get(viewport.sheet) {
             gd.view.frozen_rows = s.frozen_rows;
@@ -2296,7 +2296,7 @@ mod tests {
         // Host opens notes.txt, sheet.csv, bin.dat, then focuses host.rs; creates pairing QR.
         let (pair_uri, qr_path) = host_ed.update(cx, |e, cx| {
             e.switch_to_doc(make_document("notes.txt".into(), None, "hello"));
-            let wb = crate::grid::model::Workbook::from_cells(
+            let wb = sheets::grid::model::Workbook::from_cells(
                 "Sheet1",
                 vec![(0, 0, "42".into()), (1, 0, "58".into())],
             );

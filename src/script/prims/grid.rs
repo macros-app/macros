@@ -30,14 +30,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_grid_api(reg, queue, snapshot);
 }
 
-fn grid_push(queue: &Queue) -> impl Fn(crate::grid::cmd::GridOp) + Clone + 'static {
+fn grid_push(queue: &Queue) -> impl Fn(sheets::grid::cmd::GridOp) + Clone + 'static {
     let q = queue.clone();
     move |op| q.push(EditorCommand::GridOp(op))
 }
 
 /// The grid customization API (see `scheme/grid.scm` for the overview):
 /// reads from the published [`GridSnapshot`], and queued
-/// [`GridOp`](crate::grid::cmd::GridOp)s for edits, structure, view, and
+/// [`GridOp`](sheets::grid::cmd::GridOp)s for edits, structure, view, and
 /// declarative styling. Column arguments take a 0-based index or a column
 /// name (`"C"` / `'C`); rows are 0-based.
 fn register_grid_api(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapshot) {
@@ -121,7 +121,7 @@ fn register_reads(reg: &mut Registrar, snapshot: &SharedSnapshot) {
 }
 
 fn register_data(reg: &mut Registrar, queue: &Queue) {
-    use crate::grid::cmd::GridOp;
+    use sheets::grid::cmd::GridOp;
     let push = grid_push;
     // --- data -------------------------------------------------------------
     let p = push(queue);
@@ -200,7 +200,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
         p(GridOp::Sort {
             col: steel_col(&col),
             descending,
-            kind: crate::grid::model::SortKind::Auto,
+            kind: sheets::grid::model::SortKind::Auto,
         })
     });
     // `(grid-sort-as col descending? 'numeric)` — compare as 'alpha,
@@ -209,7 +209,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     reg.register_fn(
         "grid-sort-as",
         move |col: SteelVal, descending: bool, kind: SteelVal| -> Result<(), String> {
-            use crate::grid::model::SortKind;
+            use sheets::grid::model::SortKind;
             let kind = match steel_name(&kind).as_str() {
                 "auto" | "" => SortKind::Auto,
                 "alpha" | "text" => SortKind::Alpha,
@@ -246,7 +246,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     reg.register_fn(
         "grid-remove-duplicates-impl",
         move |cols: SteelVal| -> Result<(), String> {
-            use crate::grid::cmd::ColName;
+            use sheets::grid::cmd::ColName;
             let one = |v: &SteelVal| -> Result<Vec<ColName>, String> {
                 match v {
                     SteelVal::StringV(s) | SteelVal::SymbolV(s) => Ok(s
@@ -280,7 +280,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
 }
 
 fn register_view(reg: &mut Registrar, queue: &Queue) {
-    use crate::grid::cmd::GridOp;
+    use sheets::grid::cmd::GridOp;
     let push = grid_push;
     // --- view -------------------------------------------------------------
     let p = push(queue);
@@ -336,7 +336,7 @@ fn register_view(reg: &mut Registrar, queue: &Queue) {
 }
 
 fn register_styling(reg: &mut Registrar, queue: &Queue) {
-    use crate::grid::cmd::GridOp;
+    use sheets::grid::cmd::GridOp;
     let push = grid_push;
     // --- styling ----------------------------------------------------------
     let p = push(queue);
@@ -555,7 +555,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
 }
 
 fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapshot) {
-    use crate::grid::cmd::GridOp;
+    use sheets::grid::cmd::GridOp;
     let push = grid_push;
     // --- filtering ---------------------------------------------------------
     let p = push(queue);
@@ -599,7 +599,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
     // --- synchronous cell reads -------------------------------------------
     // From a copy published with the snapshot (re-made only after an edit),
     // for grids up to a million cells; bigger ones use `grid-read-range`.
-    let cells_of = |s: &EditorSnapshot| -> Result<Arc<crate::grid::model::CellsSnapshot>, String> {
+    let cells_of = |s: &EditorSnapshot| -> Result<Arc<sheets::grid::model::CellsSnapshot>, String> {
         let g = s
             .grid
             .as_ref()
@@ -656,14 +656,14 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
         // the range (rows a filter hides skipped) that replacing would
         // change, as `((row col old new) …)` in reading order — or an error
         // message string (bad regexp, empty FROM). `mode`: 'literal 'regexp
-        // 'raw 'raw-first (see `crate::grid::replace::Mode`). A formula
+        // 'raw 'raw-first (see `sheets::grid::replace::Mode`). A formula
         // matches by its source text. Changes nothing: the replace commands
         // in grid.scm write the result with grid-set-cells.
         let shared = snapshot.clone();
         reg.register_fn(
             "grid-replace-matches",
             move |from: String, to: String, mode: SteelVal, range: SteelVal| -> SteelVal {
-                use crate::grid::replace::{Mode, Replacer};
+                use sheets::grid::replace::{Mode, Replacer};
                 let err = |m: String| SteelVal::StringV(m.into());
                 let snap = shared.load();
                 let cells = match cells_of(&snap) {
@@ -722,9 +722,9 @@ fn register_options(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsho
     // --- editor-wide options ----------------------------------------------
     let option = |queue: &Queue| {
         let q = queue.clone();
-        move |o: crate::grid::cmd::GridOption| q.push(EditorCommand::GridOption(o))
+        move |o: sheets::grid::cmd::GridOption| q.push(EditorCommand::GridOption(o))
     };
-    use crate::grid::cmd::GridOption as O;
+    use sheets::grid::cmd::GridOption as O;
     let o = option(queue);
     reg.register_fn("grid-function-timeout", move |secs: SteelVal| {
         o(O::FunctionTimeout(steel_f64(&secs).unwrap_or(f64::NAN)))

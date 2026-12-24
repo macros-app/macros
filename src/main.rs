@@ -5,7 +5,6 @@
 // console of their own.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod a1;
 mod about_window;
 mod analyze;
 mod anvil;
@@ -17,11 +16,9 @@ mod diff;
 mod editor;
 mod element;
 mod filelock;
-mod formula;
 mod git;
 mod glass;
 mod grammar;
-mod grid;
 mod grid_fn;
 mod gui_settings;
 mod hexview;
@@ -56,7 +53,6 @@ mod transport;
 mod update;
 mod util;
 mod workspace;
-mod xlsx;
 
 use std::borrow::Cow;
 use std::path::PathBuf;

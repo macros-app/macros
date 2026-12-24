@@ -231,7 +231,7 @@ pub(crate) fn steel_index(v: &SteelVal) -> Option<usize> {
 /// `#f` (and anything else) is `None` — "every column" where that's allowed.
 pub(crate) fn steel_col(v: &SteelVal) -> Option<usize> {
     match v {
-        SteelVal::StringV(s) | SteelVal::SymbolV(s) => crate::grid::view::parse_col_name(s),
+        SteelVal::StringV(s) | SteelVal::SymbolV(s) => sheets::grid::view::parse_col_name(s),
         other => steel_index(other),
     }
 }
@@ -246,7 +246,7 @@ pub(crate) fn steel_palette_color(v: &SteelVal) -> (Option<u8>, Option<String>) 
     if name.is_empty() || name.eq_ignore_ascii_case("none") {
         return (None, None);
     }
-    match crate::grid::cellfmt::color_index(&name) {
+    match sheets::grid::cellfmt::color_index(&name) {
         Some(i) => (Some(i), None),
         None => (None, Some(name)),
     }

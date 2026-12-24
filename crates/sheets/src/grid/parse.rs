@@ -475,7 +475,7 @@ pub fn parse(
 /// The first `max_rows` records only, for an instant first paint while
 /// [`parse`] runs. Decodes just a window at the front of the file (growing it
 /// until enough whole records fit), so it costs the same on any file size.
-/// The result is marked incomplete ([`Workbook::is_complete`]) and must not be
+/// The result is marked incomplete (`!Workbook::complete()`) and must not be
 /// saved.
 pub fn parse_prefix(bytes: &[u8], ext_hint: Option<&str>, max_rows: usize) -> Workbook {
     let (encoding, bom) = dialect::detect_encoding(bytes);

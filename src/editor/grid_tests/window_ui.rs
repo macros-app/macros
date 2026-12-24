@@ -110,7 +110,7 @@ fn dragging_the_horizontal_thumb_scrolls_columns(cx: &mut TestAppContext) {
     let (v, h) = (geo.vbar.unwrap(), geo.hbar.expect("60 columns overflow"));
     // The two bars leave their shared corner free.
     let (right, bottom) = edges(&geo);
-    let gap = crate::grid::scrollbar::HOT_WIDTH;
+    let gap = sheets::grid::scrollbar::HOT_WIDTH;
     assert!(h.track_start + h.track_len <= right - gap + 0.01);
     assert!(v.track_start + v.track_len <= bottom - gap + 0.01);
     let y = edges(&geo).1 - 3.0;
@@ -229,7 +229,10 @@ fn hovering_a_scrollbar_highlights_it(cx: &mut TestAppContext) {
         edges(&geo).0 - 2.0,
         bar.track_start + 30.0,
     );
-    assert_eq!(hover(&ed, vcx), Some((0, crate::formula::refs::Axis::Rows)));
+    assert_eq!(
+        hover(&ed, vcx),
+        Some((0, sheets::formula::refs::Axis::Rows))
+    );
     mouse(&ed, vcx, "move", 400.0, 300.0);
     assert_eq!(hover(&ed, vcx), None);
 }
@@ -274,7 +277,10 @@ fn long_cell_csv(n: usize) -> (String, String) {
     (format!("{text},b\n1,2\n"), text)
 }
 
-fn bar_edit(ed: &Entity<Editor>, vcx: &mut gpui::VisualTestContext) -> crate::grid::view::CellEdit {
+fn bar_edit(
+    ed: &Entity<Editor>,
+    vcx: &mut gpui::VisualTestContext,
+) -> sheets::grid::view::CellEdit {
     ed.read_with(vcx, |e, _| {
         e.active
             .grid

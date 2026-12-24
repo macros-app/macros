@@ -16,7 +16,7 @@ mod core;
 mod find_replace_and_paste;
 mod formats_and_fill;
 mod formulas;
-mod sheets;
+mod sheet_tabs;
 mod window_ui;
 
 pub(super) const CSV: &str = "name,qty,note\napple,3,\"red, crisp\"\npear,007,\nfig,12,ok\n";
@@ -27,7 +27,7 @@ pub(super) fn fmt(
     cx: &mut TestAppContext,
     r: usize,
     c: usize,
-) -> crate::grid::cellfmt::CellFmt {
+) -> sheets::grid::cellfmt::CellFmt {
     editor.read_with(cx, |e, _| e.active.grid.as_ref().unwrap().formats.get(r, c))
 }
 

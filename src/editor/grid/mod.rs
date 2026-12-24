@@ -25,18 +25,18 @@ mod io;
 mod script;
 
 use super::*;
-use crate::formula::refs::Axis;
-use crate::grid::cellfmt::{self, CellFmt, CellFormats};
-use crate::grid::cmd::{Dir, GridCmd};
-use crate::grid::infer::ColType;
-use crate::grid::model::{CellsSnapshot, Change, Workbook};
-use crate::grid::scrollbar::{self, ScrollBar};
-use crate::grid::sidecar::Sidecar;
-use crate::grid::style::RuleTest;
-use crate::grid::view::{
+use input::line_kind;
+use sheets::formula::refs::Axis;
+use sheets::grid::cellfmt::{self, CellFmt, CellFormats};
+use sheets::grid::cmd::{Dir, GridCmd};
+use sheets::grid::infer::ColType;
+use sheets::grid::model::{CellsSnapshot, Change, Workbook};
+use sheets::grid::scrollbar::{self, ScrollBar};
+use sheets::grid::sidecar::Sidecar;
+use sheets::grid::style::RuleTest;
+use sheets::grid::view::{
     self, CellEdit, CellRange, GridView, Pos, SelKind, Spread, cell_name, range_name,
 };
-use input::line_kind;
 
 /// The grid has a single sheet until `.xlsx` support lands.
 pub(super) const SHEET: usize = 0;
@@ -67,7 +67,7 @@ fn next_epoch() -> u64 {
     EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Editor-wide grid settings (see [`crate::grid::cmd::GridOption`]).
+/// Editor-wide grid settings (see [`sheets::grid::cmd::GridOption`]).
 #[derive(Debug, Clone)]
 pub(super) struct GridOptions {
     pub default_col_width: f64,
@@ -349,7 +349,7 @@ pub(super) struct XlsxState {
     /// The workbook's other sheets' values, by lower-case name, for
     /// `Costs!B2` references: from the file, then live from open sheet
     /// buffers ([`Editor::grid_sync_sheets_of`]).
-    pub other_sheets: HashMap<String, crate::formula::engine::SheetValues>,
+    pub other_sheets: HashMap<String, sheets::formula::engine::SheetValues>,
     /// Cells the file stored as text that would otherwise be saved as
     /// another type (`"12"` as a number), with that text: saved as text while
     /// they still hold it (an edit, then undo, included).
@@ -396,7 +396,7 @@ struct Layout {
 pub(super) struct GridStash {
     text: String,
     formats: CellFormats,
-    style: crate::grid::style::GridStyle,
+    style: sheets::grid::style::GridStyle,
     choices: HashMap<usize, Vec<String>>,
 }
 
@@ -438,7 +438,7 @@ pub(super) struct GridDoc {
     /// per frame — a whole-column selection can span a million cells).
     pub summary: String,
     /// Declarative styling set from Scheme (faces, number formats, rules).
-    pub style: crate::grid::style::GridStyle,
+    pub style: sheets::grid::style::GridStyle,
     /// Bold and colors set by hand (`grid-toggle-bold`, …); session only.
     pub formats: CellFormats,
     /// See [`next_epoch`].
@@ -458,7 +458,7 @@ pub(super) struct GridDoc {
     published: RefCell<PublishedCells>,
     /// The formula engine: which cells are formulas, their results, and
     /// recalculation (see `grid_formula.rs`).
-    pub(super) formulas: crate::formula::engine::Engine,
+    pub(super) formulas: sheets::formula::engine::Engine,
     /// A formula has existed in this buffer, so structural edits must
     /// re-index (a plain CSV never pays for the scan).
     pub(super) had_formulas: bool,
@@ -526,7 +526,7 @@ impl GridDoc {
             recenter_phase: 0,
             hook_sel: None,
             published: RefCell::new(None),
-            formulas: crate::formula::engine::Engine::new(),
+            formulas: sheets::formula::engine::Engine::new(),
             had_formulas: false,
             xlsx: XlsxState::default(),
             layout_moved: false,
@@ -771,7 +771,7 @@ impl GridDoc {
     /// `save.formats` so unmodified saves know the baseline.
     pub(super) fn apply_cell_layout(
         &mut self,
-        formats: impl IntoIterator<Item = ((usize, usize), crate::grid::cellfmt::CellFmt)>,
+        formats: impl IntoIterator<Item = ((usize, usize), sheets::grid::cellfmt::CellFmt)>,
         rows: impl IntoIterator<Item = (usize, f64)>,
     ) {
         for ((r, c), f) in formats {
@@ -797,7 +797,7 @@ impl GridDoc {
     /// [`GridDoc::source`].)
     pub fn cell(&self, r: usize, c: usize) -> &str {
         let raw = self.wb.cell(SHEET, r, c);
-        if crate::formula::engine::is_formula(raw) {
+        if sheets::formula::engine::is_formula(raw) {
             self.formulas.shown(r, c).unwrap_or("#CALC!")
         } else if raw.is_empty() && self.formulas.has_spills() {
             self.formulas.spilled_shown(r, c).unwrap_or(raw)
@@ -827,12 +827,12 @@ impl GridDoc {
             return Err(std::io::Error::other(e));
         }
         Ok(
-            match ext.and_then(|e| crate::grid::dialect::Dialect::delimiter_for_extension(&e)) {
+            match ext.and_then(|e| sheets::grid::dialect::Dialect::delimiter_for_extension(&e)) {
                 Some(d) if d != current.delimiter => {
-                    crate::grid::write::to_bytes_with_dialect(&self.wb, &current.with_delimiter(d))
+                    sheets::grid::write::to_bytes_with_dialect(&self.wb, &current.with_delimiter(d))
                 }
                 // CSV-type target: CSV, even from an .xlsx grid.
-                _ => crate::grid::write::to_bytes(&self.wb),
+                _ => sheets::grid::write::to_bytes(&self.wb),
             },
         )
     }
@@ -843,7 +843,7 @@ impl GridDoc {
         if self.is_xlsx() {
             return None;
         }
-        let ch = crate::grid::write::unencodable(&self.wb, self.wb.dialect())?;
+        let ch = sheets::grid::write::unencodable(&self.wb, self.wb.dialect())?;
         Some(format!(
             "{ch:?} can't be stored in this file's Windows-1252 encoding — remove it to save"
         ))
@@ -863,7 +863,7 @@ impl GridDoc {
         if self.is_xlsx() {
             self.xlsx_bytes()
         } else {
-            crate::grid::write::to_bytes(&self.wb)
+            sheets::grid::write::to_bytes(&self.wb)
         }
     }
 
@@ -1302,7 +1302,7 @@ impl GridDoc {
                             return;
                         }
                         count += 1;
-                        if let Some(n) = crate::grid::infer::cell_number(v) {
+                        if let Some(n) = sheets::grid::infer::cell_number(v) {
                             nums += 1;
                             sum += n;
                             lo = lo.min(n);
@@ -1338,7 +1338,7 @@ impl GridDoc {
             .filter_map(|(r, c, new)| {
                 let old = self.wb.cell(SHEET, *r, *c);
                 (old != new).then(|| {
-                    let shown = |t: &str| crate::formula::engine::display_text(t).to_string();
+                    let shown = |t: &str| sheets::formula::engine::display_text(t).to_string();
                     (*r, *c, shown(old), shown(new))
                 })
             })
@@ -1413,7 +1413,7 @@ impl GridDoc {
     /// Whether column `c` should be right-aligned (numbers, like Excel).
     pub fn right_aligned(&self, c: usize) -> bool {
         match self.style.align(c) {
-            Some(a) => a == crate::grid::style::Align::Right,
+            Some(a) => a == sheets::grid::style::Align::Right,
             None => matches!(self.wb.col_type(SHEET, c), ColType::Int | ColType::Float),
         }
     }
@@ -1951,7 +1951,7 @@ fn group_thousands(n: f64) -> String {
     if n < 0.0 { format!("-{out}") } else { out }
 }
 
-pub(super) use crate::grid::bytes_hash;
+pub(super) use crate::util::content_hash as bytes_hash;
 
 /// Painted geometry of one grid pane, reported by the element every frame so
 /// mouse events can be hit-tested against what's actually on screen.
@@ -2056,7 +2056,7 @@ pub(super) enum GridDrag {
     BarText { pane: usize, x: f32 },
     /// Dragging a scrollbar thumb: grabbed `grab` px past its start. `bar`
     /// is the bar as it was on the press; its extent stays fixed until the
-    /// release (see `crate::grid::scrollbar`).
+    /// release (see `sheets::grid::scrollbar`).
     Scroll {
         pane: usize,
         axis: Axis,
@@ -2078,14 +2078,18 @@ enum GridHit {
     Cell(usize, usize),
 }
 
+fn sidecar_dir() -> PathBuf {
+    crate::runtime::config_directory().join("grid-layouts")
+}
+
 fn load_sidecar(path: &Path, doc: &mut GridDoc) {
-    if let Some(sc) = Sidecar::load(path) {
+    if let Some(sc) = Sidecar::load_in(&sidecar_dir(), path) {
         doc.apply_sidecar(sc);
     }
 }
 
 fn store_sidecar(path: &Path, doc: &GridDoc) {
-    doc.sidecar().store(path);
+    doc.sidecar().store_in(&sidecar_dir(), path);
 }
 
 impl GridDoc {
@@ -2202,7 +2206,7 @@ mod tests {
     fn grouped_deletes_move_formats_once() {
         use super::*;
         let csv: String = (1..=7).map(|i| format!("{i}\n")).collect();
-        let wb = crate::grid::parse::parse_now(csv.into_bytes(), Some("csv")).unwrap();
+        let wb = sheets::grid::parse::parse_now(csv.into_bytes(), Some("csv")).unwrap();
         let mut g = GridDoc::new(wb, Some("csv".into()), 0, &Default::default());
         let bold = CellFmt {
             bold: true,
@@ -2220,7 +2224,7 @@ mod tests {
 
     /// A grid over `csv`, with no editor around it.
     fn doc(csv: &str) -> super::GridDoc {
-        let wb = crate::grid::parse::parse_now(csv.as_bytes().to_vec(), Some("csv")).unwrap();
+        let wb = sheets::grid::parse::parse_now(csv.as_bytes().to_vec(), Some("csv")).unwrap();
         super::GridDoc::new(wb, Some("csv".into()), 0, &Default::default())
     }
 

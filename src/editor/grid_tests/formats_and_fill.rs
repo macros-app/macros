@@ -72,7 +72,7 @@ fn number_formats_show_values_without_changing_them(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn formatted_csv_saves_as_xlsx_and_reopens_formatted(cx: &mut TestAppContext) {
-    use crate::grid::cellfmt::{NumCode, color_index};
+    use sheets::grid::cellfmt::{NumCode, color_index};
     let (ed, path) = setup(cx, PRICES, true);
     // Evil: `f` is the format prefix. B2 currency + bold; an empty E2 filled.
     keys(&ed, cx, "j l f $ f b l l l f f");
@@ -103,7 +103,7 @@ fn formatted_csv_saves_as_xlsx_and_reopens_formatted(cx: &mut TestAppContext) {
         [
             (
                 (1, 1),
-                crate::grid::cellfmt::CellFmt {
+                sheets::grid::cellfmt::CellFmt {
                     bold: true,
                     num: NumCode::intern("$#,##0.00"),
                     ..Default::default()
@@ -111,7 +111,7 @@ fn formatted_csv_saves_as_xlsx_and_reopens_formatted(cx: &mut TestAppContext) {
             ),
             (
                 (1, 4),
-                crate::grid::cellfmt::CellFmt {
+                sheets::grid::cellfmt::CellFmt {
                     fill: color_index("red"),
                     ..Default::default()
                 }
@@ -302,7 +302,7 @@ fn evil_fill_selection_after_visual_change(cx: &mut TestAppContext) {
 /// `.xlsx` keeps the flag and heights set by hand, and opens unprotected.
 #[gpui::test]
 fn wrap_text_toggles_follows_sorts_and_saves_to_xlsx(cx: &mut TestAppContext) {
-    use crate::grid::view::DEFAULT_ROW_HEIGHT;
+    use sheets::grid::view::DEFAULT_ROW_HEIGHT;
     let (ed, path) = setup(cx, NUMS, false);
     keys(&ed, cx, "ctrl-n ctrl-f alt-o w");
     assert!(fmt(&ed, cx, 1, 1).wrap);
@@ -318,7 +318,7 @@ fn wrap_text_toggles_follows_sorts_and_saves_to_xlsx(cx: &mut TestAppContext) {
                 (grid-set-cell-wrap 1 0 #t))",
     );
     assert!(fmt(&ed, cx, 1, 0).wrap);
-    let m = crate::grid::wrap::Metrics {
+    let m = sheets::grid::wrap::Metrics {
         char_px: 8.0,
         line_px: 18.0,
         pad_px: 3.0,

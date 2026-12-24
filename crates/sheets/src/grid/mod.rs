@@ -2,16 +2,16 @@
 //!
 //! This is the pure model layer — no UI. See `docs/plans/grid-buffer.md`.
 //!
-//! - [`cell`]: [`CellRef`], the packed 8-byte cell (Empty / Span into the
+//! - [`cell`]: [`cell::CellRef`], the packed 8-byte cell (Empty / Span into the
 //!   source bytes / Inline ≤7 bytes / Interned id).
-//! - [`intern`]: [`StringPool`], one stored copy per distinct string.
-//! - [`sheet`]: [`Sheet`], column-major chunked storage plus per-row source
+//! - [`intern`]: [`intern::StringPool`], one stored copy per distinct string.
+//! - [`sheet`]: [`sheet::Sheet`], column-major chunked storage plus per-row source
 //!   metadata that makes byte-exact saves possible.
-//! - [`model`]: [`Workbook`], the owner of sheets and the pool, and the editing
+//! - [`model`]: [`model::Workbook`], the owner of sheets and the pool, and the editing
 //!   API with undo/redo and saved-state tracking.
-//! - [`infer`]: column type inference ([`ColType`]).
+//! - [`infer`]: column type inference ([`infer::ColType`]).
 //! - [`dialect`]: encoding / delimiter / quoting / header sniffing.
-//! - [`parse`]: the loader. [`write`]: the saver.
+//! - [`parse`]: the loader. [`mod@write`]: the saver.
 //! - [`cellfmt`]: bold, colors, number formats and wrap set by hand on cells.
 //! - [`wrap`]: Wrap Text line breaking and row heights.
 //! - [`scrollbar`]: scrollbar thumb geometry over the infinite sheet.
@@ -52,4 +52,11 @@ pub mod view;
 pub mod wrap;
 pub mod write;
 
-pub(crate) use crate::util::content_hash as bytes_hash;
+/// Fast non-cryptographic content fingerprint (clean-row / sidecar hashing).
+pub(crate) fn bytes_hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(bytes);
+    h.write_usize(bytes.len());
+    h.finish()
+}

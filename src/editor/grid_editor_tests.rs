@@ -508,7 +508,7 @@ fn scheme_inserts_and_deletes_rows_and_columns(cx: &mut TestAppContext) {
 /// `book.xlsx` beside `csv` with three sheets: First (A1 =Second!A1),
 /// Second (A1 5), Third (A1 7).
 fn open_book(cx: &mut TestAppContext) -> Entity<Editor> {
-    use crate::xlsx::{WriteCell, XValue};
+    use sheets::xlsx::{WriteCell, XValue};
     let (ed, csv) = setup(cx, CSV, "emacs");
     let path = csv.with_file_name("book.xlsx");
     let (five, seven) = (XValue::Number(5.0), XValue::Number(7.0));
@@ -520,7 +520,7 @@ fn open_book(cx: &mut TestAppContext) -> Entity<Editor> {
         array: None,
         style: None,
     };
-    let bytes = crate::xlsx::write_book(
+    let bytes = sheets::xlsx::write_book(
         vec![
             ("First", vec![cell(&five, Some("Second!A1"))].into_iter()),
             ("Second", vec![cell(&five, None)].into_iter()),
@@ -612,7 +612,7 @@ fn rename_undo_and_redo_follow_references(cx: &mut TestAppContext) {
     let formula = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
         ed.read_with(cx, |e, _| {
             let g = e.active.grid.as_ref().unwrap();
-            crate::formula::engine::display_text(g.wb.cell(super::grid::SHEET, 0, 0)).to_string()
+            sheets::formula::engine::display_text(g.wb.cell(super::grid::SHEET, 0, 0)).to_string()
         })
     };
     assert_eq!(formula(&ed, cx), "=Costs!A1");

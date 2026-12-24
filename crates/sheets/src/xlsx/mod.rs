@@ -17,7 +17,7 @@
 //!
 //! The reader is honest about loss rather than clever about preservation:
 //! [`Book::not_preserved`] names every feature found in the package that
-//! [`write`] can't reproduce (styles, merged cells, charts, …), so the editor
+//! [`write()`] can't reproduce (styles, merged cells, charts, …), so the editor
 //! can warn before a save would drop them. A file this module wrote reads
 //! back with that list empty.
 
@@ -33,9 +33,7 @@ pub mod zip;
 use std::fmt;
 
 pub use read::read;
-pub use write::{WriteCell, write_book_rows};
-#[cfg(test)]
-pub use write::{write, write_book};
+pub use write::{WriteCell, write, write_book, write_book_rows};
 
 /// A cell's value — for a formula cell, the result cached in the file.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,7 +149,7 @@ pub struct Book {
     /// rewrite, as short human-readable reasons ("charts",
     /// "cell styles", "merged cells", "unknown part xl/foo.xml", …), each
     /// listed once in order of discovery. Empty means a rewrite with
-    /// [`write`] loses nothing.
+    /// [`write()`] loses nothing.
     pub not_preserved: Vec<String>,
 }
 
