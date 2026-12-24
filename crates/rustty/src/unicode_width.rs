@@ -1,0 +1,152 @@
+//! Pure-Rust Unicode display width calculation (East Asian Width + emoji + combining marks)
+//! and zero-allocation streaming UTF-8 decoder for split PTY reads.
+
+/// Returns the terminal column width of a Unicode scalar: `0` (combining/control/ZWJ),
+/// `1` (normal), or `2` (East Asian Wide/Fullwidth & standard wide emoji).
+#[inline(always)]
+pub fn cell_width(ch: char) -> usize {
+    let v = ch as u32;
+    // Ultra-fast ASCII path
+    if (0x20..0x7F).contains(&v) {
+        return 1;
+    }
+    if v < 0x20 || (0x7F..0xA0).contains(&v) {
+        return 0;
+    }
+    if v < 0x0300 {
+        return 1;
+    }
+    if is_zero_width(v) {
+        return 0;
+    }
+    if is_wide(v) {
+        return 2;
+    }
+    1
+}
+
+/// Returns `true` if `v` is a zero-width combining mark, invisible formatter, variation selector,
+/// ZWJ, or emoji Fitzpatrick skin-tone modifier.
+#[inline(always)]
+pub fn is_zero_width(v: u32) -> bool {
+    matches!(
+        v,
+        0x0300..=0x036F       // Combining Diacritical Marks
+            | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+            | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+            | 0x200B..=0x200F // ZWSP, ZWNJ, ZWJ, LRM, RLM
+            | 0x202A..=0x202E // Bidi embeddings
+            | 0x2060..=0x206F // Word joiner & invisible operators
+            | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
+            | 0xFE00..=0xFE0F // Variation Selectors (VS1..VS16)
+            | 0xFE20..=0xFE2F // Combining Half Marks
+            | 0xFEFF          // BOM / ZWNBSP
+            | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin-tone modifiers
+            | 0xE0100..=0xE01EF // Variation Selectors Supplement
+    )
+}
+
+/// Returns `true` if `v` is an East Asian Wide/Fullwidth or standard double-width emoji codepoint.
+#[inline(always)]
+pub fn is_wide(v: u32) -> bool {
+    if v < 0x1100 {
+        return false;
+    }
+    matches!(
+        v,
+        0x1100..=0x115F       // Hangul Jamo init
+            | 0x2329..=0x232A
+            | 0x231A..=0x231B // Watch / Hourglass
+            | 0x23E9..=0x23F3 // Media / timers
+            | 0x25FD..=0x25FE
+            | 0x2600..=0x27BF // Misc symbols & Dingbats emoji
+            | 0x2E80..=0x303E // CJK Radicals..Punctuation
+            | 0x3041..=0x33FF // Hiragana, Katakana, Bopomofo, CJK Compat
+            | 0x3400..=0x4DBF // CJK Unified Extension A
+            | 0x4E00..=0xA4CF // CJK Unified Ideographs + Yi
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7A3 // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFE10..=0xFE19 // Vertical forms
+            | 0xFE30..=0xFE6F // CJK Compatibility Forms
+            | 0xFF00..=0xFF60 // Fullwidth Forms
+            | 0xFFE0..=0xFFE6 // Fullwidth Symbols
+            | 0x1F000..=0x1FAFF // Emoji & Pictographs
+            | 0x20000..=0x3FFFD // CJK Extensions B..I
+    )
+}
+
+/// Incremental, zero-allocation byte-by-byte UTF-8 decoder resilient to multi-byte sequences
+/// split across PTY reads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Utf8StreamDecoder {
+    codepoint: u32,
+    remaining: u8,
+    min_codepoint: u32,
+}
+
+impl Utf8StreamDecoder {
+    pub const fn new() -> Self {
+        Self {
+            codepoint: 0,
+            remaining: 0,
+            min_codepoint: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.codepoint = 0;
+        self.remaining = 0;
+        self.min_codepoint = 0;
+    }
+
+    /// Feeds one byte. Returns a decoded `char` when complete, or `None` if more bytes are needed.
+    /// Emits `U+FFFD` replacement character on malformed UTF-8 sequences.
+    #[inline(always)]
+    pub fn decode(&mut self, byte: u8) -> Option<char> {
+        if self.remaining == 0 {
+            if byte < 0x80 {
+                return Some(byte as char);
+            } else if (byte & 0xE0) == 0xC0 {
+                self.codepoint = (byte & 0x1F) as u32;
+                self.remaining = 1;
+                self.min_codepoint = 0x80;
+                return None;
+            } else if (byte & 0xF0) == 0xE0 {
+                self.codepoint = (byte & 0x0F) as u32;
+                self.remaining = 2;
+                self.min_codepoint = 0x800;
+                return None;
+            } else if (byte & 0xF8) == 0xF0 {
+                self.codepoint = (byte & 0x07) as u32;
+                self.remaining = 3;
+                self.min_codepoint = 0x10000;
+                return None;
+            } else {
+                return Some('\u{FFFD}');
+            }
+        }
+
+        // Expect UTF-8 continuation byte `10xxxxxx`
+        if (byte & 0xC0) != 0x80 {
+            self.remaining = 0;
+            if byte < 0x80 {
+                return Some(byte as char);
+            }
+            return Some('\u{FFFD}');
+        }
+
+        self.codepoint = (self.codepoint << 6) | (byte & 0x3F) as u32;
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            let cp = self.codepoint;
+            let min_cp = self.min_codepoint;
+            if cp < min_cp || cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                return Some('\u{FFFD}');
+            }
+            return Some(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        }
+        None
+    }
+}

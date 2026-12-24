@@ -1,0 +1,63 @@
+//! **Rustty** — a modern, high-performance, zero-bloat terminal emulator library in pure Rust,
+//! modeled on Swiftty and Ghostty (`libghostty-vt`).
+//!
+//! # Architecture
+//! - **Streaming VT500 Parser** ([`VtParser`]): contiguous printable ASCII bulk fast-path,
+//!   incremental UTF-8 decoding across split PTY reads, zero-allocation colon-subparameter CSI
+//!   parsing (`38:2::R:G:B`, `4:3` curly underlines, Kitty keyboard).
+//! - **Packed 12-Byte Cell Grid** ([`Cell`], [`ScreenBuffer`], [`ScrollbackRing`]): interned
+//!   [`StyleTable`], [`GraphemeTable`], and [`HyperlinkTable`], O(1) circular scrollback ring with
+//!   soft-wrap line reflow on resize.
+//! - **Modern Protocols**: 24-bit TrueColor, Kitty Keyboard Protocol (`CSI > / < / = / ? u`) +
+//!   [`InputEncoder`], Kitty Graphics Protocol (`ESC _ G ... ESC \`), Mode 2026 Synchronized Output,
+//!   Mode 2048 In-Band Resize, OSC 7 CWD, OSC 8 hyperlinks, OSC 52 clipboard, OSC 133 semantic
+//!   prompt marks, automatic `zsh`/`bash`/`fish` [`ShellIntegration`], and [`UrlDetector`].
+//! - **Cross-Platform PTY & Session**: non-blocking POSIX PTY on Unix, ConPTY on Windows, and
+//!   lock-free snapshot delivery via [`TerminalSession`].
+
+pub mod base64;
+pub mod cell;
+pub mod config;
+pub mod event;
+mod flags;
+pub mod grid;
+pub mod input;
+pub mod kitty_graphics;
+pub mod modes;
+pub mod parser;
+pub mod pty;
+pub mod selection;
+pub mod session;
+pub mod shell_integration;
+pub mod snapshot;
+pub mod style;
+pub mod terminal;
+pub mod unicode_width;
+pub mod url_detector;
+
+pub use cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
+pub use config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
+pub use event::{TerminalEvent, TerminalObservation};
+pub use grid::{
+    CursorShape, CursorState, GridRow, PromptMark, SavedCursor, ScreenBuffer, ScrollbackRing,
+};
+pub use input::{
+    InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, KittyKeyboardStack,
+    MouseButton, MouseEventKind, TerminalKey,
+};
+pub use kitty_graphics::{
+    KittyGraphicsCommand, KittyGraphicsStore, KittyImage, KittyImageFormat, KittyImagePlacement,
+};
+pub use modes::{MouseEncoding, MouseTrackingMode, TerminalModes};
+pub use parser::{CsiParams, VtActionHandler, VtParser};
+pub use pty::{PtyCallbacks, PtyError, PtyProcess, PtySize, PtySpawnConfig};
+pub use selection::{GridPoint, SelectionMode, Side, TerminalSelection};
+pub use session::TerminalSession;
+pub use shell_integration::{ShellIntegration, ShellKind};
+pub use snapshot::{ResolvedCell, StyledRun, TerminalSnapshot};
+pub use style::{
+    CellStyle, ColorPalette, StyleFlags, StyleTable, TerminalColor, TerminalRgb, UnderlineStyle,
+};
+pub use terminal::{Terminal, TerminalCallbacks};
+pub use unicode_width::{Utf8StreamDecoder, cell_width};
+pub use url_detector::{DetectedUrl, SearchMatch, UrlDetector};

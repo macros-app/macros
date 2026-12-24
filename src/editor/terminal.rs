@@ -5,72 +5,89 @@
 use gpui::{Context, Pixels, Point};
 
 use crate::terminal::{Side, TermEvent, Terminal};
+use rustty::{
+    InputEncoder, KeyEvent, KeyModifiers, KittyKeyboardFlags, TerminalKey, TerminalModes,
+};
 
 use super::*;
 
-/// Encode a [`Keystroke`] as the bytes a PTY expects, for the embedded terminal.
-/// Returns `None` for keystrokes that produce nothing (e.g. an unhandled control
-/// chord), which are then swallowed. Meta (`alt`) is sent as an ESC prefix.
-pub(super) fn keystroke_to_bytes(ks: &Keystroke) -> Option<Vec<u8>> {
-    let m = &ks.modifiers;
-    let key = ks.key.as_str();
-
-    // Named / navigation keys → control bytes or CSI sequences.
-    let named: Option<Vec<u8>> = match key {
-        "enter" | "return" => Some(vec![b'\r']),
-        "escape" => Some(vec![0x1b]),
-        "backspace" => Some(vec![0x7f]),
-        "delete" => Some(b"\x1b[3~".to_vec()),
-        "tab" => Some(if m.shift {
-            b"\x1b[Z".to_vec()
-        } else {
-            vec![b'\t']
-        }),
-        "up" => Some(b"\x1b[A".to_vec()),
-        "down" => Some(b"\x1b[B".to_vec()),
-        "right" => Some(b"\x1b[C".to_vec()),
-        "left" => Some(b"\x1b[D".to_vec()),
-        "home" => Some(b"\x1b[H".to_vec()),
-        "end" => Some(b"\x1b[F".to_vec()),
-        "pageup" => Some(b"\x1b[5~".to_vec()),
-        "pagedown" => Some(b"\x1b[6~".to_vec()),
-        _ => None,
+/// Map a named key string (shared by GPUI `Keystroke` and `act_*` action keys)
+/// to a [`TerminalKey`] and any implicit modifiers (e.g. `"backtab"` -> Shift+Tab).
+fn named_key_to_terminal_key(key: &str) -> Option<(TerminalKey, KeyModifiers)> {
+    let k = match key {
+        "enter" | "return" => TerminalKey::Enter,
+        "escape" => TerminalKey::Escape,
+        "backspace" => TerminalKey::Backspace,
+        "delete" => TerminalKey::Delete,
+        "insert" => TerminalKey::Insert,
+        "tab" => TerminalKey::Tab,
+        "backtab" => return Some((TerminalKey::Tab, KeyModifiers::SHIFT)),
+        "up" => TerminalKey::Up,
+        "down" => TerminalKey::Down,
+        "right" => TerminalKey::Right,
+        "left" => TerminalKey::Left,
+        "home" => TerminalKey::Home,
+        "end" => TerminalKey::End,
+        "pageup" => TerminalKey::PageUp,
+        "pagedown" => TerminalKey::PageDown,
+        "f1" => TerminalKey::F(1),
+        "f2" => TerminalKey::F(2),
+        "f3" => TerminalKey::F(3),
+        "f4" => TerminalKey::F(4),
+        "f5" => TerminalKey::F(5),
+        "f6" => TerminalKey::F(6),
+        "f7" => TerminalKey::F(7),
+        "f8" => TerminalKey::F(8),
+        "f9" => TerminalKey::F(9),
+        "f10" => TerminalKey::F(10),
+        "f11" => TerminalKey::F(11),
+        "f12" => TerminalKey::F(12),
+        _ => return None,
     };
-    if let Some(named) = named {
-        return Some(named);
-    }
+    Some((k, KeyModifiers::EMPTY))
+}
 
-    // Control chords → C0 control bytes (C-a = 0x01, … C-/ = 0x1f).
+/// Convert a GPUI [`Keystroke`] into a [`rustty::KeyEvent`]. Returns `None` for
+/// keystrokes that produce no terminal input.
+pub(super) fn keystroke_to_event(ks: &Keystroke) -> Option<KeyEvent> {
+    let m = &ks.modifiers;
+    let mut mods = KeyModifiers::EMPTY;
+    if m.shift {
+        mods |= KeyModifiers::SHIFT;
+    }
+    if m.alt {
+        mods |= KeyModifiers::ALT;
+    }
     if m.control {
-        let byte = match key {
-            "space" | "@" => Some(0x00u8),
-            k if k.len() == 1 => match k.as_bytes()[0] {
-                c @ b'a'..=b'z' => Some(c - b'a' + 1),
-                b'[' => Some(0x1b),
-                b'\\' => Some(0x1c),
-                b']' => Some(0x1d),
-                b'^' => Some(0x1e),
-                b'_' | b'/' => Some(0x1f),
-                _ => None,
-            },
-            _ => None,
-        };
-        return byte.map(|b| if m.alt { vec![0x1b, b] } else { vec![b] });
+        mods |= KeyModifiers::CONTROL;
+    }
+    if m.platform {
+        mods |= KeyModifiers::SUPER;
     }
 
-    // Printable text (shifted char from the IME, else a single-char key name).
+    let key = ks.key.as_str();
+    if let Some((term_key, extra_mods)) = named_key_to_terminal_key(key) {
+        return Some(KeyEvent::new(term_key, mods | extra_mods));
+    }
+
+    if m.control {
+        let ch = match key {
+            "space" => ' ',
+            k if k.chars().count() == 1 => k.chars().next()?,
+            _ => return None,
+        };
+        return Some(KeyEvent::new(TerminalKey::Char(ch), mods));
+    }
+
     let text = ks
         .key_char
         .clone()
         .filter(|t| !t.is_empty())
         .or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
-    let mut bytes = text.into_bytes();
-    if m.alt {
-        let mut v = vec![0x1b];
-        v.append(&mut bytes);
-        return Some(v);
-    }
-    Some(bytes)
+    let ch = text.chars().next()?;
+    let mut ev = KeyEvent::new(TerminalKey::Char(ch), mods);
+    ev.text = Some(text);
+    Some(ev)
 }
 
 impl Editor {
@@ -225,6 +242,19 @@ impl Editor {
         }
     }
 
+    /// Encode `event` using terminal `id`'s active modes (DECCKM / Kitty
+    /// keyboard flags) and send the resulting bytes to the PTY.
+    pub(super) fn terminal_send_key(&mut self, id: u64, event: &KeyEvent, cx: &mut Context<Self>) {
+        let bytes = if let Some(t) = self.terminals.get(&id) {
+            t.encode_key(event)
+        } else {
+            InputEncoder::encode_key(event, &TerminalModes::default(), KittyKeyboardFlags::EMPTY)
+        };
+        if !bytes.is_empty() {
+            self.terminal_input(id, bytes, cx);
+        }
+    }
+
     /// If a terminal is active, encode the named OS-special key and send it to
     /// the PTY, returning `true`. This is the *only* dispatch path for keys bound
     /// to GPUI actions (Backspace/Enter/Tab/arrows/…): gpui stops propagation
@@ -235,21 +265,10 @@ impl Editor {
         let Some(tid) = self.active_running_terminal_id() else {
             return false;
         };
-        let bytes: Vec<u8> = match key {
-            "enter" => vec![b'\r'],
-            "tab" => vec![b'\t'],
-            "backtab" => b"\x1b[Z".to_vec(),
-            "backspace" => vec![0x7f],
-            "delete" => b"\x1b[3~".to_vec(),
-            "up" => b"\x1b[A".to_vec(),
-            "down" => b"\x1b[B".to_vec(),
-            "right" => b"\x1b[C".to_vec(),
-            "left" => b"\x1b[D".to_vec(),
-            "home" => b"\x1b[H".to_vec(),
-            "end" => b"\x1b[F".to_vec(),
-            _ => return false,
+        let Some((term_key, mods)) = named_key_to_terminal_key(key) else {
+            return false;
         };
-        self.terminal_input(tid, bytes, cx);
+        self.terminal_send_key(tid, &KeyEvent::new(term_key, mods), cx);
         true
     }
 
@@ -374,7 +393,14 @@ impl Editor {
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
             && !text.is_empty()
         {
-            self.terminal_input(tid, text.into_bytes(), cx);
+            if let Some(t) = self.terminals.get(&tid) {
+                t.selection_clear();
+                t.scroll_to_bottom();
+                t.paste(&text);
+                cx.notify();
+            } else if self.mux_client_send_term_input(tid, text.into_bytes()) {
+                cx.notify();
+            }
         }
         true
     }
@@ -426,10 +452,8 @@ impl Editor {
                 }
             }
             TermEvent::Exit => {
-                // alacritty reports a finished child twice (`ChildExit`, then
-                // `Exit`); act on the first only, or `terminal-exit-hook` runs
-                // twice and its second window dance targets a pane the first
-                // already closed.
+                // Guard against duplicate exit notifications so
+                // `terminal-exit-hook` only runs once per terminal.
                 if let Some(t) = self.terminals.get_mut(&id)
                     && !t.exited
                 {

@@ -1,0 +1,598 @@
+use std::sync::{Arc, Mutex};
+
+use rustty::{
+    Cell, CellFlags, CellStyle, ClipboardPolicy, CursorShape, GridPoint, Hyperlink, InputEncoder,
+    KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, MouseButton, MouseEventKind,
+    PromptMark, SelectionMode, ShellCommand, ShellIntegration, Side, StyleFlags, Terminal,
+    TerminalCallbacks, TerminalColor, TerminalConfiguration, TerminalEvent, TerminalKey,
+    TerminalRgb, TerminalSelection, TerminalSession, TerminalTheme, UnderlineStyle, UrlDetector,
+    base64,
+};
+
+#[test]
+fn cell_layout_unicode_split_utf8_and_combining_graphemes() {
+    assert_eq!(std::mem::size_of::<Cell>(), 12);
+
+    let mut term = Terminal::new(20, 5, 100);
+    // Feed split 4-byte UTF-8 emoji (`🚀` = F0 9F 9A 80) across chunks + combining acute accent (`e` + U+0301)
+    term.feed_str("Hi ");
+    term.feed(&[0xF0, 0x9F]);
+    term.feed(&[0x9A, 0x80]);
+    term.feed_str(" 日本");
+    term.feed_str("e\u{0301}!");
+
+    let snap = term.snapshot(true);
+    assert_eq!(snap.row_text(0), "Hi 🚀 日本e\u{0301}!");
+
+    let row0 = &snap.lines[0];
+    assert!(row0.cells[3].is_wide()); // 🚀 lead
+    assert!(row0.cells[4].is_wide_spacer()); // 🚀 spacer
+    assert!(row0.cells[6].is_wide()); // 日 lead
+    assert!(row0.cells[7].is_wide_spacer()); // 日 spacer
+    assert!(row0.cells[10].flags.contains(CellFlags::HAS_GRAPHEME));
+    assert_eq!(snap.graphemes.get(row0.cells[10].codepoint), "e\u{0301}");
+}
+
+#[test]
+fn modern_sgr_truecolor_colon_subparams_and_underline_styles() {
+    let mut term = Terminal::new(40, 5, 100);
+    term.feed_str("\x1b[1;3;4:3;38:2::255:128:64;58:2::10:20:30;48;5;236mA\x1b[0mB");
+
+    let snap = term.snapshot(true);
+    let cell_a = snap.lines[0].cells[0];
+    let style_a = snap.styles.get(cell_a.style_id);
+    assert!(style_a.flags.contains(StyleFlags::BOLD));
+    assert!(style_a.flags.contains(StyleFlags::ITALIC));
+    assert_eq!(style_a.underline_style, UnderlineStyle::Curly);
+    assert_eq!(style_a.foreground, TerminalColor::Rgb(255, 128, 64));
+    assert_eq!(style_a.underline_color, TerminalColor::Rgb(10, 20, 30));
+    assert_eq!(style_a.background, TerminalColor::Palette(236));
+
+    let cell_b = snap.lines[0].cells[1];
+    assert_eq!(cell_b.style_id, 0);
+    assert_eq!(snap.styles.get(cell_b.style_id), CellStyle::DEFAULT);
+}
+
+#[test]
+fn alt_screen_and_scroll_regions() {
+    let mut term = Terminal::new(10, 4, 100);
+    term.feed_str("MAIN-0\r\nMAIN-1");
+    let saved_row = term.active_screen().cursor.row;
+    let saved_col = term.active_screen().cursor.col;
+
+    term.feed_str("\x1b[?1049h");
+    assert!(term.modes.alternate_screen);
+    term.feed_str("ALT-VIEW");
+    assert_eq!(term.snapshot(true).row_text(0), "ALT-VIEW");
+
+    term.feed_str("\x1b[?1049l");
+    assert!(!term.modes.alternate_screen);
+    assert_eq!(term.snapshot(true).row_text(0), "MAIN-0");
+    assert_eq!(term.snapshot(true).row_text(1), "MAIN-1");
+    assert_eq!(term.active_screen().cursor.row, saved_row);
+    assert_eq!(term.active_screen().cursor.col, saved_col);
+
+    // DECSTBM scroll region (rows 2..3, 1-based) keeps header row 0 and footer row 3 fixed.
+    let mut rterm = Terminal::new(10, 4, 100);
+    rterm.feed_str("HDR\r\nL1\r\nL2\r\nFTR");
+    rterm.feed_str("\x1b[2;3r");
+    rterm.feed_str("\x1b[3;1H\r\nL3");
+    let rsnap = rterm.snapshot(true);
+    assert_eq!(rsnap.row_text(0), "HDR");
+    assert_eq!(rsnap.row_text(1), "L2");
+    assert_eq!(rsnap.row_text(2), "L3");
+    assert_eq!(rsnap.row_text(3), "FTR");
+}
+
+#[test]
+fn soft_wrap_reflow_scrollback_and_selection() {
+    let mut term = Terminal::new(10, 4, 100);
+    term.feed_str("0123456789ABCDEF");
+
+    assert_eq!(term.snapshot(true).row_text(0), "0123456789");
+    assert!(term.snapshot(true).lines[0].is_wrapped);
+    assert_eq!(term.snapshot(true).row_text(1), "ABCDEF");
+    assert!(!term.snapshot(true).lines[1].is_wrapped);
+
+    // Widen to 20 columns -> joins back onto a single unwrapped row.
+    term.resize(20, 4, 0, 0);
+    assert_eq!(term.snapshot(true).row_text(0), "0123456789ABCDEF");
+    assert!(!term.snapshot(true).lines[0].is_wrapped);
+
+    // Shrink to 6 columns -> re-wraps into 3 rows (6 + 6 + 4).
+    term.resize(6, 4, 0, 0);
+    assert_eq!(term.snapshot(true).row_text(0), "012345");
+    assert_eq!(term.snapshot(true).row_text(1), "6789AB");
+    assert_eq!(term.snapshot(true).row_text(2), "CDEF");
+
+    // Selection across soft-wrapped rows joins seamlessly without bogus newlines.
+    let sel = TerminalSelection::new(
+        GridPoint::new(0, 0),
+        GridPoint::new(2, 3),
+        SelectionMode::Character,
+    );
+    assert_eq!(
+        sel.extract_text(term.active_screen(), &term.graphemes),
+        "0123456789ABCDEF"
+    );
+
+    // Pointer Side-based selection: single click with no drag is empty; dragging Left..Right selects.
+    let mut ptr_sel =
+        TerminalSelection::start_at(GridPoint::new(0, 0), Side::Left, SelectionMode::Character);
+    assert!(ptr_sel.resolved_range(6).is_none());
+    ptr_sel.update(GridPoint::new(0, 3), Side::Right);
+    assert_eq!(
+        ptr_sel.extract_text(term.active_screen(), &term.graphemes),
+        "0123"
+    );
+}
+
+#[test]
+fn synchronized_output_mode_2026_freezes_snapshot() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.feed_str("Frame 1");
+    assert_eq!(term.snapshot(true).row_text(0), "Frame 1");
+
+    term.feed_str("\x1b[?2026h\x1b[2J\x1b[HPartial...");
+    assert!(term.modes.synchronized_output);
+    assert_eq!(term.snapshot(true).row_text(0), "Frame 1");
+
+    term.feed_str("Frame 2\x1b[?2026l");
+    assert!(!term.modes.synchronized_output);
+    assert_eq!(term.snapshot(true).row_text(0), "Partial...Frame 2");
+}
+
+#[test]
+fn kitty_keyboard_protocol_and_input_encoder() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let resp_cb = Arc::clone(&responses);
+    let mut term = Terminal::with_configuration(
+        TerminalConfiguration::default(),
+        TerminalCallbacks {
+            on_response_bytes: Some(Box::new(move |bytes| {
+                resp_cb
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&bytes).into_owned());
+            })),
+            ..TerminalCallbacks::default()
+        },
+    );
+
+    term.feed_str("\x1b[>3u\x1b[?u");
+    assert_eq!(
+        term.active_kitty_keyboard(),
+        KittyKeyboardFlags::DISAMBIGUATE.union(KittyKeyboardFlags::REPORT_EVENT_TYPES)
+    );
+    assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b[?3u");
+
+    let ev = KeyEvent {
+        key: TerminalKey::Char('a'),
+        modifiers: KeyModifiers::SHIFT.union(KeyModifiers::CONTROL),
+        event_type: KeyEventType::Release,
+        text: None,
+    };
+    let kitty_bytes = InputEncoder::encode_key(&ev, &term.modes, term.active_kitty_keyboard());
+    assert_eq!(String::from_utf8(kitty_bytes).unwrap(), "\x1b[97;6:3u");
+
+    term.feed_str("\x1b[<1u");
+    assert!(term.active_kitty_keyboard().is_empty());
+    let ctrl_c = InputEncoder::encode_key(
+        &KeyEvent::new(TerminalKey::Char('c'), KeyModifiers::CONTROL),
+        &term.modes,
+        KittyKeyboardFlags::EMPTY,
+    );
+    assert_eq!(ctrl_c, vec![0x03]);
+
+    // SGR 1006 mouse & bracketed paste 2004
+    term.feed_str("\x1b[?1000;1006;2004h");
+    let mouse_bytes = InputEncoder::encode_mouse(
+        MouseButton::Left,
+        MouseEventKind::Press,
+        4,
+        9,
+        KeyModifiers::EMPTY,
+        &term.modes,
+    );
+    assert_eq!(String::from_utf8(mouse_bytes).unwrap(), "\x1b[<0;5;10M");
+
+    let paste_bytes = InputEncoder::encode_paste("hello\x1b[201~world", &term.modes);
+    assert_eq!(
+        String::from_utf8(paste_bytes).unwrap(),
+        "\x1b[200~helloworld\x1b[201~"
+    );
+}
+
+#[test]
+fn osc_protocols_and_kitty_graphics() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let titles = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cwds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let prompts = Arc::new(Mutex::new(Vec::<(PromptMark, usize)>::new()));
+    let clipboards = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+
+    let r_cb = Arc::clone(&responses);
+    let t_cb = Arc::clone(&titles);
+    let c_cb = Arc::clone(&cwds);
+    let p_cb = Arc::clone(&prompts);
+    let cl_cb = Arc::clone(&clipboards);
+
+    let mut term = Terminal::with_configuration(
+        TerminalConfiguration {
+            cols: 80,
+            rows: 10,
+            clipboard_policy: ClipboardPolicy::Allow,
+            ..TerminalConfiguration::default()
+        },
+        TerminalCallbacks {
+            on_response_bytes: Some(Box::new(move |b| {
+                r_cb.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&b).into_owned());
+            })),
+            on_title_change: Some(Box::new(move |t| t_cb.lock().unwrap().push(t))),
+            on_working_directory_change: Some(Box::new(move |d| c_cb.lock().unwrap().push(d))),
+            on_prompt_event: Some(Box::new(move |m, l| p_cb.lock().unwrap().push((m, l)))),
+            on_clipboard_request: Some(Box::new(move |s, d| cl_cb.lock().unwrap().push((s, d)))),
+            ..TerminalCallbacks::default()
+        },
+    );
+
+    let clip_b64 = base64::encode(b"copied-from-tty");
+    term.feed_str("\x1b]2;Rustty Shell\x07");
+    term.feed_str("\x1b]7;file://macbook.local/Users/kyle/my%20workspace\x07");
+    term.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07");
+    term.feed_str("\x1b]8;id=link1;https://example.com\x1b\\Click\x1b]8;;\x1b\\\r\n");
+    term.feed_str("\x1b]133;D;0\x07");
+    term.feed_str(&format!("\x1b]52;c;{clip_b64}\x07"));
+
+    assert_eq!(*titles.lock().unwrap(), vec!["Rustty Shell"]);
+    assert_eq!(*cwds.lock().unwrap(), vec!["/Users/kyle/my workspace"]);
+    assert_eq!(
+        term.working_directory.as_deref(),
+        Some("/Users/kyle/my workspace")
+    );
+    assert_eq!(term.prompt_line_indices(), vec![0]);
+    let prompt_list = prompts.lock().unwrap();
+    assert_eq!(prompt_list.len(), 4);
+    assert_eq!(
+        prompt_list.last().unwrap().0,
+        PromptMark::CommandFinished { exit_code: Some(0) }
+    );
+    assert_eq!(
+        *clipboards.lock().unwrap(),
+        vec![("c".to_string(), Some("copied-from-tty".to_string()))]
+    );
+
+    let snap = term.snapshot(true);
+    let link_id = snap.lines[1].cells[0].hyperlink_id;
+    assert_ne!(link_id, 0);
+    assert_eq!(
+        snap.hyperlinks.get(link_id),
+        Some(&Hyperlink::new(
+            Some("link1".to_string()),
+            "https://example.com"
+        ))
+    );
+
+    // Kitty Graphics Protocol chunked transfer (`m=1` then `m=0`) + immediate display (`a=T`)
+    let raw_pixels = vec![255u8, 0, 0, 255, 0, 255, 0, 255];
+    let b64 = base64::encode(&raw_pixels);
+    let mid = b64.len() / 2;
+    term.feed_str(&format!(
+        "\x1b_Ga=T,f=32,s=2,v=1,i=42,m=1;{}\x1b\\",
+        &b64[..mid]
+    ));
+    term.feed_str(&format!("\x1b_Gm=0;{}\x1b\\", &b64[mid..]));
+
+    assert_eq!(term.graphics.images.get(&42).unwrap().data, raw_pixels);
+    assert_eq!(term.graphics.placements.len(), 1);
+    assert_eq!(term.graphics.placements[0].image_id, 42);
+    assert!(
+        responses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r == "\x1b_Gi=42;OK\x1b\\")
+    );
+
+    // XTVERSION, DA1 & DECRQM queries
+    term.feed_str("\x1b[>q\x1b[c\x1b[?2026$p");
+    let all = responses.lock().unwrap().join("");
+    assert!(all.contains("\x1bP>|Rustty "));
+    assert!(all.contains("\x1b[?62;22c"));
+    assert!(all.contains("\x1b[?2026;2$y"));
+}
+
+#[test]
+fn xtwinops_decrqss_url_detector_and_shell_integration() {
+    let replies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r_cb = Arc::clone(&replies);
+    let mut term = Terminal::with_configuration(
+        TerminalConfiguration {
+            cols: 100,
+            rows: 30,
+            ..TerminalConfiguration::default()
+        },
+        TerminalCallbacks {
+            on_response_bytes: Some(Box::new(move |b| {
+                r_cb.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&b).into_owned());
+            })),
+            ..TerminalCallbacks::default()
+        },
+    );
+
+    term.resize(100, 30, 900, 540);
+    term.feed_str("\x1b[14t\x1b[16t\x1b[18t");
+    term.feed_str("\x1b[3;20r\x1b[5 q\x1bP$qr\x1b\\\x1bP$q q\x1b\\");
+
+    let all = replies.lock().unwrap().join("");
+    assert!(all.contains("\x1b[4;540;900t"));
+    assert!(all.contains("\x1b[6;18;9t"));
+    assert!(all.contains("\x1b[8;30;100t"));
+    assert!(all.contains("\x1bP1$r3;20r\x1b\\"));
+    assert!(all.contains("\x1bP1$r5 q\x1b\\"));
+
+    let urls = UrlDetector::detect_urls(
+        "See (https://en.wikipedia.org/wiki/Scheme_(programming_language)), and http://localhost:8080/api.",
+        0,
+    );
+    assert_eq!(urls.len(), 2);
+    assert_eq!(
+        urls[0].url,
+        "https://en.wikipedia.org/wiki/Scheme_(programming_language)"
+    );
+    assert_eq!(urls[1].url, "http://localhost:8080/api");
+
+    let tmp = std::env::temp_dir().join(format!("rustty-test-si-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let zsh_cmd = ShellIntegration::apply(
+        ShellCommand::command("/bin/zsh", vec!["-l".into()], None, Default::default()),
+        Some(&tmp),
+    );
+    assert_eq!(
+        zsh_cmd
+            .environment
+            .get("RUSTTY_SHELL_INTEGRATION")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        zsh_cmd
+            .environment
+            .get("ZDOTDIR")
+            .is_some_and(|p| p.ends_with("zsh"))
+    );
+    assert!(tmp.join("zsh/.zshrc").exists());
+
+    let bash_cmd = ShellIntegration::apply(
+        ShellCommand::command("/bin/bash", vec!["-l".into()], None, Default::default()),
+        Some(&tmp),
+    );
+    assert_eq!(
+        bash_cmd.arguments.first().map(String::as_str),
+        Some("--rcfile")
+    );
+    assert!(tmp.join("bash/rustty.bashrc").exists());
+
+    let fish_cmd = ShellIntegration::apply(
+        ShellCommand::command("/opt/homebrew/bin/fish", vec![], None, Default::default()),
+        Some(&tmp),
+    );
+    assert!(
+        fish_cmd
+            .environment
+            .get("XDG_DATA_DIRS")
+            .is_some_and(|d| d.contains(&tmp.to_string_lossy().to_string()))
+    );
+    assert!(
+        tmp.join("fish/fish/vendor_conf.d/rustty-integration.fish")
+            .exists()
+    );
+
+    // Non-interactive `-c` commands are untouched.
+    let script_cmd = ShellIntegration::apply(
+        ShellCommand::shell_script("echo hi", Some("/bin/zsh".into()), None, Default::default()),
+        Some(&tmp),
+    );
+    assert!(!script_cmd.environment.contains_key("ZDOTDIR"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn public_embedding_api_themes_observers_styled_runs_and_reentrancy() {
+    assert_eq!(
+        TerminalRgb::from_hex_str("#1A1B26"),
+        Some(TerminalRgb::from_hex(0x1A1B26))
+    );
+    assert_eq!(
+        TerminalRgb::from_hex_str("1A1B26").unwrap().to_hex_string(),
+        "#1a1b26"
+    );
+    assert_eq!(TerminalRgb::from_hex_str("bad"), None);
+    assert!(TerminalTheme::built_in_themes().len() >= 6);
+
+    let mut theme = TerminalTheme::tokyo_night();
+    theme.bold_is_bright = true;
+    let config = TerminalConfiguration {
+        cols: 40,
+        rows: 6,
+        max_scrollback: 100,
+        theme: theme.clone(),
+        cursor_shape: CursorShape::Bar,
+        clipboard_policy: ClipboardPolicy::WriteOnly,
+        ..TerminalConfiguration::default()
+    };
+    let session = Arc::new(TerminalSession::new(config));
+    assert_eq!(session.cols(), 40);
+    assert_eq!(session.rows(), 6);
+    assert_eq!(session.snapshot().cursor.shape, CursorShape::Bar);
+
+    let obs1_events = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
+    let obs2_events = Arc::new(Mutex::new(Vec::<TerminalEvent>::new()));
+    let o1 = Arc::clone(&obs1_events);
+    let o2 = Arc::clone(&obs2_events);
+    let sess_reentrant = Arc::clone(&session);
+
+    // Observer 1 calls `session.snapshot()` inside its callback to verify lock-free delivery (no deadlock).
+    let token1 = session.add_observer(move |ev| {
+        let _ = sess_reentrant.snapshot();
+        o1.lock().unwrap().push(ev);
+    });
+    let token2 = session.add_observer(move |ev| {
+        o2.lock().unwrap().push(ev);
+    });
+
+    let b64 = base64::encode(b"copied");
+    session.feed_str("\x1b]133;A\x07prompt> \x1b[1;31mhello_world\x1b[0m \x1b]8;;https://example.com\x07link\x1b]8;;\x07\r\n");
+    session.feed_str("\x1b]133;A\x07second line\r\n");
+    session.feed_str(&format!(
+        "\x1b]52;c;{b64}\x07\x1b]52;c;?\x07\x1b]2;Done\x07"
+    ));
+
+    token2.cancel();
+
+    assert!(
+        obs1_events
+            .lock()
+            .unwrap()
+            .contains(&TerminalEvent::TitleChanged("Done".into()))
+    );
+    assert!(
+        obs2_events
+            .lock()
+            .unwrap()
+            .contains(&TerminalEvent::TitleChanged("Done".into()))
+    );
+    assert!(
+        obs1_events
+            .lock()
+            .unwrap()
+            .contains(&TerminalEvent::ClipboardWrite {
+                selection: "c".into(),
+                text: "copied".into()
+            })
+    );
+    // WriteOnly suppresses clipboard queries.
+    assert!(
+        !obs1_events
+            .lock()
+            .unwrap()
+            .contains(&TerminalEvent::ClipboardQuery {
+                selection: "c".into()
+            })
+    );
+
+    let obs2_before = obs2_events.lock().unwrap().len();
+    session.feed_str("\x07");
+    assert!(obs1_events.lock().unwrap().contains(&TerminalEvent::Bell));
+    assert_eq!(obs2_events.lock().unwrap().len(), obs2_before);
+    token1.cancel();
+
+    let snap = session.snapshot();
+    assert!(snap.visible_text().contains("hello_world"));
+    let runs = snap.styled_runs_for_row(0, None, None);
+    assert!(runs.iter().any(|r| {
+        r.text == "hello_world"
+            && r.flags.contains(StyleFlags::BOLD)
+            && r.foreground == theme.palette.colors[9]
+    }));
+    assert!(runs.iter().any(|r| {
+        r.text == "link"
+            && r.hyperlink
+                .as_ref()
+                .is_some_and(|h| h.uri == "https://example.com")
+    }));
+    assert_eq!(
+        snap.hyperlink(20, 0).map(|h| h.uri.as_str()),
+        Some("https://example.com")
+    );
+
+    let word_sel = session.word_selection(GridPoint::new(0, 11));
+    assert_eq!(session.extract_selection(&word_sel), "hello_world");
+
+    assert_eq!(session.next_prompt_line(0), Some(1));
+    assert_eq!(session.previous_prompt_line(1), Some(0));
+
+    // Live theme switch & OSC 111 reset uses active theme.
+    session.set_theme(TerminalTheme::nord());
+    assert_eq!(
+        session.snapshot().palette.default_background,
+        TerminalTheme::nord().palette.default_background
+    );
+    session.feed_str("\x1b]11;#112233\x07\x1b]111\x07");
+    assert_eq!(
+        session.snapshot().palette.default_background,
+        TerminalTheme::nord().palette.default_background
+    );
+}
+
+#[test]
+fn vt_high_throughput_stream_and_scrollback_ring() {
+    let mut term = Terminal::new(120, 40, 5_000);
+    let line = "\x1b[38;2;130;170;255m[INFO]\x1b[0m rustty throughput test line 0123456789 abcdefghijklmnopqrstuvwxyz\r\n";
+    let mut payload = Vec::with_capacity(1024 * 1024);
+    while payload.len() < 1024 * 1024 {
+        payload.extend_from_slice(line.as_bytes());
+    }
+
+    term.feed(&payload);
+    assert_eq!(term.active_screen().scrollback.len(), 5_000);
+    assert!(term.snapshot(true).row_text(0).contains("[INFO]"));
+
+    // Scroll back into history and back down to live bottom.
+    term.scroll_display(100);
+    assert_eq!(term.display_offset(), 100);
+    term.scroll_to_bottom();
+    assert_eq!(term.display_offset(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_unix_pty_streams_output_osc7_and_exit_status() {
+    let session = TerminalSession::with_size(80, 24, 1_000);
+    let exit_code = Arc::new(Mutex::new(None::<i32>));
+    let cwd = Arc::new(Mutex::new(None::<String>));
+    let e_cb = Arc::clone(&exit_code);
+    let c_cb = Arc::clone(&cwd);
+
+    let _obs = session.add_observer(move |ev| match ev {
+        TerminalEvent::ProcessExited { exit_code: code } => {
+            *e_cb.lock().unwrap() = Some(code);
+        }
+        TerminalEvent::WorkingDirectoryChanged(dir) => {
+            *c_cb.lock().unwrap() = Some(dir);
+        }
+        _ => {}
+    });
+
+    let cmd = ShellCommand::shell_script(
+        r#"printf '\033]7;file://localhost/tmp\007Hello from Rustty PTY!\r\n'"#,
+        Some("/bin/sh".into()),
+        None,
+        Default::default(),
+    );
+    session.start(&cmd, 8, 16).expect("spawn unix pty");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if exit_code.lock().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert_eq!(*exit_code.lock().unwrap(), Some(0));
+    assert!(!session.search("Hello from Rustty PTY!", false).is_empty());
+    assert_eq!(
+        session
+            .working_directory()
+            .as_deref()
+            .or(cwd.lock().unwrap().as_deref()),
+        Some("/tmp")
+    );
+}

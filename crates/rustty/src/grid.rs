@@ -1,0 +1,633 @@
+//! Terminal screen buffer, O(1) ring-buffer scrollback, cursor state, and soft-wrap line reflow.
+
+use crate::cell::{Cell, CellFlags, GraphemeTable};
+use crate::style::CellStyle;
+
+/// Semantic shell integration prompt marker emitted via FinalTerm / Ghostty `OSC 133`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PromptMark {
+    /// `OSC 133;A`
+    PromptStart,
+    /// `OSC 133;B`
+    CommandStart,
+    /// `OSC 133;C`
+    CommandExecuted,
+    /// `OSC 133;D[;exit]`
+    CommandFinished { exit_code: Option<i32> },
+}
+
+/// A single row in the terminal grid or scrollback ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridRow {
+    pub cells: Vec<Cell>,
+    /// `true` if this row soft-wrapped onto the next row (used for reflow on resize & copy).
+    pub is_wrapped: bool,
+    /// Dirty flag consumed by renderers for incremental damage-rect redraws.
+    pub dirty: bool,
+    /// Optional OSC 133 shell integration mark on this row.
+    pub prompt_mark: Option<PromptMark>,
+}
+
+impl GridRow {
+    pub fn new(cols: usize, fill: Cell) -> Self {
+        Self {
+            cells: vec![fill; cols.max(1)],
+            is_wrapped: false,
+            dirty: true,
+            prompt_mark: None,
+        }
+    }
+
+    pub fn from_cells(cells: Vec<Cell>, is_wrapped: bool, prompt_mark: Option<PromptMark>) -> Self {
+        Self {
+            cells,
+            is_wrapped,
+            dirty: true,
+            prompt_mark,
+        }
+    }
+
+    pub fn clear(&mut self, fill: Cell) {
+        self.cells.fill(fill);
+        self.is_wrapped = false;
+        self.dirty = true;
+    }
+
+    /// Returns the number of cells excluding trailing empty cells.
+    pub fn trimmed_len(&self) -> usize {
+        let mut end = self.cells.len();
+        while end > 0 && self.cells[end - 1].is_empty() {
+            end -= 1;
+        }
+        end
+    }
+
+    /// Extracts plain UTF-8 text from this row (or an inclusive sub-range of columns), combining
+    /// [`GraphemeTable`] clusters and skipping wide-character trailing spacers.
+    pub fn plain_text(
+        &self,
+        col_range: Option<std::ops::RangeInclusive<usize>>,
+        graphemes: &GraphemeTable,
+        trim_trailing_spaces: bool,
+    ) -> String {
+        if self.cells.is_empty() {
+            return String::new();
+        }
+        let (lo, hi) = match col_range {
+            Some(range) => {
+                let lo = *range.start();
+                let hi = (*range.end()).min(self.cells.len() - 1);
+                if lo > hi || lo >= self.cells.len() {
+                    return String::new();
+                }
+                (lo, hi)
+            }
+            None => {
+                let len = self.trimmed_len();
+                if len == 0 {
+                    return String::new();
+                }
+                (0, len - 1)
+            }
+        };
+
+        let mut out = String::with_capacity(hi - lo + 1);
+        for cell in &self.cells[lo..=hi] {
+            if cell.is_wide_spacer() {
+                continue;
+            }
+            if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                out.push_str(graphemes.get(cell.codepoint));
+            } else if cell.codepoint == 0 {
+                out.push(' ');
+            } else if let Some(ch) = char::from_u32(cell.codepoint) {
+                out.push(ch);
+            }
+        }
+        if trim_trailing_spaces {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+        }
+        out
+    }
+}
+
+/// O(1) circular ring buffer storing terminal scrollback history with bounded memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollbackRing {
+    storage: Vec<GridRow>,
+    head: usize,
+    count: usize,
+    capacity: usize,
+}
+
+impl ScrollbackRing {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            storage: Vec::with_capacity(capacity.min(256)),
+            head: 0,
+            count: 0,
+            capacity,
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Pushes a row scrolled off the top of the viewport in O(1) time.
+    pub fn push(&mut self, row: GridRow) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.storage.len() < self.capacity {
+            self.storage.push(row);
+            self.count = self.storage.len();
+        } else {
+            self.storage[self.head] = row;
+            self.head = (self.head + 1) % self.capacity;
+            self.count = self.capacity;
+        }
+    }
+
+    /// Pops the most recently pushed scrollback row.
+    pub fn pop_last(&mut self) -> Option<GridRow> {
+        if self.count == 0 {
+            return None;
+        }
+        if self.storage.len() < self.capacity {
+            self.count -= 1;
+            self.storage.pop()
+        } else {
+            let last_idx = (self.head + self.count - 1) % self.capacity;
+            let row = std::mem::replace(&mut self.storage[last_idx], GridRow::new(1, Cell::EMPTY));
+            self.count -= 1;
+            Some(row)
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.storage.clear();
+        self.head = 0;
+        self.count = 0;
+    }
+
+    /// Logical index `0` is the oldest scrollback row; `len() - 1` is the newest row right above
+    /// the live viewport.
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> Option<&GridRow> {
+        if index >= self.count {
+            return None;
+        }
+        if self.storage.len() < self.capacity {
+            self.storage.get(index)
+        } else {
+            self.storage.get((self.head + index) % self.capacity)
+        }
+    }
+
+    pub fn all_rows(&self) -> Vec<GridRow> {
+        let mut out = Vec::with_capacity(self.count);
+        for i in 0..self.count {
+            if let Some(row) = self.get(i) {
+                out.push(row.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Terminal cursor visual shape (`DECSCUSR`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Underline,
+    Bar,
+}
+
+/// Cursor position, active style, and pending-wrap state for a screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorState {
+    pub row: usize,
+    pub col: usize,
+    pub style: CellStyle,
+    pub style_id: u32,
+    pub pending_wrap: bool,
+    pub shape: CursorShape,
+    pub visible: bool,
+    pub blinking: bool,
+    pub hyperlink_id: u16,
+    pub protected: bool,
+}
+
+impl Default for CursorState {
+    fn default() -> Self {
+        Self {
+            row: 0,
+            col: 0,
+            style: CellStyle::DEFAULT,
+            style_id: 0,
+            pending_wrap: false,
+            shape: CursorShape::Block,
+            visible: true,
+            blinking: true,
+            hyperlink_id: 0,
+            protected: false,
+        }
+    }
+}
+
+/// Saved cursor snapshot for `DECSC` (`ESC 7`) / `DECRC` (`ESC 8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedCursor {
+    pub row: usize,
+    pub col: usize,
+    pub style: CellStyle,
+    pub pending_wrap: bool,
+    pub origin_mode: bool,
+    pub auto_wrap: bool,
+}
+
+/// Manages one terminal screen (primary screen with scrollback + reflow, or alternate screen
+/// without scrollback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenBuffer {
+    cols: usize,
+    rows: usize,
+    pub lines: Vec<GridRow>,
+    pub scrollback: ScrollbackRing,
+    pub cursor: CursorState,
+    pub saved_cursor: Option<SavedCursor>,
+
+    // Scrolling region margins (0-based, inclusive)
+    pub scroll_top: usize,
+    pub scroll_bottom: usize,
+    pub scroll_left: usize,
+    pub scroll_right: usize,
+
+    pub is_alternate_screen: bool,
+    pub full_dirty: bool,
+}
+
+impl ScreenBuffer {
+    pub fn new(cols: usize, rows: usize, max_scrollback: usize, is_alternate_screen: bool) -> Self {
+        let c = cols.max(1);
+        let r = rows.max(1);
+        let lines = (0..r).map(|_| GridRow::new(c, Cell::EMPTY)).collect();
+        let scrollback = ScrollbackRing::new(if is_alternate_screen {
+            0
+        } else {
+            max_scrollback
+        });
+        Self {
+            cols: c,
+            rows: r,
+            lines,
+            scrollback,
+            cursor: CursorState::default(),
+            saved_cursor: None,
+            scroll_top: 0,
+            scroll_bottom: r - 1,
+            scroll_left: 0,
+            scroll_right: c - 1,
+            is_alternate_screen,
+            full_dirty: true,
+        }
+    }
+
+    #[inline(always)]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline(always)]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline(always)]
+    pub fn total_lines(&self) -> usize {
+        self.scrollback.len() + self.rows
+    }
+
+    /// Reads a row by absolute line index (`0..scrollback.len()` = history,
+    /// `scrollback.len()..total_lines()` = live viewport).
+    pub fn row_at_absolute_line(&self, line: usize) -> Option<&GridRow> {
+        let sb = self.scrollback.len();
+        if line < sb {
+            self.scrollback.get(line)
+        } else {
+            self.lines.get(line - sb)
+        }
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        self.full_dirty = true;
+        for row in &mut self.lines {
+            row.dirty = true;
+        }
+    }
+
+    pub fn clear_dirty_flags(&mut self) {
+        self.full_dirty = false;
+        for row in &mut self.lines {
+            row.dirty = false;
+        }
+    }
+
+    pub fn dirty_row_indices(&self) -> Vec<usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.dirty.then_some(i))
+            .collect()
+    }
+
+    pub fn reset_margins(&mut self) {
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.scroll_left = 0;
+        self.scroll_right = self.cols - 1;
+    }
+
+    /// Inclusive `(left, right)` horizontal bounds respecting `DECLRMM` left/right margin mode.
+    #[inline(always)]
+    pub fn horizontal_bounds(&self, left_right_margin_mode: bool) -> (usize, usize) {
+        if left_right_margin_mode {
+            (self.scroll_left, self.scroll_right)
+        } else {
+            (0, self.cols - 1)
+        }
+    }
+
+    /// Inclusive `(top, bottom)` vertical bounds respecting `DECOM` origin mode.
+    #[inline(always)]
+    pub fn vertical_bounds(&self, origin_mode: bool) -> (usize, usize) {
+        if origin_mode {
+            (self.scroll_top, self.scroll_bottom)
+        } else {
+            (0, self.rows - 1)
+        }
+    }
+
+    /// Scrolls the active scroll region up by `count` lines, pushing top lines into scrollback
+    /// when scrolling the full primary screen.
+    pub fn scroll_up(&mut self, count: usize, fill: Cell) {
+        let n = count.max(1);
+        let top = self.scroll_top.min(self.rows - 1);
+        let bottom = self.scroll_bottom.clamp(top, self.rows - 1);
+        let region_height = bottom - top + 1;
+        let is_full_horizontal = self.scroll_left == 0 && self.scroll_right == self.cols - 1;
+        let push_to_history = !self.is_alternate_screen && top == 0 && is_full_horizontal;
+        let actual = n.min(region_height);
+
+        if is_full_horizontal {
+            if push_to_history {
+                for i in 0..actual {
+                    let row = std::mem::replace(
+                        &mut self.lines[top + i],
+                        GridRow::new(self.cols, Cell::EMPTY),
+                    );
+                    self.scrollback.push(row);
+                }
+            }
+            if actual < region_height {
+                self.lines[top..=bottom].rotate_left(actual);
+                for row in &mut self.lines[top..=(bottom - actual)] {
+                    row.dirty = true;
+                }
+            }
+            for row in &mut self.lines[(bottom + 1 - actual)..=bottom] {
+                row.clear(fill);
+                row.prompt_mark = None;
+            }
+        } else {
+            let left = self.scroll_left.min(self.cols - 1);
+            let right = self.scroll_right.clamp(left, self.cols - 1);
+            if actual < region_height {
+                for r in top..=(bottom - actual) {
+                    for c in left..=right {
+                        self.lines[r].cells[c] = self.lines[r + actual].cells[c];
+                    }
+                    self.lines[r].dirty = true;
+                }
+            }
+            for row in &mut self.lines[(bottom + 1 - actual)..=bottom] {
+                row.cells[left..=right].fill(fill);
+                row.dirty = true;
+            }
+        }
+        self.full_dirty = true;
+    }
+
+    /// Scrolls the active scroll region down by `count` lines.
+    pub fn scroll_down(&mut self, count: usize, fill: Cell) {
+        let n = count.max(1);
+        let top = self.scroll_top.min(self.rows - 1);
+        let bottom = self.scroll_bottom.clamp(top, self.rows - 1);
+        let region_height = bottom - top + 1;
+        let actual = n.min(region_height);
+        let is_full_horizontal = self.scroll_left == 0 && self.scroll_right == self.cols - 1;
+
+        if is_full_horizontal {
+            if actual < region_height {
+                self.lines[top..=bottom].rotate_right(actual);
+                for row in &mut self.lines[(top + actual)..=bottom] {
+                    row.dirty = true;
+                }
+            }
+            for row in &mut self.lines[top..(top + actual)] {
+                row.clear(fill);
+                row.prompt_mark = None;
+            }
+        } else {
+            let left = self.scroll_left.min(self.cols - 1);
+            let right = self.scroll_right.clamp(left, self.cols - 1);
+            if actual < region_height {
+                for r in ((top + actual)..=bottom).rev() {
+                    for c in left..=right {
+                        self.lines[r].cells[c] = self.lines[r - actual].cells[c];
+                    }
+                    self.lines[r].dirty = true;
+                }
+            }
+            for row in &mut self.lines[top..(top + actual)] {
+                row.cells[left..=right].fill(fill);
+                row.dirty = true;
+            }
+        }
+        self.full_dirty = true;
+    }
+
+    /// Resizes the screen, performing **soft-wrap line reflow** on the primary screen while keeping
+    /// the cursor anchored to its logical character position (just like Ghostty & Swiftty).
+    pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
+        let target_cols = new_cols.max(1);
+        let target_rows = new_rows.max(1);
+        if target_cols == self.cols && target_rows == self.rows {
+            return;
+        }
+
+        if self.is_alternate_screen {
+            // Alternate screen (vim/htop/tmux) never reflows; clip or pad directly.
+            let mut resized = Vec::with_capacity(target_rows);
+            for r in 0..target_rows {
+                if let Some(mut row) = self.lines.get(r).cloned() {
+                    row.cells.resize(target_cols, Cell::EMPTY);
+                    row.dirty = true;
+                    resized.push(row);
+                } else {
+                    resized.push(GridRow::new(target_cols, Cell::EMPTY));
+                }
+            }
+            self.lines = resized;
+            self.cols = target_cols;
+            self.rows = target_rows;
+            self.cursor.row = self.cursor.row.min(target_rows - 1);
+            self.cursor.col = self.cursor.col.min(target_cols - 1);
+            self.cursor.pending_wrap = false;
+            self.reset_margins();
+            self.full_dirty = true;
+            return;
+        }
+
+        // Primary screen: join soft-wrapped logical lines, track logical cursor offset, and reflow.
+        let mut all_rows = self.scrollback.all_rows();
+        let abs_cursor_row = self.scrollback.len() + self.cursor.row;
+        let abs_cursor_col = self.cursor.col;
+        all_rows.extend(std::mem::take(&mut self.lines));
+
+        // Trim trailing completely empty rows below the cursor so resizing doesn't push blank rows
+        // into scrollback.
+        let mut last_significant = abs_cursor_row.min(all_rows.len().saturating_sub(1));
+        for i in (last_significant..all_rows.len()).rev() {
+            if all_rows[i].trimmed_len() > 0 || all_rows[i].prompt_mark.is_some() {
+                last_significant = i;
+                break;
+            }
+        }
+        let active_input = &all_rows[..=last_significant];
+
+        let mut reflowed: Vec<GridRow> = Vec::with_capacity(active_input.len());
+        let mut new_abs_cursor_row = 0usize;
+        let mut new_abs_cursor_col = 0usize;
+
+        let mut idx = 0;
+        while idx < active_input.len() {
+            let mut logical_cells: Vec<Cell> = Vec::new();
+            let mut logical_mark = active_input[idx].prompt_mark;
+            let mut cursor_logical_offset: Option<usize> = None;
+
+            let mut line_end = idx;
+            loop {
+                let row = &active_input[line_end];
+                let row_len = if row.is_wrapped {
+                    row.cells.len()
+                } else {
+                    row.trimmed_len()
+                };
+                if line_end == abs_cursor_row {
+                    cursor_logical_offset =
+                        Some(logical_cells.len() + abs_cursor_col.min(row.cells.len()));
+                }
+                if row_len > 0 {
+                    logical_cells.extend_from_slice(&row.cells[..row_len]);
+                }
+                if !row.is_wrapped || line_end + 1 >= active_input.len() {
+                    break;
+                }
+                line_end += 1;
+            }
+
+            if logical_cells.is_empty() {
+                if cursor_logical_offset.is_some() {
+                    new_abs_cursor_row = reflowed.len();
+                    new_abs_cursor_col = abs_cursor_col.min(target_cols - 1);
+                }
+                let mut empty_row = GridRow::new(target_cols, Cell::EMPTY);
+                empty_row.prompt_mark = logical_mark;
+                reflowed.push(empty_row);
+            } else {
+                let mut pos = 0;
+                let mut is_first_chunk = true;
+                while pos < logical_cells.len() {
+                    let mut chunk = Vec::with_capacity(target_cols);
+                    let mut col = 0;
+                    let chunk_start = pos;
+
+                    while pos < logical_cells.len() && col < target_cols {
+                        let cell = logical_cells[pos];
+                        if cell.is_wide() && col + 1 == target_cols {
+                            // Wide char cannot split across line boundary; wrap to next row.
+                            break;
+                        }
+                        chunk.push(cell);
+                        col += 1;
+                        pos += 1;
+                    }
+                    if chunk.is_empty() && pos < logical_cells.len() {
+                        // Edge case: target_cols == 1 with a wide char.
+                        chunk.push(logical_cells[pos]);
+                        pos += 1;
+                    }
+                    chunk.resize(target_cols, Cell::EMPTY);
+
+                    let wrapped = pos < logical_cells.len();
+                    if let Some(cur_off) = cursor_logical_offset
+                        && cur_off >= chunk_start
+                        && (cur_off < pos || !wrapped)
+                    {
+                        new_abs_cursor_row = reflowed.len();
+                        new_abs_cursor_col = (cur_off - chunk_start).min(target_cols - 1);
+                    }
+                    let new_row = GridRow::from_cells(
+                        chunk,
+                        wrapped,
+                        if is_first_chunk {
+                            logical_mark.take()
+                        } else {
+                            None
+                        },
+                    );
+                    reflowed.push(new_row);
+                    is_first_chunk = false;
+                }
+            }
+            idx = line_end + 1;
+        }
+
+        while reflowed.len() < target_rows {
+            reflowed.push(GridRow::new(target_cols, Cell::EMPTY));
+        }
+
+        self.scrollback.clear();
+        let viewport_start = reflowed.len().saturating_sub(target_rows);
+        let mut iter = reflowed.into_iter();
+        for row in iter.by_ref().take(viewport_start) {
+            self.scrollback.push(row);
+        }
+        self.lines = iter.collect();
+        self.cols = target_cols;
+        self.rows = target_rows;
+        self.cursor.row = new_abs_cursor_row
+            .saturating_sub(viewport_start)
+            .min(target_rows - 1);
+        self.cursor.col = new_abs_cursor_col.min(target_cols - 1);
+        self.cursor.pending_wrap = false;
+        self.reset_margins();
+        self.full_dirty = true;
+    }
+}

@@ -48,7 +48,7 @@ fn terminal_selection_spans(
 
 /// The custom GPUI element that draws an embedded terminal grid. Like
 /// [`EditorElement`] it shapes and paints text itself, but over a fixed
-/// `cols × rows` cell grid read from the alacritty backend (via a plain-data
+/// `cols × rows` cell grid read from the rustty backend (via a plain-data
 /// [`TermSnapshot`](crate::terminal::TermSnapshot)) rather than a rope.
 pub struct TerminalElement {
     pub editor: Entity<Editor>,

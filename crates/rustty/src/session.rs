@@ -1,0 +1,583 @@
+//! High-level, thread-safe, non-blocking [`TerminalSession`] binding [`Terminal`] + [`PtyProcess`].
+//!
+//! - PTY reads and VT parsing run on a background OS thread while UI and scripting consumers read
+//!   immutable [`TerminalSnapshot`]s.
+//! - All observer callbacks are dispatched strictly **outside** internal locks so handlers can
+//!   safely call `snapshot()`, `send_text()`, `resize()`, or `cancel()` without deadlocking.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::base64;
+use crate::cell::Hyperlink;
+use crate::config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
+use crate::event::{TerminalEvent, TerminalObservation};
+use crate::grid::GridRow;
+use crate::input::{InputEncoder, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use crate::pty::{PtyCallbacks, PtyError, PtyProcess, PtySize, PtySpawnConfig};
+use crate::selection::{GridPoint, SelectionMode, Side, TerminalSelection};
+use crate::snapshot::TerminalSnapshot;
+use crate::terminal::{Terminal, TerminalCallbacks};
+use crate::url_detector::SearchMatch;
+
+type ObserverFn = Arc<dyn Fn(TerminalEvent) + Send + Sync>;
+
+struct Inner {
+    terminal: Mutex<Terminal>,
+    selection: Mutex<Option<TerminalSelection>>,
+    observers: Mutex<HashMap<u64, ObserverFn>>,
+    next_observer_id: AtomicU64,
+    queued_events: Mutex<Vec<TerminalEvent>>,
+    pty: PtyProcess,
+    configuration: TerminalConfiguration,
+}
+
+impl Inner {
+    fn broadcast(&self, event: TerminalEvent) {
+        let list: Vec<ObserverFn> = self
+            .observers
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for handler in list {
+            handler(event.clone());
+        }
+    }
+
+    fn with_terminal_locked<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R {
+        let result = {
+            let mut term = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut term)
+        };
+        let pending = {
+            let mut q = self.queued_events.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        for ev in pending {
+            self.broadcast(ev);
+        }
+        result
+    }
+}
+
+/// Thread-safe, non-blocking terminal session binding [`Terminal`] and [`PtyProcess`].
+pub struct TerminalSession {
+    inner: Arc<Inner>,
+}
+
+impl TerminalSession {
+    pub fn new(configuration: TerminalConfiguration) -> Self {
+        let inner = Arc::new(Inner {
+            terminal: Mutex::new(Terminal::with_configuration(
+                configuration.clone(),
+                TerminalCallbacks::default(),
+            )),
+            selection: Mutex::new(None),
+            observers: Mutex::new(HashMap::new()),
+            next_observer_id: AtomicU64::new(1),
+            queued_events: Mutex::new(Vec::new()),
+            pty: PtyProcess::new(),
+            configuration,
+        });
+
+        let weak_resp = Arc::downgrade(&inner);
+        let weak_title = Arc::downgrade(&inner);
+        let weak_cwd = Arc::downgrade(&inner);
+        let weak_bell = Arc::downgrade(&inner);
+        let weak_prompt = Arc::downgrade(&inner);
+        let weak_clip = Arc::downgrade(&inner);
+
+        let callbacks = TerminalCallbacks {
+            on_response_bytes: Some(Box::new(move |bytes| {
+                if let Some(i) = weak_resp.upgrade() {
+                    i.pty.write(bytes);
+                }
+            })),
+            on_title_change: Some(Box::new(move |title| {
+                if let Some(i) = weak_title.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::TitleChanged(title));
+                }
+            })),
+            on_working_directory_change: Some(Box::new(move |dir| {
+                if let Some(i) = weak_cwd.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::WorkingDirectoryChanged(dir));
+                }
+            })),
+            on_bell: Some(Box::new(move || {
+                if let Some(i) = weak_bell.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::Bell);
+                }
+            })),
+            on_prompt_event: Some(Box::new(move |mark, absolute_line| {
+                if let Some(i) = weak_prompt.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::PromptEvent {
+                        mark,
+                        absolute_line,
+                    });
+                }
+            })),
+            on_clipboard_request: Some(Box::new(move |selection, data| {
+                if let Some(i) = weak_clip.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    match data {
+                        Some(text) => q.push(TerminalEvent::ClipboardWrite { selection, text }),
+                        None => q.push(TerminalEvent::ClipboardQuery { selection }),
+                    }
+                }
+            })),
+        };
+
+        if let Ok(mut term) = inner.terminal.lock() {
+            term.callbacks = callbacks;
+        }
+
+        Self { inner }
+    }
+
+    pub fn with_size(cols: usize, rows: usize, max_scrollback: usize) -> Self {
+        Self::new(TerminalConfiguration {
+            cols,
+            rows,
+            max_scrollback,
+            ..TerminalConfiguration::default()
+        })
+    }
+
+    // --- Event Observation --------------------------------------------------
+
+    /// Registers a multi-subscriber observer for all [`TerminalEvent`]s.
+    /// Keep the returned [`TerminalObservation`] alive for as long as you want to receive events.
+    pub fn add_observer(
+        &self,
+        handler: impl Fn(TerminalEvent) + Send + Sync + 'static,
+    ) -> TerminalObservation {
+        let id = self.inner.next_observer_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut obs) = self.inner.observers.lock() {
+            obs.insert(id, Arc::new(handler));
+        }
+        let weak = Arc::downgrade(&self.inner);
+        TerminalObservation::new(move || {
+            if let Some(i) = weak.upgrade()
+                && let Ok(mut obs) = i.observers.lock()
+            {
+                obs.remove(&id);
+            }
+        })
+    }
+
+    // --- Process Lifecycle --------------------------------------------------
+
+    /// Starts a shell or process described by [`ShellCommand`] inside the session's PTY.
+    pub fn start(
+        &self,
+        command: &ShellCommand,
+        cell_width: u16,
+        cell_height: u16,
+    ) -> Result<(), PtyError> {
+        let (cols, rows) = self.inner.with_terminal_locked(|t| (t.cols(), t.rows()));
+        let px_w = cols.saturating_mul(cell_width.max(1) as usize);
+        let px_h = rows.saturating_mul(cell_height.max(1) as usize);
+
+        let spawn_cfg = PtySpawnConfig {
+            executable: command.executable.clone(),
+            arguments: command.arguments.clone(),
+            environment: command.environment.clone(),
+            working_directory: command.working_directory.clone(),
+            size: PtySize::new(cols, rows, px_w, px_h),
+            term: self.inner.configuration.term.clone(),
+            term_program: self.inner.configuration.term_program.clone(),
+            term_program_version: self.inner.configuration.term_program_version.clone(),
+        };
+
+        let weak_out = Arc::downgrade(&self.inner);
+        let weak_exit = Arc::downgrade(&self.inner);
+        let pty_callbacks = PtyCallbacks {
+            on_output: Box::new(move |bytes| {
+                if let Some(i) = weak_out.upgrade() {
+                    let (should_notify, generation) = i.with_terminal_locked(|term| {
+                        term.feed(&bytes);
+                        (!term.modes.synchronized_output, term.generation())
+                    });
+                    if should_notify {
+                        i.broadcast(TerminalEvent::DidUpdate { generation });
+                    }
+                }
+            }),
+            on_exit: Box::new(move |exit_code| {
+                if let Some(i) = weak_exit.upgrade() {
+                    i.broadcast(TerminalEvent::ProcessExited { exit_code });
+                }
+            }),
+        };
+
+        self.inner.pty.start(&spawn_cfg, pty_callbacks)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner.pty.is_running()
+    }
+
+    pub fn child_pid(&self) -> i32 {
+        self.inner.pty.child_pid()
+    }
+
+    pub fn send_signal(&self, signal: i32) -> bool {
+        self.inner.pty.send_signal(signal)
+    }
+
+    pub fn terminate(&self) {
+        self.inner.pty.terminate();
+    }
+
+    // --- State & Configuration Accessors ------------------------------------
+
+    pub fn cols(&self) -> usize {
+        self.inner.with_terminal_locked(|t| t.cols())
+    }
+
+    pub fn rows(&self) -> usize {
+        self.inner.with_terminal_locked(|t| t.rows())
+    }
+
+    pub fn title(&self) -> String {
+        self.inner.with_terminal_locked(|t| t.title.clone())
+    }
+
+    pub fn working_directory(&self) -> Option<String> {
+        self.inner
+            .with_terminal_locked(|t| t.working_directory.clone())
+    }
+
+    pub fn is_alternate_screen(&self) -> bool {
+        self.inner
+            .with_terminal_locked(|t| t.modes.alternate_screen)
+    }
+
+    pub fn theme(&self) -> TerminalTheme {
+        self.inner.with_terminal_locked(|t| t.theme().clone())
+    }
+
+    pub fn set_theme(&self, theme: TerminalTheme) {
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.set_theme(theme);
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
+    pub fn clipboard_policy(&self) -> ClipboardPolicy {
+        self.inner.with_terminal_locked(|t| t.clipboard_policy)
+    }
+
+    pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) {
+        self.inner
+            .with_terminal_locked(|t| t.clipboard_policy = policy);
+    }
+
+    // --- Stream Feeding, Snapshots, Scrollback & Resizing -------------------
+
+    /// Feeds raw bytes directly into the VT emulator (useful for synthetic/offline testing).
+    pub fn feed(&self, bytes: &[u8]) {
+        let (should_notify, generation) = self.inner.with_terminal_locked(|term| {
+            term.feed(bytes);
+            (!term.modes.synchronized_output, term.generation())
+        });
+        if should_notify {
+            self.inner
+                .broadcast(TerminalEvent::DidUpdate { generation });
+        }
+    }
+
+    pub fn feed_str(&self, s: &str) {
+        self.feed(s.as_bytes());
+    }
+
+    /// Returns an immutable [`TerminalSnapshot`] for lock-free UI rendering or scripting.
+    pub fn snapshot(&self) -> TerminalSnapshot {
+        self.inner.with_terminal_locked(|t| t.snapshot(true))
+    }
+
+    /// Runs a read-only closure directly against the locked [`Terminal`] and current selection.
+    pub fn with_terminal<R>(
+        &self,
+        f: impl FnOnce(&Terminal, Option<&TerminalSelection>) -> R,
+    ) -> R {
+        let term = self
+            .inner
+            .terminal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sel = self
+            .inner
+            .selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&term, sel.as_ref())
+    }
+
+    pub fn row_at_absolute_line(&self, line: usize) -> Option<GridRow> {
+        self.inner
+            .with_terminal_locked(|t| t.active_screen().row_at_absolute_line(line).cloned())
+    }
+
+    pub fn total_lines(&self) -> usize {
+        self.inner
+            .with_terminal_locked(|t| t.active_screen().total_lines())
+    }
+
+    pub fn scroll(&self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.scroll_display(delta);
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.scroll_to_bottom();
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize, pixel_width: usize, pixel_height: usize) {
+        let (c, r, generation) = self.inner.with_terminal_locked(|term| {
+            term.resize(cols, rows, pixel_width, pixel_height);
+            (term.cols(), term.rows(), term.generation())
+        });
+        self.inner
+            .pty
+            .resize(PtySize::new(c, r, pixel_width, pixel_height));
+        self.inner
+            .broadcast(TerminalEvent::Resized { cols: c, rows: r });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
+    pub fn clear_scrollback(&self) {
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.clear_scrollback();
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
+    pub fn reset(&self) {
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.hard_reset();
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
+    // --- Input Forwarding ---------------------------------------------------
+
+    pub fn send_bytes(&self, bytes: Vec<u8>) {
+        self.inner.pty.write(bytes);
+    }
+
+    pub fn encode_key(&self, event: &KeyEvent) -> Vec<u8> {
+        let (modes, kitty) = self
+            .inner
+            .with_terminal_locked(|t| (t.modes, t.active_kitty_keyboard()));
+        InputEncoder::encode_key(event, &modes, kitty)
+    }
+
+    pub fn send_key(&self, event: &KeyEvent) {
+        let bytes = self.encode_key(event);
+        if !bytes.is_empty() {
+            self.inner.pty.write(bytes);
+        }
+    }
+
+    pub fn send_text(&self, text: &str) {
+        self.inner.pty.write(text.as_bytes().to_vec());
+    }
+
+    pub fn send_command(&self, command: &str) {
+        let mut bytes = command.as_bytes().to_vec();
+        bytes.push(b'\r');
+        self.inner.pty.write(bytes);
+    }
+
+    pub fn send_return(&self) {
+        self.inner.pty.write(vec![b'\r']);
+    }
+
+    pub fn send_interrupt(&self) {
+        self.inner.pty.write(vec![0x03]);
+    }
+
+    pub fn send_eof(&self) {
+        self.inner.pty.write(vec![0x04]);
+    }
+
+    pub fn send_paste(&self, text: &str) {
+        let modes = self.inner.with_terminal_locked(|t| t.modes);
+        self.inner
+            .pty
+            .write(InputEncoder::encode_paste(text, &modes));
+    }
+
+    pub fn send_mouse(
+        &self,
+        button: MouseButton,
+        kind: MouseEventKind,
+        col: usize,
+        row: usize,
+        modifiers: KeyModifiers,
+    ) {
+        let modes = self.inner.with_terminal_locked(|t| t.modes);
+        let bytes = InputEncoder::encode_mouse(button, kind, col, row, modifiers, &modes);
+        if !bytes.is_empty() {
+            self.inner.pty.write(bytes);
+        }
+    }
+
+    pub fn send_focus(&self, focused: bool) {
+        let modes = self.inner.with_terminal_locked(|t| t.modes);
+        let bytes = InputEncoder::encode_focus(focused, &modes);
+        if !bytes.is_empty() {
+            self.inner.pty.write(bytes);
+        }
+    }
+
+    pub fn respond_to_clipboard_query(&self, selection: &str, text: &str) {
+        let encoded = base64::encode(text.as_bytes());
+        self.inner
+            .pty
+            .write(format!("\x1b]52;{selection};{encoded}\x1b\\").into_bytes());
+    }
+
+    // --- Selection Helpers --------------------------------------------------
+
+    /// Starts a pointer selection at viewport cell `(row, col, side)`.
+    pub fn selection_start(&self, row: usize, col: usize, side: Side) {
+        let point = self.viewport_to_grid_point(row, col);
+        if let Ok(mut sel) = self.inner.selection.lock() {
+            *sel = Some(TerminalSelection::start_at(
+                point,
+                side,
+                SelectionMode::Character,
+            ));
+        }
+    }
+
+    /// Extends the active pointer selection to viewport cell `(row, col, side)`.
+    pub fn selection_update(&self, row: usize, col: usize, side: Side) {
+        let point = self.viewport_to_grid_point(row, col);
+        if let Ok(mut sel) = self.inner.selection.lock()
+            && let Some(active) = sel.as_mut()
+        {
+            active.update(point, side);
+        }
+    }
+
+    pub fn selection_clear(&self) {
+        if let Ok(mut sel) = self.inner.selection.lock() {
+            *sel = None;
+        }
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        let sel = self.inner.selection.lock().ok().and_then(|g| *g)?;
+        let text = self.extract_selection(&sel);
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn viewport_to_grid_point(&self, row: usize, col: usize) -> GridPoint {
+        self.inner.with_terminal_locked(|t| {
+            let scr = t.active_screen();
+            let base = scr.scrollback.len().saturating_sub(t.display_offset());
+            let abs_line = (base + row).min(scr.total_lines().saturating_sub(1));
+            let clamped_col = col.min(scr.cols().saturating_sub(1));
+            GridPoint::new(abs_line, clamped_col)
+        })
+    }
+
+    // --- Text, Search, Selection, Hyperlinks & Shell Integration ------------
+
+    pub fn visible_text(&self) -> String {
+        self.inner.with_terminal_locked(|t| t.visible_text())
+    }
+
+    pub fn full_text(&self) -> String {
+        self.inner.with_terminal_locked(|t| t.full_text())
+    }
+
+    pub fn text_in_line_range(&self, range: std::ops::Range<usize>) -> String {
+        self.inner
+            .with_terminal_locked(|t| t.text_in_line_range(range))
+    }
+
+    pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<GridPoint> {
+        self.inner
+            .with_terminal_locked(|t| t.search(query, case_sensitive))
+    }
+
+    pub fn search_matches(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        self.inner
+            .with_terminal_locked(|t| t.search_matches(query, case_sensitive))
+    }
+
+    pub fn extract_selection(&self, selection: &TerminalSelection) -> String {
+        self.inner
+            .with_terminal_locked(|t| selection.extract_text(t.active_screen(), &t.graphemes))
+    }
+
+    pub fn word_selection(&self, point: GridPoint) -> TerminalSelection {
+        self.inner.with_terminal_locked(|t| {
+            TerminalSelection::word_selection(point, t.active_screen(), &t.graphemes)
+        })
+    }
+
+    pub fn hyperlink_at(&self, point: GridPoint) -> Option<Hyperlink> {
+        self.inner
+            .with_terminal_locked(|t| t.hyperlink_at(point).cloned())
+    }
+
+    pub fn url_at(&self, point: GridPoint) -> Option<(String, usize, usize)> {
+        self.inner.with_terminal_locked(|t| t.url_at(point))
+    }
+
+    pub fn prompt_line_indices(&self) -> Vec<usize> {
+        self.inner.with_terminal_locked(|t| t.prompt_line_indices())
+    }
+
+    pub fn next_prompt_line(&self, after: usize) -> Option<usize> {
+        self.prompt_line_indices()
+            .into_iter()
+            .find(|&line| line > after)
+    }
+
+    pub fn previous_prompt_line(&self, before: usize) -> Option<usize> {
+        self.prompt_line_indices()
+            .into_iter()
+            .rfind(|&line| line < before)
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.inner.pty.terminate();
+    }
+}

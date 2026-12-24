@@ -1,0 +1,60 @@
+//! High-level terminal events and RAII observer subscription tokens.
+
+use std::sync::Mutex;
+
+use crate::grid::PromptMark;
+
+/// High-level events emitted by [`TerminalSession`](crate::TerminalSession) to all registered
+/// observers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalEvent {
+    /// The terminal grid or visual state changed (respecting Mode 2026 Synchronized Output).
+    DidUpdate { generation: u64 },
+    /// Window title changed via OSC 0 or OSC 2.
+    TitleChanged(String),
+    /// Current working directory reported via OSC 7.
+    WorkingDirectoryChanged(String),
+    /// Terminal bell (`BEL` / `0x07`) triggered.
+    Bell,
+    /// Semantic shell integration mark reported via OSC 133 (`A`/`B`/`C`/`D`).
+    PromptEvent {
+        mark: PromptMark,
+        absolute_line: usize,
+    },
+    /// Application requested writing `text` to clipboard `selection` via OSC 52.
+    ClipboardWrite { selection: String, text: String },
+    /// Application requested reading clipboard `selection` via OSC 52 (`?`).
+    ClipboardQuery { selection: String },
+    /// Terminal grid dimensions changed.
+    Resized { cols: usize, rows: usize },
+    /// Underlying PTY child process exited with `exit_code` (negative = terminating signal on Unix).
+    ProcessExited { exit_code: i32 },
+}
+
+/// Opaque RAII cancellation token returned by [`TerminalSession::add_observer`](crate::TerminalSession::add_observer).
+/// Automatically unregisters the observer when dropped or when [`Self::cancel`] is called.
+pub struct TerminalObservation {
+    on_cancel: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl TerminalObservation {
+    pub(crate) fn new(on_cancel: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            on_cancel: Mutex::new(Some(Box::new(on_cancel))),
+        }
+    }
+
+    /// Explicitly unregisters the observer. Safe to call multiple times from any thread.
+    pub fn cancel(&self) {
+        let cb = self.on_cancel.lock().ok().and_then(|mut g| g.take());
+        if let Some(f) = cb {
+            f();
+        }
+    }
+}
+
+impl Drop for TerminalObservation {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}

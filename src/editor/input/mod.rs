@@ -397,8 +397,8 @@ impl Editor {
         ) {
             return Handled::No;
         }
-        if let Some(bytes) = keystroke_to_bytes(ks) {
-            self.terminal_input(tid, bytes, cx);
+        if let Some(event) = keystroke_to_event(ks) {
+            self.terminal_send_key(tid, &event, cx);
         }
         cx.stop_propagation();
         Handled::Yes

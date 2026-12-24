@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/byte-ot", "crates/mux-protocol", "crates/tailnet"]
+members = [".", "crates/byte-ot", "crates/mux-protocol", "crates/rustty", "crates/tailnet"]
 
 [package]
 name = "macros"
@@ -121,10 +121,10 @@ tree-sitter-powershell = "0.26.4"
 # Mermaid has no equivalent crate and is vendored from C source — see build.rs.
 codebook-tree-sitter-latex = "0.6.1"
 codebook-tree-sitter-typst = "0.12.1"
-# Terminal emulator core: PTY management, VT/ANSI parser, and the scrollback
-# grid extracted from Alacritty. We drive it as a library (it has no renderer of
-# its own) for the embedded terminal — see `src/terminal.rs`.
-alacritty_terminal = "0.26.0"
+# Modern, pure-Rust terminal emulator core (modeled on Swiftty & Ghostty):
+# VT500/xterm/Kitty parser, 12-byte packed cell grid with scrollback reflow,
+# and cross-platform PTY driver (POSIX PTY on Unix, ConPTY on Windows).
+rustty = { version = "0.1", path = "crates/rustty" }
 # Decode raster images (PNG/JPEG/GIF/WebP) for Org inline-image display. Same
 # version GPUI uses, so `image::Frame` matches what `RenderImage::new` expects.
 # default-features off: the default format set also compiles bmp, ico, pnm,

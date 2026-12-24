@@ -1,0 +1,19 @@
+[package]
+name = "rustty"
+version = "0.1.0"
+edition = "2024"
+description = "Modern, high-performance, zero-bloat terminal emulator library modeled on Swiftty and Ghostty"
+repository = "https://github.com/macros-app/macros"
+authors = ["Kyle Gwinnup"]
+license = "MIT"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"

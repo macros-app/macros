@@ -139,7 +139,7 @@ use panes::{Child, SplitAxis, WindowLayout, union_bounds};
 use process::ProcessHandle;
 use session::BoundedRing;
 pub use structural::StructuralOp;
-use terminal::keystroke_to_bytes;
+use terminal::keystroke_to_event;
 use undo::{UndoGrouping, UndoRecord, UndoTree};
 
 // Keys that the OS treats specially are captured as GPUI actions (bound by
@@ -1846,8 +1846,8 @@ impl Editor {
             }
         })
         .detach();
-        // Drain terminal events (redraw / title / exit) from the alacritty event
-        // loops onto the foreground.
+        // Drain terminal events (redraw / title / exit) from the rustty
+        // sessions onto the foreground.
         editor.terminal_task = Some(cx.spawn(async move |this, cx| {
             while let Some((id, event)) = term_events_rx.next().await {
                 if this
