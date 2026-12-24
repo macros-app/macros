@@ -7,6 +7,28 @@ use serde_json::{Value, json};
 use super::*;
 use crate::jsonrpc::{Message, error_response as rpc_error, lenient, response as rpc_result};
 
+fn server_info() -> Value {
+    json!({
+        "name": "macros",
+        "title": "Macros Editor",
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+fn server_capabilities() -> Value {
+    json!({
+        "tools": { "listChanged": false },
+    })
+}
+
+/// Extract `params._meta["io.modelcontextprotocol/protocolVersion"]` when present.
+pub(super) fn meta_protocol_version(params: &Value) -> Option<&str> {
+    params
+        .get("_meta")
+        .and_then(|m| m.get(META_PROTOCOL_VERSION))
+        .and_then(Value::as_str)
+}
+
 /// Answer one JSON-RPC message; `None` for a notification (no `id`).
 pub fn handle_message(message: &Value, backend: &dyn Backend) -> Option<Value> {
     let (id, method, params) = match Message::from(message.clone()) {
@@ -19,11 +41,41 @@ pub fn handle_message(message: &Value, backend: &dyn Backend) -> Option<Value> {
         // Not a JSON-RPC object at all: JSON-RPC says answer with a null id.
         Message::Invalid => return Some(rpc_error(Value::Null, -32600, "invalid request")),
     };
+    if let Some(ver) = meta_protocol_version(&params)
+        && !is_supported_version(ver)
+    {
+        return Some(unsupported_version_error(id, ver));
+    }
     Some(match method.as_str() {
+        "server/discover" => {
+            let client = params
+                .get("_meta")
+                .and_then(|m| m.get("io.modelcontextprotocol/clientInfo"))
+                .or_else(|| params.get("clientInfo"))
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str);
+            match client {
+                Some(name) => backend.log(format!("client discovered: {name}")),
+                None => backend.log("client discovered".into()),
+            }
+            let info = server_info();
+            rpc_result(
+                id,
+                json!({
+                    "supportedVersions": PROTOCOL_VERSIONS,
+                    "serverInfo": info,
+                    "capabilities": server_capabilities(),
+                    "instructions": INSTRUCTIONS,
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": server_info(),
+                    },
+                }),
+            )
+        }
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(Value::as_str);
             let version = asked
-                .filter(|v| PROTOCOL_VERSIONS.contains(v))
+                .filter(|v| is_supported_version(v))
                 .unwrap_or(PROTOCOL_VERSIONS[0]);
             backend.log(format!(
                 "client connected: {}",
@@ -33,8 +85,8 @@ pub fn handle_message(message: &Value, backend: &dyn Backend) -> Option<Value> {
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "macros", "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": server_capabilities(),
+                    "serverInfo": server_info(),
                     "instructions": INSTRUCTIONS,
                 }),
             )
@@ -65,11 +117,30 @@ for the categorized reference of every primitive (signatures, types, docs) and t
 Scheme library; `describe` and `apropos` look up single names. Buffer and overlay positions \
 are BYTE offsets.";
 
+/// Behavioral hints advertised in `tools/list` (`annotations`) so MCP clients
+/// can safely auto-approve read-only inspection calls while gating mutations.
+#[derive(Clone, Copy)]
+struct ToolAnnotations {
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+}
+
+const READ_ONLY: ToolAnnotations = ToolAnnotations {
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    open_world: false,
+};
+
 /// One MCP tool: what `tools/list` advertises and the handler `tools/call`
 /// runs. [`TOOLS`] is the single list of them.
 struct Tool {
     name: &'static str,
+    title: &'static str,
     description: &'static str,
+    annotations: ToolAnnotations,
     input_schema: fn() -> Value,
     /// Run with the call's `arguments`: `(text, is_error)`.
     run: fn(&Value, &dyn Backend) -> (String, bool),
@@ -79,10 +150,17 @@ struct Tool {
 const TOOLS: &[Tool] = &[
     Tool {
         name: "eval",
+        title: "Evaluate Scheme",
         description: "Evaluate Steel Scheme code in the live editor and return the printed \
         value of the last form, any error, and echo-area messages it produced. Editor \
         commands it queues (insert, render-buffer, set-option, …) are applied. Can \
         redefine functions in a running package — the main package-development loop.",
+        annotations: ToolAnnotations {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+        },
         input_schema: || {
             json!({
                 "type": "object",
@@ -94,12 +172,14 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "buffer_text",
+        title: "Read Buffer Text",
         description: "A buffer's text plus its name, file, major mode, point and modified \
         flag. Defaults to the current buffer. Optionally a line range and the overlay \
         face spans (byte offsets) that color it. A grid (CSV/TSV/.xlsx) buffer shows its \
         cells instead: tab-separated rows under column letters (the line range picks \
         rows; 1000 by default; a row a filter hides is marked `(hidden)`), the cursor and \
         sheet, then its formulas, and with `faces` its hand-set formatting.",
+        annotations: READ_ONLY,
         input_schema: || {
             json!({
                 "type": "object",
@@ -115,14 +195,18 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_buffers",
+        title: "List Open Buffers",
         description: "Every open buffer with its major mode and file; the current buffer is marked with *.",
+        annotations: READ_ONLY,
         input_schema: || json!({"type": "object", "properties": {}}),
         run: list_buffers_tool,
     },
     Tool {
         name: "messages",
+        title: "Read Messages Log",
         description: "Recent echo-area messages (the *Messages* log), oldest first. Errors from \
         async callbacks and hooks land here.",
+        annotations: READ_ONLY,
         input_schema: || {
             json!({
                 "type": "object",
@@ -133,6 +217,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "press_keys",
+        title: "Press Keys in Window",
         description: "Press keys in the editor's window exactly as if typed: each keystroke \
         goes through the window's key dispatch (OS-key actions like RET/DEL/arrows, then \
         the editor's modal layers and keymaps, then text input), and the editor settles \
@@ -144,6 +229,12 @@ const TOOLS: &[Tool] = &[
         single character is that key (`A` is shift-a). A double-quoted string types each \
         of its characters (`\"hello world\"`). Keys go wherever the window's focus is, \
         as a user's would.",
+        annotations: ToolAnnotations {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: false,
+        },
         input_schema: || {
             json!({
                 "type": "object",
@@ -155,7 +246,9 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "describe",
+        title: "Describe Symbol or Option",
         description: "Documentation for a Scheme function, command, or editor option by name.",
+        annotations: READ_ONLY,
         input_schema: || {
             json!({
                 "type": "object",
@@ -167,12 +260,14 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "api",
+        title: "Browse Package API Reference",
         description: "The package-API reference. No arguments: an index of every Rust \
         primitive category (buffers, overlays, processes, http, sockets, sqlite, git, …) \
         and bundled Scheme library module. `category` (e.g. \"sockets\" or \"lib/core\"): \
         each function's signature with argument/return types and its doc. `search`: words \
         matched against names, signatures and docs (within `category` if given). Use it to \
         find what to build a package on before reading source.",
+        annotations: READ_ONLY,
         input_schema: || {
             json!({
                 "type": "object",
@@ -186,8 +281,10 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "apropos",
+        title: "Search Symbols and Docs",
         description: "Search function, command, and option names and their documentation. \
         Every space-separated word must match.",
+        annotations: READ_ONLY,
         input_schema: || {
             json!({
                 "type": "object",
@@ -210,8 +307,16 @@ fn tool_definitions() -> Value {
         .map(|t| {
             json!({
                 "name": t.name,
+                "title": t.title,
                 "description": t.description,
                 "inputSchema": (t.input_schema)(),
+                "annotations": {
+                    "title": t.title,
+                    "readOnlyHint": t.annotations.read_only,
+                    "destructiveHint": t.annotations.destructive,
+                    "idempotentHint": t.annotations.idempotent,
+                    "openWorldHint": t.annotations.open_world,
+                },
             })
         })
         .collect()

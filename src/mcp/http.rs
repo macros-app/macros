@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use super::tools::handle_message;
+use super::tools::{handle_message, meta_protocol_version};
 use super::*;
 use crate::jsonrpc::error_response as rpc_error;
 
@@ -88,10 +88,14 @@ fn read_head(stream: &TcpStream) -> Option<(Request, Body)> {
     ))
 }
 
-/// The body, per `Content-Length`; an `Err` is the HTTP status to answer.
+/// The body, per `Transfer-Encoding: chunked` or `Content-Length`; an `Err` is
+/// the HTTP status to answer.
 fn read_body(req: &Request, mut reader: Body) -> Result<Vec<u8>, &'static str> {
-    if req.header("transfer-encoding").is_some() {
-        return Err("501 Not Implemented"); // no chunked bodies
+    if let Some(te) = req.header("transfer-encoding") {
+        if te.trim().eq_ignore_ascii_case("chunked") {
+            return read_chunked_body(reader);
+        }
+        return Err("501 Not Implemented");
     }
     let Some(len) = req.header("content-length") else {
         return Err("411 Length Required");
@@ -109,6 +113,59 @@ fn read_body(req: &Request, mut reader: Body) -> Result<Vec<u8>, &'static str> {
         return Err("400 Bad Request"); // the client hung up early
     }
     Ok(body)
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` request body, bounded by
+/// [`MAX_BODY`] and [`REQUEST_DEADLINE`].
+fn read_chunked_body(mut reader: Body) -> Result<Vec<u8>, &'static str> {
+    let mut body = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        reader.set_limit(MAX_HEAD);
+        if reader.read_line(&mut line).map_err(|_| "400 Bad Request")? == 0 {
+            return Err("400 Bad Request");
+        }
+        let size_hex = line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| "400 Bad Request")?;
+        if size == 0 {
+            // Drain optional trailer headers up to the terminating empty line.
+            for _ in 0..100 {
+                line.clear();
+                reader.set_limit(MAX_HEAD);
+                if reader.read_line(&mut line).map_err(|_| "400 Bad Request")? == 0 {
+                    return Err("400 Bad Request");
+                }
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    return Ok(body);
+                }
+            }
+            return Err("400 Bad Request");
+        }
+        if body.len().saturating_add(size) > MAX_BODY {
+            return Err("413 Content Too Large");
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.set_limit(size as u64);
+        reader
+            .read_exact(&mut body[start..])
+            .map_err(|_| "400 Bad Request")?;
+        // Consume the trailing CRLF after chunk payload.
+        let mut crlf = [0u8; 2];
+        reader.set_limit(2);
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| "400 Bad Request")?;
+        if crlf != *b"\r\n" {
+            return Err("400 Bad Request");
+        }
+    }
 }
 
 fn respond(mut stream: &TcpStream, status: &str, extra_headers: &[&str], body: &str) {
@@ -240,6 +297,51 @@ pub(super) fn serve_connection(stream: TcpStream, token: &str, backend: &dyn Bac
             return;
         }
     };
+
+    // Per-request protocol version + routing header checks (MCP 2025-06-18 /
+    // 2025-11-25 / 2026-07-28). When omitted, legacy clients still work.
+    let req_id = message.get("id").cloned().unwrap_or(Value::Null);
+    let hdr_ver = req
+        .header("mcp-protocol-version")
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let body_ver = message.get("params").and_then(meta_protocol_version);
+
+    if let Some(v) = hdr_ver
+        && !is_supported_version(v)
+    {
+        let err = unsupported_version_error(req_id, v);
+        respond(stream, "400 Bad Request", &[], &err.to_string());
+        return;
+    }
+    if let (Some(hv), Some(bv)) = (hdr_ver, body_ver)
+        && hv != bv
+    {
+        let err = rpc_error(
+            req_id,
+            -32600,
+            "HeaderMismatch: MCP-Protocol-Version header does not match params._meta protocolVersion",
+        );
+        respond(stream, "400 Bad Request", &[], &err.to_string());
+        return;
+    }
+    // Validate optional `Mcp-Method` routing header (2026-07-28) against single-request body.
+    if let Some(hdr_method) = req
+        .header("mcp-method")
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        && let Some(body_method) = message.get("method").and_then(Value::as_str)
+        && hdr_method != body_method
+    {
+        let err = rpc_error(
+            req_id,
+            -32600,
+            "HeaderMismatch: Mcp-Method header does not match JSON-RPC method",
+        );
+        respond(stream, "400 Bad Request", &[], &err.to_string());
+        return;
+    }
+
     // A batch (2025-03-26) is answered with an array of the responses.
     let reply = match &message {
         // JSON-RPC 2.0: an empty batch is answered with one Invalid Request
@@ -258,9 +360,27 @@ pub(super) fn serve_connection(stream: TcpStream, token: &str, backend: &dyn Bac
         }
         _ => handle_message(&message, backend),
     };
+
+    let version_header = hdr_ver
+        .or(body_ver.filter(|v| is_supported_version(v)))
+        .map(|v| format!("MCP-Protocol-Version: {v}"));
+    let extra_headers: Vec<&str> = version_header.iter().map(String::as_str).collect();
+
     match reply {
-        Some(body) => respond(stream, "200 OK", &[], &body.to_string()),
+        Some(body) => {
+            let status = if body
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64)
+                == Some(UNSUPPORTED_PROTOCOL_VERSION_CODE)
+            {
+                "400 Bad Request"
+            } else {
+                "200 OK"
+            };
+            respond(stream, status, &extra_headers, &body.to_string());
+        }
         // Notifications and responses get no body.
-        None => respond(stream, "202 Accepted", &[], ""),
+        None => respond(stream, "202 Accepted", &extra_headers, ""),
     }
 }

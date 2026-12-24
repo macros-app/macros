@@ -22,9 +22,42 @@ use std::time::Duration;
 #[cfg(test)]
 use serde_json::{Value, json};
 
-/// Protocol revisions we speak, newest first. A client asking for one of
-/// these gets it back; anything else gets the newest.
-const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Protocol revisions we speak, newest first. Supports the modern stateless
+/// `2026-07-28` revision (`server/discover`, per-request `MCP-Protocol-Version`
+/// and `_meta` version checks) alongside backwards-compatible `initialize`
+/// handshakes for `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
+const PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+/// `_meta` key carrying the per-request protocol version in MCP `2026-07-28`.
+pub(super) const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// JSON-RPC error code for `UnsupportedProtocolVersionError` (MCP `2026-07-28`).
+pub(super) const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32022;
+
+pub(super) fn is_supported_version(version: &str) -> bool {
+    PROTOCOL_VERSIONS.contains(&version)
+}
+
+pub(super) fn unsupported_version_error(
+    id: serde_json::Value,
+    requested: &str,
+) -> serde_json::Value {
+    crate::jsonrpc::error_response_with_data(
+        id,
+        UNSUPPORTED_PROTOCOL_VERSION_CODE,
+        "Unsupported protocol version",
+        serde_json::json!({
+            "supported": PROTOCOL_VERSIONS,
+            "requested": requested,
+        }),
+    )
+}
 
 /// Largest request body accepted (an `eval` of a whole package file fits).
 const MAX_BODY: usize = 8 << 20;
@@ -289,9 +322,8 @@ mod tests {
         );
 
         let tools = call(&fake, "tools/list", json!({}));
-        let names: Vec<&str> = tools["result"]["tools"]
-            .as_array()
-            .unwrap()
+        let tool_arr = tools["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tool_arr
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
@@ -308,6 +340,57 @@ mod tests {
                 "apropos"
             ]
         );
+        // Every tool advertises a title and behavioral annotations.
+        for t in tool_arr {
+            assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(t["annotations"]["readOnlyHint"].is_boolean());
+            assert!(t["annotations"]["destructiveHint"].is_boolean());
+        }
+        assert_eq!(tool_arr[0]["annotations"]["readOnlyHint"], false);
+        assert_eq!(tool_arr[0]["annotations"]["destructiveHint"], true);
+        assert_eq!(tool_arr[1]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool_arr[1]["annotations"]["destructiveHint"], false);
+    }
+
+    #[test]
+    fn server_discover_and_stateless_meta_protocol_version() {
+        let fake = Fake::default();
+        let r = call(
+            &fake,
+            "server/discover",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "modern-client"}
+                }
+            }),
+        );
+        assert_eq!(r["id"], 7);
+        assert_eq!(r["result"]["supportedVersions"], json!(PROTOCOL_VERSIONS));
+        assert_eq!(r["result"]["serverInfo"]["name"], "macros");
+        assert_eq!(r["result"]["serverInfo"]["title"], "Macros Editor");
+        assert_eq!(
+            r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "macros"
+        );
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+        assert!(r["result"]["instructions"].is_string());
+        assert!(
+            fake.logs
+                .lock()
+                .unwrap()
+                .contains(&"client discovered: modern-client".to_string())
+        );
+
+        // Unsupported `_meta` protocol version returns -32022 with supported list.
+        let err = call(
+            &fake,
+            "tools/list",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2099-01-01"}}),
+        );
+        assert_eq!(err["error"]["code"], UNSUPPORTED_PROTOCOL_VERSION_CODE);
+        assert_eq!(err["error"]["data"]["requested"], "2099-01-01");
+        assert_eq!(err["error"]["data"]["supported"], json!(PROTOCOL_VERSIONS));
     }
 
     #[test]
@@ -531,9 +614,105 @@ mod tests {
         assert!(raw(port, bad_len.as_bytes()).starts_with("HTTP/1.1 400"));
         let too_big = format!("POST /mcp HTTP/1.1\r\n{host}{auth}Content-Length: 99999999\r\n\r\n");
         assert!(raw(port, too_big.as_bytes()).starts_with("HTTP/1.1 413"));
-        let chunked =
-            format!("POST /mcp HTTP/1.1\r\n{host}{auth}Transfer-Encoding: chunked\r\n\r\n");
-        assert!(raw(port, chunked.as_bytes()).starts_with("HTTP/1.1 501"));
+        let unsupported_te =
+            format!("POST /mcp HTTP/1.1\r\n{host}{auth}Transfer-Encoding: compress\r\n\r\n");
+        assert!(raw(port, unsupported_te.as_bytes()).starts_with("HTTP/1.1 501"));
+        let bad_chunk =
+            format!("POST /mcp HTTP/1.1\r\n{host}{auth}Transfer-Encoding: chunked\r\n\r\nZZZZ\r\n");
+        assert!(raw(port, bad_chunk.as_bytes()).starts_with("HTTP/1.1 400"));
+        let huge_chunk = format!(
+            "POST /mcp HTTP/1.1\r\n{host}{auth}Transfer-Encoding: chunked\r\n\r\n900000\r\n"
+        );
+        assert!(raw(port, huge_chunk.as_bytes()).starts_with("HTTP/1.1 413"));
+        // Half-closed truncated chunked body also returns 400 immediately.
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(
+                s,
+                "POST /mcp HTTP/1.1\r\n{host}{auth}Transfer-Encoding: chunked\r\n\r\n"
+            )
+            .unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn http_protocol_version_headers_and_chunked_bodies() {
+        let fake: Arc<dyn Backend> = Arc::new(Fake::default());
+        let server = McpServer::start(0, "secret".into(), fake, false).unwrap();
+        let port = server.port;
+        let host = format!("Host: 127.0.0.1:{port}\r\n");
+        let auth = "Authorization: Bearer secret\r\n";
+
+        let send = |request: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        // 1. Valid 2026-07-28 request with matching header + _meta + Mcp-Method.
+        let discover = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+        let ok = send(&format!(
+            "POST /mcp HTTP/1.1\r\n{host}{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\nContent-Length: {}\r\n\r\n{discover}",
+            discover.len()
+        ));
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.contains("MCP-Protocol-Version: 2026-07-28\r\n"), "{ok}");
+        assert!(ok.contains(r#""supportedVersions""#), "{ok}");
+
+        // 2. Unsupported MCP-Protocol-Version header -> 400 + -32022 with supported versions.
+        let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let bad_ver = send(&format!(
+            "POST /mcp HTTP/1.1\r\n{host}{auth}MCP-Protocol-Version: 1999-01-01\r\nContent-Length: {}\r\n\r\n{ping}",
+            ping.len()
+        ));
+        assert!(bad_ver.starts_with("HTTP/1.1 400 Bad Request"), "{bad_ver}");
+        assert!(bad_ver.contains("-32022"), "{bad_ver}");
+        assert!(bad_ver.contains("2026-07-28"), "{bad_ver}");
+
+        // 3. Header/body version mismatch -> 400 HeaderMismatch.
+        let mismatch = send(&format!(
+            "POST /mcp HTTP/1.1\r\n{host}{auth}MCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\n\r\n{discover}",
+            discover.len()
+        ));
+        assert!(
+            mismatch.starts_with("HTTP/1.1 400 Bad Request") && mismatch.contains("HeaderMismatch"),
+            "{mismatch}"
+        );
+
+        // 4. Mcp-Method header mismatch -> 400 HeaderMismatch.
+        let bad_method = send(&format!(
+            "POST /mcp HTTP/1.1\r\n{host}{auth}Mcp-Method: tools/call\r\nContent-Length: {}\r\n\r\n{ping}",
+            ping.len()
+        ));
+        assert!(
+            bad_method.starts_with("HTTP/1.1 400 Bad Request")
+                && bad_method.contains("HeaderMismatch"),
+            "{bad_method}"
+        );
+
+        // 5. Valid Transfer-Encoding: chunked POST succeeds.
+        let (p1, p2) = ping.split_at(15);
+        let chunked = format!(
+            "POST /mcp HTTP/1.1\r\n{host}{auth}MCP-Protocol-Version: 2026-07-28\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{p1}\r\n{:x}\r\n{p2}\r\n0\r\n\r\n",
+            p1.len(),
+            p2.len()
+        );
+        let chunk_resp = send(&chunked);
+        assert!(
+            chunk_resp.starts_with("HTTP/1.1 200 OK")
+                && chunk_resp.ends_with(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#),
+            "{chunk_resp}"
+        );
+
         server.stop();
     }
 }

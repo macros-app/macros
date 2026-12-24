@@ -89,6 +89,15 @@ pub fn error_response(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
+/// An error reply to request `id` carrying structured `data`.
+pub fn error_response_with_data(id: Value, code: i64, message: &str, data: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message, "data": data }
+    })
+}
+
 /// A `deserialize_with` for `Option<T>` fields of a JSON-RPC payload: the
 /// value as `T`, or `None` when it doesn't fit — so one malformed field leaves
 /// the others intact, matching the per-field `.as_str()`-style digs (each
