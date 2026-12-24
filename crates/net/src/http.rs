@@ -14,24 +14,24 @@ use super::transport::{Sock, tls_wrap};
 
 /// Parsed URL components for HTTP(S) and WebSocket connections.
 #[derive(Debug, Clone)]
-pub(crate) struct ParsedUrl {
-    pub(crate) scheme: String,
-    pub(crate) host: String,
-    pub(crate) port: u16,
+pub struct ParsedUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
     /// Value suitable for the HTTP `Host:` header (includes `:port` when non-default).
-    pub(crate) host_header: String,
+    pub host_header: String,
     /// Path and optional `?query`, always starting with `/`.
-    pub(crate) target: String,
+    pub target: String,
 }
 
 impl ParsedUrl {
-    pub(crate) fn is_tls(&self) -> bool {
+    pub fn is_tls(&self) -> bool {
         matches!(self.scheme.as_str(), "https" | "wss")
     }
 }
 
 /// Parse an `http://`, `https://`, `ws://`, or `wss://` URL.
-pub(crate) fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
+pub fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
     let (scheme_raw, rest) = raw
         .split_once("://")
         .ok_or_else(|| format!("invalid url (missing scheme): {raw}"))?;
@@ -126,18 +126,39 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, String> 
 
 /// Configured blocking HTTP/1.1 client.
 #[derive(Debug, Clone)]
-pub(crate) struct HttpAgent {
-    pub(crate) connect_timeout: Duration,
+pub struct HttpAgent {
+    pub connect_timeout: Duration,
     /// Timeout applied while reading response headers (cleared before streaming the body
     /// when `body_read_timeout` is `None`).
-    pub(crate) response_head_timeout: Option<Duration>,
-    pub(crate) user_agent: Option<String>,
-    pub(crate) http_status_as_error: bool,
-    pub(crate) max_redirects: usize,
+    pub response_head_timeout: Option<Duration>,
+    pub user_agent: Option<String>,
+    pub http_status_as_error: bool,
+    pub max_redirects: usize,
+}
+
+impl Default for HttpAgent {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(15),
+            response_head_timeout: Some(Duration::from_secs(60)),
+            user_agent: None,
+            http_status_as_error: false,
+            max_redirects: 10,
+        }
+    }
 }
 
 impl HttpAgent {
-    pub(crate) fn request(
+    pub fn post(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<HttpResponse, String> {
+        self.request("POST", url, headers, body)
+    }
+
+    pub fn request(
         &self,
         method: &str,
         url: &str,
@@ -186,7 +207,7 @@ impl HttpAgent {
         Err("too many HTTP redirects".to_string())
     }
 
-    pub(crate) fn get(&self, url: &str) -> Result<HttpResponse, String> {
+    pub fn get(&self, url: &str) -> Result<HttpResponse, String> {
         self.request("GET", url, &[], &[])
     }
 
@@ -327,32 +348,32 @@ impl HttpAgent {
 }
 
 /// An HTTP/1.1 response with streaming body reader.
-pub(crate) struct HttpResponse {
-    pub(crate) status: u16,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) content_length: Option<u64>,
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub content_length: Option<u64>,
     reader: Box<dyn Read + Send>,
 }
 
 impl HttpResponse {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 
-    pub(crate) fn into_reader(self) -> Box<dyn Read + Send> {
+    pub fn into_reader(self) -> Box<dyn Read + Send> {
         self.reader
     }
 
-    pub(crate) fn read_to_vec(mut self) -> io::Result<Vec<u8>> {
+    pub fn read_to_vec(mut self) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         self.reader.read_to_end(&mut buf)?;
         Ok(buf)
     }
 
-    pub(crate) fn read_to_string(self) -> io::Result<String> {
+    pub fn read_to_string(self) -> io::Result<String> {
         let bytes = self.read_to_vec()?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }

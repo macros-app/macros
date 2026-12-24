@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/byte-ot", "crates/highlights", "crates/mux-protocol", "crates/rustty", "crates/sheets", "crates/tailnet"]
+members = [".", "crates/byte-ot", "crates/highlights", "crates/mux-protocol", "crates/net", "crates/rustty", "crates/sheets", "crates/tailnet"]
 
 [package]
 name = "macros"
@@ -115,13 +115,11 @@ memchr = "2"
 # Fast FxHash for content fingerprints and wrapped-row caches. Already in the
 # tree transitively.
 rustc-hash = "2"
-# Blocking TLS client sockets for the `tls-*` Scheme primitives (IMAP/SMTP
-# protocol code in Steel — macros-email-client) and our internal HTTP/1.1 client.
-# default-features off: the default provider is aws-lc-rs; we use ring for
-# everything (see `net::crypto_provider`). Enabling both makes the process-level
-# CryptoProvider ambiguous and rustls panics at handshake.
+# Pure-Rust blocking HTTP/1.1 client, RFC 6455 WebSocket client/server,
+# TLS/TCP/UDP sockets, and DNS resolver (strictly `ring` TLS).
+net = { version = "0.1", path = "crates/net" }
+# TLS primitives used directly by the local-HTTPS mux host/client (`ring` only).
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-rustls-native-certs = "0.8"
 # Buffer multiplexer (src/mux/): standalone workspace crates for 1D UTF-8 OT,
 # versioned wire protocol + pairing URIs, and pure-Rust userspace Tailscale
 # transport, plus local/LAN self-signed TLS certs (strictly `ring`), snapshot

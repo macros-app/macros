@@ -1,8 +1,8 @@
 //! Socket primitives: blocking TCP / TLS / UDP and DNS over the handle
-//! tables in `crate::net`, plus the async socket and WebSocket families.
+//! tables in `net`, plus the async socket and WebSocket families.
 
 use super::*;
-use crate::net::{
+use net::{
     CONNS, Conn, LISTENERS, Sock, UDP, dns_resolve_impl, last_error, or_report, set_last_error,
     socket_recv_bytes_impl, socket_recv_line_impl, socket_send_impl, tcp_connect_impl, tls_wrap,
 };

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rustls::{ClientConnection, StreamOwned};
 
-use crate::net::ws::{self, Message, WebSocket, WsConfig, WsError};
+use net::ws::{self, Message, WebSocket, WsConfig, WsError};
 
 use super::config::PairUri;
 use super::http::{HttpResp, connect_tls, http1_request};

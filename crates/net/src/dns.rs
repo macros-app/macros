@@ -16,7 +16,7 @@ fn dns_nameservers() -> Vec<std::net::IpAddr> {
 }
 
 /// The parseable `nameserver` addresses in resolv.conf text, in order.
-pub(crate) fn parse_resolv_conf_nameservers(conf: &str) -> Vec<std::net::IpAddr> {
+pub fn parse_resolv_conf_nameservers(conf: &str) -> Vec<std::net::IpAddr> {
     conf.lines()
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
         .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
@@ -47,7 +47,7 @@ fn dns_query(ns: std::net::IpAddr, msg: &[u8]) -> Result<Vec<u8>, String> {
 /// A hand-rolled DNS resolver over UDP (one query, one datagram). Builds the
 /// query packet, sends it to the system nameserver, and parses the answer
 /// section — including name compression — for the requested record type.
-pub(crate) fn dns_resolve_impl(host: &str, rtype: &str) -> Result<Vec<String>, String> {
+pub fn dns_resolve_impl(host: &str, rtype: &str) -> Result<Vec<String>, String> {
     let qtype: u16 = match rtype.to_ascii_uppercase().as_str() {
         "A" => 1,
         "NS" => 2,

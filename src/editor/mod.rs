@@ -996,7 +996,7 @@ pub struct Editor {
     /// Command senders for live async sockets (`socket-connect-async`) and
     /// WebSockets (`ws-connect`), by id. Each worker thread owns its stream and
     /// drains this channel for outbound sends and a close request.
-    async_sockets: HashMap<u64, std::sync::mpsc::Sender<crate::net::SockCmd>>,
+    async_sockets: HashMap<u64, std::sync::mpsc::Sender<::net::SockCmd>>,
     /// Live embedded terminals, by id. A `term-mode` buffer's name maps to one
     /// of these via [`Terminal::buffer_name`].
     terminals: HashMap<u64, Terminal>,

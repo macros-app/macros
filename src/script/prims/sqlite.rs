@@ -1,7 +1,7 @@
 //! Embedded SQLite (bundled, with FTS5).
 
 use super::*;
-use crate::net::{Handles, last_error, or_report, set_last_error};
+use net::{Handles, last_error, or_report, set_last_error};
 
 /// Open SQLite connections, keyed by the id `sqlite-open` hands to Scheme.
 /// `Connection` is `Send` (engine-thread only), so a Mutex keeps the static

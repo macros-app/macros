@@ -264,7 +264,7 @@ fn sqlite_primitives_fts5_roundtrip() {
 fn websocket_handshake_over_sock_roundtrips() {
     // Exercises the exact protocol path `ws_run` uses — our RFC 6455 client
     // handshake driven over `Sock` — against a loopback echo server.
-    use crate::net::ws::{self, Message};
+    use net::ws::{self, Message};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
@@ -276,7 +276,7 @@ fn websocket_handshake_over_sock_roundtrips() {
         }
     });
     let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let sock = crate::net::Sock::Plain(tcp);
+    let sock = net::Sock::Plain(tcp);
     let mut ws =
         ws::client_with_config(&format!("ws://127.0.0.1:{port}/"), &[], sock, None).unwrap();
     ws.send(Message::Text("hi".into())).unwrap();
@@ -450,7 +450,7 @@ fn http_serve_transport_round_trips_with_ureq() {
         target
     });
 
-    let got = crate::net::http_agent()
+    let got = net::http_agent()
         .get(&format!(
             "http://127.0.0.1:{port}/callback?code=abc&state=xyz"
         ))
@@ -2942,7 +2942,7 @@ mod audit_fixes {
     fn resolv_conf_lists_every_parseable_nameserver() {
         let conf = "# c\nnameserver 2001:4860:4860::8888\nnameserver fe80::1%en0\n\
                     nameserver 1.1.1.1 # trailing\nsearch lan\n";
-        let ns = crate::net::parse_resolv_conf_nameservers(conf);
+        let ns = net::parse_resolv_conf_nameservers(conf);
         assert_eq!(
             ns,
             vec![

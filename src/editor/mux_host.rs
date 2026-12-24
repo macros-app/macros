@@ -2989,21 +2989,21 @@ mod tests {
         addr: std::net::SocketAddr,
         fp: &str,
         token: &str,
-    ) -> crate::net::ws::WebSocket<StreamOwned<rustls::ClientConnection, TcpStream>> {
+    ) -> ::net::ws::WebSocket<StreamOwned<rustls::ClientConnection, TcpStream>> {
         let cfg = client_tls_config(Some(fp)).unwrap();
         let sock = TcpStream::connect(addr).unwrap();
         let conn =
             rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
         let tls = StreamOwned::new(conn, sock);
         let auth = format!("Bearer {token}");
-        let mut ws = crate::net::ws::client_with_config(
+        let mut ws = ::net::ws::client_with_config(
             &format!("wss://localhost:{}/v1/mux", addr.port()),
             &[("Authorization", auth.as_str())],
             tls,
             None,
         )
         .unwrap();
-        ws.send(crate::net::ws::Message::Text(
+        ws.send(::net::ws::Message::Text(
             serde_json::to_string(&ClientMsg::Hello {
                 protocol_min: 1,
                 protocol_max: 1,
@@ -3084,7 +3084,7 @@ mod tests {
             let mut ws = connect_ws(addr, &fp_c, "t1");
 
             // 1. ListBuffers must omit *authinfo* and include notes.txt, sheet.csv, bin.dat, host.rs.
-            ws.send(crate::net::ws::Message::Text(
+            ws.send(::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::ListBuffers).unwrap(),
             ))
             .unwrap();
@@ -3114,7 +3114,7 @@ mod tests {
             );
 
             // 2. Subscribe & edit inactive text buffer `notes.txt`.
-            ws.send(crate::net::ws::Message::Text(
+            ws.send(::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::Subscribe {
                     buf_id: text_id,
                     last_seen_rev: None,
@@ -3130,7 +3130,7 @@ mod tests {
                 ServerMsg::TextSnapshot { ref text, .. } if text == "hello world"
             ));
 
-            ws.send(crate::net::ws::Message::Text(
+            ws.send(::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::TextEdit {
                     buf_id: text_id,
                     base_rev: 0,
@@ -3152,7 +3152,7 @@ mod tests {
             ));
 
             // 3. Subscribe & edit inactive Grid buffer (`A1` = 100 -> `=SUM(A1:A2)` becomes 120!).
-            ws.send(crate::net::ws::Message::Text(
+            ws.send(::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::Subscribe {
                     buf_id: grid_id,
                     last_seen_rev: None,
@@ -3165,7 +3165,7 @@ mod tests {
                 serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
             assert!(matches!(gsnap, ServerMsg::GridSnapshot { .. }));
 
-            ws.send(crate::net::ws::Message::Text(
+            ws.send(::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::GridOp {
                     buf_id: grid_id,
                     base_rev: 0,
@@ -3194,7 +3194,7 @@ mod tests {
             );
 
             // 4. Subscribe & overwrite byte 0 of inactive Hex buffer (`0xDE` -> `0xCA`).
-            ws.send(crate::net::ws::Message::Text(
+            ws.send(::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::Subscribe {
                     buf_id: hex_id,
                     last_seen_rev: None,
@@ -3207,7 +3207,7 @@ mod tests {
                 serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
             assert!(matches!(hsnap, ServerMsg::HexSnapshot { byte_len: 4, .. }));
 
-            ws.send(crate::net::ws::Message::Text(
+            ws.send(::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::HexEdit {
                     buf_id: hex_id,
                     base_rev: 0,
@@ -3373,23 +3373,23 @@ mod tests {
                 rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap())
                     .unwrap();
             let tls = StreamOwned::new(conn, sock);
-            let mut ws = crate::net::ws::client_with_config(
+            let mut ws = ::net::ws::client_with_config(
                 &format!("wss://localhost:{}/v1/mux", addr.port()),
                 &[("Authorization", "Bearer t-rw")],
                 tls,
                 None,
             )
             .unwrap();
-            let send = |ws: &mut crate::net::ws::WebSocket<
+            let send = |ws: &mut ::net::ws::WebSocket<
                 StreamOwned<rustls::ClientConnection, TcpStream>,
             >,
                         msg: &ClientMsg| {
-                ws.send(crate::net::ws::Message::Text(
+                ws.send(::net::ws::Message::Text(
                     serde_json::to_string(msg).unwrap(),
                 ))
                 .unwrap();
             };
-            let recv = |ws: &mut crate::net::ws::WebSocket<
+            let recv = |ws: &mut ::net::ws::WebSocket<
                 StreamOwned<rustls::ClientConnection, TcpStream>,
             >|
              -> ServerMsg {

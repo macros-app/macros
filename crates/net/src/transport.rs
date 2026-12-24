@@ -18,33 +18,39 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 /// Next connection/listener/socket/database id (shared across every handle
 /// kind so an id is globally unambiguous).
-pub(crate) fn sock_next_id() -> usize {
+pub fn sock_next_id() -> usize {
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A process-wide table of open handles of one kind, keyed by the ids
 /// [`sock_next_id`] hands out.
-pub(crate) struct Handles<T>(LazyLock<Mutex<HashMap<usize, T>>>);
+pub struct Handles<T>(LazyLock<Mutex<HashMap<usize, T>>>);
 
 impl<T> Handles<T> {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Handles(LazyLock::new(|| Mutex::new(HashMap::new())))
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, HashMap<usize, T>> {
+    pub fn lock(&self) -> MutexGuard<'_, HashMap<usize, T>> {
         self.0.lock().unwrap()
     }
 
     /// Store `handle` under a fresh id and return the id.
-    pub(crate) fn insert(&self, handle: T) -> usize {
+    pub fn insert(&self, handle: T) -> usize {
         let id = sock_next_id();
         self.lock().insert(id, handle);
         id
     }
 
     /// Drop handle `id`; whether it existed.
-    pub(crate) fn remove(&self, id: usize) -> bool {
+    pub fn remove(&self, id: usize) -> bool {
         self.lock().remove(&id).is_some()
+    }
+}
+
+impl<T> Default for Handles<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -52,13 +58,13 @@ impl<T> Handles<T> {
 /// `recv-line`/`recv-bytes` already pulled off it before a read timeout (or
 /// other error) cut it short. Those are handed back first on the next receive,
 /// so a timeout mid-line never loses data.
-pub(crate) struct Conn {
-    pub(crate) reader: std::io::BufReader<Sock>,
-    pub(crate) pending: Vec<u8>,
+pub struct Conn {
+    pub reader: std::io::BufReader<Sock>,
+    pub pending: Vec<u8>,
 }
 
 impl Conn {
-    pub(crate) fn new(sock: Sock) -> Self {
+    pub fn new(sock: Sock) -> Self {
         Conn {
             reader: std::io::BufReader::new(sock),
             pending: Vec::new(),
@@ -66,9 +72,9 @@ impl Conn {
     }
 }
 
-pub(crate) static CONNS: Handles<Conn> = Handles::new();
-pub(crate) static LISTENERS: Handles<std::net::TcpListener> = Handles::new();
-pub(crate) static UDP: Handles<std::net::UdpSocket> = Handles::new();
+pub static CONNS: Handles<Conn> = Handles::new();
+pub static LISTENERS: Handles<std::net::TcpListener> = Handles::new();
+pub static UDP: Handles<std::net::UdpSocket> = Handles::new();
 
 // --- the shared last-error slot ----------------------------------------------
 
@@ -80,18 +86,18 @@ fn last_error_slot() -> &'static Mutex<String> {
 }
 
 /// The last recorded failure (see [`set_last_error`]).
-pub(crate) fn last_error() -> String {
+pub fn last_error() -> String {
     last_error_slot().lock().unwrap().clone()
 }
 
 /// Record `msg` as the last failure.
-pub(crate) fn set_last_error(msg: String) {
+pub fn set_last_error(msg: String) {
     *last_error_slot().lock().unwrap() = msg;
 }
 
 /// `r`'s value, or `fallback` after recording its error as the last failure —
 /// the "0 / #f / \"\" on failure, details in `*-last-error`" convention.
-pub(crate) fn or_report<T>(r: Result<T, String>, fallback: T) -> T {
+pub fn or_report<T>(r: Result<T, String>, fallback: T) -> T {
     r.unwrap_or_else(|e| {
         set_last_error(e);
         fallback
@@ -103,14 +109,14 @@ pub(crate) fn or_report<T>(r: Result<T, String>, fallback: T) -> T {
 /// A byte stream that is either plain TCP or TLS-over-TCP. `Read`/`Write`
 /// delegate to the inner stream; `tls-upgrade` swaps a `Plain` for a `Tls` in
 /// place (STARTTLS). Boxed TLS variant keeps the enum small.
-pub(crate) enum Sock {
+pub enum Sock {
     Plain(std::net::TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>),
 }
 
 impl Sock {
     /// The underlying TCP stream, for timeout/shutdown control.
-    pub(crate) fn tcp(&self) -> &std::net::TcpStream {
+    pub fn tcp(&self) -> &std::net::TcpStream {
         match self {
             Sock::Plain(t) => t,
             Sock::Tls(s) => s.get_ref(),
@@ -151,7 +157,7 @@ fn latin1(bytes: &[u8]) -> String {
 /// `tls-connect`, `tls-upgrade`, and the async/WebSocket socket workers. The
 /// store is loaded once and cached; if it came back empty (loading failed),
 /// nothing is cached and the next connection tries again.
-pub(crate) fn tls_client_config() -> Arc<rustls::ClientConfig> {
+pub fn tls_client_config() -> Arc<rustls::ClientConfig> {
     static CACHED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     if let Some(config) = CACHED.get() {
         return config.clone();
@@ -175,7 +181,7 @@ pub(crate) fn tls_client_config() -> Arc<rustls::ClientConfig> {
 }
 
 /// Open a plain TCP connection with the given timeouts (0 = a sane default).
-pub(crate) fn tcp_connect_impl(
+pub fn tcp_connect_impl(
     host: &str,
     port: u16,
     connect_ms: u64,
@@ -199,7 +205,7 @@ pub(crate) fn tcp_connect_impl(
 
 /// Connect a plain TCP stream with default timeouts, for the async socket /
 /// WebSocket workers (editor side). Thin wrapper over [`tcp_connect_impl`].
-pub(crate) fn tcp_connect_for_async(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
+pub fn tcp_connect_for_async(host: &str, port: u16) -> Result<std::net::TcpStream, String> {
     tcp_connect_impl(host, port, 0, 0)
 }
 
@@ -207,7 +213,7 @@ pub(crate) fn tcp_connect_for_async(host: &str, port: u16) -> Result<std::net::T
 /// `host` (the SNI / cert name). The handshake completes lazily on the first
 /// read/write, so a bad certificate surfaces as a first-recv error. Shared by
 /// `tls-connect` (fresh socket) and `tls-upgrade` (STARTTLS on a live socket).
-pub(crate) fn tls_wrap(
+pub fn tls_wrap(
     tcp: std::net::TcpStream,
     host: &str,
 ) -> Result<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>, String> {
@@ -222,7 +228,7 @@ pub(crate) fn tls_wrap(
 
 /// Write all of `bytes` to connection `id`; the backing primitive for
 /// `socket-send` / `tls-send`.
-pub(crate) fn socket_send_impl(id: usize, bytes: &[u8]) -> bool {
+pub fn socket_send_impl(id: usize, bytes: &[u8]) -> bool {
     use std::io::Write;
     let mut conns = CONNS.lock();
     match conns.get_mut(&id) {
@@ -245,7 +251,7 @@ pub(crate) fn socket_send_impl(id: usize, bytes: &[u8]) -> bool {
 
 /// Read one line (through `\n`, inclusive) from connection `id` as a
 /// byte-preserving latin-1 string. Backs `socket-recv-line` / `tls-recv-line`.
-pub(crate) fn socket_recv_line_impl(id: usize) -> String {
+pub fn socket_recv_line_impl(id: usize) -> String {
     use std::io::BufRead;
     let mut conns = CONNS.lock();
     let Some(conn) = conns.get_mut(&id) else {
@@ -281,7 +287,7 @@ const SOCKET_RECV_MAX: usize = 256 * 1024 * 1024;
 
 /// Read exactly `n` bytes from connection `id`. Backs `socket-recv-bytes` /
 /// `tls-recv-bytes`.
-pub(crate) fn socket_recv_bytes_impl(id: usize, n: usize) -> String {
+pub fn socket_recv_bytes_impl(id: usize, n: usize) -> String {
     use std::io::Read;
     if n > SOCKET_RECV_MAX {
         set_last_error(format!("recv-bytes: length {n} exceeds cap"));

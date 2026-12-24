@@ -1,5 +1,5 @@
 //! HTTP, raw-socket and WebSocket primitives for [`Editor`]: each spawns a
-//! worker running one of the blocking clients in [`crate::net`] and pumps its
+//! worker running one of the blocking clients in [`net`] and pumps its
 //! output to Steel callbacks (extracted from the editor module for size).
 //! These methods extend the same `Editor` type; cross-module entry points are
 //! `pub(super)`.
@@ -18,7 +18,7 @@ const HTTP_SERVE_MAX_LINE: u64 = 16 * 1024;
 
 impl Editor {
     /// Open a streaming HTTP POST (`make-http-stream`): a worker thread sends the
-    /// request with `crate::net::http` (blocking, rustls TLS), then reads the response body
+    /// request with `::net::http` (blocking, rustls TLS), then reads the response body
     /// line by line and forwards each line to the foreground, which calls the
     /// Steel `on_line` fn with it. `on_done` runs with the stream id when the body
     /// closes. The HTTP analogue of [`make_process`](Self::make_process) — same
@@ -51,7 +51,7 @@ impl Editor {
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<ProcMsg>();
         std::thread::spawn(move || {
-            crate::net::http_stream_blocking(&url, &headers, &body, |line| {
+            ::net::http_stream_blocking(&url, &headers, &body, |line| {
                 !cancel.load(Ordering::Relaxed) && tx.unbounded_send(ProcMsg::Line(line)).is_ok()
             });
             let _ = tx.unbounded_send(ProcMsg::Exit);
@@ -116,7 +116,7 @@ impl Editor {
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
         std::thread::spawn(move || {
-            let payload = crate::net::http_request_blocking(&method, &url, &headers, body, full);
+            let payload = ::net::http_request_blocking(&method, &url, &headers, body, full);
             let _ = tx.unbounded_send(payload);
         });
 
@@ -270,14 +270,14 @@ impl Editor {
         on_close: String,
         cx: &mut Context<Self>,
     ) {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<crate::net::SockCmd>();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<::net::SockCmd>();
         self.async_sockets.insert(id, cmd_tx);
 
         let (tx, rx) = futures::channel::mpsc::unbounded::<ProcMsg>();
         std::thread::spawn(move || {
             let emit = |chunk: String| tx.unbounded_send(ProcMsg::Line(chunk)).is_ok();
-            if let Err(e) = crate::net::socket_run(&host, port, tls, &cmd_rx, emit) {
-                crate::net::set_last_error(e);
+            if let Err(e) = ::net::socket_run(&host, port, tls, &cmd_rx, emit) {
+                ::net::set_last_error(e);
             }
             let _ = tx.unbounded_send(ProcMsg::Exit);
         });
@@ -327,14 +327,14 @@ impl Editor {
         if let Some(tx) = self.async_sockets.get(&id)
             && let Ok(bytes) = crate::util::hex_decode(hex.trim())
         {
-            let _ = tx.send(crate::net::SockCmd::Send(bytes));
+            let _ = tx.send(::net::SockCmd::Send(bytes));
         }
     }
 
     /// Close async socket `id` (`socket-async-close`): tell its worker to stop.
     pub(super) fn socket_async_close(&mut self, id: u64) {
         if let Some(tx) = self.async_sockets.get(&id) {
-            let _ = tx.send(crate::net::SockCmd::Close);
+            let _ = tx.send(::net::SockCmd::Close);
         }
     }
 
@@ -350,14 +350,14 @@ impl Editor {
         on_close: String,
         cx: &mut Context<Self>,
     ) {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<crate::net::SockCmd>();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<::net::SockCmd>();
         self.async_sockets.insert(id, cmd_tx);
 
         let (tx, rx) = futures::channel::mpsc::unbounded::<ProcMsg>();
         std::thread::spawn(move || {
             let emit = |text: String| tx.unbounded_send(ProcMsg::Line(text)).is_ok();
-            if let Err(e) = crate::net::ws_run(&url, &cmd_rx, emit) {
-                crate::net::set_last_error(e);
+            if let Err(e) = ::net::ws_run(&url, &cmd_rx, emit) {
+                ::net::set_last_error(e);
             }
             let _ = tx.unbounded_send(ProcMsg::Exit);
         });
@@ -368,7 +368,7 @@ impl Editor {
     /// Queue a text message (`ws-send`) for WebSocket `id`.
     pub(super) fn ws_send(&mut self, id: u64, text: &str) {
         if let Some(tx) = self.async_sockets.get(&id) {
-            let _ = tx.send(crate::net::SockCmd::Send(text.as_bytes().to_vec()));
+            let _ = tx.send(::net::SockCmd::Send(text.as_bytes().to_vec()));
         }
     }
 

@@ -13,16 +13,16 @@ const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Whether this WebSocket endpoint acts as client (masks outbound frames) or
 /// server (expects masked inbound frames).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
     Client,
     Server,
 }
 
 /// Limits enforced on inbound WebSocket frames and reassembled messages.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct WsConfig {
-    pub(crate) max_message_size: Option<usize>,
-    pub(crate) max_frame_size: Option<usize>,
+pub struct WsConfig {
+    pub max_message_size: Option<usize>,
+    pub max_frame_size: Option<usize>,
 }
 
 impl Default for WsConfig {
@@ -36,7 +36,7 @@ impl Default for WsConfig {
 
 /// A decoded RFC 6455 WebSocket message.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Message {
+pub enum Message {
     Text(String),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
@@ -45,8 +45,8 @@ pub(crate) enum Message {
 }
 
 impl Message {
-    #[cfg(test)]
-    pub(crate) fn to_text(&self) -> Result<&str, WsError> {
+    /// Borrow the UTF-8 text payload of a `Text` or valid UTF-8 `Binary` frame.
+    pub fn to_text(&self) -> Result<&str, WsError> {
         match self {
             Message::Text(s) => Ok(s.as_str()),
             Message::Binary(b) => {
@@ -59,7 +59,7 @@ impl Message {
 
 /// WebSocket transport or protocol error.
 #[derive(Debug)]
-pub(crate) enum WsError {
+pub enum WsError {
     Io(io::Error),
     Protocol(String),
     Http(String),
@@ -86,14 +86,14 @@ impl From<io::Error> for WsError {
 }
 
 /// Generate a random 16-byte base64 `Sec-WebSocket-Key`.
-pub(crate) fn generate_key() -> String {
+pub fn generate_key() -> String {
     let mut raw = [0u8; 16];
     let _ = getrandom::fill(&mut raw);
     base64::engine::general_purpose::STANDARD.encode(raw)
 }
 
 /// Derive the RFC 6455 `Sec-WebSocket-Accept` value from a client's `Sec-WebSocket-Key`.
-pub(crate) fn derive_accept_key(key: &[u8]) -> String {
+pub fn derive_accept_key(key: &[u8]) -> String {
     let mut input = Vec::with_capacity(key.len() + WS_GUID.len());
     input.extend_from_slice(key);
     input.extend_from_slice(WS_GUID);
@@ -102,7 +102,7 @@ pub(crate) fn derive_accept_key(key: &[u8]) -> String {
 }
 
 /// Perform a client-side RFC 6455 HTTP/1.1 Upgrade handshake over `stream`.
-pub(crate) fn client_with_config<S: Read + Write>(
+pub fn client_with_config<S: Read + Write>(
     url: &str,
     extra_headers: &[(&str, &str)],
     mut stream: S,
@@ -169,8 +169,8 @@ pub(crate) fn client_with_config<S: Read + Write>(
 }
 
 /// Perform a server-side RFC 6455 HTTP/1.1 Upgrade handshake over `stream`.
-#[cfg(test)]
-pub(crate) fn accept<S: Read + Write>(mut stream: S) -> Result<WebSocket<S>, WsError> {
+/// Perform a server-side RFC 6455 WebSocket handshake over `stream`.
+pub fn accept<S: Read + Write>(mut stream: S) -> Result<WebSocket<S>, WsError> {
     let (head, leftover) = read_http_head(&mut stream)?;
     let mut ws_key = None;
     for line in head.split("\r\n").skip(1) {
@@ -195,7 +195,7 @@ pub(crate) fn accept<S: Read + Write>(mut stream: S) -> Result<WebSocket<S>, WsE
 
 /// Buffered RFC 6455 WebSocket stream resilient to non-blocking / short-timeout
 /// `WouldBlock` and `TimedOut` reads mid-frame.
-pub(crate) struct WebSocket<S> {
+pub struct WebSocket<S> {
     stream: S,
     role: Role,
     config: WsConfig,
@@ -206,7 +206,7 @@ pub(crate) struct WebSocket<S> {
 }
 
 impl<S: Read + Write> WebSocket<S> {
-    pub(crate) fn from_raw_socket(stream: S, role: Role, config: Option<WsConfig>) -> Self {
+    pub fn from_raw_socket(stream: S, role: Role, config: Option<WsConfig>) -> Self {
         Self {
             stream,
             role,
@@ -218,11 +218,11 @@ impl<S: Read + Write> WebSocket<S> {
         }
     }
 
-    pub(crate) fn get_ref(&self) -> &S {
+    pub fn get_ref(&self) -> &S {
         &self.stream
     }
 
-    pub(crate) fn get_mut(&mut self) -> &mut S {
+    pub fn get_mut(&mut self) -> &mut S {
         &mut self.stream
     }
 
@@ -231,7 +231,7 @@ impl<S: Read + Write> WebSocket<S> {
     /// On `WouldBlock`/`TimedOut` the internal read buffer preserves all bytes
     /// already received so the caller can retry on the next poll tick without
     /// losing framing state.
-    pub(crate) fn read(&mut self) -> Result<Message, WsError> {
+    pub fn read(&mut self) -> Result<Message, WsError> {
         loop {
             let (fin, opcode, payload) = self.read_frame()?;
             match opcode {
@@ -281,7 +281,7 @@ impl<S: Read + Write> WebSocket<S> {
     }
 
     /// Send one WebSocket message and flush the underlying stream.
-    pub(crate) fn send(&mut self, msg: Message) -> Result<(), WsError> {
+    pub fn send(&mut self, msg: Message) -> Result<(), WsError> {
         self.flush_pending_pong()?;
         match msg {
             Message::Text(s) => self.write_frame(0x1, s.as_bytes()),
@@ -296,11 +296,11 @@ impl<S: Read + Write> WebSocket<S> {
         }
     }
 
-    pub(crate) fn close(&mut self) -> Result<(), WsError> {
+    pub fn close(&mut self) -> Result<(), WsError> {
         self.write_frame(0x8, &[])
     }
 
-    pub(crate) fn flush(&mut self) -> Result<(), WsError> {
+    pub fn flush(&mut self) -> Result<(), WsError> {
         self.flush_pending_pong()?;
         self.stream.flush()?;
         Ok(())

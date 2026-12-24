@@ -1,26 +1,107 @@
-//! Blocking network clients, each run on a worker thread so the UI never
-//! waits: the HTTP calls behind `http-request` / `make-http-stream`, the
-//! async-socket and WebSocket poll loops, and the agent for update downloads.
-//! The editor side (`editor/net.rs`) only spawns these and pumps their output
-//! to Steel callbacks.
+//! Pure-Rust blocking networking library: HTTP/1.1 client, RFC 6455 WebSocket
+//! client & server, TCP/TLS/UDP socket primitives, and DNS resolver.
+//!
+//! All TLS connections share a single `rustls` (`ring`) crypto provider
+//! ([`crypto_provider`]) and system root certificates via
+//! `rustls-native-certs`.
+//!
+//! # Modules
+//!
+//! - [`http`]: Blocking HTTP/1.1 client (`http://` and `https://`) with
+//!   arbitrary verbs, custom headers, redirects, streaming chunked /
+//!   `Content-Length` / EOF bodies, and transparent `gzip` decompression.
+//! - [`ws`]: Pure-Rust RFC 6455 WebSocket client/server handshake and framing
+//!   over any `Read + Write` stream.
+//! - [`transport`]: Blocking TCP/TLS/UDP socket wrappers, connection handle
+//!   tables, and `rustls` TLS client configuration.
+//! - [`dns`]: Minimal UDP DNS resolver (`A`, `AAAA`, `MX`, `TXT`, `SRV`,
+//!   `CNAME`, `NS`) and `/etc/resolv.conf` parser.
+//!
+//! # Quick start
+//!
+//! ```rust
+//! use net::{HttpAgent, parse_url, ws};
+//!
+//! let parsed = parse_url("https://example.com:8443/api?v=1").unwrap();
+//! assert_eq!(parsed.host, "example.com");
+//! assert_eq!(parsed.port, 8443);
+//! assert!(parsed.is_tls());
+//!
+//! // RFC 6455 Sec-WebSocket-Accept derivation:
+//! assert_eq!(
+//!     ws::derive_accept_key(b"dGhlIHNhbXBsZSBub25jZQ=="),
+//!     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+//! );
+//!
+//! // Configure an HTTP agent with sensible defaults:
+//! let agent = HttpAgent::default();
+//! assert_eq!(agent.max_redirects, 10);
+//! ```
 
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-pub(crate) mod dns;
-pub(crate) mod http;
-pub(crate) mod transport;
-pub(crate) mod ws;
+pub mod dns;
+pub mod http;
+pub mod transport;
+pub mod ws;
 
-pub(crate) use dns::dns_resolve_impl;
-#[cfg(test)]
-pub(crate) use dns::parse_resolv_conf_nameservers;
-pub(crate) use transport::{
+pub use rustls;
+
+pub use dns::{dns_resolve_impl, parse_resolv_conf_nameservers};
+pub use http::{HttpAgent, HttpResponse, ParsedUrl, parse_url};
+pub use transport::{
     CONNS, Conn, Handles, LISTENERS, Sock, UDP, last_error, or_report, set_last_error,
     socket_recv_bytes_impl, socket_recv_line_impl, socket_send_impl, tcp_connect_for_async,
-    tcp_connect_impl, tls_wrap,
+    tcp_connect_impl, tls_client_config, tls_wrap,
 };
+pub use ws::{Message, Role, WebSocket, WsConfig, WsError};
+
+/// Common types and helpers for working with `net`.
+pub mod prelude {
+    pub use crate::http::{HttpAgent, HttpResponse, ParsedUrl, parse_url};
+    pub use crate::transport::{Sock, tcp_connect_impl, tls_wrap};
+    pub use crate::ws::{Message, Role, WebSocket, WsConfig, WsError};
+    pub use crate::{SockCmd, crypto_provider, download_agent, http_agent};
+}
+
+/// Lowercase hex encoding (used for binary-safe async socket / full-HTTP payloads).
+fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Read lines from `reader`, stripping trailing `\n` / `\r\n` and lossily
+/// decoding non-UTF-8 bytes instead of terminating early on invalid UTF-8.
+fn lossy_lines<R: BufRead>(mut reader: R) -> impl Iterator<Item = String> {
+    let mut buf = Vec::new();
+    std::iter::from_fn(move || {
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                    }
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+    })
+}
 
 /// Drain all currently queued outbound commands before blocking on the next
 /// read. Returns `false` if a `Close` arrived, the channel disconnected, or
@@ -101,7 +182,7 @@ pub fn socket_run(
         match sock.read(&mut buf) {
             Ok(0) => break, // peer closed
             Ok(n) => {
-                if !emit(crate::util::hex_encode(&buf[..n])) {
+                if !emit(hex_encode(&buf[..n])) {
                     break;
                 }
             }
@@ -200,7 +281,7 @@ pub fn http_stream_blocking(
             emit(format!("error: HTTP {code}: {detail}"));
         }
         Ok(resp) => {
-            for l in crate::process::lossy_lines(BufReader::new(resp.into_reader())) {
+            for l in lossy_lines(BufReader::new(resp.into_reader())) {
                 if !emit(l) {
                     break;
                 }
@@ -212,10 +293,9 @@ pub fn http_stream_blocking(
     }
 }
 
-/// The blocking half of `http-request` (`Editor::http_request`): send one request and render
-/// the response as the `on_response` payload (see [`HttpRequestArgs`]).
-///
-/// [`HttpRequestArgs`]: crate::script::HttpRequestArgs
+/// The blocking half of one-shot HTTP requests: send one request and render
+/// the response as `"<status>\n<body>"` (or `"<status>\n<headers>\n\n<hex-body>"`
+/// when `full` is `true`, status `0` on transport failure).
 pub fn http_request_blocking(
     method: &str,
     url: &str,
@@ -232,7 +312,7 @@ pub fn http_request_blocking(
                 head.push_str(&format!("{name}: {v}\n"));
             }
             let bytes = resp.read_to_vec().unwrap_or_default();
-            format!("{status}\n{head}\n{}", crate::util::hex_encode(&bytes))
+            format!("{status}\n{head}\n{}", hex_encode(&bytes))
         } else {
             format!("{status}\n{}", resp.read_to_string().unwrap_or_default())
         }
@@ -242,7 +322,7 @@ pub fn http_request_blocking(
         // Transport failure (DNS, TLS, connect): status 0, error as body.
         Err(e) => {
             if full {
-                format!("0\n\n{}", crate::util::hex_encode(e.as_bytes()))
+                format!("0\n\n{}", hex_encode(e.as_bytes()))
             } else {
                 format!("0\n{e}")
             }
@@ -269,7 +349,7 @@ pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
 /// initial handshake. Non-2xx statuses come back as ordinary responses (not
 /// `Err`) so callers can relay the server's own error body, and any verb
 /// (`PROPFIND`, …) is accepted.
-pub(crate) fn http_agent() -> http::HttpAgent {
+pub fn http_agent() -> http::HttpAgent {
     http::HttpAgent {
         connect_timeout: Duration::from_secs(15),
         response_head_timeout: None,
@@ -280,7 +360,7 @@ pub(crate) fn http_agent() -> http::HttpAgent {
 }
 
 /// The agent for update checks and downloads, sending `user_agent`.
-pub(crate) fn download_agent(user_agent: &str) -> http::HttpAgent {
+pub fn download_agent(user_agent: &str) -> http::HttpAgent {
     http::HttpAgent {
         connect_timeout: Duration::from_secs(10),
         response_head_timeout: Some(Duration::from_secs(60)),
@@ -389,7 +469,7 @@ mod http_tests {
         assert!(head.starts_with("201\n"), "{got}");
         assert!(head.contains("set-cookie: a=1"), "{got}");
         assert!(head.contains("set-cookie: b=2"), "{got}");
-        assert_eq!(body, crate::util::hex_encode("hi"));
+        assert_eq!(body, super::hex_encode("hi"));
         server.join().unwrap();
     }
 

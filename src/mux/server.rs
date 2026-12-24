@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::net::ws::{self, Message, Role, WebSocket, WsConfig, WsError};
+use net::ws::{self, Message, Role, WebSocket, WsConfig, WsError};
 
 use super::config::format_pair_uri;
 use super::protocol::{

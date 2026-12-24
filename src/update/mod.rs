@@ -32,7 +32,7 @@
 //! Translocation mount for a quarantined download); [`relocate`] copies it into
 //! `/Applications` so future auto-updates can install.
 //!
-//! Every HTTP call is blocking (`crate::net::http`); run them on gpui's
+//! Every HTTP call is blocking (`net::http`); run them on gpui's
 //! background executor, never the main thread.
 
 use std::io::Read;

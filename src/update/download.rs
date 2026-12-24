@@ -5,9 +5,9 @@ use super::*;
 // ── HTTP ─────────────────────────────────────────────────────────────────────
 
 /// A blocking HTTP agent with sane timeouts and a descriptive User-Agent
-/// (see [`crate::net::download_agent`]).
-pub(super) fn agent() -> crate::net::http::HttpAgent {
-    crate::net::download_agent(&format!(
+/// (see [`net::download_agent`]).
+pub(super) fn agent() -> net::http::HttpAgent {
+    net::download_agent(&format!(
         "Macros/{} ({})",
         current_version(),
         std::env::consts::OS
