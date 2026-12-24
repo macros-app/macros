@@ -88,8 +88,8 @@ mod minibuffer;
 mod modeline;
 #[cfg(test)]
 mod modes_e2e_tests;
-mod mux_client;
-mod mux_host;
+mod multiplexer_client;
+mod multiplexer_host;
 mod narrow;
 #[cfg(test)]
 mod narrow_tests;
@@ -381,7 +381,7 @@ struct Document {
     /// byte offsets; `None` when the whole buffer is accessible. See [`narrow`].
     narrow: Option<Range<usize>>,
     /// Remote multiplexer buffer handle when this buffer proxies a remote host.
-    remote: Option<Box<mux_client::RemoteDocHandle>>,
+    remote: Option<Box<multiplexer_client::RemoteDocHandle>>,
 }
 
 impl Document {
@@ -687,8 +687,8 @@ pub struct Editor {
     echo_count: usize,
     /// The MCP server (src/mcp.rs), when the `mcp-server` option is on.
     mcp: Option<mcp::McpState>,
-    mux_host: Option<mux_host::MuxHostState>,
-    mux_clients: mux_client::MuxClientManager,
+    multiplexer_host: Option<multiplexer_host::MultiplexerHostState>,
+    multiplexer_clients: multiplexer_client::MultiplexerClientManager,
     /// The window this editor renders in, recorded on first render: the MCP
     /// `press_keys` tool dispatches keystrokes through it.
     window_handle: Option<gpui::AnyWindowHandle>,
@@ -1621,8 +1621,8 @@ impl Editor {
             messages: BoundedRing::new(MESSAGES_CAP),
             echo_count: 0,
             mcp: None,
-            mux_host: None,
-            mux_clients: mux_client::MuxClientManager::default(),
+            multiplexer_host: None,
+            multiplexer_clients: multiplexer_client::MultiplexerClientManager::default(),
             window_handle: None,
             mcp_log: BoundedRing::new(mcp::MCP_LOG_CAP),
             lsp_log: BoundedRing::new(lsp_methods::LSP_LOG_CAP),
@@ -2217,7 +2217,7 @@ impl Editor {
             self.active.buffer.replace(end..end, &entry);
             self.lines.clear();
             let id = self.active.id;
-            self.mux_host_on_text_edit(id, end, end, "", &entry);
+            self.multiplexer_host_on_text_edit(id, end, end, "", &entry);
         } else if let Some(doc) = self.inactive_doc_mut(name) {
             let doc_id = doc.id;
             let end = doc.buffer.len();
@@ -2242,9 +2242,9 @@ impl Editor {
                 trimmed = Some((cut, dropped, doc.buffer.len()));
             }
             if trimmed.is_some() {
-                self.mux_host_on_doc_replaced(doc_id);
+                self.multiplexer_host_on_doc_replaced(doc_id);
             } else {
-                self.mux_host_on_text_edit(doc_id, end, end, "", &entry);
+                self.multiplexer_host_on_text_edit(doc_id, end, end, "", &entry);
             }
             // A non-selected window showing the log keeps its own point and
             // scroll: shift those the same way, or its view drifts a line per

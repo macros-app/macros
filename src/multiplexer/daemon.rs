@@ -1,6 +1,6 @@
 //! Phase 6 — Headless Daemon Mode (`macros --serve`).
 //!
-//! Runs a UI-free [`SessionCore`] backed by [`MuxServer`] without initializing
+//! Runs a UI-free [`SessionCore`] backed by [`MultiplexerServer`] without initializing
 //! GPUI or opening any OS window — works on headless Linux/macOS/Windows
 //! servers, containers, and SSH boxes!
 //!
@@ -19,18 +19,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 
 use crate::buffer::Buffer;
-use crate::mux::config::{AuthPolicyKind, TransportMode, load_config};
-use crate::mux::ot::{RevisionLog, apply_edits_to_buffer};
-use crate::mux::protocol::{
+use crate::multiplexer::config::{AuthPolicyKind, TransportMode, load_config};
+use crate::multiplexer::ot::{RevisionLog, apply_edits_to_buffer};
+use crate::multiplexer::protocol::{
     BufferSummary, ClientMsg, DecorationState, ErrorCode, ServerMsg, TextMeta, ViewportHint,
 };
-use crate::mux::server::{MuxBackend, MuxHub, MuxServer, new_session_id};
-use crate::mux::transport::local_https::LocalHttpsTransport;
-use crate::mux::transport::tailnet::{TailnetConfig, TailnetTransport};
-use crate::mux::transport::{AuthPolicy, MuxTransport, TransportStatus};
-use crate::mux::{
+use crate::multiplexer::server::{
+    MultiplexerBackend, MultiplexerHub, MultiplexerServer, new_session_id,
+};
+use crate::multiplexer::transport::local_https::LocalHttpsTransport;
+use crate::multiplexer::transport::tailnet::{TailnetConfig, TailnetTransport};
+use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport, TransportStatus};
+use crate::multiplexer::{
     AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, MAX_EDIT_BYTES,
-    PeerPermissions, is_excluded_buffer, mux_state_dir, random_hex,
+    PeerPermissions, is_excluded_buffer, multiplexer_state_dir, random_hex,
 };
 
 static DAEMON_STOP: AtomicBool = AtomicBool::new(false);
@@ -284,13 +286,13 @@ fn guess_mode(path: &Path) -> &'static str {
     }
 }
 
-/// [`MuxBackend`] backed directly by a thread-safe headless [`SessionCore`].
-pub struct HeadlessMuxBackend {
+/// [`MultiplexerBackend`] backed directly by a thread-safe headless [`SessionCore`].
+pub struct HeadlessMultiplexerBackend {
     pub core: Arc<Mutex<SessionCore>>,
-    pub hub: Arc<MuxHub>,
+    pub hub: Arc<MultiplexerHub>,
 }
 
-impl MuxBackend for HeadlessMuxBackend {
+impl MultiplexerBackend for HeadlessMultiplexerBackend {
     fn session_id(&self) -> String {
         self.core.lock().unwrap().session_id.clone()
     }
@@ -791,7 +793,7 @@ impl MuxBackend for HeadlessMuxBackend {
             }
             _ => vec![ServerMsg::Error {
                 code: ErrorCode::InvalidRequest,
-                message: "operation not supported by headless mux daemon".into(),
+                message: "operation not supported by headless multiplexer daemon".into(),
                 client_op_id: None,
             }],
         }
@@ -802,13 +804,13 @@ impl MuxBackend for HeadlessMuxBackend {
     fn on_client_disconnected(&self, _client_id: ClientId) {}
 
     fn log(&self, line: String) {
-        eprintln!("[macros-mux] {line}");
+        eprintln!("[macros-multiplexer] {line}");
     }
 }
 
 /// CLI entry point for `macros --serve [OPTIONS] [FILE...]`.
 pub fn run_serve(args: &[String]) -> i32 {
-    let state_dir = mux_state_dir();
+    let state_dir = multiplexer_state_dir();
     let cfg = load_config(&state_dir);
 
     let mut transport_mode = cfg.transport;
@@ -828,8 +830,8 @@ pub fn run_serve(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--tailscale" => transport_mode = TransportMode::Tailnet,
             "--local-https" => transport_mode = TransportMode::LocalHttps,
-            "--ephemeral" | "--mux-ephemeral" => ephemeral = true,
-            "--name" | "--mux-name" => match args.get(i + 1) {
+            "--ephemeral" | "--multiplexer-ephemeral" => ephemeral = true,
+            "--name" | "--multiplexer-name" => match args.get(i + 1) {
                 Some(v) => {
                     hostname = v.clone();
                     i += 2;
@@ -921,16 +923,16 @@ pub fn run_serve(args: &[String]) -> i32 {
         names.sort();
         names
     };
-    let hub = Arc::new(MuxHub::new());
-    let backend: Arc<dyn MuxBackend> = Arc::new(HeadlessMuxBackend {
+    let hub = Arc::new(MultiplexerHub::new());
+    let backend: Arc<dyn MultiplexerBackend> = Arc::new(HeadlessMultiplexerBackend {
         core: Arc::new(Mutex::new(core)),
         hub: hub.clone(),
     });
 
     let auth_handle: Arc<Mutex<AuthPolicy>>;
-    let pairing_slot: Arc<Mutex<Option<Arc<crate::mux::server::PairingStore>>>> =
+    let pairing_slot: Arc<Mutex<Option<Arc<crate::multiplexer::server::PairingStore>>>> =
         Arc::new(Mutex::new(None));
-    let transport: Arc<dyn MuxTransport> = match transport_mode {
+    let transport: Arc<dyn MultiplexerTransport> = match transport_mode {
         TransportMode::LocalHttps => {
             let tok = match token.or_else(|| random_hex(24).ok()) {
                 Some(t) => t,
@@ -1032,7 +1034,7 @@ pub fn run_serve(args: &[String]) -> i32 {
                         eprintln!("{message}\n  {admin_dns_url}");
                     }
                     TransportStatus::Online { fqdn, base_url, .. } => {
-                        println!("Macros headless mux server online at {base_url}");
+                        println!("Macros headless multiplexer server online at {base_url}");
                         if let Some(store) = pairing_for_status.lock().unwrap().as_ref() {
                             let granted_token = match &*auth_for_status.lock().unwrap() {
                                 AuthPolicy::Token { token, .. } => Some(token.clone()),
@@ -1059,7 +1061,8 @@ pub fn run_serve(args: &[String]) -> i32 {
         }
     };
 
-    let server = MuxServer::start_with_auth_handle(transport.clone(), auth_handle, backend, hub);
+    let server =
+        MultiplexerServer::start_with_auth_handle(transport.clone(), auth_handle, backend, hub);
     *pairing_slot.lock().unwrap() = Some(server.pairing().clone());
     if transport_mode == TransportMode::LocalHttps {
         if let Ok(pairing) = server.create_pairing(AccessLevel::Owner) {
@@ -1069,7 +1072,7 @@ pub fn run_serve(args: &[String]) -> i32 {
             println!("Pairing URI: {}", pairing.uri);
             println!("Pair Code:   {} (valid 5 min, single-use)", pairing.code);
             println!(
-                "Connect:     macros --attach '{}'  (or M-x mux -> a)",
+                "Connect:     macros --attach '{}'  (or M-x multiplexer -> a)",
                 pairing.uri
             );
         }
@@ -1077,7 +1080,7 @@ pub fn run_serve(args: &[String]) -> i32 {
         && server.pairing().active().is_none()
         && let Ok(pairing) = server.create_pairing(AccessLevel::Owner)
     {
-        println!("Macros headless mux server online at {base_url}");
+        println!("Macros headless multiplexer server online at {base_url}");
         println!("Pairing URI: {}", pairing.uri);
         println!("Pair Code:   {} (valid 5 min, single-use)", pairing.code);
     }
@@ -1094,14 +1097,14 @@ pub fn run_serve(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mux::client::{fetch_buffer_list, pair_exchange};
-    use crate::mux::config::parse_pair_uri;
+    use crate::multiplexer::client::{fetch_buffer_list, pair_exchange};
+    use crate::multiplexer::config::parse_pair_uri;
 
     #[test]
     fn headless_daemon_serves_text_and_hex_without_gui() {
         let tmp = std::env::temp_dir().join(format!(
             "macros-daemon-test-{}",
-            crate::mux::random_hex(6).unwrap()
+            crate::multiplexer::random_hex(6).unwrap()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
         let file = tmp.join("hello.rs");
@@ -1117,12 +1120,12 @@ mod tests {
 
         let tr =
             Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
-        let hub = Arc::new(MuxHub::new());
-        let backend: Arc<dyn MuxBackend> = Arc::new(HeadlessMuxBackend {
+        let hub = Arc::new(MultiplexerHub::new());
+        let backend: Arc<dyn MultiplexerBackend> = Arc::new(HeadlessMultiplexerBackend {
             core: Arc::new(Mutex::new(core)),
             hub: hub.clone(),
         });
-        let server = MuxServer::start(
+        let server = MultiplexerServer::start(
             tr,
             AuthPolicy::Token {
                 token: "daemon-secret".into(),

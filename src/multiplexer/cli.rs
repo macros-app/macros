@@ -1,25 +1,25 @@
 //! CLI helpers for the Macros Buffer Multiplexer:
-//! - `macros --mux-list <url-or-alias> [--token <tok>] [--fingerprint <sha256>]`
-//! - `macros --attach <url-or-pair-uri>` (or `--mux-attach`)
-//! - `--mux-name <hostname>` and `--mux-ephemeral` overrides.
+//! - `macros --multiplexer-list <url-or-alias> [--token <tok>] [--fingerprint <sha256>]`
+//! - `macros --attach <url-or-pair-uri>` (or `--multiplexer-attach`)
+//! - `--multiplexer-name <hostname>` and `--multiplexer-ephemeral` overrides.
 
 use super::client::{default_alias_for_url, fetch_buffer_list, normalize_base_url, pair_exchange};
 use super::config::{load_hosts, parse_pair_uri};
-use super::mux_state_dir;
+use super::multiplexer_state_dir;
 
-/// Parsed mux-related CLI flags extracted from `argv` (excluding program name).
+/// Parsed multiplexer-related CLI flags extracted from `argv` (excluding program name).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct MuxCliFlags {
+pub struct MultiplexerCliFlags {
     pub attach: Option<String>,
-    pub mux_name: Option<String>,
+    pub multiplexer_name: Option<String>,
     pub ephemeral: bool,
     pub remaining_files: Vec<std::path::PathBuf>,
 }
 
-/// Extract mux flags (`--attach`, `--mux-attach`, `--mux-name`, `--mux-ephemeral`)
+/// Extract multiplexer flags (`--attach`, `--multiplexer-attach`, `--multiplexer-name`, `--multiplexer-ephemeral`)
 /// while preserving positional file arguments for normal GUI launch.
-pub fn parse_gui_args(args: &[String]) -> MuxCliFlags {
-    let mut out = MuxCliFlags::default();
+pub fn parse_gui_args(args: &[String]) -> MultiplexerCliFlags {
+    let mut out = MultiplexerCliFlags::default();
     let mut i = 0;
     let mut after_double_dash = false;
     while i < args.len() {
@@ -34,21 +34,21 @@ pub fn parse_gui_args(args: &[String]) -> MuxCliFlags {
                 i += 1;
                 continue;
             }
-            "--attach" | "--mux-attach" => {
+            "--attach" | "--multiplexer-attach" => {
                 if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
                     out.attach = Some(val.clone());
                     i += 2;
                     continue;
                 }
             }
-            "--mux-name" => {
+            "--multiplexer-name" => {
                 if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
-                    out.mux_name = Some(val.clone());
+                    out.multiplexer_name = Some(val.clone());
                     i += 2;
                     continue;
                 }
             }
-            "--mux-ephemeral" => {
+            "--multiplexer-ephemeral" => {
                 out.ephemeral = true;
                 i += 1;
                 continue;
@@ -66,9 +66,9 @@ pub fn parse_gui_args(args: &[String]) -> MuxCliFlags {
     out
 }
 
-/// Execute `macros --mux-list <url-or-alias> [--token <tok>] [--fingerprint <sha256>]`.
+/// Execute `macros --multiplexer-list <url-or-alias> [--token <tok>] [--fingerprint <sha256>]`.
 /// Prints remote buffers in `host:name` format and returns an OS exit code.
-pub fn run_mux_list(args: &[String]) -> i32 {
+pub fn run_multiplexer_list(args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut token: Option<String> = None;
     let mut fingerprint: Option<String> = None;
@@ -87,7 +87,7 @@ pub fn run_mux_list(args: &[String]) -> i32 {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: macros --mux-list <url-or-saved-alias> [--token <token>] [--fingerprint <sha256>]"
+                    "Usage: macros --multiplexer-list <url-or-saved-alias> [--token <token>] [--fingerprint <sha256>]"
                 );
                 return 0;
             }
@@ -101,13 +101,13 @@ pub fn run_mux_list(args: &[String]) -> i32 {
 
     let Some(target) = target else {
         eprintln!(
-            "Usage: macros --mux-list <url-or-saved-alias> [--token <token>] [--fingerprint <sha256>]"
+            "Usage: macros --multiplexer-list <url-or-saved-alias> [--token <token>] [--fingerprint <sha256>]"
         );
         return 2;
     };
 
-    // Resolve saved host alias if present in `<state_dir>/mux/hosts.json`.
-    let hosts = load_hosts(&mux_state_dir());
+    // Resolve saved host alias if present in `<state_dir>/multiplexer/hosts.json`.
+    let hosts = load_hosts(&multiplexer_state_dir());
     let (alias, url, tok, fp) = if let Some(saved) = hosts.into_iter().find(|h| h.alias == target) {
         (
             saved.alias,
@@ -127,13 +127,13 @@ pub fn run_mux_list(args: &[String]) -> i32 {
                 fingerprint.or(pair.fingerprint).or(resp.cert_fingerprint),
             ),
             Err(e) => {
-                eprintln!("macros --mux-list: pairing exchange failed: {e}");
+                eprintln!("macros --multiplexer-list: pairing exchange failed: {e}");
                 return 1;
             }
         }
     } else {
         let Ok(norm) = normalize_base_url(&target) else {
-            eprintln!("macros --mux-list: invalid host or unknown saved alias '{target}'");
+            eprintln!("macros --multiplexer-list: invalid host or unknown saved alias '{target}'");
             return 1;
         };
         let alias = default_alias_for_url(&norm);
@@ -157,7 +157,7 @@ pub fn run_mux_list(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("macros --mux-list: {e}");
+            eprintln!("macros --multiplexer-list: {e}");
             1
         }
     }
@@ -170,9 +170,9 @@ mod tests {
     #[test]
     fn parses_attach_name_ephemeral_and_positional_files() {
         let argv: Vec<String> = vec![
-            "--mux-name",
+            "--multiplexer-name",
             "devbox",
-            "--mux-ephemeral",
+            "--multiplexer-ephemeral",
             "--attach",
             "macros+pair://host.ts.net?code=ABCD-1234",
             "src/main.rs",
@@ -181,7 +181,7 @@ mod tests {
         .map(String::from)
         .collect();
         let parsed = parse_gui_args(&argv);
-        assert_eq!(parsed.mux_name.as_deref(), Some("devbox"));
+        assert_eq!(parsed.multiplexer_name.as_deref(), Some("devbox"));
         assert!(parsed.ephemeral);
         assert_eq!(
             parsed.attach.as_deref(),
@@ -195,14 +195,14 @@ mod tests {
 
     #[test]
     fn stress_large_text_deflate_ranged_hex_and_slow_consumer_backpressure() {
-        use crate::mux::ot::RevisionLog;
-        use crate::mux::protocol::{
+        use crate::multiplexer::ot::RevisionLog;
+        use crate::multiplexer::protocol::{
             BIN_TAG_DEFLATE_JSON, ByteEdit, ClientMsg, CursorState, DecorationState,
             RemotePeerCursor, ServerMsg, TextMeta, decode_binary_frame, encode_server_ws_message,
             inflate_json_payload,
         };
-        use crate::mux::server::MuxHub;
-        use crate::mux::{AccessLevel, PeerPermissions};
+        use crate::multiplexer::server::MultiplexerHub;
+        use crate::multiplexer::{AccessLevel, PeerPermissions};
 
         // 1. 100k-line TextSnapshot (~2.5 MB) compresses dramatically with deflate and round-trips!
         let big_text: String = (0..100_000)
@@ -257,7 +257,7 @@ mod tests {
 
         // 3. Slow-consumer backpressure: coalesces PresenceUpdate bursts, then cleanly
         //    disconnects on persistent TextDelta queue overflow without blocking host!
-        let hub = MuxHub::new();
+        let hub = MultiplexerHub::new();
         let (cid, outbox) = hub
             .register_client(
                 "slow".into(),

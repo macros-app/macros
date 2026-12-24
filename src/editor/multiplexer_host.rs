@@ -1,10 +1,10 @@
-//! Host-side editor integration for the HTTPS Buffer Multiplexer (`src/mux/`).
+//! Host-side editor integration for the HTTPS Buffer Multiplexer (`src/multiplexer/`).
 //!
-//! Mirrors `src/editor/mcp.rs`: background `MuxServer` connection threads never
+//! Mirrors `src/editor/mcp.rs`: background `MultiplexerServer` connection threads never
 //! touch [`Editor`] directly. Every editor read/write crosses an unbounded
-//! channel (`MuxHostRequest`) and executes on GPUI's foreground task, while
-//! [`MuxHostState`] broadcasts live edits, decorations, terminal frames, grid
-//! recalculations, and hex mutations out to subscribed clients via [`MuxHub`].
+//! channel (`MultiplexerHostRequest`) and executes on GPUI's foreground task, while
+//! [`MultiplexerHostState`] broadcasts live edits, decorations, terminal frames, grid
+//! recalculations, and hex mutations out to subscribed clients via [`MultiplexerHub`].
 //!
 //! Key invariant (Phase 2): remote edits to a buffer target `Document::id`
 //! directly in **either** `self.active` OR `self.inactive`, so a remote client
@@ -25,18 +25,20 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::mux::config::TransportMode;
-use crate::mux::ot::RevisionLog;
-use crate::mux::protocol::{
+use crate::multiplexer::config::TransportMode;
+use crate::multiplexer::ot::RevisionLog;
+use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta,
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
     RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, ViewportHint, WireCellStyle,
     WireDiagnostic, WireGridCell, WireLineImage, WireTermDelta, WireTermRow, WireTermRun,
     WireTermSnapshot, WireTransientColumn, WireTransientRow, parse_transient_switch,
 };
-use crate::mux::server::{ActivePairing, ConnectedClientInfo, MuxBackend, MuxHub, MuxServer};
-use crate::mux::transport::{AuthPolicy, MuxTransport, TransportStatus};
-use crate::mux::{
+use crate::multiplexer::server::{
+    ActivePairing, ConnectedClientInfo, MultiplexerBackend, MultiplexerHub, MultiplexerServer,
+};
+use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport, TransportStatus};
+use crate::multiplexer::{
     AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, HOST_CLIENT_ID,
     PeerPermissions, TerminalResizePolicy, is_excluded_buffer,
 };
@@ -54,8 +56,8 @@ const TERM_THROTTLE: Duration = Duration::from_millis(16);
 
 type ReadBytesResult = Result<(Vec<u8>, usize), (ErrorCode, String)>;
 
-/// Work a background `MuxServer` thread asks the GPUI foreground [`Editor`] to do.
-pub(crate) enum MuxHostRequest {
+/// Work a background `MultiplexerServer` thread asks the GPUI foreground [`Editor`] to do.
+pub(crate) enum MultiplexerHostRequest {
     ListBuffers(Sender<Vec<BufferSummary>>),
     Subscribe {
         client_id: ClientId,
@@ -146,10 +148,10 @@ pub(crate) struct HostSyncStore {
     pub(super) owner_login: Option<String>,
     pub(super) host_is_tagged: bool,
     pub(super) exclude_patterns: Vec<String>,
-    /// Buffers explicitly shared by the user via `mux-share-buffer`, overriding
+    /// Buffers explicitly shared by the user via `multiplexer-share-buffer`, overriding
     /// sensitive-buffer exclusion patterns.
     explicit_shared: HashSet<BufferId>,
-    /// Buffers explicitly hidden via `mux-unshare-buffer`.
+    /// Buffers explicitly hidden via `multiplexer-unshare-buffer`.
     explicit_private: HashSet<BufferId>,
     /// Content-addressed blob cache (`sha256 -> bytes`) for inline images.
     blobs: HashMap<String, Vec<u8>>,
@@ -187,7 +189,7 @@ impl HostSyncStore {
             exclude_patterns.push(pat.to_string());
         }
         Self {
-            session_id: crate::mux::server::new_session_id(),
+            session_id: crate::multiplexer::server::new_session_id(),
             host_name,
             cwd,
             owner_user_id: None,
@@ -217,7 +219,7 @@ impl HostSyncStore {
         }
         if doc
             .locals
-            .get("mux-private")
+            .get("multiplexer-private")
             .is_some_and(|v| v == "t" || v == "true")
             && !self.explicit_shared.contains(&doc.id)
         {
@@ -243,9 +245,9 @@ impl HostSyncStore {
 }
 
 /// Live host multiplexer state attached to [`Editor`].
-pub(crate) struct MuxHostState {
-    pub(crate) server: MuxServer,
-    pub(crate) hub: Arc<MuxHub>,
+pub(crate) struct MultiplexerHostState {
+    pub(crate) server: MultiplexerServer,
+    pub(crate) hub: Arc<MultiplexerHub>,
     pub(crate) sync: Arc<Mutex<HostSyncStore>>,
     pub(crate) transport_mode: TransportMode,
     /// Active pairing QR PNG path (cleaned up on revoke/stop).
@@ -253,7 +255,7 @@ pub(crate) struct MuxHostState {
     _drain: Task<()>,
 }
 
-impl MuxHostState {
+impl MultiplexerHostState {
     #[allow(dead_code)]
     pub(crate) fn status(&self) -> TransportStatus {
         self.server.status()
@@ -270,7 +272,7 @@ impl MuxHostState {
     }
 }
 
-impl Drop for MuxHostState {
+impl Drop for MultiplexerHostState {
     fn drop(&mut self) {
         if let Some(p) = self.active_qr_path.take() {
             let _ = std::fs::remove_file(p);
@@ -278,20 +280,20 @@ impl Drop for MuxHostState {
     }
 }
 
-struct EditorMuxBackend {
+struct EditorMultiplexerBackend {
     sync: Arc<Mutex<HostSyncStore>>,
-    tx: futures::channel::mpsc::UnboundedSender<MuxHostRequest>,
+    tx: futures::channel::mpsc::UnboundedSender<MultiplexerHostRequest>,
 }
 
-impl EditorMuxBackend {
-    fn ask<T>(&self, make: impl FnOnce(Sender<T>) -> MuxHostRequest) -> Option<T> {
+impl EditorMultiplexerBackend {
+    fn ask<T>(&self, make: impl FnOnce(Sender<T>) -> MultiplexerHostRequest) -> Option<T> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.unbounded_send(make(tx)).ok()?;
         rx.recv_timeout(HOST_ASK_TIMEOUT).ok()
     }
 }
 
-impl MuxBackend for EditorMuxBackend {
+impl MultiplexerBackend for EditorMultiplexerBackend {
     fn session_id(&self) -> String {
         self.sync.lock().unwrap().session_id.clone()
     }
@@ -305,7 +307,8 @@ impl MuxBackend for EditorMuxBackend {
     }
 
     fn list_buffers(&self) -> Vec<BufferSummary> {
-        self.ask(MuxHostRequest::ListBuffers).unwrap_or_default()
+        self.ask(MultiplexerHostRequest::ListBuffers)
+            .unwrap_or_default()
     }
 
     fn subscribe(
@@ -315,7 +318,7 @@ impl MuxBackend for EditorMuxBackend {
         last_seen_rev: Option<u64>,
         viewport: Option<ViewportHint>,
     ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
-        self.ask(|reply| MuxHostRequest::Subscribe {
+        self.ask(|reply| MultiplexerHostRequest::Subscribe {
             client_id,
             buf_id,
             last_seen_rev,
@@ -331,7 +334,7 @@ impl MuxBackend for EditorMuxBackend {
         offset: usize,
         len: usize,
     ) -> Result<(Vec<u8>, usize), (ErrorCode, String)> {
-        self.ask(|reply| MuxHostRequest::ReadBufferBytes {
+        self.ask(|reply| MultiplexerHostRequest::ReadBufferBytes {
             buf_id,
             offset,
             len,
@@ -367,7 +370,7 @@ impl MuxBackend for EditorMuxBackend {
                 vec![ServerMsg::SearchResults { req_id, matches }]
             }
             other => self
-                .ask(|reply| MuxHostRequest::ClientMsg {
+                .ask(|reply| MultiplexerHostRequest::ClientMsg {
                     client_id,
                     perms: perms.clone(),
                     msg: other,
@@ -390,7 +393,7 @@ impl MuxBackend for EditorMuxBackend {
         buf_id: BufferId,
         bytes: &[u8],
     ) {
-        let _ = self.tx.unbounded_send(MuxHostRequest::TermInput {
+        let _ = self.tx.unbounded_send(MultiplexerHostRequest::TermInput {
             buf_id,
             bytes: bytes.to_vec(),
         });
@@ -399,27 +402,29 @@ impl MuxBackend for EditorMuxBackend {
     fn on_client_disconnected(&self, client_id: ClientId) {
         let _ = self
             .tx
-            .unbounded_send(MuxHostRequest::ClientDisconnected(client_id));
+            .unbounded_send(MultiplexerHostRequest::ClientDisconnected(client_id));
     }
 
     fn on_status_changed(&self) {
-        let _ = self.tx.unbounded_send(MuxHostRequest::StatusChanged);
+        let _ = self
+            .tx
+            .unbounded_send(MultiplexerHostRequest::StatusChanged);
     }
 
     fn log(&self, line: String) {
-        let _ = self.tx.unbounded_send(MuxHostRequest::Log(line));
+        let _ = self.tx.unbounded_send(MultiplexerHostRequest::Log(line));
     }
 }
 
-/// Foreground drain loop forwarding [`MuxHostRequest`]s onto [`Editor`].
-async fn drain_mux_host(
-    mut rx: futures::channel::mpsc::UnboundedReceiver<MuxHostRequest>,
+/// Foreground drain loop forwarding [`MultiplexerHostRequest`]s onto [`Editor`].
+async fn drain_multiplexer_host(
+    mut rx: futures::channel::mpsc::UnboundedReceiver<MultiplexerHostRequest>,
     editor: WeakEntity<Editor>,
     cx: &mut AsyncApp,
 ) {
     while let Some(req) = rx.next().await {
         let ok = editor
-            .update(cx, |ed, cx| ed.handle_mux_host_request(req, cx))
+            .update(cx, |ed, cx| ed.handle_multiplexer_host_request(req, cx))
             .is_ok();
         if !ok {
             break;
@@ -430,9 +435,9 @@ async fn drain_mux_host(
 impl Editor {
     /// Start hosting this Macros session on `transport` with `auth_policy`.
     #[cfg(test)]
-    pub(crate) fn start_mux_host(
+    pub(crate) fn start_multiplexer_host(
         &mut self,
-        transport: Arc<dyn MuxTransport>,
+        transport: Arc<dyn MultiplexerTransport>,
         auth_policy: AuthPolicy,
         host_name: String,
         cx: &mut Context<Self>,
@@ -443,7 +448,7 @@ impl Editor {
             TransportMode::Tailnet
         };
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.start_mux_host_full(
+        self.start_multiplexer_host_full(
             transport,
             Arc::new(Mutex::new(auth_policy)),
             mode,
@@ -456,22 +461,23 @@ impl Editor {
     /// Start hosting with a pre-created shared `AuthPolicy` handle and request
     /// channel (used by Tailscale startup so `on_owner` and `on_status` callbacks
     /// never race with server initialization).
-    pub(crate) fn start_mux_host_full(
+    pub(crate) fn start_multiplexer_host_full(
         &mut self,
-        transport: Arc<dyn MuxTransport>,
+        transport: Arc<dyn MultiplexerTransport>,
         auth_handle: Arc<Mutex<AuthPolicy>>,
         transport_mode: TransportMode,
         host_name: String,
         (tx, rx): (
-            futures::channel::mpsc::UnboundedSender<MuxHostRequest>,
-            futures::channel::mpsc::UnboundedReceiver<MuxHostRequest>,
+            futures::channel::mpsc::UnboundedSender<MultiplexerHostRequest>,
+            futures::channel::mpsc::UnboundedReceiver<MultiplexerHostRequest>,
         ),
         cx: &mut Context<Self>,
     ) {
-        self.stop_mux_host("restarting", cx);
+        self.stop_multiplexer_host("restarting", cx);
         let settings = cx.global::<crate::settings::Settings>();
-        let resize_policy = TerminalResizePolicy::parse(settings.mux_terminal_resize_policy());
-        let extra_excludes = settings.mux_exclude_patterns().to_string();
+        let resize_policy =
+            TerminalResizePolicy::parse(settings.multiplexer_terminal_resize_policy());
+        let extra_excludes = settings.multiplexer_exclude_patterns().to_string();
 
         let sync = Arc::new(Mutex::new(HostSyncStore::new(
             host_name,
@@ -479,18 +485,18 @@ impl Editor {
             &extra_excludes,
             resize_policy,
         )));
-        let hub = Arc::new(MuxHub::new());
-        let backend: Arc<dyn MuxBackend> = Arc::new(EditorMuxBackend {
+        let hub = Arc::new(MultiplexerHub::new());
+        let backend: Arc<dyn MultiplexerBackend> = Arc::new(EditorMultiplexerBackend {
             sync: sync.clone(),
             tx,
         });
         let server =
-            MuxServer::start_with_auth_handle(transport, auth_handle, backend, hub.clone());
+            MultiplexerServer::start_with_auth_handle(transport, auth_handle, backend, hub.clone());
         let drain = cx.spawn(async move |weak, cx| {
-            drain_mux_host(rx, weak, cx).await;
+            drain_multiplexer_host(rx, weak, cx).await;
         });
 
-        self.mux_host = Some(MuxHostState {
+        self.multiplexer_host = Some(MultiplexerHostState {
             server,
             hub,
             sync,
@@ -498,26 +504,26 @@ impl Editor {
             active_qr_path: None,
             _drain: drain,
         });
-        self.mux_ui_changed(cx);
+        self.multiplexer_ui_changed(cx);
     }
 
-    /// Stop the running mux host server, notifying connected clients cleanly.
-    pub(crate) fn stop_mux_host(&mut self, reason: &str, cx: &mut Context<Self>) {
-        if let Some(host) = self.mux_host.take() {
+    /// Stop the running multiplexer host server, notifying connected clients cleanly.
+    pub(crate) fn stop_multiplexer_host(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if let Some(host) = self.multiplexer_host.take() {
             host.server.stop(reason);
-            self.mux_ui_changed(cx);
+            self.multiplexer_ui_changed(cx);
         }
     }
 
     /// Explicitly share (`share = true`) or hide (`share = false`) a buffer by ID.
-    /// Returns `false` if the mux host is not currently running.
-    pub(crate) fn mux_host_set_buffer_shared(
+    /// Returns `false` if the multiplexer host is not currently running.
+    pub(crate) fn multiplexer_host_set_buffer_shared(
         &mut self,
         buf_id: BufferId,
         share: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(host) = &self.mux_host else {
+        let Some(host) = &self.multiplexer_host else {
             return false;
         };
         let hub = host.hub.clone();
@@ -532,48 +538,49 @@ impl Editor {
             }
         }
         if share {
-            if let Some(summary) = self.mux_summary_for_id(buf_id) {
+            if let Some(summary) = self.multiplexer_summary_for_id(buf_id) {
                 hub.broadcast_all(ServerMsg::BufferAdded { summary });
             }
         } else {
             hub.broadcast_all(ServerMsg::BufferRemoved { buf_id });
         }
-        self.mux_ui_changed(cx);
+        self.multiplexer_ui_changed(cx);
         true
     }
 
     /// Generate a fresh 5-min pairing code + crisp inline PNG QR file in cache.
-    pub(crate) fn mux_host_create_pairing(
+    pub(crate) fn multiplexer_host_create_pairing(
         &mut self,
         level: AccessLevel,
         cx: &mut Context<Self>,
     ) -> Result<(ActivePairing, PathBuf), String> {
         let host = self
-            .mux_host
+            .multiplexer_host
             .as_mut()
-            .ok_or_else(|| "mux host is not running".to_string())?;
+            .ok_or_else(|| "multiplexer host is not running".to_string())?;
         let pairing = host.server.create_pairing(level)?;
-        let qr_path = crate::mux::mux_cache_dir().join(format!("pair-qr-{}.png", pairing.code));
-        crate::mux::qr::write_qr_png(&pairing.uri, &qr_path)?;
+        let qr_path = crate::multiplexer::multiplexer_cache_dir()
+            .join(format!("pair-qr-{}.png", pairing.code));
+        crate::multiplexer::qr::write_qr_png(&pairing.uri, &qr_path)?;
         if let Some(old) = host.active_qr_path.replace(qr_path.clone())
             && old != qr_path
         {
             let _ = std::fs::remove_file(old);
         }
-        self.publish_mux_ui_snapshot();
-        self.refresh_mux_dashboard(cx);
+        self.publish_multiplexer_ui_snapshot();
+        self.refresh_multiplexer_dashboard(cx);
         Ok((pairing, qr_path))
     }
 
     /// Revoke the active pairing code and remove its temporary QR PNG.
-    pub(crate) fn mux_host_revoke_pairing(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = self.mux_host.as_mut() {
+    pub(crate) fn multiplexer_host_revoke_pairing(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = self.multiplexer_host.as_mut() {
             host.server.pairing().revoke();
             if let Some(p) = host.active_qr_path.take() {
                 let _ = std::fs::remove_file(p);
             }
-            self.publish_mux_ui_snapshot();
-            self.refresh_mux_dashboard(cx);
+            self.publish_multiplexer_ui_snapshot();
+            self.refresh_multiplexer_dashboard(cx);
         }
     }
 
@@ -609,7 +616,7 @@ impl Editor {
         }
     }
 
-    fn mux_summary_of(&self, doc: &Document, rev: u64) -> BufferSummary {
+    fn multiplexer_summary_of(&self, doc: &Document, rev: u64) -> BufferSummary {
         let kind = self.buffer_kind_of(doc);
         let size_hint = match kind {
             BufferKind::Grid => doc.grid.as_ref().map(|g| g.wb.used_rows(0)).unwrap_or(0),
@@ -636,21 +643,21 @@ impl Editor {
         }
     }
 
-    fn mux_summary_for_id(&self, buf_id: BufferId) -> Option<BufferSummary> {
-        let host = self.mux_host.as_ref()?;
+    fn multiplexer_summary_for_id(&self, buf_id: BufferId) -> Option<BufferSummary> {
+        let host = self.multiplexer_host.as_ref()?;
         let doc = self.doc_by_id(buf_id)?;
         let sync = host.sync.lock().unwrap();
         if !sync.is_buffer_allowed(doc) {
             return None;
         }
-        Some(self.mux_summary_of(doc, sync.current_rev(buf_id)))
+        Some(self.multiplexer_summary_of(doc, sync.current_rev(buf_id)))
     }
 
     // ── Host -> Client live broadcast hooks (called by Editor mutations) ────
 
-    /// Record and broadcast a host-originated text edit (no-op when mux is off
+    /// Record and broadcast a host-originated text edit (no-op when multiplexer is off
     /// or when applying an inbound remote edit).
-    pub(super) fn mux_host_on_text_edit(
+    pub(super) fn multiplexer_host_on_text_edit(
         &self,
         buf_id: BufferId,
         start: usize,
@@ -658,7 +665,7 @@ impl Editor {
         removed: &str,
         inserted: &str,
     ) {
-        let Some(host) = &self.mux_host else {
+        let Some(host) = &self.multiplexer_host else {
             return;
         };
         let Some(doc) = self.doc_by_id(buf_id) else {
@@ -689,8 +696,8 @@ impl Editor {
 
     /// Broadcast a full text + decorations replacement (e.g., `render_buffer_quiet`,
     /// `revert_buffer`) to subscribed clients.
-    pub(super) fn mux_host_on_doc_replaced(&self, buf_id: BufferId) {
-        let Some(host) = &self.mux_host else {
+    pub(super) fn multiplexer_host_on_doc_replaced(&self, buf_id: BufferId) {
+        let Some(host) = &self.multiplexer_host else {
             return;
         };
         let Some(doc) = self.doc_by_id(buf_id) else {
@@ -725,8 +732,8 @@ impl Editor {
 
     /// Broadcast updated decorations/overlays for `buf_id`.
     #[allow(dead_code)]
-    pub(super) fn mux_host_on_decorations_changed(&self, buf_id: BufferId) {
-        let Some(host) = &self.mux_host else {
+    pub(super) fn multiplexer_host_on_decorations_changed(&self, buf_id: BufferId) {
+        let Some(host) = &self.multiplexer_host else {
             return;
         };
         let Some(doc) = self.doc_by_id(buf_id) else {
@@ -752,8 +759,12 @@ impl Editor {
     /// Broadcast throttled terminal row diffs when terminal `term_id` wakes up.
     /// Schedules a one-shot trailing flush if throttled so burst tails (e.g.
     /// shell prompts) are never dropped!
-    pub(super) fn mux_host_on_terminal_wakeup(&mut self, term_id: u64, cx: &mut Context<Self>) {
-        let Some(host) = &self.mux_host else {
+    pub(super) fn multiplexer_host_on_terminal_wakeup(
+        &mut self,
+        term_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = &self.multiplexer_host else {
             return;
         };
         let Some(term) = self.terminals.get(&term_id) else {
@@ -782,10 +793,10 @@ impl Editor {
                 cx.spawn(async move |weak, cx| {
                     cx.background_executor().timer(wait).await;
                     let _ = weak.update(cx, |ed, cx| {
-                        if let Some(h) = &ed.mux_host {
+                        if let Some(h) = &ed.multiplexer_host {
                             h.sync.lock().unwrap().buf_state(buf_id).term_flush_pending = false;
                         }
-                        ed.mux_host_on_terminal_wakeup(term_id, cx);
+                        ed.multiplexer_host_on_terminal_wakeup(term_id, cx);
                     });
                 })
                 .detach();
@@ -825,24 +836,24 @@ impl Editor {
     }
 
     /// Broadcast buffer creation/update/removal to all connected clients.
-    pub(super) fn mux_host_on_buffer_added(&self, buf_id: BufferId) {
-        if let Some(summary) = self.mux_summary_for_id(buf_id)
-            && let Some(host) = &self.mux_host
+    pub(super) fn multiplexer_host_on_buffer_added(&self, buf_id: BufferId) {
+        if let Some(summary) = self.multiplexer_summary_for_id(buf_id)
+            && let Some(host) = &self.multiplexer_host
         {
             host.hub.broadcast_all(ServerMsg::BufferAdded { summary });
         }
     }
 
-    pub(super) fn mux_host_on_buffer_updated(&self, buf_id: BufferId) {
-        if let Some(summary) = self.mux_summary_for_id(buf_id)
-            && let Some(host) = &self.mux_host
+    pub(super) fn multiplexer_host_on_buffer_updated(&self, buf_id: BufferId) {
+        if let Some(summary) = self.multiplexer_summary_for_id(buf_id)
+            && let Some(host) = &self.multiplexer_host
         {
             host.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
         }
     }
 
-    pub(super) fn mux_host_on_buffer_removed(&self, buf_id: BufferId) {
-        if let Some(host) = &self.mux_host {
+    pub(super) fn multiplexer_host_on_buffer_removed(&self, buf_id: BufferId) {
+        if let Some(host) = &self.multiplexer_host {
             host.sync.lock().unwrap().buffers.remove(&buf_id);
             host.hub.broadcast_all(ServerMsg::BufferRemoved { buf_id });
         }
@@ -858,44 +869,48 @@ impl Editor {
 
     // ── Foreground request dispatcher ───────────────────────────────────────
 
-    fn handle_mux_host_request(&mut self, req: MuxHostRequest, cx: &mut Context<Self>) {
+    fn handle_multiplexer_host_request(
+        &mut self,
+        req: MultiplexerHostRequest,
+        cx: &mut Context<Self>,
+    ) {
         match req {
-            MuxHostRequest::ListBuffers(reply) => {
-                let list = self.mux_list_buffers();
+            MultiplexerHostRequest::ListBuffers(reply) => {
+                let list = self.multiplexer_list_buffers();
                 let _ = reply.send(list);
             }
-            MuxHostRequest::Subscribe {
+            MultiplexerHostRequest::Subscribe {
                 client_id,
                 buf_id,
                 last_seen_rev,
                 viewport,
                 reply,
             } => {
-                let res = self.mux_subscribe(client_id, buf_id, last_seen_rev, viewport);
+                let res = self.multiplexer_subscribe(client_id, buf_id, last_seen_rev, viewport);
                 let _ = reply.send(res);
             }
-            MuxHostRequest::ReadBufferBytes {
+            MultiplexerHostRequest::ReadBufferBytes {
                 buf_id,
                 offset,
                 len,
                 reply,
             } => {
-                let res = self.mux_read_buffer_bytes(buf_id, offset, len);
+                let res = self.multiplexer_read_buffer_bytes(buf_id, offset, len);
                 let _ = reply.send(res);
             }
-            MuxHostRequest::ClientMsg {
+            MultiplexerHostRequest::ClientMsg {
                 client_id,
                 perms,
                 msg,
                 reply,
             } => {
-                let res = self.mux_handle_client_msg(client_id, &perms, msg, cx);
+                let res = self.multiplexer_handle_client_msg(client_id, &perms, msg, cx);
                 let _ = reply.send(res);
             }
-            MuxHostRequest::TermInput { buf_id, bytes } => {
+            MultiplexerHostRequest::TermInput { buf_id, bytes } => {
                 if let Some(doc) = self.doc_by_id(buf_id)
                     && self
-                        .mux_host
+                        .multiplexer_host
                         .as_ref()
                         .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
                 {
@@ -910,9 +925,9 @@ impl Editor {
                     }
                 }
             }
-            MuxHostRequest::ClientDisconnected(client_id) => {
+            MultiplexerHostRequest::ClientDisconnected(client_id) => {
                 let mut resizes: Vec<(BufferId, u16, u16)> = Vec::new();
-                if let Some(host) = &self.mux_host {
+                if let Some(host) = &self.multiplexer_host {
                     let mut sync = host.sync.lock().unwrap();
                     let smallest = sync.resize_policy == TerminalResizePolicy::Smallest;
                     for (&buf_id, state) in sync.buffers.iter_mut() {
@@ -950,45 +965,45 @@ impl Editor {
                         term.resize(c as usize, r as usize, cell_w, cell_h);
                     }
                 }
-                self.mux_ui_changed(cx);
+                self.multiplexer_ui_changed(cx);
             }
-            MuxHostRequest::OwnerResolved {
+            MultiplexerHostRequest::OwnerResolved {
                 user_id,
                 login,
                 is_tagged,
             } => {
-                if let Some(host) = &self.mux_host {
+                if let Some(host) = &self.multiplexer_host {
                     let mut sync = host.sync.lock().unwrap();
                     sync.owner_user_id = user_id;
                     sync.owner_login = login;
                     sync.host_is_tagged = is_tagged;
                 }
-                self.mux_ui_changed(cx);
+                self.multiplexer_ui_changed(cx);
             }
-            MuxHostRequest::StatusChanged => {
-                self.mux_ui_changed(cx);
+            MultiplexerHostRequest::StatusChanged => {
+                self.multiplexer_ui_changed(cx);
             }
-            MuxHostRequest::Log(line) => {
-                self.append_to_log_buffer("*mux-log*", &line);
+            MultiplexerHostRequest::Log(line) => {
+                self.append_to_log_buffer("*multiplexer-log*", &line);
             }
         }
     }
 
-    pub(super) fn mux_list_buffers(&self) -> Vec<BufferSummary> {
-        let Some(host) = &self.mux_host else {
+    pub(super) fn multiplexer_list_buffers(&self) -> Vec<BufferSummary> {
+        let Some(host) = &self.multiplexer_host else {
             return Vec::new();
         };
         let sync = host.sync.lock().unwrap();
         let mut out = Vec::new();
         for doc in std::iter::once(&self.active).chain(self.inactive.iter()) {
             if sync.is_buffer_allowed(doc) {
-                out.push(self.mux_summary_of(doc, sync.current_rev(doc.id)));
+                out.push(self.multiplexer_summary_of(doc, sync.current_rev(doc.id)));
             }
         }
         out
     }
 
-    fn mux_subscribe(
+    fn multiplexer_subscribe(
         &self,
         _client_id: ClientId,
         buf_id: BufferId,
@@ -996,9 +1011,9 @@ impl Editor {
         viewport: Option<ViewportHint>,
     ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
         let host = self
-            .mux_host
+            .multiplexer_host
             .as_ref()
-            .ok_or((ErrorCode::Internal, "mux host not active".into()))?;
+            .ok_or((ErrorCode::Internal, "multiplexer host not active".into()))?;
         let doc = self.doc_by_id(buf_id).ok_or((
             ErrorCode::BufferNotFound,
             format!("buffer {buf_id} not found"),
@@ -1093,7 +1108,10 @@ impl Editor {
                     Some(ViewportHint::Hex {
                         byte_offset,
                         byte_len,
-                    }) => (byte_offset, byte_len.min(crate::mux::MAX_EDIT_BYTES)),
+                    }) => (
+                        byte_offset,
+                        byte_len.min(crate::multiplexer::MAX_EDIT_BYTES),
+                    ),
                     _ => (0, DEFAULT_HEX_PAGE),
                 };
                 let total = hex.data.len();
@@ -1111,16 +1129,16 @@ impl Editor {
         }
     }
 
-    fn mux_read_buffer_bytes(
+    fn multiplexer_read_buffer_bytes(
         &self,
         buf_id: BufferId,
         offset: usize,
         len: usize,
     ) -> Result<(Vec<u8>, usize), (ErrorCode, String)> {
         let host = self
-            .mux_host
+            .multiplexer_host
             .as_ref()
-            .ok_or((ErrorCode::Internal, "mux host not active".into()))?;
+            .ok_or((ErrorCode::Internal, "multiplexer host not active".into()))?;
         let doc = self.doc_by_id(buf_id).ok_or((
             ErrorCode::BufferNotFound,
             format!("buffer {buf_id} not found"),
@@ -1141,7 +1159,7 @@ impl Editor {
         Ok((b[s..e].to_vec(), b.len()))
     }
 
-    fn mux_handle_client_msg(
+    fn multiplexer_handle_client_msg(
         &mut self,
         client_id: ClientId,
         perms: &PeerPermissions,
@@ -1154,7 +1172,14 @@ impl Editor {
                 base_rev,
                 client_op_id,
                 edits,
-            } => self.mux_apply_text_edit(client_id, buf_id, base_rev, client_op_id, &edits, cx),
+            } => self.multiplexer_apply_text_edit(
+                client_id,
+                buf_id,
+                base_rev,
+                client_op_id,
+                &edits,
+                cx,
+            ),
 
             ClientMsg::TextUndo { buf_id, redo } => {
                 if redo {
@@ -1164,12 +1189,12 @@ impl Editor {
                         client_op_id: None,
                     }]
                 } else {
-                    self.mux_apply_selective_undo(client_id, buf_id, cx)
+                    self.multiplexer_apply_selective_undo(client_id, buf_id, cx)
                 }
             }
 
             ClientMsg::UpdateViewport { buf_id, viewport } => {
-                match self.mux_subscribe(client_id, buf_id, None, Some(viewport)) {
+                match self.multiplexer_subscribe(client_id, buf_id, None, Some(viewport)) {
                     Ok(v) => v,
                     Err((code, message)) => vec![ServerMsg::Error {
                         code,
@@ -1184,17 +1209,17 @@ impl Editor {
                 base_rev: _,
                 client_op_id,
                 op,
-            } => self.mux_apply_grid_op(client_id, buf_id, client_op_id, op, cx),
+            } => self.multiplexer_apply_grid_op(client_id, buf_id, client_op_id, op, cx),
 
             ClientMsg::HexEdit {
                 buf_id,
                 base_rev: _,
                 client_op_id,
                 op,
-            } => self.mux_apply_hex_edit(client_id, buf_id, client_op_id, op, cx),
+            } => self.multiplexer_apply_hex_edit(client_id, buf_id, client_op_id, op, cx),
 
             ClientMsg::TermResize { buf_id, cols, rows } => {
-                self.mux_apply_term_resize(client_id, buf_id, cols, rows, cx);
+                self.multiplexer_apply_term_resize(client_id, buf_id, cols, rows, cx);
                 Vec::new()
             }
 
@@ -1202,10 +1227,10 @@ impl Editor {
                 buf_id,
                 action,
                 point,
-            } => self.mux_apply_special_action(client_id, perms, buf_id, action, point, cx),
+            } => self.multiplexer_apply_special_action(client_id, perms, buf_id, action, point, cx),
 
             ClientMsg::PromptResponse { prompt_id, answer } => {
-                self.mux_handle_prompt_response(client_id, perms, prompt_id, answer, cx)
+                self.multiplexer_handle_prompt_response(client_id, perms, prompt_id, answer, cx)
             }
 
             ClientMsg::TransientInvoke {
@@ -1213,7 +1238,7 @@ impl Editor {
                 buf_id,
                 command,
                 point,
-            } => self.mux_handle_transient_invoke(
+            } => self.multiplexer_handle_transient_invoke(
                 client_id,
                 transient_id,
                 buf_id,
@@ -1223,18 +1248,18 @@ impl Editor {
             ),
 
             ClientMsg::TransientDismiss { transient_id } => {
-                self.mux_handle_transient_dismiss(client_id, transient_id);
+                self.multiplexer_handle_transient_dismiss(client_id, transient_id);
                 Vec::new()
             }
 
-            ClientMsg::SaveBuffer { buf_id } => self.mux_save_buffer_by_id(buf_id, cx),
+            ClientMsg::SaveBuffer { buf_id } => self.multiplexer_save_buffer_by_id(buf_id, cx),
 
-            ClientMsg::OpenFile { path } => self.mux_open_file_inactive(&path, cx),
+            ClientMsg::OpenFile { path } => self.multiplexer_open_file_inactive(&path, cx),
 
             ClientMsg::KillBuffer { buf_id } => {
                 let allowed_name = self.doc_by_id(buf_id).and_then(|d| {
                     let ok = self
-                        .mux_host
+                        .multiplexer_host
                         .as_ref()
                         .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(d));
                     ok.then(|| d.name.clone())
@@ -1257,7 +1282,7 @@ impl Editor {
                 point,
                 kind,
             } => {
-                let result = self.mux_handle_lsp_request(buf_id, point, kind);
+                let result = self.multiplexer_handle_lsp_request(buf_id, point, kind);
                 vec![ServerMsg::LspResponse { req_id, result }]
             }
 
@@ -1269,7 +1294,7 @@ impl Editor {
                     format!("({command} {})", quoted.join(" "))
                 };
                 let buf_id = self.active.id;
-                self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
             }
 
             _ => Vec::new(),
@@ -1278,7 +1303,7 @@ impl Editor {
 
     // ── Text edits on active OR inactive documents without stealing focus ───
 
-    fn mux_apply_text_edit(
+    fn multiplexer_apply_text_edit(
         &mut self,
         client_id: ClientId,
         buf_id: BufferId,
@@ -1287,7 +1312,7 @@ impl Editor {
         incoming: &[ByteEdit],
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(host) = self.mux_host.as_ref() else {
+        let Some(host) = self.multiplexer_host.as_ref() else {
             return Vec::new();
         };
         let hub = host.hub.clone();
@@ -1387,13 +1412,13 @@ impl Editor {
         }]
     }
 
-    fn mux_apply_selective_undo(
+    fn multiplexer_apply_selective_undo(
         &mut self,
         client_id: ClientId,
         buf_id: BufferId,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(host) = self.mux_host.as_ref() else {
+        let Some(host) = self.multiplexer_host.as_ref() else {
             return Vec::new();
         };
         let hub = host.hub.clone();
@@ -1492,13 +1517,16 @@ impl Editor {
                 doc.modified = true;
 
                 let applied_edit = ByteEdit::new(s, old_end, e.text.clone());
-                doc.selected_range =
-                    crate::mux::ot::transform_pos(doc.selected_range.start, &applied_edit, true)
-                        ..crate::mux::ot::transform_pos(
-                            doc.selected_range.end,
-                            &applied_edit,
-                            true,
-                        );
+                doc.selected_range = crate::multiplexer::ot::transform_pos(
+                    doc.selected_range.start,
+                    &applied_edit,
+                    true,
+                )
+                    ..crate::multiplexer::ot::transform_pos(
+                        doc.selected_range.end,
+                        &applied_edit,
+                        true,
+                    );
 
                 if let Some(narrow) = &mut doc.narrow {
                     let d = applied_edit.delta();
@@ -1542,7 +1570,8 @@ impl Editor {
         let new_doc_len = self.doc_by_id(buf_id).map(|d| d.buffer.len()).unwrap_or(0);
         for edit in &applied {
             for pane in self.panes.iter_mut().filter(|p| p.buffer == doc_name) {
-                pane.point = crate::mux::ot::transform_pos(pane.point, edit, true).min(new_doc_len);
+                pane.point =
+                    crate::multiplexer::ot::transform_pos(pane.point, edit, true).min(new_doc_len);
             }
             if is_active {
                 self.script
@@ -1568,7 +1597,7 @@ impl Editor {
 
     // ── Grid mutations by BufferId + formula recalc ─────────────────────────
 
-    fn mux_apply_grid_op(
+    fn multiplexer_apply_grid_op(
         &mut self,
         client_id: ClientId,
         buf_id: BufferId,
@@ -1576,7 +1605,7 @@ impl Editor {
         op: GridMutation,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(host) = self.mux_host.as_ref() else {
+        let Some(host) = self.multiplexer_host.as_ref() else {
             return Vec::new();
         };
         let hub = host.hub.clone();
@@ -1734,7 +1763,7 @@ impl Editor {
 
         // Recompute formulas if any exist on the sheet, collecting dependent cells.
         if grid.had_formulas || grid.formulas.formula_count() > 0 {
-            let src = MuxGridSource {
+            let src = MultiplexerGridSource {
                 wb: &grid.wb,
                 sheet: sheet_idx,
                 others: &grid.xlsx.other_sheets,
@@ -1799,7 +1828,7 @@ impl Editor {
 
     // ── Hex mutations by BufferId ───────────────────────────────────────────
 
-    fn mux_apply_hex_edit(
+    fn multiplexer_apply_hex_edit(
         &mut self,
         client_id: ClientId,
         buf_id: BufferId,
@@ -1807,7 +1836,7 @@ impl Editor {
         op: HexMutation,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(host) = self.mux_host.as_ref() else {
+        let Some(host) = self.multiplexer_host.as_ref() else {
             return Vec::new();
         };
         let hub = host.hub.clone();
@@ -1842,7 +1871,7 @@ impl Editor {
             }];
         };
 
-        let decoded = match op.decode_checked(crate::mux::MAX_EDIT_BYTES) {
+        let decoded = match op.decode_checked(crate::multiplexer::MAX_EDIT_BYTES) {
             Ok(d) => d,
             Err((code, message)) => {
                 return vec![ServerMsg::Error {
@@ -1854,16 +1883,16 @@ impl Editor {
         };
         let cursor = hex.view.cursor;
         match decoded {
-            crate::mux::protocol::DecodedHexMutation::Overwrite { offset, bytes } => {
+            crate::multiplexer::protocol::DecodedHexMutation::Overwrite { offset, bytes } => {
                 let start = offset.min(hex.data.len());
                 let remove = bytes.len().min(hex.data.len().saturating_sub(start));
                 hex.data.splice(start, remove, &bytes, cursor);
             }
-            crate::mux::protocol::DecodedHexMutation::Insert { offset, bytes } => {
+            crate::multiplexer::protocol::DecodedHexMutation::Insert { offset, bytes } => {
                 let start = offset.min(hex.data.len());
                 hex.data.splice(start, 0, &bytes, cursor);
             }
-            crate::mux::protocol::DecodedHexMutation::Delete { offset, len } => {
+            crate::multiplexer::protocol::DecodedHexMutation::Delete { offset, len } => {
                 let start = offset.min(hex.data.len());
                 let remove = len.min(hex.data.len().saturating_sub(start));
                 hex.data.splice(start, remove, &[], cursor);
@@ -1905,7 +1934,7 @@ impl Editor {
 
     // ── Terminal resize with configurable policy ────────────────────────────
 
-    fn mux_apply_term_resize(
+    fn multiplexer_apply_term_resize(
         &mut self,
         client_id: ClientId,
         buf_id: BufferId,
@@ -1913,7 +1942,7 @@ impl Editor {
         rows: u16,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.mux_host.as_ref() else {
+        let Some(host) = self.multiplexer_host.as_ref() else {
             return;
         };
         let Some(doc) = self.doc_by_id(buf_id) else {
@@ -1968,7 +1997,7 @@ impl Editor {
     /// minibuffer, Helm picker, or transient popup. Any UI surface opened by
     /// `expr` is intercepted and returned as `ServerMsg`s for the requesting
     /// client.
-    fn mux_eval_and_intercept(
+    fn multiplexer_eval_and_intercept(
         &mut self,
         client_id: ClientId,
         buf_id: BufferId,
@@ -1980,7 +2009,7 @@ impl Editor {
         let target_name = if buf_id != 0 {
             self.doc_by_id(buf_id).and_then(|doc| {
                 let allowed = self
-                    .mux_host
+                    .multiplexer_host
                     .as_ref()
                     .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
                 allowed.then(|| doc.name.clone())
@@ -2040,7 +2069,7 @@ impl Editor {
         let opened_completing = std::mem::take(&mut self.completing_candidates);
         let opened_helm = self.helm.take();
 
-        if let Some(host) = &self.mux_host {
+        if let Some(host) = &self.multiplexer_host {
             let mut sync = host.sync.lock().unwrap();
 
             if let Some(tr) = opened_transient {
@@ -2196,7 +2225,7 @@ impl Editor {
         replies
     }
 
-    fn mux_apply_special_action(
+    fn multiplexer_apply_special_action(
         &mut self,
         client_id: ClientId,
         perms: &PeerPermissions,
@@ -2214,7 +2243,7 @@ impl Editor {
                 }];
             };
             let allowed = self
-                .mux_host
+                .multiplexer_host
                 .as_ref()
                 .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
             if !allowed {
@@ -2258,10 +2287,10 @@ impl Editor {
             }
         };
 
-        self.mux_eval_and_intercept(client_id, buf_id, Some(point), &expr, None, cx)
+        self.multiplexer_eval_and_intercept(client_id, buf_id, Some(point), &expr, None, cx)
     }
 
-    fn mux_handle_transient_invoke(
+    fn multiplexer_handle_transient_invoke(
         &mut self,
         client_id: ClientId,
         transient_id: u64,
@@ -2270,7 +2299,7 @@ impl Editor {
         point: usize,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(host) = &self.mux_host else {
+        let Some(host) = &self.multiplexer_host else {
             return Vec::new();
         };
         let (target_buf_id, sticky) = {
@@ -2305,7 +2334,7 @@ impl Editor {
         };
 
         let expr = format!("({command})");
-        self.mux_eval_and_intercept(
+        self.multiplexer_eval_and_intercept(
             client_id,
             target_buf_id,
             Some(point),
@@ -2315,8 +2344,8 @@ impl Editor {
         )
     }
 
-    fn mux_handle_transient_dismiss(&mut self, client_id: ClientId, transient_id: u64) {
-        if let Some(host) = &self.mux_host {
+    fn multiplexer_handle_transient_dismiss(&mut self, client_id: ClientId, transient_id: u64) {
+        if let Some(host) = &self.multiplexer_host {
             let mut sync = host.sync.lock().unwrap();
             if sync
                 .pending_transients
@@ -2328,7 +2357,7 @@ impl Editor {
         }
     }
 
-    fn mux_handle_prompt_response(
+    fn multiplexer_handle_prompt_response(
         &mut self,
         client_id: ClientId,
         perms: &PeerPermissions,
@@ -2336,7 +2365,7 @@ impl Editor {
         answer: Option<String>,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let Some(host) = &self.mux_host else {
+        let Some(host) = &self.multiplexer_host else {
             return Vec::new();
         };
         let entry = host.sync.lock().unwrap().pending_prompts.remove(&prompt_id);
@@ -2372,7 +2401,7 @@ impl Editor {
                     ans
                 };
                 let expr = format!("({callback} {final_ans:?})");
-                self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
             }
             PendingRemotePrompt::HelmChoice {
                 buf_id,
@@ -2383,10 +2412,10 @@ impl Editor {
             } => {
                 if let Some(cb) = candidate_callbacks.get(&ans) {
                     let expr = format!("({cb} {ans:?})");
-                    self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                    self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
                 } else if !default_callback.is_empty() {
                     let expr = format!("({default_callback} {ans:?})");
-                    self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                    self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
                 } else if execute_command {
                     if !perms.can_eval_commands {
                         return vec![ServerMsg::Error {
@@ -2396,7 +2425,7 @@ impl Editor {
                         }];
                     }
                     let expr = format!("({ans})");
-                    self.mux_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                    self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
                 } else {
                     Vec::new()
                 }
@@ -2406,7 +2435,11 @@ impl Editor {
 
     /// Open a file into `self.inactive` on behalf of a remote client without
     /// stealing the host user's active buffer or pane focus.
-    fn mux_open_file_inactive(&mut self, raw_path: &str, cx: &mut Context<Self>) -> Vec<ServerMsg> {
+    fn multiplexer_open_file_inactive(
+        &mut self,
+        raw_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
         let expanded = crate::util::expand_tilde(raw_path.trim());
         let path = PathBuf::from(&expanded);
         let abs = if path.is_absolute() {
@@ -2419,7 +2452,7 @@ impl Editor {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| abs.to_string_lossy().to_string());
-        if let Some(host) = &self.mux_host
+        if let Some(host) = &self.multiplexer_host
             && is_excluded_buffer(
                 &base_name,
                 Some(&abs.to_string_lossy()),
@@ -2438,7 +2471,7 @@ impl Editor {
             .find(|d| d.path.as_deref() == Some(abs.as_path()))
             .map(|d| d.id)
         {
-            self.mux_host_on_buffer_added(existing_id);
+            self.multiplexer_host_on_buffer_added(existing_id);
             return Vec::new();
         }
         let bytes = if abs.exists() {
@@ -2469,14 +2502,14 @@ impl Editor {
         let new_id = doc.id;
         self.inactive.push(doc);
         self.reconcile_watches(cx);
-        self.mux_host_on_buffer_added(new_id);
+        self.multiplexer_host_on_buffer_added(new_id);
         cx.notify();
         Vec::new()
     }
 
     // ── Save any buffer by BufferId without stealing host focus ─────────────
 
-    fn mux_save_buffer_by_id(
+    fn multiplexer_save_buffer_by_id(
         &mut self,
         buf_id: BufferId,
         cx: &mut Context<Self>,
@@ -2490,7 +2523,7 @@ impl Editor {
                 }];
             };
             let allowed = self
-                .mux_host
+                .multiplexer_host
                 .as_ref()
                 .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
             if !allowed {
@@ -2537,8 +2570,8 @@ impl Editor {
             self.lsp_did_save(&uri);
         }
         self.rewatch_file(&path, cx);
-        if let Some(summary) = self.mux_summary_for_id(buf_id)
-            && let Some(host) = &self.mux_host
+        if let Some(summary) = self.multiplexer_summary_for_id(buf_id)
+            && let Some(host) = &self.multiplexer_host
         {
             host.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
         }
@@ -2548,7 +2581,7 @@ impl Editor {
 
     // ── Host-side LSP diagnostics / hover fallback ──────────────────────────
 
-    fn mux_handle_lsp_request(
+    fn multiplexer_handle_lsp_request(
         &self,
         buf_id: BufferId,
         point: usize,
@@ -2560,7 +2593,7 @@ impl Editor {
             };
         };
         let allowed = self
-            .mux_host
+            .multiplexer_host
             .as_ref()
             .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
         if !allowed {
@@ -2806,16 +2839,16 @@ fn diff_term_rows(prev: Option<&[WireTermRow]>, next: &[WireTermRow]) -> Vec<Wir
         .collect()
 }
 
-/// Shared formula-engine `Source` adapter for both `mux_host` and `mux_client`
+/// Shared formula-engine `Source` adapter for both `multiplexer_host` and `multiplexer_client`
 /// (replaces duplicated `HostGridSource` / `ClientGridSource` and properly
 /// implements `sheet_name()` and case-insensitive `other_sheet()`!).
-pub(super) struct MuxGridSource<'a> {
+pub(super) struct MultiplexerGridSource<'a> {
     pub wb: &'a sheets::grid::model::Workbook,
     pub sheet: usize,
     pub others: &'a HashMap<String, sheets::formula::engine::SheetValues>,
 }
 
-impl sheets::formula::engine::Source for MuxGridSource<'_> {
+impl sheets::formula::engine::Source for MultiplexerGridSource<'_> {
     fn text(&self, row: usize, col: usize) -> &str {
         self.wb.cell(self.sheet, row, col)
     }
@@ -2840,7 +2873,7 @@ impl sheets::formula::engine::Source for MuxGridSource<'_> {
     }
 }
 
-/// Shared wire style applicator used by both `mux_host` and `mux_client`.
+/// Shared wire style applicator used by both `multiplexer_host` and `multiplexer_client`.
 pub(super) fn apply_wire_cell_style(
     fmt: &mut sheets::grid::cellfmt::CellFmt,
     style: &WireCellStyle,
@@ -2983,7 +3016,7 @@ mod tests {
     use rustls::pki_types::ServerName;
 
     use super::*;
-    use crate::mux::transport::local_https::{LocalHttpsTransport, client_tls_config};
+    use crate::multiplexer::transport::local_https::{LocalHttpsTransport, client_tls_config};
 
     fn connect_ws(
         addr: std::net::SocketAddr,
@@ -2997,7 +3030,7 @@ mod tests {
         let tls = StreamOwned::new(conn, sock);
         let auth = format!("Bearer {token}");
         let mut ws = ::net::ws::client_with_config(
-            &format!("wss://localhost:{}/v1/mux", addr.port()),
+            &format!("wss://localhost:{}/v1/multiplexer", addr.port()),
             &[("Authorization", auth.as_str())],
             tls,
             None,
@@ -3028,7 +3061,7 @@ mod tests {
         let fp = transport.cert_fingerprint().unwrap();
 
         let (text_id, grid_id, hex_id) = editor.update(cx, |e, cx| {
-            // Open a secret buffer that MUST be excluded from mux.
+            // Open a secret buffer that MUST be excluded from multiplexer.
             e.switch_to_doc(make_document("*authinfo*".into(), None, "secret-pass"));
             // Open a text buffer, a grid buffer, a hex buffer, and finally focus another buffer.
             let text_doc = make_document("notes.txt".into(), None, "hello world");
@@ -3046,7 +3079,7 @@ mod tests {
             let mut gdoc = make_document("sheet.csv".into(), None, "");
             let mut gd = grid::GridDoc::new(wb, Some("csv".into()), 0, &e.grid_ui.opts);
             gd.had_formulas = true;
-            let src = MuxGridSource {
+            let src = MultiplexerGridSource {
                 wb: &gd.wb,
                 sheet: 0,
                 others: &gd.xlsx.other_sheets,
@@ -3066,7 +3099,7 @@ mod tests {
             // notes.txt, sheet.csv, and bin.dat are ALL inactive!
             e.switch_to_doc(make_document("host.rs".into(), None, "fn main() {}"));
 
-            e.start_mux_host(
+            e.start_multiplexer_host(
                 transport.clone(),
                 AuthPolicy::Token {
                     token: "t1".into(),
@@ -3260,7 +3293,7 @@ mod tests {
                     .bytes(),
                 &[0xCA, 0xAD, 0xBE, 0xEF]
             );
-            e.stop_mux_host("test done", cx);
+            e.stop_multiplexer_host("test done", cx);
         });
     }
 
@@ -3279,48 +3312,48 @@ mod tests {
             // and Scheme definitions are installed before the client connects.
             let (setup_cmds, setup_err) = e.script.eval_collecting(
                 r#"
-                (define *mux-test-amend* #f)
-                (define *mux-test-steps* 0)
-                (define *mux-test-picked* "")
+                (define *multiplexer-test-amend* #f)
+                (define *multiplexer-test-steps* 0)
+                (define *multiplexer-test-picked* "")
 
-                (define (mux-test-menu)
+                (define (multiplexer-test-menu)
                   (transient "Test Menu"
                     (list
                       (list "Switches"
                             (list "a"
-                                  (if *mux-test-amend* "[x] Amend" "[ ] Amend")
-                                  'mux-test-toggle-amend))
+                                  (if *multiplexer-test-amend* "[x] Amend" "[ ] Amend")
+                                  'multiplexer-test-toggle-amend))
                       (list "Actions"
-                            (list "shift-p" "Pick" 'mux-test-pick-helm)
-                            (list "x" "Run" 'mux-test-run)))))
+                            (list "shift-p" "Pick" 'multiplexer-test-pick-helm)
+                            (list "x" "Run" 'multiplexer-test-run)))))
 
-                (define (mux-test-toggle-amend)
-                  (set! *mux-test-amend* (not *mux-test-amend*))
-                  (mux-test-menu))
+                (define (multiplexer-test-toggle-amend)
+                  (set! *multiplexer-test-amend* (not *multiplexer-test-amend*))
+                  (multiplexer-test-menu))
 
-                (define (mux-test-pick-helm)
-                  (helm (list (list "Pick target" (list "alpha" "beta") 'mux-test-on-pick))))
+                (define (multiplexer-test-pick-helm)
+                  (helm (list (list "Pick target" (list "alpha" "beta") 'multiplexer-test-on-pick))))
 
-                (define (mux-test-on-pick choice)
-                  (set! *mux-test-picked* choice))
+                (define (multiplexer-test-on-pick choice)
+                  (set! *multiplexer-test-picked* choice))
 
-                (define (mux-test-run)
-                  (set! *mux-test-picked* "ran"))
+                (define (multiplexer-test-run)
+                  (set! *multiplexer-test-picked* "ran"))
 
-                (define (mux-test-sticky)
+                (define (multiplexer-test-sticky)
                   (transient-sticky "Debug"
                     (list
-                      (list "n" "Next" 'mux-test-step)
-                      (list "q" "Quit" 'mux-test-quit))))
+                      (list "n" "Next" 'multiplexer-test-step)
+                      (list "q" "Quit" 'multiplexer-test-quit))))
 
-                (define (mux-test-step)
-                  (set! *mux-test-steps* (+ *mux-test-steps* 1)))
+                (define (multiplexer-test-step)
+                  (set! *multiplexer-test-steps* (+ *multiplexer-test-steps* 1)))
 
-                (define (mux-test-quit)
+                (define (multiplexer-test-quit)
                   (transient-quit))
 
-                (define-key "mux-test-special" "?" 'mux-test-menu)
-                (define-key "mux-test-special" "d" 'mux-test-sticky)
+                (define-key "multiplexer-test-special" "?" 'multiplexer-test-menu)
+                (define-key "multiplexer-test-special" "d" 'multiplexer-test-sticky)
                 "#,
             );
             assert!(setup_err.is_none(), "setup eval error: {setup_err:?}");
@@ -3329,7 +3362,7 @@ mod tests {
             }
 
             let mut sdoc = make_document("*test-special*".into(), None, "special content");
-            sdoc.special = Some("mux-test-special".into());
+            sdoc.special = Some("multiplexer-test-special".into());
             sdoc.read_only = true;
             let special_id = sdoc.id;
             e.switch_to_doc(sdoc);
@@ -3353,7 +3386,7 @@ mod tests {
 
             // Use ReadWrite (non-Owner!) permissions to prove normal edit peers can use
             // host-offered transients & Helm choices while forged commands are rejected.
-            e.start_mux_host(
+            e.start_multiplexer_host(
                 transport.clone(),
                 AuthPolicy::Token {
                     token: "t-rw".into(),
@@ -3374,7 +3407,7 @@ mod tests {
                     .unwrap();
             let tls = StreamOwned::new(conn, sock);
             let mut ws = ::net::ws::client_with_config(
-                &format!("wss://localhost:{}/v1/mux", addr.port()),
+                &format!("wss://localhost:{}/v1/multiplexer", addr.port()),
                 &[("Authorization", "Bearer t-rw")],
                 tls,
                 None,
@@ -3464,7 +3497,7 @@ mod tests {
                 &ClientMsg::TransientInvoke {
                     transient_id: tid1,
                     buf_id: special_id,
-                    command: "mux-test-toggle-amend".into(),
+                    command: "multiplexer-test-toggle-amend".into(),
                     point: 0,
                 },
             );
@@ -3486,7 +3519,7 @@ mod tests {
                 &ClientMsg::TransientInvoke {
                     transient_id: tid2,
                     buf_id: special_id,
-                    command: "mux-test-pick-helm".into(),
+                    command: "multiplexer-test-pick-helm".into(),
                     point: 0,
                 },
             );
@@ -3544,7 +3577,7 @@ mod tests {
                     &ClientMsg::TransientInvoke {
                         transient_id: sticky_id,
                         buf_id: special_id,
-                        command: "mux-test-step".into(),
+                        command: "multiplexer-test-step".into(),
                         point: 0,
                     },
                 );
@@ -3559,7 +3592,7 @@ mod tests {
                 &ClientMsg::TransientInvoke {
                     transient_id: sticky_id,
                     buf_id: special_id,
-                    command: "mux-test-quit".into(),
+                    command: "multiplexer-test-quit".into(),
                     point: 0,
                 },
             );
@@ -3587,11 +3620,11 @@ mod tests {
                 Some("Host Local".to_string())
             );
             // Verify Scheme state mutated by remote Helm choice & sticky steps!
-            let picked = e.script.eval("*mux-test-picked*").unwrap().value;
+            let picked = e.script.eval("*multiplexer-test-picked*").unwrap().value;
             assert_eq!(picked.as_deref(), Some("\"beta\""));
-            let steps = e.script.eval("*mux-test-steps*").unwrap().value;
+            let steps = e.script.eval("*multiplexer-test-steps*").unwrap().value;
             assert_eq!(steps.as_deref(), Some("2"));
-            e.stop_mux_host("test done", cx);
+            e.stop_multiplexer_host("test done", cx);
         });
     }
 
@@ -3627,14 +3660,14 @@ mod tests {
             assert_eq!(tv.columns.len(), 1);
             assert_eq!(tv.columns[0].rows[0].command, "magit-commit-popup");
             assert_eq!(
-                e.mux_clients.active_remote_transient,
+                e.multiplexer_clients.active_remote_transient,
                 Some(("box".into(), 9, 4))
             );
 
             // 2. Remote TransientClose closes local transient and clears state.
             e.handle_remote_server_msg("box", ServerMsg::TransientClose { transient_id: 9 }, cx);
             assert!(e.transient_view().is_none());
-            assert!(e.mux_clients.active_remote_transient.is_none());
+            assert!(e.multiplexer_clients.active_remote_transient.is_none());
 
             // 3. Remote PromptRequest { Choice, candidates } opens Helm locally.
             e.handle_remote_server_msg(
@@ -3649,12 +3682,15 @@ mod tests {
                 cx,
             );
             assert_eq!(e.helm_match_count(), 2);
-            assert_eq!(e.mux_clients.active_remote_prompt, Some(("box".into(), 12)));
+            assert_eq!(
+                e.multiplexer_clients.active_remote_prompt,
+                Some(("box".into(), 12))
+            );
 
             // Aborting Helm clears remote prompt tracking cleanly.
             e.helm_abort(cx);
             assert_eq!(e.helm_match_count(), 0);
-            assert!(e.mux_clients.active_remote_prompt.is_none());
+            assert!(e.multiplexer_clients.active_remote_prompt.is_none());
         });
     }
 }

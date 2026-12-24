@@ -1,5 +1,5 @@
 //! Native HTTPS + WebSocket client for connecting to a Macros Buffer
-//! Multiplexer (`MuxServer`) over `*.ts.net` (WebPKI) or local HTTPS (pinned
+//! Multiplexer (`MultiplexerServer`) over `*.ts.net` (WebPKI) or local HTTPS (pinned
 //! SHA-256 certificate fingerprint).
 
 use std::io;
@@ -24,9 +24,9 @@ use super::protocol::{
 };
 use super::{BufferId, MAX_EDIT_BYTES, MAX_HTTP_BODY};
 
-/// Connection parameters for a remote Macros mux host.
+/// Connection parameters for a remote Macros multiplexer host.
 #[derive(Debug, Clone)]
-pub struct MuxClientConfig {
+pub struct MultiplexerClientConfig {
     /// Local short alias (used as `host:` prefix for remote buffers).
     pub alias: String,
     /// Base URL (`https://workstation.tail.ts.net` or `https://127.0.0.1:7433`).
@@ -35,13 +35,13 @@ pub struct MuxClientConfig {
     pub token: Option<String>,
     /// Optional pinned leaf certificate SHA-256 hex fingerprint (for local HTTPS).
     pub pinned_fingerprint: Option<String>,
-    /// Display name sent to the host (shown in `*mux*` connected clients).
+    /// Display name sent to the host (shown in `*multiplexer*` connected clients).
     pub client_name: String,
 }
 
-/// Events emitted by [`MuxClientHandle`] to the foreground editor or CLI.
+/// Events emitted by [`MultiplexerClientHandle`] to the foreground editor or CLI.
 #[derive(Debug, Clone)]
-pub enum MuxClientEvent {
+pub enum MultiplexerClientEvent {
     Connected {
         alias: String,
         session: SessionInfo,
@@ -74,19 +74,19 @@ const CLIENT_OUTBOUND_CAP: usize = 256;
 /// Periodic WebSocket Ping keepalive interval.
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 
-/// Handle to a running background [`MuxClient`] connection with auto-reconnect.
+/// Handle to a running background [`MultiplexerClient`] connection with auto-reconnect.
 #[derive(Clone)]
-pub struct MuxClientHandle {
-    cfg: MuxClientConfig,
+pub struct MultiplexerClientHandle {
+    cfg: MultiplexerClientConfig,
     tx: SyncSender<OutboundItem>,
     shutdown: Arc<AtomicBool>,
 }
 
-impl MuxClientHandle {
+impl MultiplexerClientHandle {
     /// Spawn the background client thread and deliver events to `on_event`.
-    pub fn spawn<F>(cfg: MuxClientConfig, on_event: F) -> Self
+    pub fn spawn<F>(cfg: MultiplexerClientConfig, on_event: F) -> Self
     where
-        F: Fn(MuxClientEvent) + Send + 'static,
+        F: Fn(MultiplexerClientEvent) + Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel::<OutboundItem>(CLIENT_OUTBOUND_CAP);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -94,7 +94,7 @@ impl MuxClientHandle {
         let shutdown_bg = shutdown.clone();
 
         let _ = thread::Builder::new()
-            .name(format!("mux-client-{}", cfg.alias))
+            .name(format!("multiplexer-client-{}", cfg.alias))
             .spawn(move || {
                 run_client_loop(cfg_bg, rx, shutdown_bg, on_event);
             });
@@ -102,7 +102,7 @@ impl MuxClientHandle {
         Self { cfg, tx, shutdown }
     }
 
-    pub fn config(&self) -> &MuxClientConfig {
+    pub fn config(&self) -> &MultiplexerClientConfig {
         &self.cfg
     }
 
@@ -162,7 +162,7 @@ fn http_request_tls(
 ) -> Result<HttpResp, String> {
     let ep = parse_endpoint(url)?;
     if ep.is_plain {
-        return Err("refusing cleartext HTTP for mux request; use https://".into());
+        return Err("refusing cleartext HTTP for multiplexer request; use https://".into());
     }
     let mut headers: Vec<(&str, String)> = Vec::new();
     if let Some(tok) = token.filter(|t| !t.is_empty()) {
@@ -320,13 +320,13 @@ pub fn fetch_blob(
     Ok(resp.body)
 }
 
-/// Establish a WebSocket connection over TLS to `/v1/mux`.
+/// Establish a WebSocket connection over TLS to `/v1/multiplexer`.
 fn connect_ws(
-    cfg: &MuxClientConfig,
+    cfg: &MultiplexerClientConfig,
 ) -> Result<WebSocket<StreamOwned<ClientConnection, TcpStream>>, String> {
     let ep = parse_endpoint(&cfg.url)?;
     if ep.is_plain {
-        return Err("refusing cleartext WebSocket for mux; use https://".into());
+        return Err("refusing cleartext WebSocket for multiplexer; use https://".into());
     }
     if cfg.client_name.contains(['\r', '\n']) {
         return Err("invalid client_name: contains CR/LF".into());
@@ -337,7 +337,7 @@ fn connect_ws(
         Duration::from_secs(10),
     )?;
     let host_header = ep.host_header();
-    let uri = format!("wss://{host_header}{}/v1/mux", ep.base_path);
+    let uri = format!("wss://{host_header}{}/v1/multiplexer", ep.base_path);
     let mut headers: Vec<(&str, String)> = vec![("X-Macros-Client-Name", cfg.client_name.clone())];
 
     if let Some(tok) = cfg.token.as_deref().filter(|t| !t.is_empty()) {
@@ -463,12 +463,12 @@ fn drain_stale_outbound(rx: &Receiver<OutboundItem>, shutdown: &AtomicBool) -> b
 
 /// Persistent client worker loop with exponential backoff reconnect.
 fn run_client_loop<F>(
-    cfg: MuxClientConfig,
+    cfg: MultiplexerClientConfig,
     rx: Receiver<OutboundItem>,
     shutdown: Arc<AtomicBool>,
     on_event: F,
 ) where
-    F: Fn(MuxClientEvent) + Send + 'static,
+    F: Fn(MultiplexerClientEvent) + Send + 'static,
 {
     let mut attempt: u32 = 0;
 
@@ -477,14 +477,14 @@ fn run_client_loop<F>(
             Ok(ws) => ws,
             Err(err) => {
                 if is_fatal_connect_error(&err) {
-                    on_event(MuxClientEvent::Disconnected {
+                    on_event(MultiplexerClientEvent::Disconnected {
                         alias: cfg.alias.clone(),
                         reason: err,
                     });
                     break;
                 }
                 attempt = attempt.saturating_add(1);
-                on_event(MuxClientEvent::Reconnecting {
+                on_event(MultiplexerClientEvent::Reconnecting {
                     alias: cfg.alias.clone(),
                     attempt,
                     reason: err,
@@ -501,21 +501,21 @@ fn run_client_loop<F>(
             Err(err) => {
                 let _ = ws.close();
                 if shutdown.load(Ordering::SeqCst) {
-                    on_event(MuxClientEvent::Disconnected {
+                    on_event(MultiplexerClientEvent::Disconnected {
                         alias: cfg.alias.clone(),
                         reason: "closed".into(),
                     });
                     break;
                 }
                 if is_fatal_connect_error(&err) {
-                    on_event(MuxClientEvent::Disconnected {
+                    on_event(MultiplexerClientEvent::Disconnected {
                         alias: cfg.alias.clone(),
                         reason: err,
                     });
                     break;
                 }
                 attempt = attempt.saturating_add(1);
-                on_event(MuxClientEvent::Reconnecting {
+                on_event(MultiplexerClientEvent::Reconnecting {
                     alias: cfg.alias.clone(),
                     attempt,
                     reason: err,
@@ -556,7 +556,7 @@ fn run_client_loop<F>(
         // announce Connected (which triggers fresh Subscribe requests).
         if drain_stale_outbound(&rx, &shutdown) {
             let _ = ws.close();
-            on_event(MuxClientEvent::Disconnected {
+            on_event(MultiplexerClientEvent::Disconnected {
                 alias: cfg.alias.clone(),
                 reason: "closed".into(),
             });
@@ -564,11 +564,11 @@ fn run_client_loop<F>(
         }
 
         attempt = 0;
-        on_event(MuxClientEvent::ServerMsg {
+        on_event(MultiplexerClientEvent::ServerMsg {
             alias: cfg.alias.clone(),
             msg: welcome,
         });
-        on_event(MuxClientEvent::Connected {
+        on_event(MultiplexerClientEvent::Connected {
             alias: cfg.alias.clone(),
             session,
         });
@@ -582,7 +582,7 @@ fn run_client_loop<F>(
         let _ = drain_stale_outbound(&rx, &shutdown);
 
         if shutdown.load(Ordering::SeqCst) {
-            on_event(MuxClientEvent::Disconnected {
+            on_event(MultiplexerClientEvent::Disconnected {
                 alias: cfg.alias.clone(),
                 reason: "closed".into(),
             });
@@ -590,13 +590,13 @@ fn run_client_loop<F>(
         }
 
         attempt = attempt.saturating_add(1);
-        on_event(MuxClientEvent::Reconnecting {
+        on_event(MultiplexerClientEvent::Reconnecting {
             alias: cfg.alias.clone(),
             attempt,
             reason: disconnect_reason,
         });
         if sleep_with_shutdown(&shutdown, backoff_delay(attempt)) {
-            on_event(MuxClientEvent::Disconnected {
+            on_event(MultiplexerClientEvent::Disconnected {
                 alias: cfg.alias.clone(),
                 reason: "closed".into(),
             });
@@ -613,7 +613,7 @@ fn pump_ws<F>(
     on_event: &F,
 ) -> String
 where
-    F: Fn(MuxClientEvent),
+    F: Fn(MultiplexerClientEvent),
 {
     let mut last_ping = Instant::now();
     loop {
@@ -671,7 +671,7 @@ where
             }
             Ok(frame) => match decode_ws_server_msg(frame) {
                 Ok(Some(msg)) => {
-                    on_event(MuxClientEvent::ServerMsg {
+                    on_event(MultiplexerClientEvent::ServerMsg {
                         alias: alias.to_string(),
                         msg,
                     });

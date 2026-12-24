@@ -205,7 +205,7 @@ pub fn load() -> GuiSettings {
 
 pub fn save_to(config_dir: &Path, settings: &GuiSettings) -> Result<(), String> {
     let path = settings_path(config_dir);
-    crate::mux::write_json_atomic(&path, settings)
+    crate::multiplexer::write_json_atomic(&path, settings)
 }
 
 pub fn save(settings: &GuiSettings) -> Result<(), String> {

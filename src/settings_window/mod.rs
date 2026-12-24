@@ -3,7 +3,7 @@
 //!
 //! Opens as a standalone singleton window styled from the active [`Theme`].
 //! Every change persists immediately to `<config_dir>/settings.json` (or
-//! `<state_dir>/mux/config.json` for Mux settings) and broadcasts live across
+//! `<state_dir>/multiplexer/config.json` for Multiplexer settings) and broadcasts live across
 //! all open [`Workspace`] windows.
 
 use std::collections::HashMap;
@@ -17,11 +17,11 @@ use gpui::{
 
 use crate::editor::Editor;
 use crate::gui_settings::{EditingMode, GuiSettings, GuiSettingsState, SavedLspConfig};
-use crate::mux::config::{
-    AuthPolicyKind, SavedMuxConfig, TransportMode, load_config as load_mux_config,
-    save_config as save_mux_config,
+use crate::multiplexer::config::{
+    AuthPolicyKind, SavedMultiplexerConfig, TransportMode, load_config as load_multiplexer_config,
+    save_config as save_multiplexer_config,
 };
-use crate::mux::mux_state_dir;
+use crate::multiplexer::multiplexer_state_dir;
 use crate::plugins::{PluginRegistry, PluginSource, PluginStatus, SavedPlugin};
 use crate::script::EditorCommand;
 use crate::settings::{OptionValue, Settings};
@@ -30,7 +30,7 @@ use crate::workspace::workspace_windows;
 
 mod controls;
 mod languages_tab;
-mod mux_tab;
+mod multiplexer_tab;
 mod plugins_tab;
 mod secrets_tab;
 mod tabs;
@@ -70,13 +70,13 @@ fn live_editors(cx: &App) -> Vec<Entity<Editor>> {
         .unwrap_or_default()
 }
 
-/// The [`Editor`] that currently owns an active mux host (if any), else the
+/// The [`Editor`] that currently owns an active multiplexer host (if any), else the
 /// first live [`Editor`].
-fn primary_mux_editor(cx: &App) -> Option<Entity<Editor>> {
+fn primary_multiplexer_editor(cx: &App) -> Option<Entity<Editor>> {
     let editors = live_editors(cx);
     editors
         .iter()
-        .find(|ed| ed.read(cx).mux_has_active_host())
+        .find(|ed| ed.read(cx).multiplexer_has_active_host())
         .cloned()
         .or_else(|| editors.into_iter().next())
 }
@@ -404,23 +404,23 @@ pub(crate) fn open_init_scm_in_workspace(cx: &mut App) {
     .detach();
 }
 
-/// Dispatch an [`EditorCommand`] on the primary Mux editor.
-pub(crate) fn dispatch_mux_command(cmd: EditorCommand, cx: &mut App) {
-    if let Some(ed) = primary_mux_editor(cx) {
+/// Dispatch an [`EditorCommand`] on the primary Multiplexer editor.
+pub(crate) fn dispatch_multiplexer_command(cmd: EditorCommand, cx: &mut App) {
+    if let Some(ed) = primary_multiplexer_editor(cx) {
         ed.update(cx, |ed, cx| ed.run_editor_command(cmd, cx));
     } else {
         // No workspace window open: still allow config-only mutations directly.
-        if let EditorCommand::MuxSetConfigField { key, value } = cmd {
-            let state_dir = mux_state_dir();
-            let mut cfg = load_mux_config(&state_dir);
-            apply_mux_field(&mut cfg, &key, &value);
-            let _ = save_mux_config(&state_dir, &cfg);
+        if let EditorCommand::MultiplexerSetConfigField { key, value } = cmd {
+            let state_dir = multiplexer_state_dir();
+            let mut cfg = load_multiplexer_config(&state_dir);
+            apply_multiplexer_field(&mut cfg, &key, &value);
+            let _ = save_multiplexer_config(&state_dir, &cfg);
         }
     }
     cx.refresh_windows();
 }
 
-fn apply_mux_field(cfg: &mut SavedMuxConfig, key: &str, value: &str) {
+fn apply_multiplexer_field(cfg: &mut SavedMultiplexerConfig, key: &str, value: &str) {
     match key {
         "transport" => cfg.transport = TransportMode::parse(value),
         "device-name" => cfg.hostname = value.to_string(),
@@ -440,7 +440,9 @@ fn apply_mux_field(cfg: &mut SavedMuxConfig, key: &str, value: &str) {
         }
         "control-url" => cfg.control_url = value.to_string(),
         "ephemeral" => cfg.ephemeral = value == "true" || value == "1",
-        "resize-policy" => cfg.resize_policy = crate::mux::TerminalResizePolicy::parse(value),
+        "resize-policy" => {
+            cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(value)
+        }
         "exclude-patterns" => {
             cfg.exclude_patterns = value
                 .split(',')
@@ -453,23 +455,25 @@ fn apply_mux_field(cfg: &mut SavedMuxConfig, key: &str, value: &str) {
     }
 }
 
-/// Open the `*mux*` dashboard buffer in the primary Workspace window and bring
+/// Open the `*multiplexer*` dashboard buffer in the primary Workspace window and bring
 /// it to the front.
-pub(crate) fn open_mux_dashboard_in_workspace(cx: &mut App) {
+pub(crate) fn open_multiplexer_dashboard_in_workspace(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.update(|cx| {
             let windows = workspace_windows(cx);
             let target = windows
                 .iter()
                 .find(|w| {
-                    w.read_with(cx, |ws, cx| ws.editor().read(cx).mux_has_active_host())
-                        .unwrap_or(false)
+                    w.read_with(cx, |ws, cx| {
+                        ws.editor().read(cx).multiplexer_has_active_host()
+                    })
+                    .unwrap_or(false)
                 })
                 .copied()
                 .or_else(|| windows.into_iter().next());
             if let Some(win) = target {
                 let _ = win.update(cx, |ws, window, cx| {
-                    ws.eval("(mux)", cx);
+                    ws.eval("(multiplexer)", cx);
                     window.activate();
                 });
             }
@@ -684,7 +688,7 @@ pub(crate) enum SettingsTab {
     Languages,
     Plugins,
     Secrets,
-    Mux,
+    Multiplexer,
 }
 
 impl SettingsTab {
@@ -695,7 +699,7 @@ impl SettingsTab {
         SettingsTab::Languages,
         SettingsTab::Plugins,
         SettingsTab::Secrets,
-        SettingsTab::Mux,
+        SettingsTab::Multiplexer,
     ];
 
     fn label(self) -> &'static str {
@@ -706,7 +710,7 @@ impl SettingsTab {
             SettingsTab::Languages => "Languages & LSP",
             SettingsTab::Plugins => "Plugins",
             SettingsTab::Secrets => "Secrets",
-            SettingsTab::Mux => "Server",
+            SettingsTab::Multiplexer => "Server",
         }
     }
 
@@ -724,7 +728,9 @@ impl SettingsTab {
             SettingsTab::Secrets => {
                 "Encrypted authinfo.gpg credentials store for plugins and packages"
             }
-            SettingsTab::Mux => "Remote buffer sharing, Tailscale/HTTPS hosting, and saved hosts",
+            SettingsTab::Multiplexer => {
+                "Remote buffer sharing, Tailscale/HTTPS hosting, and saved hosts"
+            }
         }
     }
 }
@@ -739,9 +745,9 @@ pub(super) enum DropdownId {
     FontFamily,
     CursorStyle,
     CompletionStyle,
-    MuxTransport,
-    MuxAuthPolicy,
-    MuxResizePolicy,
+    MultiplexerTransport,
+    MultiplexerAuthPolicy,
+    MultiplexerResizePolicy,
     PluginOption(String),
     PluginSecret(String),
 }
@@ -756,9 +762,9 @@ impl DropdownId {
             Self::FontFamily => "font-family".into(),
             Self::CursorStyle => "cursor-style".into(),
             Self::CompletionStyle => "completion-style".into(),
-            Self::MuxTransport => "mux-transport".into(),
-            Self::MuxAuthPolicy => "mux-auth-policy".into(),
-            Self::MuxResizePolicy => "mux-resize-policy".into(),
+            Self::MultiplexerTransport => "multiplexer-transport".into(),
+            Self::MultiplexerAuthPolicy => "multiplexer-auth-policy".into(),
+            Self::MultiplexerResizePolicy => "multiplexer-resize-policy".into(),
             Self::PluginOption(k) => format!("plugin-opt-{k}"),
             Self::PluginSecret(k) => format!("plugin-secret-{k}"),
         }
@@ -782,13 +788,13 @@ pub(super) enum FieldId {
     SecretPassword,
     SecretsNewPassphrase,
     SecretsConfirmPassphrase,
-    MuxHostname,
-    MuxLocalPort,
-    MuxAllowlist,
-    MuxControlUrl,
-    MuxExcludePatterns,
-    MuxAttachTarget,
-    MuxAttachAlias,
+    MultiplexerHostname,
+    MultiplexerLocalPort,
+    MultiplexerAllowlist,
+    MultiplexerControlUrl,
+    MultiplexerExcludePatterns,
+    MultiplexerAttachTarget,
+    MultiplexerAttachAlias,
 }
 
 impl FieldId {
@@ -808,13 +814,13 @@ impl FieldId {
             Self::SecretPassword => "secret-password".into(),
             Self::SecretsNewPassphrase => "secrets-new-passphrase".into(),
             Self::SecretsConfirmPassphrase => "secrets-confirm-passphrase".into(),
-            Self::MuxHostname => "mux-hostname".into(),
-            Self::MuxLocalPort => "mux-local-port".into(),
-            Self::MuxAllowlist => "mux-allowlist".into(),
-            Self::MuxControlUrl => "mux-control-url".into(),
-            Self::MuxExcludePatterns => "mux-exclude-patterns".into(),
-            Self::MuxAttachTarget => "mux-attach-target".into(),
-            Self::MuxAttachAlias => "mux-attach-alias".into(),
+            Self::MultiplexerHostname => "multiplexer-hostname".into(),
+            Self::MultiplexerLocalPort => "multiplexer-local-port".into(),
+            Self::MultiplexerAllowlist => "multiplexer-allowlist".into(),
+            Self::MultiplexerControlUrl => "multiplexer-control-url".into(),
+            Self::MultiplexerExcludePatterns => "multiplexer-exclude-patterns".into(),
+            Self::MultiplexerAttachTarget => "multiplexer-attach-target".into(),
+            Self::MultiplexerAttachAlias => "multiplexer-attach-alias".into(),
         }
     }
 }
@@ -983,8 +989,8 @@ impl SettingsWindow {
         this
     }
 
-    /// Refresh Mux text field buffers from persisted/effective config and
-    /// subscribe to open Workspace editors so live mux & theme changes reflect
+    /// Refresh Multiplexer text field buffers from persisted/effective config and
+    /// subscribe to open Workspace editors so live multiplexer & theme changes reflect
     /// immediately in this window.
     fn sync_from_disk_and_editors(&mut self, cx: &mut Context<Self>) {
         self._editor_subs.clear();
@@ -992,11 +998,11 @@ impl SettingsWindow {
             let sub = cx.observe(&editor, |_, _, cx| cx.notify());
             self._editor_subs.push(sub);
         }
-        self.load_mux_field_buffers(cx);
+        self.load_multiplexer_field_buffers(cx);
     }
 
-    pub(super) fn load_mux_field_buffers(&mut self, cx: &Context<Self>) {
-        let cfg = self.current_mux_config(cx);
+    pub(super) fn load_multiplexer_field_buffers(&mut self, cx: &Context<Self>) {
+        let cfg = self.current_multiplexer_config(cx);
         let set_if_idle = |fields: &mut HashMap<FieldId, TextFieldState>,
                            active: &Option<FieldId>,
                            id: FieldId,
@@ -1008,35 +1014,39 @@ impl SettingsWindow {
         set_if_idle(
             &mut self.fields,
             &self.active_field,
-            FieldId::MuxHostname,
+            FieldId::MultiplexerHostname,
             cfg.hostname,
         );
         set_if_idle(
             &mut self.fields,
             &self.active_field,
-            FieldId::MuxLocalPort,
+            FieldId::MultiplexerLocalPort,
             cfg.local_https_port.to_string(),
         );
         set_if_idle(
             &mut self.fields,
             &self.active_field,
-            FieldId::MuxAllowlist,
+            FieldId::MultiplexerAllowlist,
             cfg.allowlist.join(", "),
         );
         set_if_idle(
             &mut self.fields,
             &self.active_field,
-            FieldId::MuxControlUrl,
+            FieldId::MultiplexerControlUrl,
             cfg.control_url,
         );
         set_if_idle(
             &mut self.fields,
             &self.active_field,
-            FieldId::MuxExcludePatterns,
+            FieldId::MultiplexerExcludePatterns,
             cfg.exclude_patterns.join(", "),
         );
-        self.fields.entry(FieldId::MuxAttachTarget).or_default();
-        self.fields.entry(FieldId::MuxAttachAlias).or_default();
+        self.fields
+            .entry(FieldId::MultiplexerAttachTarget)
+            .or_default();
+        self.fields
+            .entry(FieldId::MultiplexerAttachAlias)
+            .or_default();
         self.fields.entry(FieldId::FontFilter).or_default();
         self.fields.entry(FieldId::LspFilter).or_default();
         self.fields.entry(FieldId::PluginUrl).or_default();
@@ -1061,20 +1071,23 @@ impl SettingsWindow {
             .unwrap_or_else(|| "macros-dark".to_string())
     }
 
-    pub(super) fn current_mux_config(&self, cx: &Context<Self>) -> SavedMuxConfig {
-        if let Some(ed) = primary_mux_editor(cx) {
-            return ed.read(cx).effective_mux_config_app(cx);
+    pub(super) fn current_multiplexer_config(&self, cx: &Context<Self>) -> SavedMultiplexerConfig {
+        if let Some(ed) = primary_multiplexer_editor(cx) {
+            return ed.read(cx).effective_multiplexer_config_app(cx);
         }
-        load_mux_config(&mux_state_dir())
+        load_multiplexer_config(&multiplexer_state_dir())
     }
 
-    pub(super) fn current_mux_snapshot(&self, cx: &Context<Self>) -> crate::script::MuxUiSnapshot {
-        if let Some(ed) = primary_mux_editor(cx) {
-            return ed.read(cx).mux_ui_snapshot_app(cx);
+    pub(super) fn current_multiplexer_snapshot(
+        &self,
+        cx: &Context<Self>,
+    ) -> crate::script::MultiplexerUiSnapshot {
+        if let Some(ed) = primary_multiplexer_editor(cx) {
+            return ed.read(cx).multiplexer_ui_snapshot_app(cx);
         }
-        let cfg = load_mux_config(&mux_state_dir());
-        let saved = crate::mux::config::load_hosts(&mux_state_dir());
-        let mut snap = crate::script::MuxUiSnapshot::default();
+        let cfg = load_multiplexer_config(&multiplexer_state_dir());
+        let saved = crate::multiplexer::config::load_hosts(&multiplexer_state_dir());
+        let mut snap = crate::script::MultiplexerUiSnapshot::default();
         snap.config.transport = match cfg.transport {
             TransportMode::Tailnet => "tailscale".into(),
             TransportMode::LocalHttps => "local-https".into(),
@@ -1091,7 +1104,7 @@ impl SettingsWindow {
         snap.config.ephemeral = cfg.ephemeral;
         snap.saved_hosts = saved
             .into_iter()
-            .map(|h| crate::script::MuxSavedHostSnap {
+            .map(|h| crate::script::MultiplexerSavedHostSnap {
                 alias: h.alias,
                 url: h.url,
                 fingerprint: h.cert_fingerprint.unwrap_or_default(),
@@ -1175,21 +1188,21 @@ impl SettingsWindow {
             FieldId::PluginOption(key) => {
                 apply_option_all_windows(&key, OptionValue::Str(value), cx);
             }
-            FieldId::MuxHostname => {
-                dispatch_mux_command(
-                    EditorCommand::MuxSetConfigField {
+            FieldId::MultiplexerHostname => {
+                dispatch_multiplexer_command(
+                    EditorCommand::MultiplexerSetConfigField {
                         key: "device-name".into(),
                         value,
                     },
                     cx,
                 );
             }
-            FieldId::MuxLocalPort => {
+            FieldId::MultiplexerLocalPort => {
                 if let Ok(port) = value.parse::<u16>()
                     && port > 0
                 {
-                    dispatch_mux_command(
-                        EditorCommand::MuxSetConfigField {
+                    dispatch_multiplexer_command(
+                        EditorCommand::MultiplexerSetConfigField {
                             key: "local-port".into(),
                             value: port.to_string(),
                         },
@@ -1200,51 +1213,53 @@ impl SettingsWindow {
                     self.status_note = Some(StatusNote::Info(
                         "Port must be a number between 1 and 65535".into(),
                     ));
-                    let cur = self.current_mux_config(cx).local_https_port;
-                    self.fields
-                        .insert(FieldId::MuxLocalPort, TextFieldState::new(cur.to_string()));
+                    let cur = self.current_multiplexer_config(cx).local_https_port;
+                    self.fields.insert(
+                        FieldId::MultiplexerLocalPort,
+                        TextFieldState::new(cur.to_string()),
+                    );
                 }
             }
-            FieldId::MuxAllowlist => {
-                dispatch_mux_command(
-                    EditorCommand::MuxSetConfigField {
+            FieldId::MultiplexerAllowlist => {
+                dispatch_multiplexer_command(
+                    EditorCommand::MultiplexerSetConfigField {
                         key: "allowlist".into(),
                         value,
                     },
                     cx,
                 );
             }
-            FieldId::MuxControlUrl => {
+            FieldId::MultiplexerControlUrl => {
                 let url = if value.is_empty() {
                     "https://controlplane.tailscale.com".to_string()
                 } else {
                     value
                 };
-                dispatch_mux_command(
-                    EditorCommand::MuxSetConfigField {
+                dispatch_multiplexer_command(
+                    EditorCommand::MultiplexerSetConfigField {
                         key: "control-url".into(),
                         value: url,
                     },
                     cx,
                 );
             }
-            FieldId::MuxExcludePatterns => {
-                dispatch_mux_command(
-                    EditorCommand::MuxSetConfigField {
+            FieldId::MultiplexerExcludePatterns => {
+                dispatch_multiplexer_command(
+                    EditorCommand::MultiplexerSetConfigField {
                         key: "exclude-patterns".into(),
                         value,
                     },
                     cx,
                 );
             }
-            FieldId::MuxAttachTarget | FieldId::MuxAttachAlias => {}
+            FieldId::MultiplexerAttachTarget | FieldId::MultiplexerAttachAlias => {}
         }
     }
 
-    pub(super) fn submit_mux_attach(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn submit_multiplexer_attach(&mut self, cx: &mut Context<Self>) {
         let target = self
             .fields
-            .get(&FieldId::MuxAttachTarget)
+            .get(&FieldId::MultiplexerAttachTarget)
             .map(|f| f.text.trim().to_string())
             .unwrap_or_default();
         if target.is_empty() {
@@ -1256,14 +1271,14 @@ impl SettingsWindow {
         }
         let alias_raw = self
             .fields
-            .get(&FieldId::MuxAttachAlias)
+            .get(&FieldId::MultiplexerAttachAlias)
             .map(|f| f.text.trim().to_string())
             .unwrap_or_default();
         let alias_opt = (!alias_raw.is_empty()).then_some(alias_raw);
 
         if target.starts_with("macros+pair://") {
-            dispatch_mux_command(
-                EditorCommand::MuxPair {
+            dispatch_multiplexer_command(
+                EditorCommand::MultiplexerPair {
                     pair_uri: target,
                     alias: alias_opt,
                 },
@@ -1271,11 +1286,11 @@ impl SettingsWindow {
             );
             self.status_note = Some(StatusNote::Info("Pairing with remote host…".into()));
         } else {
-            let alias =
-                alias_opt.unwrap_or_else(|| crate::mux::client::default_alias_for_url(&target));
+            let alias = alias_opt
+                .unwrap_or_else(|| crate::multiplexer::client::default_alias_for_url(&target));
             let note_alias = alias.clone();
-            dispatch_mux_command(
-                EditorCommand::MuxConnect {
+            dispatch_multiplexer_command(
+                EditorCommand::MultiplexerConnect {
                     alias,
                     url: target,
                     token: None,
@@ -1287,9 +1302,9 @@ impl SettingsWindow {
             self.status_note = Some(StatusNote::ConnectingHost(note_alias));
         }
         self.fields
-            .insert(FieldId::MuxAttachTarget, TextFieldState::default());
+            .insert(FieldId::MultiplexerAttachTarget, TextFieldState::default());
         self.fields
-            .insert(FieldId::MuxAttachAlias, TextFieldState::default());
+            .insert(FieldId::MultiplexerAttachAlias, TextFieldState::default());
         self.active_field = None;
         cx.notify();
     }
@@ -1393,8 +1408,10 @@ impl SettingsWindow {
                 cx.stop_propagation();
             }
             "enter" => {
-                if field_id == FieldId::MuxAttachTarget || field_id == FieldId::MuxAttachAlias {
-                    self.submit_mux_attach(cx);
+                if field_id == FieldId::MultiplexerAttachTarget
+                    || field_id == FieldId::MultiplexerAttachAlias
+                {
+                    self.submit_multiplexer_attach(cx);
                 } else if field_id == FieldId::PluginUrl || field_id == FieldId::PluginRef {
                     self.stage_git_plugin_from_fields(cx);
                 } else if field_id == FieldId::SecretsPassphrase {
@@ -1589,8 +1606,8 @@ impl Render for SettingsWindow {
                     }
                     this.active_tab = tab;
                     this.status_note = None;
-                    if tab == SettingsTab::Mux {
-                        this.load_mux_field_buffers(cx);
+                    if tab == SettingsTab::Multiplexer {
+                        this.load_multiplexer_field_buffers(cx);
                     } else if tab == SettingsTab::Languages {
                         this.trigger_lsp_path_scan(cx);
                     } else if tab == SettingsTab::Secrets {
@@ -1686,14 +1703,14 @@ impl Render for SettingsWindow {
         if let Some(note) = &self.status_note {
             let clear = match note {
                 StatusNote::ConnectingHost(alias) => {
-                    let snap = self.current_mux_snapshot(cx);
+                    let snap = self.current_multiplexer_snapshot(cx);
                     match snap.connected_hosts.iter().find(|h| &h.alias == alias) {
                         None => true,
                         Some(h) => h.connected || !h.last_error.is_empty(),
                     }
                 }
                 StatusNote::StartingServer => {
-                    let snap = self.current_mux_snapshot(cx);
+                    let snap = self.current_multiplexer_snapshot(cx);
                     !snap.host_active || snap.host_state != "connecting"
                 }
                 StatusNote::Info(_) => false,
@@ -1711,7 +1728,7 @@ impl Render for SettingsWindow {
             SettingsTab::Languages => self.render_languages_tab(&p, cx),
             SettingsTab::Plugins => self.render_plugins_tab(&p, cx),
             SettingsTab::Secrets => self.render_secrets_tab(&p, cx),
-            SettingsTab::Mux => self.render_mux_tab(&p, cx),
+            SettingsTab::Multiplexer => self.render_multiplexer_tab(&p, cx),
         };
 
         let header = div()
@@ -1842,8 +1859,8 @@ impl Render for SettingsWindow {
 /// App-level read helpers on [`Editor`] used by [`SettingsWindow`] when reading
 /// through `WindowHandle::read_with`.
 impl Editor {
-    pub(crate) fn effective_mux_config_app(&self, cx: &App) -> SavedMuxConfig {
-        let mut cfg = load_mux_config(&mux_state_dir());
+    pub(crate) fn effective_multiplexer_config_app(&self, cx: &App) -> SavedMultiplexerConfig {
+        let mut cfg = load_multiplexer_config(&multiplexer_state_dir());
         let settings = cx.global::<Settings>();
         let defaults = Settings::default();
         let has_override = |key: &str| {
@@ -1851,51 +1868,56 @@ impl Editor {
                 .is_some_and(|s| s.is_option_overridden(key))
         };
 
-        if has_override("mux-transport") || settings.mux_transport() != defaults.mux_transport() {
-            cfg.transport = TransportMode::parse(settings.mux_transport());
-        }
-        if (has_override("mux-hostname") || !settings.mux_hostname().trim().is_empty())
-            && !settings.mux_hostname().trim().is_empty()
+        if has_override("multiplexer-transport")
+            || settings.multiplexer_transport() != defaults.multiplexer_transport()
         {
-            cfg.hostname = settings.mux_hostname().trim().to_string();
+            cfg.transport = TransportMode::parse(settings.multiplexer_transport());
         }
-        if let Some(cli_name) = crate::launch::mux_name_override() {
+        if (has_override("multiplexer-hostname")
+            || !settings.multiplexer_hostname().trim().is_empty())
+            && !settings.multiplexer_hostname().trim().is_empty()
+        {
+            cfg.hostname = settings.multiplexer_hostname().trim().to_string();
+        }
+        if let Some(cli_name) = crate::launch::multiplexer_name_override() {
             cfg.hostname = cli_name;
         }
-        if has_override("mux-auth-policy")
-            || settings.mux_auth_policy() != defaults.mux_auth_policy()
+        if has_override("multiplexer-auth-policy")
+            || settings.multiplexer_auth_policy() != defaults.multiplexer_auth_policy()
         {
-            cfg.auth_policy = AuthPolicyKind::parse(settings.mux_auth_policy());
+            cfg.auth_policy = AuthPolicyKind::parse(settings.multiplexer_auth_policy());
         }
-        if (has_override("mux-local-https-port")
-            || settings.mux_local_https_port() != defaults.mux_local_https_port())
-            && settings.mux_local_https_port() > 0
+        if (has_override("multiplexer-local-https-port")
+            || settings.multiplexer_local_https_port() != defaults.multiplexer_local_https_port())
+            && settings.multiplexer_local_https_port() > 0
         {
-            cfg.local_https_port = settings.mux_local_https_port() as u16;
+            cfg.local_https_port = settings.multiplexer_local_https_port() as u16;
         }
-        if (has_override("mux-control-url")
-            || settings.mux_control_url() != defaults.mux_control_url())
-            && !settings.mux_control_url().trim().is_empty()
+        if (has_override("multiplexer-control-url")
+            || settings.multiplexer_control_url() != defaults.multiplexer_control_url())
+            && !settings.multiplexer_control_url().trim().is_empty()
         {
-            cfg.control_url = settings.mux_control_url().trim().to_string();
+            cfg.control_url = settings.multiplexer_control_url().trim().to_string();
         }
-        if has_override("mux-ephemeral") {
-            cfg.ephemeral = settings.mux_ephemeral();
+        if has_override("multiplexer-ephemeral") {
+            cfg.ephemeral = settings.multiplexer_ephemeral();
         }
-        if settings.mux_ephemeral() || crate::launch::mux_ephemeral_override() {
+        if settings.multiplexer_ephemeral() || crate::launch::multiplexer_ephemeral_override() {
             cfg.ephemeral = true;
         }
-        if has_override("mux-terminal-resize-policy")
-            || settings.mux_terminal_resize_policy() != defaults.mux_terminal_resize_policy()
+        if has_override("multiplexer-terminal-resize-policy")
+            || settings.multiplexer_terminal_resize_policy()
+                != defaults.multiplexer_terminal_resize_policy()
         {
-            cfg.resize_policy =
-                crate::mux::TerminalResizePolicy::parse(settings.mux_terminal_resize_policy());
+            cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(
+                settings.multiplexer_terminal_resize_policy(),
+            );
         }
-        if has_override("mux-exclude-patterns")
-            || !settings.mux_exclude_patterns().trim().is_empty()
+        if has_override("multiplexer-exclude-patterns")
+            || !settings.multiplexer_exclude_patterns().trim().is_empty()
         {
             let extra: Vec<String> = settings
-                .mux_exclude_patterns()
+                .multiplexer_exclude_patterns()
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1908,8 +1930,11 @@ impl Editor {
         cfg
     }
 
-    pub(crate) fn mux_ui_snapshot_app(&self, cx: &App) -> crate::script::MuxUiSnapshot {
-        self.build_mux_ui_snapshot(Some(self.effective_mux_config_app(cx)))
+    pub(crate) fn multiplexer_ui_snapshot_app(
+        &self,
+        cx: &App,
+    ) -> crate::script::MultiplexerUiSnapshot {
+        self.build_multiplexer_ui_snapshot(Some(self.effective_multiplexer_config_app(cx)))
     }
 }
 
@@ -2094,7 +2119,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn mux_init_scm_override_wins_even_when_equal_to_default(cx: &mut TestAppContext) {
+    fn multiplexer_init_scm_override_wins_even_when_equal_to_default(cx: &mut TestAppContext) {
         cx.background_executor.allow_parking();
         crate::editor::set_fs_watcher_suppressed(true);
         cx.update(|cx| {
@@ -2103,13 +2128,13 @@ mod tests {
             cx.set_global(GuiSettingsState::default());
         });
 
-        // Save local-https to mux config.json.
-        let state_dir = mux_state_dir();
-        let disk_cfg = SavedMuxConfig {
+        // Save local-https to multiplexer config.json.
+        let state_dir = multiplexer_state_dir();
+        let disk_cfg = SavedMultiplexerConfig {
             transport: TransportMode::LocalHttps,
             ..Default::default()
         };
-        save_mux_config(&state_dir, &disk_cfg).unwrap();
+        save_multiplexer_config(&state_dir, &disk_cfg).unwrap();
 
         let ws = cx.add_window(|_, cx| {
             let editor = cx.new(Editor::new);
@@ -2118,14 +2143,16 @@ mod tests {
 
         // Without init.scm override, effective config uses config.json (LocalHttps).
         let eff_before = ws
-            .read_with(cx, |w, cx| w.editor().read(cx).effective_mux_config_app(cx))
+            .read_with(cx, |w, cx| {
+                w.editor().read(cx).effective_multiplexer_config_app(cx)
+            })
             .unwrap();
         assert_eq!(eff_before.transport, TransportMode::LocalHttps);
 
-        // init.scm explicitly sets mux-transport back to the default ("tailscale").
+        // init.scm explicitly sets multiplexer-transport back to the default ("tailscale").
         ws.update(cx, |w, _, cx| {
             w.eval_user_config(
-                r#"(set-option "mux-transport" "tailscale")"#,
+                r#"(set-option "multiplexer-transport" "tailscale")"#,
                 Duration::from_secs(5),
                 cx,
             );
@@ -2133,7 +2160,9 @@ mod tests {
         .unwrap();
 
         let eff_after = ws
-            .read_with(cx, |w, cx| w.editor().read(cx).effective_mux_config_app(cx))
+            .read_with(cx, |w, cx| {
+                w.editor().read(cx).effective_multiplexer_config_app(cx)
+            })
             .unwrap();
         assert_eq!(eff_after.transport, TransportMode::Tailnet);
     }

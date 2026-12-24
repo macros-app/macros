@@ -1,8 +1,8 @@
-//! Multiplexed HTTPS + WebSocket server (`MuxServer`).
+//! Multiplexed HTTPS + WebSocket server (`MultiplexerServer`).
 //!
 //! Serves both REST endpoints (`/v1/health`, `/v1/session`, `/v1/buffers`,
 //! `/v1/buffers/{id}/bytes`, `/v1/blobs/{sha256}`, `/v1/pair/exchange`) and
-//! the multiplexed WebSocket endpoint (`/v1/mux`) over any [`MuxTransport`].
+//! the multiplexed WebSocket endpoint (`/v1/multiplexer`) over any [`MultiplexerTransport`].
 //!
 //! Backpressure guarantee: the host editor never blocks on network writes. Each
 //! connected client has a bounded outbound queue ([`CLIENT_QUEUE_CAP`]) drained
@@ -25,14 +25,16 @@ use super::protocol::{
     PairExchangeResponse, ServerMsg, SessionInfo, SpecialInput, ViewportHint, WireTermDelta,
     decode_binary_frame, encode_server_ws_message,
 };
-use super::transport::{AuthPolicy, MuxStream, MuxTransport, PeerIdentity, TransportStatus};
+use super::transport::{
+    AuthPolicy, MultiplexerStream, MultiplexerTransport, PeerIdentity, TransportStatus,
+};
 use super::{
     AccessLevel, BufferId, CLIENT_QUEUE_CAP, ClientId, MAX_CLIENTS, MAX_EDIT_BYTES, MAX_HTTP_HEAD,
     PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, constant_time_eq, random_hex,
     random_pair_code,
 };
 
-/// Default lifetime of a single-use pairing code generated in `*mux*` (5 min).
+/// Default lifetime of a single-use pairing code generated in `*multiplexer*` (5 min).
 pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(300);
 /// Auto-revoke an active pairing code after this many failed guess attempts.
 const MAX_PAIRING_ATTEMPTS: u32 = 5;
@@ -41,7 +43,7 @@ const MAX_INFLIGHT_CONNS: usize = MAX_CLIENTS * 2 + 16;
 /// Maximum number of sub-edits allowed in a single `TextEdit` batch.
 const MAX_EDITS_PER_BATCH: usize = 4096;
 
-/// Metadata about a connected client, shown in `*mux*` (`Connected clients`).
+/// Metadata about a connected client, shown in `*multiplexer*` (`Connected clients`).
 #[derive(Debug, Clone)]
 pub struct ConnectedClientInfo {
     pub client_id: ClientId,
@@ -152,9 +154,9 @@ impl PairingStore {
     }
 }
 
-/// Host editor interface consumed by [`MuxServer`] (implemented in
-/// `src/editor/mux_host.rs` in Phase 2, and mocked cleanly in unit tests).
-pub trait MuxBackend: Send + Sync + 'static {
+/// Host editor interface consumed by [`MultiplexerServer`] (implemented in
+/// `src/editor/multiplexer_host.rs` in Phase 2, and mocked cleanly in unit tests).
+pub trait MultiplexerBackend: Send + Sync + 'static {
     fn session_id(&self) -> String;
     fn host_name(&self) -> String;
     fn cwd(&self) -> String;
@@ -190,7 +192,7 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn read_blob(&self, sha256: &str) -> Option<Vec<u8>>;
     /// Handle an authenticated client message (edits, viewport updates, LSP,
     /// special actions, save, open, etc.). Direct replies to this client are
-    /// returned; broadcasts to all subscribers are pushed via [`MuxHub`].
+    /// returned; broadcasts to all subscribers are pushed via [`MultiplexerHub`].
     fn handle_client_msg(
         &self,
         client_id: ClientId,
@@ -370,19 +372,19 @@ struct ClientSlot {
 type PresenceMap = HashMap<BufferId, HashMap<ClientId, (String, CursorState)>>;
 
 /// Shared pub/sub hub mapping connected clients and buffer subscriptions.
-pub struct MuxHub {
+pub struct MultiplexerHub {
     next_client_id: AtomicU64,
     clients: Mutex<HashMap<ClientId, ClientSlot>>,
     presence: Mutex<PresenceMap>,
 }
 
-impl Default for MuxHub {
+impl Default for MultiplexerHub {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MuxHub {
+impl MultiplexerHub {
     pub fn new() -> Self {
         Self {
             // 0 is reserved for HOST_CLIENT_ID.
@@ -572,7 +574,7 @@ impl MuxHub {
         }
     }
 
-    /// Force-disconnect a connected client (e.g. `[K] Kick` in `*mux*`).
+    /// Force-disconnect a connected client (e.g. `[K] Kick` in `*multiplexer*`).
     pub fn kick(&self, client_id: ClientId) -> bool {
         if let Some(slot) = self.clients.lock().unwrap().get(&client_id) {
             let _ = slot.outbox.try_push(ServerMsg::Error {
@@ -608,11 +610,11 @@ impl MuxHub {
 }
 
 /// Running HTTPS + WebSocket multiplexer server. Dropping stops it cleanly.
-pub struct MuxServer {
-    transport: Arc<dyn MuxTransport>,
+pub struct MultiplexerServer {
+    transport: Arc<dyn MultiplexerTransport>,
     auth: Arc<Mutex<AuthPolicy>>,
     pairing: Arc<PairingStore>,
-    hub: Arc<MuxHub>,
+    hub: Arc<MultiplexerHub>,
     stopping: AtomicBool,
     stop: Arc<AtomicBool>,
     accept_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -625,12 +627,12 @@ impl Drop for InflightGuard {
     }
 }
 
-impl MuxServer {
+impl MultiplexerServer {
     pub fn start(
-        transport: Arc<dyn MuxTransport>,
+        transport: Arc<dyn MultiplexerTransport>,
         auth: AuthPolicy,
-        backend: Arc<dyn MuxBackend>,
-        hub: Arc<MuxHub>,
+        backend: Arc<dyn MultiplexerBackend>,
+        hub: Arc<MultiplexerHub>,
     ) -> Self {
         Self::start_with_auth_handle(transport, Arc::new(Mutex::new(auth)), backend, hub)
     }
@@ -639,10 +641,10 @@ impl MuxServer {
     /// when an async transport like `TailnetTransport` resolves `SelfNode` owner
     /// identity concurrently with server startup).
     pub fn start_with_auth_handle(
-        transport: Arc<dyn MuxTransport>,
+        transport: Arc<dyn MultiplexerTransport>,
         auth: Arc<Mutex<AuthPolicy>>,
-        backend: Arc<dyn MuxBackend>,
-        hub: Arc<MuxHub>,
+        backend: Arc<dyn MultiplexerBackend>,
+        hub: Arc<MultiplexerHub>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let pairing = Arc::new(PairingStore::default());
@@ -656,7 +658,7 @@ impl MuxServer {
         let s_bg = stop.clone();
 
         let accept_handle = std::thread::Builder::new()
-            .name("macros-mux-accept".into())
+            .name("macros-multiplexer-accept".into())
             .spawn(move || {
                 while !s_bg.load(Ordering::Relaxed) {
                     match t_bg.accept() {
@@ -676,7 +678,7 @@ impl MuxServer {
                             let t = t_bg.clone();
                             let s = s_bg.clone();
                             if std::thread::Builder::new()
-                                .name("macros-mux-conn".into())
+                                .name("macros-multiplexer-conn".into())
                                 .spawn(move || {
                                     let _guard = guard;
                                     serve_connection(conn.stream, conn.peer, t, a, p, b, h, s);
@@ -697,7 +699,7 @@ impl MuxServer {
                     }
                 }
             })
-            .expect("spawn mux accept thread");
+            .expect("spawn multiplexer accept thread");
 
         Self {
             transport,
@@ -714,7 +716,7 @@ impl MuxServer {
         self.transport.status()
     }
 
-    pub fn hub(&self) -> &Arc<MuxHub> {
+    pub fn hub(&self) -> &Arc<MultiplexerHub> {
         &self.hub
     }
 
@@ -777,7 +779,7 @@ impl MuxServer {
     }
 }
 
-impl Drop for MuxServer {
+impl Drop for MultiplexerServer {
     fn drop(&mut self) {
         self.stop("server stopped");
     }
@@ -792,7 +794,7 @@ struct ParsedHead {
     leftover: Vec<u8>,
 }
 
-fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
+fn read_http_head(stream: &mut dyn MultiplexerStream) -> io::Result<ParsedHead> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
@@ -858,7 +860,7 @@ fn read_http_head(stream: &mut dyn MuxStream) -> io::Result<ParsedHead> {
 }
 
 fn read_body(
-    stream: &mut dyn MuxStream,
+    stream: &mut dyn MultiplexerStream,
     head: &ParsedHead,
     max_body: usize,
 ) -> io::Result<Vec<u8>> {
@@ -898,7 +900,7 @@ fn read_body(
 }
 
 fn write_http_response(
-    stream: &mut dyn MuxStream,
+    stream: &mut dyn MultiplexerStream,
     status: &str,
     content_type: &str,
     extra_headers: &[(&str, &str)],
@@ -950,13 +952,13 @@ fn parse_byte_range(header: Option<&str>, max_len: usize) -> (usize, usize) {
 
 #[allow(clippy::too_many_arguments)]
 fn serve_connection(
-    mut stream: Box<dyn MuxStream>,
+    mut stream: Box<dyn MultiplexerStream>,
     peer: PeerIdentity,
-    transport: Arc<dyn MuxTransport>,
+    transport: Arc<dyn MultiplexerTransport>,
     auth: Arc<Mutex<AuthPolicy>>,
     pairing: Arc<PairingStore>,
-    backend: Arc<dyn MuxBackend>,
-    hub: Arc<MuxHub>,
+    backend: Arc<dyn MultiplexerBackend>,
+    hub: Arc<MultiplexerHub>,
     stop: Arc<AtomicBool>,
 ) {
     let Ok(head) = read_http_head(stream.as_mut()) else {
@@ -984,7 +986,7 @@ fn serve_connection(
 
     // Reject browser-initiated requests (`Origin` / `Sec-Fetch-Site`) to prevent
     // Cross-Site WebSocket Hijacking (CSWSH) and CSRF against ambient tailnet IP auth.
-    // Native `MuxClient` never sends browser origin headers.
+    // Native `MultiplexerClient` never sends browser origin headers.
     if head.headers.contains_key("origin") || head.headers.contains_key("sec-fetch-site") {
         backend.log(format!(
             "rejected browser-origin request on {path} from {}",
@@ -1085,8 +1087,8 @@ fn serve_connection(
         }
     };
 
-    // 4. WebSocket upgrade on `/v1/mux`.
-    if head.method == "GET" && path == "/v1/mux" {
+    // 4. WebSocket upgrade on `/v1/multiplexer`.
+    if head.method == "GET" && path == "/v1/multiplexer" {
         let Some(ws_key) = head.headers.get("sec-websocket-key") else {
             let _ = write_http_response(
                 stream.as_mut(),
@@ -1243,7 +1245,7 @@ fn serve_connection(
 struct PrefixedStream {
     prefix: Vec<u8>,
     pos: usize,
-    inner: Box<dyn MuxStream>,
+    inner: Box<dyn MultiplexerStream>,
 }
 
 impl Read for PrefixedStream {
@@ -1272,8 +1274,8 @@ fn serve_websocket(
     mut ws: WebSocket<PrefixedStream>,
     peer: PeerIdentity,
     perms: PeerPermissions,
-    backend: Arc<dyn MuxBackend>,
-    hub: Arc<MuxHub>,
+    backend: Arc<dyn MultiplexerBackend>,
+    hub: Arc<MultiplexerHub>,
     stop: Arc<AtomicBool>,
 ) {
     // Expect `Hello` within 10s.
@@ -1480,8 +1482,8 @@ fn dispatch_client_msg(
     client_id: ClientId,
     perms: &PeerPermissions,
     msg: ClientMsg,
-    backend: &Arc<dyn MuxBackend>,
-    hub: &Arc<MuxHub>,
+    backend: &Arc<dyn MultiplexerBackend>,
+    hub: &Arc<MultiplexerHub>,
     outbox: &Arc<ClientOutbox>,
 ) {
     match msg {
@@ -1606,7 +1608,7 @@ fn dispatch_client_msg(
     }
 }
 
-/// Helper to generate a new random session ID for a mux host.
+/// Helper to generate a new random session ID for a multiplexer host.
 pub fn new_session_id() -> String {
     random_hex(12).unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
 }
@@ -1619,19 +1621,19 @@ mod tests {
     use rustls::pki_types::ServerName;
 
     use super::*;
-    use crate::mux::BufferKind;
-    use crate::mux::ot::{RevisionLog, apply_edits_to_string};
-    use crate::mux::protocol::{ByteEdit, DecorationState, TextMeta};
-    use crate::mux::transport::local_https::{LocalHttpsTransport, client_tls_config};
+    use crate::multiplexer::BufferKind;
+    use crate::multiplexer::ot::{RevisionLog, apply_edits_to_string};
+    use crate::multiplexer::protocol::{ByteEdit, DecorationState, TextMeta};
+    use crate::multiplexer::transport::local_https::{LocalHttpsTransport, client_tls_config};
 
     struct MockBackend {
-        hub: Arc<MuxHub>,
+        hub: Arc<MultiplexerHub>,
         doc: Mutex<(String, RevisionLog)>,
         blobs: HashMap<String, Vec<u8>>,
         term_inputs: Mutex<Vec<(BufferId, Vec<u8>)>>,
     }
 
-    impl MuxBackend for MockBackend {
+    impl MultiplexerBackend for MockBackend {
         fn session_id(&self) -> String {
             "sess-1".into()
         }
@@ -1783,7 +1785,7 @@ mod tests {
             Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
         let addr = transport.local_addr();
         let fp = transport.cert_fingerprint().unwrap();
-        let hub = Arc::new(MuxHub::new());
+        let hub = Arc::new(MultiplexerHub::new());
         let blob_sha = "a".repeat(64);
         let mut blobs = HashMap::new();
         blobs.insert(blob_sha.clone(), b"PNGDATA".to_vec());
@@ -1793,7 +1795,7 @@ mod tests {
             blobs,
             term_inputs: Mutex::new(Vec::new()),
         });
-        let server = MuxServer::start(
+        let server = MultiplexerServer::start(
             transport,
             AuthPolicy::Token {
                 token: "tok-secret".into(),
@@ -1855,14 +1857,14 @@ mod tests {
         );
         assert!(range_resp.ends_with("world"), "{range_resp}");
 
-        // 5. Connect over TLS WebSocket to /v1/mux, subscribe, edit, send binary PTY input.
+        // 5. Connect over TLS WebSocket to /v1/multiplexer, subscribe, edit, send binary PTY input.
         let cfg = client_tls_config(Some(&fp)).unwrap();
         let sock = TcpStream::connect(addr).unwrap();
         let conn =
             rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
         let tls = StreamOwned::new(conn, sock);
         let mut ws = ws::client_with_config(
-            &format!("wss://localhost:{}/v1/mux", addr.port()),
+            &format!("wss://localhost:{}/v1/multiplexer", addr.port()),
             &[("Authorization", "Bearer tok-secret")],
             tls,
             None,

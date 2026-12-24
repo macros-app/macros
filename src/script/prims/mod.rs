@@ -117,6 +117,6 @@ prims_modules! {
         motions,
         regexp,
         session,
-        mux,
+        multiplexer,
     ]
 }

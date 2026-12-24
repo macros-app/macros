@@ -15,12 +15,14 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, StreamOwned};
 use sha2::{Digest, Sha256};
 
-use super::{MuxConn, MuxStream, MuxTransport, PeerIdentity, TransportStatus};
+use super::{
+    MultiplexerConn, MultiplexerStream, MultiplexerTransport, PeerIdentity, TransportStatus,
+};
 
 #[cfg(test)]
 pub use ::tailnet::tls::client_tls_config;
 
-/// TLS-wrapped blocking TCP stream implementing [`MuxStream`].
+/// TLS-wrapped blocking TCP stream implementing [`MultiplexerStream`].
 /// Completes the TLS handshake lazily on the per-connection thread so slow
 /// clients never stall the transport accept loop.
 pub struct LocalTlsStream {
@@ -55,7 +57,7 @@ impl Write for LocalTlsStream {
     }
 }
 
-impl MuxStream for LocalTlsStream {
+impl MultiplexerStream for LocalTlsStream {
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         self.inner.get_ref().set_read_timeout(dur)
     }
@@ -96,7 +98,7 @@ pub fn generate_self_signed(extra_sans: &[String]) -> Result<SelfSignedIdentity,
         rcgen::CertificateParams::new(sans).map_err(|e| format!("TLS cert params: {e}"))?;
     params.distinguished_name.push(
         rcgen::DnType::CommonName,
-        rcgen::DnValue::Utf8String("Macros Mux".to_string()),
+        rcgen::DnValue::Utf8String("Macros Multiplexer".to_string()),
     );
     let cert = params
         .self_signed(&key_pair)
@@ -111,7 +113,7 @@ pub fn generate_self_signed(extra_sans: &[String]) -> Result<SelfSignedIdentity,
     })
 }
 
-/// A local TCP + `rustls` HTTPS listener implementing [`MuxTransport`].
+/// A local TCP + `rustls` HTTPS listener implementing [`MultiplexerTransport`].
 pub struct LocalHttpsTransport {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -157,7 +159,7 @@ impl LocalHttpsTransport {
     }
 }
 
-impl MuxTransport for LocalHttpsTransport {
+impl MultiplexerTransport for LocalHttpsTransport {
     fn status(&self) -> TransportStatus {
         if self.stop.load(Ordering::Relaxed) {
             return TransportStatus::Disconnected;
@@ -173,7 +175,7 @@ impl MuxTransport for LocalHttpsTransport {
         }
     }
 
-    fn accept(&self) -> io::Result<MuxConn> {
+    fn accept(&self) -> io::Result<MultiplexerConn> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -189,7 +191,7 @@ impl MuxTransport for LocalHttpsTransport {
         let conn = rustls::ServerConnection::new(self.tls_config.clone())
             .map_err(|e| io::Error::other(format!("rustls ServerConnection: {e}")))?;
 
-        Ok(MuxConn {
+        Ok(MultiplexerConn {
             stream: Box::new(LocalTlsStream {
                 inner: StreamOwned::new(conn, tcp),
             }),

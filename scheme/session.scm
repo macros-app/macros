@@ -336,7 +336,7 @@
   (savehist-load)
   (set! *desktop-primary*
         (and (null? (session-launch-files))
-             (not (mux-attach-launch?))
+             (not (multiplexer-attach-launch?))
              (session-claim-primary!)))
   (when (and *desktop-save-mode* *desktop-primary*)
     (desktop-read-file))

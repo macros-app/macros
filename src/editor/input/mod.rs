@@ -266,7 +266,7 @@ impl Editor {
                 self.transient = None;
             }
             cx.notify();
-            if !self.mux_client_invoke_transient(&command, sticky) {
+            if !self.multiplexer_client_invoke_transient(&command, sticky) {
                 // Transient rows store a bare command name (e.g. `magit-do-commit`);
                 // wrap it in parens so it's *called*, not just evaluated to the
                 // closure — the same convention `DefineKey` uses for keymaps.
@@ -795,7 +795,7 @@ impl Editor {
                 cx.stop_propagation();
                 return Handled::Yes;
             }
-            if self.mux_client_handle_special_key(&chord) {
+            if self.multiplexer_client_handle_special_key(&chord) {
                 cx.stop_propagation();
                 return Handled::Yes;
             }

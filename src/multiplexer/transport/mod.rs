@@ -1,8 +1,8 @@
 //! Pluggable HTTPS transport abstraction for the Macros Buffer Multiplexer.
 //!
 //! Both [`local_https::LocalHttpsTransport`] (Phase 1 — dev, LAN, CI) and the
-//! pure-Rust Tailscale userspace node (Phase 4) implement [`MuxTransport`] so
-//! `MuxServer` never cares whether a TLS connection arrived over local TCP or
+//! pure-Rust Tailscale userspace node (Phase 4) implement [`MultiplexerTransport`] so
+//! `MultiplexerServer` never cares whether a TLS connection arrived over local TCP or
 //! over a WireGuard/DERP/smoltcp tailnet socket.
 
 use std::io;
@@ -12,11 +12,13 @@ use super::{AccessLevel, PeerPermissions, constant_time_eq};
 pub mod local_https;
 pub mod tailnet;
 
-pub use ::tailnet::{AuthMethod, PeerIdentity, TailnetStream as MuxStream, TransportStatus};
+pub use ::tailnet::{
+    AuthMethod, PeerIdentity, TailnetStream as MultiplexerStream, TransportStatus,
+};
 
-/// One TLS-terminated connection accepted by a [`MuxTransport`].
-pub struct MuxConn {
-    pub stream: Box<dyn MuxStream>,
+/// One TLS-terminated connection accepted by a [`MultiplexerTransport`].
+pub struct MultiplexerConn {
+    pub stream: Box<dyn MultiplexerStream>,
     pub peer: PeerIdentity,
 }
 
@@ -145,12 +147,12 @@ impl AuthPolicy {
     }
 }
 
-/// Abstract TLS-terminated listener backing [`crate::mux::server::MuxServer`].
-pub trait MuxTransport: Send + Sync + 'static {
+/// Abstract TLS-terminated listener backing [`crate::multiplexer::server::MultiplexerServer`].
+pub trait MultiplexerTransport: Send + Sync + 'static {
     fn status(&self) -> TransportStatus;
     /// Block waiting for the next TLS-terminated client connection (or return
     /// `WouldBlock` periodically so the accept loop can notice shutdown).
-    fn accept(&self) -> io::Result<MuxConn>;
+    fn accept(&self) -> io::Result<MultiplexerConn>;
     /// Public host authority (`host` or `host:port`) used in `macros+pair://` URIs.
     fn authority(&self) -> String;
     /// Optional SHA-256 cert fingerprint (set for self-signed `LocalHttps`, `None` for Let's Encrypt).

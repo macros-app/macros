@@ -72,7 +72,7 @@ impl Editor {
         Self::cmd_extras,
         Self::cmd_misc,
         Self::cmd_session,
-        Self::cmd_mux,
+        Self::cmd_multiplexer,
     ];
 
     /// Route a command to the first of [`Self::COMMAND_HANDLERS`] that owns it.
@@ -822,7 +822,7 @@ impl Editor {
                 columns,
                 sticky,
             } => {
-                self.mux_client_dismiss_transient();
+                self.multiplexer_client_dismiss_transient();
                 self.open_transient(title, columns, sticky, cx);
             }
             TransientQuit => self.transient_quit(cx),
@@ -1779,18 +1779,19 @@ impl Editor {
         Ok(())
     }
 
-    /// Buffer Multiplexer host + client commands (`scheme/mux.scm`).
-    fn cmd_mux(
+    /// Buffer Multiplexer host + client commands (`scheme/multiplexer.scm`).
+    fn cmd_multiplexer(
         &mut self,
         command: EditorCommand,
         cx: &mut Context<Self>,
     ) -> Result<(), EditorCommand> {
-        use crate::mux::config::{
-            AuthPolicyKind, SavedMuxConfig, TransportMode, load_config, remove_host, save_config,
+        use crate::multiplexer::config::{
+            AuthPolicyKind, SavedMultiplexerConfig, TransportMode, load_config, remove_host,
+            save_config,
         };
-        use crate::mux::transport::AuthPolicy;
-        use crate::mux::transport::local_https::LocalHttpsTransport;
-        use crate::mux::{AccessLevel, mux_state_dir, random_hex};
+        use crate::multiplexer::transport::AuthPolicy;
+        use crate::multiplexer::transport::local_https::LocalHttpsTransport;
+        use crate::multiplexer::{AccessLevel, multiplexer_state_dir, random_hex};
         use EditorCommand::*;
 
         fn parse_allowlist_entries(allowlist: &[String]) -> Vec<(String, AccessLevel)> {
@@ -1824,7 +1825,7 @@ impl Editor {
         }
 
         fn build_auth_policy(
-            cfg: &SavedMuxConfig,
+            cfg: &SavedMultiplexerConfig,
             owner_user_id: Option<u64>,
             owner_login: Option<String>,
             host_is_tagged: bool,
@@ -1858,8 +1859,8 @@ impl Editor {
 
         /// Update the running host's live `AuthPolicy` in place while preserving
         /// resolved Tailscale owner identity and any existing bearer token.
-        fn apply_live_policy(editor: &mut Editor, cfg: &SavedMuxConfig) {
-            let Some(host) = &editor.mux_host else {
+        fn apply_live_policy(editor: &mut Editor, cfg: &SavedMultiplexerConfig) {
+            let Some(host) = &editor.multiplexer_host else {
                 return;
             };
             // LocalHttps always enforces bearer-token authentication (no Tailscale peer identity).
@@ -1908,23 +1909,24 @@ impl Editor {
             }
         }
 
-        let state_dir = mux_state_dir();
+        let state_dir = multiplexer_state_dir();
         match command {
-            MuxHostStart { transport } => {
-                let mut cfg = self.effective_mux_config(cx);
+            MultiplexerHostStart { transport } => {
+                let mut cfg = self.effective_multiplexer_config(cx);
                 let requested = if !transport.trim().is_empty() {
                     TransportMode::parse(&transport)
                 } else {
                     cfg.transport
                 };
-                if let Some(host) = &self.mux_host
+                if let Some(host) = &self.multiplexer_host
                     && host.transport_mode == requested
-                    && let crate::mux::transport::TransportStatus::Online { base_url, .. } =
-                        host.server.status()
+                    && let crate::multiplexer::transport::TransportStatus::Online {
+                        base_url, ..
+                    } = host.server.status()
                 {
                     self.echo(
                         format!(
-                            "mux: already hosting on {base_url} (press [p] to pair or [x] to stop)"
+                            "multiplexer: already hosting on {base_url} (press [p] to pair or [x] to stop)"
                         ),
                         cx,
                     );
@@ -1932,7 +1934,7 @@ impl Editor {
                 }
                 cfg.transport = requested;
                 // Persist only the selected transport mode onto disk config so
-                // one-shot CLI overrides (`--mux-name`, `--mux-ephemeral`) are not saved.
+                // one-shot CLI overrides (`--multiplexer-name`, `--multiplexer-ephemeral`) are not saved.
                 let mut persisted = load_config(&state_dir);
                 persisted.transport = requested;
                 let _ = save_config(&state_dir, &persisted);
@@ -1945,7 +1947,7 @@ impl Editor {
                 let auth_policy = match build_auth_policy(&cfg, None, None, false, None) {
                     Ok(p) => p,
                     Err(e) => {
-                        self.echo(format!("mux: failed to initialize auth: {e}"), cx);
+                        self.echo(format!("multiplexer: failed to initialize auth: {e}"), cx);
                         return Ok(());
                     }
                 };
@@ -1964,7 +1966,7 @@ impl Editor {
                     let tx_for_status = req_tx.clone();
                     let tx_for_owner = req_tx.clone();
 
-                    let ts_cfg = crate::mux::transport::tailnet::TailnetConfig {
+                    let ts_cfg = crate::multiplexer::transport::tailnet::TailnetConfig {
                         hostname: host_name.clone(),
                         control_url: cfg.control_url.clone(),
                         auth_key,
@@ -1972,8 +1974,9 @@ impl Editor {
                         state_dir: state_dir.clone(),
                         open_browser_on_auth: true,
                         on_status: Some(std::sync::Arc::new(move |_st| {
-                            let _ = tx_for_status
-                                .unbounded_send(super::mux_host::MuxHostRequest::StatusChanged);
+                            let _ = tx_for_status.unbounded_send(
+                                super::multiplexer_host::MultiplexerHostRequest::StatusChanged,
+                            );
                         })),
                         on_owner: Some(std::sync::Arc::new(move |uid, login, is_tagged| {
                             {
@@ -2001,7 +2004,7 @@ impl Editor {
                                 }
                             }
                             let _ = tx_for_owner.unbounded_send(
-                                super::mux_host::MuxHostRequest::OwnerResolved {
+                                super::multiplexer_host::MultiplexerHostRequest::OwnerResolved {
                                     user_id: uid,
                                     login,
                                     is_tagged,
@@ -2011,9 +2014,9 @@ impl Editor {
                         ..Default::default()
                     };
                     let tr = std::sync::Arc::new(
-                        crate::mux::transport::tailnet::TailnetTransport::start(ts_cfg),
+                        crate::multiplexer::transport::tailnet::TailnetTransport::start(ts_cfg),
                     );
-                    self.start_mux_host_full(
+                    self.start_multiplexer_host_full(
                         tr,
                         auth_handle,
                         TransportMode::Tailnet,
@@ -2023,7 +2026,7 @@ impl Editor {
                     );
                     self.echo(
                         format!(
-                            "mux: starting Tailscale device '{host_name}' (browser approval will open automatically)"
+                            "multiplexer: starting Tailscale device '{host_name}' (browser approval will open automatically)"
                         ),
                         cx,
                     );
@@ -2037,7 +2040,7 @@ impl Editor {
                                 level: AccessLevel::Owner,
                             },
                             Err(e) => {
-                                self.echo(format!("mux: CSPRNG failed: {e}"), cx);
+                                self.echo(format!("multiplexer: CSPRNG failed: {e}"), cx);
                                 return Ok(());
                             }
                         },
@@ -2046,7 +2049,7 @@ impl Editor {
                         Ok(tr) => {
                             let url = format!("https://127.0.0.1:{}", tr.local_addr().port());
                             let (req_tx, req_rx) = futures::channel::mpsc::unbounded();
-                            self.start_mux_host_full(
+                            self.start_multiplexer_host_full(
                                 std::sync::Arc::new(tr),
                                 std::sync::Arc::new(std::sync::Mutex::new(token_for_local)),
                                 TransportMode::LocalHttps,
@@ -2054,107 +2057,112 @@ impl Editor {
                                 (req_tx, req_rx),
                                 cx,
                             );
-                            self.echo(format!("mux: hosting on {url}"), cx);
+                            self.echo(format!("multiplexer: hosting on {url}"), cx);
                         }
                         Err(e) => {
-                            self.echo(format!("mux: failed to start host: {e}"), cx);
+                            self.echo(format!("multiplexer: failed to start host: {e}"), cx);
                         }
                     }
                 }
             }
-            MuxHostStop => {
-                self.stop_mux_host("stopped by user", cx);
-                self.echo("mux: host stopped", cx);
+            MultiplexerHostStop => {
+                self.stop_multiplexer_host("stopped by user", cx);
+                self.echo("multiplexer: host stopped", cx);
             }
-            MuxHostCreatePairing => match self.mux_host_create_pairing(AccessLevel::Owner, cx) {
-                Ok((p, _qr)) => {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.uri.clone()));
-                    self.echo(
+            MultiplexerHostCreatePairing => {
+                match self.multiplexer_host_create_pairing(AccessLevel::Owner, cx) {
+                    Ok((p, _qr)) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.uri.clone()));
+                        self.echo(
                         format!(
-                            "mux: pairing code {} ready (URI copied to clipboard, expires in 5m)",
+                            "multiplexer: pairing code {} ready (URI copied to clipboard, expires in 5m)",
                             p.code
                         ),
                         cx,
                     );
-                    cx.notify();
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        self.echo(format!("multiplexer: {e}"), cx);
+                    }
                 }
-                Err(e) => {
-                    self.echo(format!("mux: {e}"), cx);
-                }
-            },
-            MuxHostRevokePairing => {
-                self.mux_host_revoke_pairing(cx);
-                self.echo("mux: pairing code revoked", cx);
             }
-            MuxHostKickClient(client_id) => {
-                if let Some(host) = &self.mux_host {
+            MultiplexerHostRevokePairing => {
+                self.multiplexer_host_revoke_pairing(cx);
+                self.echo("multiplexer: pairing code revoked", cx);
+            }
+            MultiplexerHostKickClient(client_id) => {
+                if let Some(host) = &self.multiplexer_host {
                     host.hub.kick(client_id);
-                    self.echo(format!("mux: kicked client #{client_id}"), cx);
-                    self.mux_ui_changed(cx);
+                    self.echo(format!("multiplexer: kicked client #{client_id}"), cx);
+                    self.multiplexer_ui_changed(cx);
                 }
             }
-            MuxHostSetAuthPolicy(policy) => {
+            MultiplexerHostSetAuthPolicy(policy) => {
                 let mut cfg = load_config(&state_dir);
                 cfg.auth_policy = AuthPolicyKind::parse(&policy);
                 let _ = save_config(&state_dir, &cfg);
                 apply_live_policy(self, &cfg);
-                self.echo(format!("mux: auth policy set to {policy}"), cx);
-                self.mux_ui_changed(cx);
+                self.echo(format!("multiplexer: auth policy set to {policy}"), cx);
+                self.multiplexer_ui_changed(cx);
             }
-            MuxHostSetAllowlist(csv) => {
+            MultiplexerHostSetAllowlist(csv) => {
                 let mut cfg = load_config(&state_dir);
                 cfg.allowlist = parse_allowlist_csv(&csv);
                 let _ = save_config(&state_dir, &cfg);
                 apply_live_policy(self, &cfg);
-                self.echo(format!("mux: allowlist updated ({csv})"), cx);
-                self.mux_ui_changed(cx);
+                self.echo(format!("multiplexer: allowlist updated ({csv})"), cx);
+                self.multiplexer_ui_changed(cx);
             }
-            MuxHostSetBufferShared { name, shared } => {
+            MultiplexerHostSetBufferShared { name, shared } => {
                 if let Some(id) = self.doc_by_name(&name).map(|d| d.id) {
-                    if self.mux_host_set_buffer_shared(id, shared, cx) {
+                    if self.multiplexer_host_set_buffer_shared(id, shared, cx) {
                         let verb = if shared { "shared" } else { "hidden" };
-                        self.echo(format!("mux: buffer '{name}' {verb}"), cx);
+                        self.echo(format!("multiplexer: buffer '{name}' {verb}"), cx);
                     } else {
-                        self.echo("mux: host is not running", cx);
+                        self.echo("multiplexer: host is not running", cx);
                     }
                 } else {
-                    self.echo(format!("mux: buffer '{name}' not found"), cx);
+                    self.echo(format!("multiplexer: buffer '{name}' not found"), cx);
                 }
             }
-            MuxConnect {
+            MultiplexerConnect {
                 alias,
                 url,
                 token,
                 fingerprint,
                 save,
             } => {
-                self.mux_connect(alias, url, token, fingerprint, save, cx);
+                self.multiplexer_connect(alias, url, token, fingerprint, save, cx);
             }
-            MuxPair { pair_uri, alias } => {
-                self.mux_pair_and_connect(pair_uri, alias, cx);
+            MultiplexerPair { pair_uri, alias } => {
+                self.multiplexer_pair_and_connect(pair_uri, alias, cx);
             }
-            MuxDisconnect(alias) => {
-                self.mux_disconnect(&alias, cx);
+            MultiplexerDisconnect(alias) => {
+                self.multiplexer_disconnect(&alias, cx);
             }
-            MuxRemoveSavedHost(alias) => {
+            MultiplexerRemoveSavedHost(alias) => {
                 let _ = remove_host(&state_dir, &alias);
-                self.echo(format!("mux: removed saved host '{alias}'"), cx);
-                self.mux_ui_changed(cx);
+                self.echo(format!("multiplexer: removed saved host '{alias}'"), cx);
+                self.multiplexer_ui_changed(cx);
             }
-            MuxOpenRemoteBuffer { alias, remote_name } => {
-                self.mux_open_remote_buffer(&alias, &remote_name, cx);
+            MultiplexerOpenRemoteBuffer { alias, remote_name } => {
+                self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
             }
-            MuxOpenRemoteFile { alias, path } => {
-                self.mux_open_remote_file(&alias, &path, cx);
+            MultiplexerOpenRemoteFile { alias, path } => {
+                self.multiplexer_open_remote_file(&alias, &path, cx);
             }
-            MuxFocusHost(alias) => {
+            MultiplexerFocusHost(alias) => {
                 let target = alias.trim();
-                self.mux_set_focused_host((!target.is_empty()).then(|| target.to_string()), cx);
+                self.multiplexer_set_focused_host(
+                    (!target.is_empty()).then(|| target.to_string()),
+                    cx,
+                );
             }
-            MuxPromptAnswer(val) => {
-                self.mux_client_submit_prompt_response(val, cx);
+            MultiplexerPromptAnswer(val) => {
+                self.multiplexer_client_submit_prompt_response(val, cx);
             }
-            MuxSetConfigField { key, value } => {
+            MultiplexerSetConfigField { key, value } => {
                 let mut cfg = load_config(&state_dir);
                 match key.as_str() {
                     "transport" => cfg.transport = TransportMode::parse(&value),
@@ -2171,32 +2179,32 @@ impl Editor {
                         if let Ok(p) = value.parse::<u16>() {
                             cfg.local_https_port = p;
                         } else {
-                            self.echo(format!("mux: invalid port '{value}'"), cx);
+                            self.echo(format!("multiplexer: invalid port '{value}'"), cx);
                             return Ok(());
                         }
                     }
                     "control-url" => cfg.control_url = value,
                     "ephemeral" => cfg.ephemeral = value == "true" || value == "1",
                     "resize-policy" => {
-                        cfg.resize_policy = crate::mux::TerminalResizePolicy::parse(&value);
-                        if let Some(host) = &self.mux_host {
+                        cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(&value);
+                        if let Some(host) = &self.multiplexer_host {
                             host.sync.lock().unwrap().resize_policy = cfg.resize_policy;
                         }
                     }
                     "exclude-patterns" => {
                         cfg.exclude_patterns = parse_allowlist_csv(&value);
-                        if let Some(host) = &self.mux_host {
+                        if let Some(host) = &self.multiplexer_host {
                             host.sync.lock().unwrap().exclude_patterns =
                                 cfg.exclude_patterns.clone();
                         }
                     }
                     _ => {
-                        self.echo(format!("mux: unknown config key '{key}'"), cx);
+                        self.echo(format!("multiplexer: unknown config key '{key}'"), cx);
                         return Ok(());
                     }
                 }
                 let _ = save_config(&state_dir, &cfg);
-                self.mux_ui_changed(cx);
+                self.multiplexer_ui_changed(cx);
             }
             other => return Err(other),
         }

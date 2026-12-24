@@ -1,12 +1,12 @@
-//! Buffer Multiplexer (`mux`) primitives for `scheme/mux.scm`, `scheme/helm.scm`,
+//! Buffer Multiplexer primitives for `scheme/multiplexer.scm`, `scheme/helm.scm`,
 //! and `scheme/ui-ibuffer.scm`. Reads come from the editor-published
-//! [`MuxUiSnapshot`] (plus persisted `mux/config.json` and `mux/hosts.json`);
+//! [`MultiplexerUiSnapshot`] (plus persisted `multiplexer/config.json` and `multiplexer/hosts.json`);
 //! mutations queue [`EditorCommand`]s.
 
 use steel::rvals::SteelVal;
 
-use crate::mux::config::{AuthPolicyKind, TransportMode, load_config, load_hosts};
-use crate::mux::mux_state_dir;
+use crate::multiplexer::config::{AuthPolicyKind, TransportMode, load_config, load_hosts};
+use crate::multiplexer::multiplexer_state_dir;
 
 use super::*;
 
@@ -42,17 +42,17 @@ fn prompt_opt_str(v: &SteelVal) -> Option<String> {
     }
 }
 
-/// Register the buffer-multiplexer primitives under [`Section::Mux`].
+/// Register the buffer-multiplexer primitives under [`Section::Multiplexer`].
 pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
-    let EngineShared { queue, mux, .. } = ctx;
-    reg.section(Section::Mux);
+    let EngineShared { queue, multiplexer, .. } = ctx;
+    reg.section(Section::Multiplexer);
 
     {
-        // (mux-host-status) → alist of the active host's state, transport, URL,
+        // (multiplexer-host-status) → alist of the active host's state, transport, URL,
         // Tailscale browser-login URL, connected clients, active pairing QR, and
         // shared/excluded buffer counts.
-        let shared = mux.clone();
-        reg.register_fn("mux-host-status", move || -> SteelVal {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-host-status", move || -> SteelVal {
             let st = shared.lock().unwrap();
             let clients: Vec<SteelVal> = st
                 .host_clients
@@ -96,10 +96,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
 
     {
-        // (mux-connected-hosts) → list of `(alias url connected? host-name buffer-count last-error)`
+        // (multiplexer-connected-hosts) → list of `(alias url connected? host-name buffer-count last-error)`
         // for every remote host this session is connected or reconnecting to.
-        let shared = mux.clone();
-        reg.register_fn("mux-connected-hosts", move || -> SteelVal {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-connected-hosts", move || -> SteelVal {
             let st = shared.lock().unwrap();
             let rows: Vec<SteelVal> = st
                 .connected_hosts
@@ -123,10 +123,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
 
     {
-        // (mux-remote-buffers) → list of `(alias full-name remote-name kind modified? read-only? buf-id)`
+        // (multiplexer-remote-buffers) → list of `(alias full-name remote-name kind modified? read-only? buf-id)`
         // for every buffer advertised by connected remote hosts (`full-name` is `host:name`).
-        let shared = mux.clone();
-        reg.register_fn("mux-remote-buffers", move || -> SteelVal {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-remote-buffers", move || -> SteelVal {
             let st = shared.lock().unwrap();
             let rows: Vec<SteelVal> = st
                 .remote_buffers
@@ -151,10 +151,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
 
     {
-        // (mux-saved-hosts) → list of `(alias url pinned-fingerprint has-token?)`
+        // (multiplexer-saved-hosts) → list of `(alias url pinned-fingerprint has-token?)`
         // read from the editor-published snapshot (no disk I/O on the engine thread).
-        let shared = mux.clone();
-        reg.register_fn("mux-saved-hosts", move || -> SteelVal {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-saved-hosts", move || -> SteelVal {
             let st = shared.lock().unwrap();
             let rows: Vec<SteelVal> = if !st.config.transport.is_empty() {
                 st.saved_hosts
@@ -173,7 +173,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     .collect()
             } else {
                 drop(st);
-                load_hosts(&mux_state_dir())
+                load_hosts(&multiplexer_state_dir())
                     .into_iter()
                     .map(|h| {
                         SteelVal::ListV(
@@ -193,10 +193,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
 
     {
-        // (mux-config) → alist of the effective mux configuration (`transport`,
+        // (multiplexer-config) → alist of the effective multiplexer configuration (`transport`,
         // `device-name`, `auth-policy`, `allowlist`, `local-port`, `control-url`, `ephemeral`).
-        let shared = mux.clone();
-        reg.register_fn("mux-config", move || -> SteelVal {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-config", move || -> SteelVal {
             let st = shared.lock().unwrap();
             if !st.config.transport.is_empty() {
                 let c = &st.config;
@@ -214,7 +214,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 );
             }
             drop(st);
-            let cfg = load_config(&mux_state_dir());
+            let cfg = load_config(&multiplexer_state_dir());
             let transport_str = match cfg.transport {
                 TransportMode::Tailnet => "tailscale",
                 TransportMode::LocalHttps => "local-https",
@@ -240,10 +240,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
 
     {
-        // (mux-remote-buffer-host name) → the remote host alias if `name` is an
+        // (multiplexer-remote-buffer-host name) → the remote host alias if `name` is an
         // advertised `host:name` remote buffer, else `""`.
-        let shared = mux.clone();
-        reg.register_fn("mux-remote-buffer-host", move |name: String| -> String {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-remote-buffer-host", move |name: String| -> String {
             let st = shared.lock().unwrap();
             if let Some(found) = st.remote_buffers.iter().find(|r| r.full_name == name) {
                 return found.alias.clone();
@@ -257,78 +257,78 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         });
     }
 
-    // (mux-host-start transport): start hosting this session over `"local-https"`
+    // (multiplexer-host-start transport): start hosting this session over `"local-https"`
     // or `"tailscale"` (registers a dedicated Tailscale device via browser login).
     register_cmd!(
         reg,
         queue,
-        "mux-host-start",
-        (transport: String) => EditorCommand::MuxHostStart { transport }
+        "multiplexer-host-start",
+        (transport: String) => EditorCommand::MultiplexerHostStart { transport }
     );
 
-    // (mux-host-stop): stop hosting this session and close all remote client connections.
-    register_cmd!(reg, queue, "mux-host-stop", () => EditorCommand::MuxHostStop);
+    // (multiplexer-host-stop): stop hosting this session and close all remote client connections.
+    register_cmd!(reg, queue, "multiplexer-host-stop", () => EditorCommand::MultiplexerHostStop);
 
-    // (mux-host-create-pairing): generate a 5-minute single-use pairing code and
-    // render a crisp inline PNG QR code for `*mux*`.
+    // (multiplexer-host-create-pairing): generate a 5-minute single-use pairing code and
+    // render a crisp inline PNG QR code for `*multiplexer*`.
     register_cmd!(
         reg,
         queue,
-        "mux-host-create-pairing",
-        () => EditorCommand::MuxHostCreatePairing
+        "multiplexer-host-create-pairing",
+        () => EditorCommand::MultiplexerHostCreatePairing
     );
 
-    // (mux-host-revoke-pairing): immediately revoke any active pairing code and
+    // (multiplexer-host-revoke-pairing): immediately revoke any active pairing code and
     // remove its temporary QR PNG file.
     register_cmd!(
         reg,
         queue,
-        "mux-host-revoke-pairing",
-        () => EditorCommand::MuxHostRevokePairing
+        "multiplexer-host-revoke-pairing",
+        () => EditorCommand::MultiplexerHostRevokePairing
     );
 
-    // (mux-host-kick-client id): disconnect a connected remote client by id.
+    // (multiplexer-host-kick-client id): disconnect a connected remote client by id.
     register_cmd!(
         reg,
         queue,
-        "mux-host-kick-client",
-        (id: isize) => EditorCommand::MuxHostKickClient(id.max(0) as u64)
+        "multiplexer-host-kick-client",
+        (id: isize) => EditorCommand::MultiplexerHostKickClient(id.max(0) as u64)
     );
 
-    // (mux-host-set-auth-policy policy): set and persist the host auth policy
+    // (multiplexer-host-set-auth-policy policy): set and persist the host auth policy
     // (`"owner-only"`, `"tailnet-allowlist"`, or `"token"`).
     register_cmd!(
         reg,
         queue,
-        "mux-host-set-auth-policy",
-        (policy: String) => EditorCommand::MuxHostSetAuthPolicy(policy)
+        "multiplexer-host-set-auth-policy",
+        (policy: String) => EditorCommand::MultiplexerHostSetAuthPolicy(policy)
     );
 
-    // (mux-host-set-allowlist csv): set and persist the comma-separated Tailnet
+    // (multiplexer-host-set-allowlist csv): set and persist the comma-separated Tailnet
     // user allowlist (`"alice@ex.com,bob@ex.com:ro"`).
     register_cmd!(
         reg,
         queue,
-        "mux-host-set-allowlist",
-        (csv: String) => EditorCommand::MuxHostSetAllowlist(csv)
+        "multiplexer-host-set-allowlist",
+        (csv: String) => EditorCommand::MultiplexerHostSetAllowlist(csv)
     );
 
-    // (mux-host-set-buffer-shared name shared?): explicitly share or hide buffer `name`.
+    // (multiplexer-host-set-buffer-shared name shared?): explicitly share or hide buffer `name`.
     register_cmd!(
         reg,
         queue,
-        "mux-host-set-buffer-shared",
-        (name: String, shared: bool) => EditorCommand::MuxHostSetBufferShared { name, shared }
+        "multiplexer-host-set-buffer-shared",
+        (name: String, shared: bool) => EditorCommand::MultiplexerHostSetBufferShared { name, shared }
     );
 
-    // (mux-connect alias url token fingerprint): connect to a remote Macros mux
+    // (multiplexer-connect alias url token fingerprint): connect to a remote Macros multiplexer
     // host under short alias `alias` (pass `#f` or `""` for optional token/fingerprint).
     register_cmd!(
         reg,
         queue,
-        "mux-connect",
+        "multiplexer-connect",
         (alias: String, url: String, token: SteelVal, fingerprint: SteelVal) => {
-            EditorCommand::MuxConnect {
+            EditorCommand::MultiplexerConnect {
                 alias,
                 url,
                 token: opt_str(&token),
@@ -338,46 +338,46 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         }
     );
 
-    // (mux-pair pair-uri alias): exchange a `macros+pair://...` URI for a
+    // (multiplexer-pair pair-uri alias): exchange a `macros+pair://...` URI for a
     // persistent host token, save it to `hosts.json`, and connect (`alias` may be `#f`/`""`).
     register_cmd!(
         reg,
         queue,
-        "mux-pair",
-        (pair_uri: String, alias: SteelVal) => EditorCommand::MuxPair {
+        "multiplexer-pair",
+        (pair_uri: String, alias: SteelVal) => EditorCommand::MultiplexerPair {
             pair_uri,
             alias: opt_str(&alias),
         }
     );
 
-    // (mux-disconnect alias): disconnect from remote host `alias`.
+    // (multiplexer-disconnect alias): disconnect from remote host `alias`.
     register_cmd!(
         reg,
         queue,
-        "mux-disconnect",
-        (alias: String) => EditorCommand::MuxDisconnect(alias)
+        "multiplexer-disconnect",
+        (alias: String) => EditorCommand::MultiplexerDisconnect(alias)
     );
 
-    // (mux-remove-saved-host alias): forget a saved host entry from `hosts.json`.
+    // (multiplexer-remove-saved-host alias): forget a saved host entry from `hosts.json`.
     register_cmd!(
         reg,
         queue,
-        "mux-remove-saved-host",
-        (alias: String) => EditorCommand::MuxRemoveSavedHost(alias)
+        "multiplexer-remove-saved-host",
+        (alias: String) => EditorCommand::MultiplexerRemoveSavedHost(alias)
     );
 
-    // (mux-focused-host) → active remote-focused host alias, or `""` in hybrid mode.
+    // (multiplexer-focused-host) → active remote-focused host alias, or `""` in hybrid mode.
     {
-        let shared = mux.clone();
-        reg.register_fn("mux-focused-host", move || -> String {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-focused-host", move || -> String {
             shared.lock().unwrap().focused_host.clone()
         });
     }
 
-    // (mux-host-cwd alias) → remote host's reported working directory, or `""`.
+    // (multiplexer-host-cwd alias) → remote host's reported working directory, or `""`.
     {
-        let shared = mux.clone();
-        reg.register_fn("mux-host-cwd", move |alias: String| -> String {
+        let shared = multiplexer.clone();
+        reg.register_fn("multiplexer-host-cwd", move |alias: String| -> String {
             let st = shared.lock().unwrap();
             st.connected_hosts
                 .iter()
@@ -387,55 +387,55 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         });
     }
 
-    // (mux-attach-launch?) → `#t` while launching a `macros --attach` session
+    // (multiplexer-attach-launch?) → `#t` while launching a `macros --attach` session
     // (used by `session.scm` to skip local desktop restore/save).
-    reg.register_fn("mux-attach-launch?", || -> bool {
-        crate::launch::is_mux_attach_launch()
+    reg.register_fn("multiplexer-attach-launch?", || -> bool {
+        crate::launch::is_multiplexer_attach_launch()
     });
 
-    // (mux-focus-host alias): enter remote-focused mode for `alias`, or pass `""`
+    // (multiplexer-focus-host alias): enter remote-focused mode for `alias`, or pass `""`
     // to return to hybrid mode.
     register_cmd!(
         reg,
         queue,
-        "mux-focus-host",
-        (alias: String) => EditorCommand::MuxFocusHost(alias)
+        "multiplexer-focus-host",
+        (alias: String) => EditorCommand::MultiplexerFocusHost(alias)
     );
 
-    // (mux-open-remote-file alias path): ask remote host `alias` to open `path`
+    // (multiplexer-open-remote-file alias path): ask remote host `alias` to open `path`
     // and switch to the remote buffer once it opens.
     register_cmd!(
         reg,
         queue,
-        "mux-open-remote-file",
-        (alias: String, path: String) => EditorCommand::MuxOpenRemoteFile { alias, path }
+        "multiplexer-open-remote-file",
+        (alias: String, path: String) => EditorCommand::MultiplexerOpenRemoteFile { alias, path }
     );
 
-    // (mux-open-remote-buffer alias remote-name): open or switch to remote buffer
+    // (multiplexer-open-remote-buffer alias remote-name): open or switch to remote buffer
     // `alias:remote-name` on connected host `alias`.
     register_cmd!(
         reg,
         queue,
-        "mux-open-remote-buffer",
-        (alias: String, remote_name: String) => EditorCommand::MuxOpenRemoteBuffer {
+        "multiplexer-open-remote-buffer",
+        (alias: String, remote_name: String) => EditorCommand::MultiplexerOpenRemoteBuffer {
             alias,
             remote_name,
         }
     );
 
-    // (mux-prompt-answer value): reply to a host-initiated remote prompt (`#f` cancels; `""` submits empty).
+    // (multiplexer-prompt-answer value): reply to a host-initiated remote prompt (`#f` cancels; `""` submits empty).
     register_cmd!(
         reg,
         queue,
-        "mux-prompt-answer",
-        (val: SteelVal) => EditorCommand::MuxPromptAnswer(prompt_opt_str(&val))
+        "multiplexer-prompt-answer",
+        (val: SteelVal) => EditorCommand::MultiplexerPromptAnswer(prompt_opt_str(&val))
     );
 
-    // (mux-set-config key value): update one field in `<state_dir>/mux/config.json`.
+    // (multiplexer-set-config key value): update one field in `<state_dir>/multiplexer/config.json`.
     register_cmd!(
         reg,
         queue,
-        "mux-set-config",
-        (key: String, value: String) => EditorCommand::MuxSetConfigField { key, value }
+        "multiplexer-set-config",
+        (key: String, value: String) => EditorCommand::MultiplexerSetConfigField { key, value }
     );
 }

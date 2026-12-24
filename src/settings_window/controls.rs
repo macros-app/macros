@@ -703,7 +703,7 @@ pub(super) enum ButtonStyle {
     Danger,
 }
 
-/// Compact button used across Mux controls and footer actions.
+/// Compact button used across Multiplexer controls and footer actions.
 pub(super) fn action_button(
     p: &Palette,
     id: impl Into<SharedString>,

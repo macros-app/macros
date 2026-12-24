@@ -1,9 +1,9 @@
 ---
-title: Buffer Multiplexer (mux)
+title: Buffer Multiplexer
 description: Share live Macros buffers over HTTPS + Tailscale with browser login, QR pairing, owner-only access control, and headless daemon mode.
 ---
 
-# Buffer Multiplexer (`mux`)
+# Buffer Multiplexer
 
 Macros includes a built-in HTTPS + WebSocket buffer multiplexer inspired by Rex. A running Macros session (or headless `macros --serve` daemon) can register its own standalone Tailscale device node in pure Rust—no Go toolchain or external Tailscale daemon required—and expose its buffers over automatic `*.ts.net` HTTPS to any other Macros instance.
 
@@ -17,15 +17,15 @@ All five Macros buffer kinds synchronize live:
 | **Grid** (`.csv`, `.xlsx`) | Viewport cell windows, live host-side formula recalculation (`=SUM(...)`, etc.), formatting, sorting, sheet mutations |
 | **Hex** | Byte-level edits (`Overwrite`, `Insert`, `Delete`) and ranged binary pagination via `/v1/buffers/{id}/bytes` |
 
-## Quick Start (`M-x mux`)
+## Quick Start (`M-x multiplexer`)
 
-Open the interactive Magit-style dashboard with **`M-x mux`**:
+Open the interactive Magit-style dashboard with **`M-x multiplexer`**:
 
 - **`s`** — Start hosting (Tailscale device via browser login, or Local HTTPS)
 - **`x`** — Stop hosting
 - **`t`** — Toggle transport between `tailscale` and `local-https`
 - **`o`** — Re-open the Tailscale browser approval URL (or Admin DNS page)
-- **`p`** — Generate a 5-minute single-use pairing code and render a **crisp inline PNG QR code** right inside `*mux*`
+- **`p`** — Generate a 5-minute single-use pairing code and render a **crisp inline PNG QR code** right inside `*multiplexer*`
 - **`y`** — Copy the `macros+pair://...` URI to the clipboard
 - **`r`** — Revoke the active pairing code
 - **`a`** — Attach or pair to a remote host (accepts `https://...` with optional bearer token, or `macros+pair://...`)
@@ -34,18 +34,18 @@ Open the interactive Magit-style dashboard with **`M-x mux`**:
 - **`d` / `D`** — Disconnect from / forget the remote host on the current line
 - **`A`** — Cycle access policy (`owner-only`, `tailnet-allowlist`, `token`)
 - **`L`** — Edit the Tailnet allowlist CSV (`alice@example.com,bob@example.com:ro`)
-- **`S` / `H`** — Explicitly share or hide a buffer from mux
+- **`S` / `H`** — Explicitly share or hide a buffer from multiplexer
 - **`K`** — Kick the connected client on the current line
 - **`c` / `?`** — Open the Magit-style transient menu
-- **`g` / `q`** — Refresh / close `*mux*`
+- **`g` / `q`** — Refresh / close `*multiplexer*`
 
 ## Remote Buffer Naming (`host:name`) & Remote-Focused Mode
 
 Once connected to one or more remote hosts, remote buffers appear with a **`host:name`** prefix (for example `workstation:main.rs`, `workstation:*magit*`, `workstation:*terminal*`):
 
-- **Hybrid mode (default after `M-x mux` attach)**: work seamlessly across local and remote buffers. **`C-x b` (`list-buffers` / `helm-buffers`)** displays your local `Buffers` source plus a **`Remote: <host>`** source for each connected host, with dimmed kind annotations (`text`, `special`, `term`, `grid`, `hex`).
-- **Remote-Focused Mode (default on `macros --attach`, toggleable anytime)**: press **`f`** in `*mux*` or `*Ibuffer*`, press **`c` → `f`** in the mux menu, or run **`M-x mux-toggle-focus`** / **`M-x mux-unfocus`** anywhere:
-  - A green **`[mux:<host>]`** badge appears on the modeline.
+- **Hybrid mode (default after `M-x multiplexer` attach)**: work seamlessly across local and remote buffers. **`C-x b` (`list-buffers` / `helm-buffers`)** displays your local `Buffers` source plus a **`Remote: <host>`** source for each connected host, with dimmed kind annotations (`text`, `special`, `term`, `grid`, `hex`).
+- **Remote-Focused Mode (default on `macros --attach`, toggleable anytime)**: press **`f`** in `*multiplexer*` or `*Ibuffer*`, press **`c` → `f`** in the multiplexer menu, or run **`M-x multiplexer-toggle-focus`** / **`M-x multiplexer-unfocus`** anywhere:
+  - A green **`[multiplexer:<host>]`** badge appears on the modeline.
   - **`C-x b`** prioritizes the focused host's buffers at the top (local buffers stay accessible below).
   - **`C-x C-b` (`ibuffer`)** shows a clean view of the focused host's buffers.
   - **`C-x C-f` / `C-x f`** opens files directly on the focused remote host (and also targets a remote host implicitly when called from a `host:name` buffer).
@@ -54,10 +54,10 @@ Once connected to one or more remote hosts, remote buffers appear with a **`host
 
 ## Security & Tailscale Access Control
 
-- **Owner-only by default (`mux-auth-policy = "owner-only"`)**: Once you approve the Macros device via Tailscale browser login, only devices logged into **your own Tailscale account** (`Peer.User == SelfNode.User`) can connect.
+- **Owner-only by default (`multiplexer-auth-policy = "owner-only"`)**: Once you approve the Macros device via Tailscale browser login, only devices logged into **your own Tailscale account** (`Peer.User == SelfNode.User`) can connect.
 - **Fail-closed for `tagged-devices`**: If a node is registered with a `tag:...` auth key (where Tailscale assigns the shared `tagged-devices` pseudo-user), `owner-only` refuses all Tailnet connections until you configure an explicit `tailnet-allowlist` or bearer `token`.
 - **Browser origin protection**: Cross-origin browser requests (`Origin` / `Sec-Fetch-Site` headers) are rejected with `403 Forbidden` to prevent CSWSH/CSRF against ambient tailnet peer auth.
-- **Sensitive buffers are excluded by default**: Buffers matching `*authinfo*`, `*secret*`, `*token*`, `*credential*`, `mcp-token`, `*gpg*`, `*.gpg`, `.env*`, `*.env`, `*.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*mcp-server*`, and `*mux*` are never listed or served unless explicitly shared via `M-x mux-share-buffer`.
+- **Sensitive buffers are excluded by default**: Buffers matching `*authinfo*`, `*secret*`, `*token*`, `*credential*`, `mcp-token`, `*gpg*`, `*.gpg`, `.env*`, `*.env`, `*.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*mcp-server*`, and `*multiplexer*` are never listed or served unless explicitly shared via `M-x multiplexer-share-buffer`.
 
 ## CLI & Headless Daemon Mode
 
@@ -66,10 +66,10 @@ Once connected to one or more remote hosts, remote buffers appear with a **`host
 macros --attach "macros+pair://macros-workstation.tailnet.ts.net?code=K7M4-Q9PX"
 
 # Override Tailscale device name or register an ephemeral node for this launch
-macros --mux-name devbox --mux-ephemeral
+macros --multiplexer-name devbox --multiplexer-ephemeral
 
 # List remote buffers in host:name format from the terminal
-macros --mux-list workstation
+macros --multiplexer-list workstation
 
 # Run a headless Macros buffer multiplexer daemon (no GUI / X11 / Wayland needed)
 macros --serve --tailscale --name buildbox src/main.rs
@@ -81,20 +81,20 @@ macros --serve --local-https --port 7820 notes.md
 The operational-transform engine, wire protocol, and pure-Rust Tailscale userspace transport live in standalone workspace crates (zero GPUI/Steel/tree-sitter dependencies) that other Rust or mobile/UniFFI projects can depend on directly:
 
 - `crates/byte-ot` — 1D byte-range operational transformation, cursor shifting, bounded revision ring, and selective undo.
-- `crates/mux-protocol` — Versioned HTTPS + WebSocket wire types (`ClientMsg`, `ServerMsg`, `SessionInfo`, `BufferSummary`), binary framing, raw deflate codec, and `macros+pair://` URI parser.
+- `crates/multiplexer-protocol` — Versioned HTTPS + WebSocket wire types (`ClientMsg`, `ServerMsg`, `SessionInfo`, `BufferSummary`), binary framing, raw deflate codec, and `macros+pair://` URI parser.
 - `crates/tailnet` — Pure-Rust Tailscale userspace node (TS2021 Noise, WireGuard, DERP, `smoltcp` TCP/IP, Let's Encrypt DNS-01 ACME `*.ts.net` certs).
 
 ## Configuration Options (`init.scm`)
 
-Settings changed in `*mux*` persist automatically to `<state_dir>/mux/config.json` and `<state_dir>/mux/hosts.json` (atomic `0600` writes). Explicit `(set-option ...)` calls in `init.scm` override saved values:
+Settings changed in `*multiplexer*` persist automatically to `<state_dir>/multiplexer/config.json` and `<state_dir>/multiplexer/hosts.json` (atomic `0600` writes). Explicit `(set-option ...)` calls in `init.scm` override saved values:
 
 ```scheme
-(set-option "mux-transport" "tailscale")                      ; "tailscale" or "local-https"
-(set-option "mux-hostname" "macros-workstation")              ; Tailscale device name
-(set-option "mux-control-url" "https://controlplane.tailscale.com") ; or your Headscale URL
-(set-option "mux-ephemeral" #f)                               ; ephemeral Tailscale device
-(set-option "mux-auth-policy" "owner-only")                   ; "owner-only" | "tailnet-allowlist" | "token"
-(set-option "mux-terminal-resize-policy" "active")            ; "active" | "smallest" | "host"
-(set-option "mux-local-https-port" 7820)                      ; port for local-https mode
-(set-option "mux-exclude-patterns" "*.secret")                ; extra glob exclusions
+(set-option "multiplexer-transport" "tailscale")                      ; "tailscale" or "local-https"
+(set-option "multiplexer-hostname" "macros-workstation")              ; Tailscale device name
+(set-option "multiplexer-control-url" "https://controlplane.tailscale.com") ; or your Headscale URL
+(set-option "multiplexer-ephemeral" #f)                               ; ephemeral Tailscale device
+(set-option "multiplexer-auth-policy" "owner-only")                   ; "owner-only" | "tailnet-allowlist" | "token"
+(set-option "multiplexer-terminal-resize-policy" "active")            ; "active" | "smallest" | "host"
+(set-option "multiplexer-local-https-port" 7820)                      ; port for local-https mode
+(set-option "multiplexer-exclude-patterns" "*.secret")                ; extra glob exclusions
 ```

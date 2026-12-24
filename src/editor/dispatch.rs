@@ -615,14 +615,14 @@ impl Editor {
     }
 
     /// Execute a single [`EditorCommand`] directly from Rust UI callers (such as
-    /// the Settings window's Mux tab).
+    /// the Settings window's Multiplexer tab).
     pub(crate) fn run_editor_command(&mut self, cmd: EditorCommand, cx: &mut Context<Self>) {
         self.apply_command(cmd, cx);
     }
 
-    /// Whether this editor window currently owns an active mux host session.
-    pub(crate) fn mux_has_active_host(&self) -> bool {
-        self.mux_host.is_some()
+    /// Whether this editor window currently owns an active multiplexer host session.
+    pub(crate) fn multiplexer_has_active_host(&self) -> bool {
+        self.multiplexer_host.is_some()
     }
 
     /// Open (or create with a helpful template) `~/.config/macros/init.scm`.

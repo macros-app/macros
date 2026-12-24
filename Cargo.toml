@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/byte-ot", "crates/highlights", "crates/mux-protocol", "crates/net", "crates/rustty", "crates/sheets", "crates/tailnet"]
+members = [".", "crates/byte-ot", "crates/highlights", "crates/multiplexer-protocol", "crates/net", "crates/rustty", "crates/sheets", "crates/tailnet"]
 
 [package]
 name = "macros"
@@ -94,7 +94,7 @@ image = { version = "0.25", default-features = false, features = [
 # jiff also formats git dates.
 uuid = { version = "1", features = ["v4"] }
 jiff = "1"
-# SHA-256 verification for self-update downloads and mux certificate pins.
+# SHA-256 verification for self-update downloads and multiplexer certificate pins.
 sha2 = "0.11"
 # Encoding + OS randomness for the Scheme crypto primitives (`base64url-encode`,
 # `hex->base64url`, `random-bytes`) that let a Steel package run an OAuth PKCE
@@ -118,14 +118,14 @@ rustc-hash = "2"
 # Pure-Rust blocking HTTP/1.1 client, RFC 6455 WebSocket client/server,
 # TLS/TCP/UDP sockets, and DNS resolver (strictly `ring` TLS).
 net = { version = "0.1", path = "crates/net" }
-# TLS primitives used directly by the local-HTTPS mux host/client (`ring` only).
+# TLS primitives used directly by the local-HTTPS multiplexer host/client (`ring` only).
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-# Buffer multiplexer (src/mux/): standalone workspace crates for 1D UTF-8 OT,
+# Buffer multiplexer (src/multiplexer/): standalone workspace crates for 1D UTF-8 OT,
 # versioned wire protocol + pairing URIs, and pure-Rust userspace Tailscale
 # transport, plus local/LAN self-signed TLS certs (strictly `ring`), snapshot
 # compression, and QR code rasterization.
 byte-ot = { version = "0.1", path = "crates/byte-ot" }
-mux-protocol = { version = "0.1", path = "crates/mux-protocol" }
+multiplexer-protocol = { version = "0.1", path = "crates/multiplexer-protocol" }
 tailnet = { version = "0.1", path = "crates/tailnet" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 flate2 = "1"

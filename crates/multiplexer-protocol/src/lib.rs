@@ -698,7 +698,7 @@ pub struct PairExchangeResponse {
     pub permissions: PeerPermissions,
 }
 
-/// Messages sent from a client to the mux host over `/v1/mux`.
+/// Messages sent from a client to the multiplexer host over `/v1/multiplexer`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -810,7 +810,7 @@ pub enum ClientMsg {
     },
 }
 
-/// Messages sent from the mux host to a client over `/v1/mux`.
+/// Messages sent from the multiplexer host to a client over `/v1/multiplexer`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {

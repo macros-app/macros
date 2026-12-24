@@ -1,5 +1,5 @@
 [package]
-name = "mux-protocol"
+name = "multiplexer-protocol"
 version = "0.1.0"
 edition = "2024"
 description = "Versioned HTTPS + WebSocket wire protocol, binary framing, deflate codec, and pairing URI parser for the Macros Buffer Multiplexer"

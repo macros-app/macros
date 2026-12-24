@@ -267,7 +267,7 @@
 ;; never spawn an unused terminal PTY.
 (define (startup-open-initial-buffer)
   (when (and (null? (session-launch-files))
-             (not (mux-attach-launch?))
+             (not (multiplexer-attach-launch?))
              (equal? (current-buffer) "*scratch*"))
     (let ((choice (or (get-option "startup-buffer") "terminal")))
       (cond

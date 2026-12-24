@@ -1,15 +1,15 @@
 //! Macros adapter over the standalone [`::tailnet`] pure-Rust Tailscale device
 //! transport crate.
 //!
-//! Wires Macros' persistence directory (`crate::mux::mux_state_dir`),
-//! browser-login launcher (`crate::update::open_url`), and [`MuxTransport`]
+//! Wires Macros' persistence directory (`crate::multiplexer::multiplexer_state_dir`),
+//! browser-login launcher (`crate::update::open_url`), and [`MultiplexerTransport`]
 //! trait onto [`::tailnet::TailnetTransport`].
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use super::{MuxConn, MuxTransport, TransportStatus};
+use super::{MultiplexerConn, MultiplexerTransport, TransportStatus};
 
 pub use ::tailnet::{OwnerCallback, StatusCallback, acme, control};
 
@@ -39,7 +39,7 @@ impl Default for TailnetConfig {
             control_url: "https://controlplane.tailscale.com".into(),
             auth_key: None,
             ephemeral: false,
-            state_dir: crate::mux::mux_state_dir(),
+            state_dir: crate::multiplexer::multiplexer_state_dir(),
             acme_directory: None,
             derp_url_override: None,
             pinned_control_fingerprint: None,
@@ -50,7 +50,7 @@ impl Default for TailnetConfig {
     }
 }
 
-/// Pure-Rust Tailscale device transport implementing [`MuxTransport`].
+/// Pure-Rust Tailscale device transport implementing [`MultiplexerTransport`].
 pub struct TailnetTransport(::tailnet::TailnetTransport);
 
 impl TailnetTransport {
@@ -87,14 +87,14 @@ impl TailnetTransport {
     }
 }
 
-impl MuxTransport for TailnetTransport {
+impl MultiplexerTransport for TailnetTransport {
     fn status(&self) -> TransportStatus {
         self.0.status()
     }
 
-    fn accept(&self) -> io::Result<MuxConn> {
+    fn accept(&self) -> io::Result<MultiplexerConn> {
         let conn = self.0.accept()?;
-        Ok(MuxConn {
+        Ok(MultiplexerConn {
             stream: conn.stream,
             peer: conn.peer,
         })

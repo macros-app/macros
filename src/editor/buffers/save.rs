@@ -312,7 +312,7 @@ impl Editor {
             pane.point = self.inactive[idx].buffer.snap(pane.point);
         }
         self.lsp_sync_document(&uri, new);
-        self.mux_host_on_doc_replaced(doc_id);
+        self.multiplexer_host_on_doc_replaced(doc_id);
     }
 
     /// Fire every `directory-changed-hook` function with `dir` as its argument, so
@@ -427,18 +427,21 @@ impl Editor {
     pub(in crate::editor) fn save_buffer_ex(&mut self, check_disk: bool, cx: &mut Context<Self>) {
         if let Some(remote) = self.active.remote.clone() {
             if let Some(conn) = self
-                .mux_clients
+                .multiplexer_clients
                 .connections
                 .get(&remote.host_alias)
                 .filter(|c| c.connected && !remote.disconnected)
             {
                 conn.handle
-                    .send(crate::mux::protocol::ClientMsg::SaveBuffer {
+                    .send(crate::multiplexer::protocol::ClientMsg::SaveBuffer {
                         buf_id: remote.remote_buf_id,
                     });
-                self.echo(format!("mux: saving {}…", self.active.name), cx);
+                self.echo(format!("multiplexer: saving {}…", self.active.name), cx);
             } else {
-                self.echo(format!("mux: not connected to '{}'", remote.host_alias), cx);
+                self.echo(
+                    format!("multiplexer: not connected to '{}'", remote.host_alias),
+                    cx,
+                );
             }
             return;
         }
@@ -657,9 +660,9 @@ impl Editor {
         // than being silently dropped from the count.
         let mut failed: Vec<String> = Vec::new();
         let mut saved_uris = Vec::new();
-        let mut saved_mux_ids = Vec::new();
+        let mut saved_multiplexer_ids = Vec::new();
         let mut written: Vec<PathBuf> = Vec::new();
-        let mut mux_remote_saves: Vec<(String, u64)> = Vec::new();
+        let mut multiplexer_remote_saves: Vec<(String, u64)> = Vec::new();
         // Remote buffers save asynchronously (network I/O stays off the UI
         // thread), each reporting its own failure.
         let mut remote = Vec::new();
@@ -670,7 +673,7 @@ impl Editor {
                 && let Some(r) = doc.remote.as_deref()
             {
                 if !r.disconnected {
-                    mux_remote_saves.push((r.host_alias.clone(), r.remote_buf_id));
+                    multiplexer_remote_saves.push((r.host_alias.clone(), r.remote_buf_id));
                 }
                 continue;
             }
@@ -703,27 +706,27 @@ impl Editor {
                         doc.mark_saved();
                         saved += 1;
                         saved_uris.push(document_uri(doc));
-                        saved_mux_ids.push(doc.id);
+                        saved_multiplexer_ids.push(doc.id);
                         written.push(path);
                     }
                     Err(err) => failed.push(format!("{}: {err}", doc.name)),
                 }
             }
         }
-        for (alias, buf_id) in mux_remote_saves {
+        for (alias, buf_id) in multiplexer_remote_saves {
             if let Some(conn) = self
-                .mux_clients
+                .multiplexer_clients
                 .connections
                 .get(&alias)
                 .filter(|c| c.connected)
             {
                 conn.handle
-                    .send(crate::mux::protocol::ClientMsg::SaveBuffer { buf_id });
+                    .send(crate::multiplexer::protocol::ClientMsg::SaveBuffer { buf_id });
                 saved += 1;
             }
         }
-        for id in saved_mux_ids {
-            self.mux_host_on_buffer_updated(id);
+        for id in saved_multiplexer_ids {
+            self.multiplexer_host_on_buffer_updated(id);
         }
         for uri in saved_uris {
             self.lsp_did_save(&uri);
@@ -738,13 +741,13 @@ impl Editor {
             && self.active.modified
             && !r.disconnected
             && let Some(conn) = self
-                .mux_clients
+                .multiplexer_clients
                 .connections
                 .get(&r.host_alias)
                 .filter(|c| c.connected)
         {
             conn.handle
-                .send(crate::mux::protocol::ClientMsg::SaveBuffer {
+                .send(crate::multiplexer::protocol::ClientMsg::SaveBuffer {
                     buf_id: r.remote_buf_id,
                 });
             saved += 1;
@@ -820,7 +823,7 @@ impl Editor {
             this.update(cx, |editor, cx| match result {
                 Ok(crate::save::SaveOutcome::Written) => {
                     editor.rewatch_file(&path, cx);
-                    editor.mux_host_on_buffer_updated(saved_id);
+                    editor.multiplexer_host_on_buffer_updated(saved_id);
                     editor.echo(format!("Wrote {name}"), cx);
                     editor.lsp_did_save(&uri);
                     editor.run_hook("after-save-hook"); // Emacs after-save-hook
@@ -1135,7 +1138,7 @@ impl Editor {
             Ok(()) => {
                 self.active.mark_saved();
                 let saved_id = self.active.id;
-                self.mux_host_on_buffer_updated(saved_id);
+                self.multiplexer_host_on_buffer_updated(saved_id);
                 self.echo(format!("Wrote {}", self.active.name), cx);
                 let uri = document_uri(&self.active);
                 self.lsp_did_save(&uri);
@@ -1214,9 +1217,9 @@ impl Editor {
         let killed_active_remote = self.active.remote.clone();
         self.lsp_close_document(&killed_uri);
         super::server::server_buffer_killed(self.active.path.as_deref());
-        self.mux_host_on_buffer_removed(killed_id);
+        self.multiplexer_host_on_buffer_removed(killed_id);
         if let Some(remote) = killed_active_remote {
-            self.mux_client_cleanup_remote(killed_id, &remote);
+            self.multiplexer_client_cleanup_remote(killed_id, &remote);
         }
         let created_scratch = self.inactive.is_empty();
         let replacement = self
@@ -1226,7 +1229,7 @@ impl Editor {
         let replacement_id = replacement.id;
         self.install_active(replacement);
         if created_scratch {
-            self.mux_host_on_buffer_added(replacement_id);
+            self.multiplexer_host_on_buffer_added(replacement_id);
         }
         // `install_active` re-pointed only the selected window; every other
         // window that showed the killed buffer follows it to the replacement
@@ -1281,8 +1284,8 @@ impl Editor {
             self.kill_active_buffer(cx);
         } else if let Some(idx) = self.inactive_index(name) {
             let doc = self.inactive.remove(idx);
-            self.mux_host_on_buffer_removed(doc.id);
-            self.mux_client_on_buffer_killed(&doc);
+            self.multiplexer_host_on_buffer_removed(doc.id);
+            self.multiplexer_client_on_buffer_killed(&doc);
             super::server::server_buffer_killed(doc.path.as_deref());
             self.end_redirect_to(name);
             self.lsp_close_document(&document_uri(&doc));

@@ -1,6 +1,6 @@
-//! Mux tab inside the Settings OS window:
-//! - Live host status + Start / Stop hosting + Open `*mux*` dashboard
-//! - Persistent host configuration (`mux/config.json`) with `init.scm` badges
+//! Multiplexer tab inside the Settings OS window:
+//! - Live host status + Start / Stop hosting + Open `*multiplexer*` dashboard
+//! - Persistent host configuration (`multiplexer/config.json`) with `init.scm` badges
 //! - Saved & connected remote hosts (Connect / Disconnect / Focus / Forget + Attach/Pair)
 
 use gpui::{
@@ -8,8 +8,8 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::mux::TerminalResizePolicy;
-use crate::mux::config::{AuthPolicyKind, TransportMode};
+use crate::multiplexer::TerminalResizePolicy;
+use crate::multiplexer::config::{AuthPolicyKind, TransportMode};
 use crate::script::EditorCommand;
 
 use super::controls::{
@@ -17,14 +17,14 @@ use super::controls::{
     text_input, toggle_switch,
 };
 use super::{
-    DropdownId, FieldId, SettingsWindow, StatusNote, dispatch_mux_command,
-    open_mux_dashboard_in_workspace,
+    DropdownId, FieldId, SettingsWindow, StatusNote, dispatch_multiplexer_command,
+    open_multiplexer_dashboard_in_workspace,
 };
 
 impl SettingsWindow {
-    pub(super) fn render_mux_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.current_mux_snapshot(cx);
-        let cfg = self.current_mux_config(cx);
+    pub(super) fn render_multiplexer_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let snap = self.current_multiplexer_snapshot(cx);
+        let cfg = self.current_multiplexer_config(cx);
 
         // --- Card 1: Host Status & Start/Stop Controls -----------------------
         let (dot_color, status_label) = if !snap.host_active {
@@ -58,11 +58,11 @@ impl SettingsWindow {
         let primary_host_btn = if is_active {
             action_button(
                 p,
-                "mux-stop-host",
+                "multiplexer-stop-host",
                 "Stop Hosting",
                 ButtonStyle::Danger,
                 |this, cx| {
-                    dispatch_mux_command(EditorCommand::MuxHostStop, cx);
+                    dispatch_multiplexer_command(EditorCommand::MultiplexerHostStop, cx);
                     this.status_note = Some(StatusNote::Info("Server stopped".into()));
                     cx.notify();
                 },
@@ -72,12 +72,12 @@ impl SettingsWindow {
             let tr = transport_for_start.clone();
             action_button(
                 p,
-                "mux-start-host",
+                "multiplexer-start-host",
                 "Start Hosting",
                 ButtonStyle::Primary,
                 move |this, cx| {
-                    dispatch_mux_command(
-                        EditorCommand::MuxHostStart {
+                    dispatch_multiplexer_command(
+                        EditorCommand::MultiplexerHostStart {
                             transport: tr.clone(),
                         },
                         cx,
@@ -91,10 +91,10 @@ impl SettingsWindow {
 
         let open_dashboard_btn = action_button(
             p,
-            "mux-open-dashboard",
-            "Open *mux* Dashboard",
+            "multiplexer-open-dashboard",
+            "Open *multiplexer* Dashboard",
             ButtonStyle::Secondary,
-            |_, cx| open_mux_dashboard_in_workspace(cx),
+            |_, cx| open_multiplexer_dashboard_in_workspace(cx),
             cx,
         );
 
@@ -159,7 +159,7 @@ impl SettingsWindow {
             let copy_url = snap.host_url.clone();
             host_btn_row = host_btn_row.child(action_button(
                 p,
-                "mux-copy-url",
+                "multiplexer-copy-url",
                 "Copy URL",
                 ButtonStyle::Secondary,
                 move |this, cx| {
@@ -175,7 +175,7 @@ impl SettingsWindow {
             let auth_url = snap.host_auth_url.clone();
             host_btn_row = host_btn_row.child(action_button(
                 p,
-                "mux-open-auth-url",
+                "multiplexer-open-auth-url",
                 "Open Browser URL",
                 ButtonStyle::Primary,
                 move |this, cx| {
@@ -215,12 +215,12 @@ impl SettingsWindow {
                 p,
                 "Transport",
                 "Network transport used when hosting this session",
-                self.is_overridden("mux-transport", cx),
+                self.is_overridden("multiplexer-transport", cx),
                 None,
                 dropdown(
                     self,
                     p,
-                    DropdownId::MuxTransport,
+                    DropdownId::MultiplexerTransport,
                     transport_label.to_string(),
                     vec![
                         DropdownItem {
@@ -235,8 +235,8 @@ impl SettingsWindow {
                     false,
                     220.,
                     |_, val, cx| {
-                        dispatch_mux_command(
-                            EditorCommand::MuxSetConfigField {
+                        dispatch_multiplexer_command(
+                            EditorCommand::MultiplexerSetConfigField {
                                 key: "transport".into(),
                                 value: val,
                             },
@@ -250,9 +250,16 @@ impl SettingsWindow {
                 p,
                 "Device Name",
                 "Hostname advertised on Tailscale or in remote buffer prefixes",
-                self.is_overridden("mux-hostname", cx),
+                self.is_overridden("multiplexer-hostname", cx),
                 None,
-                text_input(self, p, FieldId::MuxHostname, "macros-host", Some(220.), cx),
+                text_input(
+                    self,
+                    p,
+                    FieldId::MultiplexerHostname,
+                    "macros-host",
+                    Some(220.),
+                    cx,
+                ),
             ),
         ];
 
@@ -261,9 +268,16 @@ impl SettingsWindow {
                 p,
                 "Local HTTPS Port",
                 "TCP port bound on localhost for Local HTTPS mode",
-                self.is_overridden("mux-local-https-port", cx),
+                self.is_overridden("multiplexer-local-https-port", cx),
                 None,
-                text_input(self, p, FieldId::MuxLocalPort, "7820", Some(110.), cx),
+                text_input(
+                    self,
+                    p,
+                    FieldId::MultiplexerLocalPort,
+                    "7820",
+                    Some(110.),
+                    cx,
+                ),
             ));
         } else {
             let auth_label = match cfg.auth_policy {
@@ -275,12 +289,12 @@ impl SettingsWindow {
                 p,
                 "Auth Policy",
                 "Who on your tailnet may connect to this host",
-                self.is_overridden("mux-auth-policy", cx),
+                self.is_overridden("multiplexer-auth-policy", cx),
                 None,
                 dropdown(
                     self,
                     p,
-                    DropdownId::MuxAuthPolicy,
+                    DropdownId::MultiplexerAuthPolicy,
                     auth_label.to_string(),
                     vec![
                         DropdownItem {
@@ -299,8 +313,8 @@ impl SettingsWindow {
                     false,
                     180.,
                     |_, val, cx| {
-                        dispatch_mux_command(
-                            EditorCommand::MuxSetConfigField {
+                        dispatch_multiplexer_command(
+                            EditorCommand::MultiplexerSetConfigField {
                                 key: "auth-policy".into(),
                                 value: val,
                             },
@@ -321,7 +335,7 @@ impl SettingsWindow {
                     text_input(
                         self,
                         p,
-                        FieldId::MuxAllowlist,
+                        FieldId::MultiplexerAllowlist,
                         "alice@example.com, bob@example.com:ro",
                         Some(260.),
                         cx,
@@ -333,15 +347,15 @@ impl SettingsWindow {
                 p,
                 "Ephemeral Node",
                 "Register as an ephemeral Tailscale device that auto-removes when stopped",
-                self.is_overridden("mux-ephemeral", cx),
+                self.is_overridden("multiplexer-ephemeral", cx),
                 None,
                 toggle_switch(
                     p,
-                    "toggle-mux-ephemeral",
+                    "toggle-multiplexer-ephemeral",
                     cfg.ephemeral,
                     |_, next, cx| {
-                        dispatch_mux_command(
-                            EditorCommand::MuxSetConfigField {
+                        dispatch_multiplexer_command(
+                            EditorCommand::MultiplexerSetConfigField {
                                 key: "ephemeral".into(),
                                 value: if next { "true" } else { "false" }.into(),
                             },
@@ -356,12 +370,12 @@ impl SettingsWindow {
                 p,
                 "Control Plane URL",
                 "Tailscale or Headscale coordination server URL",
-                self.is_overridden("mux-control-url", cx),
+                self.is_overridden("multiplexer-control-url", cx),
                 None,
                 text_input(
                     self,
                     p,
-                    FieldId::MuxControlUrl,
+                    FieldId::MultiplexerControlUrl,
                     "https://controlplane.tailscale.com",
                     Some(260.),
                     cx,
@@ -378,12 +392,12 @@ impl SettingsWindow {
             p,
             "Terminal Resize Policy",
             "Which client controls PTY dimensions for shared terminals",
-            self.is_overridden("mux-terminal-resize-policy", cx),
+            self.is_overridden("multiplexer-terminal-resize-policy", cx),
             None,
             dropdown(
                 self,
                 p,
-                DropdownId::MuxResizePolicy,
+                DropdownId::MultiplexerResizePolicy,
                 resize_label.to_string(),
                 vec![
                     DropdownItem {
@@ -402,8 +416,8 @@ impl SettingsWindow {
                 false,
                 168.,
                 |_, val, cx| {
-                    dispatch_mux_command(
-                        EditorCommand::MuxSetConfigField {
+                    dispatch_multiplexer_command(
+                        EditorCommand::MultiplexerSetConfigField {
                             key: "resize-policy".into(),
                             value: val,
                         },
@@ -418,12 +432,12 @@ impl SettingsWindow {
             p,
             "Excluded Buffers",
             "Comma-separated glob patterns kept private unless explicitly shared",
-            self.is_overridden("mux-exclude-patterns", cx),
+            self.is_overridden("multiplexer-exclude-patterns", cx),
             None,
             text_input(
                 self,
                 p,
-                FieldId::MuxExcludePatterns,
+                FieldId::MultiplexerExcludePatterns,
                 "*authinfo*, .env*, *.pem",
                 Some(260.),
                 cx,
@@ -431,7 +445,8 @@ impl SettingsWindow {
         ));
 
         // --- Card 3: Saved & Connected Remote Hosts --------------------------
-        let saved_full = crate::mux::config::load_hosts(&crate::mux::mux_state_dir());
+        let saved_full =
+            crate::multiplexer::config::load_hosts(&crate::multiplexer::multiplexer_state_dir());
         let mut host_rows: Vec<AnyElement> = Vec::new();
 
         // Connected hosts first
@@ -504,12 +519,12 @@ impl SettingsWindow {
                         .when(conn.connected, |d| {
                             d.child(action_button(
                                 p,
-                                format!("mux-focus-{idx}"),
+                                format!("multiplexer-focus-{idx}"),
                                 if is_focused { "Unfocus" } else { "Focus" },
                                 ButtonStyle::Secondary,
                                 move |this, cx| {
-                                    dispatch_mux_command(
-                                        EditorCommand::MuxFocusHost(if is_focused {
+                                    dispatch_multiplexer_command(
+                                        EditorCommand::MultiplexerFocusHost(if is_focused {
                                             String::new()
                                         } else {
                                             focus_alias.clone()
@@ -524,12 +539,12 @@ impl SettingsWindow {
                         })
                         .child(action_button(
                             p,
-                            format!("mux-disc-{idx}"),
+                            format!("multiplexer-disc-{idx}"),
                             "Disconnect",
                             ButtonStyle::Secondary,
                             move |this, cx| {
-                                dispatch_mux_command(
-                                    EditorCommand::MuxDisconnect(disc_alias.clone()),
+                                dispatch_multiplexer_command(
+                                    EditorCommand::MultiplexerDisconnect(disc_alias.clone()),
                                     cx,
                                 );
                                 this.status_note = None;
@@ -539,16 +554,16 @@ impl SettingsWindow {
                         ))
                         .child(action_button(
                             p,
-                            format!("mux-forget-conn-{idx}"),
+                            format!("multiplexer-forget-conn-{idx}"),
                             "Forget",
                             ButtonStyle::Danger,
                             move |this, cx| {
-                                dispatch_mux_command(
-                                    EditorCommand::MuxDisconnect(forget_alias.clone()),
+                                dispatch_multiplexer_command(
+                                    EditorCommand::MultiplexerDisconnect(forget_alias.clone()),
                                     cx,
                                 );
-                                dispatch_mux_command(
-                                    EditorCommand::MuxRemoveSavedHost(forget_alias.clone()),
+                                dispatch_multiplexer_command(
+                                    EditorCommand::MultiplexerRemoveSavedHost(forget_alias.clone()),
                                     cx,
                                 );
                                 this.status_note = None;
@@ -617,12 +632,12 @@ impl SettingsWindow {
                         .gap(px(6.))
                         .child(action_button(
                             p,
-                            format!("mux-connect-{idx}"),
+                            format!("multiplexer-connect-{idx}"),
                             "Connect",
                             ButtonStyle::Primary,
                             move |this, cx| {
-                                dispatch_mux_command(
-                                    EditorCommand::MuxConnect {
+                                dispatch_multiplexer_command(
+                                    EditorCommand::MultiplexerConnect {
                                         alias: alias.clone(),
                                         url: url.clone(),
                                         token: token.clone(),
@@ -638,12 +653,12 @@ impl SettingsWindow {
                         ))
                         .child(action_button(
                             p,
-                            format!("mux-forget-saved-{idx}"),
+                            format!("multiplexer-forget-saved-{idx}"),
                             "Forget",
                             ButtonStyle::Danger,
                             move |this, cx| {
-                                dispatch_mux_command(
-                                    EditorCommand::MuxRemoveSavedHost(forget_alias.clone()),
+                                dispatch_multiplexer_command(
+                                    EditorCommand::MultiplexerRemoveSavedHost(forget_alias.clone()),
                                     cx,
                                 );
                                 this.status_note = None;
@@ -689,7 +704,7 @@ impl SettingsWindow {
                     .child(div().flex_1().min_w_0().child(text_input(
                         self,
                         p,
-                        FieldId::MuxAttachTarget,
+                        FieldId::MultiplexerAttachTarget,
                         "macros+pair://... or https://host.ts.net",
                         None,
                         cx,
@@ -697,17 +712,17 @@ impl SettingsWindow {
                     .child(text_input(
                         self,
                         p,
-                        FieldId::MuxAttachAlias,
+                        FieldId::MultiplexerAttachAlias,
                         "Alias (optional)",
                         Some(130.),
                         cx,
                     ))
                     .child(action_button(
                         p,
-                        "mux-attach-submit",
+                        "multiplexer-attach-submit",
                         "Attach",
                         ButtonStyle::Primary,
-                        |this, cx| this.submit_mux_attach(cx),
+                        |this, cx| this.submit_multiplexer_attach(cx),
                         cx,
                     )),
             )

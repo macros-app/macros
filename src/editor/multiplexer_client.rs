@@ -1,4 +1,4 @@
-//! Client-side editor integration for the HTTPS Buffer Multiplexer (`src/mux/`).
+//! Client-side editor integration for the HTTPS Buffer Multiplexer (`src/multiplexer/`).
 //!
 //! Manages connections to one or more remote Macros hosts, presents remote
 //! buffers using the `host:name` naming convention (e.g. `workstation:main.rs`,
@@ -16,21 +16,23 @@ use gpui::{AsyncApp, Context, Task, WeakEntity};
 use unicode_width::UnicodeWidthChar as _;
 
 use super::*;
-use crate::mux::client::{
-    MuxClientConfig, MuxClientEvent, MuxClientHandle, default_alias_for_url, normalize_base_url,
-    pair_exchange,
+use crate::multiplexer::client::{
+    MultiplexerClientConfig, MultiplexerClientEvent, MultiplexerClientHandle,
+    default_alias_for_url, normalize_base_url, pair_exchange,
 };
-use crate::mux::config::{
-    AuthPolicyKind, SavedHost, SavedMuxConfig, TransportMode, load_config, load_hosts,
+use crate::multiplexer::config::{
+    AuthPolicyKind, SavedHost, SavedMultiplexerConfig, TransportMode, load_config, load_hosts,
     parse_pair_uri, upsert_host,
 };
-use crate::mux::ot::{transform_batch, transform_pos};
-use crate::mux::protocol::{
+use crate::multiplexer::ot::{transform_batch, transform_pos};
+use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, CursorState, DecorationState, ErrorCode, GridAppliedDelta,
     GridMeta, GridMutation, GridViewportData, HexMutation, PromptKind, RemotePeerCursor, ServerMsg,
     SessionInfo, SpecialInput, ViewportHint, WireGridCell, WireTermSnapshot,
 };
-use crate::mux::{BufferId, BufferKind, mux_cache_dir, mux_state_dir, write_bytes_atomic_private};
+use crate::multiplexer::{
+    BufferId, BufferKind, multiplexer_cache_dir, multiplexer_state_dir, write_bytes_atomic_private,
+};
 
 fn default_client_name() -> String {
     std::env::var("USER")
@@ -147,12 +149,12 @@ impl RemoteTerminalState {
     }
 }
 
-/// Active connection to one remote mux host.
-pub(crate) struct MuxHostConnection {
+/// Active connection to one remote multiplexer host.
+pub(crate) struct MultiplexerHostConnection {
     pub conn_id: u64,
     pub alias: String,
     pub url: String,
-    pub handle: MuxClientHandle,
+    pub handle: MultiplexerClientHandle,
     pub client_id: u64,
     pub last_session_id: Option<String>,
     pub session: Option<SessionInfo>,
@@ -162,10 +164,10 @@ pub(crate) struct MuxHostConnection {
 }
 
 /// Internal events sent from background client/pair/blob workers into GPUI.
-pub(crate) enum MuxClientUiEvent {
+pub(crate) enum MultiplexerClientUiEvent {
     Client {
         conn_id: u64,
-        event: MuxClientEvent,
+        event: MultiplexerClientEvent,
     },
     PairComplete {
         alias: String,
@@ -189,8 +191,8 @@ pub(crate) enum MuxClientUiEvent {
 /// Manager owned by [`Editor`] holding all remote host connections and remote
 /// terminal snapshots.
 #[derive(Default)]
-pub(crate) struct MuxClientManager {
-    pub connections: HashMap<String, MuxHostConnection>,
+pub(crate) struct MultiplexerClientManager {
+    pub connections: HashMap<String, MultiplexerHostConnection>,
     pub remote_terminals: HashMap<u64, RemoteTerminalState>,
     /// Active remote-focused host alias (`None` = hybrid local+remote mode).
     pub focused_host: Option<String>,
@@ -200,7 +202,7 @@ pub(crate) struct MuxClientManager {
     /// Pending `OpenFile` paths per host so `BufferAdded` automatically opens
     /// and switches to the newly opened remote file buffer.
     pending_open_files: HashMap<String, Vec<String>>,
-    tx: Option<futures::channel::mpsc::UnboundedSender<MuxClientUiEvent>>,
+    tx: Option<futures::channel::mpsc::UnboundedSender<MultiplexerClientUiEvent>>,
     _drain: Option<Task<()>>,
     next_conn_id: u64,
     next_op_id: u64,
@@ -211,7 +213,7 @@ pub(crate) struct MuxClientManager {
     pub active_remote_transient: Option<(String, u64, BufferId)>,
 }
 
-impl MuxClientManager {
+impl MultiplexerClientManager {
     fn alloc_conn_id(&mut self) -> u64 {
         self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
         self.next_conn_id
@@ -219,14 +221,14 @@ impl MuxClientManager {
     fn ensure_drain(
         &mut self,
         cx: &mut Context<Editor>,
-    ) -> futures::channel::mpsc::UnboundedSender<MuxClientUiEvent> {
+    ) -> futures::channel::mpsc::UnboundedSender<MultiplexerClientUiEvent> {
         if let Some(tx) = &self.tx {
             return tx.clone();
         }
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let weak = cx.entity().downgrade();
         let task = cx.spawn(async move |_, cx| {
-            drain_mux_client(weak, rx, cx).await;
+            drain_multiplexer_client(weak, rx, cx).await;
         });
         self.tx = Some(tx.clone());
         self._drain = Some(task);
@@ -245,7 +247,7 @@ impl MuxClientManager {
     }
 }
 
-impl Drop for MuxClientManager {
+impl Drop for MultiplexerClientManager {
     fn drop(&mut self) {
         for conn in self.connections.values() {
             conn.handle.close();
@@ -253,14 +255,14 @@ impl Drop for MuxClientManager {
     }
 }
 
-async fn drain_mux_client(
+async fn drain_multiplexer_client(
     editor: WeakEntity<Editor>,
-    mut rx: futures::channel::mpsc::UnboundedReceiver<MuxClientUiEvent>,
+    mut rx: futures::channel::mpsc::UnboundedReceiver<MultiplexerClientUiEvent>,
     cx: &mut AsyncApp,
 ) {
     while let Some(ev) = rx.next().await {
         let keep = editor
-            .update(cx, |ed, cx| ed.handle_mux_client_event(ev, cx))
+            .update(cx, |ed, cx| ed.handle_multiplexer_client_event(ev, cx))
             .is_ok();
         if !keep {
             break;
@@ -271,11 +273,11 @@ async fn drain_mux_client(
 impl Editor {
     // ── Public / Scheme-triggered client lifecycle ──────────────────────────
 
-    /// Connect to a remote Macros mux host (`url`) under local short name `alias`.
+    /// Connect to a remote Macros multiplexer host (`url`) under local short name `alias`.
     /// Preserves any stored bearer token / certificate fingerprint in `hosts.json`
     /// when `token` or `pinned_fingerprint` is omitted (so reconnecting via `RET`
-    /// in `*mux*` never erases saved credentials!).
-    pub(crate) fn mux_connect(
+    /// in `*multiplexer*` never erases saved credentials!).
+    pub(crate) fn multiplexer_connect(
         &mut self,
         alias: String,
         url: String,
@@ -287,7 +289,7 @@ impl Editor {
         let norm_url = match normalize_base_url(&url) {
             Ok(u) => u,
             Err(e) => {
-                self.echo(format!("mux: invalid URL: {e}"), cx);
+                self.echo(format!("multiplexer: invalid URL: {e}"), cx);
                 return;
             }
         };
@@ -301,7 +303,7 @@ impl Editor {
         };
 
         // Inherit stored token / fingerprint from `hosts.json` if not explicitly provided.
-        let existing_saved = load_hosts(&mux_state_dir())
+        let existing_saved = load_hosts(&multiplexer_state_dir())
             .into_iter()
             .find(|h| h.alias == alias || h.url == norm_url);
         let token = token
@@ -313,26 +315,26 @@ impl Editor {
                 .and_then(|s| s.cert_fingerprint.clone())
         });
 
-        if let Some(old) = self.mux_clients.connections.remove(&alias) {
+        if let Some(old) = self.multiplexer_clients.connections.remove(&alias) {
             old.handle.close();
         }
 
-        let conn_id = self.mux_clients.alloc_conn_id();
-        let tx = self.mux_clients.ensure_drain(cx);
-        let cfg = MuxClientConfig {
+        let conn_id = self.multiplexer_clients.alloc_conn_id();
+        let tx = self.multiplexer_clients.ensure_drain(cx);
+        let cfg = MultiplexerClientConfig {
             alias: alias.clone(),
             url: norm_url.clone(),
             token: token.clone(),
             pinned_fingerprint: pinned_fingerprint.clone(),
             client_name: default_client_name(),
         };
-        let handle = MuxClientHandle::spawn(cfg, move |event| {
-            let _ = tx.unbounded_send(MuxClientUiEvent::Client { conn_id, event });
+        let handle = MultiplexerClientHandle::spawn(cfg, move |event| {
+            let _ = tx.unbounded_send(MultiplexerClientUiEvent::Client { conn_id, event });
         });
 
-        self.mux_clients.connections.insert(
+        self.multiplexer_clients.connections.insert(
             alias.clone(),
-            MuxHostConnection {
+            MultiplexerHostConnection {
                 conn_id,
                 alias: alias.clone(),
                 url: norm_url.clone(),
@@ -348,7 +350,7 @@ impl Editor {
 
         if save_to_hosts {
             let _ = upsert_host(
-                &mux_state_dir(),
+                &multiplexer_state_dir(),
                 SavedHost {
                     alias: alias.clone(),
                     url: norm_url,
@@ -358,13 +360,13 @@ impl Editor {
             );
         }
 
-        self.echo(format!("mux: connecting to {alias}…"), cx);
-        self.mux_ui_changed(cx);
+        self.echo(format!("multiplexer: connecting to {alias}…"), cx);
+        self.multiplexer_ui_changed(cx);
     }
 
     /// Pair with a remote host using a `macros+pair://...` URI, save the
     /// returned persistent token to `hosts.json`, and connect immediately!
-    pub(crate) fn mux_pair_and_connect(
+    pub(crate) fn multiplexer_pair_and_connect(
         &mut self,
         pair_uri_raw: String,
         alias_override: Option<String>,
@@ -373,13 +375,16 @@ impl Editor {
         let pair_uri = match parse_pair_uri(&pair_uri_raw) {
             Ok(p) => p,
             Err(e) => {
-                self.echo(format!("mux: invalid pairing URI: {e}"), cx);
+                self.echo(format!("multiplexer: invalid pairing URI: {e}"), cx);
                 return;
             }
         };
-        let tx = self.mux_clients.ensure_drain(cx);
+        let tx = self.multiplexer_clients.ensure_drain(cx);
         let client_name = default_client_name();
-        self.echo(format!("mux: pairing with {}…", pair_uri.authority), cx);
+        self.echo(
+            format!("multiplexer: pairing with {}…", pair_uri.authority),
+            cx,
+        );
 
         std::thread::spawn(move || match pair_exchange(&pair_uri, &client_name) {
             Ok(resp) => {
@@ -393,7 +398,7 @@ impl Editor {
                         }
                     });
                 let fp = resp.cert_fingerprint.or(pair_uri.fingerprint.clone());
-                let _ = tx.unbounded_send(MuxClientUiEvent::PairComplete {
+                let _ = tx.unbounded_send(MultiplexerClientUiEvent::PairComplete {
                     alias,
                     url: pair_uri.base_url(),
                     token: resp.token.unwrap_or_default(),
@@ -402,89 +407,98 @@ impl Editor {
                 });
             }
             Err(reason) => {
-                let _ = tx.unbounded_send(MuxClientUiEvent::PairFailed { reason });
+                let _ = tx.unbounded_send(MultiplexerClientUiEvent::PairFailed { reason });
             }
         });
     }
 
     /// Disconnect from host `alias` and mark any open `alias:*` buffers disconnected.
-    pub(crate) fn mux_disconnect(&mut self, alias: &str, cx: &mut Context<Self>) {
-        if let Some(conn) = self.mux_clients.connections.remove(alias) {
+    pub(crate) fn multiplexer_disconnect(&mut self, alias: &str, cx: &mut Context<Self>) {
+        if let Some(conn) = self.multiplexer_clients.connections.remove(alias) {
             conn.handle.close();
             self.mark_host_docs_disconnected(alias, true);
-            self.mux_clients.pending_open_files.remove(alias);
+            self.multiplexer_clients.pending_open_files.remove(alias);
             if self
-                .mux_clients
+                .multiplexer_clients
                 .active_remote_prompt
                 .as_ref()
                 .is_some_and(|(a, _)| a == alias)
             {
-                self.mux_clients.active_remote_prompt = None;
+                self.multiplexer_clients.active_remote_prompt = None;
             }
             if self
-                .mux_clients
+                .multiplexer_clients
                 .active_remote_transient
                 .as_ref()
                 .is_some_and(|(a, _, _)| a == alias)
             {
-                self.mux_clients.active_remote_transient = None;
+                self.multiplexer_clients.active_remote_transient = None;
                 self.transient = None;
             }
-            if self.mux_clients.focused_host.as_deref() == Some(alias) {
-                self.mux_clients.focused_host = None;
-                self.mux_clients.auto_focus_on_attach = false;
-                self.set_mode_line_slot("mux-focus".into(), String::new());
+            if self.multiplexer_clients.focused_host.as_deref() == Some(alias) {
+                self.multiplexer_clients.focused_host = None;
+                self.multiplexer_clients.auto_focus_on_attach = false;
+                self.set_mode_line_slot("multiplexer-focus".into(), String::new());
             }
-            self.echo(format!("mux: disconnected from {alias}"), cx);
-            self.mux_ui_changed(cx);
+            self.echo(format!("multiplexer: disconnected from {alias}"), cx);
+            self.multiplexer_ui_changed(cx);
         }
     }
 
     /// Enable one-shot auto-focus + auto-open for a `macros --attach` launch.
-    pub(crate) fn mux_set_auto_focus_on_attach(&mut self, enabled: bool) {
-        self.mux_clients.auto_focus_on_attach = enabled;
+    pub(crate) fn multiplexer_set_auto_focus_on_attach(&mut self, enabled: bool) {
+        self.multiplexer_clients.auto_focus_on_attach = enabled;
     }
 
-    /// True if a mux client connection exists under `alias`.
-    pub(crate) fn mux_has_connection(&self, alias: &str) -> bool {
-        self.mux_clients.connections.contains_key(alias)
+    /// True if a multiplexer client connection exists under `alias`.
+    pub(crate) fn multiplexer_has_connection(&self, alias: &str) -> bool {
+        self.multiplexer_clients.connections.contains_key(alias)
     }
 
     /// Enter remote-focused mode for `alias`, or exit back to hybrid mode (`None`).
-    pub(crate) fn mux_set_focused_host(&mut self, alias: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn multiplexer_set_focused_host(
+        &mut self,
+        alias: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         match alias {
             Some(target) => {
-                if !self.mux_clients.connections.contains_key(&target) {
+                if !self.multiplexer_clients.connections.contains_key(&target) {
                     self.echo(
-                        format!("mux: host '{target}' is not connected; cannot focus"),
+                        format!("multiplexer: host '{target}' is not connected; cannot focus"),
                         cx,
                     );
                     return;
                 }
-                self.mux_clients.focused_host = Some(target.clone());
-                self.set_mode_line_slot("mux-focus".into(), format!("mux:{target}"));
+                self.multiplexer_clients.focused_host = Some(target.clone());
+                self.set_mode_line_slot(
+                    "multiplexer-focus".into(),
+                    format!("multiplexer:{target}"),
+                );
                 self.echo(
                     format!(
-                        "mux: remote-focused on {target} (C-x b / C-x C-f target {target}; M-x mux-toggle-focus to exit)"
+                        "multiplexer: remote-focused on {target} (C-x b / C-x C-f target {target}; M-x multiplexer-toggle-focus to exit)"
                     ),
                     cx,
                 );
             }
             None => {
-                let prev = self.mux_clients.focused_host.take();
-                self.mux_clients.auto_focus_on_attach = false;
-                self.set_mode_line_slot("mux-focus".into(), String::new());
+                let prev = self.multiplexer_clients.focused_host.take();
+                self.multiplexer_clients.auto_focus_on_attach = false;
+                self.set_mode_line_slot("multiplexer-focus".into(), String::new());
                 if let Some(p) = prev {
                     self.echo(
-                        format!("mux: exited remote-focused mode for {p} (back to hybrid mode)"),
+                        format!(
+                            "multiplexer: exited remote-focused mode for {p} (back to hybrid mode)"
+                        ),
                         cx,
                     );
                 } else {
-                    self.echo("mux: already in hybrid mode", cx);
+                    self.echo("multiplexer: already in hybrid mode", cx);
                 }
             }
         }
-        self.mux_ui_changed(cx);
+        self.multiplexer_ui_changed(cx);
         if self.active.name == "*Ibuffer*" {
             self.run_script("(ibuffer-refresh)", cx);
         }
@@ -492,13 +506,18 @@ impl Editor {
 
     /// Ask connected remote host `alias` to open `path`, then automatically open
     /// and switch to the remote buffer once advertised.
-    pub(crate) fn mux_open_remote_file(&mut self, alias: &str, path: &str, cx: &mut Context<Self>) {
+    pub(crate) fn multiplexer_open_remote_file(
+        &mut self,
+        alias: &str,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return;
         }
-        let Some(conn) = self.mux_clients.connections.get(alias) else {
-            self.echo(format!("mux: host '{alias}' is not connected"), cx);
+        let Some(conn) = self.multiplexer_clients.connections.get(alias) else {
+            self.echo(format!("multiplexer: host '{alias}' is not connected"), cx);
             return;
         };
         // If this path is already open on the remote host, switch straight to it.
@@ -508,11 +527,11 @@ impl Editor {
             .find(|b| b.path.as_deref() == Some(trimmed) || b.name == trimmed)
             .map(|b| b.name.clone())
         {
-            self.mux_open_remote_buffer(alias, &existing, cx);
+            self.multiplexer_open_remote_buffer(alias, &existing, cx);
             return;
         }
         let handle = conn.handle.clone();
-        self.mux_clients
+        self.multiplexer_clients
             .pending_open_files
             .entry(alias.to_string())
             .or_default()
@@ -520,19 +539,19 @@ impl Editor {
         handle.send(ClientMsg::OpenFile {
             path: trimmed.to_string(),
         });
-        self.echo(format!("mux: opening {alias}:{trimmed}…"), cx);
+        self.echo(format!("multiplexer: opening {alias}:{trimmed}…"), cx);
     }
 
     /// Open (or switch to) a remote buffer `remote_name` on connected host `alias`.
     /// The local buffer is named `host:name` (`remote_buffer_name(alias, remote_name)`).
-    pub(crate) fn mux_open_remote_buffer(
+    pub(crate) fn multiplexer_open_remote_buffer(
         &mut self,
         alias: &str,
         remote_name: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(conn) = self.mux_clients.connections.get(alias) else {
-            self.echo(format!("mux: host '{alias}' is not connected"), cx);
+        let Some(conn) = self.multiplexer_clients.connections.get(alias) else {
+            self.echo(format!("multiplexer: host '{alias}' is not connected"), cx);
             return;
         };
         let Some(summary) = conn
@@ -542,7 +561,7 @@ impl Editor {
             .cloned()
         else {
             self.echo(
-                format!("mux: remote buffer '{remote_name}' not found on {alias}"),
+                format!("multiplexer: remote buffer '{remote_name}' not found on {alias}"),
                 cx,
             );
             return;
@@ -581,7 +600,7 @@ impl Editor {
 
         if summary.kind == BufferKind::Terminal {
             let term_id = REMOTE_TERM_ID_BIT | doc_id;
-            self.mux_clients.remote_terminals.insert(
+            self.multiplexer_clients.remote_terminals.insert(
                 term_id,
                 RemoteTerminalState {
                     term_id,
@@ -614,7 +633,7 @@ impl Editor {
             last_seen_rev: None,
             viewport: None,
         });
-        self.publish_mux_ui_snapshot();
+        self.publish_multiplexer_ui_snapshot();
         cx.notify();
     }
 
@@ -623,7 +642,7 @@ impl Editor {
     /// Called by `apply_tracked_replace` when the local user edits a remote Text buffer.
     /// Uses single-in-flight Jupiter OT: at most one unacknowledged `TextEdit` is
     /// in flight per buffer; additional edits accumulate in `pending` and flush on ACK.
-    pub(super) fn mux_client_on_local_text_edit(
+    pub(super) fn multiplexer_client_on_local_text_edit(
         &mut self,
         doc_id: BufferId,
         start: usize,
@@ -654,13 +673,13 @@ impl Editor {
             return;
         }
 
-        let op_id = self.mux_clients.alloc_op_id();
+        let op_id = self.multiplexer_clients.alloc_op_id();
         if let Some(doc_mut) = self.doc_by_id_mut(doc_id)
             && let Some(r) = doc_mut.remote.as_deref_mut()
         {
             r.inflight = Some((op_id, vec![edit.clone()]));
         }
-        if let Some(conn) = self.mux_clients.connections.get(&alias) {
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
             conn.handle.send(ClientMsg::TextEdit {
                 buf_id: remote_buf_id,
                 base_rev,
@@ -672,7 +691,7 @@ impl Editor {
 
     /// Forward a keystroke in a remote Special buffer to the host as `SpecialAction`.
     /// Returns `true` if handled (the active buffer is a remote Special buffer).
-    pub(super) fn mux_client_handle_special_key(&mut self, chord: &str) -> bool {
+    pub(super) fn multiplexer_client_handle_special_key(&mut self, chord: &str) -> bool {
         let Some(remote) = self.active.remote.as_deref() else {
             return false;
         };
@@ -682,7 +701,7 @@ impl Editor {
         let alias = remote.host_alias.clone();
         let buf_id = remote.remote_buf_id;
         let point = self.point();
-        if let Some(conn) = self.mux_clients.connections.get(&alias) {
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
             conn.handle.send(ClientMsg::SpecialAction {
                 buf_id,
                 point,
@@ -697,7 +716,11 @@ impl Editor {
 
     /// Forward a Grid mutation from the local client to the remote host.
     #[allow(dead_code)]
-    pub(crate) fn mux_client_send_grid_op(&mut self, doc_id: BufferId, op: GridMutation) -> bool {
+    pub(crate) fn multiplexer_client_send_grid_op(
+        &mut self,
+        doc_id: BufferId,
+        op: GridMutation,
+    ) -> bool {
         let Some(doc) = self.doc_by_id(doc_id) else {
             return false;
         };
@@ -710,8 +733,8 @@ impl Editor {
         let alias = remote.host_alias.clone();
         let buf_id = remote.remote_buf_id;
         let base_rev = remote.rev;
-        let client_op_id = self.mux_clients.alloc_op_id();
-        if let Some(conn) = self.mux_clients.connections.get(&alias) {
+        let client_op_id = self.multiplexer_clients.alloc_op_id();
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
             conn.handle.send(ClientMsg::GridOp {
                 buf_id,
                 base_rev,
@@ -725,7 +748,11 @@ impl Editor {
 
     /// Forward a Hex mutation from the local client to the remote host.
     #[allow(dead_code)]
-    pub(crate) fn mux_client_send_hex_edit(&mut self, doc_id: BufferId, op: HexMutation) -> bool {
+    pub(crate) fn multiplexer_client_send_hex_edit(
+        &mut self,
+        doc_id: BufferId,
+        op: HexMutation,
+    ) -> bool {
         let Some(doc) = self.doc_by_id(doc_id) else {
             return false;
         };
@@ -738,8 +765,8 @@ impl Editor {
         let alias = remote.host_alias.clone();
         let buf_id = remote.remote_buf_id;
         let base_rev = remote.rev;
-        let client_op_id = self.mux_clients.alloc_op_id();
-        if let Some(conn) = self.mux_clients.connections.get(&alias) {
+        let client_op_id = self.multiplexer_clients.alloc_op_id();
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
             conn.handle.send(ClientMsg::HexEdit {
                 buf_id,
                 base_rev,
@@ -752,11 +779,11 @@ impl Editor {
     }
 
     /// Forward raw key bytes to a remote terminal (`BIN_TAG_TERM_INPUT`).
-    pub(super) fn mux_client_send_term_input(&self, term_id: u64, bytes: Vec<u8>) -> bool {
-        let Some(rt) = self.mux_clients.remote_terminals.get(&term_id) else {
+    pub(super) fn multiplexer_client_send_term_input(&self, term_id: u64, bytes: Vec<u8>) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
             return false;
         };
-        if let Some(conn) = self.mux_clients.connections.get(&rt.host_alias) {
+        if let Some(conn) = self.multiplexer_clients.connections.get(&rt.host_alias) {
             conn.handle.send_term_input(rt.remote_buf_id, bytes);
             return true;
         }
@@ -764,10 +791,15 @@ impl Editor {
     }
 
     /// Forward terminal viewport resize to a remote terminal (debounced by size).
-    pub(super) fn mux_client_send_term_resize(&mut self, term_id: u64, cols: usize, rows: usize) {
+    pub(super) fn multiplexer_client_send_term_resize(
+        &mut self,
+        term_id: u64,
+        cols: usize,
+        rows: usize,
+    ) {
         let cols_u16 = cols.clamp(1, u16::MAX as usize) as u16;
         let rows_u16 = rows.clamp(1, u16::MAX as usize) as u16;
-        let Some(rt) = self.mux_clients.remote_terminals.get_mut(&term_id) else {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) else {
             return;
         };
         if rt.last_sent_size == Some((cols_u16, rows_u16)) {
@@ -776,7 +808,7 @@ impl Editor {
         rt.last_sent_size = Some((cols_u16, rows_u16));
         let alias = rt.host_alias.clone();
         let buf_id = rt.remote_buf_id;
-        if let Some(conn) = self.mux_clients.connections.get(&alias) {
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
             conn.handle.send(ClientMsg::TermResize {
                 buf_id,
                 cols: cols_u16,
@@ -787,11 +819,11 @@ impl Editor {
 
     /// Send local cursor/mark presence to the remote host if the active buffer is remote.
     #[allow(dead_code)]
-    pub(super) fn mux_client_send_presence(&self) {
+    pub(super) fn multiplexer_client_send_presence(&self) {
         let Some(remote) = self.active.remote.as_deref() else {
             return;
         };
-        if let Some(conn) = self.mux_clients.connections.get(&remote.host_alias) {
+        if let Some(conn) = self.multiplexer_clients.connections.get(&remote.host_alias) {
             let mark = self
                 .active
                 .mark_active
@@ -807,33 +839,37 @@ impl Editor {
     }
 
     /// Clean up remote subscription & terminal state for a killed remote document.
-    pub(super) fn mux_client_cleanup_remote(&mut self, doc_id: BufferId, remote: &RemoteDocHandle) {
-        if let Some(conn) = self.mux_clients.connections.get(&remote.host_alias) {
+    pub(super) fn multiplexer_client_cleanup_remote(
+        &mut self,
+        doc_id: BufferId,
+        remote: &RemoteDocHandle,
+    ) {
+        if let Some(conn) = self.multiplexer_clients.connections.get(&remote.host_alias) {
             conn.handle.send(ClientMsg::Unsubscribe {
                 buf_id: remote.remote_buf_id,
             });
         }
         let term_id = REMOTE_TERM_ID_BIT | doc_id;
-        self.mux_clients.remote_terminals.remove(&term_id);
-        self.publish_mux_ui_snapshot();
+        self.multiplexer_clients.remote_terminals.remove(&term_id);
+        self.publish_multiplexer_ui_snapshot();
     }
 
     /// Clean up remote subscription & terminal state when a remote buffer is killed locally.
-    pub(super) fn mux_client_on_buffer_killed(&mut self, doc: &Document) {
+    pub(super) fn multiplexer_client_on_buffer_killed(&mut self, doc: &Document) {
         if let Some(remote) = doc.remote.as_deref() {
             let remote = remote.clone();
-            self.mux_client_cleanup_remote(doc.id, &remote);
+            self.multiplexer_client_cleanup_remote(doc.id, &remote);
         }
     }
 
     /// Submit a response to an active remote prompt (`PromptRequest`) if one is open.
-    pub(crate) fn mux_client_submit_prompt_response(
+    pub(crate) fn multiplexer_client_submit_prompt_response(
         &mut self,
         answer: Option<String>,
         _cx: &mut Context<Self>,
     ) {
-        if let Some((alias, prompt_id)) = self.mux_clients.active_remote_prompt.take()
-            && let Some(conn) = self.mux_clients.connections.get(&alias)
+        if let Some((alias, prompt_id)) = self.multiplexer_clients.active_remote_prompt.take()
+            && let Some(conn) = self.multiplexer_clients.connections.get(&alias)
         {
             conn.handle
                 .send(ClientMsg::PromptResponse { prompt_id, answer });
@@ -842,11 +878,15 @@ impl Editor {
 
     /// If a remote transient menu is active, dispatch `command` to the host
     /// instead of evaluating it locally. Returns `true` when handled remotely.
-    pub(super) fn mux_client_invoke_transient(&mut self, command: &str, sticky: bool) -> bool {
+    pub(super) fn multiplexer_client_invoke_transient(
+        &mut self,
+        command: &str,
+        sticky: bool,
+    ) -> bool {
         let Some((alias, transient_id, remote_buf_id)) = (if sticky {
-            self.mux_clients.active_remote_transient.clone()
+            self.multiplexer_clients.active_remote_transient.clone()
         } else {
-            self.mux_clients.active_remote_transient.take()
+            self.multiplexer_clients.active_remote_transient.take()
         }) else {
             return false;
         };
@@ -859,7 +899,7 @@ impl Editor {
             })
             .map(|d| d.selected_range.end)
             .unwrap_or(0);
-        if let Some(conn) = self.mux_clients.connections.get(&alias) {
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
             conn.handle.send(ClientMsg::TransientInvoke {
                 transient_id,
                 buf_id: remote_buf_id,
@@ -871,9 +911,10 @@ impl Editor {
     }
 
     /// Dismiss any active remote transient menu, notifying the host.
-    pub(super) fn mux_client_dismiss_transient(&mut self) {
-        if let Some((alias, transient_id, _)) = self.mux_clients.active_remote_transient.take()
-            && let Some(conn) = self.mux_clients.connections.get(&alias)
+    pub(super) fn multiplexer_client_dismiss_transient(&mut self) {
+        if let Some((alias, transient_id, _)) =
+            self.multiplexer_clients.active_remote_transient.take()
+            && let Some(conn) = self.multiplexer_clients.connections.get(&alias)
         {
             conn.handle
                 .send(ClientMsg::TransientDismiss { transient_id });
@@ -882,48 +923,55 @@ impl Editor {
 
     // ── Inbound event dispatcher (GPUI foreground) ──────────────────────────
 
-    fn handle_mux_client_event(&mut self, ev: MuxClientUiEvent, cx: &mut Context<Self>) {
+    fn handle_multiplexer_client_event(
+        &mut self,
+        ev: MultiplexerClientUiEvent,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
-            MuxClientUiEvent::PairComplete {
+            MultiplexerClientUiEvent::PairComplete {
                 alias,
                 url,
                 token,
                 pinned_fingerprint,
                 host_name,
             } => {
-                self.echo(format!("mux: paired with {host_name} as '{alias}'"), cx);
+                self.echo(
+                    format!("multiplexer: paired with {host_name} as '{alias}'"),
+                    cx,
+                );
                 let token_opt = (!token.is_empty()).then_some(token);
-                let auto_focus = self.mux_clients.auto_focus_on_attach;
+                let auto_focus = self.multiplexer_clients.auto_focus_on_attach;
                 let focus_alias = alias.clone();
-                self.mux_connect(alias, url, token_opt, pinned_fingerprint, true, cx);
+                self.multiplexer_connect(alias, url, token_opt, pinned_fingerprint, true, cx);
                 if auto_focus {
-                    self.mux_set_focused_host(Some(focus_alias), cx);
+                    self.multiplexer_set_focused_host(Some(focus_alias), cx);
                 }
             }
-            MuxClientUiEvent::PairFailed { reason } => {
-                self.mux_clients.auto_focus_on_attach = false;
-                self.echo(format!("mux: pairing failed: {reason}"), cx);
-                self.refresh_mux_dashboard(cx);
+            MultiplexerClientUiEvent::PairFailed { reason } => {
+                self.multiplexer_clients.auto_focus_on_attach = false;
+                self.echo(format!("multiplexer: pairing failed: {reason}"), cx);
+                self.refresh_multiplexer_dashboard(cx);
                 cx.notify();
             }
-            MuxClientUiEvent::BlobReady { sha256, path } => {
-                self.mux_clients.pending_blobs.remove(&sha256);
+            MultiplexerClientUiEvent::BlobReady { sha256, path } => {
+                self.multiplexer_clients.pending_blobs.remove(&sha256);
                 self.ensure_remote_image_decoded(path, cx);
                 cx.notify();
             }
-            MuxClientUiEvent::BlobFailed { sha256 } => {
-                self.mux_clients.pending_blobs.remove(&sha256);
+            MultiplexerClientUiEvent::BlobFailed { sha256 } => {
+                self.multiplexer_clients.pending_blobs.remove(&sha256);
             }
-            MuxClientUiEvent::Client { conn_id, event } => {
+            MultiplexerClientUiEvent::Client { conn_id, event } => {
                 // Ignore stale events from a replaced/closed connection generation!
                 let ev_alias = match &event {
-                    MuxClientEvent::Connected { alias, .. }
-                    | MuxClientEvent::Reconnecting { alias, .. }
-                    | MuxClientEvent::Disconnected { alias, .. }
-                    | MuxClientEvent::ServerMsg { alias, .. } => alias.as_str(),
+                    MultiplexerClientEvent::Connected { alias, .. }
+                    | MultiplexerClientEvent::Reconnecting { alias, .. }
+                    | MultiplexerClientEvent::Disconnected { alias, .. }
+                    | MultiplexerClientEvent::ServerMsg { alias, .. } => alias.as_str(),
                 };
                 if self
-                    .mux_clients
+                    .multiplexer_clients
                     .connections
                     .get(ev_alias)
                     .is_none_or(|c| c.conn_id != conn_id)
@@ -931,67 +979,69 @@ impl Editor {
                     return;
                 }
                 match event {
-                    MuxClientEvent::Connected { alias, session } => {
-                        let session_changed =
-                            if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
-                                let changed = conn
-                                    .last_session_id
-                                    .as_deref()
-                                    .is_some_and(|prev| prev != session.session_id);
-                                conn.last_session_id = Some(session.session_id.clone());
-                                conn.connected = true;
-                                conn.last_error = None;
-                                conn.session = Some(session);
-                                changed
-                            } else {
-                                false
-                            };
+                    MultiplexerClientEvent::Connected { alias, session } => {
+                        let session_changed = if let Some(conn) =
+                            self.multiplexer_clients.connections.get_mut(&alias)
+                        {
+                            let changed = conn
+                                .last_session_id
+                                .as_deref()
+                                .is_some_and(|prev| prev != session.session_id);
+                            conn.last_session_id = Some(session.session_id.clone());
+                            conn.connected = true;
+                            conn.last_error = None;
+                            conn.session = Some(session);
+                            changed
+                        } else {
+                            false
+                        };
                         self.mark_host_docs_disconnected(&alias, false);
                         self.resubscribe_open_docs_for(&alias, session_changed);
-                        self.echo(format!("mux: connected to {alias}"), cx);
-                        self.mux_ui_changed(cx);
+                        self.echo(format!("multiplexer: connected to {alias}"), cx);
+                        self.multiplexer_ui_changed(cx);
                     }
-                    MuxClientEvent::Reconnecting {
+                    MultiplexerClientEvent::Reconnecting {
                         alias,
                         attempt,
                         reason,
                     } => {
-                        if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
+                        if let Some(conn) = self.multiplexer_clients.connections.get_mut(&alias) {
                             conn.connected = false;
                             conn.last_error = Some(format!("attempt {attempt}: {reason}"));
                         }
                         self.mark_host_docs_disconnected(&alias, true);
-                        self.mux_ui_changed(cx);
+                        self.multiplexer_ui_changed(cx);
                     }
-                    MuxClientEvent::Disconnected { alias, reason } => {
-                        if let Some(conn) = self.mux_clients.connections.get_mut(&alias) {
+                    MultiplexerClientEvent::Disconnected { alias, reason } => {
+                        if let Some(conn) = self.multiplexer_clients.connections.get_mut(&alias) {
                             conn.connected = false;
                             conn.last_error = Some(reason);
                         }
                         if self
-                            .mux_clients
+                            .multiplexer_clients
                             .active_remote_prompt
                             .as_ref()
                             .is_some_and(|(a, _)| a == &alias)
                         {
-                            self.mux_clients.active_remote_prompt = None;
+                            self.multiplexer_clients.active_remote_prompt = None;
                         }
                         if self
-                            .mux_clients
+                            .multiplexer_clients
                             .active_remote_transient
                             .as_ref()
                             .is_some_and(|(a, _, _)| a == &alias)
                         {
-                            self.mux_clients.active_remote_transient = None;
+                            self.multiplexer_clients.active_remote_transient = None;
                             self.transient = None;
                         }
-                        if self.mux_clients.focused_host.as_deref() == Some(alias.as_str()) {
-                            self.mux_clients.auto_focus_on_attach = false;
+                        if self.multiplexer_clients.focused_host.as_deref() == Some(alias.as_str())
+                        {
+                            self.multiplexer_clients.auto_focus_on_attach = false;
                         }
                         self.mark_host_docs_disconnected(&alias, true);
-                        self.mux_ui_changed(cx);
+                        self.multiplexer_ui_changed(cx);
                     }
-                    MuxClientEvent::ServerMsg { alias, msg } => {
+                    MultiplexerClientEvent::ServerMsg { alias, msg } => {
                         self.handle_remote_server_msg(&alias, msg, cx);
                     }
                 }
@@ -1007,10 +1057,10 @@ impl Editor {
     ) {
         match msg {
             ServerMsg::BufferList { buffers } => {
-                let first_to_open = if self.mux_clients.auto_focus_on_attach
-                    && self.mux_clients.focused_host.as_deref() == Some(alias)
+                let first_to_open = if self.multiplexer_clients.auto_focus_on_attach
+                    && self.multiplexer_clients.focused_host.as_deref() == Some(alias)
                 {
-                    self.mux_clients.auto_focus_on_attach = false;
+                    self.multiplexer_clients.auto_focus_on_attach = false;
                     buffers
                         .iter()
                         .find(|b| !b.name.starts_with('*'))
@@ -1019,18 +1069,18 @@ impl Editor {
                 } else {
                     None
                 };
-                if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
+                if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.remote_buffers = buffers;
                 }
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.publish_multiplexer_ui_snapshot();
+                self.refresh_multiplexer_dashboard(cx);
                 if let Some(name) = first_to_open {
-                    self.mux_open_remote_buffer(alias, &name, cx);
+                    self.multiplexer_open_remote_buffer(alias, &name, cx);
                 }
             }
             ServerMsg::BufferAdded { summary } => {
                 let open_name = {
-                    let pending = self.mux_clients.pending_open_files.get_mut(alias);
+                    let pending = self.multiplexer_clients.pending_open_files.get_mut(alias);
                     if let Some(list) = pending {
                         let matched_idx = list.iter().position(|want| {
                             summary.path.as_deref() == Some(want.as_str())
@@ -1050,18 +1100,18 @@ impl Editor {
                         None
                     }
                 };
-                if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
+                if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.remote_buffers.retain(|b| b.buf_id != summary.buf_id);
                     conn.remote_buffers.push(summary);
                 }
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.publish_multiplexer_ui_snapshot();
+                self.refresh_multiplexer_dashboard(cx);
                 if let Some(name) = open_name {
-                    self.mux_open_remote_buffer(alias, &name, cx);
+                    self.multiplexer_open_remote_buffer(alias, &name, cx);
                 }
             }
             ServerMsg::BufferRemoved { buf_id } => {
-                if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
+                if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.remote_buffers.retain(|b| b.buf_id != buf_id);
                 }
                 if let Some(doc) = self.remote_doc_mut(alias, buf_id)
@@ -1070,12 +1120,12 @@ impl Editor {
                     r.disconnected = true;
                     r.remote_peers.clear();
                 }
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.publish_multiplexer_ui_snapshot();
+                self.refresh_multiplexer_dashboard(cx);
             }
             ServerMsg::BufferUpdated { summary } => {
                 let full_new = remote_buffer_name(alias, &summary.name);
-                if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
+                if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     if let Some(b) = conn
                         .remote_buffers
                         .iter_mut()
@@ -1103,13 +1153,13 @@ impl Editor {
                             pane.buffer = full_new.clone();
                         }
                     }
-                    for rt in self.mux_clients.remote_terminals.values_mut() {
+                    for rt in self.multiplexer_clients.remote_terminals.values_mut() {
                         if rt.buffer_name == old_name {
                             rt.buffer_name = full_new.clone();
                         }
                     }
                 }
-                self.publish_mux_ui_snapshot();
+                self.publish_multiplexer_ui_snapshot();
                 cx.notify();
             }
             ServerMsg::TextSnapshot {
@@ -1153,7 +1203,7 @@ impl Editor {
                 cx.notify();
             }
             ServerMsg::Welcome { client_id, .. } => {
-                if let Some(conn) = self.mux_clients.connections.get_mut(alias) {
+                if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.client_id = client_id;
                 }
             }
@@ -1165,7 +1215,7 @@ impl Editor {
                 edits,
             } => {
                 let my_client_id = self
-                    .mux_clients
+                    .multiplexer_clients
                     .connections
                     .get(alias)
                     .map(|c| c.client_id)
@@ -1272,13 +1322,13 @@ impl Editor {
                     }
                 }
                 if let Some(pending_edits) = flush_pending {
-                    let next_op_id = self.mux_clients.alloc_op_id();
+                    let next_op_id = self.multiplexer_clients.alloc_op_id();
                     if let Some(doc) = self.remote_doc_mut(alias, buf_id)
                         && let Some(r) = doc.remote.as_deref_mut()
                     {
                         r.inflight = Some((next_op_id, pending_edits.clone()));
                     }
-                    if let Some(conn) = self.mux_clients.connections.get(alias) {
+                    if let Some(conn) = self.multiplexer_clients.connections.get(alias) {
                         conn.handle.send(ClientMsg::TextEdit {
                             buf_id,
                             base_rev: rev,
@@ -1320,7 +1370,7 @@ impl Editor {
                     let term_id = REMOTE_TERM_ID_BIT | doc_id;
                     let title = snapshot.title.clone();
                     let exited = snapshot.exited;
-                    self.mux_clients.remote_terminals.insert(
+                    self.multiplexer_clients.remote_terminals.insert(
                         term_id,
                         RemoteTerminalState {
                             term_id,
@@ -1351,7 +1401,7 @@ impl Editor {
                 });
                 if let Some(doc_id) = doc_id {
                     let term_id = REMOTE_TERM_ID_BIT | doc_id;
-                    if let Some(rt) = self.mux_clients.remote_terminals.get_mut(&term_id) {
+                    if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) {
                         rt.snapshot.cols = delta.cols;
                         rt.snapshot.rows = delta.rows;
                         rt.snapshot.lines.retain(|r| r.row < delta.rows as usize);
@@ -1408,7 +1458,7 @@ impl Editor {
                 bytes_b64,
             } => {
                 let bytes = B64.decode(&bytes_b64).unwrap_or_default();
-                let alloc_len = byte_len.min(crate::mux::MAX_EDIT_BYTES);
+                let alloc_len = byte_len.min(crate::multiplexer::MAX_EDIT_BYTES);
                 let mut full = vec![0u8; alloc_len];
                 let end = page_offset.saturating_add(bytes.len()).min(alloc_len);
                 if page_offset < end {
@@ -1460,7 +1510,11 @@ impl Editor {
                 cx.notify();
             }
             ServerMsg::PresenceUpdate { buf_id, peers } => {
-                let my_client_id = self.mux_clients.connections.get(alias).map(|c| c.client_id);
+                let my_client_id = self
+                    .multiplexer_clients
+                    .connections
+                    .get(alias)
+                    .map(|c| c.client_id);
                 if let Some(doc) = self.remote_doc_mut(alias, buf_id)
                     && let Some(r) = doc.remote.as_deref_mut()
                 {
@@ -1484,7 +1538,7 @@ impl Editor {
                     PromptKind::Confirm => {
                         self.open_minibuffer(
                             &prompt,
-                            MinibufferPurpose::SchemeYesNo("mux--prompt-answer".into()),
+                            MinibufferPurpose::SchemeYesNo("multiplexer--prompt-answer".into()),
                             "",
                             cx,
                         );
@@ -1503,7 +1557,7 @@ impl Editor {
                             raw: false,
                             action: HelmAction::Scheme(vec![(
                                 "Select".into(),
-                                "mux--prompt-answer".into(),
+                                "multiplexer--prompt-answer".into(),
                             )]),
                             preview: None,
                         };
@@ -1512,13 +1566,14 @@ impl Editor {
                     PromptKind::Minibuffer | PromptKind::Choice => {
                         self.open_minibuffer(
                             &prompt,
-                            MinibufferPurpose::SchemeCallback("mux--prompt-answer".into()),
+                            MinibufferPurpose::SchemeCallback("multiplexer--prompt-answer".into()),
                             "",
                             cx,
                         );
                     }
                 }
-                self.mux_clients.active_remote_prompt = Some((alias.to_string(), prompt_id));
+                self.multiplexer_clients.active_remote_prompt =
+                    Some((alias.to_string(), prompt_id));
                 cx.notify();
             }
             ServerMsg::TransientOpen {
@@ -1529,12 +1584,12 @@ impl Editor {
                 columns,
             } => {
                 if self
-                    .mux_clients
+                    .multiplexer_clients
                     .active_remote_transient
                     .as_ref()
                     .is_some_and(|(a, _, _)| a != alias)
                 {
-                    self.mux_client_dismiss_transient();
+                    self.multiplexer_client_dismiss_transient();
                 }
                 let script_columns: Vec<crate::script::TransientColumn> = columns
                     .into_iter()
@@ -1551,43 +1606,46 @@ impl Editor {
                             .collect(),
                     })
                     .collect();
-                self.mux_clients.active_remote_transient =
+                self.multiplexer_clients.active_remote_transient =
                     Some((alias.to_string(), transient_id, buf_id));
                 self.open_transient(title, script_columns, sticky, cx);
             }
             ServerMsg::TransientClose { transient_id } => {
                 if self
-                    .mux_clients
+                    .multiplexer_clients
                     .active_remote_transient
                     .as_ref()
                     .is_some_and(|(a, id, _)| a == alias && *id == transient_id)
                 {
-                    self.mux_clients.active_remote_transient = None;
+                    self.multiplexer_clients.active_remote_transient = None;
                     self.transient_quit(cx);
                 }
             }
             ServerMsg::HostShuttingDown { reason } => {
-                self.echo(format!("mux({alias}): host shutting down ({reason})"), cx);
+                self.echo(
+                    format!("multiplexer({alias}): host shutting down ({reason})"),
+                    cx,
+                );
                 if self
-                    .mux_clients
+                    .multiplexer_clients
                     .active_remote_prompt
                     .as_ref()
                     .is_some_and(|(a, _)| a == alias)
                 {
-                    self.mux_clients.active_remote_prompt = None;
+                    self.multiplexer_clients.active_remote_prompt = None;
                 }
                 if self
-                    .mux_clients
+                    .multiplexer_clients
                     .active_remote_transient
                     .as_ref()
                     .is_some_and(|(a, _, _)| a == alias)
                 {
-                    self.mux_clients.active_remote_transient = None;
+                    self.multiplexer_clients.active_remote_transient = None;
                     self.transient = None;
                 }
                 self.mark_host_docs_disconnected(alias, true);
-                self.publish_mux_ui_snapshot();
-                self.refresh_mux_dashboard(cx);
+                self.publish_multiplexer_ui_snapshot();
+                self.refresh_multiplexer_dashboard(cx);
                 cx.notify();
             }
             ServerMsg::Error {
@@ -1609,7 +1667,7 @@ impl Editor {
                             to_resync.push(r.remote_buf_id);
                         }
                     }
-                    if let Some(conn) = self.mux_clients.connections.get(alias) {
+                    if let Some(conn) = self.multiplexer_clients.connections.get(alias) {
                         for buf_id in to_resync {
                             conn.handle.send(ClientMsg::Subscribe {
                                 buf_id,
@@ -1621,7 +1679,7 @@ impl Editor {
                 } else if code == ErrorCode::ResyncRequired {
                     self.resubscribe_open_docs_for(alias, true);
                 }
-                self.echo(format!("mux({alias}): {message}"), cx);
+                self.echo(format!("multiplexer({alias}): {message}"), cx);
                 cx.notify();
             }
             ServerMsg::Pong { .. }
@@ -1640,7 +1698,7 @@ impl Editor {
         dec: DecorationState,
         cx: &mut Context<Self>,
     ) {
-        let blob_dir = mux_cache_dir().join("blobs");
+        let blob_dir = multiplexer_cache_dir().join("blobs");
         let _ = std::fs::create_dir_all(&blob_dir);
 
         let mut to_fetch: Vec<String> = Vec::new();
@@ -1720,12 +1778,12 @@ impl Editor {
         }
 
         if !to_fetch.is_empty()
-            && let Some(conn) = self.mux_clients.connections.get(alias)
+            && let Some(conn) = self.multiplexer_clients.connections.get(alias)
         {
             let handle = conn.handle.clone();
-            let tx = self.mux_clients.ensure_drain(cx);
+            let tx = self.multiplexer_clients.ensure_drain(cx);
             for sha in to_fetch {
-                if !self.mux_clients.pending_blobs.insert(sha.clone()) {
+                if !self.multiplexer_clients.pending_blobs.insert(sha.clone()) {
                     continue;
                 }
                 let h = handle.clone();
@@ -1737,14 +1795,15 @@ impl Editor {
                         .and_then(|bytes| write_bytes_atomic_private(&target, &bytes))
                     {
                         Ok(()) => {
-                            let _ = tx_c.unbounded_send(MuxClientUiEvent::BlobReady {
+                            let _ = tx_c.unbounded_send(MultiplexerClientUiEvent::BlobReady {
                                 sha256: sha,
                                 path: target,
                             });
                         }
                         Err(_) => {
-                            let _ =
-                                tx_c.unbounded_send(MuxClientUiEvent::BlobFailed { sha256: sha });
+                            let _ = tx_c.unbounded_send(MultiplexerClientUiEvent::BlobFailed {
+                                sha256: sha,
+                            });
                         }
                     }
                 });
@@ -1804,7 +1863,7 @@ impl Editor {
         for c in &viewport.cells {
             if let Some(st) = &c.style {
                 let mut fmt = gd.formats.get(c.row, c.col);
-                mux_host::apply_wire_cell_style(&mut fmt, st);
+                multiplexer_host::apply_wire_cell_style(&mut fmt, st);
                 gd.formats.set(c.row, c.col, fmt);
             }
         }
@@ -1814,7 +1873,7 @@ impl Editor {
             .any(|c| c.raw.as_deref().is_some_and(|r| r.starts_with('=')));
         if opts_has_formulas {
             gd.had_formulas = true;
-            let src = mux_host::MuxGridSource {
+            let src = multiplexer_host::MultiplexerGridSource {
                 wb: &gd.wb,
                 sheet: 0,
                 others: &gd.xlsx.other_sheets,
@@ -1858,13 +1917,13 @@ impl Editor {
                     gd.wb.set_cell(sheet, c.row, c.col, &stored);
                     if let Some(st) = &c.style {
                         let mut fmt = gd.formats.get(c.row, c.col);
-                        mux_host::apply_wire_cell_style(&mut fmt, st);
+                        multiplexer_host::apply_wire_cell_style(&mut fmt, st);
                         gd.formats.set(c.row, c.col, fmt);
                     }
                     changed.push((c.row, c.col));
                 }
                 if gd.had_formulas || gd.formulas.formula_count() > 0 {
-                    let src = mux_host::MuxGridSource {
+                    let src = multiplexer_host::MultiplexerGridSource {
                         wb: &gd.wb,
                         sheet,
                         others: &gd.xlsx.other_sheets,
@@ -1879,7 +1938,7 @@ impl Editor {
                 doc.modified = true;
             }
         }
-        if invalidate && let Some(conn) = self.mux_clients.connections.get(alias) {
+        if invalidate && let Some(conn) = self.multiplexer_clients.connections.get(alias) {
             conn.handle.send(ClientMsg::UpdateViewport {
                 buf_id,
                 viewport: ViewportHint::Grid {
@@ -1937,7 +1996,7 @@ impl Editor {
                 to_sub.push((r.remote_buf_id, (!need_full).then_some(r.rev)));
             }
         }
-        let Some(conn) = self.mux_clients.connections.get(alias) else {
+        let Some(conn) = self.multiplexer_clients.connections.get(alias) else {
             return;
         };
         for (buf_id, last_seen_rev) in to_sub {
@@ -1949,18 +2008,21 @@ impl Editor {
         }
     }
 
-    /// Publish fresh snapshot, refresh `*mux*` if open, and notify GPUI.
-    pub(crate) fn mux_ui_changed(&mut self, cx: &mut Context<Self>) {
-        let eff_cfg = self.effective_mux_config(cx);
-        self.publish_mux_ui_snapshot_with_config(Some(eff_cfg));
-        self.refresh_mux_dashboard(cx);
+    /// Publish fresh snapshot, refresh `*multiplexer*` if open, and notify GPUI.
+    pub(crate) fn multiplexer_ui_changed(&mut self, cx: &mut Context<Self>) {
+        let eff_cfg = self.effective_multiplexer_config(cx);
+        self.publish_multiplexer_ui_snapshot_with_config(Some(eff_cfg));
+        self.refresh_multiplexer_dashboard(cx);
         cx.notify();
     }
 
-    /// Resolve effective mux config by merging `config.json` with any explicit
-    /// `init.scm` (`Settings`) and CLI (`--mux-name`, `--mux-ephemeral`) overrides.
-    pub(crate) fn effective_mux_config(&self, cx: &Context<Self>) -> SavedMuxConfig {
-        let mut cfg = load_config(&mux_state_dir());
+    /// Resolve effective multiplexer config by merging `config.json` with any explicit
+    /// `init.scm` (`Settings`) and CLI (`--multiplexer-name`, `--multiplexer-ephemeral`) overrides.
+    pub(crate) fn effective_multiplexer_config(
+        &self,
+        cx: &Context<Self>,
+    ) -> SavedMultiplexerConfig {
+        let mut cfg = load_config(&multiplexer_state_dir());
         let settings = cx.global::<crate::settings::Settings>();
         let defaults = crate::settings::Settings::default();
         let has_override = |key: &str| {
@@ -1968,51 +2030,56 @@ impl Editor {
                 .is_some_and(|s| s.is_option_overridden(key))
         };
 
-        if has_override("mux-transport") || settings.mux_transport() != defaults.mux_transport() {
-            cfg.transport = TransportMode::parse(settings.mux_transport());
-        }
-        if (has_override("mux-hostname") || !settings.mux_hostname().trim().is_empty())
-            && !settings.mux_hostname().trim().is_empty()
+        if has_override("multiplexer-transport")
+            || settings.multiplexer_transport() != defaults.multiplexer_transport()
         {
-            cfg.hostname = settings.mux_hostname().trim().to_string();
+            cfg.transport = TransportMode::parse(settings.multiplexer_transport());
         }
-        if let Some(cli_name) = crate::launch::mux_name_override() {
+        if (has_override("multiplexer-hostname")
+            || !settings.multiplexer_hostname().trim().is_empty())
+            && !settings.multiplexer_hostname().trim().is_empty()
+        {
+            cfg.hostname = settings.multiplexer_hostname().trim().to_string();
+        }
+        if let Some(cli_name) = crate::launch::multiplexer_name_override() {
             cfg.hostname = cli_name;
         }
-        if has_override("mux-auth-policy")
-            || settings.mux_auth_policy() != defaults.mux_auth_policy()
+        if has_override("multiplexer-auth-policy")
+            || settings.multiplexer_auth_policy() != defaults.multiplexer_auth_policy()
         {
-            cfg.auth_policy = AuthPolicyKind::parse(settings.mux_auth_policy());
+            cfg.auth_policy = AuthPolicyKind::parse(settings.multiplexer_auth_policy());
         }
-        if (has_override("mux-local-https-port")
-            || settings.mux_local_https_port() != defaults.mux_local_https_port())
-            && settings.mux_local_https_port() > 0
+        if (has_override("multiplexer-local-https-port")
+            || settings.multiplexer_local_https_port() != defaults.multiplexer_local_https_port())
+            && settings.multiplexer_local_https_port() > 0
         {
-            cfg.local_https_port = settings.mux_local_https_port() as u16;
+            cfg.local_https_port = settings.multiplexer_local_https_port() as u16;
         }
-        if (has_override("mux-control-url")
-            || settings.mux_control_url() != defaults.mux_control_url())
-            && !settings.mux_control_url().trim().is_empty()
+        if (has_override("multiplexer-control-url")
+            || settings.multiplexer_control_url() != defaults.multiplexer_control_url())
+            && !settings.multiplexer_control_url().trim().is_empty()
         {
-            cfg.control_url = settings.mux_control_url().trim().to_string();
+            cfg.control_url = settings.multiplexer_control_url().trim().to_string();
         }
-        if has_override("mux-ephemeral") {
-            cfg.ephemeral = settings.mux_ephemeral();
+        if has_override("multiplexer-ephemeral") {
+            cfg.ephemeral = settings.multiplexer_ephemeral();
         }
-        if settings.mux_ephemeral() || crate::launch::mux_ephemeral_override() {
+        if settings.multiplexer_ephemeral() || crate::launch::multiplexer_ephemeral_override() {
             cfg.ephemeral = true;
         }
-        if has_override("mux-terminal-resize-policy")
-            || settings.mux_terminal_resize_policy() != defaults.mux_terminal_resize_policy()
+        if has_override("multiplexer-terminal-resize-policy")
+            || settings.multiplexer_terminal_resize_policy()
+                != defaults.multiplexer_terminal_resize_policy()
         {
-            cfg.resize_policy =
-                crate::mux::TerminalResizePolicy::parse(settings.mux_terminal_resize_policy());
+            cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(
+                settings.multiplexer_terminal_resize_policy(),
+            );
         }
-        if has_override("mux-exclude-patterns")
-            || !settings.mux_exclude_patterns().trim().is_empty()
+        if has_override("multiplexer-exclude-patterns")
+            || !settings.multiplexer_exclude_patterns().trim().is_empty()
         {
             let extra: Vec<String> = settings
-                .mux_exclude_patterns()
+                .multiplexer_exclude_patterns()
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2025,24 +2092,24 @@ impl Editor {
         cfg
     }
 
-    /// Publish fresh host + client mux state to the Scheme read snapshot.
-    pub(crate) fn publish_mux_ui_snapshot(&self) {
-        self.publish_mux_ui_snapshot_with_config(None);
+    /// Publish fresh host + client multiplexer state to the Scheme read snapshot.
+    pub(crate) fn publish_multiplexer_ui_snapshot(&self) {
+        self.publish_multiplexer_ui_snapshot_with_config(None);
     }
 
-    fn publish_mux_ui_snapshot_with_config(&self, eff_cfg: Option<SavedMuxConfig>) {
-        let snap = self.build_mux_ui_snapshot(eff_cfg);
-        self.script.set_mux_ui_snapshot(snap);
+    fn publish_multiplexer_ui_snapshot_with_config(&self, eff_cfg: Option<SavedMultiplexerConfig>) {
+        let snap = self.build_multiplexer_ui_snapshot(eff_cfg);
+        self.script.set_multiplexer_ui_snapshot(snap);
     }
 
-    pub(crate) fn build_mux_ui_snapshot(
+    pub(crate) fn build_multiplexer_ui_snapshot(
         &self,
-        eff_cfg: Option<SavedMuxConfig>,
-    ) -> crate::script::MuxUiSnapshot {
-        let mut snap = crate::script::MuxUiSnapshot::default();
-        let state_dir = mux_state_dir();
+        eff_cfg: Option<SavedMultiplexerConfig>,
+    ) -> crate::script::MultiplexerUiSnapshot {
+        let mut snap = crate::script::MultiplexerUiSnapshot::default();
+        let state_dir = multiplexer_state_dir();
         let cfg = eff_cfg.unwrap_or_else(|| load_config(&state_dir));
-        snap.config = crate::script::MuxConfigSnap {
+        snap.config = crate::script::MultiplexerConfigSnap {
             transport: match cfg.transport {
                 TransportMode::Tailnet => "tailscale".into(),
                 TransportMode::LocalHttps => "local-https".into(),
@@ -2060,7 +2127,7 @@ impl Editor {
         };
         snap.saved_hosts = load_hosts(&state_dir)
             .into_iter()
-            .map(|h| crate::script::MuxSavedHostSnap {
+            .map(|h| crate::script::MultiplexerSavedHostSnap {
                 alias: h.alias,
                 url: h.url,
                 fingerprint: h.cert_fingerprint.unwrap_or_default(),
@@ -2068,7 +2135,7 @@ impl Editor {
             })
             .collect();
 
-        if let Some(host) = &self.mux_host {
+        if let Some(host) = &self.multiplexer_host {
             let host_name = host.sync.lock().unwrap().host_name.clone();
             let transport_label = match host.transport_mode {
                 TransportMode::Tailnet => "tailscale",
@@ -2077,7 +2144,7 @@ impl Editor {
             let status = host.status();
             let (state, url, auth_url, tailnet_ip, bind_addr_opt, fqdn, fingerprint) = match status
             {
-                crate::mux::transport::TransportStatus::Disconnected => (
+                crate::multiplexer::transport::TransportStatus::Disconnected => (
                     "connecting",
                     Some("connecting to Tailscale control plane…".to_string()),
                     None,
@@ -2086,7 +2153,7 @@ impl Editor {
                     None,
                     None,
                 ),
-                crate::mux::transport::TransportStatus::ProvisioningCert { fqdn } => (
+                crate::multiplexer::transport::TransportStatus::ProvisioningCert { fqdn } => (
                     "provisioning",
                     Some(format!("provisioning HTTPS cert for {fqdn}")),
                     None,
@@ -2095,10 +2162,10 @@ impl Editor {
                     Some(fqdn),
                     None,
                 ),
-                crate::mux::transport::TransportStatus::NeedsAuth { auth_url } => {
+                crate::multiplexer::transport::TransportStatus::NeedsAuth { auth_url } => {
                     ("needs-auth", None, Some(auth_url), None, None, None, None)
                 }
-                crate::mux::transport::TransportStatus::NeedsHttpsEnabled {
+                crate::multiplexer::transport::TransportStatus::NeedsHttpsEnabled {
                     admin_dns_url,
                     message,
                 } => (
@@ -2110,7 +2177,7 @@ impl Editor {
                     None,
                     None,
                 ),
-                crate::mux::transport::TransportStatus::Online {
+                crate::multiplexer::transport::TransportStatus::Online {
                     fqdn,
                     base_url,
                     bind_addr,
@@ -2131,7 +2198,7 @@ impl Editor {
                         cert_fingerprint,
                     )
                 }
-                crate::mux::transport::TransportStatus::Error { message } => {
+                crate::multiplexer::transport::TransportStatus::Error { message } => {
                     ("error", Some(message), None, None, None, None, None)
                 }
             };
@@ -2146,7 +2213,7 @@ impl Editor {
             snap.host_fqdn = fqdn.unwrap_or_default();
             snap.host_fingerprint = fingerprint.unwrap_or_default();
             snap.host_owner_login = match &*host.server.auth_handle().lock().unwrap() {
-                crate::mux::transport::AuthPolicy::OwnerOnly {
+                crate::multiplexer::transport::AuthPolicy::OwnerOnly {
                     owner_login: Some(login),
                     ..
                 } => login.clone(),
@@ -2155,7 +2222,7 @@ impl Editor {
             snap.host_clients = host
                 .connected_clients()
                 .into_iter()
-                .map(|c| crate::script::MuxClientInfoSnap {
+                .map(|c| crate::script::MultiplexerClientInfoSnap {
                     client_id: c.client_id,
                     user_label: c.peer_label,
                     device_name: c.client_name,
@@ -2176,16 +2243,20 @@ impl Editor {
                     .as_secs();
             }
             let total = self.inactive.len() + 1;
-            let allowed = self.mux_list_buffers().len();
+            let allowed = self.multiplexer_list_buffers().len();
             snap.shared_count = allowed;
             snap.excluded_count = total.saturating_sub(allowed);
         }
 
-        snap.focused_host = self.mux_clients.focused_host.clone().unwrap_or_default();
+        snap.focused_host = self
+            .multiplexer_clients
+            .focused_host
+            .clone()
+            .unwrap_or_default();
         let mut seen_remote_names = HashSet::new();
-        for conn in self.mux_clients.connections.values() {
+        for conn in self.multiplexer_clients.connections.values() {
             snap.connected_hosts
-                .push(crate::script::MuxConnectedHostSnap {
+                .push(crate::script::MultiplexerConnectedHostSnap {
                     alias: conn.alias.clone(),
                     url: conn.url.clone(),
                     connected: conn.connected,
@@ -2206,7 +2277,7 @@ impl Editor {
                 let full_name = remote_buffer_name(&conn.alias, &b.name);
                 seen_remote_names.insert(full_name.clone());
                 snap.remote_buffers
-                    .push(crate::script::MuxRemoteBufferSnap {
+                    .push(crate::script::MultiplexerRemoteBufferSnap {
                         alias: conn.alias.clone(),
                         full_name,
                         remote_name: b.name.clone(),
@@ -2223,7 +2294,7 @@ impl Editor {
                 && seen_remote_names.insert(doc.name.clone())
             {
                 snap.remote_buffers
-                    .push(crate::script::MuxRemoteBufferSnap {
+                    .push(crate::script::MultiplexerRemoteBufferSnap {
                         alias: r.host_alias.clone(),
                         full_name: doc.name.clone(),
                         remote_name: r.remote_name.clone(),
@@ -2244,10 +2315,12 @@ impl Editor {
         snap
     }
 
-    /// Ask `*mux*` in Scheme to redraw itself if it's currently open.
-    pub(crate) fn refresh_mux_dashboard(&mut self, cx: &mut Context<Self>) {
-        if self.active.name == "*mux*" || self.inactive.iter().any(|d| d.name == "*mux*") {
-            self.run_script("(mux-refresh-if-open)", cx);
+    /// Ask `*multiplexer*` in Scheme to redraw itself if it's currently open.
+    pub(crate) fn refresh_multiplexer_dashboard(&mut self, cx: &mut Context<Self>) {
+        if self.active.name == "*multiplexer*"
+            || self.inactive.iter().any(|d| d.name == "*multiplexer*")
+        {
+            self.run_script("(multiplexer-refresh-if-open)", cx);
         }
     }
 }
@@ -2275,9 +2348,9 @@ fn attach_remote_language(doc: &mut Document, path_or_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mux::AccessLevel;
-    use crate::mux::transport::AuthPolicy;
-    use crate::mux::transport::local_https::LocalHttpsTransport;
+    use crate::multiplexer::AccessLevel;
+    use crate::multiplexer::transport::AuthPolicy;
+    use crate::multiplexer::transport::local_https::LocalHttpsTransport;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -2313,7 +2386,7 @@ mod tests {
             e.switch_to_doc(hdoc);
             e.switch_to_doc(make_document("host.rs".into(), None, "fn main() {}"));
 
-            e.start_mux_host(
+            e.start_multiplexer_host(
                 transport.clone(),
                 AuthPolicy::Token {
                     token: "pair-only".into(),
@@ -2322,7 +2395,9 @@ mod tests {
                 "workstation".into(),
                 cx,
             );
-            let (pairing, qr) = e.mux_host_create_pairing(AccessLevel::Owner, cx).unwrap();
+            let (pairing, qr) = e
+                .multiplexer_host_create_pairing(AccessLevel::Owner, cx)
+                .unwrap();
             (pairing.uri, qr)
         });
 
@@ -2332,7 +2407,7 @@ mod tests {
 
         // Client pairs & connects using the macros+pair:// URI.
         client_ed.update(cx, |e, cx| {
-            e.mux_pair_and_connect(pair_uri, Some("workstation".into()), cx);
+            e.multiplexer_pair_and_connect(pair_uri, Some("workstation".into()), cx);
         });
 
         // Pump until client connects and receives host's BufferList.
@@ -2340,7 +2415,7 @@ mod tests {
         loop {
             cx.run_until_parked();
             let ready = client_ed.read_with(cx, |e, _| {
-                e.mux_clients
+                e.multiplexer_clients
                     .connections
                     .get("workstation")
                     .is_some_and(|c| c.connected && !c.remote_buffers.is_empty())
@@ -2357,9 +2432,9 @@ mod tests {
 
         // Open remote text, grid, and hex buffers (`workstation:notes.txt`, etc.).
         client_ed.update(cx, |e, cx| {
-            e.mux_open_remote_buffer("workstation", "sheet.csv", cx);
-            e.mux_open_remote_buffer("workstation", "bin.dat", cx);
-            e.mux_open_remote_buffer("workstation", "notes.txt", cx);
+            e.multiplexer_open_remote_buffer("workstation", "sheet.csv", cx);
+            e.multiplexer_open_remote_buffer("workstation", "bin.dat", cx);
+            e.multiplexer_open_remote_buffer("workstation", "notes.txt", cx);
             assert_eq!(e.active.name, "workstation:notes.txt");
         });
 
@@ -2407,7 +2482,7 @@ mod tests {
         }
 
         // Clean shutdown.
-        client_ed.update(cx, |e, cx| e.mux_disconnect("workstation", cx));
-        host_ed.update(cx, |e, cx| e.stop_mux_host("done", cx));
+        client_ed.update(cx, |e, cx| e.multiplexer_disconnect("workstation", cx));
+        host_ed.update(cx, |e, cx| e.stop_multiplexer_host("done", cx));
     }
 }

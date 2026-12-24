@@ -46,7 +46,7 @@ impl Editor {
             .map(|d| d.id)
             .collect();
         for old_id in replaced_ids {
-            self.mux_host_on_buffer_removed(old_id);
+            self.multiplexer_host_on_buffer_removed(old_id);
         }
         self.inactive.retain(|d| d.name != name);
         self.inactive.push(current);
@@ -55,7 +55,7 @@ impl Editor {
         self.move_to(0, cx);
         self.active.modified = false;
         let new_id = self.active.id;
-        self.mux_host_on_buffer_added(new_id);
+        self.multiplexer_host_on_buffer_added(new_id);
         cx.notify();
     }
 
@@ -109,7 +109,7 @@ impl Editor {
             self.active.modified = false;
             self.render_redirect = None;
             let id = self.active.id;
-            self.mux_host_on_doc_replaced(id);
+            self.multiplexer_host_on_doc_replaced(id);
         } else if let Some(idx) = self.inactive_index(&name) {
             // Shown in a non-selected pane: rebuild that inactive buffer in place,
             // keeping the viewing pane's cursor on the same line (clamped).
@@ -138,7 +138,7 @@ impl Editor {
             }
             let doc_id = self.inactive[idx].id;
             self.render_redirect = Some(name);
-            self.mux_host_on_doc_replaced(doc_id);
+            self.multiplexer_host_on_doc_replaced(doc_id);
             cx.notify();
         } else {
             // Not shown anywhere -> suppress subsequent decoration/image commands
@@ -181,7 +181,7 @@ impl Editor {
                         pane.scroll = px((content_h - f32::from(b.size.height)).max(0.0));
                     }
                 }
-                self.mux_host_on_text_edit(doc_id, end, end, "", &text);
+                self.multiplexer_host_on_text_edit(doc_id, end, end, "", &text);
                 cx.notify();
                 return;
             }
@@ -194,7 +194,7 @@ impl Editor {
         let end = self.active.buffer.len();
         self.active.buffer.replace(end..end, &text);
         let id = self.active.id;
-        self.mux_host_on_text_edit(id, end, end, "", &text);
+        self.multiplexer_host_on_text_edit(id, end, end, "", &text);
         self.lines.clear();
         let new_end = self.active.buffer.len();
         self.move_to(new_end, cx);
@@ -305,7 +305,7 @@ impl Editor {
         let current = self.snapshot_active();
         self.inactive.push(current);
         self.install_active(doc);
-        self.mux_host_on_buffer_added(new_id);
+        self.multiplexer_host_on_buffer_added(new_id);
     }
 
     /// Borrow the rope buffer named `name` — the active buffer or any inactive

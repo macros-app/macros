@@ -1263,30 +1263,30 @@ pub enum EditorCommand {
     RestoreFileBuffers(Vec<(String, usize)>),
     /// Rebuild the window split tree (see [`LayoutSpec`]).
     SetWindowLayout(LayoutSpec),
-    // --- Buffer Multiplexer (scheme/mux.scm) ------------------------------
+    // --- Buffer Multiplexer (scheme/multiplexer.scm) ------------------------------
     /// Start hosting this Macros session over `"local-https"` or `"tailscale"`.
-    MuxHostStart {
+    MultiplexerHostStart {
         transport: String,
     },
     /// Stop hosting this Macros session and notify connected clients.
-    MuxHostStop,
+    MultiplexerHostStop,
     /// Generate a 5-minute single-use pairing code + crisp inline PNG QR code.
-    MuxHostCreatePairing,
+    MultiplexerHostCreatePairing,
     /// Revoke any active pairing code and delete its temporary QR PNG.
-    MuxHostRevokePairing,
+    MultiplexerHostRevokePairing,
     /// Kick a connected client by numeric client id.
-    MuxHostKickClient(u64),
+    MultiplexerHostKickClient(u64),
     /// Update the active host auth policy (`"owner-only"`, `"tailnet-allowlist"`, `"token"`).
-    MuxHostSetAuthPolicy(String),
+    MultiplexerHostSetAuthPolicy(String),
     /// Update the Tailnet allowlist CSV (`"alice@ex.com,bob@ex.com:ro"`).
-    MuxHostSetAllowlist(String),
+    MultiplexerHostSetAllowlist(String),
     /// Explicitly share or hide a buffer by name (`shared = true/false`).
-    MuxHostSetBufferShared {
+    MultiplexerHostSetBufferShared {
         name: String,
         shared: bool,
     },
-    /// Connect to a remote Macros mux host.
-    MuxConnect {
+    /// Connect to a remote Macros multiplexer host.
+    MultiplexerConnect {
         alias: String,
         url: String,
         token: Option<String>,
@@ -1294,31 +1294,31 @@ pub enum EditorCommand {
         save: bool,
     },
     /// Pair with a remote Macros host using a `macros+pair://...` URI.
-    MuxPair {
+    MultiplexerPair {
         pair_uri: String,
         alias: Option<String>,
     },
     /// Disconnect from a connected remote host by alias.
-    MuxDisconnect(String),
+    MultiplexerDisconnect(String),
     /// Remove a saved host from `hosts.json`.
-    MuxRemoveSavedHost(String),
+    MultiplexerRemoveSavedHost(String),
     /// Open (or switch to) a remote buffer `host:name`.
-    MuxOpenRemoteBuffer {
+    MultiplexerOpenRemoteBuffer {
         alias: String,
         remote_name: String,
     },
     /// Open a file on a connected remote host (`ClientMsg::OpenFile`) and
     /// switch to the resulting `host:name` buffer once advertised.
-    MuxOpenRemoteFile {
+    MultiplexerOpenRemoteFile {
         alias: String,
         path: String,
     },
     /// Enter or exit remote-focused mode (`""` exits back to hybrid mode).
-    MuxFocusHost(String),
+    MultiplexerFocusHost(String),
     /// Reply to a remote Special-buffer prompt (`PromptRequest`).
-    MuxPromptAnswer(Option<String>),
-    /// Update one field of persisted `mux/config.json`.
-    MuxSetConfigField {
+    MultiplexerPromptAnswer(Option<String>),
+    /// Update one field of persisted `multiplexer/config.json`.
+    MultiplexerSetConfigField {
         key: String,
         value: String,
     },
@@ -1338,7 +1338,7 @@ impl EditorCommand {
                 | SwitchBuffer
                 | SwitchToBufferNamed(_)
                 | KillBufferNamed(_)
-                | MuxOpenRemoteBuffer { .. }
+                | MultiplexerOpenRemoteBuffer { .. }
                 | NextBuffer
                 | PreviousBuffer
                 | SelectWindow(_)

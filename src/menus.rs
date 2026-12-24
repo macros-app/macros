@@ -61,7 +61,7 @@ actions!(
         SplitDownAction,
         BalanceWindowsAction,
         CloseOtherSplits,
-        OpenMuxSettings,
+        OpenMultiplexerSettings,
         MinimizeWindow,
         ZoomWindow,
         OpenTutorial,
@@ -162,7 +162,7 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action("Balance Windows", BalanceWindowsAction),
                 MenuItem::action("Close Other Splits", CloseOtherSplits),
                 MenuItem::separator(),
-                MenuItem::action("Buffer Multiplexer…", OpenMuxSettings),
+                MenuItem::action("Buffer Multiplexer…", OpenMultiplexerSettings),
                 MenuItem::separator(),
                 MenuItem::action("Minimize", MinimizeWindow),
                 MenuItem::action("Zoom", ZoomWindow),
@@ -451,8 +451,8 @@ pub fn register_menu_actions(
     cx.on_action::<CloseOtherSplits>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::DeleteOtherWindows);
     });
-    cx.on_action::<OpenMuxSettings>(|_, cx| {
-        open_settings_window_tab_async(SettingsTab::Mux, cx);
+    cx.on_action::<OpenMultiplexerSettings>(|_, cx| {
+        open_settings_window_tab_async(SettingsTab::Multiplexer, cx);
     });
     cx.on_action::<MinimizeWindow>(|_, cx| {
         if let Some(window) = cx.active_window() {

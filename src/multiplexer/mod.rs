@@ -1,22 +1,22 @@
-//! Macros Buffer Multiplexer (`mux`): Rex-style HTTPS + WebSocket buffer
+//! Macros Buffer Multiplexer: Rex-style HTTPS + WebSocket buffer
 //! multiplexing over local HTTPS or a pure-Rust Tailscale device node.
 //!
-//! Architecture overview (see `docs/plans/buffer-mux.md`):
+//! Architecture overview (see `docs/plans/buffer-multiplexer.md`):
 //! - [`protocol`]: Versioned JSON + binary WebSocket messages for all 5 buffer
 //!   kinds (Text, Special, Terminal, Grid, Hex), LSP, path completion, search,
 //!   remote prompts, and one-time pairing exchange.
 //! - [`ot`]: 1D byte-range operational transformation, cursor shifting,
 //!   bounded revision ring buffer, and origin-tagged selective undo.
-//! - [`transport`]: Pluggable [`transport::MuxTransport`] trait with
+//! - [`transport`]: Pluggable [`transport::MultiplexerTransport`] trait with
 //!   [`transport::local_https::LocalHttpsTransport`] (Phase 1) and pure-Rust
 //!   Tailscale userspace transport (Phase 4).
 //! - [`server`]: HTTPS router + RFC 6455 WebSocket hub with bounded
 //!   per-client backpressure queues and short-lived pairing codes.
 //! - [`config`]: Atomic `config.json` / `hosts.json` persistence and
 //!   `macros+pair://` URI codec.
-//! - [`qr`]: Pure-Rust QR code → crisp PNG rasterizer for `*mux*` pairing UI.
+//! - [`qr`]: Pure-Rust QR code → crisp PNG rasterizer for `*multiplexer*` pairing UI.
 
-// Phase 1 lays down the complete mux protocol, OT engine, config/QR helpers,
+// Phase 1 lays down the complete multiplexer protocol, OT engine, config/QR helpers,
 // and HTTPS/WS server before Phases 2–4 wire them into Editor and Tailnet.
 #![allow(dead_code)]
 
@@ -33,7 +33,7 @@ mod qr_encode;
 pub mod server;
 pub mod transport;
 
-pub use mux_protocol::{
+pub use multiplexer_protocol::{
     AccessLevel, BufferId, BufferKind, ClientId, HOST_CLIENT_ID, MAX_EDIT_BYTES,
     PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, TerminalResizePolicy,
 };
@@ -42,7 +42,7 @@ pub use tailnet::fs::{
 };
 pub use tailnet::http::{self, MAX_HTTP_BODY, MAX_HTTP_HEAD};
 
-/// Maximum simultaneous connected clients on one mux host.
+/// Maximum simultaneous connected clients on one multiplexer host.
 pub const MAX_CLIENTS: usize = 32;
 /// Bounded per-client outbound WebSocket message queue capacity.
 pub const CLIENT_QUEUE_CAP: usize = 256;
@@ -65,15 +65,15 @@ pub fn random_pair_code() -> Result<String, String> {
     Ok(out)
 }
 
-/// Default per-user state directory for mux profiles, certs, config, and hosts.
-pub fn mux_state_dir() -> PathBuf {
-    crate::runtime::persistence_directory().join("mux")
+/// Default per-user state directory for multiplexer profiles, certs, config, and hosts.
+pub fn multiplexer_state_dir() -> PathBuf {
+    crate::runtime::persistence_directory().join("multiplexer")
 }
 
-/// Default per-user cache directory for transient mux files (such as QR PNGs).
-pub fn mux_cache_dir() -> PathBuf {
+/// Default per-user cache directory for transient multiplexer files (such as QR PNGs).
+pub fn multiplexer_cache_dir() -> PathBuf {
     if let Some(dir) = crate::util::cache_dir() {
-        return dir.join("macros").join("mux");
+        return dir.join("macros").join("multiplexer");
     }
     #[cfg(unix)]
     {
@@ -81,16 +81,16 @@ pub fn mux_cache_dir() -> PathBuf {
         let uid = unsafe { libc::geteuid() };
         std::env::temp_dir()
             .join(format!("macros-{uid}"))
-            .join("mux")
+            .join("multiplexer")
     }
     #[cfg(not(unix))]
     {
-        std::env::temp_dir().join("macros").join("mux")
+        std::env::temp_dir().join("macros").join("multiplexer")
     }
 }
 
-/// Default sensitive-buffer exclusion globs (hidden from mux unless explicitly
-/// shared via `mux-share-buffer`).
+/// Default sensitive-buffer exclusion globs (hidden from multiplexer unless explicitly
+/// shared via `multiplexer-share-buffer`).
 pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     "*authinfo*",
     "*secret*",
@@ -107,7 +107,7 @@ pub const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     "id_rsa*",
     "id_ed25519*",
     "*mcp-server*",
-    "*mux*",
+    "*multiplexer*",
 ];
 
 /// Simple glob match supporting `*` wildcards (case-insensitive on ASCII).
@@ -183,7 +183,7 @@ mod tests {
             &pats
         ));
         assert!(is_excluded_buffer("server.key", None, &pats));
-        assert!(is_excluded_buffer("*mux*", None, &pats));
+        assert!(is_excluded_buffer("*multiplexer*", None, &pats));
         assert!(!is_excluded_buffer(
             "main.rs",
             Some("/proj/src/main.rs"),

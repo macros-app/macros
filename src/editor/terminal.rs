@@ -193,7 +193,7 @@ impl Editor {
             .find(|t| t.buffer_name == name)
             .map(|t| t.id)
             .or_else(|| {
-                self.mux_clients
+                self.multiplexer_clients
                     .remote_term_for_buffer(name)
                     .map(|rt| rt.term_id)
             })
@@ -208,7 +208,7 @@ impl Editor {
             .find(|t| t.buffer_name == self.active.name)
             .map(|t| t.id)
             .or_else(|| {
-                self.mux_clients
+                self.multiplexer_clients
                     .remote_term_for_buffer(&self.active.name)
                     .map(|rt| rt.term_id)
             })
@@ -221,7 +221,7 @@ impl Editor {
         self.active_terminal_id().filter(|tid| {
             if let Some(t) = self.terminals.get(tid) {
                 !t.exited
-            } else if let Some(rt) = self.mux_clients.remote_terminals.get(tid) {
+            } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get(tid) {
                 !rt.exited
             } else {
                 false
@@ -237,7 +237,7 @@ impl Editor {
             t.scroll_to_bottom();
             t.input(bytes);
             cx.notify();
-        } else if self.mux_client_send_term_input(id, bytes) {
+        } else if self.multiplexer_client_send_term_input(id, bytes) {
             cx.notify();
         }
     }
@@ -398,7 +398,7 @@ impl Editor {
                 t.scroll_to_bottom();
                 t.paste(&text);
                 cx.notify();
-            } else if self.mux_client_send_term_input(tid, text.into_bytes()) {
+            } else if self.multiplexer_client_send_term_input(tid, text.into_bytes()) {
                 cx.notify();
             }
         }
@@ -417,8 +417,8 @@ impl Editor {
     ) {
         if let Some(t) = self.terminals.get_mut(&id) {
             t.resize(cols, rows, cell_w, cell_h);
-        } else if self.mux_clients.remote_terminals.contains_key(&id) {
-            self.mux_client_send_term_resize(id, cols, rows);
+        } else if self.multiplexer_clients.remote_terminals.contains_key(&id) {
+            self.multiplexer_client_send_term_resize(id, cols, rows);
         }
     }
 
@@ -435,7 +435,7 @@ impl Editor {
             .get(&id)
             .map(|t| t.snapshot(default_fg, default_bg, ansi))
             .or_else(|| {
-                self.mux_clients
+                self.multiplexer_clients
                     .remote_terminals
                     .get(&id)
                     .map(|rt| rt.to_term_snapshot(default_fg, default_bg))
@@ -466,7 +466,7 @@ impl Editor {
                 }
             }
         }
-        self.mux_host_on_terminal_wakeup(id, cx);
+        self.multiplexer_host_on_terminal_wakeup(id, cx);
         cx.notify();
     }
 }

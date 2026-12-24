@@ -693,7 +693,7 @@ impl Editor {
     }
 
     pub(super) fn transient_quit(&mut self, cx: &mut Context<Self>) {
-        self.mux_client_dismiss_transient();
+        self.multiplexer_client_dismiss_transient();
         if self.transient.take().is_some() {
             cx.notify();
         }
@@ -721,7 +721,7 @@ impl Editor {
             return;
         }
         cx.notify();
-        if self.mux_client_invoke_transient(command, sticky) {
+        if self.multiplexer_client_invoke_transient(command, sticky) {
             return;
         }
         // Transient rows store a bare command name (e.g. `magit-do-commit`); wrap

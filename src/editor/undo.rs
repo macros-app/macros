@@ -276,19 +276,23 @@ impl Editor {
             return;
         }
         if let Some(remote) = self.active.remote.clone() {
-            if remote.kind == crate::mux::BufferKind::Text {
+            if remote.kind == crate::multiplexer::BufferKind::Text {
                 if let Some(conn) = self
-                    .mux_clients
+                    .multiplexer_clients
                     .connections
                     .get(&remote.host_alias)
                     .filter(|c| c.connected && !remote.disconnected)
                 {
-                    conn.handle.send(crate::mux::protocol::ClientMsg::TextUndo {
-                        buf_id: remote.remote_buf_id,
-                        redo: false,
-                    });
+                    conn.handle
+                        .send(crate::multiplexer::protocol::ClientMsg::TextUndo {
+                            buf_id: remote.remote_buf_id,
+                            redo: false,
+                        });
                 } else {
-                    self.echo(format!("mux: not connected to '{}'", remote.host_alias), cx);
+                    self.echo(
+                        format!("multiplexer: not connected to '{}'", remote.host_alias),
+                        cx,
+                    );
                 }
             }
             return;
@@ -326,19 +330,23 @@ impl Editor {
             return;
         }
         if let Some(remote) = self.active.remote.clone() {
-            if remote.kind == crate::mux::BufferKind::Text {
+            if remote.kind == crate::multiplexer::BufferKind::Text {
                 if let Some(conn) = self
-                    .mux_clients
+                    .multiplexer_clients
                     .connections
                     .get(&remote.host_alias)
                     .filter(|c| c.connected && !remote.disconnected)
                 {
-                    conn.handle.send(crate::mux::protocol::ClientMsg::TextUndo {
-                        buf_id: remote.remote_buf_id,
-                        redo: true,
-                    });
+                    conn.handle
+                        .send(crate::multiplexer::protocol::ClientMsg::TextUndo {
+                            buf_id: remote.remote_buf_id,
+                            redo: true,
+                        });
                 } else {
-                    self.echo(format!("mux: not connected to '{}'", remote.host_alias), cx);
+                    self.echo(
+                        format!("multiplexer: not connected to '{}'", remote.host_alias),
+                        cx,
+                    );
                 }
             }
             return;

@@ -1,15 +1,15 @@
-//! Persistent mux configuration (`config.json`), saved remote host bookmarks
+//! Persistent multiplexer configuration (`config.json`), saved remote host bookmarks
 //! (`hosts.json`), and `macros+pair://` pairing URI parsing/formatting.
 //!
 //! Files are written atomically (temp + rename, mode `0600` on Unix) under
-//! `<state_dir>/mux/`. Explicit `(set-option "mux-..." ...)` calls in
+//! `<state_dir>/multiplexer/`. Explicit `(set-option "multiplexer-..." ...)` calls in
 //! `init.scm` override values loaded from `config.json`.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{DEFAULT_EXCLUDE_PATTERNS, TerminalResizePolicy, mux_state_dir};
+use super::{DEFAULT_EXCLUDE_PATTERNS, TerminalResizePolicy, multiplexer_state_dir};
 
 /// Transport backend selected by the user.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,10 +49,10 @@ impl AuthPolicyKind {
     }
 }
 
-/// User-configured mux settings persisted to `<state_dir>/mux/config.json`.
+/// User-configured multiplexer settings persisted to `<state_dir>/multiplexer/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SavedMuxConfig {
+pub struct SavedMultiplexerConfig {
     pub enabled: bool,
     pub transport: TransportMode,
     pub hostname: String,
@@ -65,7 +65,7 @@ pub struct SavedMuxConfig {
     pub exclude_patterns: Vec<String>,
 }
 
-impl Default for SavedMuxConfig {
+impl Default for SavedMultiplexerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -85,7 +85,7 @@ impl Default for SavedMuxConfig {
     }
 }
 
-/// One saved remote host bookmark persisted to `<state_dir>/mux/hosts.json`.
+/// One saved remote host bookmark persisted to `<state_dir>/multiplexer/hosts.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedHost {
     /// Short alias used as the `host:name` buffer prefix (e.g. `workstation`).
@@ -106,7 +106,7 @@ pub struct SavedHostsFile {
     pub hosts: Vec<SavedHost>,
 }
 
-pub use mux_protocol::{PairUri, format_pair_uri, parse_pair_uri};
+pub use multiplexer_protocol::{PairUri, format_pair_uri, parse_pair_uri};
 
 pub fn config_path(base_dir: &Path) -> PathBuf {
     base_dir.join("config.json")
@@ -116,7 +116,7 @@ pub fn hosts_path(base_dir: &Path) -> PathBuf {
     base_dir.join("hosts.json")
 }
 
-pub fn load_config(base_dir: &Path) -> SavedMuxConfig {
+pub fn load_config(base_dir: &Path) -> SavedMultiplexerConfig {
     let path = config_path(base_dir);
     std::fs::read_to_string(path)
         .ok()
@@ -124,7 +124,7 @@ pub fn load_config(base_dir: &Path) -> SavedMuxConfig {
         .unwrap_or_default()
 }
 
-pub fn save_config(base_dir: &Path, cfg: &SavedMuxConfig) -> Result<(), String> {
+pub fn save_config(base_dir: &Path, cfg: &SavedMultiplexerConfig) -> Result<(), String> {
     write_json_atomic(&config_path(base_dir), cfg)
 }
 
@@ -146,7 +146,7 @@ pub fn save_hosts(base_dir: &Path, hosts: &[SavedHost]) -> Result<(), String> {
     )
 }
 
-/// Upsert a saved host by `alias` (or `url`) and persist to `<state_dir>/mux/hosts.json`.
+/// Upsert a saved host by `alias` (or `url`) and persist to `<state_dir>/multiplexer/hosts.json`.
 pub fn upsert_host(base_dir: &Path, host: SavedHost) -> Result<Vec<SavedHost>, String> {
     let mut hosts = load_hosts(base_dir);
     hosts.retain(|h| h.alias != host.alias && h.url != host.url);
@@ -163,8 +163,8 @@ pub fn remove_host(base_dir: &Path, alias: &str) -> Result<Vec<SavedHost>, Strin
     Ok(hosts)
 }
 
-pub fn default_config() -> SavedMuxConfig {
-    load_config(&mux_state_dir())
+pub fn default_config() -> SavedMultiplexerConfig {
+    load_config(&multiplexer_state_dir())
 }
 
 pub use super::write_json_atomic;
@@ -234,9 +234,10 @@ mod tests {
 
     #[test]
     fn config_and_hosts_persist_atomically() {
-        let dir = std::env::temp_dir().join(format!("macros-mux-cfg-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("macros-multiplexer-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cfg = SavedMuxConfig {
+        let cfg = SavedMultiplexerConfig {
             hostname: "macros-test".into(),
             ephemeral: true,
             ..Default::default()

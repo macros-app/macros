@@ -462,17 +462,17 @@ impl Editor {
         // line-index difference — no slice needed).
         let removed_newlines = self.active.buffer.line_index_at_byte(old_end)
             - self.active.buffer.line_index_at_byte(start);
-        let mux_removed = self
-            .mux_host
+        let multiplexer_removed = self
+            .multiplexer_host
             .is_some()
             .then(|| self.active.buffer.slice_to_string(range.clone()));
         let cursor = self.active.buffer.replace(range, new_text);
         let active_id = self.active.id;
-        if let Some(removed) = mux_removed {
-            self.mux_host_on_text_edit(active_id, start, old_end, &removed, new_text);
+        if let Some(removed) = multiplexer_removed {
+            self.multiplexer_host_on_text_edit(active_id, start, old_end, &removed, new_text);
         }
         if self.active.remote.is_some() {
-            self.mux_client_on_local_text_edit(active_id, start, old_end, new_text);
+            self.multiplexer_client_on_local_text_edit(active_id, start, old_end, new_text);
         }
         if let Some(change) = lsp_change {
             self.lsp_did_change(change, new_text);

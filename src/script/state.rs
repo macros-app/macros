@@ -391,18 +391,18 @@ pub struct SessionState {
 /// The published [`SessionState`], shared with the engine thread.
 pub(crate) type SharedSession = Arc<Mutex<SessionState>>;
 
-/// One connected client as published to `*mux*` in Scheme.
+/// One connected client as published to `*multiplexer*` in Scheme.
 #[derive(Default, Clone, Debug)]
-pub struct MuxClientInfoSnap {
+pub struct MultiplexerClientInfoSnap {
     pub client_id: u64,
     pub user_label: String,
     pub device_name: String,
     pub access: String,
 }
 
-/// One connected remote host as published to `*mux*` and `list-buffers`.
+/// One connected remote host as published to `*multiplexer*` and `list-buffers`.
 #[derive(Default, Clone, Debug)]
-pub struct MuxConnectedHostSnap {
+pub struct MultiplexerConnectedHostSnap {
     pub alias: String,
     pub url: String,
     pub connected: bool,
@@ -414,7 +414,7 @@ pub struct MuxConnectedHostSnap {
 
 /// One remote buffer entry advertised by a connected host.
 #[derive(Default, Clone, Debug)]
-pub struct MuxRemoteBufferSnap {
+pub struct MultiplexerRemoteBufferSnap {
     pub alias: String,
     pub full_name: String,
     pub remote_name: String,
@@ -426,16 +426,16 @@ pub struct MuxRemoteBufferSnap {
 
 /// Saved host summary published to Scheme (never exposes raw bearer tokens).
 #[derive(Default, Clone, Debug)]
-pub struct MuxSavedHostSnap {
+pub struct MultiplexerSavedHostSnap {
     pub alias: String,
     pub url: String,
     pub fingerprint: String,
     pub has_token: bool,
 }
 
-/// Effective mux config published to Scheme (merges `config.json` with `Settings`).
+/// Effective multiplexer config published to Scheme (merges `config.json` with `Settings`).
 #[derive(Default, Clone, Debug)]
-pub struct MuxConfigSnap {
+pub struct MultiplexerConfigSnap {
     pub transport: String,
     pub device_name: String,
     pub auth_policy: String,
@@ -445,10 +445,10 @@ pub struct MuxConfigSnap {
     pub ephemeral: bool,
 }
 
-/// Live multiplexer host + client UI state published to Scheme (`scheme/mux.scm`,
+/// Live multiplexer host + client UI state published to Scheme (`scheme/multiplexer.scm`,
 /// `scheme/helm.scm`, `scheme/ui-ibuffer.scm`).
 #[derive(Default, Clone, Debug)]
-pub struct MuxUiSnapshot {
+pub struct MultiplexerUiSnapshot {
     pub host_active: bool,
     pub host_name: String,
     pub host_transport: String,
@@ -460,22 +460,22 @@ pub struct MuxUiSnapshot {
     pub host_fqdn: String,
     pub host_fingerprint: String,
     pub host_owner_login: String,
-    pub host_clients: Vec<MuxClientInfoSnap>,
+    pub host_clients: Vec<MultiplexerClientInfoSnap>,
     pub pairing_code: String,
     pub pairing_uri: String,
     pub pairing_qr_path: String,
     pub pairing_ttl_secs: u64,
     pub shared_count: usize,
     pub excluded_count: usize,
-    pub connected_hosts: Vec<MuxConnectedHostSnap>,
+    pub connected_hosts: Vec<MultiplexerConnectedHostSnap>,
     pub focused_host: String,
-    pub remote_buffers: Vec<MuxRemoteBufferSnap>,
-    pub saved_hosts: Vec<MuxSavedHostSnap>,
-    pub config: MuxConfigSnap,
+    pub remote_buffers: Vec<MultiplexerRemoteBufferSnap>,
+    pub saved_hosts: Vec<MultiplexerSavedHostSnap>,
+    pub config: MultiplexerConfigSnap,
 }
 
-/// The published [`MuxUiSnapshot`], shared with the engine thread.
-pub(crate) type SharedMuxUi = Arc<Mutex<MuxUiSnapshot>>;
+/// The published [`MultiplexerUiSnapshot`], shared with the engine thread.
+pub(crate) type SharedMultiplexerUi = Arc<Mutex<MultiplexerUiSnapshot>>;
 
 /// Every handle the engine thread's primitives share with the editor (and
 /// with each other), bundled so they travel as one value: from
@@ -490,7 +490,7 @@ pub(crate) struct EngineShared {
     pub(crate) markers: Markers,
     pub(crate) options: Options,
     pub(crate) session: SharedSession,
-    pub(crate) mux: SharedMuxUi,
+    pub(crate) multiplexer: SharedMultiplexerUi,
     /// The id source shared by `make-process`, `make-terminal`, `dap-*`,
     /// `make-http-stream` and the async sockets (see [`IdGen`]). Each lives in
     /// its own editor-side map keyed by id, so it needn't share the marker

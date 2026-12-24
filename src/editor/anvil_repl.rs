@@ -239,7 +239,7 @@ impl Editor {
             {
                 pane.point = shift(pane.point, at);
             }
-            self.mux_host_on_text_edit(doc_id, at, at, "", entry);
+            self.multiplexer_host_on_text_edit(doc_id, at, at, "", entry);
         }
         cx.notify();
     }

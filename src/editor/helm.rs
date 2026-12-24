@@ -255,7 +255,7 @@ impl AsRef<str> for Indexed<'_> {
 }
 
 /// Extracted remote-prompt representation of an intercepted [`HelmSession`],
-/// forwarded over mux as `PromptRequest { kind: PromptKind::Choice, .. }`.
+/// forwarded over multiplexer as `PromptRequest { kind: PromptKind::Choice, .. }`.
 pub(super) struct RemoteHelmChoice {
     pub(super) prompt: String,
     pub(super) candidates: Vec<String>,
@@ -266,7 +266,7 @@ pub(super) struct RemoteHelmChoice {
 
 impl HelmSession {
     /// Convert an intercepted Helm session into a flat candidate choice list
-    /// plus callback routing metadata for remote mux clients.
+    /// plus callback routing metadata for remote multiplexer clients.
     pub(super) fn into_remote_choice(self) -> Option<RemoteHelmChoice> {
         let mut candidates = Vec::new();
         let mut candidate_callbacks = HashMap::new();
@@ -442,8 +442,8 @@ impl Editor {
         initial: String,
         cx: &mut Context<Self>,
     ) {
-        if self.mux_clients.active_remote_prompt.is_some() {
-            self.mux_client_submit_prompt_response(None, cx);
+        if self.multiplexer_clients.active_remote_prompt.is_some() {
+            self.multiplexer_client_submit_prompt_response(None, cx);
         }
         self.completion_popup = None;
         self.helm_query_counter += 1;
@@ -687,8 +687,8 @@ impl Editor {
 
     pub(super) fn helm_abort(&mut self, cx: &mut Context<Self>) {
         self.helm = None;
-        if self.mux_clients.active_remote_prompt.is_some() {
-            self.mux_client_submit_prompt_response(None, cx);
+        if self.multiplexer_clients.active_remote_prompt.is_some() {
+            self.multiplexer_client_submit_prompt_response(None, cx);
         }
         cx.notify();
     }

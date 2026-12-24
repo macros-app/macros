@@ -15,12 +15,12 @@ use rustls::ClientConnection;
 use rustls::pki_types::ServerName;
 use smoltcp::socket::tcp::Socket as TcpSocket;
 
-use crate::mux::BufferId;
-use crate::mux::PeerPermissions;
-use crate::mux::protocol::{BufferSummary, ClientMsg, ErrorCode, ServerMsg};
-use crate::mux::server::{MuxBackend, MuxHub, MuxServer};
-use crate::mux::transport::AuthPolicy;
-use crate::mux::transport::local_https::client_tls_config;
+use crate::multiplexer::BufferId;
+use crate::multiplexer::PeerPermissions;
+use crate::multiplexer::protocol::{BufferSummary, ClientMsg, ErrorCode, ServerMsg};
+use crate::multiplexer::server::{MultiplexerBackend, MultiplexerHub, MultiplexerServer};
+use crate::multiplexer::transport::AuthPolicy;
+use crate::multiplexer::transport::local_https::client_tls_config;
 use ::tailnet::control::{
     ControlKeyResponse, DerpMap, DerpNode, DerpRegion, DnsConfig, MapResponse, RegisterRequest,
     RegisterResponse, SetDnsRequest, Ts2021H2Client, UserProfile, WireNode,
@@ -669,7 +669,7 @@ fn spawn_mock_control(
 }
 
 struct DummyBackend;
-impl MuxBackend for DummyBackend {
+impl MultiplexerBackend for DummyBackend {
     fn session_id(&self) -> String {
         "tailnet-test".into()
     }
@@ -687,7 +687,7 @@ impl MuxBackend for DummyBackend {
         _: u64,
         _: BufferId,
         _: Option<u64>,
-        _: Option<crate::mux::protocol::ViewportHint>,
+        _: Option<crate::multiplexer::protocol::ViewportHint>,
     ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
         Ok(vec![])
     }
@@ -846,7 +846,7 @@ fn offline_tailnet_end_to_end_noise_acme_wg_derp_smoltcp_and_owner_only_acl() {
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "macros-tailnet-test-{}",
-        crate::mux::random_hex(6).unwrap()
+        crate::multiplexer::random_hex(6).unwrap()
     ));
 
     let transport = Arc::new(TailnetTransport::start(TailnetConfig {
@@ -912,8 +912,8 @@ fn offline_tailnet_end_to_end_noise_acme_wg_derp_smoltcp_and_owner_only_acl() {
         .unwrap()
         .key;
 
-    let hub = Arc::new(MuxHub::new());
-    let server = MuxServer::start(
+    let hub = Arc::new(MultiplexerHub::new());
+    let server = MultiplexerServer::start(
         transport.clone(),
         AuthPolicy::OwnerOnly {
             owner_user_id: owner_uid,

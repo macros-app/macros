@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::fs::{write_bytes_atomic_private, write_json_atomic};
 use crate::http::{HttpResp, MAX_HTTP_BODY, http1_request};
 
-/// Production Let's Encrypt ACME v2 directory URL (overridable via `TAILNET_ACME_DIRECTORY` or `MUX_ACME_DIRECTORY`).
+/// Production Let's Encrypt ACME v2 directory URL (overridable via `TAILNET_ACME_DIRECTORY` or `MULTIPLEXER_ACME_DIRECTORY`).
 pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
 /// Hot-reloading TLS certificate resolver shared with `rustls::ServerConfig`.
@@ -220,7 +220,7 @@ struct AcmeChallenge {
 /// Issue a TLS certificate for `domain` via RFC 8555 ACME DNS-01, invoking
 /// `publish_txt(domain, txt_value)` (which calls Tailscale `/machine/set-dns`).
 ///
-/// Honors `TAILNET_ACME_DIRECTORY` / `MUX_ACME_DIRECTORY` (falls back to Let's Encrypt production).
+/// Honors `TAILNET_ACME_DIRECTORY` / `MULTIPLEXER_ACME_DIRECTORY` (falls back to Let's Encrypt production).
 /// Returns `(cert_chain_pem, private_key_pem)`.
 pub fn issue_cert_dns01<F>(
     directory_url: Option<&str>,
@@ -248,7 +248,7 @@ where
 {
     let env_dir = std::env::var("TAILNET_ACME_DIRECTORY")
         .ok()
-        .or_else(|| std::env::var("MUX_ACME_DIRECTORY").ok());
+        .or_else(|| std::env::var("MULTIPLEXER_ACME_DIRECTORY").ok());
     let dir_url = directory_url
         .or(env_dir.as_deref())
         .unwrap_or(LETS_ENCRYPT_DIRECTORY);

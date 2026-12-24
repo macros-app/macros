@@ -125,7 +125,7 @@ impl Editor {
     }
 
     /// Byte positions of secondary cursors to *paint* (local extra cursors plus
-    /// remote mux peers viewing this buffer).
+    /// remote multiplexer peers viewing this buffer).
     pub fn render_extra_cursor_positions(&self) -> Vec<usize> {
         let mut out = self.extra_cursor_positions();
         if let Some(remote) = self.active.remote.as_deref() {

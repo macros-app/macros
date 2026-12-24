@@ -253,14 +253,22 @@ const OPTIONS: &[OptionSpec] = &[
     flag("mcp-server", false),
     int("mcp-server-port", 7811, Some(1.0), Some(65535.0)),
     text("mcp-server-token", ""),
-    text("mux-transport", "tailscale"),
-    text("mux-hostname", ""),
-    text("mux-control-url", "https://controlplane.tailscale.com"),
-    flag("mux-ephemeral", false),
-    text("mux-auth-policy", "owner-only"),
-    text("mux-terminal-resize-policy", "active"),
-    int("mux-local-https-port", 7820, Some(1.0), Some(65535.0)),
-    text("mux-exclude-patterns", ""),
+    text("multiplexer-transport", "tailscale"),
+    text("multiplexer-hostname", ""),
+    text(
+        "multiplexer-control-url",
+        "https://controlplane.tailscale.com",
+    ),
+    flag("multiplexer-ephemeral", false),
+    text("multiplexer-auth-policy", "owner-only"),
+    text("multiplexer-terminal-resize-policy", "active"),
+    int(
+        "multiplexer-local-https-port",
+        7820,
+        Some(1.0),
+        Some(65535.0),
+    ),
+    text("multiplexer-exclude-patterns", ""),
     flag("server", true),
 ];
 
@@ -671,22 +679,22 @@ impl Settings {
 
 impl Settings {
     option_getters! {
-        /// Mux transport backend (`"tailscale"` or `"local-https"`).
-        mux_transport: str("mux-transport");
-        /// Mux Tailscale device hostname override (empty = default `macros-<host>`).
-        mux_hostname: str("mux-hostname");
-        /// Mux Tailscale control plane URL (default `https://controlplane.tailscale.com`).
-        mux_control_url: str("mux-control-url");
+        /// Multiplexer transport backend (`"tailscale"` or `"local-https"`).
+        multiplexer_transport: str("multiplexer-transport");
+        /// Multiplexer Tailscale device hostname override (empty = default `macros-<host>`).
+        multiplexer_hostname: str("multiplexer-hostname");
+        /// Multiplexer Tailscale control plane URL (default `https://controlplane.tailscale.com`).
+        multiplexer_control_url: str("multiplexer-control-url");
         /// Whether the registered Tailscale device is ephemeral.
-        mux_ephemeral: bool("mux-ephemeral");
-        /// Mux authorization policy (`"owner-only"`, `"tailnet-allowlist"`, `"token"`).
-        mux_auth_policy: str("mux-auth-policy");
-        /// Mux terminal resize policy (`"active"`, `"smallest"`, `"host"`).
-        mux_terminal_resize_policy: str("mux-terminal-resize-policy");
-        /// Local HTTPS port for `mux-transport = "local-https"`.
-        mux_local_https_port: usize("mux-local-https-port");
-        /// Extra comma-separated glob patterns excluded from mux sharing.
-        mux_exclude_patterns: str("mux-exclude-patterns");
+        multiplexer_ephemeral: bool("multiplexer-ephemeral");
+        /// Multiplexer authorization policy (`"owner-only"`, `"tailnet-allowlist"`, `"token"`).
+        multiplexer_auth_policy: str("multiplexer-auth-policy");
+        /// Multiplexer terminal resize policy (`"active"`, `"smallest"`, `"host"`).
+        multiplexer_terminal_resize_policy: str("multiplexer-terminal-resize-policy");
+        /// Local HTTPS port for `multiplexer-transport = "local-https"`.
+        multiplexer_local_https_port: usize("multiplexer-local-https-port");
+        /// Extra comma-separated glob patterns excluded from multiplexer sharing.
+        multiplexer_exclude_patterns: str("multiplexer-exclude-patterns");
     }
 }
 
@@ -837,14 +845,17 @@ mod tests {
         assert!(!s.mcp_server());
         assert_eq!(s.mcp_server_port(), 7811);
         assert_eq!(s.mcp_server_token(), None);
-        assert_eq!(s.mux_transport(), "tailscale");
-        assert_eq!(s.mux_hostname(), "");
-        assert_eq!(s.mux_control_url(), "https://controlplane.tailscale.com");
-        assert!(!s.mux_ephemeral());
-        assert_eq!(s.mux_auth_policy(), "owner-only");
-        assert_eq!(s.mux_terminal_resize_policy(), "active");
-        assert_eq!(s.mux_local_https_port(), 7820);
-        assert_eq!(s.mux_exclude_patterns(), "");
+        assert_eq!(s.multiplexer_transport(), "tailscale");
+        assert_eq!(s.multiplexer_hostname(), "");
+        assert_eq!(
+            s.multiplexer_control_url(),
+            "https://controlplane.tailscale.com"
+        );
+        assert!(!s.multiplexer_ephemeral());
+        assert_eq!(s.multiplexer_auth_policy(), "owner-only");
+        assert_eq!(s.multiplexer_terminal_resize_policy(), "active");
+        assert_eq!(s.multiplexer_local_https_port(), 7820);
+        assert_eq!(s.multiplexer_exclude_patterns(), "");
         assert!(s.server());
         assert_eq!(s.helm_bevel_top(), 1.0);
         assert_eq!(s.helm_bevel_right(), 1.0);

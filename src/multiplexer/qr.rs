@@ -1,7 +1,7 @@
-//! Pure-Rust QR code → crisp PNG rasterizer for the `*mux*` pairing UI.
+//! Pure-Rust QR code → crisp PNG rasterizer for the `*multiplexer*` pairing UI.
 //!
 //! Uses Macros's internal ISO/IEC 18004 QR encoder (`qr_encode`) + existing
-//! `image` PNG encoder so `*mux*` can display a sharp inline QR image via
+//! `image` PNG encoder so `*multiplexer*` can display a sharp inline QR image via
 //! `set-line-image` rather than fragile Unicode half-blocks.
 
 use std::io::Cursor;

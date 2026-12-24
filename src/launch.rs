@@ -17,48 +17,52 @@ struct State {
     /// The first window has drained the queue; later paths open immediately.
     ready: bool,
     /// Optional `--attach <url-or-pair-uri>` queued for the first window.
-    mux_attach: Option<String>,
-    /// Optional `--mux-name <hostname>` CLI override.
-    mux_name: Option<String>,
-    /// Optional `--mux-ephemeral` CLI override.
-    mux_ephemeral: bool,
+    multiplexer_attach: Option<String>,
+    /// Optional `--multiplexer-name <hostname>` CLI override.
+    multiplexer_name: Option<String>,
+    /// Optional `--multiplexer-ephemeral` CLI override.
+    multiplexer_ephemeral: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     pending: Vec::new(),
     ready: false,
-    mux_attach: None,
-    mux_name: None,
-    mux_ephemeral: false,
+    multiplexer_attach: None,
+    multiplexer_name: None,
+    multiplexer_ephemeral: false,
 });
 
-/// Record mux CLI flags parsed at launch (`--attach`, `--mux-name`, `--mux-ephemeral`).
-pub fn set_mux_cli(attach: Option<String>, mux_name: Option<String>, ephemeral: bool) {
+/// Record multiplexer CLI flags parsed at launch (`--attach`, `--multiplexer-name`, `--multiplexer-ephemeral`).
+pub fn set_multiplexer_cli(
+    attach: Option<String>,
+    multiplexer_name: Option<String>,
+    ephemeral: bool,
+) {
     let mut state = STATE.lock().unwrap();
-    state.mux_attach = attach;
-    state.mux_name = mux_name;
-    state.mux_ephemeral = ephemeral;
+    state.multiplexer_attach = attach;
+    state.multiplexer_name = multiplexer_name;
+    state.multiplexer_ephemeral = ephemeral;
 }
 
 /// Drain the startup `--attach` target for the first window (if any).
-pub fn take_mux_attach() -> Option<String> {
-    STATE.lock().unwrap().mux_attach.take()
+pub fn take_multiplexer_attach() -> Option<String> {
+    STATE.lock().unwrap().multiplexer_attach.take()
 }
 
 /// True while startup is still launching an explicit `--attach` session (tells
 /// `session.scm` not to restore or overwrite the saved local desktop).
-pub fn is_mux_attach_launch() -> bool {
-    STATE.lock().unwrap().mux_attach.is_some()
+pub fn is_multiplexer_attach_launch() -> bool {
+    STATE.lock().unwrap().multiplexer_attach.is_some()
 }
 
-/// CLI `--mux-name` override, if provided.
-pub fn mux_name_override() -> Option<String> {
-    STATE.lock().unwrap().mux_name.clone()
+/// CLI `--multiplexer-name` override, if provided.
+pub fn multiplexer_name_override() -> Option<String> {
+    STATE.lock().unwrap().multiplexer_name.clone()
 }
 
-/// CLI `--mux-ephemeral` override.
-pub fn mux_ephemeral_override() -> bool {
-    STATE.lock().unwrap().mux_ephemeral
+/// CLI `--multiplexer-ephemeral` override.
+pub fn multiplexer_ephemeral_override() -> bool {
+    STATE.lock().unwrap().multiplexer_ephemeral
 }
 
 /// Queue `paths` for the first window, or — once startup is done — return
