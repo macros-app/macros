@@ -60,9 +60,6 @@ tree-sitter-scheme = "0.25"
 streaming-iterator = "0.1"
 # Regex engine for evil-mode `/` search and `:%s` substitute.
 regex = "1"
-# Text diffing for ediff: line-level hunks + inline (word) refinement. Powers
-# the `diff-strings` / `diff-inline` primitives behind scheme/ediff.scm.
-similar = "3"
 # ripgrep, as a library: `ignore` is its gitignore-aware parallel directory
 # walker; `grep-regex` + `grep-searcher` are its content matcher/searcher.
 # Drives the Scheme-configurable `walk-files` / `grep-files` primitives (no
@@ -141,22 +138,8 @@ image = { version = "0.25", default-features = false, features = [
 # jiff also formats git dates.
 uuid = { version = "1", features = ["v4"] }
 jiff = "1"
-# Self-update (src/update.rs). `ureq` is a small blocking HTTP/1.1 client with
-# rustls TLS baked in — no tokio runtime required, so it slots cleanly into
-# gpui's background executor for the one-shot manifest fetch + artifact
-# download. Built with `rustls-no-provider` (not the default `rustls`, which
-# since ureq 3.6 pulls aws-lc-rs): every agent is handed the same *ring*
-# provider explicitly (`net::crypto_provider`). `semver` compares the manifest version against this build's
-# CARGO_PKG_VERSION; `sha2`/`hex` verify the downloaded artifact's digest
-# (fetched as a `.sha256` sidecar next to the artifact on R2).
-ureq = { version = "3.6", default-features = false, features = [
-    "gzip",
-    "rustls-no-provider",
-    "rustls-webpki-roots",
-] }
-semver = "1"
+# SHA-256 verification for self-update downloads and mux certificate pins.
 sha2 = "0.11"
-hex = "0.4"
 # Encoding + OS randomness for the Scheme crypto primitives (`base64url-encode`,
 # `hex->base64url`, `random-bytes`) that let a Steel package run an OAuth PKCE
 # login flow. `base64` does URL-safe/no-pad; `getrandom` reads the OS CSPRNG.
@@ -182,8 +165,7 @@ rustc-hash = "2"
 # already in the tree; no default hasher needed since we bring FxHash.
 hashbrown = { version = "0.17", default-features = false }
 # Blocking TLS client sockets for the `tls-*` Scheme primitives (IMAP/SMTP
-# protocol code in Steel — macros-email-client). Both already in the tree via
-# ureq; direct promotions, same major versions.
+# protocol code in Steel — macros-email-client) and our internal HTTP/1.1 client.
 # default-features off: the default provider is aws-lc-rs; we use ring for
 # everything (see `net::crypto_provider`). Enabling both makes the process-level
 # CryptoProvider ambiguous and rustls panics at handshake.
@@ -197,21 +179,12 @@ byte-ot = { version = "0.1", path = "crates/byte-ot" }
 mux-protocol = { version = "0.1", path = "crates/mux-protocol" }
 tailnet = { version = "0.1", path = "crates/tailnet" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
-qrcode = { version = "0.15", default-features = false }
 flate2 = "1"
-# WebSocket protocol for the `ws-*` Scheme primitives. default-features off and
-# NO tls feature: we hand tungstenite an already-connected stream (our own
-# `Sock`, plain or ring-rustls), so it only frames the protocol — no second TLS
-# stack, no crypto-provider clash.
-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # SQLite for the generic `sqlite-*` Scheme primitives (a local search index in
 # macros-email-client; also usable by any package wanting a real database). The
 # `bundled` feature compiles SQLite from source — no system libsqlite3 — and
 # includes FTS5, the full-text search engine those primitives expose.
 rusqlite = { version = "0.44", features = ["bundled"] }
-# Cross-platform cache dir (`~/Library/Caches` / `~/.cache` / `%LOCALAPPDATA%`)
-# for staging update downloads and compiled user grammars (src/grammar.rs).
-dirs = "7"
 # Runtime tree-sitter grammars (src/grammar.rs): `dlopen` a user grammar's
 # freshly compiled shared library and resolve its `tree_sitter_<lang>` entry
 # point. Loading native code is inherent to the feature — see the module's

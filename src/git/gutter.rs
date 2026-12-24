@@ -43,19 +43,19 @@ pub(crate) fn git_diff_marks(
 pub(crate) fn diff_line_marks(head: &str, text: &str) -> Vec<(usize, crate::editor::DiffMark)> {
     use crate::editor::DiffMark;
     let new_total = text.lines().count();
-    let diff = similar::TextDiff::from_lines(head, text);
+    let diff = crate::diff::TextDiff::from_lines(head, text);
     let mut marks = Vec::new();
     for op in diff.ops() {
         let (tag, _old, new) = op.as_tag_tuple();
         match tag {
-            similar::DiffTag::Equal => {}
-            similar::DiffTag::Insert => {
+            crate::diff::DiffTag::Equal => {}
+            crate::diff::DiffTag::Insert => {
                 marks.extend((new.start..new.end).map(|l| (l, DiffMark::Added)));
             }
-            similar::DiffTag::Replace => {
+            crate::diff::DiffTag::Replace => {
                 marks.extend((new.start..new.end).map(|l| (l, DiffMark::Modified)));
             }
-            similar::DiffTag::Delete => {
+            crate::diff::DiffTag::Delete => {
                 let line = new.start.min(new_total.saturating_sub(1));
                 marks.push((line, DiffMark::Removed));
             }

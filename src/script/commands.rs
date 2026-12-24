@@ -877,7 +877,7 @@ pub enum EditorCommand {
     /// buffer and redirects the resulting overlay writes into it, so the existing
     /// `org--fontify` colorizes it in place without disturbing focus.
     FontifyOrgBuffer(String),
-    /// Diff two buffers by name (the `similar` crate) and call Steel fn
+    /// Diff two buffers by name (`crate::diff`) and call Steel fn
     /// `callback` with one "tag\tas\tae\tbs\tbe\tabs\tabe\tbbs\tbbe" record per
     /// non-equal hunk — line ranges + byte ranges for each side. Powers the
     /// interactive ediff two-pane merge (cross-buffer, so it can't be done from

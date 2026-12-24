@@ -102,7 +102,7 @@ pub fn generate_self_signed(extra_sans: &[String]) -> Result<SelfSignedIdentity,
         .self_signed(&key_pair)
         .map_err(|e| format!("self-sign TLS cert: {e}"))?;
     let cert_der = cert.der().clone();
-    let fingerprint_sha256 = hex::encode(Sha256::digest(cert_der.as_ref()));
+    let fingerprint_sha256 = crate::util::hex_encode(Sha256::digest(cert_der.as_ref()));
     let key_der = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
     Ok(SelfSignedIdentity {
         cert_der,

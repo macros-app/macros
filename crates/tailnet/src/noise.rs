@@ -76,7 +76,7 @@ impl Keypair {
 impl std::fmt::Debug for Keypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Keypair")
-            .field("public", &hex::encode(self.public))
+            .field("public", &crate::hex::encode(self.public))
             .finish_non_exhaustive()
     }
 }

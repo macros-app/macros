@@ -208,10 +208,12 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // and writes the bytes, creating parent dirs like `write-file`.
     reg.register_fn("read-file-hex", |path: String| -> String {
         let path = crate::util::expand_tilde(&path);
-        std::fs::read(&path).map(hex::encode).unwrap_or_default()
+        std::fs::read(&path)
+            .map(crate::util::hex_encode)
+            .unwrap_or_default()
     });
     reg.register_fn("write-file-hex", |path: String, hex_str: String| -> bool {
-        let Ok(bytes) = hex::decode(hex_str.trim()) else {
+        let Ok(bytes) = crate::util::hex_decode(hex_str.trim()) else {
             return false;
         };
         atomic_write_path(&path, &bytes)

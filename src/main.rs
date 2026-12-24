@@ -13,6 +13,7 @@ mod assets;
 mod authinfo;
 mod buffer;
 mod dap;
+mod diff;
 mod editor;
 mod element;
 mod filelock;

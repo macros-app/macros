@@ -10,7 +10,7 @@
 //! - [`transport`]: Pluggable [`transport::MuxTransport`] trait with
 //!   [`transport::local_https::LocalHttpsTransport`] (Phase 1) and pure-Rust
 //!   Tailscale userspace transport (Phase 4).
-//! - [`server`]: HTTPS router + `tungstenite` WebSocket hub with bounded
+//! - [`server`]: HTTPS router + RFC 6455 WebSocket hub with bounded
 //!   per-client backpressure queues and short-lived pairing codes.
 //! - [`config`]: Atomic `config.json` / `hosts.json` persistence and
 //!   `macros+pair://` URI codec.
@@ -29,6 +29,7 @@ pub mod daemon;
 pub mod ot;
 pub mod protocol;
 pub mod qr;
+mod qr_encode;
 pub mod server;
 pub mod transport;
 
@@ -71,7 +72,7 @@ pub fn mux_state_dir() -> PathBuf {
 
 /// Default per-user cache directory for transient mux files (such as QR PNGs).
 pub fn mux_cache_dir() -> PathBuf {
-    if let Some(dir) = dirs::cache_dir() {
+    if let Some(dir) = crate::util::cache_dir() {
         return dir.join("macros").join("mux");
     }
     #[cfg(unix)]

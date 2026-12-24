@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::{ClientConnection, StreamOwned};
-use tungstenite::http::Request;
-use tungstenite::{Message, WebSocket};
+
+use crate::net::ws::{self, Message, WebSocket, WsConfig, WsError};
 
 use super::config::PairUri;
 use super::http::{HttpResp, connect_tls, http1_request};
@@ -338,33 +338,21 @@ fn connect_ws(
     )?;
     let host_header = ep.host_header();
     let uri = format!("wss://{host_header}{}/v1/mux", ep.base_path);
-    let mut builder = Request::builder()
-        .uri(&uri)
-        .header("Host", &host_header)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header(
-            "Sec-WebSocket-Key",
-            tungstenite::handshake::client::generate_key(),
-        )
-        .header("X-Macros-Client-Name", &cfg.client_name);
+    let mut headers: Vec<(&str, String)> = vec![("X-Macros-Client-Name", cfg.client_name.clone())];
 
     if let Some(tok) = cfg.token.as_deref().filter(|t| !t.is_empty()) {
         if tok.contains(['\r', '\n']) {
             return Err("invalid bearer token: contains CR/LF".into());
         }
-        builder = builder.header("Authorization", format!("Bearer {tok}"));
+        headers.push(("Authorization", format!("Bearer {tok}")));
     }
+    let header_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-    let req = builder
-        .body(())
-        .map_err(|e| format!("WS request build error: {e}"))?;
-
-    let ws_cfg = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_EDIT_BYTES + (1 << 20)))
-        .max_frame_size(Some(MAX_EDIT_BYTES + (1 << 20)));
-    let (mut ws, _resp) = tungstenite::client::client_with_config(req, stream, Some(ws_cfg))
+    let ws_cfg = WsConfig {
+        max_message_size: Some(MAX_EDIT_BYTES + (1 << 20)),
+        max_frame_size: Some(MAX_EDIT_BYTES + (1 << 20)),
+    };
+    let mut ws = ws::client_with_config(&uri, &header_refs, stream, Some(ws_cfg))
         .map_err(|e| format!("WebSocket upgrade failed: {e}"))?;
     let _ = ws
         .get_mut()
@@ -411,7 +399,7 @@ fn complete_hello_handshake(
         capabilities: vec!["deflate".to_string()],
     };
     let json = serde_json::to_string(&hello).map_err(|e| format!("serialize Hello: {e}"))?;
-    ws.send(Message::Text(json.into()))
+    ws.send(Message::Text(json))
         .map_err(|e| format!("send Hello: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -431,7 +419,7 @@ fn complete_hello_handshake(
                 }
                 _ => {}
             },
-            Err(tungstenite::Error::Io(ref e))
+            Err(WsError::Io(ref e))
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
             }
             Err(e) => return Err(format!("read Welcome failed: {e}")),
@@ -511,7 +499,7 @@ fn run_client_loop<F>(
         let welcome = match complete_hello_handshake(&mut ws, &cfg.client_name, &shutdown) {
             Ok(w) => w,
             Err(err) => {
-                let _ = ws.close(None);
+                let _ = ws.close();
                 if shutdown.load(Ordering::SeqCst) {
                     on_event(MuxClientEvent::Disconnected {
                         alias: cfg.alias.clone(),
@@ -567,7 +555,7 @@ fn run_client_loop<F>(
         // Discard any stale edits/requests queued while disconnected before we
         // announce Connected (which triggers fresh Subscribe requests).
         if drain_stale_outbound(&rx, &shutdown) {
-            let _ = ws.close(None);
+            let _ = ws.close();
             on_event(MuxClientEvent::Disconnected {
                 alias: cfg.alias.clone(),
                 reason: "closed".into(),
@@ -586,11 +574,11 @@ fn run_client_loop<F>(
         });
 
         if let Ok(json) = serde_json::to_string(&ClientMsg::ListBuffers) {
-            let _ = ws.send(Message::Text(json.into()));
+            let _ = ws.send(Message::Text(json));
         }
 
         let disconnect_reason = pump_ws(&cfg.alias, &mut ws, &rx, &shutdown, &on_event);
-        let _ = ws.close(None);
+        let _ = ws.close();
         let _ = drain_stale_outbound(&rx, &shutdown);
 
         if shutdown.load(Ordering::SeqCst) {
@@ -633,7 +621,7 @@ where
             return "closed".into();
         }
         if last_ping.elapsed() >= WS_PING_INTERVAL {
-            if let Err(e) = ws.send(Message::Ping(Vec::new().into())) {
+            if let Err(e) = ws.send(Message::Ping(Vec::new())) {
                 return format!("ping error: {e}");
             }
             last_ping = Instant::now();
@@ -647,14 +635,14 @@ where
                 }
                 Ok(OutboundItem::Msg(msg)) => {
                     if let Ok(json) = serde_json::to_string(&msg)
-                        && let Err(e) = ws.send(Message::Text(json.into()))
+                        && let Err(e) = ws.send(Message::Text(json))
                     {
                         return format!("send error: {e}");
                     }
                 }
                 Ok(OutboundItem::TermInput { buf_id, bytes }) => {
                     let frame = encode_binary_frame(BIN_TAG_TERM_INPUT, buf_id, &bytes);
-                    if let Err(e) = ws.send(Message::Binary(frame.into())) {
+                    if let Err(e) = ws.send(Message::Binary(frame)) {
                         return format!("send term input error: {e}");
                     }
                 }
@@ -670,11 +658,14 @@ where
             Ok(Message::Ping(p)) => {
                 let _ = ws.send(Message::Pong(p));
             }
-            Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
-            Ok(Message::Close(frame)) => {
-                let reason = frame
-                    .map(|f| f.reason.to_string())
+            Ok(Message::Pong(_)) => {}
+            Ok(Message::Close(payload)) => {
+                let reason = payload
+                    .as_deref()
+                    .filter(|p| p.len() > 2)
+                    .and_then(|p| std::str::from_utf8(&p[2..]).ok())
                     .filter(|s| !s.is_empty())
+                    .map(str::to_string)
                     .unwrap_or_else(|| "server closed connection".into());
                 return reason;
             }
@@ -688,7 +679,7 @@ where
                 Ok(None) => {}
                 Err(e) => return e,
             },
-            Err(tungstenite::Error::Io(ref e))
+            Err(WsError::Io(ref e))
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 // Normal poll wakeup to flush outbound queue.

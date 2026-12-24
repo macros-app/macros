@@ -125,7 +125,7 @@ pub(super) fn minimal_edit(at: usize, old: &str, new: &str) -> (Range<usize>, Ra
 /// end bound — see [`shift_bound`]); a pure insertion at `p` lands after the
 /// start bound and before the end bound, as for an ordinary edit.
 pub(super) fn map_through_diff(old: &str, new: &str, p: usize, advance: bool) -> usize {
-    use similar::{ChangeTag, TextDiff};
+    use crate::diff::{ChangeTag, TextDiff};
     let (mut o, mut n) = (0, 0);
     // Just past a deletion: an insertion here belongs to the same hunk.
     let mut after_delete = false;

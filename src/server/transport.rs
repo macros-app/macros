@@ -159,7 +159,7 @@ pub(super) fn bind_tcp(path: &Path) -> std::io::Result<(Listener, String)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let token = hex::encode(bytes);
+    let token = crate::util::hex_encode(bytes);
     let contents = format!("{} {token}\n", listener.local_addr()?);
     write_private(path, &contents)?;
     Ok((Listener::Tcp(listener), token))

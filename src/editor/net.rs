@@ -18,7 +18,7 @@ const HTTP_SERVE_MAX_LINE: u64 = 16 * 1024;
 
 impl Editor {
     /// Open a streaming HTTP POST (`make-http-stream`): a worker thread sends the
-    /// request with `ureq` (blocking, rustls TLS), then reads the response body
+    /// request with `crate::net::http` (blocking, rustls TLS), then reads the response body
     /// line by line and forwards each line to the foreground, which calls the
     /// Steel `on_line` fn with it. `on_done` runs with the stream id when the body
     /// closes. The HTTP analogue of [`make_process`](Self::make_process) — same
@@ -95,7 +95,7 @@ impl Editor {
         }
     }
 
-    /// One-shot HTTP request (`http-request`). Runs the blocking `ureq` call on a
+    /// One-shot HTTP request (`http-request`). Runs the blocking HTTP call on a
     /// worker thread (same model as [`http_stream`](Self::http_stream)), then
     /// delivers the whole response to `on_response` as one `"<status>\n<body>"`
     /// string — status `0` for a transport failure. Any verb; empty `body` sends
@@ -325,7 +325,7 @@ impl Editor {
     /// them on its next poll. `hex` decodes to the raw bytes.
     pub(super) fn socket_async_send(&mut self, id: u64, hex: &str) {
         if let Some(tx) = self.async_sockets.get(&id)
-            && let Ok(bytes) = hex::decode(hex.trim())
+            && let Ok(bytes) = crate::util::hex_decode(hex.trim())
         {
             let _ = tx.send(crate::net::SockCmd::Send(bytes));
         }
@@ -339,7 +339,7 @@ impl Editor {
     }
 
     /// Open a WebSocket (`ws-connect`). A worker connects the TCP/TLS stream,
-    /// performs the tungstenite handshake over our own `Sock` (so no second TLS
+    /// performs the RFC 6455 WebSocket handshake over our own `Sock` (so no second TLS
     /// stack), then polls: drain outbound text/close commands, then read one
     /// message, forwarding text (and the text of binary) frames to `on_message`.
     pub(super) fn ws_connect(

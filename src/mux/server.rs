@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tungstenite::WebSocket;
-use tungstenite::protocol::Role;
+use crate::net::ws::{self, Message, Role, WebSocket, WsConfig, WsError};
 
 use super::config::format_pair_uri;
 use super::protocol::{
@@ -1098,7 +1097,7 @@ fn serve_connection(
             );
             return;
         };
-        let accept = tungstenite::handshake::derive_accept_key(ws_key.as_bytes());
+        let accept = ws::derive_accept_key(ws_key.as_bytes());
         let upgrade = format!(
             "HTTP/1.1 101 Switching Protocols\r\n\
              Upgrade: websocket\r\n\
@@ -1115,11 +1114,10 @@ fn serve_connection(
                 inner: stream,
             },
             Role::Server,
-            Some(
-                tungstenite::protocol::WebSocketConfig::default()
-                    .max_message_size(Some(MAX_EDIT_BYTES + (1 << 20)))
-                    .max_frame_size(Some(MAX_EDIT_BYTES + (1 << 20))),
-            ),
+            Some(WsConfig {
+                max_message_size: Some(MAX_EDIT_BYTES + (1 << 20)),
+                max_frame_size: Some(MAX_EDIT_BYTES + (1 << 20)),
+            }),
         );
         serve_websocket(ws, peer, perms, backend, hub, stop);
         return;
@@ -1241,7 +1239,7 @@ fn serve_connection(
     );
 }
 
-/// Replays any leftover bytes already read past `\r\n\r\n` into `tungstenite`.
+/// Replays any leftover bytes already read past `\r\n\r\n` into our WebSocket reader.
 struct PrefixedStream {
     prefix: Vec<u8>,
     pos: usize,
@@ -1284,7 +1282,7 @@ fn serve_websocket(
         .inner
         .set_read_timeout(Some(Duration::from_secs(10)));
     let (client_name, allow_deflate) = match ws.read() {
-        Ok(tungstenite::Message::Text(txt)) => match serde_json::from_str::<ClientMsg>(&txt) {
+        Ok(Message::Text(txt)) => match serde_json::from_str::<ClientMsg>(&txt) {
             Ok(ClientMsg::Hello {
                 protocol_min,
                 protocol_max,
@@ -1302,14 +1300,14 @@ fn serve_websocket(
                     if let Ok(m) = encode_server_ws_message(&err, false) {
                         let _ = ws.send(m);
                     }
-                    let _ = ws.close(None);
+                    let _ = ws.close();
                     return;
                 }
                 let deflate = capabilities.iter().any(|c| c == "deflate");
                 (client_name, deflate)
             }
             _ => {
-                let _ = ws.close(None);
+                let _ = ws.close();
                 return;
             }
         },
@@ -1330,7 +1328,7 @@ fn serve_websocket(
         if let Ok(m) = encode_server_ws_message(&err, false) {
             let _ = ws.send(m);
         }
-        let _ = ws.close(None);
+        let _ = ws.close();
         return;
     };
 
@@ -1392,18 +1390,15 @@ fn serve_websocket(
             if let Ok(m) = encode_server_ws_message(&err, false) {
                 let _ = ws.send(m);
             }
-            let _ = ws.close(None);
+            let _ = ws.close();
             break;
         }
         if closed || stop.load(Ordering::Relaxed) {
-            let _ = ws.close(None);
+            let _ = ws.close();
             break;
         }
         if last_ping.elapsed() >= Duration::from_secs(20) {
-            if ws
-                .send(tungstenite::Message::Ping(Vec::new().into()))
-                .is_err()
-            {
+            if ws.send(Message::Ping(Vec::new())).is_err() {
                 break;
             }
             last_ping = Instant::now();
@@ -1411,7 +1406,7 @@ fn serve_websocket(
 
         // 2. Poll inbound frame.
         match ws.read() {
-            Ok(tungstenite::Message::Text(txt)) => {
+            Ok(Message::Text(txt)) => {
                 if txt.len() > MAX_EDIT_BYTES + (64 << 10) {
                     let _ = outbox.try_push(ServerMsg::Error {
                         code: ErrorCode::PayloadTooLarge,
@@ -1431,7 +1426,7 @@ fn serve_websocket(
                     }
                 }
             }
-            Ok(tungstenite::Message::Binary(bin)) => match decode_binary_frame(&bin) {
+            Ok(Message::Binary(bin)) => match decode_binary_frame(&bin) {
                 Ok((BIN_TAG_TERM_INPUT, buf_id, payload)) => {
                     if !perms.can_edit {
                         let _ = outbox.try_push(ServerMsg::Error {
@@ -1458,12 +1453,12 @@ fn serve_websocket(
                     });
                 }
             },
-            Ok(tungstenite::Message::Ping(p)) => {
-                let _ = ws.send(tungstenite::Message::Pong(p));
+            Ok(Message::Ping(p)) => {
+                let _ = ws.send(Message::Pong(p));
             }
-            Ok(tungstenite::Message::Close(_)) => break,
+            Ok(Message::Close(_)) => break,
             Ok(_) => {}
-            Err(tungstenite::Error::Io(e))
+            Err(WsError::Io(e))
                 if matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
@@ -1866,20 +1861,13 @@ mod tests {
         let conn =
             rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
         let tls = StreamOwned::new(conn, sock);
-        let req = tungstenite::http::Request::builder()
-            .uri(format!("wss://localhost:{}/v1/mux", addr.port()))
-            .header("Host", format!("localhost:{}", addr.port()))
-            .header("Authorization", "Bearer tok-secret")
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header(
-                "Sec-WebSocket-Key",
-                tungstenite::handshake::client::generate_key(),
-            )
-            .body(())
-            .unwrap();
-        let (mut ws, _) = tungstenite::client(req, tls).unwrap();
+        let mut ws = ws::client_with_config(
+            &format!("wss://localhost:{}/v1/mux", addr.port()),
+            &[("Authorization", "Bearer tok-secret")],
+            tls,
+            None,
+        )
+        .unwrap();
 
         let hello = serde_json::to_string(&ClientMsg::Hello {
             protocol_min: 1,
@@ -1888,7 +1876,7 @@ mod tests {
             capabilities: vec!["deflate".into()],
         })
         .unwrap();
-        ws.send(tungstenite::Message::Text(hello.into())).unwrap();
+        ws.send(Message::Text(hello)).unwrap();
 
         let msg1 = ws.read().unwrap();
         let welcome: ServerMsg = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
@@ -1901,7 +1889,7 @@ mod tests {
             viewport: None,
         })
         .unwrap();
-        ws.send(tungstenite::Message::Text(sub.into())).unwrap();
+        ws.send(Message::Text(sub)).unwrap();
         let snap: ServerMsg = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert!(matches!(
             snap,
@@ -1916,7 +1904,7 @@ mod tests {
             edits: vec![ByteEdit::new(11, 11, "!")],
         })
         .unwrap();
-        ws.send(tungstenite::Message::Text(edit.into())).unwrap();
+        ws.send(Message::Text(edit)).unwrap();
         let delta: ServerMsg = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert!(matches!(
             delta,
@@ -1931,9 +1919,9 @@ mod tests {
 
         // Send raw binary PTY input frame.
         let bin = super::super::protocol::encode_binary_frame(BIN_TAG_TERM_INPUT, 9, b"ls\r");
-        ws.send(tungstenite::Message::Binary(bin.into())).unwrap();
+        ws.send(Message::Binary(bin)).unwrap();
         let ping = serde_json::to_string(&ClientMsg::Ping { seq: 42 }).unwrap();
-        ws.send(tungstenite::Message::Text(ping.into())).unwrap();
+        ws.send(Message::Text(ping)).unwrap();
         let pong: ServerMsg = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(pong, ServerMsg::Pong { seq: 42 });
         assert_eq!(
@@ -1941,7 +1929,7 @@ mod tests {
             &[(9, b"ls\r".to_vec())]
         );
 
-        let _ = ws.close(None);
+        let _ = ws.close();
         server.stop("test done");
     }
 }

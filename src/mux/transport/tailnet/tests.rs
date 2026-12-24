@@ -311,7 +311,7 @@ fn spawn_mock_acme(domain: &str) -> (String, Arc<Mutex<Option<String>>>, Arc<Ato
                             let leaf_params =
                                 rcgen::CertificateParams::new(vec![dom_bg.clone()]).unwrap();
                             let leaf = leaf_params.signed_by(&pub_key, &ca_issuer).unwrap();
-                            let fp = hex::encode(Sha256::digest(leaf.der().as_ref()));
+                            let fp = crate::util::hex_encode(Sha256::digest(leaf.der().as_ref()));
                             *fp_bg.lock().unwrap() = Some(fp);
                             *pem_bg.lock().unwrap() = Some(leaf.pem());
                             (
@@ -396,7 +396,7 @@ fn spawn_mock_control(
                         let first = head_str.lines().next().unwrap_or("");
                         if first.starts_with("GET /key") {
                             let body = serde_json::to_vec(&ControlKeyResponse {
-                                public_key: format!("mkey:{}", hex::encode(sk.public)),
+                                public_key: format!("mkey:{}", crate::util::hex_encode(sk.public)),
                                 legacy_public_key: String::new(),
                             })
                             .unwrap();
@@ -575,7 +575,7 @@ fn spawn_mock_control(
                                                                 .into(),
                                                             key: format!(
                                                                 "nodekey:{}",
-                                                                hex::encode(owner_peer_pub)
+                                                                crate::util::hex_encode(owner_peer_pub)
                                                             ),
                                                             addresses: vec![
                                                                 "100.64.0.10/32".into()
@@ -589,7 +589,7 @@ fn spawn_mock_control(
                                                                 .into(),
                                                             key: format!(
                                                                 "nodekey:{}",
-                                                                hex::encode(foreign_peer_pub)
+                                                                crate::util::hex_encode(foreign_peer_pub)
                                                             ),
                                                             addresses: vec![
                                                                 "100.64.0.20/32".into()
@@ -602,7 +602,7 @@ fn spawn_mock_control(
                                                             name: "ci-bot.tail.ts.net.".into(),
                                                             key: format!(
                                                                 "nodekey:{}",
-                                                                hex::encode(tagged_peer_pub)
+                                                                crate::util::hex_encode(tagged_peer_pub)
                                                             ),
                                                             addresses: vec![
                                                                 "100.64.0.30/32".into()

@@ -195,9 +195,9 @@ impl TailnetProfile {
         let node_key = Keypair::generate()?;
         let disco_key = Keypair::generate()?;
         let stored = StoredIdentity {
-            machine_secret_hex: hex::encode(machine_key.secret),
-            node_secret_hex: hex::encode(node_key.secret),
-            disco_secret_hex: hex::encode(disco_key.secret),
+            machine_secret_hex: crate::hex::encode(machine_key.secret),
+            node_secret_hex: crate::hex::encode(node_key.secret),
+            disco_secret_hex: crate::hex::encode(disco_key.secret),
             hostname: clean.clone(),
         };
         write_json_atomic(&id_path, &stored)?;
@@ -213,11 +213,11 @@ impl TailnetProfile {
     }
 
     pub fn node_key_str(&self) -> String {
-        format!("nodekey:{}", hex::encode(self.node_key.public))
+        format!("nodekey:{}", crate::hex::encode(self.node_key.public))
     }
 
     pub fn disco_key_str(&self) -> String {
-        format!("discokey:{}", hex::encode(self.disco_key.public))
+        format!("discokey:{}", crate::hex::encode(self.disco_key.public))
     }
 
     pub fn certs_dir(&self) -> PathBuf {
@@ -265,7 +265,7 @@ pub fn decode_key32(hex_or_prefixed: &str) -> Result<[u8; 32], String> {
     let stripped = hex_or_prefixed
         .split_once(':')
         .map_or(hex_or_prefixed, |(_, rest)| rest);
-    let bytes = hex::decode(stripped).map_err(|e| format!("invalid hex key: {e}"))?;
+    let bytes = crate::hex::decode(stripped).map_err(|e| format!("invalid hex key: {e}"))?;
     if bytes.len() != 32 {
         return Err(format!("expected 32-byte key, got {}", bytes.len()));
     }
@@ -1154,7 +1154,7 @@ mod tests {
                     id: 1,
                     user: 100,
                     name: "mbp.tail1234.ts.net.".into(),
-                    key: format!("nodekey:{}", hex::encode(k_owner.public)),
+                    key: format!("nodekey:{}", crate::hex::encode(k_owner.public)),
                     addresses: vec!["100.64.0.10/32".into()],
                     ..Default::default()
                 },
@@ -1162,7 +1162,7 @@ mod tests {
                     id: 2,
                     user: 200,
                     name: "stranger.tail1234.ts.net.".into(),
-                    key: format!("nodekey:{}", hex::encode(k_other.public)),
+                    key: format!("nodekey:{}", crate::hex::encode(k_other.public)),
                     addresses: vec!["100.64.0.20/32".into()],
                     ..Default::default()
                 },
@@ -1177,7 +1177,7 @@ mod tests {
                 id: 3,
                 user: 300,
                 name: "ci-runner.tail1234.ts.net.".into(),
-                key: format!("nodekey:{}", hex::encode(k_tagged.public)),
+                key: format!("nodekey:{}", crate::hex::encode(k_tagged.public)),
                 addresses: vec!["100.64.0.30/32".into()],
                 tags: vec!["tag:ci".into()],
                 ..Default::default()
@@ -1218,7 +1218,7 @@ mod tests {
         .unwrap();
         let reg_req = RegisterRequest {
             version: TS2021_CAP_VER,
-            node_key: format!("nodekey:{}", hex::encode(node_key.public)),
+            node_key: format!("nodekey:{}", crate::hex::encode(node_key.public)),
             auth: None,
             followup: None,
             hostinfo: Hostinfo {

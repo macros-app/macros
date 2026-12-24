@@ -32,8 +32,8 @@
 //! Translocation mount for a quarantined download); [`relocate`] copies it into
 //! `/Applications` so future auto-updates can install.
 //!
-//! Every HTTP call is blocking (`ureq`); run them on gpui's background executor,
-//! never the main thread.
+//! Every HTTP call is blocking (`crate::net::http`); run them on gpui's
+//! background executor, never the main thread.
 
 use std::io::Read;
 use std::path::Path;
@@ -310,7 +310,7 @@ pub fn relaunch() -> Result<(), String> {
 /// Per-user cache dir for staged downloads (`~/Library/Caches/macros/updates`,
 /// `~/.cache/macros/updates`, `%LOCALAPPDATA%\macros\updates`).
 fn cache_dir() -> Result<std::path::PathBuf, String> {
-    let d = dirs::cache_dir()
+    let d = crate::util::cache_dir()
         .ok_or("no cache dir")?
         .join("macros")
         .join("updates");
@@ -365,6 +365,7 @@ mod download;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod semver;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -431,7 +432,7 @@ mod tests {
     fn download_verified_writes_on_match_and_reports_progress() {
         use sha2::{Digest, Sha256};
         let body = vec![7u8; 200 * 1024];
-        let sha = hex::encode(Sha256::digest(&body));
+        let sha = crate::util::hex_encode(Sha256::digest(&body));
         let dest = temp_dest("ok");
         let mut pcts = Vec::new();
         download_verified(&serve_once(ok_response(&body)), &sha, &dest, |p| {

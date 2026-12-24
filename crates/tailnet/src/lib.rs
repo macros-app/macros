@@ -24,6 +24,7 @@ pub mod acme;
 pub mod control;
 pub mod dataplane;
 pub mod fs;
+mod hex;
 pub mod http;
 pub mod noise;
 pub mod tls;

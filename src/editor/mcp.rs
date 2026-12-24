@@ -492,7 +492,7 @@ fn load_or_create_token() -> Result<String, String> {
     }
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
-    let token = hex::encode(bytes);
+    let token = crate::util::hex_encode(bytes);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     write_private(&path, &token).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(token)

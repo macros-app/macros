@@ -22,7 +22,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub fn random_hex(n_bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; n_bytes];
     getrandom::fill(&mut buf).map_err(|e| format!("OS CSPRNG error: {e}"))?;
-    Ok(hex::encode(buf))
+    Ok(crate::hex::encode(buf))
 }
 
 /// Atomically write sensitive bytes (`identity.json`, TLS private keys, ACME

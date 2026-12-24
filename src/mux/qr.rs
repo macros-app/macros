@@ -1,14 +1,13 @@
 //! Pure-Rust QR code → crisp PNG rasterizer for the `*mux*` pairing UI.
 //!
-//! Uses `qrcode` (MIT/Apache-2.0) + Macros' existing `image` PNG encoder so
-//! `*mux*` can display a sharp inline QR image via `set-line-image` rather
-//! than fragile Unicode half-blocks.
+//! Uses Macros's internal ISO/IEC 18004 QR encoder (`qr_encode`) + existing
+//! `image` PNG encoder so `*mux*` can display a sharp inline QR image via
+//! `set-line-image` rather than fragile Unicode half-blocks.
 
 use std::io::Cursor;
 use std::path::Path;
 
 use image::{GrayImage, ImageFormat, Luma};
-use qrcode::{Color, EcLevel, QrCode};
 
 /// Quiet-zone border in QR modules (standard QR spec requires >= 4).
 const QUIET_MODULES: usize = 4;
@@ -17,16 +16,16 @@ const MODULE_PX: usize = 6;
 
 /// Encode `payload` as a crisp monochrome PNG byte buffer.
 pub fn render_qr_png_bytes(payload: &str) -> Result<Vec<u8>, String> {
-    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
+    let code = super::qr_encode::encode_ec_m(payload.as_bytes())
         .map_err(|e| format!("QR encode failed: {e}"))?;
-    let modules = code.width();
+    let modules = code.size();
     let total_modules = modules + QUIET_MODULES * 2;
     let img_px = (total_modules * MODULE_PX) as u32;
 
     let mut img = GrayImage::from_pixel(img_px, img_px, Luma([255u8]));
     for my in 0..modules {
         for mx in 0..modules {
-            if code[(mx, my)] == Color::Dark {
+            if code.is_dark(mx, my) {
                 let x0 = ((mx + QUIET_MODULES) * MODULE_PX) as u32;
                 let y0 = ((my + QUIET_MODULES) * MODULE_PX) as u32;
                 for dy in 0..MODULE_PX as u32 {

@@ -2599,7 +2599,7 @@ impl Editor {
         let mut line_images = Vec::new();
         for (&line, (path, width)) in &doc.line_images {
             if let Ok(bytes) = std::fs::read(path) {
-                let sha = hex::encode(Sha256::digest(&bytes));
+                let sha = crate::util::hex_encode(Sha256::digest(&bytes));
                 sync.blobs.entry(sha.clone()).or_insert(bytes);
                 line_images.push(WireLineImage {
                     line,
@@ -2989,35 +2989,28 @@ mod tests {
         addr: std::net::SocketAddr,
         fp: &str,
         token: &str,
-    ) -> tungstenite::WebSocket<StreamOwned<rustls::ClientConnection, TcpStream>> {
+    ) -> crate::net::ws::WebSocket<StreamOwned<rustls::ClientConnection, TcpStream>> {
         let cfg = client_tls_config(Some(fp)).unwrap();
         let sock = TcpStream::connect(addr).unwrap();
         let conn =
             rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
         let tls = StreamOwned::new(conn, sock);
-        let req = tungstenite::http::Request::builder()
-            .uri(format!("wss://localhost:{}/v1/mux", addr.port()))
-            .header("Host", format!("localhost:{}", addr.port()))
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header(
-                "Sec-WebSocket-Key",
-                tungstenite::handshake::client::generate_key(),
-            )
-            .body(())
-            .unwrap();
-        let (mut ws, _) = tungstenite::client(req, tls).unwrap();
-        ws.send(tungstenite::Message::Text(
+        let auth = format!("Bearer {token}");
+        let mut ws = crate::net::ws::client_with_config(
+            &format!("wss://localhost:{}/v1/mux", addr.port()),
+            &[("Authorization", auth.as_str())],
+            tls,
+            None,
+        )
+        .unwrap();
+        ws.send(crate::net::ws::Message::Text(
             serde_json::to_string(&ClientMsg::Hello {
                 protocol_min: 1,
                 protocol_max: 1,
                 client_name: "test-client".into(),
                 capabilities: vec![],
             })
-            .unwrap()
-            .into(),
+            .unwrap(),
         ))
         .unwrap();
         let _ = ws.read().unwrap(); // Welcome
@@ -3091,10 +3084,8 @@ mod tests {
             let mut ws = connect_ws(addr, &fp_c, "t1");
 
             // 1. ListBuffers must omit *authinfo* and include notes.txt, sheet.csv, bin.dat, host.rs.
-            ws.send(tungstenite::Message::Text(
-                serde_json::to_string(&ClientMsg::ListBuffers)
-                    .unwrap()
-                    .into(),
+            ws.send(crate::net::ws::Message::Text(
+                serde_json::to_string(&ClientMsg::ListBuffers).unwrap(),
             ))
             .unwrap();
             let bl: ServerMsg =
@@ -3123,14 +3114,13 @@ mod tests {
             );
 
             // 2. Subscribe & edit inactive text buffer `notes.txt`.
-            ws.send(tungstenite::Message::Text(
+            ws.send(crate::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::Subscribe {
                     buf_id: text_id,
                     last_seen_rev: None,
                     viewport: None,
                 })
-                .unwrap()
-                .into(),
+                .unwrap(),
             ))
             .unwrap();
             let snap: ServerMsg =
@@ -3140,15 +3130,14 @@ mod tests {
                 ServerMsg::TextSnapshot { ref text, .. } if text == "hello world"
             ));
 
-            ws.send(tungstenite::Message::Text(
+            ws.send(crate::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::TextEdit {
                     buf_id: text_id,
                     base_rev: 0,
                     client_op_id: 1,
                     edits: vec![ByteEdit::new(11, 11, "!")],
                 })
-                .unwrap()
-                .into(),
+                .unwrap(),
             ))
             .unwrap();
             let delta: ServerMsg =
@@ -3163,21 +3152,20 @@ mod tests {
             ));
 
             // 3. Subscribe & edit inactive Grid buffer (`A1` = 100 -> `=SUM(A1:A2)` becomes 120!).
-            ws.send(tungstenite::Message::Text(
+            ws.send(crate::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::Subscribe {
                     buf_id: grid_id,
                     last_seen_rev: None,
                     viewport: None,
                 })
-                .unwrap()
-                .into(),
+                .unwrap(),
             ))
             .unwrap();
             let gsnap: ServerMsg =
                 serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
             assert!(matches!(gsnap, ServerMsg::GridSnapshot { .. }));
 
-            ws.send(tungstenite::Message::Text(
+            ws.send(crate::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::GridOp {
                     buf_id: grid_id,
                     base_rev: 0,
@@ -3189,8 +3177,7 @@ mod tests {
                         input: "100".into(),
                     },
                 })
-                .unwrap()
-                .into(),
+                .unwrap(),
             ))
             .unwrap();
             let gdelta: ServerMsg =
@@ -3207,21 +3194,20 @@ mod tests {
             );
 
             // 4. Subscribe & overwrite byte 0 of inactive Hex buffer (`0xDE` -> `0xCA`).
-            ws.send(tungstenite::Message::Text(
+            ws.send(crate::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::Subscribe {
                     buf_id: hex_id,
                     last_seen_rev: None,
                     viewport: None,
                 })
-                .unwrap()
-                .into(),
+                .unwrap(),
             ))
             .unwrap();
             let hsnap: ServerMsg =
                 serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
             assert!(matches!(hsnap, ServerMsg::HexSnapshot { byte_len: 4, .. }));
 
-            ws.send(tungstenite::Message::Text(
+            ws.send(crate::net::ws::Message::Text(
                 serde_json::to_string(&ClientMsg::HexEdit {
                     buf_id: hex_id,
                     base_rev: 0,
@@ -3231,8 +3217,7 @@ mod tests {
                         bytes_b64: B64.encode([0xCA]),
                     },
                 })
-                .unwrap()
-                .into(),
+                .unwrap(),
             ))
             .unwrap();
             let hdelta: ServerMsg =
@@ -3246,7 +3231,7 @@ mod tests {
                 }
             ));
 
-            let _ = ws.close(None);
+            let _ = ws.close();
         });
 
         // Pump GPUI foreground while client thread runs.
@@ -3388,30 +3373,23 @@ mod tests {
                 rustls::ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap())
                     .unwrap();
             let tls = StreamOwned::new(conn, sock);
-            let req = tungstenite::http::Request::builder()
-                .uri(format!("wss://localhost:{}/v1/mux", addr.port()))
-                .header("Host", format!("localhost:{}", addr.port()))
-                .header("Authorization", "Bearer t-rw")
-                .header("Connection", "Upgrade")
-                .header("Upgrade", "websocket")
-                .header("Sec-WebSocket-Version", "13")
-                .header(
-                    "Sec-WebSocket-Key",
-                    tungstenite::handshake::client::generate_key(),
-                )
-                .body(())
-                .unwrap();
-            let (mut ws, _) = tungstenite::client(req, tls).unwrap();
-            let send = |ws: &mut tungstenite::WebSocket<
+            let mut ws = crate::net::ws::client_with_config(
+                &format!("wss://localhost:{}/v1/mux", addr.port()),
+                &[("Authorization", "Bearer t-rw")],
+                tls,
+                None,
+            )
+            .unwrap();
+            let send = |ws: &mut crate::net::ws::WebSocket<
                 StreamOwned<rustls::ClientConnection, TcpStream>,
             >,
                         msg: &ClientMsg| {
-                ws.send(tungstenite::Message::Text(
-                    serde_json::to_string(msg).unwrap().into(),
+                ws.send(crate::net::ws::Message::Text(
+                    serde_json::to_string(msg).unwrap(),
                 ))
                 .unwrap();
             };
-            let recv = |ws: &mut tungstenite::WebSocket<
+            let recv = |ws: &mut crate::net::ws::WebSocket<
                 StreamOwned<rustls::ClientConnection, TcpStream>,
             >|
              -> ServerMsg {
@@ -3592,7 +3570,7 @@ mod tests {
                 }
             );
 
-            let _ = ws.close(None);
+            let _ = ws.close();
         });
 
         while !client_thread.is_finished() {

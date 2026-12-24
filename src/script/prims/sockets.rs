@@ -196,7 +196,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     reg.register_fn(
         "udp-send",
         |NonNeg(id): NonNeg, host: String, Port(port): Port, hex_data: String| -> bool {
-            let Ok(bytes) = hex::decode(hex_data.trim()) else {
+            let Ok(bytes) = crate::util::hex_decode(hex_data.trim()) else {
                 set_last_error("udp-send: bad hex".into());
                 return false;
             };
@@ -224,7 +224,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             let mut buf = vec![0u8; max.clamp(1, 65535)];
             let received = sock
                 .recv_from(&mut buf)
-                .map(|(n, from)| format!("{from}\n{}", hex::encode(&buf[..n])))
+                .map(|(n, from)| format!("{from}\n{}", crate::util::hex_encode(&buf[..n])))
                 .map_err(|e| format!("udp-recv: {e}"));
             or_report(received, String::new())
         },

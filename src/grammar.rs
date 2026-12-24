@@ -558,7 +558,7 @@ fn load(lib_path: &Path, symbol: &str) -> Result<LanguageFn, String> {
 /// The cache directory for grammar checkouts and compiled libraries
 /// (`<cache>/macros/grammars`), matching where the self-updater stages downloads.
 fn cache_root() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("macros").join("grammars"))
+    Some(crate::util::cache_dir()?.join("macros").join("grammars"))
 }
 
 /// The trust list — repos the user has approved for download+compile+load. Lives

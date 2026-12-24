@@ -319,16 +319,16 @@ impl Editor {
         let records = match (self.buffer_named(a), self.buffer_named(b)) {
             (Some(abuf), Some(bbuf)) => {
                 let (ta, tb) = (abuf.full_text(), bbuf.full_text());
-                let diff = similar::TextDiff::from_lines(&ta, &tb);
+                let diff = crate::diff::TextDiff::from_lines(&ta, &tb);
                 diff.ops()
                     .iter()
                     .filter_map(|op| {
                         let (tag, ar, br) = op.as_tag_tuple();
                         let name = match tag {
-                            similar::DiffTag::Equal => return None,
-                            similar::DiffTag::Delete => "delete",
-                            similar::DiffTag::Insert => "insert",
-                            similar::DiffTag::Replace => "replace",
+                            crate::diff::DiffTag::Equal => return None,
+                            crate::diff::DiffTag::Delete => "delete",
+                            crate::diff::DiffTag::Insert => "insert",
+                            crate::diff::DiffTag::Replace => "replace",
                         };
                         let (abs, abe) = line_span(abuf, ar.start, ar.end);
                         let (bbs, bbe) = line_span(bbuf, br.start, br.end);

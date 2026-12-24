@@ -262,24 +262,23 @@ fn sqlite_primitives_fts5_roundtrip() {
 
 #[test]
 fn websocket_handshake_over_sock_roundtrips() {
-    // Exercises the exact protocol path `ws_run` uses — tungstenite's client
-    // handshake driven over our own `Sock` stream — against a loopback
-    // tungstenite echo server. Proves the "no second TLS stack, we own the
-    // stream" design frames correctly; the editor-side drain is separate.
-    use tungstenite::Message;
+    // Exercises the exact protocol path `ws_run` uses — our RFC 6455 client
+    // handshake driven over `Sock` — against a loopback echo server.
+    use crate::net::ws::{self, Message};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut ws = tungstenite::accept(stream).unwrap();
+        let mut ws = ws::accept(stream).unwrap();
         let msg = ws.read().unwrap();
         if let Message::Text(t) = msg {
-            ws.send(Message::Text(format!("echo:{t}").into())).unwrap();
+            ws.send(Message::Text(format!("echo:{t}"))).unwrap();
         }
     });
     let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     let sock = crate::net::Sock::Plain(tcp);
-    let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}/"), sock).unwrap();
+    let mut ws =
+        ws::client_with_config(&format!("ws://127.0.0.1:{port}/"), &[], sock, None).unwrap();
     ws.send(Message::Text("hi".into())).unwrap();
     let reply = ws.read().unwrap();
     assert_eq!(reply, Message::Text("echo:hi".into()));
@@ -451,14 +450,13 @@ fn http_serve_transport_round_trips_with_ureq() {
         target
     });
 
-    let got = ureq::get(&format!(
-        "http://127.0.0.1:{port}/callback?code=abc&state=xyz"
-    ))
-    .call()
-    .unwrap()
-    .body_mut()
-    .read_to_string()
-    .unwrap();
+    let got = crate::net::http_agent()
+        .get(&format!(
+            "http://127.0.0.1:{port}/callback?code=abc&state=xyz"
+        ))
+        .unwrap()
+        .read_to_string()
+        .unwrap();
     assert_eq!(got, body, "client did not read the fixed response body");
 
     let target = server.join().unwrap();

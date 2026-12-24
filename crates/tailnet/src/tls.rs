@@ -40,7 +40,7 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let got = hex::encode(Sha256::digest(end_entity.as_ref()));
+        let got = crate::hex::encode(Sha256::digest(end_entity.as_ref()));
         if constant_time_eq(got.as_bytes(), self.expected_sha256_hex.as_bytes()) {
             Ok(ServerCertVerified::assertion())
         } else {

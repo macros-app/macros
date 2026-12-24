@@ -112,6 +112,58 @@ pub(crate) fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Encode `bytes` as lowercase hexadecimal (replaces `hex::encode`).
+pub(crate) fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Decode ASCII hexadecimal into bytes (replaces `hex::decode`).
+pub(crate) fn hex_decode(input: impl AsRef<[u8]>) -> Result<Vec<u8>, String> {
+    let bytes = input.as_ref();
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd number of hex digits".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for &[hi, lo] in pairs {
+        let h = hex_nibble(hi).ok_or_else(|| format!("invalid hex byte 0x{hi:02x}"))?;
+        let l = hex_nibble(lo).ok_or_else(|| format!("invalid hex byte 0x{lo:02x}"))?;
+        out.push((h << 4) | l);
+    }
+    Ok(out)
+}
+
+/// Cross-platform per-user cache directory (replaces `dirs::cache_dir`):
+/// `~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` on other Unix,
+/// `%LOCALAPPDATA%` on Windows.
+pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::runtime::home_dir().map(|h| h.join("Library").join("Caches"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| crate::runtime::home_dir().map(|h| h.join(".cache")))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+}
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -167,8 +219,8 @@ pub(crate) fn percent_decode_strict(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        constant_time_eq, content_hash, expand_tilde, percent_decode_lossy, percent_decode_strict,
-        single_line,
+        cache_dir, constant_time_eq, content_hash, expand_tilde, hex_decode, hex_encode,
+        percent_decode_lossy, percent_decode_strict, single_line,
     };
 
     #[test]
@@ -181,6 +233,11 @@ mod tests {
         assert_eq!(percent_decode_lossy("a%20b%2Fc%ZZ"), "a b/c%ZZ");
         assert_eq!(percent_decode_strict("a%20b%2Fc").as_deref(), Some("a b/c"));
         assert_eq!(percent_decode_strict("a%ZZ"), None);
+        assert_eq!(hex_encode([0x00, 0xab, 0xff]), "00abff");
+        assert_eq!(hex_decode("00ABff").unwrap(), vec![0x00, 0xab, 0xff]);
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
+        let _ = cache_dir();
     }
 
     #[test]

@@ -14,16 +14,16 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         reg.register_fn(
             "diff-strings",
             move |old: String, new: String| -> Vec<String> {
-                let diff = similar::TextDiff::from_lines(&old, &new);
+                let diff = crate::diff::TextDiff::from_lines(&old, &new);
                 diff.ops()
                     .iter()
                     .map(|op| {
                         let (tag, old_range, new_range) = op.as_tag_tuple();
                         let tag = match tag {
-                            similar::DiffTag::Equal => "equal",
-                            similar::DiffTag::Delete => "delete",
-                            similar::DiffTag::Insert => "insert",
-                            similar::DiffTag::Replace => "replace",
+                            crate::diff::DiffTag::Equal => "equal",
+                            crate::diff::DiffTag::Delete => "delete",
+                            crate::diff::DiffTag::Insert => "insert",
+                            crate::diff::DiffTag::Replace => "replace",
                         };
                         format!(
                             "{tag}\t{}\t{}\t{}\t{}",
@@ -41,13 +41,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         reg.register_fn(
             "diff-inline",
             move |old: String, new: String| -> Vec<String> {
-                let diff = similar::TextDiff::from_words(&old, &new);
+                let diff = crate::diff::TextDiff::from_words(&old, &new);
                 diff.iter_all_changes()
+                    .into_iter()
                     .map(|c| {
                         let tag = match c.tag() {
-                            similar::ChangeTag::Equal => "equal",
-                            similar::ChangeTag::Delete => "delete",
-                            similar::ChangeTag::Insert => "insert",
+                            crate::diff::ChangeTag::Equal => "equal",
+                            crate::diff::ChangeTag::Delete => "delete",
+                            crate::diff::ChangeTag::Insert => "insert",
                         };
                         format!("{tag}\t{}", c.value().replace('\n', " "))
                     })

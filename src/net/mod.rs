@@ -9,7 +9,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 pub(crate) mod dns;
+pub(crate) mod http;
 pub(crate) mod transport;
+pub(crate) mod ws;
 
 pub(crate) use dns::dns_resolve_impl;
 #[cfg(test)]
@@ -99,7 +101,7 @@ pub fn socket_run(
         match sock.read(&mut buf) {
             Ok(0) => break, // peer closed
             Ok(n) => {
-                if !emit(hex::encode(&buf[..n])) {
+                if !emit(crate::util::hex_encode(&buf[..n])) {
                     break;
                 }
             }
@@ -112,8 +114,8 @@ pub fn socket_run(
     Ok(())
 }
 
-/// Drive a WebSocket worker: connect the TCP/TLS stream, hand it to tungstenite
-/// for the handshake (over our own `Sock`, so no second TLS stack), then poll —
+/// Drive a WebSocket worker: connect the TCP/TLS stream, run our RFC 6455
+/// handshake over our own `Sock` (so no second TLS stack), then poll —
 /// draining outbound text/close commands, then reading one frame with a short
 /// timeout and handing text (and binary-as-text) frames to `emit` (which
 /// returns `false` once nobody's listening). Returns when the socket closes or
@@ -123,26 +125,17 @@ pub fn ws_run(
     cmd_rx: &Receiver<SockCmd>,
     mut emit: impl FnMut(String) -> bool,
 ) -> Result<(), String> {
-    use tungstenite::Message;
-    let parsed = url
-        .parse::<tungstenite::http::Uri>()
-        .map_err(|e| format!("bad ws url: {e}"))?;
-    let host = parsed.host().ok_or("ws url has no host")?.to_string();
-    let secure = matches!(parsed.scheme_str(), Some("wss") | None);
-    let port = parsed.port_u16().unwrap_or(if secure { 443 } else { 80 });
-
-    let tcp = tcp_connect_for_async(&host, port)?;
-    let sock = if secure {
-        Sock::Tls(Box::new(tls_wrap(tcp, &host)?))
+    use ws::{Message, WsError};
+    let parsed = http::parse_url(url).map_err(|e| format!("bad ws url: {e}"))?;
+    let tcp = tcp_connect_for_async(&parsed.host, parsed.port)?;
+    let sock = if parsed.is_tls() {
+        Sock::Tls(Box::new(tls_wrap(tcp, &parsed.host)?))
     } else {
         Sock::Plain(tcp)
     };
-    // The handshake runs under the connect helper's default (30s) read
-    // timeout — a 150ms cap here would make `tungstenite::client` fail the
-    // upgrade against any server slower than 150ms RTT (its blocking reads
-    // would surface as WouldBlock).
-    let (mut ws, _resp) =
-        tungstenite::client(url, sock).map_err(|e| format!("ws handshake: {e}"))?;
+    // The handshake runs under the connect helper's default (30s) read timeout.
+    let mut ws =
+        ws::client_with_config(url, &[], sock, None).map_err(|e| format!("ws handshake: {e}"))?;
     // NOW drop to a short read timeout so the poll loop can service the
     // command channel between inbound frames.
     let _ = ws.get_ref().tcp().set_read_timeout(Some(POLL_TIMEOUT));
@@ -151,19 +144,19 @@ pub fn ws_run(
         if !drain_commands(cmd_rx, |cmd| match cmd {
             SockCmd::Send(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                ws.send(Message::Text(text.into())).is_ok()
+                ws.send(Message::Text(text)).is_ok()
             }
             SockCmd::Close => {
-                let _ = ws.close(None);
+                let _ = ws.close();
                 false
             }
         }) {
             break;
         }
-        // One inbound frame (read timeout surfaces as a WouldBlock/IO error).
+        // One inbound frame (read timeout surfaces as a WouldBlock/TimedOut IO error).
         match ws.read() {
             Ok(Message::Text(t)) => {
-                if !emit(t.to_string()) {
+                if !emit(t) {
                     break;
                 }
             }
@@ -172,14 +165,13 @@ pub fn ws_run(
                     break;
                 }
             }
-            // tungstenite queues the Pong itself on reading a Ping (sending one
-            // here too answered every ping twice); just flush it out.
+            // `ws.read()` queues the Pong automatically on Ping; flush it out.
             Ok(Message::Ping(_)) => {
                 let _ = ws.flush();
             }
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
-            Err(tungstenite::Error::Io(ref e))
+            Err(WsError::Io(ref e))
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => break,
@@ -200,19 +192,15 @@ pub fn http_stream_blocking(
     body: &str,
     mut emit: impl FnMut(String) -> bool,
 ) {
-    let mut req = http_agent().post(url);
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    match req.send(body) {
-        // Same threshold as ureq 2's `Error::Status`: only 4xx/5xx are errors.
-        Ok(resp) if resp.status().as_u16() >= 400 => {
-            let code = resp.status().as_u16();
-            let detail = resp.into_body().read_to_string().unwrap_or_default();
+    match http_agent().request("POST", url, headers, body.as_bytes()) {
+        // Only 4xx/5xx are errors.
+        Ok(resp) if resp.status >= 400 => {
+            let code = resp.status;
+            let detail = resp.read_to_string().unwrap_or_default();
             emit(format!("error: HTTP {code}: {detail}"));
         }
         Ok(resp) => {
-            for l in crate::process::lossy_lines(BufReader::new(resp.into_body().into_reader())) {
+            for l in crate::process::lossy_lines(BufReader::new(resp.into_reader())) {
                 if !emit(l) {
                     break;
                 }
@@ -235,51 +223,26 @@ pub fn http_request_blocking(
     body: String,
     full: bool,
 ) -> String {
-    let agent = http_agent();
-    let mut req = ureq::http::Request::builder().method(method).uri(url);
-    for (k, v) in headers {
-        req = req.header(k, v);
-    }
-    let result = if body.is_empty() {
-        req.body(())
-            .map_err(ureq::Error::from)
-            .and_then(|r| agent.run(r))
-    } else {
-        req.body(body)
-            .map_err(ureq::Error::from)
-            .and_then(|r| agent.run(r))
-    };
-    // Render a response (any status — non-2xx relays the server's own
-    // status + error body to Scheme) either as the plain
-    // "<status>\n<text>" payload or the rich "<status>\n<headers>\n\n
-    // <hex-body>" one, per `full`.
-    let render = |resp: ureq::http::Response<ureq::Body>| -> String {
-        let status = resp.status().as_u16();
+    let result = http_agent().request(method, url, headers, body.as_bytes());
+    let render = |resp: http::HttpResponse| -> String {
+        let status = resp.status;
         if full {
             let mut head = String::new();
-            for (name, v) in resp.headers() {
-                head.push_str(&format!(
-                    "{name}: {}\n",
-                    String::from_utf8_lossy(v.as_bytes())
-                ));
+            for (name, v) in &resp.headers {
+                head.push_str(&format!("{name}: {v}\n"));
             }
-            let mut bytes = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut resp.into_body().into_reader(), &mut bytes);
-            format!("{status}\n{head}\n{}", hex::encode(&bytes))
+            let bytes = resp.read_to_vec().unwrap_or_default();
+            format!("{status}\n{head}\n{}", crate::util::hex_encode(&bytes))
         } else {
-            format!(
-                "{status}\n{}",
-                resp.into_body().read_to_string().unwrap_or_default()
-            )
+            format!("{status}\n{}", resp.read_to_string().unwrap_or_default())
         }
     };
     match result {
         Ok(resp) => render(resp),
         // Transport failure (DNS, TLS, connect): status 0, error as body.
-        // In full mode the empty header block still precedes the body.
         Err(e) => {
             if full {
-                format!("0\n\n{}", hex::encode(e.to_string().as_bytes()))
+                format!("0\n\n{}", crate::util::hex_encode(e.as_bytes()))
             } else {
                 format!("0\n{e}")
             }
@@ -289,16 +252,10 @@ pub fn http_request_blocking(
 
 /// The rustls crypto provider for every TLS connection Macros makes: *ring*.
 ///
-/// Only rustls's `ring` feature is enabled (see Cargo.toml), and ureq is built
-/// with `rustls-no-provider`, so ureq's own default (aws-lc-rs since ureq 3.6)
-/// is never compiled. Each agent and the raw `tls-*` sockets get this provider
-/// explicitly rather than relying on a process-wide default.
-///
-/// rustls 0.23.49 deprecates `ring::default_provider` because *ring* has no
-/// post-quantum key exchange. Moving to aws-lc-rs would add a C/CMake build to
-/// every target (including the cross-compiled release builds), so that switch
-/// is left as its own change.
-#[allow(deprecated)] // ring provider: see above
+/// Only rustls's `ring` feature is enabled (see Cargo.toml). Each HTTP/TLS
+/// connection gets this provider explicitly rather than relying on a
+/// process-wide default.
+#[allow(deprecated)] // ring provider: avoids C/CMake aws-lc-rs build
 pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
         std::sync::OnceLock::new();
@@ -307,42 +264,30 @@ pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
         .clone()
 }
 
-/// ureq's TLS settings: rustls with the [`crypto_provider`] and the bundled
-/// webpki roots.
-fn tls_config() -> ureq::tls::TlsConfig {
-    ureq::tls::TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(crypto_provider())
-        .build()
-}
-
 /// The agent behind `http-request` / `make-http-stream`. No read timeout: a
 /// model stream can pause between tokens; a connect timeout still bounds the
 /// initial handshake. Non-2xx statuses come back as ordinary responses (not
 /// `Err`) so callers can relay the server's own error body, and any verb
 /// (`PROPFIND`, …) is accepted.
-pub fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .tls_config(tls_config())
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .allow_non_standard_methods(true)
-        .build()
-        .new_agent()
+pub(crate) fn http_agent() -> http::HttpAgent {
+    http::HttpAgent {
+        connect_timeout: Duration::from_secs(15),
+        response_head_timeout: None,
+        user_agent: Some(format!("Macros/{}", env!("CARGO_PKG_VERSION"))),
+        http_status_as_error: false,
+        max_redirects: 10,
+    }
 }
 
 /// The agent for update checks and downloads, sending `user_agent`.
-///
-/// ureq 3 has no per-read timeout: `recv_response` bounds the wait for the
-/// response head, and the body is left unbounded (`recv_body` caps the *whole*
-/// body, which would cut off a large artifact on a slow link).
-pub fn download_agent(user_agent: &str) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .tls_config(tls_config())
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .user_agent(user_agent)
-        .build()
-        .new_agent()
+pub(crate) fn download_agent(user_agent: &str) -> http::HttpAgent {
+    http::HttpAgent {
+        connect_timeout: Duration::from_secs(10),
+        response_head_timeout: Some(Duration::from_secs(60)),
+        user_agent: Some(user_agent.to_string()),
+        http_status_as_error: true,
+        max_redirects: 10,
+    }
 }
 
 #[cfg(test)]
@@ -444,7 +389,7 @@ mod http_tests {
         assert!(head.starts_with("201\n"), "{got}");
         assert!(head.contains("set-cookie: a=1"), "{got}");
         assert!(head.contains("set-cookie: b=2"), "{got}");
-        assert_eq!(body, hex::encode("hi"));
+        assert_eq!(body, crate::util::hex_encode("hi"));
         server.join().unwrap();
     }
 

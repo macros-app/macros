@@ -6,7 +6,7 @@ use super::*;
 
 /// A blocking HTTP agent with sane timeouts and a descriptive User-Agent
 /// (see [`crate::net::download_agent`]).
-pub(super) fn agent() -> ureq::Agent {
+pub(super) fn agent() -> crate::net::http::HttpAgent {
     crate::net::download_agent(&format!(
         "Macros/{} ({})",
         current_version(),
@@ -15,13 +15,11 @@ pub(super) fn agent() -> ureq::Agent {
 }
 
 /// GET `url` and return the body as a string (for the small JSON manifest /
-/// sidecar). `ureq` caps `read_to_string` well above either payload.
+/// sidecar).
 pub(super) fn http_get_string(url: &str) -> Result<String, String> {
     agent()
         .get(url)
-        .call()
         .map_err(|e| format!("GET {url}: {e}"))?
-        .body_mut()
         .read_to_string()
         .map_err(|e| format!("reading {url}: {e}"))
 }
@@ -83,12 +81,9 @@ pub(super) fn download_verified(
     let partial = dest.with_extension("partial");
     let _ = std::fs::remove_file(&partial);
 
-    let resp = agent()
-        .get(url)
-        .call()
-        .map_err(|e| format!("GET {url}: {e}"))?;
+    let resp = agent().get(url).map_err(|e| format!("GET {url}: {e}"))?;
 
-    let total = resp.body().content_length();
+    let total = resp.content_length;
     if let Some(len) = total
         && len > MAX_DOWNLOAD_BYTES
     {
@@ -97,7 +92,7 @@ pub(super) fn download_verified(
         ));
     }
 
-    let mut reader = resp.into_body().into_reader();
+    let mut reader = resp.into_reader();
     let mut file =
         std::fs::File::create(&partial).map_err(|e| format!("creating {partial:?}: {e}"))?;
     let mut hasher = Sha256::new();
@@ -137,7 +132,7 @@ pub(super) fn download_verified(
         .map_err(|e| format!("flushing {partial:?}: {e}"))?;
     drop(file);
 
-    let actual = hex::encode(hasher.finalize());
+    let actual = crate::util::hex_encode(hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected_sha256_hex) {
         let _ = std::fs::remove_file(&partial);
         return Err(format!(
@@ -181,7 +176,11 @@ pub fn open_url(url: &str) -> Result<(), String> {
 
 /// Stamp file recording the last auto-check time (unix seconds).
 pub(super) fn last_check_path() -> Option<std::path::PathBuf> {
-    Some(dirs::cache_dir()?.join("macros").join("last-update-check"))
+    Some(
+        crate::util::cache_dir()?
+            .join("macros")
+            .join("last-update-check"),
+    )
 }
 
 /// Minimum interval between launch-time auto-checks.

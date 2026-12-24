@@ -21,20 +21,20 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         }
         let mut buf = vec![0u8; n];
         match getrandom::fill(&mut buf) {
-            Ok(()) => hex::encode(&buf),
+            Ok(()) => crate::util::hex_encode(&buf),
             Err(_) => String::new(),
         }
     });
     reg.register_fn("sha256", |input: String| -> String {
         let mut hasher = sha2::Sha256::new();
         hasher.update(input.as_bytes());
-        hex::encode(hasher.finalize())
+        crate::util::hex_encode(hasher.finalize())
     });
     reg.register_fn("base64url-encode", |input: String| -> String {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input.as_bytes())
     });
     reg.register_fn("hex->base64url", |input: String| -> String {
-        match hex::decode(input.trim()) {
+        match crate::util::hex_decode(input.trim()) {
             Ok(bytes) => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
             Err(_) => String::new(),
         }
@@ -56,7 +56,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             })
             .collect();
         match base64::engine::general_purpose::STANDARD_NO_PAD.decode(normalized.as_bytes()) {
-            Ok(bytes) => hex::encode(bytes),
+            Ok(bytes) => crate::util::hex_encode(bytes),
             Err(_) => String::new(),
         }
     });
@@ -67,7 +67,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     // not validation. Bytes cross the boundary as hex, the same interchange
     // as `random-bytes` / `hex->base64url`.
     reg.register_fn("decode-charset", |input: String, label: String| -> String {
-        let Ok(bytes) = hex::decode(input.trim()) else {
+        let Ok(bytes) = crate::util::hex_decode(input.trim()) else {
             return String::new();
         };
         let encoding =

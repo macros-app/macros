@@ -220,7 +220,7 @@ mod tests {
             decorations: Box::new(DecorationState::default()),
         };
         let ws_msg = encode_server_ws_message(&snap, true).unwrap();
-        let tungstenite::Message::Binary(bin) = ws_msg else {
+        let crate::net::ws::Message::Binary(bin) = ws_msg else {
             panic!("100k-line snapshot should use deflate binary framing");
         };
         assert!(
