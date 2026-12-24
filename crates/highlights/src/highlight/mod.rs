@@ -15,15 +15,18 @@ mod languages;
 mod tree;
 
 pub use faces::Face;
-pub use languages::{BUNDLED_LANGUAGES, language_for_extension, language_for_filename};
-#[cfg(test)]
-pub use tree::parse_for_test;
-pub use tree::{tree_ancestors, tree_children, tree_literal_spans, tree_ranges_of_kinds};
+pub use languages::{
+    BUNDLED_LANGUAGES, bundled_extensions, language_for_extension, language_for_filename,
+};
+pub use tree::{
+    LiteralSpan, parse_tree, tree_ancestors, tree_children, tree_literal_spans,
+    tree_ranges_of_kinds,
+};
 
 use indent::outdent_literals;
 use injection::Injection;
 #[cfg(test)]
-use languages::{LANGUAGES, build_indent, grammar, indent_query, injection_lang_id};
+use languages::{build_indent, grammar, indent_query, injection_lang_id};
 #[cfg(test)]
 use tree::face_for_capture;
 use tree::{flatten, parse, point, rope_text};

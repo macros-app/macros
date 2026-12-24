@@ -377,7 +377,7 @@ const fn bundled_ids() -> [&'static str; LANGUAGES.len()] {
     out
 }
 
-/// Every language id with a bundled grammar — derived from [`LANGUAGES`]. The
+/// Every language id with a bundled grammar — derived from `LANGUAGES`. The
 /// grammar-load tests iterate it, and Scheme reads it via `(bundled-languages)`
 /// to generate an `<id>-mode` M-x command per language (see language-modes.scm).
 pub const BUNDLED_LANGUAGES: &[&str] = &bundled_ids();
@@ -405,7 +405,7 @@ pub fn language_for_filename(name: &str) -> Option<&'static str> {
 impl Highlighter {
     /// Build a highlighter from a grammar's `LanguageFn` and highlight query, or
     /// `None` if the grammar/query won't load. This is grammar-agnostic: capture
-    /// names map to faces by [`face_for_capture`], so any standard tree-sitter
+    /// names map to faces by `face_for_capture`, so any standard tree-sitter
     /// highlights query works.
     pub fn new(language_fn: LanguageFn, query: &str) -> Option<Self> {
         let language = Language::new(language_fn);
@@ -434,7 +434,7 @@ impl Highlighter {
     }
 
     /// A highlighter for a language id, or `None` when nothing provides it.
-    /// Bundled grammars ([`grammar`]) win; otherwise we fall back to a
+    /// Bundled grammars win; otherwise we fall back to a
     /// runtime-installed grammar from the [`crate::grammar`] registry (a user
     /// language macros downloaded and compiled). Wired from file extensions by
     /// `language_for_path` and the active mode's language.
@@ -602,4 +602,9 @@ pub(super) fn grammar(language: &str) -> Option<(LanguageFn, &'static str)> {
         .iter()
         .find(|spec| spec.id == language)
         .map(|spec| (spec.language, spec.highlights))
+}
+
+/// Every bundled language id paired with its registered file extensions.
+pub fn bundled_extensions() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    LANGUAGES.iter().map(|spec| (spec.id, spec.extensions))
 }

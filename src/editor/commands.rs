@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use gpui::{Context, SharedString, px};
 
-use crate::highlight::Highlighter;
 use crate::mode::{Mode, ModeDef, ModeStack};
 use crate::script::EditorCommand;
 use crate::theme::Theme;
+use highlights::highlight::Highlighter;
 
 use super::*;
 
@@ -1468,7 +1468,7 @@ impl Editor {
                 // Empty strings are the Scheme wrapper's "use the default" sentinel.
                 let non_empty = |s: String| (!s.is_empty()).then_some(s);
                 self.install_grammar(
-                    crate::grammar::InstallSpec {
+                    highlights::grammar::InstallSpec {
                         id: args.id,
                         repo: args.repo,
                         rev: args.rev,

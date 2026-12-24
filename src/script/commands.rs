@@ -532,7 +532,7 @@ pub enum EditorCommand {
         callback: String,
     },
     /// Download, compile, and load a user tree-sitter grammar (see
-    /// [`crate::grammar`]). Runs on the background executor; on success the active
+    /// [`highlights::grammar`]). Runs on the background executor; on success the active
     /// buffer re-highlights if it visits a matching file. Boxed so its six fields
     /// don't make this the largest `EditorCommand` variant (which would bloat the
     /// `Result<(), EditorCommand>` every dispatcher threads — `result_large_err`).

@@ -1252,7 +1252,7 @@ impl Editor {
                                 let new_end_byte = start_byte + edit.text.len();
                                 let new_end_point = doc.buffer.point_at(new_end_byte);
                                 if let Some(h) = doc.highlighter.as_mut() {
-                                    h.apply_edit(&crate::highlight::Edit {
+                                    h.apply_edit(&highlights::highlight::Edit {
                                         start_byte,
                                         old_end_byte,
                                         new_end_byte,

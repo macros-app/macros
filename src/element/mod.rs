@@ -9,8 +9,8 @@ use gpui::{
 };
 
 use crate::editor::{BlockSel, CompletionView, Editor};
-use crate::highlight::HlSpan;
 use crate::theme::{Theme, rgb, rgba};
+use highlights::highlight::HlSpan;
 
 mod decorations;
 mod gutter;

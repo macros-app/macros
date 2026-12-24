@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/byte-ot", "crates/mux-protocol", "crates/rustty", "crates/sheets", "crates/tailnet"]
+members = [".", "crates/byte-ot", "crates/highlights", "crates/mux-protocol", "crates/rustty", "crates/sheets", "crates/tailnet"]
 
 [package]
 name = "macros"
@@ -52,12 +52,9 @@ arc-swap = "1"
 # With no line feature, a line ends at `\n` (a CRLF pair is `\r` + that `\n`;
 # `Buffer` treats the pair as one unit for motion and deletion).
 ropey = { version = "1.6", default-features = false, features = ["simd"] }
-# Syntax highlighting: tree-sitter + the Scheme grammar (for highlighting Steel).
-# We drive tree-sitter directly (not tree-sitter-highlight) for incremental
-# reparsing. `streaming-iterator` is needed to iterate QueryCursor matches.
-tree-sitter = "0.27"
-tree-sitter-scheme = "0.25"
-streaming-iterator = "0.1"
+# Incremental tree-sitter syntax highlighting, bundled grammars, injections,
+# structural indentation, and runtime grammar installation.
+highlights = { version = "0.1", path = "crates/highlights" }
 # Regex engine for evil-mode `/` search and `:%s` substitute.
 regex = "1"
 # ripgrep, as a library: `ignore` is its gitignore-aware parallel directory
@@ -74,50 +71,6 @@ grep-searcher = "0.1"
 # It re-exports `notify` as `notify_debouncer_mini::notify`, so no separate dep.
 notify-debouncer-mini = "0.8"
 nucleo-matcher = "0.3.1"
-tree-sitter-language = "0.1.7"
-tree-sitter-rust = "0.24.2"
-tree-sitter-python = "0.25.0"
-tree-sitter-javascript = "0.25.0"
-tree-sitter-json = "0.24.8"
-tree-sitter-c = "0.24.2"
-tree-sitter-cpp = "0.23.4"
-tree-sitter-go = "0.25.0"
-tree-sitter-html = "0.23.2"
-tree-sitter-css = "0.25.0"
-tree-sitter-bash = "0.25.1"
-tree-sitter-typescript = "0.23.2"
-tree-sitter-java = "0.23.5"
-tree-sitter-ruby = "0.23.1"
-tree-sitter-lua = "0.5.0"
-tree-sitter-yaml = "0.7.2"
-tree-sitter-toml-ng = "0.7.0"
-tree-sitter-md = "0.5.3"
-tree-sitter-zig = "1.1.2"
-tree-sitter-r = "1.3.0"
-tree-sitter-ocaml = "0.26.0"
-tree-sitter-haskell = "0.24.1"
-tree-sitter-scala = "0.26.0"
-# Clojure: the `-orchard` fork is the maintained one that publishes both
-# `LANGUAGE: LanguageFn` and a `HIGHLIGHTS_QUERY`; the bare `tree-sitter-clojure`
-# crate ships only the parser.
-tree-sitter-clojure-orchard = "0.2.5"
-# SQL: the `-sequel` crate is DerekStride's grammar (the maintained one),
-# publishing `LANGUAGE: LanguageFn` and `HIGHLIGHTS_QUERY` on tree-sitter 0.26+.
-tree-sitter-sequel = "0.3.11"
-# Elixir: the official grammar crate, publishing `LANGUAGE: LanguageFn` and
-# `HIGHLIGHTS_QUERY` on tree-sitter 0.26+.
-tree-sitter-elixir = "0.3.5"
-# PowerShell: Airbus CERT's grammar (the one nvim-treesitter and Helix use),
-# publishing `LANGUAGE: LanguageFn` and `HIGHLIGHTS_QUERY` on tree-sitter 0.26+.
-tree-sitter-powershell = "0.26.4"
-# LaTeX and Typst grammars. No upstream crate exposes the modern `LanguageFn`
-# API against tree-sitter 0.26+, so we use the `codebook-*` forks (from the
-# Codebook spellchecker), which publish a `LANGUAGE: LanguageFn` const built on
-# `tree-sitter-language ^0.1`. These crates bundle only the parser, not a
-# highlights query, so we vendor nvim-treesitter's under `grammars/queries/`.
-# Mermaid has no equivalent crate and is vendored from C source — see build.rs.
-codebook-tree-sitter-latex = "0.6.1"
-codebook-tree-sitter-typst = "0.12.1"
 # Modern, pure-Rust terminal emulator core (modeled on Swiftty & Ghostty):
 # VT500/xterm/Kitty parser, 12-byte packed cell grid with scrollback reflow,
 # and cross-platform PTY driver (POSIX PTY on Unix, ConPTY on Windows).
@@ -183,11 +136,6 @@ flate2 = "1"
 # `bundled` feature compiles SQLite from source — no system libsqlite3 — and
 # includes FTS5, the full-text search engine those primitives expose.
 rusqlite = { version = "0.44", features = ["bundled"] }
-# Runtime tree-sitter grammars (src/grammar.rs): `dlopen` a user grammar's
-# freshly compiled shared library and resolve its `tree_sitter_<lang>` entry
-# point. Loading native code is inherent to the feature — see the module's
-# safety note. The library is leaked so the resolved `LanguageFn` never dangles.
-libloading = "0.9"
 # gitoxide: a pure-Rust git implementation, driven as a library for the
 # `gix-blame` / `gix-log` / `gix-toplevel` Scheme primitives (see src/script.rs).
 # magit historically shells out to `git`; these give magit native blame (which
@@ -218,13 +166,6 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDict
 objc2-app-kit = { version = "0.3", features = ["NSSpellChecker", "block2"] }
 block2 = "0.6"
 
-# Compiles the vendored Mermaid tree-sitter parser (grammars/tree-sitter-mermaid)
-# from C at build time. No upstream crate exposes Mermaid against tree-sitter
-# 0.26+, so we link `tree_sitter_mermaid()` directly — see build.rs and the
-# `LanguageFn` binding in src/highlight.rs.
-[build-dependencies]
-cc = "1"
-
 # Lint policy. Every `unsafe` block must say why it is sound (`// SAFETY:`),
 # and debugging leftovers (`dbg!`, `todo!`) never reach main.
 [lints.rust]
@@ -248,14 +189,6 @@ opt-level = 1
 # builds never pull or invoke it.
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
-
-# Windows-only runtime dependency: the `cc` crate to locate the host toolchain
-# (MSVC cl.exe / MinGW) and its environment, then compile a user grammar to a
-# .dll (src/grammar.rs). Unix compiles by spawning cc/c++ directly, but Windows
-# toolchain discovery (cl.exe's INCLUDE/LIB env, the registry probe) is fiddly
-# enough that we reuse cc's logic — mirroring how Helix builds grammars.
-[target.'cfg(windows)'.dependencies]
-cc = "1"
 
 # Headless gpui (TestAppContext) for end-to-end editor tests.
 [dev-dependencies]

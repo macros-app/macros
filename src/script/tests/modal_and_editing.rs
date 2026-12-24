@@ -415,7 +415,7 @@ fn emacs_editing_extras_commands() {
     // strings and comments hide their brackets from sexp motion.
     let src = "fn a() {}\n\nfn b() {\n    let s = \"}\"; // {\n}\n";
     let rope = Rope::from_str(src);
-    let mut hl = crate::highlight::Highlighter::for_language("rust").expect("rust grammar");
+    let mut hl = highlights::highlight::Highlighter::for_language("rust").expect("rust grammar");
     hl.set_text(&rope);
     let body = src.find("() {\n").unwrap() + 3;
     engine.set_snapshot(EditorSnapshot {
@@ -922,7 +922,7 @@ fn evil_tree_sitter_objects_and_extras() {
             selections: vec![(point, point)],
             language: lang.into(),
             major_mode: lang.into(),
-            tree: crate::highlight::parse_for_test(lang, text),
+            tree: highlights::parse_tree(lang, text),
             ..Default::default()
         });
     };
@@ -1061,7 +1061,7 @@ fn evil_lisp_objects_visual_increment_and_folds() {
         text: Rope::from_str(text),
         point: text.find("+ a").unwrap(),
         language: "scheme".into(),
-        tree: crate::highlight::parse_for_test("scheme", text),
+        tree: highlights::parse_tree("scheme", text),
         ..Default::default()
     });
     assert_eq!(

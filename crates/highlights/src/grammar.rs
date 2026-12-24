@@ -4,18 +4,18 @@
 //!
 //! The model is Helix's, not Neovim's: we never run `tree-sitter generate` (which
 //! would need Node). A published grammar commits its generated `src/parser.c`, so
-//! [`compile`] just feeds that C — plus an optional hand-written `src/scanner.c`
+//! `compile` just feeds that C — plus an optional hand-written `src/scanner.c`
 //! / `scanner.cc` — to the host compiler and links a shared library. The user
 //! only needs a C/C++ toolchain, which their build already requires (build.rs
 //! compiles the vendored Mermaid parser the same way).
 //!
 //! The pipeline is three steps, each a small function so they're testable and the
 //! errors are specific:
-//!   1. [`fetch`]   — `git clone` the repo at a pinned rev into a cache dir.
-//!   2. [`compile`] — `cc`/`c++` the committed parser into `<id>.{so,dylib}`.
-//!   3. [`load`]    — `dlopen`, resolve `tree_sitter_<symbol>`, check the ABI.
+//!   1. `fetch`   — `git clone` the repo at a pinned rev into a cache dir.
+//!   2. `compile` — `cc`/`c++` the committed parser into `<id>.{so,dylib}`.
+//!   3. `load`    — `dlopen`, resolve `tree_sitter_<symbol>`, check the ABI.
 //!
-//! [`install`] runs all three and registers the result. It blocks (git + a C
+//! [`install_in`] runs all three and registers the result. It blocks (git + a C
 //! compile take seconds), so the editor drives it on the background executor and
 //! only touches the registry, which is process-global and thread-safe.
 //!
@@ -139,7 +139,7 @@ pub fn installed_ids() -> Vec<String> {
     ids
 }
 
-/// Insert a loaded grammar into the registry. Shared by [`install`] and the
+/// Insert a loaded grammar into the registry. Shared by [`install_in`] and the
 /// tests (which register a bundled `LanguageFn` directly, skipping dlopen).
 fn register(
     id: &str,
@@ -160,16 +160,21 @@ fn register(
     );
 }
 
-/// Run the full pipeline — fetch, compile, load, register — and return the
-/// installed language id. Blocking; the editor calls it on the background
-/// executor. Errors are human-readable (they surface in the echo area).
-pub fn install(spec: InstallSpec) -> Result<String, String> {
-    let root = cache_root().ok_or("could not locate a cache directory")?;
-    install_in(spec, &root)
+/// Run the full pipeline — fetch, compile, load, register — against `root` as
+/// the grammar cache directory, and return the installed language id. Blocking;
+/// callers with a UI should run it on a background thread/executor.
+pub fn install_in(spec: InstallSpec, root: &Path) -> Result<String, String> {
+    install_in_with_env(spec, root, &[])
 }
 
-/// [`install`] against an explicit cache root (so tests don't touch `~/`).
-fn install_in(spec: InstallSpec, root: &Path) -> Result<String, String> {
+/// Like [`install_in`], applying `extra_env` `(KEY, VALUE)` overrides to the
+/// spawned `git` and compiler subprocesses (for editors with an in-process
+/// `setenv` overlay).
+pub fn install_in_with_env(
+    spec: InstallSpec,
+    root: &Path,
+    extra_env: &[(String, String)],
+) -> Result<String, String> {
     let symbol = spec
         .symbol
         .clone()
@@ -178,7 +183,7 @@ fn install_in(spec: InstallSpec, root: &Path) -> Result<String, String> {
 
     // 1. Fetch the repo at the pinned rev (cached by id+repo+rev+subdir).
     let checkout = root.join("sources").join(&slug);
-    fetch(&spec.repo, &spec.rev, &checkout)?;
+    fetch(&spec.repo, &spec.rev, &checkout, extra_env)?;
     let grammar_dir = match &spec.subdir {
         Some(sub) => checkout.join(sub),
         None => checkout.clone(),
@@ -202,7 +207,7 @@ fn install_in(spec: InstallSpec, root: &Path) -> Result<String, String> {
             let _ = std::fs::remove_file(&tmp_lib);
             let _ = std::fs::remove_dir_all(&objs);
         };
-        compile(&grammar_dir.join("src"), &tmp_lib).inspect_err(|_| cleanup())?;
+        compile(&grammar_dir.join("src"), &tmp_lib, extra_env).inspect_err(|_| cleanup())?;
         if lib.exists() {
             cleanup(); // a concurrent install published it first — keep theirs
         } else if let Err(e) = std::fs::rename(&tmp_lib, &lib) {
@@ -253,7 +258,7 @@ fn install_in(spec: InstallSpec, root: &Path) -> Result<String, String> {
 /// the default branch when the pinned rev's checkout failed, which a cache keyed
 /// by rev would then silently reuse). It also lets two concurrent installs of the
 /// same slug clone independently; the loser's temp dir is discarded.
-fn fetch(repo: &str, rev: &str, dest: &Path) -> Result<(), String> {
+fn fetch(repo: &str, rev: &str, dest: &Path, extra_env: &[(String, String)]) -> Result<(), String> {
     validate_git_args(repo, rev)?;
     if dest.join(".git").exists() {
         return Ok(());
@@ -277,6 +282,7 @@ fn fetch(repo: &str, rev: &str, dest: &Path) -> Result<(), String> {
             .args(["clone", "--quiet", "--"])
             .arg(repo)
             .arg(&tmp),
+        extra_env,
         "git clone",
     )
     .map_err(clean)?;
@@ -287,6 +293,7 @@ fn fetch(repo: &str, rev: &str, dest: &Path) -> Result<(), String> {
             .arg(rev)
             // Trailing `--`: `rev` is a revision, never a pathspec.
             .arg("--"),
+        extra_env,
         "git checkout",
     )
     .map_err(clean)?;
@@ -326,7 +333,7 @@ fn validate_git_args(repo: &str, rev: &str) -> Result<(), String> {
 /// libc++, while the C `parser.c` stays C. The parser references no external
 /// tree-sitter symbols (the runtime calls *into* it), so the library is
 /// self-contained — no link against macros itself.
-fn compile(src_dir: &Path, out: &Path) -> Result<(), String> {
+fn compile(src_dir: &Path, out: &Path, extra_env: &[(String, String)]) -> Result<(), String> {
     if !src_dir.join("parser.c").exists() {
         return Err(format!(
             "no {} — the grammar repo must commit its generated parser.c",
@@ -338,30 +345,42 @@ fn compile(src_dir: &Path, out: &Path) -> Result<(), String> {
     // export wiring — they just build a loadable library.
     #[cfg(windows)]
     {
-        compile_windows(src_dir, out)
+        compile_windows(src_dir, out, extra_env)
     }
     #[cfg(not(windows))]
     {
-        compile_unix(src_dir, out)
+        compile_unix(src_dir, out, extra_env)
     }
+}
+
+#[cfg(not(windows))]
+fn env_var(extra_env: &[(String, String)], key: &str) -> Option<String> {
+    extra_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(key).ok())
 }
 
 /// Compile on Unix by spawning the host `cc`/`c++` directly: each translation
 /// unit to an object, then link into a shared library (so a C++ `scanner.cc` is
 /// built and linked with the C++ driver while the C `parser.c` stays C).
 #[cfg(not(windows))]
-fn compile_unix(src_dir: &Path, out: &Path) -> Result<(), String> {
+fn compile_unix(src_dir: &Path, out: &Path, extra_env: &[(String, String)]) -> Result<(), String> {
     let parser = src_dir.join("parser.c");
     let obj_dir = out.with_extension("objs");
     std::fs::create_dir_all(&obj_dir).map_err(|e| format!("obj dir: {e}"))?;
 
-    let cc = crate::process::getenv("CC").unwrap_or_else(|| "cc".into());
-    let cxx = crate::process::getenv("CXX").unwrap_or_else(|| "c++".into());
+    let cc = env_var(extra_env, "CC").unwrap_or_else(|| "cc".into());
+    let cxx = env_var(extra_env, "CXX").unwrap_or_else(|| "c++".into());
     let mut objects = Vec::new();
     let mut cxx_link = false;
 
     // parser.c is always C.
-    objects.push(compile_one(&cc, &parser, src_dir, &obj_dir, false)?);
+    objects.push(compile_one(
+        &cc, &parser, src_dir, &obj_dir, false, extra_env,
+    )?);
 
     // An external scanner is optional and may be C or C++.
     if src_dir.join("scanner.c").exists() {
@@ -371,13 +390,14 @@ fn compile_unix(src_dir: &Path, out: &Path) -> Result<(), String> {
             src_dir,
             &obj_dir,
             false,
+            extra_env,
         )?);
     } else if let Some(cpp) = ["scanner.cc", "scanner.cpp", "scanner.cxx"]
         .iter()
         .map(|f| src_dir.join(f))
         .find(|p| p.exists())
     {
-        objects.push(compile_one(&cxx, &cpp, src_dir, &obj_dir, true)?);
+        objects.push(compile_one(&cxx, &cpp, src_dir, &obj_dir, true, extra_env)?);
         cxx_link = true;
     }
 
@@ -388,7 +408,7 @@ fn compile_unix(src_dir: &Path, out: &Path) -> Result<(), String> {
     cmd.args(shared_lib_flags());
     cmd.args(&objects);
     cmd.arg("-o").arg(out);
-    run(&mut cmd, "link grammar")?;
+    run(&mut cmd, extra_env, "link grammar")?;
     Ok(())
 }
 
@@ -401,6 +421,7 @@ fn compile_one(
     src_dir: &Path,
     obj_dir: &Path,
     cpp: bool,
+    extra_env: &[(String, String)],
 ) -> Result<PathBuf, String> {
     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("tu");
     let obj = obj_dir.join(format!("{stem}.o"));
@@ -414,7 +435,11 @@ fn compile_one(
         .arg(source)
         .arg("-o")
         .arg(&obj);
-    run(&mut cmd, &format!("compile {}", source.display()))?;
+    run(
+        &mut cmd,
+        extra_env,
+        &format!("compile {}", source.display()),
+    )?;
     Ok(obj)
 }
 
@@ -463,7 +488,11 @@ fn scanner_source(src_dir: &Path) -> Option<Scanner> {
 /// Untested in this tree — there is no Windows host or MSVC toolchain in the dev
 /// environment. It follows Helix's working recipe but needs a real Windows run.
 #[cfg(windows)]
-fn compile_windows(src_dir: &Path, out: &Path) -> Result<(), String> {
+fn compile_windows(
+    src_dir: &Path,
+    out: &Path,
+    extra_env: &[(String, String)],
+) -> Result<(), String> {
     let parser = src_dir.join("parser.c");
     let scanner = scanner_source(src_dir);
 
@@ -505,7 +534,7 @@ fn compile_windows(src_dir: &Path, out: &Path) -> Result<(), String> {
         }
         cmd.arg("-o").arg(out);
     }
-    run(&mut cmd, "compile grammar (windows)")
+    run(&mut cmd, extra_env, "compile grammar (windows)")
 }
 
 /// `dlopen` the compiled library, resolve `tree_sitter_<symbol>`, and wrap it as
@@ -555,44 +584,18 @@ fn load(lib_path: &Path, symbol: &str) -> Result<LanguageFn, String> {
     Ok(language_fn)
 }
 
-/// The cache directory for grammar checkouts and compiled libraries
-/// (`<cache>/macros/grammars`), matching where the self-updater stages downloads.
-fn cache_root() -> Option<PathBuf> {
-    Some(crate::util::cache_dir()?.join("macros").join("grammars"))
-}
-
-/// The trust list — repos the user has approved for download+compile+load. Lives
-/// in the config dir (not the cache): trusting a source is a security decision
-/// that should survive a cache wipe. One repo URL per line.
-fn trust_file() -> PathBuf {
-    crate::runtime::config_directory().join("trusted-grammars")
-}
-
-/// Whether `repo` has been approved before. Installing a grammar runs arbitrary
-/// native code, so the editor confirms the first install from a given repo and
-/// records the approval; subsequent installs (e.g. an init.scm re-run on every
-/// launch) don't re-prompt.
-pub fn is_trusted(repo: &str) -> bool {
-    is_trusted_in(&trust_file(), repo)
-}
-
-/// Record `repo` as approved (idempotent). Called after the user confirms the
-/// first install from it.
-pub fn trust(repo: &str) {
-    trust_in(&trust_file(), repo);
-}
-
-/// [`is_trusted`] against an explicit trust file (so tests don't depend on the
-/// process-global config dir, which other tests mutate via `XDG_CONFIG_HOME`).
-fn is_trusted_in(path: &Path, repo: &str) -> bool {
+/// Whether `repo` has been recorded in `trust_file`. Installing a grammar runs
+/// arbitrary native code, so callers can prompt once per repo and persist the
+/// approval via [`trust_in`].
+pub fn is_trusted_in(path: &Path, repo: &str) -> bool {
     let repo = repo.trim();
     std::fs::read_to_string(path)
         .map(|c| c.lines().any(|l| l.trim() == repo))
         .unwrap_or(false)
 }
 
-/// [`trust`] against an explicit trust file.
-fn trust_in(path: &Path, repo: &str) {
+/// Record `repo` as approved in `trust_file` (idempotent, one URL per line).
+pub fn trust_in(path: &Path, repo: &str) {
     if is_trusted_in(path, repo) {
         return;
     }
@@ -649,11 +652,22 @@ fn unique_temp(base: &Path) -> PathBuf {
 }
 
 /// Run a command, mapping a non-zero exit or spawn failure to its stderr.
-fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
-    use crate::util::HideConsole;
-    crate::process::apply_global(cmd);
+fn run(cmd: &mut Command, extra_env: &[(String, String)], what: &str) -> Result<(), String> {
+    if !extra_env.is_empty() {
+        let explicit: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
+        for (k, v) in extra_env {
+            if !explicit.iter().any(|e| *e == *k.as_str()) {
+                cmd.env(k, v);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let out = cmd
-        .hide_console()
         .output()
         .map_err(|e| format!("{what}: failed to run ({e})"))?;
     if out.status.success() {
@@ -676,7 +690,7 @@ mod tests {
         assert!(validate_git_args("", "main").is_err());
         // fetch refuses before touching git or the filesystem.
         let dest = std::env::temp_dir().join("macros-grammar-never-created");
-        assert!(super::fetch("--help", "main", &dest).is_err());
+        assert!(super::fetch("--help", "main", &dest, &[]).is_err());
         assert!(!dest.exists());
     }
 
@@ -733,7 +747,7 @@ mod tests {
         .unwrap();
 
         let lib = tmp.join(format!("probe.{}", std::env::consts::DLL_EXTENSION));
-        compile(&src, &lib).expect("trivial C unit should compile to a shared library");
+        compile(&src, &lib, &[]).expect("trivial C unit should compile to a shared library");
         assert!(lib.exists(), "compile should produce the library file");
 
         // Loading a non-existent grammar symbol is an Err, never UB. (`LanguageFn`

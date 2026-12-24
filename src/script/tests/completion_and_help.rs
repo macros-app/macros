@@ -147,7 +147,7 @@ fn language_modes_are_generated_for_every_grammar() {
     for src in crate::runtime::startup_scripts() {
         engine.eval(src).expect("a startup script failed to load");
     }
-    for lang in crate::highlight::BUNDLED_LANGUAGES {
+    for lang in highlights::highlight::BUNDLED_LANGUAGES {
         let cmd = format!("{lang}-mode");
         if *lang == "scheme" {
             // Excluded: no generated scheme-mode (steel-mode covers it).

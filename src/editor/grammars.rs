@@ -3,11 +3,21 @@
 //! size. These methods extend the same `Editor` type via an additional
 //! `impl` block; cross-module entry points are `pub(super)`.
 
+use std::path::PathBuf;
+
 use gpui::Context;
 
-use crate::highlight::Highlighter;
+use highlights::Highlighter;
 
 use super::*;
+
+fn grammar_trust_file() -> PathBuf {
+    crate::runtime::config_directory().join("trusted-grammars")
+}
+
+fn grammar_cache_root() -> Option<PathBuf> {
+    Some(crate::util::cache_dir()?.join("macros").join("grammars"))
+}
 
 impl Editor {
     /// `M-x check-for-updates`: force a check against macros.dev, then echo the
@@ -48,14 +58,14 @@ impl Editor {
     /// Entry point for a grammar install. Installing runs arbitrary native code
     /// (the compiled parser + scanner are `dlopen`ed), so the first install from
     /// a given repo asks for confirmation in the minibuffer; approved sources are
-    /// remembered (see [`crate::grammar::is_trusted`]) so a config-driven install
+    /// remembered (see [`highlights::grammar::is_trusted_in`]) so a config-driven install
     /// on every launch doesn't re-prompt. Trusted → straight to the work.
     pub(super) fn install_grammar(
         &mut self,
-        spec: crate::grammar::InstallSpec,
+        spec: highlights::grammar::InstallSpec,
         cx: &mut Context<Self>,
     ) {
-        if crate::grammar::is_trusted(&spec.repo) {
+        if highlights::grammar::is_trusted_in(&grammar_trust_file(), &spec.repo) {
             self.run_grammar_install(spec, cx);
             return;
         }
@@ -106,7 +116,7 @@ impl Editor {
     ) {
         if let Some(spec) = self.pending_grammar_installs.pop_front() {
             if approved {
-                crate::grammar::trust(&spec.repo);
+                highlights::grammar::trust_in(&grammar_trust_file(), &spec.repo);
                 self.run_grammar_install(spec, cx);
             } else {
                 self.echo(format!("Skipped grammar {}", spec.id), cx);
@@ -120,14 +130,20 @@ impl Editor {
     /// Do the actual download + compile + load on the background executor, then
     /// re-highlight the current buffer and echo the result. Reached only after
     /// the source is trusted (directly, or via the confirm prompt).
-    fn run_grammar_install(&mut self, spec: crate::grammar::InstallSpec, cx: &mut Context<Self>) {
+    fn run_grammar_install(
+        &mut self,
+        spec: highlights::grammar::InstallSpec,
+        cx: &mut Context<Self>,
+    ) {
         self.echo(
             format!("Installing grammar {} (clone + compile)…", spec.id),
             cx,
         );
-        let task = cx
-            .background_executor()
-            .spawn(async move { crate::grammar::install(spec) });
+        let extra_env = crate::process::global_snapshot();
+        let task = cx.background_executor().spawn(async move {
+            let root = grammar_cache_root().ok_or("could not locate a cache directory")?;
+            highlights::grammar::install_in_with_env(spec, &root, &extra_env)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |editor, cx| match result {

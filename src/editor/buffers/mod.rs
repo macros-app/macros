@@ -878,7 +878,7 @@ mod editor_state_tests {
         let ed = editor_with(cx, &["a"]);
         ed.update(cx, |e, cx| {
             e.pending_grammar_installs
-                .push_back(crate::grammar::InstallSpec {
+                .push_back(highlights::grammar::InstallSpec {
                     id: "nim".into(),
                     repo: "https://example.invalid/tree-sitter-nim".into(),
                     rev: "main".into(),

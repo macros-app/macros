@@ -10,7 +10,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(bundled-languages)` → every language id with a bundled tree-sitter
         // grammar. language-modes.scm reads this to generate an `<id>-mode` M-x
         // command per language (so `M-x scala-mode` switches the buffer's mode).
-        let langs: Vec<String> = crate::highlight::BUNDLED_LANGUAGES
+        let langs: Vec<String> = highlights::highlight::BUNDLED_LANGUAGES
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -23,7 +23,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // runtime (M-x install-language). grammar.scm reads this alongside
         // `(bundled-languages)` so installed languages also get `<id>-mode`.
         reg.register_fn("installed-languages", || -> Vec<String> {
-            crate::grammar::installed_ids()
+            highlights::grammar::installed_ids()
         });
     }
     {

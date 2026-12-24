@@ -24,7 +24,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 let Some(tree) = snap.tree.as_ref() else {
                     return Vec::new();
                 };
-                crate::highlight::tree_ancestors(tree, pos)
+                highlights::highlight::tree_ancestors(tree, pos)
                     .into_iter()
                     .flat_map(|(k, s, e)| {
                         [
@@ -48,7 +48,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 let Some(tree) = snap.tree.as_ref() else {
                     return Vec::new();
                 };
-                crate::highlight::tree_children(tree, start, end)
+                highlights::highlight::tree_children(tree, start, end)
                     .into_iter()
                     .flat_map(|(k, s, e, named)| {
                         [
@@ -73,7 +73,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 let Some(tree) = snap.tree.as_ref() else {
                     return Vec::new();
                 };
-                crate::highlight::tree_ranges_of_kinds(tree, &kinds)
+                highlights::highlight::tree_ranges_of_kinds(tree, &kinds)
                     .into_iter()
                     .flat_map(|(s, e)| [s, e])
                     .collect()

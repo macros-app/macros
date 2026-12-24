@@ -18,7 +18,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::anvil::{AnvilEngine, AnvilOutcome};
 use crate::buffer::Buffer;
 use crate::element::{EditorElement, LineLayout};
-use crate::highlight::{Highlighter, HlSpan};
 use crate::lsp::{
     self, CompletionItem, Diagnostic, LanguageServer, LspClient, RawDiagnostic, SteelLsp,
 };
@@ -27,6 +26,7 @@ use crate::script::{EditorCommand, ScriptEngine, ScriptOutcome};
 use crate::sexp::{last_sexp, top_level_form_at};
 use crate::terminal::{TermEvent, Terminal};
 use crate::theme::Theme;
+use highlights::highlight::{Highlighter, HlSpan};
 
 mod anvil_repl;
 mod buffers;
@@ -796,7 +796,7 @@ pub struct Editor {
     /// (see `install_grammar`). A queue, not a single slot, so several
     /// `install-language` calls in one `init.scm` each get prompted in turn
     /// rather than clobbering one another. The front is the one being prompted.
-    pending_grammar_installs: VecDeque<crate::grammar::InstallSpec>,
+    pending_grammar_installs: VecDeque<highlights::grammar::InstallSpec>,
 
     /// Process cwd, resolved once at startup (the editor never `chdir`s). Used as
     /// the fallback `default-directory` for fileless buffers so `publish_point`
@@ -2634,13 +2634,13 @@ fn language_for_path(path: &Path) -> Option<&'static str> {
     if let Some(lang) = path
         .file_name()
         .and_then(|n| n.to_str())
-        .and_then(crate::highlight::language_for_filename)
+        .and_then(highlights::highlight::language_for_filename)
     {
         return Some(lang);
     }
     let ext = path.extension().and_then(|e| e.to_str())?;
-    crate::highlight::language_for_extension(ext)
-        .or_else(|| crate::grammar::language_for_extension(ext))
+    highlights::highlight::language_for_extension(ext)
+        .or_else(|| highlights::grammar::language_for_extension(ext))
 }
 
 /// A blank document with the shared default editing state (empty selection, a

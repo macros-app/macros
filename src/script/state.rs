@@ -221,7 +221,7 @@ pub struct EditorSnapshot {
     pub language: String,
     /// The buffer's current syntax tree (a refcounted copy), for the
     /// synchronous `ts-*` reads behind tree-sitter text objects and motions.
-    pub tree: Option<tree_sitter::Tree>,
+    pub tree: Option<highlights::Tree>,
     /// The active grid buffer's state, for the `grid-*` reads; `None` when
     /// the active buffer isn't a grid.
     pub grid: Option<GridSnapshot>,

@@ -2,8 +2,8 @@
 
 use gpui::{Font, FontStyle, FontWeight, Hsla, SharedString, TextRun, UnderlineStyle, px};
 
-use crate::highlight::HlSpan;
 use crate::theme::{Theme, Underline};
+use highlights::highlight::HlSpan;
 
 /// A plain (unstyled) text run: a single font/color with no background,
 /// underline, or strikethrough. The common case for shaped UI/text lines.

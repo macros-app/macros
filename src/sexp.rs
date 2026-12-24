@@ -487,12 +487,7 @@ pub fn is_lisp(language: &str, major_mode: &str) -> bool {
 
 /// A span [`parse_generic`] reads as one unit: a string literal (one datum) or
 /// a comment (skipped). Taken from the buffer's syntax tree when it has one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Literal {
-    pub start: usize,
-    pub end: usize,
-    pub comment: bool,
-}
+pub use highlights::LiteralSpan as Literal;
 
 /// Read a buffer the way its language wants: the Lisp reader for Lisp, else
 /// [`parse_generic`] with the string and comment spans of `tree` (if any).
@@ -500,12 +495,12 @@ pub fn parse_buffer(
     text: &str,
     language: &str,
     major_mode: &str,
-    tree: Option<&tree_sitter::Tree>,
+    tree: Option<&highlights::Tree>,
 ) -> Parsed {
     if is_lisp(language, major_mode) {
         return parse(text);
     }
-    let literals = tree.map(crate::highlight::tree_literal_spans);
+    let literals = tree.map(highlights::tree_literal_spans);
     parse_generic(text, literals.as_deref())
 }
 

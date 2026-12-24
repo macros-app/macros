@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use gpui::{Context, px};
 
-use crate::highlight::Edit;
+use highlights::highlight::Edit;
 
 use super::*;
 

@@ -289,9 +289,9 @@ impl Highlighter {
     /// on an earlier row, return the `@anchor`'s start column — so continuation
     /// lines align under a delimiter (e.g. call arguments under the first one)
     /// rather than stepping in by a fixed amount. `None` when no `@align` scope
-    /// applies (the caller then uses the step-based [`indent_level`]). The column
+    /// applies (the caller then uses the step-based [`Self::indent_level`]). The column
     /// is a byte offset within the row — exact for the ASCII/space code this
-    /// targets. `anchor`/`ref_byte`/`target_row` mirror [`indent_level`].
+    /// targets. `anchor`/`ref_byte`/`target_row` mirror [`Self::indent_level`].
     pub fn align_column(
         &self,
         rope: &Rope,

@@ -5,7 +5,6 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Parser, Point, Query, QueryCursor, Tree};
 
 use super::faces::Face;
-#[cfg(test)]
 use super::languages::grammar;
 use super::{Highlighter, HlSpan};
 
@@ -53,13 +52,12 @@ impl Highlighter {
     }
 }
 
-/// Parse `rope` by feeding tree-sitter chunks straight from the rope (no
-/// whole-buffer string allocation), reusing `old_tree` for incremental reparse.
-/// Parse `text` as `language` from scratch (tests drive the `ts-*` reads with
-/// a real tree).
-#[cfg(test)]
-pub fn parse_for_test(language: &str, text: &str) -> Option<Tree> {
-    let (lang, _) = grammar(language)?;
+/// Parse `text` as `language` from scratch, returning the syntax [`Tree`].
+/// Checks bundled grammars first and falls back to runtime-installed grammars.
+pub fn parse_tree(language: &str, text: &str) -> Option<Tree> {
+    let lang = grammar(language)
+        .map(|(l, _)| l)
+        .or_else(|| crate::grammar::installed(language).map(|(l, _)| l))?;
     let mut parser = Parser::new();
     parser.set_language(&lang.into()).ok()?;
     parser.parse(text, None)
@@ -141,10 +139,18 @@ pub fn tree_ranges_of_kinds(tree: &Tree, kinds: &[String]) -> Vec<(usize, usize)
     out
 }
 
+/// A string literal or comment span extracted from a syntax tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiteralSpan {
+    pub start: usize,
+    pub end: usize,
+    pub comment: bool,
+}
+
 /// Every string literal and comment in the tree, outermost only and in
 /// document order — the spans the generic sexp reader treats as one unit, so
 /// a bracket inside `"(…"` or `// )` never unbalances `forward-sexp`.
-pub fn tree_literal_spans(tree: &Tree) -> Vec<crate::sexp::Literal> {
+pub fn tree_literal_spans(tree: &Tree) -> Vec<LiteralSpan> {
     fn literal(kind: &str) -> Option<bool> {
         if kind.contains("comment") {
             Some(true)
@@ -166,7 +172,7 @@ pub fn tree_literal_spans(tree: &Tree) -> Vec<crate::sexp::Literal> {
         let n = cursor.node();
         let lit = literal(n.kind()).filter(|_| n.start_byte() < n.end_byte());
         if let Some(comment) = lit {
-            out.push(crate::sexp::Literal {
+            out.push(LiteralSpan {
                 start: n.start_byte(),
                 end: n.end_byte(),
                 comment,

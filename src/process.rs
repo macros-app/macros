@@ -95,7 +95,7 @@ impl EnvOverrides {
 /// The `setenv` overlay: process-wide, insertion-ordered, one entry per key.
 static GLOBAL: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
-fn global_snapshot() -> Vec<(String, String)> {
+pub(crate) fn global_snapshot() -> Vec<(String, String)> {
     GLOBAL.read().map(|g| g.clone()).unwrap_or_default()
 }
 

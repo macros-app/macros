@@ -213,7 +213,7 @@ impl Editor {
     /// syntax the line follows (previous non-blank for a newline, the line's own
     /// first non-blank for reindent); `ref_byte` is the line's logical start.
     /// `None` when there is no highlighter or no indent query for the language.
-    /// See [`crate::highlight::Highlighter::indent_level`].
+    /// See [`highlights::highlight::Highlighter::indent_level`].
     pub(super) fn tree_indent(
         &self,
         anchor: usize,
@@ -232,7 +232,7 @@ impl Editor {
 
     /// Column-alignment indent for the target line (tree-sitter `@align`/`@anchor`),
     /// in spaces. `None` when no `@align` scope applies. See
-    /// [`crate::highlight::Highlighter::align_column`].
+    /// [`highlights::highlight::Highlighter::align_column`].
     pub(super) fn tree_align(
         &self,
         anchor: usize,
@@ -429,7 +429,7 @@ impl Editor {
     /// `indent-after` token. A line that ends with a terminator (`… end`)
     /// opens nothing.
     ///
-    /// [`Highlighter::line_shape`]: crate::highlight::Highlighter::line_shape
+    /// [`Highlighter::line_shape`]: highlights::highlight::Highlighter::line_shape
     pub(super) fn line_opens_block(&self, line: &str, flat: bool, indent_after: &str) -> bool {
         let Some(h) = self.active.highlighter.as_ref() else {
             return false;
@@ -477,7 +477,7 @@ impl Editor {
     }
 
     /// Whether `byte` sits in a stretch the parser gave up on (see
-    /// [`crate::highlight::Highlighter::in_error`]).
+    /// [`highlights::highlight::Highlighter::in_error`]).
     pub(super) fn parse_gave_up(&self, byte: usize) -> bool {
         self.active
             .highlighter
