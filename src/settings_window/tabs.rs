@@ -295,6 +295,7 @@ impl SettingsWindow {
         let line_numbers = settings.line_numbers_for(None);
         let scroll_bar = settings.scroll_bar();
         let buffer_header = settings.buffer_header();
+        let buffer_bevel = settings.buffer_bevel();
         let buffer_dropdown = settings.buffer_dropdown();
         let mode_line = settings.mode_line();
         let hl_line = settings.hl_line_for(None);
@@ -520,6 +521,14 @@ impl SettingsWindow {
                 "Buffer Header Bar",
                 "Show each pane's top title bar with mode info and split buttons",
                 buffer_header,
+                cx,
+            ),
+            self.bool_row(
+                p,
+                "buffer-bevel",
+                "Buffer Bevels",
+                "Frame each buffer pane as a rounded, beveled card over the window chrome",
+                buffer_bevel,
                 cx,
             ),
             self.bool_row(

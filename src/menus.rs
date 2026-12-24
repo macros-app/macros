@@ -51,6 +51,7 @@ actions!(
         ZoomOut,
         ResetZoom,
         ToggleBufferHeaderAction,
+        ToggleBufferBevelAction,
         ToggleModeLineAction,
         ToggleLineNumbersAction,
         ToggleWordWrapAction,
@@ -143,6 +144,7 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action("Reset Zoom", ResetZoom),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Buffer Header", ToggleBufferHeaderAction),
+                MenuItem::action("Toggle Buffer Bevels", ToggleBufferBevelAction),
                 MenuItem::action("Toggle Mode Line", ToggleModeLineAction),
                 MenuItem::action("Toggle Line Numbers", ToggleLineNumbersAction),
                 MenuItem::action("Toggle Word Wrap", ToggleWordWrapAction),
@@ -415,6 +417,9 @@ pub fn register_menu_actions(
     cx.on_action::<ToggleBufferHeaderAction>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::ToggleBufferHeader);
     });
+    cx.on_action::<ToggleBufferBevelAction>(move |_, cx| {
+        dispatch_editor_command(cx, open_window, EditorCommand::ToggleBufferBevel);
+    });
     cx.on_action::<ToggleModeLineAction>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::ToggleModeLine);
     });
@@ -515,6 +520,7 @@ mod tests {
         assert!(has_item("File", "Save As…"));
         assert!(has_item("Edit", "Undo"));
         assert!(has_item("Edit", "Find…"));
+        assert!(has_item("View", "Toggle Buffer Bevels"));
         assert!(has_item("View", "Toggle Buffer Dropdown"));
         assert!(has_item("Window", "Buffer Multiplexer…"));
         assert!(has_item("Help", "Third-Party Licenses"));

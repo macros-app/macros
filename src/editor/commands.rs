@@ -455,6 +455,10 @@ impl Editor {
                 let on = cx.global::<crate::settings::Settings>().buffer_header();
                 self.toggle_setting("buffer-header", on, "Buffer header", cx);
             }
+            ToggleBufferBevel => {
+                let on = cx.global::<crate::settings::Settings>().buffer_bevel();
+                self.toggle_setting("buffer-bevel", on, "Buffer bevels", cx);
+            }
             ToggleBufferDropdown => {
                 // Treat the dropdown as currently visible only when both the
                 // `buffer-dropdown` option is on and the menu wasn't hidden via

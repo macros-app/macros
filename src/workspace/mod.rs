@@ -288,6 +288,7 @@ impl Render for Workspace {
         let settings = cx.global::<crate::settings::Settings>();
         let font = settings.font();
         let glass = settings.liquid_glass();
+        let buffer_bevel = settings.buffer_bevel();
         if self.last_glass != Some(glass) {
             crate::glass::apply_window_background(window, glass);
             self.last_glass = Some(glass);
@@ -476,20 +477,31 @@ impl Render for Workspace {
             title_bar = title_bar.child(row);
         }
 
-        // The editor fills the central region with side/bottom spacing against
-        // the outer chrome; each leaf pane in `Editor::render_layout` draws its
-        // own rounded, beveled card so vertical and horizontal splits read as
-        // independent buffers separated by chrome gaps.
+        // The editor fills the central region; when `buffer-bevel` is enabled,
+        // add side/bottom spacing against the outer chrome so each leaf pane's
+        // rounded, beveled card floats cleanly over the frame. When disabled,
+        // panes sit flush edge-to-edge with a subtle top hairline below the
+        // title bar.
         let has_bottom = bottom.is_some();
-        let editor_area = div()
+        let show_title_bar = !system_title_bar || title_bar_has_content;
+        let flat_top_border = {
+            let theme = cx.global::<Theme>();
+            theme.color("window-divider", theme.buffer_bevel_outer())
+        };
+        let mut editor_area = div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .px(px(6.))
-            .pb(px(if has_bottom { 3. } else { 6. }))
             .font(font.clone())
             .child(self.editor.clone());
+        if buffer_bevel {
+            editor_area = editor_area
+                .px(px(6.))
+                .pb(px(if has_bottom { 3. } else { 6. }));
+        } else if show_title_bar {
+            editor_area = editor_area.border_t_1().border_color(flat_top_border);
+        }
 
         let mut root = div()
             .flex()
@@ -503,9 +515,7 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .when(!system_title_bar || title_bar_has_content, |root| {
-                root.child(title_bar)
-            })
+            .when(show_title_bar, |root| root.child(title_bar))
             .child(editor_area)
             .when_some(bottom, |root, bottom| {
                 root.child(div().w_full().font(font).child(bottom))

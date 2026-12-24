@@ -1063,6 +1063,7 @@ impl Editor {
         let title_bar_bg = theme.title_bar_bg();
         let bevel_outer = theme.buffer_bevel_outer();
         let bevel_inner = theme.buffer_bevel_inner();
+        let divider_color = theme.color("window-divider", bevel_outer);
         let buffer_shadow_alpha = if title_bar_bg.lightness < 0.5 {
             0.35
         } else {
@@ -1070,9 +1071,14 @@ impl Editor {
         };
         let settings = cx.global::<crate::settings::Settings>();
         let show_header = settings.buffer_header();
+        let buffer_bevel = settings.buffer_bevel();
         let glass = settings.liquid_glass();
         let card_bg = crate::glass::buffer_card_bg(background, glass);
-        let split_gap = px(6.).max(px(settings.divider_width()));
+        let split_gap = if buffer_bevel {
+            px(6.).max(px(settings.divider_width()))
+        } else {
+            px(settings.divider_width())
+        };
         let pane_count = self.layout.leaves().len();
         match layout {
             WindowLayout::Leaf(id) => {
@@ -1119,8 +1125,27 @@ impl Editor {
                 };
                 let selected = self.pane_is_selected(*id);
                 let dark = title_bar_bg.lightness < 0.5;
-                // Subtle white top highlight along the upper lip of the buffer
-                // card — slightly brighter on the focused pane. GPUI's
+                // Dim unfocused split panes slightly so focus reads at a glance.
+                let mut body = div().flex_1().min_h_0().flex().flex_col();
+                if show_header {
+                    body = body.child(self.render_pane_header(*id, pane_count, cx));
+                }
+                body = body.child(cell.child(content));
+                if pane_count > 1 && !selected {
+                    body = body.opacity(0.68);
+                }
+                if !buffer_bevel {
+                    return div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .bg(card_bg)
+                        .overflow_hidden()
+                        .child(body)
+                        .into_any_element();
+                }
+                // Subtle white top highlight along the upper lip of the beveled
+                // buffer card — slightly brighter on the focused pane. GPUI's
                 // `overflow_hidden()` clips to a rectangle rather than the
                 // parent's rounded corners, so match `inner`'s inner radius
                 // (`10 - 1 = 9px`) and keep the element tall enough (`>= 2*r`,
@@ -1157,15 +1182,6 @@ impl Editor {
                         .border_t_1()
                         .border_color(gpui::white().opacity(if selected { 0.95 } else { 0.6 }))
                 };
-                // Dim unfocused split panes slightly so focus reads at a glance.
-                let mut body = div().flex_1().min_h_0().flex().flex_col();
-                if show_header {
-                    body = body.child(self.render_pane_header(*id, pane_count, cx));
-                }
-                body = body.child(cell.child(content));
-                if pane_count > 1 && !selected {
-                    body = body.opacity(0.68);
-                }
                 let mut inner = div()
                     .flex_1()
                     .min_h_0()
@@ -1232,6 +1248,11 @@ impl Editor {
                             .w(split_gap)
                             .h_full()
                             .cursor(CursorStyle::ResizeLeftRight)
+                    };
+                    let bar = if buffer_bevel {
+                        bar
+                    } else {
+                        bar.bg(divider_color)
                     };
                     bar.on_mouse_down(
                         MouseButton::Left,
@@ -1640,11 +1661,11 @@ mod tests {
                 .collect();
             sorted.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap());
             let top = sorted[0].1;
-            // Below `top`'s text bounds: 8px cell bottom padding + 2px double
-            // bevel border, then the 6px horizontal divider gap (+3px center).
+            // Below `top`'s text bounds: 8px cell bottom padding, then the
+            // 1px flat divider line (+0.5px center) when `buffer-bevel` is off.
             point(
                 px((f32::from(top.left()) + f32::from(top.right())) * 0.5),
-                top.bottom() + px(13.),
+                top.bottom() + px(8.5),
             )
         });
         double_click(vcx, gap_mid);

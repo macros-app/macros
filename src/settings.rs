@@ -229,6 +229,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("scroll-bar", true),
     flag("mode-line", false),
     flag("buffer-header", true),
+    flag("buffer-bevel", false),
     flag("buffer-dropdown", true),
     flag("liquid-glass", true),
     flag("diagnostics-gutter", true),
@@ -622,6 +623,9 @@ impl Settings {
         /// Show each buffer card's title header bar (carrying mode-line info
         /// and split/collapse/close action icons). On by default.
         buffer_header: bool("buffer-header");
+        /// Frame each buffer pane as a rounded, double-beveled card over the
+        /// window chrome. Off by default (flat panes with a hairline divider).
+        buffer_bevel: bool("buffer-bevel");
         /// Show the built-in "Buffers" dropdown in the title bar. On by default.
         buffer_dropdown: bool("buffer-dropdown");
         /// Cross-platform Liquid Glass styling: translucent window chrome,
@@ -818,6 +822,7 @@ mod tests {
         assert!(s.scroll_bar());
         assert!(!s.mode_line());
         assert!(s.buffer_header());
+        assert!(!s.buffer_bevel());
         assert!(s.buffer_dropdown());
         assert!(s.word_wrap_for(None));
         assert!(s.diagnostics_gutter());
