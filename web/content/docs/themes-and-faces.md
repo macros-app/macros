@@ -58,7 +58,7 @@ The display chrome is controlled with options (see [Configuration](/docs/configu
 (set-option "buffer-header"      #t)     ; per-buffer header bar with mode line + split/collapse/close buttons
 (set-option "mode-line"          #f)     ; classic bottom mode line
 (set-option "buffer-dropdown"    #t)     ; "Buffers" dropdown in the title bar
-(set-option "buffer-bevel"       #f)     ; 3D beveled frame around buffer cards (off by default)
+(set-option "buffer-bevel"       #t)     ; rounded, beveled buffer & minibuffer cards (on by default)
 (set-option "liquid-glass"       #t)     ; macOS translucent glass chrome styling
 (set-option "hl-line"            #f)     ; highlight the current line (per major mode)
 (set-option "word-wrap"          #t)     ; soft-wrap long lines (per major mode)

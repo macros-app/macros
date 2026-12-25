@@ -1661,11 +1661,11 @@ mod tests {
                 .collect();
             sorted.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap());
             let top = sorted[0].1;
-            // Below `top`'s text bounds: 8px cell bottom padding, then the
-            // 1px flat divider line (+0.5px center) when `buffer-bevel` is off.
+            // Below `top`'s text bounds: 8px cell bottom padding + 2px double
+            // bevel border, then the 6px horizontal divider gap (+3px center).
             point(
                 px((f32::from(top.left()) + f32::from(top.right())) * 0.5),
-                top.bottom() + px(8.5),
+                top.bottom() + px(13.),
             )
         });
         double_click(vcx, gap_mid);

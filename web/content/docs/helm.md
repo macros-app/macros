@@ -42,7 +42,7 @@ With one or more candidates marked via <kbd>C-Space</kbd>, <kbd>Enter</kbd> runs
 (set-option "helm-bevel-left"   0)
 ```
 
-When `buffer-bevel` is `#f` (the default), Helm and other bottom minibuffer/transient panels render flush edge-to-edge with a flat 1px top hairline and no bevel or floating margin. When `buffer-bevel` is `#t`, Helm renders as a floating frosted-glass card when `liquid-glass` is `#t`, or uses the `helm-bevel-*` edge widths when `liquid-glass` is `#f`.
+When `buffer-bevel` is `#t` (the default), Helm renders as a floating frosted-glass card when `liquid-glass` is `#t`, or uses the `helm-bevel-*` edge widths when `liquid-glass` is `#f`. When `buffer-bevel` is `#f`, Helm and other bottom minibuffer/transient panels render flush edge-to-edge with a flat 1px top hairline and no bevel or floating margin.
 
 ## Annotations (marginalia)
 
