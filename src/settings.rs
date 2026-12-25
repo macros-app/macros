@@ -636,8 +636,9 @@ impl Settings {
         /// Show each buffer card's title header bar (carrying mode-line info
         /// and split/collapse/close action icons). On by default.
         buffer_header: bool("buffer-header");
-        /// Frame each buffer pane as a rounded, double-beveled card over the
-        /// window chrome. Off by default (flat panes with a hairline divider).
+        /// Frame buffer panes, Helm, and minibuffer panels as rounded,
+        /// beveled cards over the window chrome. Off by default (flat panes
+        /// and panels with a 1px hairline divider).
         buffer_bevel: bool("buffer-bevel");
         /// Show the built-in "Buffers" dropdown in the title bar. On by default.
         buffer_dropdown: bool("buffer-dropdown");

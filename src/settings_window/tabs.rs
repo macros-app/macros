@@ -527,7 +527,7 @@ impl SettingsWindow {
                 p,
                 "buffer-bevel",
                 "Buffer Bevels",
-                "Frame each buffer pane as a rounded, beveled card over the window chrome",
+                "Frame buffer panes, Helm, and minibuffer panels as rounded, beveled cards over the window chrome",
                 buffer_bevel,
                 cx,
             ),

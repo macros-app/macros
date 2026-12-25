@@ -35,14 +35,14 @@ With one or more candidates marked via <kbd>C-Space</kbd>, <kbd>Enter</kbd> runs
 ```scheme
 (set-option "helm-fuzzy"  #t)    ; fuzzy (nucleo, fzf-style) vs substring
 (set-option "helm-height" 0.5)   ; fraction of the window height (0.1–0.95)
-;; Bevel edges (px per side, used when liquid-glass is #f; defaults set in built-in init.scm):
+;; Bevel edges (px per side, used when buffer-bevel is #t and liquid-glass is #f):
 (set-option "helm-bevel-top"    1)
 (set-option "helm-bevel-right"  0)
 (set-option "helm-bevel-bottom" 0)
 (set-option "helm-bevel-left"   0)
 ```
 
-When `liquid-glass` is `#t` (the default), the Helm panel renders as a floating frosted-glass card sized to `(window_height * helm-height) - 6px`; the `helm-bevel-*` edge widths apply when `liquid-glass` is `#f`.
+When `buffer-bevel` is `#f` (the default), Helm and other bottom minibuffer/transient panels render flush edge-to-edge with a flat 1px top hairline and no bevel or floating margin. When `buffer-bevel` is `#t`, Helm renders as a floating frosted-glass card when `liquid-glass` is `#t`, or uses the `helm-bevel-*` edge widths when `liquid-glass` is `#f`.
 
 ## Annotations (marginalia)
 

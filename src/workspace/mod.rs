@@ -24,7 +24,7 @@ const HELM_PROMPT_HEIGHT: f32 = 29.;
 /// wraps long messages (LSP diagnostics, completion hints) instead of clipping
 /// them at the window edge, capped at a few lines so it can't swallow the
 /// editor. The full history remains in `*Messages*`.
-fn echo_row(text: SharedString, color: gpui::Hsla, bg: gpui::Hsla) -> impl IntoElement {
+fn echo_row(text: SharedString, color: gpui::Hsla, bg: gpui::Hsla) -> gpui::Div {
     // gpui shapes each child with `shape_line`, which panics (aborting the app)
     // on an embedded newline. So instead of collapsing the message to one line,
     // split it into physical lines and give each its OWN row — multi-line
