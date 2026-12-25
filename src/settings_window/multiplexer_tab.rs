@@ -430,6 +430,29 @@ impl SettingsWindow {
 
         config_rows.push(setting_row(
             p,
+            "Auto-Start Hosting on Launch",
+            "Automatically start the buffer multiplexer host when Macros opens",
+            self.is_overridden("multiplexer-auto-start", cx),
+            None,
+            toggle_switch(
+                p,
+                "toggle-multiplexer-auto-start",
+                cfg.auto_start,
+                |_, next, cx| {
+                    dispatch_multiplexer_command(
+                        EditorCommand::MultiplexerSetConfigField {
+                            key: "auto-start".into(),
+                            value: if next { "true" } else { "false" }.into(),
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        ));
+
+        config_rows.push(setting_row(
+            p,
             "Excluded Buffers",
             "Comma-separated glob patterns kept private unless explicitly shared",
             self.is_overridden("multiplexer-exclude-patterns", cx),
@@ -444,10 +467,94 @@ impl SettingsWindow {
             ),
         ));
 
+        // --- Card 2b: Persistent Paired Devices ------------------------------
+        let mut paired_rows: Vec<AnyElement> = Vec::new();
+        if snap.paired_devices.is_empty() {
+            paired_rows.push(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.fg_dim)
+                    .child("No paired devices yet. Pair a client with a QR code to persist device access across restarts.")
+                    .into_any_element(),
+            );
+        } else {
+            for (idx, dev) in snap.paired_devices.iter().enumerate() {
+                let dev_id = dev.id.clone();
+                let short_id: String = dev.id.chars().take(8).collect();
+                let detail = format!("{} · id {short_id}", dev.access);
+                paired_rows.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.fg)
+                                        .child(dev.device_name.clone()),
+                                )
+                                .child(
+                                    div().text_size(px(10.5)).text_color(p.fg_dim).child(detail),
+                                ),
+                        )
+                        .child(action_button(
+                            p,
+                            SharedString::from(format!("multiplexer-revoke-token-{idx}")),
+                            "Revoke",
+                            ButtonStyle::Danger,
+                            move |this, cx| {
+                                dispatch_multiplexer_command(
+                                    EditorCommand::MultiplexerHostRevokeToken(dev_id.clone()),
+                                    cx,
+                                );
+                                this.status_note =
+                                    Some(StatusNote::Info("Paired device revoked".into()));
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
+
         // --- Card 3: Saved & Connected Remote Hosts --------------------------
         let saved_full =
             crate::multiplexer::config::load_hosts(&crate::multiplexer::multiplexer_state_dir());
         let mut host_rows: Vec<AnyElement> = Vec::new();
+        host_rows.push(setting_row(
+            p,
+            "Auto-Reconnect Saved Hosts",
+            "Automatically reconnect to saved remote hosts when Macros launches",
+            self.is_overridden("multiplexer-auto-reconnect", cx),
+            None,
+            toggle_switch(
+                p,
+                "toggle-multiplexer-auto-reconnect",
+                cfg.auto_reconnect,
+                |_, next, cx| {
+                    dispatch_multiplexer_command(
+                        EditorCommand::MultiplexerSetConfigField {
+                            key: "auto-reconnect".into(),
+                            value: if next { "true" } else { "false" }.into(),
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        ));
 
         // Connected hosts first
         for (idx, conn) in snap.connected_hosts.iter().enumerate() {
@@ -738,6 +845,7 @@ impl SettingsWindow {
                 vec![host_status_row],
             ))
             .child(section_card(p, "HOST CONFIGURATION", config_rows))
+            .child(section_card(p, "PAIRED DEVICES", paired_rows))
             .child(section_card(p, "REMOTE HOSTS", host_rows))
             .into_any_element()
     }

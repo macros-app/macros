@@ -31,6 +31,7 @@ pub mod protocol;
 pub mod qr;
 mod qr_encode;
 pub mod server;
+pub mod tokens;
 pub mod transport;
 
 pub use multiplexer_protocol::{

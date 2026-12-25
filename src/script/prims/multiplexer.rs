@@ -69,6 +69,22 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     )
                 })
                 .collect();
+            let paired_devices: Vec<SteelVal> = st
+                .paired_devices
+                .iter()
+                .map(|d| {
+                    SteelVal::ListV(
+                        vec![
+                            s(&d.id),
+                            s(&d.device_name),
+                            s(&d.access),
+                            i(d.created_at as usize),
+                            i(d.last_seen.unwrap_or(0) as usize),
+                        ]
+                        .into(),
+                    )
+                })
+                .collect();
             SteelVal::ListV(
                 vec![
                     pair("active", b(st.host_active)),
@@ -83,6 +99,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     pair("fingerprint", s(&st.host_fingerprint)),
                     pair("owner-login", s(&st.host_owner_login)),
                     pair("clients", SteelVal::ListV(clients.into())),
+                    pair("paired-devices", SteelVal::ListV(paired_devices.into())),
                     pair("pairing-code", s(&st.pairing_code)),
                     pair("pairing-uri", s(&st.pairing_uri)),
                     pair("pairing-qr-path", s(&st.pairing_qr_path)),
@@ -209,6 +226,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                         pair("local-port", i(c.local_port as usize)),
                         pair("control-url", s(&c.control_url)),
                         pair("ephemeral", b(c.ephemeral)),
+                        pair("auto-start", b(c.auto_start)),
+                        pair("auto-reconnect", b(c.auto_reconnect)),
                     ]
                     .into(),
                 );
@@ -233,6 +252,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     pair("local-port", i(cfg.local_https_port as usize)),
                     pair("control-url", s(&cfg.control_url)),
                     pair("ephemeral", b(cfg.ephemeral)),
+                    pair("auto-start", b(cfg.auto_start)),
+                    pair("auto-reconnect", b(cfg.auto_reconnect)),
                 ]
                 .into(),
             )
@@ -285,6 +306,15 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         queue,
         "multiplexer-host-revoke-pairing",
         () => EditorCommand::MultiplexerHostRevokePairing
+    );
+
+    // (multiplexer-host-revoke-token id): revoke a persisted paired device token by id
+    // and disconnect any active WebSocket sessions using it.
+    register_cmd!(
+        reg,
+        queue,
+        "multiplexer-host-revoke-token",
+        (id: String) => EditorCommand::MultiplexerHostRevokeToken(id)
     );
 
     // (multiplexer-host-kick-client id): disconnect a connected remote client by id.

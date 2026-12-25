@@ -22,17 +22,20 @@ use crate::buffer::Buffer;
 use crate::multiplexer::config::{AuthPolicyKind, TransportMode, load_config};
 use crate::multiplexer::ot::{RevisionLog, apply_edits_to_buffer};
 use crate::multiplexer::protocol::{
-    BufferSummary, ClientMsg, DecorationState, ErrorCode, ServerMsg, TextMeta, ViewportHint,
+    BufferSummary, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta, GridMutation,
+    GridSheetMeta, GridViewportData, ServerMsg, TextMeta, ViewportHint, WireCellStyle,
+    WireGridCell, WireTermDelta, WireTermRow, WireTermRun, WireTermSnapshot,
 };
 use crate::multiplexer::server::{
     MultiplexerBackend, MultiplexerHub, MultiplexerServer, new_session_id,
 };
+use crate::multiplexer::tokens::PairedTokenStore;
 use crate::multiplexer::transport::local_https::LocalHttpsTransport;
 use crate::multiplexer::transport::tailnet::{TailnetConfig, TailnetTransport};
 use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport, TransportStatus};
 use crate::multiplexer::{
     AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, MAX_EDIT_BYTES,
-    PeerPermissions, is_excluded_buffer, multiplexer_state_dir, random_hex,
+    PeerPermissions, TerminalResizePolicy, is_excluded_buffer, multiplexer_state_dir, random_hex,
 };
 
 static DAEMON_STOP: AtomicBool = AtomicBool::new(false);
@@ -133,6 +136,414 @@ fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// One live PTY terminal owned by [`SessionCore`] (powered by pure-Rust `rustty`).
+pub struct HeadlessTerminal {
+    pub session: Arc<rustty::TerminalSession>,
+    pub _observation: rustty::TerminalObservation,
+    pub title: String,
+    pub exited: bool,
+    pub last_rows: Option<Vec<WireTermRow>>,
+    pub client_sizes: HashMap<ClientId, (u16, u16)>,
+}
+
+/// One sheet inside a headless spreadsheet buffer (`crates/sheets`).
+pub struct HeadlessGridSheet {
+    pub wb: sheets::Workbook,
+    pub formulas: sheets::FormulaEngine,
+    pub formats: sheets::CellFormats,
+}
+
+/// Multi-sheet headless spreadsheet model (`.csv`, `.tsv`, `.tab`, `.psv`, `.xlsx`).
+pub struct HeadlessGrid {
+    pub sheets: Vec<HeadlessGridSheet>,
+    pub active_sheet: usize,
+    pub is_xlsx: bool,
+    pub date1904: bool,
+    pub lossy_reasons: Vec<String>,
+    pub other_values: HashMap<String, sheets::SheetValues>,
+}
+
+impl HeadlessGrid {
+    fn from_csv(bytes: &[u8], ext: &str) -> Self {
+        let wb = sheets::open_csv_with_hint(bytes, Some(ext));
+        let mut formulas = sheets::FormulaEngine::new();
+        let src = sheets::WorkbookSource::new(&wb, 0);
+        formulas.rebuild(&src);
+        formulas.recalc(&src, None);
+        Self {
+            sheets: vec![HeadlessGridSheet {
+                wb,
+                formulas,
+                formats: sheets::CellFormats::default(),
+            }],
+            active_sheet: 0,
+            is_xlsx: false,
+            date1904: false,
+            lossy_reasons: Vec::new(),
+            other_values: HashMap::new(),
+        }
+    }
+
+    fn from_xlsx(bytes: &[u8]) -> Result<Self, String> {
+        let book = sheets::read_xlsx(bytes).map_err(|e| format!("read xlsx: {e}"))?;
+        let mut sheet_list = Vec::with_capacity(book.sheets.len());
+        let mut other_values: HashMap<String, sheets::SheetValues> = HashMap::new();
+
+        for xs in &book.sheets {
+            let mut cells: Vec<(usize, usize, String)> = Vec::with_capacity(xs.cells.len());
+            let mut formats = sheets::CellFormats::default();
+            let mut cached_triples: Vec<(usize, usize, sheets::Value)> = Vec::new();
+
+            for c in &xs.cells {
+                let stored = match &c.formula {
+                    Some(sheets::XFormula::Normal(f))
+                    | Some(sheets::XFormula::Array { text: f, .. })
+                    | Some(sheets::XFormula::Dynamic { text: f, .. }) => {
+                        sheets::formula::engine::store_formula(&format!("={f}"))
+                    }
+                    Some(sheets::XFormula::SharedMaster { text, .. }) => {
+                        sheets::formula::engine::store_formula(&format!("={text}"))
+                    }
+                    _ => match &c.value {
+                        sheets::XValue::Number(n) => n.to_string(),
+                        sheets::XValue::Text(s) => s.clone(),
+                        sheets::XValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+                        sheets::XValue::Error(e) => e.clone(),
+                        sheets::XValue::Empty => String::new(),
+                    },
+                };
+                if !stored.is_empty() {
+                    cells.push((c.row, c.col, stored));
+                }
+                match &c.value {
+                    sheets::XValue::Number(n) => {
+                        cached_triples.push((c.row, c.col, sheets::Value::Number(*n)));
+                    }
+                    sheets::XValue::Text(s) => {
+                        cached_triples.push((c.row, c.col, sheets::Value::Text(s.clone().into())));
+                    }
+                    sheets::XValue::Bool(b) => {
+                        cached_triples.push((c.row, c.col, sheets::Value::Bool(*b)));
+                    }
+                    _ => {}
+                }
+                if let Some(style) = book.styles.get(c.style) {
+                    let fmt = sheets::grid::cellfmt::CellFmt {
+                        bold: style.bold,
+                        wrap: style.wrap,
+                        text: style.color.and_then(sheets::grid::cellfmt::argb_index),
+                        fill: style.fill.and_then(sheets::grid::cellfmt::argb_index),
+                        num: style
+                            .num_fmt
+                            .as_deref()
+                            .and_then(sheets::grid::cellfmt::NumCode::intern),
+                    };
+                    if fmt != sheets::grid::cellfmt::CellFmt::default() {
+                        formats.set(c.row, c.col, fmt);
+                    }
+                }
+            }
+            let wb = sheets::Workbook::from_cells(&xs.name, cells);
+            other_values.insert(
+                xs.name.to_ascii_lowercase(),
+                sheets::SheetValues::from_cells(cached_triples),
+            );
+            sheet_list.push(HeadlessGridSheet {
+                wb,
+                formulas: sheets::FormulaEngine::new(),
+                formats,
+            });
+        }
+        if sheet_list.is_empty() {
+            sheet_list.push(HeadlessGridSheet {
+                wb: sheets::Workbook::from_cells("Sheet1", Vec::new()),
+                formulas: sheets::FormulaEngine::new(),
+                formats: sheets::CellFormats::default(),
+            });
+        }
+        let mut grid = Self {
+            sheets: sheet_list,
+            active_sheet: 0,
+            is_xlsx: true,
+            date1904: book.date1904,
+            lossy_reasons: book.not_preserved,
+            other_values,
+        };
+        grid.rebuild_all_formulas();
+        Ok(grid)
+    }
+
+    fn rebuild_all_formulas(&mut self) {
+        let others = self.other_values.clone();
+        for s in &mut self.sheets {
+            let src = sheets::WorkbookSource::with_other_sheets(&s.wb, 0, &others);
+            s.formulas.rebuild(&src);
+            s.formulas.recalc(&src, None);
+        }
+    }
+
+    fn recalc_sheet(&mut self, idx: usize, changed: &[(usize, usize)], structural: bool) {
+        let Some(s) = self.sheets.get_mut(idx) else {
+            return;
+        };
+        let src = sheets::WorkbookSource::with_other_sheets(&s.wb, 0, &self.other_values);
+        if structural {
+            s.formulas.rebuild(&src);
+        } else if !changed.is_empty() {
+            s.formulas.cells_changed(&src, changed);
+        }
+        s.formulas.recalc(&src, None);
+    }
+
+    fn meta(&self, modified: bool, read_only: bool) -> GridMeta {
+        let sheets = self
+            .sheets
+            .iter()
+            .map(|s| GridSheetMeta {
+                name: s.wb.sheet(0).name.clone(),
+                rows: s.wb.used_rows(0),
+                cols: s.wb.used_cols(0),
+                frozen_rows: 0,
+                frozen_cols: 0,
+                col_widths: HashMap::new(),
+            })
+            .collect();
+        GridMeta {
+            active_sheet: self.active_sheet,
+            sheets,
+            modified,
+            read_only,
+        }
+    }
+
+    fn wire_cell(&self, sheet: usize, row: usize, col: usize) -> WireGridCell {
+        let s = &self.sheets[sheet];
+        let raw_stored = s.wb.cell(0, row, col);
+        let raw_shown = sheets::formula::engine::display_text(raw_stored);
+        let display = if let Some(shown) = s.formulas.shown(row, col) {
+            shown.to_string()
+        } else if let Some(val) = s.formulas.result(row, col) {
+            val.to_string()
+        } else {
+            raw_shown.to_string()
+        };
+        let raw = (display != raw_shown).then(|| raw_shown.to_string());
+        let f = s.formats.get(row, col);
+        let style = (f != sheets::grid::cellfmt::CellFmt::default()).then(|| WireCellStyle {
+            bold: f.bold,
+            fg: f.text.and_then(|i| {
+                sheets::grid::cellfmt::ARGB
+                    .get(i as usize)
+                    .map(|&c| c & 0x00FF_FFFF)
+            }),
+            bg: f.fill.and_then(|i| {
+                sheets::grid::cellfmt::ARGB
+                    .get(i as usize)
+                    .map(|&c| c & 0x00FF_FFFF)
+            }),
+            num_fmt: f.num.map(|n| n.code().to_string()),
+            wrap: f.wrap,
+        });
+        WireGridCell {
+            row,
+            col,
+            display,
+            raw,
+            style,
+        }
+    }
+
+    fn viewport_data(
+        &self,
+        sheet: usize,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    ) -> GridViewportData {
+        let sheet = sheet.min(self.sheets.len().saturating_sub(1));
+        let s = &self.sheets[sheet];
+        let used_r = s.wb.used_rows(0);
+        let used_c = s.wb.used_cols(0);
+        let r_end = row_end.min(row_start.saturating_add(500)).min(used_r);
+        let c_end = col_end.min(col_start.saturating_add(128)).min(used_c);
+        let mut cells = Vec::new();
+        for r in row_start..r_end {
+            for c in col_start..c_end {
+                let cell = self.wire_cell(sheet, r, c);
+                if !cell.display.is_empty() || cell.raw.is_some() || cell.style.is_some() {
+                    cells.push(cell);
+                }
+            }
+        }
+        GridViewportData {
+            sheet,
+            row_start,
+            row_end: r_end,
+            col_start,
+            col_end: c_end,
+            cells,
+        }
+    }
+
+    fn to_save_bytes(&self) -> Result<Vec<u8>, String> {
+        if !self.is_xlsx {
+            let s = &self.sheets[0];
+            if let Some(bad) = sheets::grid::write::unencodable(&s.wb, s.wb.dialect()) {
+                return Err(format!("CSV cell contains unencodable character: {bad}"));
+            }
+            return Ok(sheets::grid::write::to_bytes(&s.wb));
+        }
+        if !self.lossy_reasons.is_empty() {
+            return Err(format!(
+                "refusing to overwrite xlsx with unsupported features: {}",
+                self.lossy_reasons.join(", ")
+            ));
+        }
+        struct OwnedCell {
+            row: usize,
+            col: usize,
+            value: sheets::XValue,
+            formula: Option<String>,
+            style: Option<sheets::XStyle>,
+        }
+        let mut owned_sheets: Vec<(String, Vec<OwnedCell>)> = Vec::with_capacity(self.sheets.len());
+        for s in &self.sheets {
+            let name = s.wb.sheet(0).name.clone();
+            let used_r = s.wb.used_rows(0);
+            let used_c = s.wb.used_cols(0);
+            let mut wcells = Vec::new();
+            for r in 0..used_r {
+                for c in 0..used_c {
+                    let stored = s.wb.cell(0, r, c);
+                    let f = s.formats.get(r, c);
+                    if stored.is_empty() && f == sheets::grid::cellfmt::CellFmt::default() {
+                        continue;
+                    }
+                    let (formula, value) = if sheets::formula::engine::is_formula(stored) {
+                        let shown = sheets::formula::engine::display_text(stored);
+                        let ftext = shown.strip_prefix('=').unwrap_or(shown).to_string();
+                        let val = match s.formulas.result(r, c) {
+                            Some(sheets::Value::Number(n)) => sheets::XValue::Number(*n),
+                            Some(sheets::Value::Bool(b)) => sheets::XValue::Bool(*b),
+                            Some(sheets::Value::Text(t)) => sheets::XValue::Text(t.to_string()),
+                            Some(sheets::Value::Error(e)) => sheets::XValue::Error(e.to_string()),
+                            _ => sheets::XValue::Empty,
+                        };
+                        (Some(ftext), val)
+                    } else if let Ok(n) = stored.parse::<f64>() {
+                        (None, sheets::XValue::Number(n))
+                    } else if stored.eq_ignore_ascii_case("true") {
+                        (None, sheets::XValue::Bool(true))
+                    } else if stored.eq_ignore_ascii_case("false") {
+                        (None, sheets::XValue::Bool(false))
+                    } else {
+                        (None, sheets::XValue::Text(stored.to_string()))
+                    };
+                    let style =
+                        (f != sheets::grid::cellfmt::CellFmt::default()).then(|| sheets::XStyle {
+                            bold: f.bold,
+                            wrap: f.wrap,
+                            color: f
+                                .text
+                                .and_then(|i| sheets::grid::cellfmt::ARGB.get(i as usize).copied()),
+                            fill: f
+                                .fill
+                                .and_then(|i| sheets::grid::cellfmt::ARGB.get(i as usize).copied()),
+                            num_fmt: f.num.map(|n| n.code().to_string()),
+                        });
+                    wcells.push(OwnedCell {
+                        row: r,
+                        col: c,
+                        value,
+                        formula,
+                        style,
+                    });
+                }
+            }
+            owned_sheets.push((name, wcells));
+        }
+        let empty_rows: &[sheets::XRow] = &[];
+        let borrowed: Vec<(&str, Vec<sheets::WriteCell<'_>>, &[sheets::XRow])> = owned_sheets
+            .iter()
+            .map(|(name, cells)| {
+                let wc = cells
+                    .iter()
+                    .map(|c| sheets::WriteCell {
+                        row: c.row,
+                        col: c.col,
+                        value: &c.value,
+                        formula: c.formula.as_deref(),
+                        style: c.style.as_ref(),
+                        array: None,
+                    })
+                    .collect();
+                (name.as_str(), wc, empty_rows)
+            })
+            .collect();
+        Ok(sheets::write_xlsx_book_rows(borrowed, self.date1904))
+    }
+}
+
+fn is_grid_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "csv" => Some("csv"),
+        "tsv" => Some("tsv"),
+        "tab" => Some("tab"),
+        "psv" => Some("psv"),
+        "xlsx" => Some("xlsx"),
+        _ => None,
+    }
+}
+
+fn snapshot_headless_terminal(term: &HeadlessTerminal) -> WireTermSnapshot {
+    let snap = term.session.snapshot();
+    let default_bg = snap.palette.default_background;
+    let mut lines = Vec::with_capacity(snap.rows);
+    for r in 0..snap.rows {
+        let runs_raw = snap.styled_runs_for_row(r, None, None);
+        let mut runs: Vec<WireTermRun> = Vec::with_capacity(runs_raw.len());
+        for run in runs_raw {
+            let fg = ((run.foreground.r as u32) << 16)
+                | ((run.foreground.g as u32) << 8)
+                | (run.foreground.b as u32);
+            let bg_hex = ((run.background.r as u32) << 16)
+                | ((run.background.g as u32) << 8)
+                | (run.background.b as u32);
+            let bg = (run.background != default_bg).then_some(bg_hex);
+            let flags = u8::from(run.flags.contains(rustty::StyleFlags::BOLD))
+                | (u8::from(run.flags.contains(rustty::StyleFlags::ITALIC)) << 1)
+                | (u8::from(run.underline_style != rustty::UnderlineStyle::None) << 2);
+            if let Some(last) = runs.last_mut()
+                && last.fg == Some(fg)
+                && last.bg == bg
+                && last.flags == flags
+            {
+                last.text.push_str(&run.text);
+            } else {
+                runs.push(WireTermRun {
+                    text: run.text,
+                    fg: Some(fg),
+                    bg,
+                    flags,
+                });
+            }
+        }
+        lines.push(WireTermRow { row: r, runs });
+    }
+    WireTermSnapshot {
+        cols: snap.cols as u16,
+        rows: snap.rows as u16,
+        cursor_col: snap.cursor.col as u16,
+        cursor_row: snap.cursor.row as u16,
+        cursor_visible: snap.cursor.visible,
+        title: term.title.clone(),
+        exited: term.exited,
+        lines,
+    }
+}
+
 /// One headless buffer managed by [`SessionCore`].
 pub struct HeadlessDoc {
     pub id: BufferId,
@@ -141,6 +552,8 @@ pub struct HeadlessDoc {
     pub kind: BufferKind,
     pub buffer: Buffer,
     pub hex_bytes: Option<Vec<u8>>,
+    pub grid: Option<Box<HeadlessGrid>>,
+    pub terminal: Option<HeadlessTerminal>,
     pub major_mode: String,
     pub modified: bool,
     pub read_only: bool,
@@ -153,6 +566,7 @@ pub struct SessionCore {
     pub host_name: String,
     pub cwd: String,
     pub exclude_patterns: Vec<String>,
+    pub resize_policy: TerminalResizePolicy,
     pub docs: HashMap<BufferId, HeadlessDoc>,
     next_id: BufferId,
 }
@@ -167,6 +581,7 @@ impl SessionCore {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
+            resize_policy: TerminalResizePolicy::Active,
             docs: HashMap::new(),
             next_id: 1,
         };
@@ -192,6 +607,8 @@ impl SessionCore {
                 kind: BufferKind::Text,
                 buffer: Buffer::new(&contents),
                 hex_bytes: None,
+                grid: None,
+                terminal: None,
                 major_mode: major_mode.to_string(),
                 modified: false,
                 read_only: false,
@@ -199,6 +616,128 @@ impl SessionCore {
             },
         );
         id
+    }
+
+    /// Spawn a live `rustty` terminal buffer inside a shared headless [`SessionCore`],
+    /// broadcasting dirty-row deltas (`TermOutput`) to subscribed multiplexer clients.
+    pub fn spawn_terminal(
+        core_arc: &Arc<Mutex<SessionCore>>,
+        hub: &Arc<MultiplexerHub>,
+        name: String,
+        command: Option<rustty::ShellCommand>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<BufferId, String> {
+        let (buf_id, cwd) = {
+            let mut core = core_arc.lock().unwrap();
+            let id = core.next_id;
+            core.next_id += 1;
+            (id, core.cwd.clone())
+        };
+        let cfg = rustty::TerminalConfiguration {
+            cols: cols.max(1),
+            rows: rows.max(1),
+            max_scrollback: 10_000,
+            term: "xterm-256color".into(),
+            term_program: "Macros".into(),
+            term_program_version: env!("CARGO_PKG_VERSION").into(),
+            ..Default::default()
+        };
+        let session = Arc::new(rustty::TerminalSession::new(cfg));
+        let core_weak = Arc::downgrade(core_arc);
+        let hub_bg = hub.clone();
+        let obs = session.add_observer(move |ev| {
+            let Some(core_strong) = core_weak.upgrade() else {
+                return;
+            };
+            let broadcast = {
+                let mut core = core_strong.lock().unwrap();
+                let Some(doc) = core.docs.get_mut(&buf_id) else {
+                    return;
+                };
+                let Some(term) = doc.terminal.as_mut() else {
+                    return;
+                };
+                match ev {
+                    rustty::TerminalEvent::TitleChanged(t) => {
+                        term.title = t;
+                    }
+                    rustty::TerminalEvent::ProcessExited { .. } => {
+                        term.exited = true;
+                    }
+                    rustty::TerminalEvent::DidUpdate { .. } => {}
+                    _ => return,
+                }
+                let snap = snapshot_headless_terminal(term);
+                let dirty_rows: Vec<WireTermRow> = match &term.last_rows {
+                    Some(prev) if prev.len() == snap.lines.len() => snap
+                        .lines
+                        .iter()
+                        .zip(prev.iter())
+                        .filter(|(a, b)| a != b)
+                        .map(|(a, _)| a.clone())
+                        .collect(),
+                    _ => snap.lines.clone(),
+                };
+                term.last_rows = Some(snap.lines);
+                let rev = doc.rev_log.push(0, vec![], vec![]);
+                ServerMsg::TermOutput {
+                    buf_id,
+                    rev,
+                    title: Some(term.title.clone()),
+                    exited: term.exited,
+                    delta: WireTermDelta {
+                        cols: snap.cols,
+                        rows: snap.rows,
+                        cursor_col: snap.cursor_col,
+                        cursor_row: snap.cursor_row,
+                        cursor_visible: snap.cursor_visible,
+                        dirty_rows,
+                    },
+                }
+            };
+            hub_bg.broadcast_to_subscribers(buf_id, broadcast);
+        });
+
+        let cmd = command.unwrap_or_else(|| {
+            let mut env = HashMap::new();
+            env.insert("TERM".into(), "xterm-256color".into());
+            env.insert("COLORTERM".into(), "truecolor".into());
+            rustty::ShellCommand::default_shell(true, Some(PathBuf::from(&cwd)), env, true)
+        });
+        session
+            .start(&cmd, 8, 16)
+            .map_err(|e| format!("spawn terminal: {e}"))?;
+
+        let summary = {
+            let mut core = core_arc.lock().unwrap();
+            let doc = HeadlessDoc {
+                id: buf_id,
+                name,
+                path: None,
+                kind: BufferKind::Terminal,
+                buffer: Buffer::new(""),
+                hex_bytes: None,
+                grid: None,
+                terminal: Some(HeadlessTerminal {
+                    session,
+                    _observation: obs,
+                    title: String::new(),
+                    exited: false,
+                    last_rows: None,
+                    client_sizes: HashMap::new(),
+                }),
+                major_mode: "term-mode".into(),
+                modified: false,
+                read_only: false,
+                rev_log: RevisionLog::new(0),
+            };
+            let summary = SessionCore::summary_of(&doc);
+            core.docs.insert(buf_id, doc);
+            summary
+        };
+        hub.broadcast_all(ServerMsg::BufferAdded { summary });
+        Ok(buf_id)
     }
 
     pub fn open_file(&mut self, path: &Path) -> Result<BufferId, String> {
@@ -218,6 +757,37 @@ impl SessionCore {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| abs.to_string_lossy().to_string());
+        // Check spreadsheet extensions BEFORE the binary NUL check (`.xlsx` is a ZIP archive).
+        if let Some(ext) = is_grid_extension(&abs) {
+            let parsed = if ext == "xlsx" {
+                HeadlessGrid::from_xlsx(&bytes).ok()
+            } else {
+                Some(HeadlessGrid::from_csv(&bytes, ext))
+            };
+            if let Some(grid) = parsed {
+                let read_only = !grid.lossy_reasons.is_empty();
+                let id = self.next_id;
+                self.next_id += 1;
+                self.docs.insert(
+                    id,
+                    HeadlessDoc {
+                        id,
+                        name,
+                        path: Some(abs),
+                        kind: BufferKind::Grid,
+                        buffer: Buffer::new(""),
+                        hex_bytes: None,
+                        grid: Some(Box::new(grid)),
+                        terminal: None,
+                        major_mode: "grid-mode".into(),
+                        modified: false,
+                        read_only,
+                        rev_log: RevisionLog::new(0),
+                    },
+                );
+                return id;
+            }
+        }
         let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
         if is_binary {
             let id = self.next_id;
@@ -231,6 +801,8 @@ impl SessionCore {
                     kind: BufferKind::Hex,
                     buffer: Buffer::new(""),
                     hex_bytes: Some(bytes),
+                    grid: None,
+                    terminal: None,
                     major_mode: "hex-mode".into(),
                     modified: false,
                     read_only: false,
@@ -251,10 +823,17 @@ impl SessionCore {
     }
 
     fn summary_of(doc: &HeadlessDoc) -> BufferSummary {
-        let size_hint = doc
-            .hex_bytes
-            .as_ref()
-            .map_or_else(|| doc.buffer.len(), Vec::len);
+        let size_hint = if let Some(bytes) = &doc.hex_bytes {
+            bytes.len()
+        } else if let Some(grid) = &doc.grid {
+            grid.sheets
+                .get(grid.active_sheet)
+                .map_or(0, |s| s.wb.used_rows(0))
+        } else if let Some(term) = &doc.terminal {
+            term.session.total_lines()
+        } else {
+            doc.buffer.len()
+        };
         BufferSummary {
             buf_id: doc.id,
             name: doc.name.clone(),
@@ -306,7 +885,13 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
     }
 
     fn capabilities(&self) -> Vec<String> {
-        vec!["text".into(), "hex".into(), "deflate".into()]
+        vec![
+            "text".into(),
+            "terminal".into(),
+            "grid".into(),
+            "hex".into(),
+            "deflate".into(),
+        ]
     }
 
     fn list_buffers(&self) -> Vec<BufferSummary> {
@@ -368,6 +953,37 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     byte_len: bytes.len(),
                     page_offset: offset,
                     bytes_b64: B64.encode(&bytes[offset..end]),
+                }])
+            }
+            BufferKind::Terminal => {
+                let Some(term) = doc.terminal.as_ref() else {
+                    return Err((ErrorCode::Internal, "missing terminal backend".into()));
+                };
+                Ok(vec![ServerMsg::TermSnapshot {
+                    buf_id,
+                    rev: doc.rev_log.current_rev(),
+                    snapshot: snapshot_headless_terminal(term),
+                }])
+            }
+            BufferKind::Grid => {
+                let Some(grid) = doc.grid.as_deref() else {
+                    return Err((ErrorCode::Internal, "missing grid backend".into()));
+                };
+                let (sheet, r0, r1, c0, c1) = match viewport {
+                    Some(ViewportHint::Grid {
+                        sheet,
+                        row_start,
+                        row_end,
+                        col_start,
+                        col_end,
+                    }) => (sheet, row_start, row_end, col_start, col_end),
+                    _ => (grid.active_sheet, 0, 200, 0, 40),
+                };
+                Ok(vec![ServerMsg::GridSnapshot {
+                    buf_id,
+                    rev: doc.rev_log.current_rev(),
+                    meta: grid.meta(doc.modified, doc.read_only),
+                    window: grid.viewport_data(sheet, r0, r1, c0, c1),
                 }])
             }
             _ => Ok(vec![ServerMsg::TextSnapshot {
@@ -451,10 +1067,10 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }];
                 }
                 let doc = core.docs.get_mut(&buf_id).unwrap();
-                if doc.kind != BufferKind::Text {
+                if doc.kind != BufferKind::Hex {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::InvalidRequest,
-                        message: "buffer is not a text buffer".into(),
+                        message: "buffer is not a hex buffer".into(),
                         client_op_id: Some(client_op_id),
                     }];
                 }
@@ -566,11 +1182,11 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         byte_offset,
                         byte_len,
                     },
-                ) = (doc.kind, viewport)
+                ) = (doc.kind, &viewport)
                 {
                     let bytes = doc.hex_bytes.as_deref().unwrap_or(&[]);
-                    let start = byte_offset.min(bytes.len());
-                    let end = (start + byte_len.min(256 * 1024)).min(bytes.len());
+                    let start = (*byte_offset).min(bytes.len());
+                    let end = (start + (*byte_len).min(256 * 1024)).min(bytes.len());
                     return vec![ServerMsg::HexSnapshot {
                         buf_id,
                         rev: doc.rev_log.current_rev(),
@@ -579,7 +1195,278 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         bytes_b64: B64.encode(&bytes[start..end]),
                     }];
                 }
+                if let (
+                    BufferKind::Grid,
+                    ViewportHint::Grid {
+                        sheet,
+                        row_start,
+                        row_end,
+                        col_start,
+                        col_end,
+                    },
+                ) = (doc.kind, viewport)
+                    && let Some(grid) = doc.grid.as_deref()
+                {
+                    return vec![ServerMsg::GridSnapshot {
+                        buf_id,
+                        rev: doc.rev_log.current_rev(),
+                        meta: grid.meta(doc.modified, doc.read_only),
+                        window: grid.viewport_data(sheet, row_start, row_end, col_start, col_end),
+                    }];
+                }
                 vec![]
+            }
+            ClientMsg::TermResize { buf_id, cols, rows } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let mut core = self.core.lock().unwrap();
+                let policy = core.resize_policy;
+                let Some(doc) = core.docs.get_mut(&buf_id) else {
+                    return vec![];
+                };
+                if let Some(term) = doc.terminal.as_mut() {
+                    let c = cols.clamp(2, 500);
+                    let r = rows.clamp(1, 200);
+                    term.client_sizes.insert(client_id, (c, r));
+                    let (target_c, target_r) = match policy {
+                        TerminalResizePolicy::Active => (c as usize, r as usize),
+                        TerminalResizePolicy::Smallest => {
+                            let min_c = term
+                                .client_sizes
+                                .values()
+                                .map(|&(cc, _)| cc)
+                                .min()
+                                .unwrap_or(c);
+                            let min_r = term
+                                .client_sizes
+                                .values()
+                                .map(|&(_, rr)| rr)
+                                .min()
+                                .unwrap_or(r);
+                            (min_c as usize, min_r as usize)
+                        }
+                        TerminalResizePolicy::Host => return vec![],
+                    };
+                    term.session
+                        .resize(target_c, target_r, target_c * 8, target_r * 16);
+                }
+                vec![]
+            }
+            ClientMsg::GridOp {
+                buf_id,
+                base_rev: _,
+                client_op_id,
+                op,
+            } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: Some(client_op_id),
+                    }];
+                }
+                let mut core = self.core.lock().unwrap();
+                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                if !allowed {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: Some(client_op_id),
+                    }];
+                }
+                let doc = core.docs.get_mut(&buf_id).unwrap();
+                if doc.read_only {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::ReadOnlyOrNarrowed,
+                        message: "buffer is read-only".into(),
+                        client_op_id: Some(client_op_id),
+                    }];
+                }
+                let Some(grid) = doc.grid.as_deref_mut() else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "buffer is not a grid buffer".into(),
+                        client_op_id: Some(client_op_id),
+                    }];
+                };
+                let sheet_count = grid.sheets.len();
+                let mut changed_coords: Vec<(usize, usize)> = Vec::new();
+                let mut invalidate_viewport = false;
+                let mut meta_changed = false;
+                let sheet_idx: usize;
+
+                match op {
+                    GridMutation::SetCell {
+                        sheet,
+                        row,
+                        col,
+                        input,
+                    } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        let stored = if input.starts_with('=') && input.len() > 1 {
+                            sheets::formula::engine::store_formula(&input)
+                        } else {
+                            input
+                        };
+                        grid.sheets[sheet].wb.set_cell(0, row, col, &stored);
+                        changed_coords.push((row, col));
+                    }
+                    GridMutation::ClearRange {
+                        sheet,
+                        row_start,
+                        col_start,
+                        row_end,
+                        col_end,
+                    } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        let mut batch = Vec::new();
+                        for r in row_start..row_end.min(row_start + 10_000) {
+                            for c in col_start..col_end.min(col_start + 256) {
+                                batch.push((r, c, String::new()));
+                                changed_coords.push((r, c));
+                            }
+                        }
+                        grid.sheets[sheet].wb.set_cells(0, &batch);
+                    }
+                    GridMutation::InsertRows { sheet, at, count } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        grid.sheets[sheet].wb.insert_rows(0, at, count.min(1000));
+                        invalidate_viewport = true;
+                        meta_changed = true;
+                    }
+                    GridMutation::DeleteRows { sheet, at, count } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        grid.sheets[sheet].wb.delete_rows(0, at, count.min(1000));
+                        invalidate_viewport = true;
+                        meta_changed = true;
+                    }
+                    GridMutation::InsertCols { sheet, at, count } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        grid.sheets[sheet].wb.insert_cols(0, at, count.min(256));
+                        invalidate_viewport = true;
+                        meta_changed = true;
+                    }
+                    GridMutation::DeleteCols { sheet, at, count } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        grid.sheets[sheet].wb.delete_cols(0, at, count.min(256));
+                        invalidate_viewport = true;
+                        meta_changed = true;
+                    }
+                    GridMutation::SortCol {
+                        sheet,
+                        col,
+                        ascending,
+                    } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        let header = grid.sheets[sheet].wb.header(0);
+                        grid.sheets[sheet]
+                            .wb
+                            .sort_by_column(0, col, ascending, header);
+                        invalidate_viewport = true;
+                    }
+                    GridMutation::SetCellStyle {
+                        sheet,
+                        row,
+                        col,
+                        style,
+                    } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        let mut fmt = grid.sheets[sheet].formats.get(row, col);
+                        fmt.bold = style.bold;
+                        fmt.wrap = style.wrap;
+                        fmt.num = style
+                            .num_fmt
+                            .as_deref()
+                            .and_then(sheets::grid::cellfmt::NumCode::intern);
+                        grid.sheets[sheet].formats.set(row, col, fmt);
+                        changed_coords.push((row, col));
+                    }
+                    GridMutation::RenameSheet { sheet, name } if sheet < sheet_count => {
+                        sheet_idx = sheet;
+                        grid.sheets[sheet].wb.rename_sheet(0, &name);
+                        meta_changed = true;
+                    }
+                    GridMutation::AddSheet { name } => {
+                        grid.sheets.push(HeadlessGridSheet {
+                            wb: sheets::Workbook::from_cells(&name, Vec::new()),
+                            formulas: sheets::FormulaEngine::new(),
+                            formats: sheets::CellFormats::default(),
+                        });
+                        sheet_idx = grid.sheets.len() - 1;
+                        meta_changed = true;
+                        invalidate_viewport = true;
+                    }
+                    GridMutation::DeleteSheet { sheet }
+                        if sheet < sheet_count && sheet_count > 1 =>
+                    {
+                        grid.sheets.remove(sheet);
+                        if grid.active_sheet >= grid.sheets.len() {
+                            grid.active_sheet = grid.sheets.len() - 1;
+                        }
+                        sheet_idx = grid.active_sheet;
+                        meta_changed = true;
+                        invalidate_viewport = true;
+                    }
+                    _ => {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: "sheet index out of range or unsupported grid op".into(),
+                            client_op_id: Some(client_op_id),
+                        }];
+                    }
+                }
+
+                grid.recalc_sheet(sheet_idx, &changed_coords, invalidate_viewport);
+                let mut report_coords = changed_coords;
+                if !invalidate_viewport {
+                    for pos in grid.sheets[sheet_idx].formulas.positions() {
+                        if !report_coords.contains(&pos) {
+                            report_coords.push(pos);
+                        }
+                    }
+                }
+                let updated_cells: Vec<WireGridCell> = if invalidate_viewport {
+                    Vec::new()
+                } else {
+                    report_coords
+                        .into_iter()
+                        .map(|(r, c)| grid.wire_cell(sheet_idx, r, c))
+                        .collect()
+                };
+                doc.modified = true;
+                let meta = meta_changed.then(|| grid.meta(doc.modified, doc.read_only));
+                let rev = doc.rev_log.push(client_id, vec![], vec![]);
+                drop(core);
+
+                let delta = GridAppliedDelta {
+                    sheet: sheet_idx,
+                    cells: updated_cells,
+                    meta,
+                    invalidate_viewport,
+                };
+                self.hub.broadcast_to_subscribers_except(
+                    buf_id,
+                    Some(client_id),
+                    ServerMsg::GridDelta {
+                        buf_id,
+                        rev,
+                        origin_client: client_id,
+                        ack_client_op: None,
+                        delta: delta.clone(),
+                    },
+                );
+                vec![ServerMsg::GridDelta {
+                    buf_id,
+                    rev,
+                    origin_client: client_id,
+                    ack_client_op: Some(client_op_id),
+                    delta,
+                }]
             }
             ClientMsg::HexEdit {
                 buf_id,
@@ -614,10 +1501,10 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }];
                 }
                 let doc = core.docs.get_mut(&buf_id).unwrap();
-                if doc.kind != BufferKind::Text {
+                if doc.kind != BufferKind::Hex {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::InvalidRequest,
-                        message: "buffer is not a text buffer".into(),
+                        message: "buffer is not a hex buffer".into(),
                         client_op_id: Some(client_op_id),
                     }];
                 }
@@ -742,10 +1629,22 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                             client_op_id: None,
                         }];
                     };
-                    let data = doc
-                        .hex_bytes
-                        .clone()
-                        .unwrap_or_else(|| doc.buffer.full_text().into_bytes());
+                    let data = if let Some(grid) = doc.grid.as_deref() {
+                        match grid.to_save_bytes() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return vec![ServerMsg::Error {
+                                    code: ErrorCode::InvalidRequest,
+                                    message: e,
+                                    client_op_id: None,
+                                }];
+                            }
+                        }
+                    } else if let Some(hex) = &doc.hex_bytes {
+                        hex.clone()
+                    } else {
+                        doc.buffer.full_text().into_bytes()
+                    };
                     (path, data, doc.rev_log.current_rev())
                 };
                 if let Err(e) = write_file_atomic(&path, &data) {
@@ -799,9 +1698,54 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
         }
     }
 
-    fn handle_term_input(&self, _c: ClientId, _p: &PeerPermissions, _b: BufferId, _bytes: &[u8]) {}
+    fn handle_term_input(
+        &self,
+        _c: ClientId,
+        perms: &PeerPermissions,
+        buf_id: BufferId,
+        bytes: &[u8],
+    ) {
+        if !perms.can_edit || bytes.is_empty() {
+            return;
+        }
+        let session = {
+            let core = self.core.lock().unwrap();
+            core.docs
+                .get(&buf_id)
+                .filter(|d| core.is_allowed(d))
+                .and_then(|d| d.terminal.as_ref())
+                .map(|t| t.session.clone())
+        };
+        if let Some(session) = session {
+            session.send_bytes(bytes.to_vec());
+        }
+    }
 
-    fn on_client_disconnected(&self, _client_id: ClientId) {}
+    fn on_client_disconnected(&self, client_id: ClientId) {
+        let mut core = self.core.lock().unwrap();
+        let policy = core.resize_policy;
+        for doc in core.docs.values_mut() {
+            if let Some(term) = doc.terminal.as_mut()
+                && term.client_sizes.remove(&client_id).is_some()
+                && policy == TerminalResizePolicy::Smallest
+                && !term.client_sizes.is_empty()
+            {
+                let min_c = term
+                    .client_sizes
+                    .values()
+                    .map(|&(c, _)| c as usize)
+                    .min()
+                    .unwrap_or(80);
+                let min_r = term
+                    .client_sizes
+                    .values()
+                    .map(|&(_, r)| r as usize)
+                    .min()
+                    .unwrap_or(24);
+                term.session.resize(min_c, min_r, min_c * 8, min_r * 16);
+            }
+        }
+    }
 
     fn log(&self, line: String) {
         eprintln!("[macros-multiplexer] {line}");
@@ -823,6 +1767,8 @@ pub fn run_serve(args: &[String]) -> i32 {
         .filter(|s| !s.trim().is_empty());
     let mut token: Option<String> = None;
     let mut ephemeral = cfg.ephemeral;
+    let mut spawn_shell = false;
+    let mut resize_policy = cfg.resize_policy;
     let mut files: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -831,6 +1777,18 @@ pub fn run_serve(args: &[String]) -> i32 {
             "--tailscale" => transport_mode = TransportMode::Tailnet,
             "--local-https" => transport_mode = TransportMode::LocalHttps,
             "--ephemeral" | "--multiplexer-ephemeral" => ephemeral = true,
+            "--shell" | "--term" => spawn_shell = true,
+            "--resize-policy" => match args.get(i + 1) {
+                Some(v) => {
+                    resize_policy = TerminalResizePolicy::parse(v);
+                    i += 2;
+                    continue;
+                }
+                None => {
+                    eprintln!("macros --serve: missing value for --resize-policy");
+                    return 2;
+                }
+            },
             "--name" | "--multiplexer-name" => match args.get(i + 1) {
                 Some(v) => {
                     hostname = v.clone();
@@ -890,7 +1848,7 @@ pub fn run_serve(args: &[String]) -> i32 {
                 println!(
                     "Usage: macros --serve [--tailscale | --local-https] [--name <hostname>] \
                      [--port <port>] [--bind <ip>] [--auth-key <tskey>] [--token <token>] \
-                     [--ephemeral] [FILE...]"
+                     [--shell] [--resize-policy <active|smallest|host>] [--ephemeral] [FILE...]"
                 );
                 return 0;
             }
@@ -904,6 +1862,7 @@ pub fn run_serve(args: &[String]) -> i32 {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".into());
     let mut core = SessionCore::new(hostname.clone(), cwd);
+    core.resize_policy = resize_policy;
     if !cfg.exclude_patterns.is_empty() {
         core.exclude_patterns = cfg.exclude_patterns.clone();
     }
@@ -913,7 +1872,16 @@ pub fn run_serve(args: &[String]) -> i32 {
         }
     }
 
+    let core_arc = Arc::new(Mutex::new(core));
+    let hub = Arc::new(MultiplexerHub::new());
+    if spawn_shell
+        && let Err(e) =
+            SessionCore::spawn_terminal(&core_arc, &hub, "*terminal*".into(), None, 80, 24)
+    {
+        eprintln!("macros --serve: warning: failed to spawn shell terminal: {e}");
+    }
     let shared_names: Vec<String> = {
+        let core = core_arc.lock().unwrap();
         let mut names: Vec<String> = core
             .docs
             .values()
@@ -923,25 +1891,28 @@ pub fn run_serve(args: &[String]) -> i32 {
         names.sort();
         names
     };
-    let hub = Arc::new(MultiplexerHub::new());
     let backend: Arc<dyn MultiplexerBackend> = Arc::new(HeadlessMultiplexerBackend {
-        core: Arc::new(Mutex::new(core)),
+        core: core_arc,
         hub: hub.clone(),
     });
+
+    let persist_dir = (!ephemeral).then(|| state_dir.clone());
+    let paired_tokens = Arc::new(PairedTokenStore::load(persist_dir.clone()));
 
     let auth_handle: Arc<Mutex<AuthPolicy>>;
     let pairing_slot: Arc<Mutex<Option<Arc<crate::multiplexer::server::PairingStore>>>> =
         Arc::new(Mutex::new(None));
     let transport: Arc<dyn MultiplexerTransport> = match transport_mode {
         TransportMode::LocalHttps => {
-            let tok = match token.or_else(|| random_hex(24).ok()) {
-                Some(t) => t,
-                None => {
-                    eprintln!("macros --serve: OS CSPRNG failed while generating bearer token");
-                    return 1;
-                }
-            };
-            let tr = match LocalHttpsTransport::bind(bind_addr, port, None) {
+            // Empty static token when `--token` isn't passed: paired device tokens in
+            // `tokens.json` handle auth cleanly across restarts.
+            let tok = token.unwrap_or_default();
+            let tr = match LocalHttpsTransport::bind_with_state_dir(
+                bind_addr,
+                port,
+                None,
+                persist_dir.as_deref(),
+            ) {
                 Ok(t) => Arc::new(t),
                 Err(e) => {
                     eprintln!("macros --serve: bind failed: {e}");
@@ -1061,8 +2032,13 @@ pub fn run_serve(args: &[String]) -> i32 {
         }
     };
 
-    let server =
-        MultiplexerServer::start_with_auth_handle(transport.clone(), auth_handle, backend, hub);
+    let server = MultiplexerServer::start_with_auth_and_tokens(
+        transport.clone(),
+        auth_handle,
+        paired_tokens,
+        backend,
+        hub,
+    );
     *pairing_slot.lock().unwrap() = Some(server.pairing().clone());
     if transport_mode == TransportMode::LocalHttps {
         if let Ok(pairing) = server.create_pairing(AccessLevel::Owner) {
@@ -1138,7 +2114,7 @@ mod tests {
         let pairing = server.create_pairing(AccessLevel::Owner).unwrap();
         let parsed = parse_pair_uri(&pairing.uri).unwrap();
         let exchanged = pair_exchange(&parsed, "cli-test").unwrap();
-        assert_eq!(exchanged.token.as_deref(), Some("daemon-secret"));
+        assert!(exchanged.token.as_deref().is_some_and(|t| !t.is_empty()));
 
         let buffers = fetch_buffer_list(
             &exchanged.base_url,
@@ -1158,6 +2134,127 @@ mod tests {
         );
 
         server.stop("test complete");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_daemon_supports_grid_formulas_hex_edit_and_terminals() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macros-daemon-rich-{}",
+            crate::multiplexer::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let csv_file = tmp.join("budget.csv");
+        std::fs::write(&csv_file, "Item,Amount\nCoffee,5\nTea,7\n").unwrap();
+        let bin_file = tmp.join("patch.bin");
+        std::fs::write(&bin_file, [0x00u8, 0x01, 0x02]).unwrap();
+
+        let mut core = SessionCore::new("rich-box".into(), tmp.to_string_lossy().into());
+        let csv_id = core.open_file(&csv_file).unwrap();
+        let hex_id = core.open_file(&bin_file).unwrap();
+        assert_eq!(core.docs[&csv_id].kind, BufferKind::Grid);
+        assert_eq!(core.docs[&hex_id].kind, BufferKind::Hex);
+
+        let core_arc = Arc::new(Mutex::new(core));
+        let hub = Arc::new(MultiplexerHub::new());
+        let backend = HeadlessMultiplexerBackend {
+            core: core_arc.clone(),
+            hub: hub.clone(),
+        };
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+
+        // 1. Grid subscribe + formula SetCell + live recalculation.
+        let snap_msgs = backend.subscribe(1, csv_id, None, None).unwrap();
+        assert!(matches!(snap_msgs[0], ServerMsg::GridSnapshot { .. }));
+        let delta_msgs = backend.handle_client_msg(
+            1,
+            &owner,
+            ClientMsg::GridOp {
+                buf_id: csv_id,
+                base_rev: 0,
+                client_op_id: 1,
+                op: GridMutation::SetCell {
+                    sheet: 0,
+                    row: 3,
+                    col: 1,
+                    input: "=SUM(B2:B3)".into(),
+                },
+            },
+        );
+        match &delta_msgs[0] {
+            ServerMsg::GridDelta { delta, .. } => {
+                let sum_cell = delta
+                    .cells
+                    .iter()
+                    .find(|c| c.row == 3 && c.col == 1)
+                    .expect("formula cell returned");
+                assert_eq!(sum_cell.display, "12");
+                assert_eq!(sum_cell.raw.as_deref(), Some("=SUM(B2:B3)"));
+            }
+            other => panic!("expected GridDelta, got {other:?}"),
+        }
+
+        // 2. HexEdit works (regression test for the prior BufferKind::Text check bug).
+        let hex_msgs = backend.handle_client_msg(
+            1,
+            &owner,
+            ClientMsg::HexEdit {
+                buf_id: hex_id,
+                base_rev: 0,
+                client_op_id: 2,
+                op: crate::multiplexer::protocol::HexMutation::Overwrite {
+                    offset: 1,
+                    bytes_b64: B64.encode([0xFFu8]),
+                },
+            },
+        );
+        assert!(matches!(
+            hex_msgs[0],
+            ServerMsg::HexDelta { new_len: 3, .. }
+        ));
+        assert_eq!(
+            core_arc.lock().unwrap().docs[&hex_id].hex_bytes.as_deref(),
+            Some(&[0x00u8, 0xFF, 0x02][..])
+        );
+
+        // 3. Headless rustty terminal spawns, runs a command, and returns TermSnapshot.
+        #[cfg(unix)]
+        {
+            let cmd = rustty::ShellCommand::shell_script(
+                "printf 'HEADLESS_TERM_OK\\r\\n'",
+                Some("/bin/sh".into()),
+                None,
+                Default::default(),
+            );
+            let term_id = SessionCore::spawn_terminal(
+                &core_arc,
+                &hub,
+                "*terminal*".into(),
+                Some(cmd),
+                80,
+                24,
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut saw_text = false;
+            while std::time::Instant::now() < deadline {
+                let msgs = backend.subscribe(1, term_id, None, None).unwrap();
+                if let ServerMsg::TermSnapshot { snapshot, .. } = &msgs[0] {
+                    let combined: String = snapshot
+                        .lines
+                        .iter()
+                        .flat_map(|r| r.runs.iter().map(|run| run.text.as_str()))
+                        .collect();
+                    if combined.contains("HEADLESS_TERM_OK") {
+                        saw_text = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(saw_text, "headless terminal did not stream output");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

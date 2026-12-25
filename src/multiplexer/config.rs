@@ -54,6 +54,8 @@ impl AuthPolicyKind {
 #[serde(default)]
 pub struct SavedMultiplexerConfig {
     pub enabled: bool,
+    pub auto_start: bool,
+    pub auto_reconnect: bool,
     pub transport: TransportMode,
     pub hostname: String,
     pub control_url: String,
@@ -69,6 +71,8 @@ impl Default for SavedMultiplexerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            auto_start: false,
+            auto_reconnect: false,
             transport: TransportMode::Tailnet,
             hostname: default_device_hostname(),
             control_url: "https://controlplane.tailscale.com".to_string(),

@@ -243,7 +243,9 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 if !files.is_empty() {
                     workspace.update(cx, |w, cx| w.visit_files(&files, cx)).ok();
                 }
-                if let Some(target) = launch::take_multiplexer_attach() {
+                let attach_target = launch::take_multiplexer_attach();
+                let is_attach_launch = attach_target.is_some();
+                if let Some(target) = attach_target {
                     workspace
                         .update(cx, |w, cx| w.multiplexer_attach(&target, cx))
                         .ok();
@@ -258,6 +260,11 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 // user's init.scm has had its say on the `server` option.
                 if run_update_check {
                     workspace.update(cx, |w, cx| w.start_edit_server(cx)).ok();
+                    if !is_attach_launch {
+                        workspace
+                            .update(cx, |w, cx| w.multiplexer_auto_startup(cx))
+                            .ok();
+                    }
                 }
 
                 // Surface the dyld-hijack tripwire in the echo area too —

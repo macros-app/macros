@@ -443,6 +443,18 @@ pub struct MultiplexerConfigSnap {
     pub local_port: u16,
     pub control_url: String,
     pub ephemeral: bool,
+    pub auto_start: bool,
+    pub auto_reconnect: bool,
+}
+
+/// Snapshot of one persistent paired device token (`tokens.json`).
+#[derive(Default, Clone, Debug)]
+pub struct MultiplexerPairedDeviceSnap {
+    pub id: String,
+    pub device_name: String,
+    pub access: String,
+    pub created_at: u64,
+    pub last_seen: Option<u64>,
 }
 
 /// Live multiplexer host + client UI state published to Scheme (`scheme/multiplexer.scm`,
@@ -461,6 +473,7 @@ pub struct MultiplexerUiSnapshot {
     pub host_fingerprint: String,
     pub host_owner_login: String,
     pub host_clients: Vec<MultiplexerClientInfoSnap>,
+    pub paired_devices: Vec<MultiplexerPairedDeviceSnap>,
     pub pairing_code: String,
     pub pairing_uri: String,
     pub pairing_qr_path: String,

@@ -2042,9 +2042,14 @@ impl Editor {
                     let tr = std::sync::Arc::new(
                         crate::multiplexer::transport::tailnet::TailnetTransport::start(ts_cfg),
                     );
-                    self.start_multiplexer_host_full(
+                    let paired_tokens =
+                        std::sync::Arc::new(crate::multiplexer::tokens::PairedTokenStore::load(
+                            (!cfg.ephemeral).then(|| state_dir.clone()),
+                        ));
+                    self.start_multiplexer_host_with_tokens(
                         tr,
                         auth_handle,
+                        paired_tokens,
                         TransportMode::Tailnet,
                         host_name.clone(),
                         (req_tx, req_rx),
@@ -2058,26 +2063,34 @@ impl Editor {
                     );
                 } else {
                     let bind_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                    // Empty static token: paired device tokens in `tokens.json` handle auth
+                    // across restarts cleanly (while keeping unauthenticated requests rejected).
                     let token_for_local = match auth_policy {
                         AuthPolicy::Token { .. } => auth_policy,
-                        _ => match random_hex(24) {
-                            Ok(token) => AuthPolicy::Token {
-                                token,
-                                level: AccessLevel::Owner,
-                            },
-                            Err(e) => {
-                                self.echo(format!("multiplexer: CSPRNG failed: {e}"), cx);
-                                return Ok(());
-                            }
+                        _ => AuthPolicy::Token {
+                            token: String::new(),
+                            level: AccessLevel::Owner,
                         },
                     };
-                    match LocalHttpsTransport::bind(bind_ip, cfg.local_https_port, None) {
+                    let persist_dir = (!cfg.ephemeral).then_some(state_dir.as_path());
+                    match LocalHttpsTransport::bind_with_state_dir(
+                        bind_ip,
+                        cfg.local_https_port,
+                        None,
+                        persist_dir,
+                    ) {
                         Ok(tr) => {
                             let url = format!("https://127.0.0.1:{}", tr.local_addr().port());
                             let (req_tx, req_rx) = futures::channel::mpsc::unbounded();
-                            self.start_multiplexer_host_full(
+                            let paired_tokens = std::sync::Arc::new(
+                                crate::multiplexer::tokens::PairedTokenStore::load(
+                                    persist_dir.map(Path::to_path_buf),
+                                ),
+                            );
+                            self.start_multiplexer_host_with_tokens(
                                 std::sync::Arc::new(tr),
                                 std::sync::Arc::new(std::sync::Mutex::new(token_for_local)),
+                                paired_tokens,
                                 TransportMode::LocalHttps,
                                 host_name,
                                 (req_tx, req_rx),
@@ -2116,6 +2129,35 @@ impl Editor {
             MultiplexerHostRevokePairing => {
                 self.multiplexer_host_revoke_pairing(cx);
                 self.echo("multiplexer: pairing code revoked", cx);
+            }
+            MultiplexerHostRevokeToken(token_id) => {
+                let (removed, kicked) = if let Some(host) = &self.multiplexer_host {
+                    let removed = host.server.paired_tokens().revoke(&token_id);
+                    let kicked = host.hub.kick_by_token_id(&token_id);
+                    (removed, kicked)
+                } else {
+                    let removed =
+                        crate::multiplexer::tokens::revoke_paired_token(&state_dir, &token_id)
+                            .unwrap_or(false);
+                    (removed, 0)
+                };
+                if removed {
+                    let suffix = if kicked > 0 {
+                        format!(" (disconnected {kicked} active session(s))")
+                    } else {
+                        String::new()
+                    };
+                    self.echo(
+                        format!("multiplexer: revoked paired device {token_id}{suffix}"),
+                        cx,
+                    );
+                } else {
+                    self.echo(
+                        format!("multiplexer: paired device '{token_id}' not found"),
+                        cx,
+                    );
+                }
+                self.multiplexer_ui_changed(cx);
             }
             MultiplexerHostKickClient(client_id) => {
                 if let Some(host) = &self.multiplexer_host {
@@ -2211,6 +2253,8 @@ impl Editor {
                     }
                     "control-url" => cfg.control_url = value,
                     "ephemeral" => cfg.ephemeral = value == "true" || value == "1",
+                    "auto-start" => cfg.auto_start = value == "true" || value == "1",
+                    "auto-reconnect" => cfg.auto_reconnect = value == "true" || value == "1",
                     "resize-policy" => {
                         cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(&value);
                         if let Some(host) = &self.multiplexer_host {

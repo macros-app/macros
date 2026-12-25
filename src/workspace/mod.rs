@@ -229,6 +229,12 @@ impl Workspace {
             .update(cx, |editor, cx| editor.reconcile_server(false, cx));
     }
 
+    /// Apply `multiplexer-auto-start` and `multiplexer-auto-reconnect` on initial GUI launch.
+    pub fn multiplexer_auto_startup(&self, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.multiplexer_auto_startup(cx));
+    }
+
     /// Run `after-init-hook` once startup + user config have loaded — where
     /// session restore (desktop / savehist, scheme/session.scm) runs.
     pub fn run_after_init(&self, cx: &mut Context<Self>) {

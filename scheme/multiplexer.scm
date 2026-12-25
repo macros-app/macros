@@ -60,6 +60,7 @@
          (owner-login (multiplexer--get st "owner-login" ""))
          (listening (and active (equal? state "listening")))
          (clients (multiplexer--get st "clients" '()))
+         (paired-devices (multiplexer--get st "paired-devices" '()))
          (pair-code (multiplexer--get st "pairing-code" ""))
          (pair-uri (multiplexer--get st "pairing-uri" ""))
          (pair-qr (multiplexer--get st "pairing-qr-path" ""))
@@ -207,6 +208,24 @@
                   (multiplexer--record-action! row 'client cid)))
               clients))
         (add-line "" #f)))
+
+    ;; Section 4b: Persistent Paired Devices (survive restarts)
+    (when (or active (not (null? paired-devices)))
+      (add-line (string-append "Paired Devices (" (int->string (length paired-devices)) ")")
+                "magit-section-heading")
+      (if (null? paired-devices)
+          (add-line "  (none)" "comment")
+          (for-each
+            (lambda (dev)
+              (let* ((did (nth dev 0))
+                     (dname (nth dev 1))
+                     (dacc (nth dev 2))
+                     (short-id (if (> (string-length did) 8) (substring did 0 8) did))
+                     (row (add-line (string-append "  " dname "  [" dacc "]  id:" short-id "   [R] revoke")
+                                    #f)))
+                (multiplexer--record-action! row 'paired-token did)))
+            paired-devices))
+      (add-line "" #f))
 
     ;; Section 5: Connected & Saved Remote Hosts
     (add-line (string-append "Remote Hosts (" (int->string (length connected)) " connected, "
@@ -404,6 +423,12 @@
         (multiplexer-host-kick-client (nth act 2))
         (message "Move point to a connected client line to kick"))))
 
+(define (multiplexer-revoke-token-at-point)
+  (let ((act (multiplexer--action-at-line (buffer-line))))
+    (if (and act (equal? (nth act 1) 'paired-token))
+        (multiplexer-host-revoke-token (nth act 2))
+        (message "Move point to a paired device line to revoke"))))
+
 (define (multiplexer-disconnect-at-point)
   (let ((act (multiplexer--action-at-line (buffer-line))))
     (if (and act (equal? (nth act 1) 'connected))
@@ -440,7 +465,8 @@
             (list "shift-l" "Allowlist"    'multiplexer-edit-allowlist)
             (list "shift-s" "Share buffer" 'multiplexer-share-buffer)
             (list "shift-h" "Hide buffer"  'multiplexer-hide-buffer)
-            (list "shift-k" "Kick client"  'multiplexer-kick-at-point)))))
+            (list "shift-k" "Kick client"  'multiplexer-kick-at-point)
+            (list "shift-r" "Revoke device" 'multiplexer-revoke-token-at-point)))))
 
 ;; Disable gutter line numbers in *multiplexer* (consistent with other special modes).
 (set-option "line-numbers:multiplexer-mode" "false")
@@ -463,6 +489,7 @@
 (define-key "multiplexer-mode" "shift-s" 'multiplexer-share-buffer)
 (define-key "multiplexer-mode" "shift-h" 'multiplexer-hide-buffer)
 (define-key "multiplexer-mode" "shift-k" 'multiplexer-kick-at-point)
+(define-key "multiplexer-mode" "shift-r" 'multiplexer-revoke-token-at-point)
 (define-key "multiplexer-mode" "d"       'multiplexer-disconnect-at-point)
 (define-key "multiplexer-mode" "shift-d" 'multiplexer-forget-at-point)
 (define-key "multiplexer-mode" "f"       'multiplexer-focus-at-point)

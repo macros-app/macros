@@ -25,6 +25,7 @@ use super::protocol::{
     PairExchangeResponse, ServerMsg, SessionInfo, SpecialInput, ViewportHint, WireTermDelta,
     decode_binary_frame, encode_server_ws_message,
 };
+use super::tokens::PairedTokenStore;
 use super::transport::{
     AuthPolicy, MultiplexerStream, MultiplexerTransport, PeerIdentity, TransportStatus,
 };
@@ -364,6 +365,7 @@ struct ClientSlot {
     client_name: String,
     peer_label: String,
     permissions: PeerPermissions,
+    paired_token_id: Option<String>,
     subscriptions: HashSet<BufferId>,
     outbox: Arc<ClientOutbox>,
     connected_since: Instant,
@@ -399,6 +401,17 @@ impl MultiplexerHub {
         client_name: String,
         peer_label: String,
         permissions: PeerPermissions,
+        allow_deflate: bool,
+    ) -> Result<(ClientId, Arc<ClientOutbox>), ()> {
+        self.register_client_with_token(client_name, peer_label, permissions, None, allow_deflate)
+    }
+
+    pub(crate) fn register_client_with_token(
+        &self,
+        client_name: String,
+        peer_label: String,
+        permissions: PeerPermissions,
+        paired_token_id: Option<String>,
         _allow_deflate: bool,
     ) -> Result<(ClientId, Arc<ClientOutbox>), ()> {
         let mut guard = self.clients.lock().unwrap();
@@ -414,6 +427,7 @@ impl MultiplexerHub {
                 client_name,
                 peer_label,
                 permissions,
+                paired_token_id,
                 subscriptions: HashSet::new(),
                 outbox: outbox.clone(),
                 connected_since: Instant::now(),
@@ -588,6 +602,28 @@ impl MultiplexerHub {
         false
     }
 
+    /// Force-disconnect all live WebSocket sessions authenticated with `token_id`.
+    pub fn kick_by_token_id(&self, token_id: &str) -> usize {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.paired_token_id.as_deref() == Some(token_id))
+            .map(|c| c.outbox.clone())
+            .collect();
+        let count = targets.len();
+        for outbox in targets {
+            let _ = outbox.try_push(ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                message: "paired device token revoked by host".into(),
+                client_op_id: None,
+            });
+            outbox.close();
+        }
+        count
+    }
+
     pub fn client_count(&self) -> usize {
         self.clients.lock().unwrap().len()
     }
@@ -613,6 +649,7 @@ impl MultiplexerHub {
 pub struct MultiplexerServer {
     transport: Arc<dyn MultiplexerTransport>,
     auth: Arc<Mutex<AuthPolicy>>,
+    paired_tokens: Arc<PairedTokenStore>,
     pairing: Arc<PairingStore>,
     hub: Arc<MultiplexerHub>,
     stopping: AtomicBool,
@@ -646,12 +683,30 @@ impl MultiplexerServer {
         backend: Arc<dyn MultiplexerBackend>,
         hub: Arc<MultiplexerHub>,
     ) -> Self {
+        Self::start_with_auth_and_tokens(
+            transport,
+            auth,
+            Arc::new(PairedTokenStore::load(None)),
+            backend,
+            hub,
+        )
+    }
+
+    /// Start with a shared `AuthPolicy` handle and a persistent [`PairedTokenStore`].
+    pub fn start_with_auth_and_tokens(
+        transport: Arc<dyn MultiplexerTransport>,
+        auth: Arc<Mutex<AuthPolicy>>,
+        paired_tokens: Arc<PairedTokenStore>,
+        backend: Arc<dyn MultiplexerBackend>,
+        hub: Arc<MultiplexerHub>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let pairing = Arc::new(PairingStore::default());
         let inflight = Arc::new(AtomicUsize::new(0));
 
         let t_bg = transport.clone();
         let a_bg = auth.clone();
+        let pt_bg = paired_tokens.clone();
         let p_bg = pairing.clone();
         let b_bg = backend.clone();
         let h_bg = hub.clone();
@@ -672,6 +727,7 @@ impl MultiplexerServer {
                             }
                             let guard = InflightGuard(inflight.clone());
                             let a = a_bg.clone();
+                            let pt = pt_bg.clone();
                             let p = p_bg.clone();
                             let b = b_bg.clone();
                             let h = h_bg.clone();
@@ -681,7 +737,7 @@ impl MultiplexerServer {
                                 .name("macros-multiplexer-conn".into())
                                 .spawn(move || {
                                     let _guard = guard;
-                                    serve_connection(conn.stream, conn.peer, t, a, p, b, h, s);
+                                    serve_connection(conn.stream, conn.peer, t, a, pt, p, b, h, s);
                                 })
                                 .is_err()
                             {
@@ -704,6 +760,7 @@ impl MultiplexerServer {
         Self {
             transport,
             auth,
+            paired_tokens,
             pairing,
             hub,
             stopping: AtomicBool::new(false),
@@ -722,6 +779,10 @@ impl MultiplexerServer {
 
     pub fn pairing(&self) -> &Arc<PairingStore> {
         &self.pairing
+    }
+
+    pub fn paired_tokens(&self) -> &Arc<PairedTokenStore> {
+        &self.paired_tokens
     }
 
     pub fn authority(&self) -> String {
@@ -956,6 +1017,7 @@ fn serve_connection(
     peer: PeerIdentity,
     transport: Arc<dyn MultiplexerTransport>,
     auth: Arc<Mutex<AuthPolicy>>,
+    paired_tokens: Arc<PairedTokenStore>,
     pairing: Arc<PairingStore>,
     backend: Arc<dyn MultiplexerBackend>,
     hub: Arc<MultiplexerHub>,
@@ -1026,6 +1088,15 @@ fn serve_connection(
         };
         match pairing.redeem(&req.code) {
             Ok(active) => {
+                // Mint a persistent per-device bearer token so this paired device
+                // survives host restarts and can be individually revoked.
+                let issued_token = match paired_tokens.issue(&req.client_name, active.level) {
+                    Ok((_, raw)) => Some(raw),
+                    Err(e) => {
+                        backend.log(format!("failed to issue paired device token: {e}"));
+                        active.granted_token
+                    }
+                };
                 backend.log(format!(
                     "pairing redeemed by {} ({})",
                     req.client_name,
@@ -1036,7 +1107,7 @@ fn serve_connection(
                     host_name: backend.host_name(),
                     base_url: format!("https://{}", transport.authority()),
                     cert_fingerprint: transport.cert_fingerprint(),
-                    token: active.granted_token,
+                    token: issued_token,
                     permissions: PeerPermissions::for_level(active.level),
                 };
                 let json = serde_json::to_vec(&resp).unwrap_or_default();
@@ -1063,27 +1134,33 @@ fn serve_connection(
 
     // 3. All remaining endpoints require transport/token authorization.
     let bearer = bearer_from_headers(&head.headers);
-    let perms = match auth.lock().unwrap().authorize(&peer, bearer) {
-        Ok(p) => p,
+    let (perms, paired_token_id) = match auth.lock().unwrap().authorize(&peer, bearer) {
+        Ok(p) => (p, None),
         Err(reason) => {
-            backend.log(format!(
-                "auth rejected {} on {path}: {reason}",
-                peer.display_label()
-            ));
-            let body = serde_json::json!({ "error": reason }).to_string();
-            let status = if reason.starts_with("unauthorized") {
-                "401 Unauthorized"
+            if let Some(tok) = bearer
+                && let Some((tid, p)) = paired_tokens.verify_and_touch(tok)
+            {
+                (p, Some(tid))
             } else {
-                "403 Forbidden"
-            };
-            let _ = write_http_response(
-                stream.as_mut(),
-                status,
-                "application/json",
-                &[],
-                body.as_bytes(),
-            );
-            return;
+                backend.log(format!(
+                    "auth rejected {} on {path}: {reason}",
+                    peer.display_label()
+                ));
+                let body = serde_json::json!({ "error": reason }).to_string();
+                let status = if reason.starts_with("unauthorized") {
+                    "401 Unauthorized"
+                } else {
+                    "403 Forbidden"
+                };
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    status,
+                    "application/json",
+                    &[],
+                    body.as_bytes(),
+                );
+                return;
+            }
         }
     };
 
@@ -1121,7 +1198,7 @@ fn serve_connection(
                 max_frame_size: Some(MAX_EDIT_BYTES + (1 << 20)),
             }),
         );
-        serve_websocket(ws, peer, perms, backend, hub, stop);
+        serve_websocket(ws, peer, perms, paired_token_id, backend, hub, stop);
         return;
     }
 
@@ -1274,6 +1351,7 @@ fn serve_websocket(
     mut ws: WebSocket<PrefixedStream>,
     peer: PeerIdentity,
     perms: PeerPermissions,
+    paired_token_id: Option<String>,
     backend: Arc<dyn MultiplexerBackend>,
     hub: Arc<MultiplexerHub>,
     stop: Arc<AtomicBool>,
@@ -1316,10 +1394,11 @@ fn serve_websocket(
         _ => return,
     };
 
-    let Ok((client_id, outbox)) = hub.register_client(
+    let Ok((client_id, outbox)) = hub.register_client_with_token(
         client_name.clone(),
         peer.display_label(),
         perms.clone(),
+        paired_token_id,
         allow_deflate,
     ) else {
         let err = ServerMsg::Error {
@@ -1835,17 +1914,21 @@ mod tests {
         );
         let pair_resp = tls_request(addr, &fp, &pair_req);
         assert!(pair_resp.starts_with("HTTP/1.1 200 OK"), "{pair_resp}");
-        assert!(pair_resp.contains("tok-secret"));
+        let pair_json = pair_resp.split("\r\n\r\n").nth(1).unwrap();
+        let exchanged: PairExchangeResponse = serde_json::from_str(pair_json).unwrap();
+        let issued_tok = exchanged.token.expect("issued per-device token");
+        assert!(!issued_tok.is_empty());
+        assert_eq!(server.paired_tokens().list().len(), 1);
         // Replaying the same single-use code is refused!
         let pair_replay = tls_request(addr, &fp, &pair_req);
         assert!(pair_replay.starts_with("HTTP/1.1 403"), "{pair_replay}");
 
-        // 4. Blob fetch & ranged buffer byte fetch work with Bearer token.
+        // 4. Blob fetch & ranged buffer byte fetch work with the issued per-device token.
         let blob_resp = tls_request(
             addr,
             &fp,
             &format!(
-                "GET /v1/blobs/{blob_sha} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-secret\r\n\r\n"
+                "GET /v1/blobs/{blob_sha} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {issued_tok}\r\n\r\n"
             ),
         );
         assert!(blob_resp.ends_with("PNGDATA"), "{blob_resp}");
@@ -1853,7 +1936,9 @@ mod tests {
         let range_resp = tls_request(
             addr,
             &fp,
-            "GET /v1/buffers/1/bytes?offset=6&len=5 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-secret\r\n\r\n",
+            &format!(
+                "GET /v1/buffers/1/bytes?offset=6&len=5 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {issued_tok}\r\n\r\n"
+            ),
         );
         assert!(range_resp.ends_with("world"), "{range_resp}");
 

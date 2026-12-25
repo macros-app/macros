@@ -269,6 +269,8 @@ const OPTIONS: &[OptionSpec] = &[
         Some(65535.0),
     ),
     text("multiplexer-exclude-patterns", ""),
+    flag("multiplexer-auto-start", false),
+    flag("multiplexer-auto-reconnect", false),
     flag("terminal-shell-integration", true),
     text("terminal-clipboard-policy", "write-only"),
     flag("terminal-prompt-gutter", true),
@@ -698,6 +700,10 @@ impl Settings {
         multiplexer_local_https_port: usize("multiplexer-local-https-port");
         /// Extra comma-separated glob patterns excluded from multiplexer sharing.
         multiplexer_exclude_patterns: str("multiplexer-exclude-patterns");
+        /// Automatically start hosting the buffer multiplexer on GUI launch.
+        multiplexer_auto_start: bool("multiplexer-auto-start");
+        /// Automatically reconnect to saved remote multiplexer hosts on GUI launch.
+        multiplexer_auto_reconnect: bool("multiplexer-auto-reconnect");
         /// Inject automatic zsh/bash/fish OSC 7 + OSC 133 shell integration into terminals.
         terminal_shell_integration: bool("terminal-shell-integration");
         /// OSC 52 terminal clipboard policy (`"write-only"`, `"allow"`, or `"deny"`).

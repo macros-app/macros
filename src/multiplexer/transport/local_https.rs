@@ -7,6 +7,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -113,6 +114,97 @@ pub fn generate_self_signed(extra_sans: &[String]) -> Result<SelfSignedIdentity,
     })
 }
 
+/// Load a persisted self-signed Local HTTPS identity from `state_dir`
+/// (`local-https.crt` + `local-https.key`), or generate and atomically persist
+/// a fresh ECDSA P-256 identity if absent or corrupt. When `state_dir` is `None`
+/// (tests, `--ephemeral`), generates an ephemeral in-memory identity.
+pub fn load_or_generate_self_signed(
+    state_dir: Option<&Path>,
+    extra_sans: &[String],
+) -> Result<SelfSignedIdentity, String> {
+    let Some(dir) = state_dir else {
+        return generate_self_signed(extra_sans);
+    };
+    let cert_path = dir.join("local-https.crt");
+    let key_path = dir.join("local-https.key");
+    if let (Ok(cert_pem), Ok(key_pem)) = (
+        std::fs::read_to_string(&cert_path),
+        std::fs::read_to_string(&key_path),
+    ) && let Ok(id) = parse_persisted_identity(&cert_pem, &key_pem)
+    {
+        return Ok(id);
+    }
+
+    let mut sans = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    for s in extra_sans {
+        if !s.is_empty() && !sans.contains(s) {
+            sans.push(s.clone());
+        }
+    }
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| format!("generate TLS keypair: {e}"))?;
+    let mut params =
+        rcgen::CertificateParams::new(sans).map_err(|e| format!("TLS cert params: {e}"))?;
+    params.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        rcgen::DnValue::Utf8String("Macros Multiplexer".to_string()),
+    );
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| format!("self-sign TLS cert: {e}"))?;
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
+    let _ = crate::multiplexer::write_bytes_atomic_private(&key_path, key_pem.as_bytes());
+    let _ = crate::multiplexer::write_bytes_atomic_private(&cert_path, cert_pem.as_bytes());
+    let cert_der = cert.der().clone();
+    let fingerprint_sha256 = crate::util::hex_encode(Sha256::digest(cert_der.as_ref()));
+    let key_der = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
+    Ok(SelfSignedIdentity {
+        cert_der,
+        key_der,
+        fingerprint_sha256,
+    })
+}
+
+fn parse_persisted_identity(cert_pem: &str, key_pem: &str) -> Result<SelfSignedIdentity, String> {
+    // Validate key matches cert via `tailnet::acme::certified_key_from_pem`.
+    let ck = ::tailnet::acme::certified_key_from_pem(cert_pem, key_pem)?;
+    let cert_der = ck
+        .cert
+        .first()
+        .cloned()
+        .ok_or_else(|| "empty certificate chain".to_string())?;
+    let key_bytes = decode_pem_block(key_pem, "PRIVATE KEY")?;
+    let key_der =
+        PrivateKeyDer::try_from(key_bytes).map_err(|e| format!("parse private key DER: {e}"))?;
+    let fingerprint_sha256 = crate::util::hex_encode(Sha256::digest(cert_der.as_ref()));
+    Ok(SelfSignedIdentity {
+        cert_der,
+        key_der,
+        fingerprint_sha256,
+    })
+}
+
+fn decode_pem_block(pem: &str, label: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem.find(&begin).ok_or_else(|| format!("missing {begin}"))? + begin.len();
+    let rest = &pem[start..];
+    let stop = rest.find(&end).ok_or_else(|| format!("missing {end}"))?;
+    let body: String = rest[..stop]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|e| format!("base64 decode PEM {label}: {e}"))
+}
+
 /// A local TCP + `rustls` HTTPS listener implementing [`MultiplexerTransport`].
 pub struct LocalHttpsTransport {
     listener: TcpListener,
@@ -124,8 +216,20 @@ pub struct LocalHttpsTransport {
 }
 
 impl LocalHttpsTransport {
-    /// Bind `bind_ip:port` (pass `port = 0` for an ephemeral port in tests).
+    /// Bind `bind_ip:port` with an ephemeral in-memory self-signed certificate
+    /// (pass `port = 0` for an ephemeral port in tests).
     pub fn bind(bind_ip: IpAddr, port: u16, advertised_host: Option<String>) -> io::Result<Self> {
+        Self::bind_with_state_dir(bind_ip, port, advertised_host, None)
+    }
+
+    /// Bind `bind_ip:port`, loading or persisting `local-https.{crt,key}` under
+    /// `state_dir` when `Some` so the SHA-256 fingerprint stays stable across restarts.
+    pub fn bind_with_state_dir(
+        bind_ip: IpAddr,
+        port: u16,
+        advertised_host: Option<String>,
+        state_dir: Option<&Path>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(SocketAddr::new(bind_ip, port))?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -136,7 +240,7 @@ impl LocalHttpsTransport {
             other => other.to_string(),
         });
         let extra = vec![host_label.clone(), local_addr.ip().to_string()];
-        let id = generate_self_signed(&extra).map_err(io::Error::other)?;
+        let id = load_or_generate_self_signed(state_dir, &extra).map_err(io::Error::other)?;
         let tls_config = ServerConfig::builder_with_provider(::tailnet::tls::crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| io::Error::other(format!("rustls versions: {e}")))?
@@ -276,5 +380,27 @@ mod tests {
 
         transport.shutdown();
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn persisted_local_https_identity_keeps_stable_fingerprint_and_recovers_corrupt_key() {
+        let dir =
+            std::env::temp_dir().join(format!("macros-local-https-cert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let id1 = load_or_generate_self_signed(Some(&dir), &["127.0.0.1".into()]).unwrap();
+        let id2 = load_or_generate_self_signed(Some(&dir), &["127.0.0.1".into()]).unwrap();
+        assert_eq!(id1.fingerprint_sha256, id2.fingerprint_sha256);
+
+        // Ephemeral (`None`) always creates a distinct identity.
+        let ephem = load_or_generate_self_signed(None, &["127.0.0.1".into()]).unwrap();
+        assert_ne!(ephem.fingerprint_sha256, id1.fingerprint_sha256);
+
+        // Corrupting the key file triggers clean regeneration.
+        std::fs::write(dir.join("local-https.key"), b"not-a-pem").unwrap();
+        let id3 = load_or_generate_self_signed(Some(&dir), &["127.0.0.1".into()]).unwrap();
+        assert_ne!(id3.fingerprint_sha256, id1.fingerprint_sha256);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

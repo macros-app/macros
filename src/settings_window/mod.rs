@@ -409,12 +409,18 @@ pub(crate) fn dispatch_multiplexer_command(cmd: EditorCommand, cx: &mut App) {
     if let Some(ed) = primary_multiplexer_editor(cx) {
         ed.update(cx, |ed, cx| ed.run_editor_command(cmd, cx));
     } else {
-        // No workspace window open: still allow config-only mutations directly.
-        if let EditorCommand::MultiplexerSetConfigField { key, value } = cmd {
-            let state_dir = multiplexer_state_dir();
-            let mut cfg = load_multiplexer_config(&state_dir);
-            apply_multiplexer_field(&mut cfg, &key, &value);
-            let _ = save_multiplexer_config(&state_dir, &cfg);
+        // No workspace window open: still allow config/token mutations directly.
+        let state_dir = multiplexer_state_dir();
+        match cmd {
+            EditorCommand::MultiplexerSetConfigField { key, value } => {
+                let mut cfg = load_multiplexer_config(&state_dir);
+                apply_multiplexer_field(&mut cfg, &key, &value);
+                let _ = save_multiplexer_config(&state_dir, &cfg);
+            }
+            EditorCommand::MultiplexerHostRevokeToken(id) => {
+                let _ = crate::multiplexer::tokens::revoke_paired_token(&state_dir, &id);
+            }
+            _ => {}
         }
     }
     cx.refresh_windows();
@@ -440,6 +446,8 @@ fn apply_multiplexer_field(cfg: &mut SavedMultiplexerConfig, key: &str, value: &
         }
         "control-url" => cfg.control_url = value.to_string(),
         "ephemeral" => cfg.ephemeral = value == "true" || value == "1",
+        "auto-start" => cfg.auto_start = value == "true" || value == "1",
+        "auto-reconnect" => cfg.auto_reconnect = value == "true" || value == "1",
         "resize-policy" => {
             cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(value)
         }
@@ -1102,6 +1110,23 @@ impl SettingsWindow {
         snap.config.local_port = cfg.local_https_port;
         snap.config.control_url = cfg.control_url;
         snap.config.ephemeral = cfg.ephemeral;
+        snap.config.auto_start = cfg.auto_start;
+        snap.config.auto_reconnect = cfg.auto_reconnect;
+        snap.paired_devices =
+            crate::multiplexer::tokens::load_paired_tokens(&multiplexer_state_dir())
+                .into_iter()
+                .map(|r| crate::script::MultiplexerPairedDeviceSnap {
+                    id: r.id,
+                    device_name: r.device_name,
+                    access: match r.level {
+                        crate::multiplexer::AccessLevel::Owner => "owner".into(),
+                        crate::multiplexer::AccessLevel::ReadWrite => "rw".into(),
+                        crate::multiplexer::AccessLevel::ReadOnly => "ro".into(),
+                    },
+                    created_at: r.created_at,
+                    last_seen: r.last_seen,
+                })
+                .collect();
         snap.saved_hosts = saved
             .into_iter()
             .map(|h| crate::script::MultiplexerSavedHostSnap {
@@ -1926,6 +1951,16 @@ impl Editor {
             if !extra.is_empty() {
                 cfg.exclude_patterns = extra;
             }
+        }
+        if has_override("multiplexer-auto-start")
+            || settings.multiplexer_auto_start() != defaults.multiplexer_auto_start()
+        {
+            cfg.auto_start = settings.multiplexer_auto_start();
+        }
+        if has_override("multiplexer-auto-reconnect")
+            || settings.multiplexer_auto_reconnect() != defaults.multiplexer_auto_reconnect()
+        {
+            cfg.auto_reconnect = settings.multiplexer_auto_reconnect();
         }
         cfg
     }

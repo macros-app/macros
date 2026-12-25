@@ -2100,7 +2100,55 @@ impl Editor {
                 cfg.exclude_patterns = extra;
             }
         }
+        if has_override("multiplexer-auto-start")
+            || settings.multiplexer_auto_start() != defaults.multiplexer_auto_start()
+        {
+            cfg.auto_start = settings.multiplexer_auto_start();
+        }
+        if has_override("multiplexer-auto-reconnect")
+            || settings.multiplexer_auto_reconnect() != defaults.multiplexer_auto_reconnect()
+        {
+            cfg.auto_reconnect = settings.multiplexer_auto_reconnect();
+        }
         cfg
+    }
+
+    /// Run optional `multiplexer-auto-start` and `multiplexer-auto-reconnect` on
+    /// real GUI launch (never called during tests or `--attach` launches).
+    pub(crate) fn multiplexer_auto_startup(&mut self, cx: &mut Context<Self>) {
+        let state_dir = multiplexer_state_dir();
+        self.multiplexer_auto_startup_with_dir(&state_dir, cx);
+    }
+
+    pub(crate) fn multiplexer_auto_startup_with_dir(
+        &mut self,
+        state_dir: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.effective_multiplexer_config(cx);
+        if cfg.auto_start && self.multiplexer_host.is_none() {
+            self.run_editor_command(
+                crate::script::EditorCommand::MultiplexerHostStart {
+                    transport: String::new(),
+                },
+                cx,
+            );
+        }
+        if cfg.auto_reconnect {
+            let saved = load_hosts(state_dir);
+            for h in saved {
+                if !self.multiplexer_clients.connections.contains_key(&h.alias) {
+                    self.multiplexer_connect(
+                        h.alias,
+                        h.url,
+                        h.token,
+                        h.cert_fingerprint,
+                        false,
+                        cx,
+                    );
+                }
+            }
+        }
     }
 
     /// Publish fresh host + client multiplexer state to the Scheme read snapshot.
@@ -2135,7 +2183,28 @@ impl Editor {
             local_port: cfg.local_https_port,
             control_url: cfg.control_url,
             ephemeral: cfg.ephemeral,
+            auto_start: cfg.auto_start,
+            auto_reconnect: cfg.auto_reconnect,
         };
+        let paired_records = if let Some(host) = &self.multiplexer_host {
+            host.server.paired_tokens().list()
+        } else {
+            crate::multiplexer::tokens::load_paired_tokens(&state_dir)
+        };
+        snap.paired_devices = paired_records
+            .into_iter()
+            .map(|r| crate::script::MultiplexerPairedDeviceSnap {
+                id: r.id,
+                device_name: r.device_name,
+                access: match r.level {
+                    crate::multiplexer::AccessLevel::Owner => "owner".into(),
+                    crate::multiplexer::AccessLevel::ReadWrite => "rw".into(),
+                    crate::multiplexer::AccessLevel::ReadOnly => "ro".into(),
+                },
+                created_at: r.created_at,
+                last_seen: r.last_seen,
+            })
+            .collect();
         snap.saved_hosts = load_hosts(&state_dir)
             .into_iter()
             .map(|h| crate::script::MultiplexerSavedHostSnap {

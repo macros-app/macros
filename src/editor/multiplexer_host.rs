@@ -459,12 +459,38 @@ impl Editor {
     }
 
     /// Start hosting with a pre-created shared `AuthPolicy` handle and request
-    /// channel (used by Tailscale startup so `on_owner` and `on_status` callbacks
-    /// never race with server initialization).
+    /// channel (used by tests and callers with an ephemeral in-memory token store).
+    #[allow(dead_code)]
     pub(crate) fn start_multiplexer_host_full(
         &mut self,
         transport: Arc<dyn MultiplexerTransport>,
         auth_handle: Arc<Mutex<AuthPolicy>>,
+        transport_mode: TransportMode,
+        host_name: String,
+        channel: (
+            futures::channel::mpsc::UnboundedSender<MultiplexerHostRequest>,
+            futures::channel::mpsc::UnboundedReceiver<MultiplexerHostRequest>,
+        ),
+        cx: &mut Context<Self>,
+    ) {
+        self.start_multiplexer_host_with_tokens(
+            transport,
+            auth_handle,
+            Arc::new(crate::multiplexer::tokens::PairedTokenStore::load(None)),
+            transport_mode,
+            host_name,
+            channel,
+            cx,
+        );
+    }
+
+    /// Start hosting with a persistent [`crate::multiplexer::tokens::PairedTokenStore`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_multiplexer_host_with_tokens(
+        &mut self,
+        transport: Arc<dyn MultiplexerTransport>,
+        auth_handle: Arc<Mutex<AuthPolicy>>,
+        paired_tokens: Arc<crate::multiplexer::tokens::PairedTokenStore>,
         transport_mode: TransportMode,
         host_name: String,
         (tx, rx): (
@@ -490,8 +516,13 @@ impl Editor {
             sync: sync.clone(),
             tx,
         });
-        let server =
-            MultiplexerServer::start_with_auth_handle(transport, auth_handle, backend, hub.clone());
+        let server = MultiplexerServer::start_with_auth_and_tokens(
+            transport,
+            auth_handle,
+            paired_tokens,
+            backend,
+            hub.clone(),
+        );
         let drain = cx.spawn(async move |weak, cx| {
             drain_multiplexer_host(rx, weak, cx).await;
         });

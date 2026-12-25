@@ -1282,6 +1282,8 @@ pub enum EditorCommand {
     MultiplexerHostCreatePairing,
     /// Revoke any active pairing code and delete its temporary QR PNG.
     MultiplexerHostRevokePairing,
+    /// Revoke a persisted paired device token by id and disconnect its live sessions.
+    MultiplexerHostRevokeToken(String),
     /// Kick a connected client by numeric client id.
     MultiplexerHostKickClient(u64),
     /// Update the active host auth policy (`"owner-only"`, `"tailnet-allowlist"`, `"token"`).
