@@ -2,14 +2,40 @@
 //! These methods extend the same `Editor` type via an additional
 //! `impl` block; cross-module entry points are `pub(super)`.
 
-use gpui::{Context, Pixels, Point};
+use std::sync::Arc;
 
-use crate::terminal::{Side, TermEvent, Terminal};
+use gpui::{Context, Pixels, Point, RenderImage};
+
+use crate::terminal::{Side, TermEvent, TermLinkTarget, Terminal, parse_clipboard_policy};
 use rustty::{
-    InputEncoder, KeyEvent, KeyModifiers, KittyKeyboardFlags, TerminalKey, TerminalModes,
+    ClipboardPolicy, InputEncoder, KeyEvent, KeyModifiers, KittyKeyboardFlags, SearchMatch,
+    TerminalKey, TerminalModes,
 };
 
 use super::*;
+
+/// Maximum OSC 52 clipboard write payload accepted from a terminal (4 MiB).
+const MAX_OSC52_BYTES: usize = 4 * 1024 * 1024;
+
+/// Active incremental search across a terminal's scrollback + live screen.
+pub struct TerminalSearchState {
+    pub term_id: u64,
+    pub query: String,
+    pub case_sensitive: bool,
+    pub matches: Vec<SearchMatch>,
+    pub current: Option<usize>,
+    pub saved_display_offset: usize,
+}
+
+/// Active hovered link target inside a terminal pane.
+#[derive(Clone)]
+pub struct TerminalHoverLink {
+    pub term_id: u64,
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub target: TermLinkTarget,
+}
 
 /// Map a named key string (shared by GPUI `Keystroke` and `act_*` action keys)
 /// to a [`TerminalKey`] and any implicit modifiers (e.g. `"backtab"` -> Shift+Tab).
@@ -134,12 +160,17 @@ impl Editor {
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf)
+                .or_else(|| self.active_terminal_cwd())
                 .or_else(|| {
                     (!self.process_cwd.is_empty()).then(|| PathBuf::from(&self.process_cwd))
                 })
         } else {
             Some(std::path::PathBuf::from(directory))
         };
+
+        let settings = cx.global::<crate::settings::Settings>();
+        let shell_integration = settings.terminal_shell_integration();
+        let clipboard_policy = parse_clipboard_policy(settings.terminal_clipboard_policy());
 
         match Terminal::new(
             id,
@@ -151,6 +182,8 @@ impl Editor {
             program,
             cwd,
             &env,
+            shell_integration,
+            clipboard_policy,
             self.term_events_tx.clone(),
         ) {
             Ok(terminal) => {
@@ -161,6 +194,12 @@ impl Editor {
             }
             Err(e) => self.echo(format!("make-terminal: {e}"), cx),
         }
+    }
+
+    /// The live working directory (`OSC 7` or launch dir) of the active terminal, if any.
+    pub(super) fn active_terminal_cwd(&self) -> Option<PathBuf> {
+        let tid = self.active_terminal_id()?;
+        self.terminals.get(&tid)?.cwd.clone()
     }
 
     /// A starting `(columns, rows)` for a new terminal from the live viewport,
@@ -232,6 +271,20 @@ impl Editor {
     /// Send already-encoded key bytes to terminal `id`, snapping the view back to
     /// the live region first (typing scrolls out of scrollback).
     pub(super) fn terminal_input(&mut self, id: u64, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if self
+            .terminal_search
+            .as_ref()
+            .is_some_and(|s| s.term_id == id)
+        {
+            self.terminal_search = None;
+        }
+        if self
+            .terminal_hover
+            .as_ref()
+            .is_some_and(|h| h.term_id == id)
+        {
+            self.terminal_hover = None;
+        }
         if let Some(t) = self.terminals.get(&id) {
             t.selection_clear(); // typing dismisses any mouse selection
             t.scroll_to_bottom();
@@ -451,6 +504,45 @@ impl Editor {
                     t.title = title;
                 }
             }
+            TermEvent::WorkingDirectory(dir) => {
+                let p = PathBuf::from(&dir);
+                if p.is_dir()
+                    && let Some(t) = self.terminals.get_mut(&id)
+                {
+                    t.cwd = Some(p);
+                }
+                if self.active_terminal_id() == Some(id) {
+                    self.publish_point();
+                    self.run_hook_arg("terminal-cwd-hook", &dir);
+                }
+            }
+            TermEvent::ClipboardWrite { selection, text } => {
+                let policy = parse_clipboard_policy(
+                    cx.global::<crate::settings::Settings>()
+                        .terminal_clipboard_policy(),
+                );
+                if policy != ClipboardPolicy::Deny
+                    && (selection.is_empty() || selection.contains('c'))
+                    && text.len() <= MAX_OSC52_BYTES
+                {
+                    self.set_clipboard(&text, cx);
+                }
+            }
+            TermEvent::ClipboardQuery { selection } => {
+                let policy = parse_clipboard_policy(
+                    cx.global::<crate::settings::Settings>()
+                        .terminal_clipboard_policy(),
+                );
+                if policy == ClipboardPolicy::Allow
+                    && let Some(t) = self.terminals.get(&id)
+                {
+                    let text = cx
+                        .read_from_clipboard()
+                        .and_then(|i| i.text())
+                        .unwrap_or_default();
+                    t.respond_clipboard_query(&selection, &text);
+                }
+            }
             TermEvent::Exit => {
                 // Guard against duplicate exit notifications so
                 // `terminal-exit-hook` only runs once per terminal.
@@ -468,5 +560,311 @@ impl Editor {
         }
         self.multiplexer_host_on_terminal_wakeup(id, cx);
         cx.notify();
+    }
+
+    // --- OSC 133 semantic prompt navigation & output copy -----------------
+
+    pub(super) fn terminal_prev_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.active_terminal_id() else {
+            self.echo("No active terminal", cx);
+            return;
+        };
+        let Some(t) = self.terminals.get(&tid) else {
+            return;
+        };
+        if t.jump_prev_prompt() {
+            cx.notify();
+        } else {
+            self.echo("No earlier prompt", cx);
+        }
+    }
+
+    pub(super) fn terminal_next_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.active_terminal_id() else {
+            self.echo("No active terminal", cx);
+            return;
+        };
+        let Some(t) = self.terminals.get(&tid) else {
+            return;
+        };
+        if t.jump_next_prompt() {
+            cx.notify();
+        } else {
+            self.echo("No later prompt", cx);
+        }
+    }
+
+    pub(super) fn terminal_copy_last_output(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.active_terminal_id() else {
+            self.echo("No active terminal", cx);
+            return;
+        };
+        let output = self
+            .terminals
+            .get(&tid)
+            .and_then(Terminal::last_command_output);
+        match output {
+            Some(text) if !text.is_empty() => {
+                let lines = text.lines().count();
+                self.set_clipboard(&text, cx);
+                self.echo(format!("Copied last command output ({lines} lines)"), cx);
+            }
+            Some(_) => self.echo("Last command produced no output", cx),
+            None => self.echo("No semantic prompt marks in terminal", cx),
+        }
+    }
+
+    // --- Scrollback search ------------------------------------------------
+
+    pub(super) fn terminal_search_start(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.active_terminal_id() else {
+            self.echo("No active terminal", cx);
+            return;
+        };
+        let Some(t) = self.terminals.get(&tid) else {
+            return;
+        };
+        let saved_display_offset = t.display_offset();
+        self.terminal_search = Some(TerminalSearchState {
+            term_id: tid,
+            query: String::new(),
+            case_sensitive: false,
+            matches: Vec::new(),
+            current: None,
+            saved_display_offset,
+        });
+        self.open_minibuffer("Term search: ", MinibufferPurpose::TerminalSearch, "", cx);
+    }
+
+    pub(super) fn terminal_search_update(&mut self, cx: &mut Context<Self>) {
+        let query = self
+            .minibuffer
+            .as_ref()
+            .map(|mb| mb.input.clone())
+            .unwrap_or_default();
+        let Some(st) = self.terminal_search.as_mut() else {
+            return;
+        };
+        let tid = st.term_id;
+        st.query = query.clone();
+        // Smart-case: uppercase letters in the query switch to case-sensitive matching.
+        st.case_sensitive = query.chars().any(char::is_uppercase);
+        let Some(t) = self.terminals.get(&tid) else {
+            return;
+        };
+        if query.is_empty() {
+            st.matches.clear();
+            st.current = None;
+            t.set_display_offset(st.saved_display_offset);
+            if let Some(mb) = self.minibuffer.as_mut() {
+                mb.message = String::new();
+            }
+            cx.notify();
+            return;
+        }
+        let matches = t.search_matches(&query, st.case_sensitive);
+        st.matches = matches;
+        if st.matches.is_empty() {
+            st.current = None;
+            if let Some(mb) = self.minibuffer.as_mut() {
+                mb.message = "[No matches]".into();
+            }
+        } else {
+            // Start from the most recent (bottom-most) match in the terminal.
+            let idx = st.matches.len() - 1;
+            st.current = Some(idx);
+            let target_line = st.matches[idx].line;
+            t.scroll_to_absolute_line(target_line);
+            if let Some(mb) = self.minibuffer.as_mut() {
+                mb.message = format!("[{}/{}]", idx + 1, st.matches.len());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn terminal_search_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(st) = self.terminal_search.as_mut() else {
+            return;
+        };
+        if st.matches.is_empty() {
+            return;
+        }
+        let len = st.matches.len() as isize;
+        let cur = st.current.unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        st.current = Some(next);
+        let target_line = st.matches[next].line;
+        let tid = st.term_id;
+        if let Some(t) = self.terminals.get(&tid) {
+            t.scroll_to_absolute_line(target_line);
+        }
+        if let Some(mb) = self.minibuffer.as_mut() {
+            mb.message = format!("[{}/{}]", next + 1, st.matches.len());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn terminal_search_accept(&mut self, cx: &mut Context<Self>) {
+        // Keep scrolled position and highlight until next key input or new search.
+        cx.notify();
+    }
+
+    pub(super) fn terminal_search_abort(&mut self, cx: &mut Context<Self>) {
+        if let Some(st) = self.terminal_search.take()
+            && let Some(t) = self.terminals.get(&st.term_id)
+        {
+            t.set_display_offset(st.saved_display_offset);
+        }
+        cx.notify();
+    }
+
+    /// Expose active scrollback search state for `TerminalElement` highlighting.
+    pub fn terminal_search_for(&self, id: u64) -> Option<&TerminalSearchState> {
+        self.terminal_search.as_ref().filter(|s| s.term_id == id)
+    }
+
+    // --- Hyperlink / URL / file:line hover & click ------------------------
+
+    pub(super) fn terminal_mouse_move(
+        &mut self,
+        pos: Point<Pixels>,
+        link_mod: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.pane_at_position(pos) else {
+            if self.terminal_hover.take().is_some() {
+                cx.notify();
+            }
+            return false;
+        };
+        let Some(tid) = self.pane_terminal_id(pane) else {
+            if self.terminal_hover.take().is_some() {
+                cx.notify();
+            }
+            return false;
+        };
+        let next = if link_mod
+            && let Some((row, col, _)) = self.terminal_cell_at(tid, pos)
+            && let Some(t) = self.terminals.get(&tid)
+        {
+            let fallback = PathBuf::from(&self.process_cwd);
+            t.link_at_viewport(row, col, &fallback)
+                .map(|(target, start_col, end_col)| TerminalHoverLink {
+                    term_id: tid,
+                    row,
+                    start_col,
+                    end_col,
+                    target,
+                })
+        } else {
+            None
+        };
+        let changed = match (&self.terminal_hover, &next) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.term_id != b.term_id
+                    || a.row != b.row
+                    || a.start_col != b.start_col
+                    || a.end_col != b.end_col
+                    || a.target != b.target
+            }
+            _ => true,
+        };
+        if changed {
+            if let Some(h) = &next {
+                let label = match &h.target {
+                    TermLinkTarget::Url(u) => format!("Open URL: {u}"),
+                    TermLinkTarget::File { path, line, col } => match (line, col) {
+                        (Some(l), Some(c)) => format!("Open {}:{l}:{c}", path.display()),
+                        (Some(l), None) => format!("Open {}:{l}", path.display()),
+                        _ => format!("Open {}", path.display()),
+                    },
+                };
+                self.echo(label, cx);
+            }
+            self.terminal_hover = next;
+            cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn terminal_link_click(
+        &mut self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.pane_at_position(pos) else {
+            return false;
+        };
+        let Some(tid) = self.pane_terminal_id(pane) else {
+            return false;
+        };
+        let Some((row, col, _)) = self.terminal_cell_at(tid, pos) else {
+            return false;
+        };
+        let fallback = PathBuf::from(&self.process_cwd);
+        let Some((target, _, _)) = self
+            .terminals
+            .get(&tid)
+            .and_then(|t| t.link_at_viewport(row, col, &fallback))
+        else {
+            return false;
+        };
+        match target {
+            TermLinkTarget::Url(url) => {
+                if let Err(e) = crate::update::open_url(&url) {
+                    self.echo(format!("Failed to open URL: {e}"), cx);
+                } else {
+                    self.echo(format!("Opened {url}"), cx);
+                }
+            }
+            TermLinkTarget::File { path, line, col } => {
+                self.open_file_at(path, line, col, cx);
+            }
+        }
+        true
+    }
+
+    /// Open `path` in the editor and jump to 1-based `(line, col)` once loaded.
+    pub(super) fn open_file_at(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let canonical = crate::remote::canonical(&path).unwrap_or(path);
+        if let Some(l) = line {
+            super::server::set_pending_goto(&canonical, l, col);
+        }
+        let path_str = canonical.to_string_lossy().into_owned();
+        self.find_file(&path_str, cx);
+        // If the buffer was already open, `find_file` switched synchronously and
+        // didn't go through `open_file`, so consume & apply the goto right now.
+        if let Some(goto) = super::server::take_server_goto(&canonical) {
+            if self.active.path.as_deref().is_some_and(|p| {
+                super::buffers::file_identity(p) == super::buffers::file_identity(&canonical)
+            }) {
+                self.goto_line_column(goto, cx);
+            } else {
+                // Async load is still in flight; put it back for `open_file`.
+                super::server::set_pending_goto(&canonical, goto.0, goto.1);
+            }
+        }
+    }
+
+    /// Expose hovered link span for `TerminalElement` underline + pointer cursor.
+    pub fn terminal_hover_for(&self, id: u64) -> Option<&TerminalHoverLink> {
+        self.terminal_hover.as_ref().filter(|h| h.term_id == id)
+    }
+
+    /// Drain evicted Kitty Graphics [`RenderImage`] handles so `TerminalElement::paint`
+    /// can drop them from GPUI's GPU sprite atlas.
+    pub fn drain_retired_terminal_images(&mut self, id: u64) -> Vec<Arc<RenderImage>> {
+        let mut out = std::mem::take(&mut self.retired_term_images);
+        if let Some(t) = self.terminals.get(&id) {
+            out.extend(t.drain_retired_images());
+        }
+        out
     }
 }

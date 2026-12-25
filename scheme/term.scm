@@ -1,6 +1,6 @@
 ;; requires: core
 
-;; term.scm — embedded terminal emulator (alacritty-backed).
+;; term.scm — embedded terminal emulator (rustty-backed).
 ;;
 ;; `M-x term` (or `ansi-term`) opens a full VT/ANSI terminal running your login
 ;; shell in a read-only `term-mode` buffer. While that buffer is focused, almost
@@ -38,9 +38,25 @@
         (term-open-args (car words) (cdr words)))))
 (define (term-run) (read-string "Run program: " 'term-run-command))
 
+;; OSC 133 semantic prompt navigation, output copy, and scrollback search.
+(define (term-prev-prompt) (terminal-prev-prompt))
+(define (term-next-prompt) (terminal-next-prompt))
+(define (term-copy-last-output) (terminal-copy-last-output))
+(define (term-search) (terminal-search))
+
 (register-command 'term)
 (register-command 'ansi-term)
 (register-command 'term-run)
+(register-command 'term-prev-prompt)
+(register-command 'term-next-prompt)
+(register-command 'term-copy-last-output)
+(register-command 'term-search)
+
+;; Mode-local shortcuts that stay with the editor (`cmd-*` chords bypass the PTY).
+(define-key "term" "cmd-up" 'term-prev-prompt)
+(define-key "term" "cmd-down" 'term-next-prompt)
+(define-key "term" "cmd-f" 'term-search)
+(define-key "term" "cmd-shift-c" 'term-copy-last-output)
 
 ;; When the shell exits (`exit`, C-d), kill its buffer rather than leave a dead
 ;; terminal behind. Opt out in init.scm with

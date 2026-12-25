@@ -1157,8 +1157,20 @@ impl Editor {
                 let initial = if visual { "'<,'>" } else { "" };
                 self.open_minibuffer(":", MinibufferPurpose::ExCommand, initial, cx);
             }
-            IsearchForward => self.isearch_start(Direction::Forward, cx),
-            IsearchBackward => self.isearch_start(Direction::Backward, cx),
+            IsearchForward => {
+                if self.active_terminal_id().is_some() {
+                    self.terminal_search_start(cx);
+                } else {
+                    self.isearch_start(Direction::Forward, cx);
+                }
+            }
+            IsearchBackward => {
+                if self.active_terminal_id().is_some() {
+                    self.terminal_search_start(cx);
+                } else {
+                    self.isearch_start(Direction::Backward, cx);
+                }
+            }
             other => return Err(other),
         }
         Ok(())
@@ -1378,6 +1390,10 @@ impl Editor {
                 }
             }
             MakeTerminal(args) => self.make_terminal(*args, cx),
+            TerminalPrevPrompt => self.terminal_prev_prompt(cx),
+            TerminalNextPrompt => self.terminal_next_prompt(cx),
+            TerminalCopyLastOutput => self.terminal_copy_last_output(cx),
+            TerminalSearch => self.terminal_search_start(cx),
             RunWithTimer { ms, callback } => self.run_with_timer(ms, callback, cx),
             other => return Err(other),
         }
@@ -1521,6 +1537,7 @@ impl Editor {
                 let touched_server = key == "server";
                 // `buffer-dropdown` toggles visibility of the built-in Buffers menu.
                 let touched_buffer_dropdown = key == "buffer-dropdown";
+                let touched_term_clipboard = key == "terminal-clipboard-policy";
                 let notify_key = (!self.config_pending).then(|| key.clone());
                 cx.update_global::<crate::settings::Settings, _>(|settings, _| {
                     settings.set(key, value);
@@ -1530,6 +1547,15 @@ impl Editor {
                 if let Some(ref k) = notify_key {
                     self.script
                         .dispatch_action("run-option-watchers", Some(k.as_str()));
+                }
+                if touched_term_clipboard {
+                    let policy = crate::terminal::parse_clipboard_policy(
+                        cx.global::<crate::settings::Settings>()
+                            .terminal_clipboard_policy(),
+                    );
+                    for term in self.terminals.values() {
+                        term.set_clipboard_policy(policy);
+                    }
                 }
                 if touched_buffer_dropdown {
                     if cx.global::<crate::settings::Settings>().buffer_dropdown() {

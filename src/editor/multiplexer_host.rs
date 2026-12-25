@@ -2780,8 +2780,9 @@ fn snapshot_terminal(term: &Terminal) -> WireTermSnapshot {
                 let pad = " ".repeat(c.col - col_cursor);
                 push_term_run(&mut runs, &pad, None, None, 0);
             }
-            let flags =
-                (u8::from(c.bold)) | (u8::from(c.italic) << 1) | (u8::from(c.underline) << 2);
+            let flags = (u8::from(c.bold))
+                | (u8::from(c.italic) << 1)
+                | (u8::from(c.underline_style != crate::terminal::TermUnderline::None) << 2);
             let mut s = String::new();
             s.push(c.ch);
             push_term_run(&mut runs, &s, Some(c.fg), c.bg, flags);

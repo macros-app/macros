@@ -18,6 +18,8 @@ pub struct TerminalSnapshot {
     pub rows: usize,
     pub lines: Vec<GridRow>,
     pub scrollback_count: usize,
+    /// Total scrollback rows evicted since session start (used to anchor Kitty graphics).
+    pub scrollback_evicted: usize,
     /// Number of lines scrolled back into history (`0` = live bottom viewport).
     pub display_offset: usize,
     pub cursor: CursorState,

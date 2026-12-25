@@ -10,17 +10,31 @@
 //! `TerminalElement` in `src/element/terminal.rs`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc::UnboundedSender;
+use gpui::RenderImage;
+pub use rustty::ClipboardPolicy;
 pub use rustty::Side;
+pub use rustty::UnderlineStyle as TermUnderline;
 use rustty::{
-    CellFlags, CursorShape, SelectionMode, ShellCommand, StyleFlags, TerminalConfiguration,
-    TerminalEvent, TerminalObservation, TerminalRgb, TerminalSession, UnderlineStyle,
+    CellFlags, CursorShape, GridPoint, KittyImage, KittyImageFormat, PromptMark, SearchMatch,
+    SelectionMode, ShellCommand, StyleFlags, TerminalColor, TerminalConfiguration, TerminalEvent,
+    TerminalObservation, TerminalRgb, TerminalSession,
 };
 
 /// How many lines of scrollback each terminal keeps.
 const SCROLLING_HISTORY: usize = 10_000;
+
+/// Parse a `terminal-clipboard-policy` option string into [`ClipboardPolicy`].
+pub fn parse_clipboard_policy(raw: &str) -> ClipboardPolicy {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" => ClipboardPolicy::Allow,
+        "deny" => ClipboardPolicy::Deny,
+        _ => ClipboardPolicy::WriteOnly,
+    }
+}
 
 /// Grid dimensions (columns × visible lines).
 #[derive(Clone, Copy)]
@@ -36,8 +50,58 @@ pub enum TermEvent {
     Wakeup,
     /// The program set the window title (e.g. shell `\e]0;…\a`).
     Title(String),
+    /// The shell reported its current working directory via `OSC 7`.
+    WorkingDirectory(String),
+    /// The program requested writing `text` to the system clipboard via `OSC 52`.
+    ClipboardWrite { selection: String, text: String },
+    /// The program queried the system clipboard via `OSC 52;c;?` (only when `Allow`).
+    ClipboardQuery { selection: String },
     /// The child process exited; the terminal is now dead.
     Exit,
+}
+
+/// Semantic prompt mark for a visible viewport row (derived from `OSC 133`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermPromptMark {
+    /// Active or not-yet-finished prompt (`OSC 133;A`).
+    Prompt,
+    /// Command launched from this prompt exited with status `0`.
+    Success,
+    /// Command launched from this prompt exited with a non-zero status.
+    Failure(i32),
+}
+
+/// Link target resolved from an OSC 8 hyperlink, auto-detected URL, or `file:line[:col]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermLinkTarget {
+    Url(String),
+    File {
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+    },
+}
+
+/// Decoded Kitty Graphics image ready for GPUI painting, cached by `(id, revision)`.
+struct CachedKittyImage {
+    revision: u64,
+    render_image: Arc<RenderImage>,
+    pixel_width: u32,
+    pixel_height: u32,
+}
+
+/// One visible Kitty Graphics image placement in viewport grid coordinates.
+#[derive(Clone)]
+pub struct TermImagePlacement {
+    pub image: Arc<RenderImage>,
+    /// Viewport row (may be negative if the top of the image scrolled above row 0).
+    pub row: i32,
+    pub col: usize,
+    pub columns: Option<usize>,
+    pub rows: Option<usize>,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub z_index: i32,
 }
 
 /// One running terminal: the backing [`TerminalSession`], observer token, and
@@ -48,11 +112,15 @@ pub struct Terminal {
     pub buffer_name: String,
     /// The latest window/shell title, shown in the mode line.
     pub title: String,
+    /// Latest working directory reported by `OSC 7` (or initial launch directory).
+    pub cwd: Option<PathBuf>,
     /// Set once the child process has exited.
     pub exited: bool,
     session: TerminalSession,
     _observation: TerminalObservation,
     size: TermSize,
+    image_cache: Mutex<HashMap<u32, CachedKittyImage>>,
+    retired_images: Mutex<Vec<Arc<RenderImage>>>,
 }
 
 impl Terminal {
@@ -73,6 +141,8 @@ impl Terminal {
         program: Option<(String, Vec<String>)>,
         working_directory: Option<PathBuf>,
         extra_env: &crate::process::EnvOverrides,
+        shell_integration: bool,
+        clipboard_policy: ClipboardPolicy,
         tx: UnboundedSender<(u64, TermEvent)>,
     ) -> std::io::Result<Self> {
         let columns = columns.max(1);
@@ -83,9 +153,10 @@ impl Terminal {
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         extra_env.apply_to_map(&mut env);
 
+        let initial_cwd = working_directory.clone();
         let command = match program {
             Some((prog, args)) => ShellCommand::command(prog, args, working_directory, env),
-            None => ShellCommand::default_shell(true, working_directory, env, false),
+            None => ShellCommand::default_shell(true, working_directory, env, shell_integration),
         };
 
         let config = TerminalConfiguration {
@@ -95,6 +166,7 @@ impl Terminal {
             term: "xterm-256color".to_string(),
             term_program: "Macros".to_string(),
             term_program_version: env!("CARGO_PKG_VERSION").to_string(),
+            clipboard_policy,
             ..TerminalConfiguration::default()
         };
 
@@ -103,6 +175,13 @@ impl Terminal {
             let mapped = match event {
                 TerminalEvent::DidUpdate { .. } => TermEvent::Wakeup,
                 TerminalEvent::TitleChanged(t) => TermEvent::Title(t),
+                TerminalEvent::WorkingDirectoryChanged(dir) => TermEvent::WorkingDirectory(dir),
+                TerminalEvent::ClipboardWrite { selection, text } => {
+                    TermEvent::ClipboardWrite { selection, text }
+                }
+                TerminalEvent::ClipboardQuery { selection } => {
+                    TermEvent::ClipboardQuery { selection }
+                }
                 TerminalEvent::ProcessExited { .. } => TermEvent::Exit,
                 _ => return,
             };
@@ -117,6 +196,7 @@ impl Terminal {
             id,
             buffer_name,
             title: String::new(),
+            cwd: initial_cwd,
             exited: false,
             session,
             _observation: observation,
@@ -124,6 +204,8 @@ impl Terminal {
                 columns,
                 screen_lines,
             },
+            image_cache: Mutex::new(HashMap::new()),
+            retired_images: Mutex::new(Vec::new()),
         })
     }
 
@@ -153,6 +235,149 @@ impl Terminal {
     /// snaps back from scrollback, matching every real terminal.
     pub fn scroll_to_bottom(&self) {
         self.session.scroll_to_bottom();
+    }
+
+    pub fn display_offset(&self) -> usize {
+        self.session.display_offset()
+    }
+
+    pub fn set_display_offset(&self, offset: usize) {
+        self.session.set_display_offset(offset);
+    }
+
+    pub fn scroll_to_absolute_line(&self, abs_line: usize) {
+        self.session.scroll_to_absolute_line(abs_line);
+    }
+
+    pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) {
+        self.session.set_clipboard_policy(policy);
+    }
+
+    pub fn respond_clipboard_query(&self, selection: &str, text: &str) {
+        self.session.respond_to_clipboard_query(selection, text);
+    }
+
+    pub fn size(&self) -> TermSize {
+        self.size
+    }
+
+    pub fn full_text(&self) -> String {
+        self.session.full_text()
+    }
+
+    pub fn prompt_line_indices(&self) -> Vec<usize> {
+        self.session.prompt_line_indices()
+    }
+
+    pub fn last_exit_code(&self) -> Option<i32> {
+        self.session.last_exit_code()
+    }
+
+    pub fn last_command_output(&self) -> Option<String> {
+        self.session.last_command_output()
+    }
+
+    /// Scroll to the previous OSC 133 prompt above the current viewport.
+    pub fn jump_prev_prompt(&self) -> bool {
+        let abs_top = self.session.with_terminal(|t, _| {
+            t.active_screen()
+                .scrollback
+                .len()
+                .saturating_sub(t.display_offset())
+        });
+        let prompts = self.session.prompt_line_indices();
+        // If we are at live bottom (`display_offset == 0`), pick the prompt before
+        // the current bottom prompt; otherwise pick the prompt strictly above `abs_top`.
+        let target = if self.session.display_offset() == 0 {
+            let cur_row = self.session.with_terminal(|t, _| {
+                let s = t.active_screen();
+                s.scrollback.len() + s.cursor.row
+            });
+            prompts.into_iter().rfind(|&line| line < cur_row)
+        } else {
+            prompts.into_iter().rfind(|&line| line < abs_top)
+        };
+        if let Some(line) = target {
+            self.session.scroll_to_absolute_line(line);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Scroll to the next OSC 133 prompt below the current viewport (or live bottom).
+    pub fn jump_next_prompt(&self) -> bool {
+        let (abs_top, rows) = self.session.with_terminal(|t, _| {
+            let top = t
+                .active_screen()
+                .scrollback
+                .len()
+                .saturating_sub(t.display_offset());
+            (top, t.rows())
+        });
+        let anchor = abs_top + rows / 2;
+        if let Some(line) = self.session.next_prompt_line(anchor) {
+            self.session.scroll_to_absolute_line(line);
+            true
+        } else if self.session.display_offset() > 0 {
+            self.session.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn search_matches(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        self.session.search_matches(query, case_sensitive)
+    }
+
+    /// Resolve an OSC 8 hyperlink, plain-text URL, or existing `file[:line[:col]]`
+    /// path at viewport coordinates `(row, col)`.
+    pub fn link_at_viewport(
+        &self,
+        row: usize,
+        col: usize,
+        fallback_cwd: &Path,
+    ) -> Option<(TermLinkTarget, usize, usize)> {
+        let abs_line = self.session.with_terminal(|t, _| {
+            let scr = t.active_screen();
+            let top = scr.scrollback.len().saturating_sub(t.display_offset());
+            let line = top + row;
+            (line < scr.total_lines()).then_some(line)
+        })?;
+        if let Some((url, start, end)) = self.session.url_at(GridPoint::new(abs_line, col)) {
+            if let Some(path) = parse_file_url(&url) {
+                return Some((
+                    TermLinkTarget::File {
+                        path,
+                        line: None,
+                        col: None,
+                    },
+                    start,
+                    end,
+                ));
+            }
+            return Some((TermLinkTarget::Url(url), start, end));
+        }
+        let (text, char_cols) = self.session.row_plain_text_with_cols(abs_line)?;
+        let base_dir = self.cwd.as_deref().unwrap_or(fallback_cwd);
+        detect_file_ref_at(&text, &char_cols, col, base_dir)
+    }
+
+    /// Drain evicted Kitty [`RenderImage`] handles so the painter can free their
+    /// GPU sprite atlas tiles via `window.drop_image`.
+    pub fn drain_retired_images(&self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut *self.retired_images.lock().unwrap())
+    }
+
+    /// Move all cached Kitty images into a returned vec (used when killing a terminal).
+    pub fn take_all_cached_images(&self) -> Vec<Arc<RenderImage>> {
+        let mut out = self.drain_retired_images();
+        let mut cache = self.image_cache.lock().unwrap();
+        for (_, entry) in cache.drain() {
+            out.push(entry.render_image);
+        }
+        out
     }
 
     /// Resize the grid to `columns × screen_lines`, no-op if unchanged. Resizes
@@ -243,7 +468,26 @@ impl Terminal {
                         fg_rgb = fg_rgb.dim();
                     }
                     let paint_bg = bg_rgb != dbg;
-                    let underline = style.underline_style != UnderlineStyle::None;
+                    let underline_style = style.underline_style;
+                    let underline_color = if underline_style != TermUnderline::None
+                        && style.underline_color != TerminalColor::Default
+                    {
+                        Some(
+                            snap.palette
+                                .resolve_with_host_theme(
+                                    style.underline_color,
+                                    true,
+                                    &sys,
+                                    dfg,
+                                    dbg,
+                                )
+                                .to_hex(),
+                        )
+                    } else {
+                        None
+                    };
+                    let strikethrough = style.flags.contains(StyleFlags::STRIKETHROUGH);
+                    let has_hyperlink = cell.hyperlink_id != 0;
 
                     let ch = if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
                         ' '
@@ -257,7 +501,12 @@ impl Terminal {
                         char::from_u32(cell.codepoint).unwrap_or(' ')
                     };
 
-                    if ch == ' ' && !paint_bg && !underline {
+                    if ch == ' '
+                        && !paint_bg
+                        && underline_style == TermUnderline::None
+                        && !strikethrough
+                        && !has_hyperlink
+                    {
                         continue;
                     }
                     cells.push(TermCell {
@@ -268,11 +517,28 @@ impl Terminal {
                         bg: paint_bg.then(|| bg_rgb.to_hex()),
                         bold: style.flags.contains(StyleFlags::BOLD),
                         italic: style.flags.contains(StyleFlags::ITALIC),
-                        underline,
+                        underline_style,
+                        underline_color,
+                        strikethrough,
+                        has_hyperlink,
                         wide: cell.is_wide(),
                     });
                 }
             }
+
+            let prompt_marks: Vec<Option<TermPromptMark>> = snap
+                .lines
+                .iter()
+                .take(rows)
+                .map(|row| match row.prompt_mark {
+                    Some(PromptMark::PromptStart) => match row.command_exit_code {
+                        Some(0) => Some(TermPromptMark::Success),
+                        Some(code) => Some(TermPromptMark::Failure(code)),
+                        None => Some(TermPromptMark::Prompt),
+                    },
+                    _ => None,
+                })
+                .collect();
 
             let cursor = if !snap.cursor.visible {
                 None
@@ -302,15 +568,244 @@ impl Terminal {
                 })
             });
 
+            // Sync Kitty Graphics image cache and resolve visible placements.
+            let mut images = Vec::new();
+            {
+                let mut cache = self.image_cache.lock().unwrap();
+                let mut retired = self.retired_images.lock().unwrap();
+                cache.retain(|id, entry| {
+                    let keep = snap
+                        .graphics
+                        .images
+                        .get(id)
+                        .is_some_and(|img| img.revision == entry.revision);
+                    if !keep {
+                        retired.push(entry.render_image.clone());
+                    }
+                    keep
+                });
+                for pl in &snap.graphics.placements {
+                    if pl.is_alternate_screen != snap.is_alternate_screen {
+                        continue;
+                    }
+                    let Some(img) = snap.graphics.images.get(&pl.image_id) else {
+                        continue;
+                    };
+                    let cached = match cache.get(&pl.image_id) {
+                        Some(entry) if entry.revision == img.revision => entry,
+                        _ => {
+                            let Some(decoded) = decode_kitty_image(img) else {
+                                continue;
+                            };
+                            cache.insert(pl.image_id, decoded);
+                            cache.get(&pl.image_id).unwrap()
+                        }
+                    };
+                    let vrow = if snap.is_alternate_screen {
+                        pl.row as i32
+                    } else {
+                        let evicted_delta =
+                            snap.scrollback_evicted.saturating_sub(pl.evicted_base) as i32;
+                        pl.row as i32 - evicted_delta - viewport_top
+                    };
+                    images.push(TermImagePlacement {
+                        image: cached.render_image.clone(),
+                        row: vrow,
+                        col: pl.col,
+                        columns: pl.columns,
+                        rows: pl.rows,
+                        pixel_width: cached.pixel_width,
+                        pixel_height: cached.pixel_height,
+                        z_index: pl.z_index,
+                    });
+                }
+            }
+
             TermSnapshot {
                 cols,
                 rows,
                 cells,
                 cursor,
                 selection,
+                prompt_marks,
+                images,
+                display_offset: snap.display_offset,
+                scrollback_count: snap.scrollback_count,
             }
         })
     }
+}
+
+/// Decode a [`KittyImage`] (`Png`, `Rgba32`, or `Rgb24`) into a BGRA8 GPUI [`RenderImage`].
+fn decode_kitty_image(img: &KittyImage) -> Option<CachedKittyImage> {
+    let rgba: image::RgbaImage = match img.format {
+        KittyImageFormat::Png => image::load_from_memory(&img.data).ok()?.into_rgba8(),
+        KittyImageFormat::Rgba32 => {
+            let w = u32::try_from(img.pixel_width).ok()?;
+            let h = u32::try_from(img.pixel_height).ok()?;
+            let needed = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            if w == 0 || h == 0 || img.data.len() < needed {
+                return None;
+            }
+            image::RgbaImage::from_raw(w, h, img.data[..needed].to_vec())?
+        }
+        KittyImageFormat::Rgb24 => {
+            let w = u32::try_from(img.pixel_width).ok()?;
+            let h = u32::try_from(img.pixel_height).ok()?;
+            let needed = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+            if w == 0 || h == 0 || img.data.len() < needed {
+                return None;
+            }
+            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for chunk in img.data[..needed].as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            image::RgbaImage::from_raw(w, h, out)?
+        }
+    };
+    let (pixel_width, pixel_height) = rgba.dimensions();
+    let mut bgra = rgba;
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let frame = image::Frame::new(bgra);
+    Some(CachedKittyImage {
+        revision: img.revision,
+        render_image: Arc::new(RenderImage::new(vec![frame])),
+        pixel_width,
+        pixel_height,
+    })
+}
+
+/// Convert a local `file://` URL to a [`PathBuf`].
+fn parse_file_url(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let path_str = if rest.starts_with('/') {
+        rest
+    } else if let Some(after_host) = rest.strip_prefix("localhost/") {
+        return Some(PathBuf::from(format!("/{after_host}")));
+    } else {
+        let idx = rest.find('/')?;
+        &rest[idx..]
+    };
+    let mut out = Vec::with_capacity(path_str.len());
+    let bytes = path_str.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(s, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    let p = PathBuf::from(decoded);
+    p.exists().then_some(p)
+}
+
+/// Detect an existing `file[:line[:col]]` reference under grid column `col` in a row.
+pub(crate) fn detect_file_ref_at(
+    text: &str,
+    char_cols: &[usize],
+    col: usize,
+    base_dir: &Path,
+) -> Option<(TermLinkTarget, usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || char_cols.len() != chars.len() {
+        return None;
+    }
+    let center = char_cols.iter().position(|&c| c == col || c + 1 == col)?;
+    if chars[center].is_whitespace() {
+        return None;
+    }
+    let mut start = center;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    let mut end = center;
+    while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
+        end += 1;
+    }
+    // Trim surrounding punctuation common in compiler diagnostics and quotes.
+    while start <= end
+        && matches!(
+            chars[start],
+            '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';'
+        )
+    {
+        start += 1;
+    }
+    while end >= start
+        && matches!(
+            chars[end],
+            '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '.'
+        )
+    {
+        if end == 0 {
+            return None;
+        }
+        end -= 1;
+    }
+    if start > end {
+        return None;
+    }
+    let token: String = chars[start..=end].iter().collect();
+    let (raw_path, line, col_num) = split_path_line_col(&token);
+    if raw_path.is_empty() || (!raw_path.contains('/') && !raw_path.contains('.')) {
+        return None;
+    }
+    let candidate = if let Some(rest) = raw_path.strip_prefix("~/") {
+        crate::runtime::home_dir()?.join(rest)
+    } else {
+        let p = Path::new(raw_path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        }
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    Some((
+        TermLinkTarget::File {
+            path: candidate,
+            line,
+            col: col_num,
+        },
+        char_cols[start],
+        char_cols[end],
+    ))
+}
+
+/// Split `path[:line[:col]]` from the right (preserving Windows drive letters like `C:\...`).
+fn split_path_line_col(token: &str) -> (&str, Option<usize>, Option<usize>) {
+    let mut parts = token.rsplitn(3, ':');
+    let last = parts.next().unwrap_or("");
+    let Some(mid) = parts.next() else {
+        return (token, None, None);
+    };
+    if let Ok(n1) = last.parse::<usize>()
+        && n1 > 0
+    {
+        if let Some(head) = parts.next()
+            && !head.is_empty()
+            && let Ok(n2) = mid.parse::<usize>()
+            && n2 > 0
+        {
+            return (head, Some(n2), Some(n1));
+        }
+        if !mid.is_empty() {
+            return (mid, Some(n1), None);
+        }
+    }
+    (token, None, None)
 }
 
 /// A plain-data render snapshot of the visible terminal grid — decoupled from
@@ -324,6 +819,14 @@ pub struct TermSnapshot {
     pub cursor: Option<TermCursor>,
     /// The active mouse selection, if any (viewport rows; may extend off-screen).
     pub selection: Option<TermSelection>,
+    /// Optional OSC 133 semantic prompt mark per visible row (`0..rows`).
+    pub prompt_marks: Vec<Option<TermPromptMark>>,
+    /// Visible Kitty Graphics Protocol image placements.
+    pub images: Vec<TermImagePlacement>,
+    /// Lines scrolled back into scrollback (`0` = live bottom).
+    pub display_offset: usize,
+    /// Total scrollback lines available above the live screen.
+    pub scrollback_count: usize,
 }
 
 /// A selection region in viewport coordinates. Rows are `i32` because the
@@ -347,7 +850,11 @@ pub struct TermCell {
     pub bg: Option<u32>,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline_style: TermUnderline,
+    /// Optional explicit SGR 58 underline color (`0xRRGGBB`); `None` uses `fg`.
+    pub underline_color: Option<u32>,
+    pub strikethrough: bool,
+    pub has_hyperlink: bool,
     /// A double-width (CJK/emoji) glyph: it owns this column *and* the next,
     /// whose spacer cell is omitted from the snapshot.
     pub wide: bool,
@@ -441,6 +948,8 @@ mod tests {
             )),
             None,
             &Default::default(),
+            false,
+            ClipboardPolicy::WriteOnly,
             tx,
         )
         .expect("spawn pty");
@@ -484,6 +993,8 @@ mod tests {
             )),
             None,
             &Default::default(),
+            false,
+            ClipboardPolicy::WriteOnly,
             tx,
         )
         .expect("spawn pty");
@@ -519,6 +1030,8 @@ mod tests {
             )),
             None,
             &Default::default(),
+            false,
+            ClipboardPolicy::WriteOnly,
             tx,
         )
         .expect("spawn pty");
@@ -540,5 +1053,92 @@ mod tests {
 
         term.selection_clear();
         assert_eq!(term.selection_text(), None);
+    }
+
+    #[test]
+    fn clipboard_policy_parsing() {
+        assert_eq!(
+            parse_clipboard_policy("write-only"),
+            ClipboardPolicy::WriteOnly
+        );
+        assert_eq!(parse_clipboard_policy("allow"), ClipboardPolicy::Allow);
+        assert_eq!(parse_clipboard_policy("DENY"), ClipboardPolicy::Deny);
+        assert_eq!(
+            parse_clipboard_policy("unknown"),
+            ClipboardPolicy::WriteOnly
+        );
+    }
+
+    #[test]
+    fn detects_existing_file_line_col_references() {
+        let dir = std::env::temp_dir().join(format!("macros-term-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let line = "error at (sample.rs:42:10): boom";
+        let cols: Vec<usize> = (0..line.chars().count()).collect();
+        let (target, s, e) = detect_file_ref_at(line, &cols, 14, &dir).expect("should match");
+        assert_eq!(
+            target,
+            TermLinkTarget::File {
+                path: file.clone(),
+                line: Some(42),
+                col: Some(10),
+            }
+        );
+        assert_eq!(&line[s..=e], "sample.rs:42:10");
+
+        // Non-existent path returns None.
+        let miss = "missing.rs:10:2";
+        let mcols: Vec<usize> = (0..miss.chars().count()).collect();
+        assert!(detect_file_ref_at(miss, &mcols, 3, &dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_kitty_rgb_rgba_and_png_images() {
+        let rgb_img = KittyImage {
+            id: 1,
+            format: KittyImageFormat::Rgb24,
+            pixel_width: 2,
+            pixel_height: 1,
+            data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
+            revision: 1,
+        };
+        let dec = decode_kitty_image(&rgb_img).expect("rgb decode");
+        assert_eq!((dec.pixel_width, dec.pixel_height), (2, 1));
+
+        let rgba_img = KittyImage {
+            id: 2,
+            format: KittyImageFormat::Rgba32,
+            pixel_width: 1,
+            pixel_height: 1,
+            data: Arc::new(vec![10, 20, 30, 255]),
+            revision: 2,
+        };
+        let dec = decode_kitty_image(&rgba_img).expect("rgba decode");
+        assert_eq!((dec.pixel_width, dec.pixel_height), (1, 1));
+
+        // 1x1 PNG encoded on the fly via the `image` crate.
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let png_img = KittyImage {
+            id: 3,
+            format: KittyImageFormat::Png,
+            pixel_width: 0,
+            pixel_height: 0,
+            data: Arc::new(png_bytes),
+            revision: 3,
+        };
+        let dec = decode_kitty_image(&png_img).expect("png decode");
+        assert_eq!((dec.pixel_width, dec.pixel_height), (2, 2));
     }
 }

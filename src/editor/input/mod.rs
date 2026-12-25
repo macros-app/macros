@@ -327,6 +327,18 @@ impl Editor {
             // M-r within isearch: toggle regexp matching.
             self.isearch_toggle_regexp(cx);
             cx.stop_propagation();
+        } else if self.is_terminal_search()
+            && ks.modifiers.control
+            && (ks.key == "s" || ks.key == "n")
+        {
+            self.terminal_search_step(1, cx);
+            cx.stop_propagation();
+        } else if self.is_terminal_search()
+            && ks.modifiers.control
+            && (ks.key == "r" || ks.key == "p")
+        {
+            self.terminal_search_step(-1, cx);
+            cx.stop_propagation();
         } else if ks.modifiers.platform
             && ks.key == "v"
             && !ks.modifiers.control

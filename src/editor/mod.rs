@@ -258,6 +258,8 @@ enum MinibufferPurpose {
     /// Grid `/` (forward) / `C-r` / `?` (backward): search cell contents
     /// (regex).
     GridSearch(Direction),
+    /// Incremental search across the active terminal's scrollback + viewport.
+    TerminalSearch,
     /// Grid helix `s`: put a cursor on each selected cell matching a regex.
     GridSelectMatching,
     /// Saving a CSV grid that holds formulas: the `.xlsx` path to save as.
@@ -1005,6 +1007,13 @@ pub struct Editor {
     term_events_tx: futures::channel::mpsc::UnboundedSender<(u64, TermEvent)>,
     /// Keeps the terminal-event drain task alive.
     terminal_task: Option<Task<()>>,
+    /// Active scrollback search state for a terminal pane (highlights & stepping).
+    terminal_search: Option<terminal::TerminalSearchState>,
+    /// Currently hovered hyperlink / URL / `file:line` target in a terminal pane.
+    terminal_hover: Option<terminal::TerminalHoverLink>,
+    /// Retired Kitty Graphics [`RenderImage`] handles from closed terminals,
+    /// freed on the next paint pass via `window.drop_image`.
+    retired_term_images: Vec<Arc<gpui::RenderImage>>,
     /// Full-sync LSP coalescing: an edit to a full-document-sync server records
     /// the active `(language, uri)` here instead of serializing and shipping the
     /// whole document on every keystroke. Flushed on a short debounce (so live
@@ -1749,6 +1758,9 @@ impl Editor {
             lsp_fullsync_dirty: None,
             lsp_flush_tx,
             terminal_task: None,
+            terminal_search: None,
+            terminal_hover: None,
+            retired_term_images: Vec::new(),
             terminal_geom: HashMap::new(),
             terminal_drag: None,
             hex_ui: Default::default(),
@@ -2344,10 +2356,12 @@ impl Editor {
             .path
             .as_deref()
             .and_then(crate::remote::parent_of)
-            .map_or_else(
-                || self.process_cwd.clone(),
-                |d| d.to_string_lossy().into_owned(),
-            );
+            .map(|d| d.to_string_lossy().into_owned())
+            .or_else(|| {
+                self.active_terminal_cwd()
+                    .map(|d| d.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| self.process_cwd.clone());
         let region = self.region().map(|r| (r.start, r.end));
         let selections = self.all_selections();
         let props = self

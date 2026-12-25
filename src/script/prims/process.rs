@@ -186,6 +186,22 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 id as usize
             },
         );
+        let q = queue.clone();
+        reg.register_fn("terminal-prev-prompt", move || {
+            q.push(EditorCommand::TerminalPrevPrompt);
+        });
+        let q = queue.clone();
+        reg.register_fn("terminal-next-prompt", move || {
+            q.push(EditorCommand::TerminalNextPrompt);
+        });
+        let q = queue.clone();
+        reg.register_fn("terminal-copy-last-output", move || {
+            q.push(EditorCommand::TerminalCopyLastOutput);
+        });
+        let q = queue.clone();
+        reg.register_fn("terminal-search", move || {
+            q.push(EditorCommand::TerminalSearch);
+        });
     }
 }
 

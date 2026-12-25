@@ -59,6 +59,7 @@ pub struct Terminal {
     pub title: String,
     pub icon_title: String,
     pub working_directory: Option<String>,
+    pub(crate) last_exit_code: Option<i32>,
     pub callbacks: TerminalCallbacks,
     pixel_width: usize,
     pixel_height: usize,
@@ -102,6 +103,7 @@ impl Terminal {
             title: String::new(),
             icon_title: String::new(),
             working_directory: None,
+            last_exit_code: None,
             callbacks,
             pixel_width: 0,
             pixel_height: 0,
@@ -179,6 +181,35 @@ impl Terminal {
             self.display_offset = 0;
             self.generation = self.generation.wrapping_add(1);
         }
+    }
+
+    /// Sets the viewport scroll offset directly (clamped to `0..=scrollback.len()`).
+    pub fn set_display_offset(&mut self, offset: usize) {
+        if self.modes.alternate_screen {
+            return;
+        }
+        let clamped = offset.min(self.primary_screen.scrollback.len());
+        if self.display_offset != clamped {
+            self.display_offset = clamped;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Scrolls the primary viewport so `abs_line` is visible (centered when possible).
+    pub fn scroll_to_absolute_line(&mut self, abs_line: usize) {
+        if self.modes.alternate_screen {
+            return;
+        }
+        let sb_len = self.primary_screen.scrollback.len();
+        let half = self.primary_screen.rows() / 2;
+        let desired_top = abs_line.saturating_sub(half);
+        let offset = sb_len.saturating_sub(desired_top);
+        self.set_display_offset(offset);
+    }
+
+    /// Returns the most recent exit code reported via `OSC 133;D;<code>`.
+    pub fn last_exit_code(&self) -> Option<i32> {
+        self.last_exit_code
     }
 
     pub fn theme(&self) -> &TerminalTheme {
@@ -286,6 +317,7 @@ impl Terminal {
             rows: scr.rows(),
             lines,
             scrollback_count: sb_len,
+            scrollback_evicted: scr.scrollback.total_evicted(),
             display_offset: off,
             cursor: scr.cursor,
             styles: self.styles.clone(),
@@ -368,6 +400,7 @@ impl Terminal {
         self.last_printed_char = None;
         self.frozen_sync_snapshot = None;
         self.display_offset = 0;
+        self.last_exit_code = None;
         if let Some(ref mut p) = self.parser {
             p.reset();
         }
@@ -402,7 +435,10 @@ impl Terminal {
             let Some(row) = scr.row_at_absolute_line(line_idx) else {
                 continue;
             };
-            let text = self.row_plain_text(row);
+            let (text, char_cols) = row.plain_text_with_cols(&self.graphemes);
+            if text.is_empty() {
+                continue;
+            }
             let haystack = if case_sensitive {
                 text
             } else {
@@ -411,11 +447,23 @@ impl Terminal {
             let mut byte_start = 0;
             while let Some(rel) = haystack[byte_start..].find(&needle) {
                 let abs_byte = byte_start + rel;
-                let col = haystack[..abs_byte].chars().count();
+                let char_start = haystack[..abs_byte].chars().count();
+                let char_end = (char_start + needle_chars).saturating_sub(1);
+                let start_col = char_cols.get(char_start).copied().unwrap_or(char_start);
+                let end_col = char_cols
+                    .get(char_end)
+                    .copied()
+                    .map(|c| {
+                        let extra =
+                            usize::from(row.cells.get(c).is_some_and(|cell| cell.is_wide()));
+                        c + extra
+                    })
+                    .unwrap_or(start_col + needle_chars.saturating_sub(1));
+                let length = end_col.saturating_sub(start_col) + 1;
                 hits.push(SearchMatch {
                     line: line_idx,
-                    start_col: col,
-                    length: needle_chars,
+                    start_col,
+                    length,
                 });
                 byte_start = abs_byte + needle.len();
             }
@@ -491,8 +539,65 @@ impl Terminal {
             return Some((link.uri.clone(), start, end));
         }
         let row = self.active_screen().row_at_absolute_line(point.line)?;
-        let text = self.row_plain_text(row);
-        UrlDetector::url_at(point.col, &text, point.line).map(|d| (d.url, d.start_col, d.end_col))
+        let (text, char_cols) = row.plain_text_with_cols(&self.graphemes);
+        if char_cols.is_empty() {
+            return None;
+        }
+        // Map grid column `point.col` back to the char index in `text`.
+        let char_idx = char_cols.iter().position(|&c| {
+            c == point.col
+                || (c + 1 == point.col && row.cells.get(c).is_some_and(|cell| cell.is_wide()))
+        })?;
+        UrlDetector::url_at(char_idx, &text, point.line).map(|d| {
+            let start_col = char_cols.get(d.start_col).copied().unwrap_or(d.start_col);
+            let end_col = char_cols
+                .get(d.end_col)
+                .copied()
+                .map(|c| c + usize::from(row.cells.get(c).is_some_and(|cell| cell.is_wide())))
+                .unwrap_or(d.end_col);
+            (d.url, start_col, end_col)
+        })
+    }
+
+    /// Returns the output text of the most recently executed (or completed) OSC 133 command.
+    pub fn last_command_output(&self) -> Option<String> {
+        let scr = self.active_screen();
+        let prompts = self.prompt_line_indices();
+        if prompts.is_empty() {
+            return None;
+        }
+        // Pick the latest prompt that has executed a command (preferring a finished command
+        // when the shell has already drawn the next empty prompt at `prompts.last()`).
+        let (prompt_idx, end_line) = if prompts.len() >= 2 {
+            let last_p = *prompts.last().unwrap();
+            let last_has_cmd = scr
+                .row_at_absolute_line(last_p)
+                .is_some_and(|r| r.command_executed);
+            if last_has_cmd {
+                (last_p, scr.total_lines())
+            } else {
+                (prompts[prompts.len() - 2], last_p)
+            }
+        } else {
+            (prompts[0], scr.total_lines())
+        };
+        // Find where command output begins: the line after `OSC 133;C` if it fired on the
+        // prompt row, or the `133;C` row itself if it fired on a subsequent row, else `prompt + 1`.
+        let mut start_line = prompt_idx + 1;
+        for line in prompt_idx..end_line {
+            if let Some(row) = scr.row_at_absolute_line(line)
+                && row.command_executed
+            {
+                start_line = if line == prompt_idx { line + 1 } else { line };
+                break;
+            }
+        }
+        if start_line >= end_line {
+            return Some(String::new());
+        }
+        let raw = self.text_in_line_range(start_line..end_line);
+        let trimmed = raw.trim_end_matches('\n').to_string();
+        Some(trimmed)
     }
 
     /// Returns absolute line numbers of all OSC 133 semantic prompt starts.

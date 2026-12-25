@@ -273,6 +273,7 @@ impl Editor {
             .as_ref()
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
+            .or_else(|| self.active_terminal_cwd())
             .unwrap_or_else(|| std::path::PathBuf::from(&self.process_cwd));
         let mut initial = dir.to_string_lossy().into_owned();
         if !initial.ends_with('/') {
@@ -293,6 +294,8 @@ impl Editor {
         }
         if self.is_isearch() {
             self.isearch_update(cx);
+        } else if self.is_terminal_search() {
+            self.terminal_search_update(cx);
         }
         self.mb_dynamic_requery();
     }
@@ -341,6 +344,8 @@ impl Editor {
                 st.from = st.origin;
             }
             self.isearch_update(cx);
+        } else if self.is_terminal_search() {
+            self.terminal_search_update(cx);
         }
         self.mb_dynamic_requery();
     }
@@ -368,9 +373,20 @@ impl Editor {
         )
     }
 
+    /// Whether a terminal scrollback search minibuffer is currently open.
+    pub(super) fn is_terminal_search(&self) -> bool {
+        matches!(
+            self.minibuffer.as_ref().map(|mb| &mb.purpose),
+            Some(MinibufferPurpose::TerminalSearch)
+        )
+    }
+
     pub(super) fn mb_delete(&mut self, cx: &mut Context<Self>) {
         if self.minibuffer.as_mut().is_some_and(Minibuffer::delete) {
             cx.notify();
+        }
+        if self.is_terminal_search() {
+            self.terminal_search_update(cx);
         }
         self.mb_dynamic_requery();
     }
@@ -410,12 +426,16 @@ impl Editor {
         // Aborting an incremental search returns point to where it began and
         // drops the match highlight (Emacs C-g out of isearch).
         let isearch = self.is_isearch();
+        let term_search = self.is_terminal_search();
         let grammar_confirm = matches!(
             self.minibuffer.as_ref().map(|m| &m.purpose),
             Some(MinibufferPurpose::ConfirmGrammarInstall)
         );
         if let Some(old) = self.minibuffer.take() {
             self.mb_cancelled(old);
+        }
+        if term_search {
+            self.terminal_search_abort(cx);
         }
         if self.multiplexer_clients.active_remote_prompt.is_some() {
             self.multiplexer_client_submit_prompt_response(None, cx);
@@ -494,6 +514,7 @@ impl Editor {
                 | MinibufferPurpose::ExCommand
                 | MinibufferPurpose::GridGoto
                 | MinibufferPurpose::GridSearch(_)
+                | MinibufferPurpose::TerminalSearch
                 | MinibufferPurpose::GridSelectMatching
                 | MinibufferPurpose::GridSaveAsXlsx
                 | MinibufferPurpose::GridFilter(_)
@@ -675,6 +696,9 @@ impl Editor {
                 if !input.is_empty() {
                     self.grid_search(&input, dir.is_forward(), cx);
                 }
+            }
+            MinibufferPurpose::TerminalSearch => {
+                self.terminal_search_accept(cx);
             }
             MinibufferPurpose::GridSelectMatching => {
                 if !input.is_empty() {

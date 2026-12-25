@@ -357,6 +357,28 @@ impl TerminalSession {
             .broadcast(TerminalEvent::DidUpdate { generation });
     }
 
+    pub fn display_offset(&self) -> usize {
+        self.inner.with_terminal_locked(|t| t.display_offset())
+    }
+
+    pub fn set_display_offset(&self, offset: usize) {
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.set_display_offset(offset);
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
+    pub fn scroll_to_absolute_line(&self, abs_line: usize) {
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.scroll_to_absolute_line(abs_line);
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
     pub fn resize(&self, cols: usize, rows: usize, pixel_width: usize, pixel_height: usize) {
         let (c, r, generation) = self.inner.with_terminal_locked(|term| {
             term.resize(cols, rows, pixel_width, pixel_height);
@@ -573,6 +595,21 @@ impl TerminalSession {
         self.prompt_line_indices()
             .into_iter()
             .rfind(|&line| line < before)
+    }
+
+    pub fn last_exit_code(&self) -> Option<i32> {
+        self.inner.with_terminal_locked(|t| t.last_exit_code())
+    }
+
+    pub fn last_command_output(&self) -> Option<String> {
+        self.inner.with_terminal_locked(|t| t.last_command_output())
+    }
+
+    pub fn row_plain_text_with_cols(&self, abs_line: usize) -> Option<(String, Vec<usize>)> {
+        self.inner.with_terminal_locked(|t| {
+            let row = t.active_screen().row_at_absolute_line(abs_line)?;
+            Some(row.plain_text_with_cols(&t.graphemes))
+        })
     }
 }
 

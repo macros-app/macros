@@ -764,6 +764,51 @@ impl Editor {
             out.push_str(&grid_text(g, lines, faces));
             return Ok(out);
         }
+        if let Some(term) = self.terminals.values().find(|t| t.buffer_name == doc.name) {
+            let sz = term.size();
+            let prompts = term.prompt_line_indices();
+            out.push_str(&format!(
+                "terminal: {}x{}  title: {:?}  cwd: {}  exited: {}",
+                sz.columns,
+                sz.screen_lines,
+                term.title,
+                term.cwd
+                    .as_deref()
+                    .map_or("(none)".into(), |p| p.display().to_string()),
+                term.exited,
+            ));
+            if let Some(code) = term.last_exit_code() {
+                out.push_str(&format!("  last_exit_code: {code}"));
+            }
+            if !prompts.is_empty() {
+                let list = prompts
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                out.push_str(&format!("  prompts: [{list}]"));
+            }
+            out.push('\n');
+            let full = term.full_text();
+            let all_lines: Vec<&str> = full.split('\n').collect();
+            let total_term_lines = all_lines.len();
+            let (from, to) = match lines {
+                None => (0, total_term_lines),
+                Some((s, e)) => (
+                    s.min(total_term_lines),
+                    e.min(total_term_lines).max(s.min(total_term_lines)),
+                ),
+            };
+            if lines.is_some() {
+                out.push_str(&format!("showing lines {from}..{to} (0-based)\n"));
+            }
+            out.push_str("---\n");
+            if from < to {
+                out.push_str(&all_lines[from..to].join("\n"));
+                out.push('\n');
+            }
+            return Ok(out);
+        }
         if current {
             let point = self.point();
             let (line, col) = buffer.byte_to_position(point);

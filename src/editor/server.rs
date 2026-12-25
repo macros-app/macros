@@ -26,6 +26,14 @@ pub(super) fn take_server_goto(path: &Path) -> Option<Goto> {
     map.remove(&file_identity(path))
 }
 
+/// Queue a 1-based `(line, col)` jump for `path` once its async file load completes.
+pub(super) fn set_pending_goto(path: &Path, line: usize, col: Option<usize>) {
+    let mut pending = PENDING_GOTO.lock().unwrap();
+    pending
+        .get_or_insert_with(HashMap::new)
+        .insert(file_identity(path), (line, col));
+}
+
 /// A buffer visiting `path` was killed: it no longer holds up any client.
 pub(super) fn server_buffer_killed(path: Option<&Path>) {
     if let Some(path) = path

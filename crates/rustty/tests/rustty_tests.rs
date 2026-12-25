@@ -285,7 +285,10 @@ fn osc_protocols_and_kitty_graphics() {
     ));
     term.feed_str(&format!("\x1b_Gm=0;{}\x1b\\", &b64[mid..]));
 
-    assert_eq!(term.graphics.images.get(&42).unwrap().data, raw_pixels);
+    assert_eq!(
+        term.graphics.images.get(&42).unwrap().data.as_slice(),
+        raw_pixels.as_slice()
+    );
     assert_eq!(term.graphics.placements.len(), 1);
     assert_eq!(term.graphics.placements[0].image_id, 42);
     assert!(
@@ -549,6 +552,43 @@ fn vt_high_throughput_stream_and_scrollback_ring() {
     assert_eq!(term.display_offset(), 100);
     term.scroll_to_bottom();
     assert_eq!(term.display_offset(), 0);
+}
+
+#[test]
+fn osc133_exit_code_survives_immediate_next_prompt_and_extracts_output() {
+    let mut term = Terminal::new(80, 10, 100);
+    // Shell emits: prompt A -> cmd B -> C -> output -> D;0 immediately followed by A on same row.
+    term.feed(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;C\x07\r\nhi there\r\nsecond line\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+    );
+    assert_eq!(term.last_exit_code(), Some(0));
+    let prompts = term.prompt_line_indices();
+    assert_eq!(prompts, vec![0, 3]);
+    let row0 = term.active_screen().row_at_absolute_line(0).unwrap();
+    assert_eq!(row0.command_exit_code, Some(0));
+    assert_eq!(
+        term.last_command_output().as_deref(),
+        Some("hi there\nsecond line")
+    );
+
+    // Non-zero exit code on the second prompt.
+    term.feed(b"\x1b]133;B\x07false\x1b]133;C\x07\r\nerr\r\n\x1b]133;D;42\x07\x1b]133;A\x07$ ");
+    assert_eq!(term.last_exit_code(), Some(42));
+    let row3 = term.active_screen().row_at_absolute_line(3).unwrap();
+    assert_eq!(row3.command_exit_code, Some(42));
+    assert_eq!(term.last_command_output().as_deref(), Some("err"));
+}
+
+#[test]
+fn scroll_to_absolute_line_centers_target_row() {
+    let mut term = Terminal::new(40, 10, 200);
+    for i in 0..50 {
+        term.feed(format!("row-{i:02}\r\n").as_bytes());
+    }
+    term.scroll_to_absolute_line(10);
+    let snap = term.snapshot(true);
+    let top = snap.scrollback_count.saturating_sub(snap.display_offset);
+    assert!(top <= 10 && 10 < top + snap.rows);
 }
 
 #[cfg(unix)]

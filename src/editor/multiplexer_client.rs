@@ -123,7 +123,14 @@ impl RemoteTerminalState {
                             bg,
                             bold,
                             italic,
-                            underline,
+                            underline_style: if underline {
+                                crate::terminal::TermUnderline::Single
+                            } else {
+                                crate::terminal::TermUnderline::None
+                            },
+                            underline_color: None,
+                            strikethrough: false,
+                            has_hyperlink: false,
                             wide,
                         });
                     }
@@ -145,6 +152,10 @@ impl RemoteTerminalState {
             cells,
             cursor,
             selection: None,
+            prompt_marks: Vec::new(),
+            images: Vec::new(),
+            display_offset: 0,
+            scrollback_count: 0,
         }
     }
 }

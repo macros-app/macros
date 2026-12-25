@@ -269,6 +269,9 @@ const OPTIONS: &[OptionSpec] = &[
         Some(65535.0),
     ),
     text("multiplexer-exclude-patterns", ""),
+    flag("terminal-shell-integration", true),
+    text("terminal-clipboard-policy", "write-only"),
+    flag("terminal-prompt-gutter", true),
     flag("server", true),
 ];
 
@@ -695,6 +698,12 @@ impl Settings {
         multiplexer_local_https_port: usize("multiplexer-local-https-port");
         /// Extra comma-separated glob patterns excluded from multiplexer sharing.
         multiplexer_exclude_patterns: str("multiplexer-exclude-patterns");
+        /// Inject automatic zsh/bash/fish OSC 7 + OSC 133 shell integration into terminals.
+        terminal_shell_integration: bool("terminal-shell-integration");
+        /// OSC 52 terminal clipboard policy (`"write-only"`, `"allow"`, or `"deny"`).
+        terminal_clipboard_policy: str("terminal-clipboard-policy");
+        /// Show OSC 133 command status indicators in a narrow terminal gutter.
+        terminal_prompt_gutter: bool("terminal-prompt-gutter");
     }
 }
 

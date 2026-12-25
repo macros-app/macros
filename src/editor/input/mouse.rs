@@ -57,7 +57,16 @@ impl Editor {
         if self.hex_mouse_down(event.position, event.button, event.modifiers.shift, cx) {
             return;
         }
-        // A click in a terminal pane starts a grid text selection (and focuses it).
+        // A click in a terminal pane: Cmd/Ctrl-click opens hyperlinks/URLs/files;
+        // plain click starts a grid text selection (and focuses it).
+        let link_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if link_mod && self.terminal_link_click(event.position, cx) {
+            return;
+        }
         if self.terminal_selection_begin(event.position, cx) {
             return;
         }
@@ -277,6 +286,14 @@ impl Editor {
         }
         if self.terminal_drag.is_some() {
             self.terminal_selection_drag(event.position, cx);
+            return;
+        }
+        let link_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if self.terminal_mouse_move(event.position, link_mod, cx) {
             return;
         }
         if self.grid_mouse_move(event.position, cx) || self.hex_mouse_move(event.position, cx) {

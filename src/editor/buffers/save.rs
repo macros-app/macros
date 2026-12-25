@@ -1267,10 +1267,27 @@ impl Editor {
             .find(|t| t.buffer_name == name)
             .map(|t| t.id)
         {
-            self.terminals.remove(&id);
+            if let Some(term) = self.terminals.remove(&id) {
+                self.retired_term_images
+                    .extend(term.take_all_cached_images());
+            }
             self.terminal_geom.remove(&id);
             if self.terminal_drag == Some(id) {
                 self.terminal_drag = None;
+            }
+            if self
+                .terminal_search
+                .as_ref()
+                .is_some_and(|s| s.term_id == id)
+            {
+                self.terminal_search = None;
+            }
+            if self
+                .terminal_hover
+                .as_ref()
+                .is_some_and(|h| h.term_id == id)
+            {
+                self.terminal_hover = None;
             }
         }
     }

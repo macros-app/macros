@@ -1,6 +1,17 @@
 //! [`TerminalElement`]: the GPUI element that draws an embedded terminal.
 
+use std::sync::Arc;
+
+use gpui::{
+    ColorExt, Corners, CursorStyle, Hitbox, HitboxBehavior, RenderImage, StrikethroughStyle,
+};
+
+use crate::terminal::{TermPromptMark, TermUnderline};
+
 use super::*;
+
+/// Width of the narrow left gutter painted for OSC 133 semantic prompt marks.
+const PROMPT_GUTTER_W: Pixels = px(6.);
 
 /// The `(row, first_col, last_col)` cell spans (inclusive) a terminal
 /// selection covers within the visible `rows` x `cols` viewport. Rows are
@@ -58,14 +69,22 @@ pub struct TerminalElement {
 }
 
 /// What `TerminalElement::prepaint` hands to `paint`: background fills, shaped
-/// glyph rows, and the cursor quad.
+/// glyph rows, Kitty graphics images, search/selection highlights, and cursor.
 pub struct TerminalPrepaint {
     background: PaintQuad,
+    gutter_marks: Vec<PaintQuad>,
     cell_backgrounds: Vec<PaintQuad>,
+    images_below: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
+    search_highlights: Vec<PaintQuad>,
     /// Selection highlight quads, painted over cell backgrounds, under glyphs.
     selection: Vec<PaintQuad>,
     rows: Vec<(ShapedLine, Point<Pixels>)>,
+    /// Custom underline quads (`Double`, `Dotted`, `Dashed`) not covered by GPUI's `UnderlineStyle`.
+    decorations: Vec<PaintQuad>,
+    images_above: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
     cursor: Option<PaintQuad>,
+    hover_hitbox: Option<Hitbox>,
+    retired_images: Vec<Arc<RenderImage>>,
 }
 
 impl IntoElement for TerminalElement {
@@ -129,6 +148,24 @@ impl Element for TerminalElement {
 
         let settings = cx.global::<crate::settings::Settings>();
         let cursor_width = px(settings.cursor_width());
+        let show_prompt_gutter = settings.terminal_prompt_gutter();
+        let prompt_ok_color = theme.color(
+            "terminal-prompt-ok",
+            theme.color("magit-gutter-added", rgb(0x3fb950)),
+        );
+        let prompt_err_color = theme.color(
+            "terminal-prompt-error",
+            theme.color("diagnostic-error", rgb(0xf85149)),
+        );
+        let prompt_neutral_color = theme.color(
+            "terminal-prompt",
+            theme.color("diagnostic-info", default_fg.opacity(0.45)),
+        );
+        let search_color = theme.color("search", rgba(0xffc83d66));
+        let mut isearch_color = theme.color("isearch", cursor_color);
+        if isearch_color.alpha > 0.75 {
+            isearch_color.alpha = 0.55;
+        }
 
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
@@ -141,9 +178,25 @@ impl Element for TerminalElement {
             .shape_line(SharedString::from("0"), font_size, &[mk_run(1, default_fg)])
             .x_for_index(1);
 
+        let id = self.id;
+        // Peek snapshot first to know whether semantic prompt marks are present so
+        // gutter width is factored into the column count accurately.
+        let snapshot = self.editor.read(cx).terminal_snapshot(id, dfg, dbg, &ansi);
+        let has_prompt_marks = show_prompt_gutter
+            && snapshot
+                .as_ref()
+                .is_some_and(|s| s.prompt_marks.iter().any(Option::is_some));
+        let gutter_w = if has_prompt_marks {
+            PROMPT_GUTTER_W
+        } else {
+            px(0.)
+        };
+        let origin_x = bounds.left() + gutter_w;
+        let usable_w = (bounds.size.width - gutter_w).max(px(0.));
+
         // Cell grid that fits the viewport, and re-fit the backend to it.
         let cols = if em > px(0.) {
-            (bounds.size.width / em) as usize
+            (usable_w / em) as usize
         } else {
             0
         };
@@ -152,7 +205,9 @@ impl Element for TerminalElement {
         } else {
             0
         };
-        let id = self.id;
+        let resized = snapshot
+            .as_ref()
+            .is_some_and(|s| s.cols != cols.max(1) || s.rows != rows.max(1));
         self.editor.update(cx, |editor, _| {
             editor.terminal_resize_fit(
                 id,
@@ -162,19 +217,156 @@ impl Element for TerminalElement {
                 f32::from(line_height).max(1.0) as u16,
             );
         });
+        let snapshot = if resized {
+            self.editor.read(cx).terminal_snapshot(id, dfg, dbg, &ansi)
+        } else {
+            snapshot
+        };
+        let retired_images = self
+            .editor
+            .update(cx, |editor, _| editor.drain_retired_terminal_images(id));
+        let hover_link = self
+            .editor
+            .read(cx)
+            .terminal_hover_for(id)
+            .map(|h| (h.row, h.start_col, h.end_col));
+        let search_matches: Option<(Vec<rustty::SearchMatch>, Option<usize>)> = self
+            .editor
+            .read(cx)
+            .terminal_search_for(id)
+            .map(|s| (s.matches.clone(), s.current));
 
-        let snapshot = self.editor.read(cx).terminal_snapshot(id, dfg, dbg, &ansi);
         let background = PaintQuad::new(bounds).background(default_bg);
+        let mut gutter_marks = Vec::new();
         let mut cell_backgrounds = Vec::new();
+        let mut images_below = Vec::new();
+        let mut images_above = Vec::new();
+        let mut search_highlights = Vec::new();
         let mut selection: Vec<PaintQuad> = Vec::new();
         let mut shaped_rows = Vec::new();
+        let mut decorations = Vec::new();
         let mut cursor = None;
+        let mut hover_hitbox = None;
 
         if let Some(snapshot) = snapshot {
             // Reassemble the sparse cell list into dense rows so column positions
             // line up (gaps are spaces over the default background).
             let cols = snapshot.cols;
             let rows = snapshot.rows;
+
+            if has_prompt_marks {
+                for (r, mark) in snapshot.prompt_marks.iter().enumerate().take(rows) {
+                    if let Some(mark) = mark {
+                        let color = match mark {
+                            TermPromptMark::Success => prompt_ok_color,
+                            TermPromptMark::Failure(_) => prompt_err_color,
+                            TermPromptMark::Prompt => prompt_neutral_color,
+                        };
+                        let y = bounds.top() + line_height * r as f32 + px(2.);
+                        let h = (line_height - px(4.)).max(px(4.));
+                        gutter_marks.push(
+                            PaintQuad::new(Bounds::new(
+                                point(bounds.left() + px(1.5), y),
+                                size(px(3.), h),
+                            ))
+                            .background(color),
+                        );
+                    }
+                }
+            }
+
+            // Kitty Graphics placements sorted by z-index.
+            if !snapshot.images.is_empty() {
+                let scale = window.scale_factor().max(1.0);
+                let mut sorted: Vec<_> = snapshot.images.iter().collect();
+                sorted.sort_by_key(|p| p.z_index);
+                for pl in sorted {
+                    let nat_w = px(pl.pixel_width as f32 / scale);
+                    let nat_h = px(pl.pixel_height as f32 / scale);
+                    let (w, h) = match (pl.columns, pl.rows) {
+                        (Some(c), Some(r)) => (em * c as f32, line_height * r as f32),
+                        (Some(c), None) => {
+                            let target_w = em * c as f32;
+                            let ratio = if pl.pixel_width > 0 {
+                                pl.pixel_height as f32 / pl.pixel_width as f32
+                            } else {
+                                1.0
+                            };
+                            (target_w, target_w * ratio)
+                        }
+                        (None, Some(r)) => {
+                            let target_h = line_height * r as f32;
+                            let ratio = if pl.pixel_height > 0 {
+                                pl.pixel_width as f32 / pl.pixel_height as f32
+                            } else {
+                                1.0
+                            };
+                            (target_h * ratio, target_h)
+                        }
+                        (None, None) => (nat_w, nat_h),
+                    };
+                    let x = origin_x + em * pl.col as f32;
+                    let y = bounds.top() + line_height * pl.row as f32;
+                    let img_bounds = Bounds::new(point(x, y), size(w, h));
+                    // Skip images completely above or below the viewport.
+                    if img_bounds.bottom() < bounds.top() || img_bounds.top() > bounds.bottom() {
+                        continue;
+                    }
+                    if pl.z_index < 0 {
+                        images_below.push((img_bounds, pl.image.clone()));
+                    } else {
+                        images_above.push((img_bounds, pl.image.clone()));
+                    }
+                }
+            }
+
+            // Scrollback search highlights.
+            if let Some((matches, current)) = &search_matches {
+                let viewport_top = snapshot
+                    .scrollback_count
+                    .saturating_sub(snapshot.display_offset);
+                let viewport_end = viewport_top + rows;
+                for (idx, m) in matches.iter().enumerate() {
+                    if m.line < viewport_top || m.line >= viewport_end {
+                        continue;
+                    }
+                    let vr = m.line - viewport_top;
+                    let c0 = m.start_col.min(cols);
+                    let c1 = (m.start_col + m.length).min(cols);
+                    if c0 >= c1 {
+                        continue;
+                    }
+                    let x0 = origin_x + em * c0 as f32;
+                    let x1 = origin_x + em * c1 as f32;
+                    let y = bounds.top() + line_height * vr as f32;
+                    let bg = if *current == Some(idx) {
+                        isearch_color
+                    } else {
+                        search_color
+                    };
+                    search_highlights.push(
+                        PaintQuad::new(Bounds::from_corners(
+                            point(x0, y),
+                            point(x1, y + line_height),
+                        ))
+                        .background(bg),
+                    );
+                }
+            }
+
+            // Hovered link pointer hitbox.
+            if let Some((hrow, c0, c1)) = hover_link
+                && hrow < rows
+                && c0 <= c1
+                && c0 < cols
+            {
+                let x0 = origin_x + em * c0 as f32;
+                let x1 = origin_x + em * (c1.min(cols - 1) + 1) as f32;
+                let y = bounds.top() + line_height * hrow as f32;
+                let hb = Bounds::from_corners(point(x0, y), point(x1, y + line_height));
+                hover_hitbox = Some(window.insert_hitbox(hb, HitboxBehavior::Normal));
+            }
+
             // Single flat grid (len rows*cols), indexed `r*cols + c`, instead of a
             // per-row Vec to avoid the per-row allocation each frame.
             let mut grid: Vec<Option<&crate::terminal::TermCell>> = vec![None; rows * cols];
@@ -191,7 +383,7 @@ impl Element for TerminalElement {
                     if let Some(cell) = cell
                         && let Some(bg) = cell.bg
                     {
-                        let x = bounds.left() + em * c as f32;
+                        let x = origin_x + em * c as f32;
                         let w = if cell.wide { em * 2. } else { em };
                         cell_backgrounds.push(
                             PaintQuad::new(Bounds::new(point(x, y), size(w, line_height)))
@@ -199,13 +391,7 @@ impl Element for TerminalElement {
                         );
                     }
                 }
-                // Build the row as grid-anchored segments of styled runs. A
-                // wide (CJK/emoji) glyph covers two columns but its shaped
-                // advance is whatever the (often fallback) font says, so the
-                // segment ends after it and the next one restarts exactly at
-                // column `c + 2` — later text stays on the `em * col` grid. The
-                // wide glyph's spacer column is skipped (it must not become an
-                // extra space).
+                // Build the row as grid-anchored segments of styled runs.
                 let mut text = String::with_capacity(cols);
                 let mut runs: Vec<TextRun> = Vec::with_capacity(cols);
                 let mut seg_col = 0usize;
@@ -216,14 +402,111 @@ impl Element for TerminalElement {
                         seg_col = c + 1;
                         continue;
                     }
-                    let (ch, color, bold, italic, underline) = match cell {
-                        Some(c) => {
-                            let ch = if c.ch == '\0' { ' ' } else { c.ch };
-                            (ch, Hsla::from(rgb(c.fg)), c.bold, c.italic, c.underline)
+                    let hovered =
+                        hover_link.is_some_and(|(hr, c0, c1)| hr == r && c >= c0 && c <= c1);
+                    let (ch, color, bold, italic, ul_style, ul_color, strikethrough) = match cell {
+                        Some(cell) => {
+                            let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                            let fg = Hsla::from(rgb(cell.fg));
+                            let ul_col = cell
+                                .underline_color
+                                .map(|hex| Hsla::from(rgb(hex)))
+                                .unwrap_or(fg);
+                            let eff_ul = if hovered {
+                                TermUnderline::Single
+                            } else if cell.underline_style != TermUnderline::None {
+                                cell.underline_style
+                            } else if cell.has_hyperlink {
+                                TermUnderline::Dotted
+                            } else {
+                                TermUnderline::None
+                            };
+                            (
+                                ch,
+                                fg,
+                                cell.bold,
+                                cell.italic,
+                                eff_ul,
+                                ul_col,
+                                cell.strikethrough,
+                            )
                         }
-                        None => (' ', default_fg, false, false, false),
+                        None => (
+                            ' ',
+                            default_fg,
+                            false,
+                            false,
+                            if hovered {
+                                TermUnderline::Single
+                            } else {
+                                TermUnderline::None
+                            },
+                            default_fg,
+                            false,
+                        ),
                     };
                     let wide = cell.is_some_and(|c| c.wide);
+                    let cell_w = if wide { em * 2. } else { em };
+                    let cell_x = origin_x + em * c as f32;
+                    let gpui_underline = match ul_style {
+                        TermUnderline::None => None,
+                        TermUnderline::Single => Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(ul_color),
+                            wavy: false,
+                        }),
+                        TermUnderline::Curly => Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(ul_color),
+                            wavy: true,
+                        }),
+                        TermUnderline::Double => {
+                            let y1 = y + line_height - px(3.);
+                            let y2 = y + line_height - px(1.);
+                            decorations.push(
+                                PaintQuad::new(Bounds::new(
+                                    point(cell_x, y1),
+                                    size(cell_w, px(1.)),
+                                ))
+                                .background(ul_color),
+                            );
+                            decorations.push(
+                                PaintQuad::new(Bounds::new(
+                                    point(cell_x, y2),
+                                    size(cell_w, px(1.)),
+                                ))
+                                .background(ul_color),
+                            );
+                            None
+                        }
+                        TermUnderline::Dotted => {
+                            let uy = y + line_height - px(1.5);
+                            let mut dx = px(0.);
+                            while dx + px(1.5) <= cell_w {
+                                decorations.push(
+                                    PaintQuad::new(Bounds::new(
+                                        point(cell_x + dx, uy),
+                                        size(px(1.5), px(1.)),
+                                    ))
+                                    .background(ul_color),
+                                );
+                                dx += px(3.5);
+                            }
+                            None
+                        }
+                        TermUnderline::Dashed => {
+                            let uy = y + line_height - px(1.5);
+                            let dash_w = (cell_w * 0.6).max(px(2.));
+                            decorations.push(
+                                PaintQuad::new(Bounds::new(
+                                    point(cell_x + (cell_w - dash_w) * 0.5, uy),
+                                    size(dash_w, px(1.)),
+                                ))
+                                .background(ul_color),
+                            );
+                            None
+                        }
+                    };
                     text.push(ch);
                     let mut f = term_font.clone();
                     if bold {
@@ -237,12 +520,11 @@ impl Element for TerminalElement {
                         font: f,
                         color,
                         background_color: None,
-                        underline: underline.then(|| UnderlineStyle {
+                        underline: gpui_underline,
+                        strikethrough: strikethrough.then(|| StrikethroughStyle {
                             thickness: px(1.),
                             color: Some(color),
-                            wavy: false,
                         }),
-                        strikethrough: None,
                         letter_spacing: None,
                     });
                     if wide {
@@ -251,7 +533,7 @@ impl Element for TerminalElement {
                             font_size,
                             &std::mem::take(&mut runs),
                         );
-                        shaped_rows.push((shaped, point(bounds.left() + em * seg_col as f32, y)));
+                        shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
                         skip_spacer = true;
                     }
                 }
@@ -260,15 +542,15 @@ impl Element for TerminalElement {
                         window
                             .text_system()
                             .shape_line(SharedString::from(text), font_size, &runs);
-                    shaped_rows.push((shaped, point(bounds.left() + em * seg_col as f32, y)));
+                    shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
                 }
             }
 
             // Selection highlight: one quad per visible row the range covers.
             if let Some(sel) = &snapshot.selection {
                 for (r, c0, c1) in terminal_selection_spans(sel, rows, cols) {
-                    let x0 = bounds.left() + em * c0 as f32;
-                    let x1 = bounds.left() + em * (c1 + 1) as f32;
+                    let x0 = origin_x + em * c0 as f32;
+                    let x1 = origin_x + em * (c1 + 1) as f32;
                     let y = bounds.top() + line_height * r as f32;
                     selection.push(
                         PaintQuad::new(Bounds::from_corners(
@@ -281,7 +563,7 @@ impl Element for TerminalElement {
             }
 
             if let Some(cur) = snapshot.cursor {
-                let x = bounds.left() + em * cur.col as f32;
+                let x = origin_x + em * cur.col as f32;
                 let y = bounds.top() + line_height * cur.row as f32;
                 let (w, mut color) = if cur.block {
                     (em, cursor_color)
@@ -300,11 +582,11 @@ impl Element for TerminalElement {
         }
 
         // Report the painted geometry so the editor can map mouse positions to
-        // grid cells for selection.
+        // grid cells for selection and link clicks.
         self.editor.update(cx, |editor, _| {
             editor.set_terminal_geometry(
                 id,
-                point(bounds.left(), bounds.top()),
+                point(origin_x, bounds.top()),
                 em,
                 line_height,
                 cols.max(1),
@@ -314,10 +596,17 @@ impl Element for TerminalElement {
 
         TerminalPrepaint {
             background,
+            gutter_marks,
             cell_backgrounds,
+            images_below,
+            search_highlights,
             selection,
             rows: shaped_rows,
+            decorations,
+            images_above,
             cursor,
+            hover_hitbox,
+            retired_images,
         }
     }
 
@@ -348,6 +637,14 @@ impl Element for TerminalElement {
             );
         }
 
+        // Free evicted Kitty Graphics textures from GPUI's GPU sprite atlas.
+        for img in prepaint.retired_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
+        if let Some(hitbox) = prepaint.hover_hitbox.as_ref() {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
+
         let line_height = window.line_height();
         window.with_content_mask(
             Some(ContentMask {
@@ -356,7 +653,24 @@ impl Element for TerminalElement {
             }),
             |window| {
                 window.paint_quad(prepaint.background.clone());
+                for quad in prepaint.gutter_marks.drain(..) {
+                    window.paint_quad(quad);
+                }
                 for quad in prepaint.cell_backgrounds.drain(..) {
+                    window.paint_quad(quad);
+                }
+                for (img_bounds, data) in prepaint.images_below.drain(..) {
+                    let _ = window.paint_image(
+                        img_bounds,
+                        img_bounds,
+                        Corners::default(),
+                        0.0,
+                        data,
+                        0,
+                        false,
+                    );
+                }
+                for quad in prepaint.search_highlights.drain(..) {
                     window.paint_quad(quad);
                 }
                 for quad in prepaint.selection.drain(..) {
@@ -370,6 +684,20 @@ impl Element for TerminalElement {
                 for (line, origin) in prepaint.rows.drain(..) {
                     line.paint(origin, line_height, TextAlign::Left, None, window, cx)
                         .ok();
+                }
+                for quad in prepaint.decorations.drain(..) {
+                    window.paint_quad(quad);
+                }
+                for (img_bounds, data) in prepaint.images_above.drain(..) {
+                    let _ = window.paint_image(
+                        img_bounds,
+                        img_bounds,
+                        Corners::default(),
+                        0.0,
+                        data,
+                        0,
+                        false,
+                    );
                 }
             },
         );

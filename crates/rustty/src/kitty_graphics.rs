@@ -2,6 +2,7 @@
 //! reassembly, image store, and viewport placement tracking.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::base64;
 
@@ -32,7 +33,9 @@ pub struct KittyImage {
     pub format: KittyImageFormat,
     pub pixel_width: usize,
     pub pixel_height: usize,
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
+    /// Monotonic revision bumped whenever this image id is uploaded/replaced.
+    pub revision: u64,
 }
 
 /// Active placement of a [`KittyImage`] onto a terminal grid cell position.
@@ -40,11 +43,17 @@ pub struct KittyImage {
 pub struct KittyImagePlacement {
     pub image_id: u32,
     pub placement_id: u32,
+    /// Absolute line index on primary screen (`scrollback.len() + cursor.row`), or
+    /// viewport row on alternate screen.
     pub row: usize,
     pub col: usize,
     pub columns: Option<usize>,
     pub rows: Option<usize>,
     pub z_index: i32,
+    pub is_alternate_screen: bool,
+    /// Primary scrollback eviction count at placement time so scrolled-off placements
+    /// stay anchored to their logical line even after the ring buffer wraps.
+    pub evicted_base: usize,
 }
 
 /// Parsed Kitty Graphics Protocol command (`ESC _ G key=val,...;base64 ESC \`).
@@ -181,6 +190,7 @@ pub struct KittyGraphicsStore {
     pub images: HashMap<u32, KittyImage>,
     pub placements: Vec<KittyImagePlacement>,
     next_auto_id: u32,
+    next_revision: u64,
     pending_command: Option<KittyGraphicsCommand>,
     pending_base64: String,
 }
@@ -197,6 +207,7 @@ impl KittyGraphicsStore {
             images: HashMap::new(),
             placements: Vec::new(),
             next_auto_id: 1,
+            next_revision: 1,
             pending_command: None,
             pending_base64: String::new(),
         }
@@ -209,12 +220,24 @@ impl KittyGraphicsStore {
         self.pending_base64.clear();
     }
 
-    /// Processes a Kitty graphics command and returns an optional response string.
+    /// Processes a Kitty graphics command on the primary screen and returns an optional response.
     pub fn process(
         &mut self,
         cmd: KittyGraphicsCommand,
         cursor_row: usize,
         cursor_col: usize,
+    ) -> Option<String> {
+        self.process_on_screen(cmd, cursor_row, cursor_col, false, 0)
+    }
+
+    /// Processes a Kitty graphics command, tagging placements with screen & scrollback anchor.
+    pub fn process_on_screen(
+        &mut self,
+        cmd: KittyGraphicsCommand,
+        cursor_row: usize,
+        cursor_col: usize,
+        is_alternate_screen: bool,
+        evicted_base: usize,
     ) -> Option<String> {
         // Chunked transfer reassembly (`m=1` ... `m=0`) before base64 decoding.
         if self.pending_command.is_some() || cmd.more_chunks {
@@ -230,7 +253,14 @@ impl KittyGraphicsStore {
             let base = self.pending_command.take()?;
             let combined = std::mem::take(&mut self.pending_base64);
             let decoded = base64::decode(combined.as_bytes()).unwrap_or_default();
-            return self.execute_complete(&base, decoded, cursor_row, cursor_col);
+            return self.execute_complete(
+                &base,
+                decoded,
+                cursor_row,
+                cursor_col,
+                is_alternate_screen,
+                evicted_base,
+            );
         }
 
         let decoded = if cmd.base64_payload.is_empty() {
@@ -238,7 +268,14 @@ impl KittyGraphicsStore {
         } else {
             base64::decode(cmd.base64_payload.as_bytes()).unwrap_or_default()
         };
-        self.execute_complete(&cmd, decoded, cursor_row, cursor_col)
+        self.execute_complete(
+            &cmd,
+            decoded,
+            cursor_row,
+            cursor_col,
+            is_alternate_screen,
+            evicted_base,
+        )
     }
 
     fn execute_complete(
@@ -247,6 +284,8 @@ impl KittyGraphicsStore {
         decoded_payload: Vec<u8>,
         cursor_row: usize,
         cursor_col: usize,
+        is_alternate_screen: bool,
+        evicted_base: usize,
     ) -> Option<String> {
         match cmd.action {
             'q' => {
@@ -261,6 +300,8 @@ impl KittyGraphicsStore {
                     self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
                     id
                 };
+                let rev = self.next_revision;
+                self.next_revision = self.next_revision.wrapping_add(1).max(1);
                 self.images.insert(
                     assigned_id,
                     KittyImage {
@@ -268,7 +309,8 @@ impl KittyGraphicsStore {
                         format: cmd.format,
                         pixel_width: cmd.pixel_width,
                         pixel_height: cmd.pixel_height,
-                        data: decoded_payload,
+                        data: Arc::new(decoded_payload),
+                        revision: rev,
                     },
                 );
                 if cmd.action == 'T' {
@@ -280,6 +322,8 @@ impl KittyGraphicsStore {
                         columns: cmd.columns,
                         rows: cmd.rows,
                         z_index: cmd.z_index,
+                        is_alternate_screen,
+                        evicted_base,
                     });
                 }
                 (cmd.quiet == 0).then(|| format!("\x1b_Gi={assigned_id};OK\x1b\\"))
@@ -297,6 +341,8 @@ impl KittyGraphicsStore {
                     columns: cmd.columns,
                     rows: cmd.rows,
                     z_index: cmd.z_index,
+                    is_alternate_screen,
+                    evicted_base,
                 });
                 (cmd.quiet == 0).then(|| format!("\x1b_Gi={};OK\x1b\\", cmd.image_id))
             }
@@ -316,8 +362,11 @@ impl KittyGraphicsStore {
                         }
                     }
                     'c' | 'C' => {
-                        self.placements
-                            .retain(|p| !(p.row == cursor_row && p.col == cursor_col));
+                        self.placements.retain(|p| {
+                            !(p.is_alternate_screen == is_alternate_screen
+                                && p.row == cursor_row
+                                && p.col == cursor_col)
+                        });
                     }
                     _ => self.placements.clear(),
                 }

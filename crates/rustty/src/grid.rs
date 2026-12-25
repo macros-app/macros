@@ -26,6 +26,10 @@ pub struct GridRow {
     pub dirty: bool,
     /// Optional OSC 133 shell integration mark on this row.
     pub prompt_mark: Option<PromptMark>,
+    /// Exit code of the command launched from this prompt row (attached on `OSC 133;D;<code>`).
+    pub command_exit_code: Option<i32>,
+    /// `true` if `OSC 133;C` (command execution start) fired on this row.
+    pub command_executed: bool,
 }
 
 impl GridRow {
@@ -35,6 +39,8 @@ impl GridRow {
             is_wrapped: false,
             dirty: true,
             prompt_mark: None,
+            command_exit_code: None,
+            command_executed: false,
         }
     }
 
@@ -44,6 +50,8 @@ impl GridRow {
             is_wrapped,
             dirty: true,
             prompt_mark,
+            command_exit_code: None,
+            command_executed: false,
         }
     }
 
@@ -51,6 +59,9 @@ impl GridRow {
         self.cells.fill(fill);
         self.is_wrapped = false;
         self.dirty = true;
+        self.prompt_mark = None;
+        self.command_exit_code = None;
+        self.command_executed = false;
     }
 
     /// Returns the number of cells excluding trailing empty cells.
@@ -111,6 +122,36 @@ impl GridRow {
         }
         out
     }
+
+    /// Extracts plain UTF-8 text from this row alongside a `char_idx -> grid_col` table
+    /// so wide characters (2 grid columns, 1 char) map accurately to grid column offsets.
+    pub fn plain_text_with_cols(&self, graphemes: &GraphemeTable) -> (String, Vec<usize>) {
+        let len = self.trimmed_len();
+        if len == 0 {
+            return (String::new(), Vec::new());
+        }
+        let mut out = String::with_capacity(len);
+        let mut cols = Vec::with_capacity(len);
+        for (col, &cell) in self.cells.iter().enumerate().take(len) {
+            if cell.flags.contains(CellFlags::WIDE_SPACER) {
+                continue;
+            }
+            if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                let cluster = graphemes.get(cell.codepoint);
+                if !cluster.is_empty() {
+                    for ch in cluster.chars() {
+                        out.push(ch);
+                        cols.push(col);
+                    }
+                    continue;
+                }
+            }
+            let ch = char::from_u32(cell.codepoint).unwrap_or(' ');
+            out.push(if ch == '\0' { ' ' } else { ch });
+            cols.push(col);
+        }
+        (out, cols)
+    }
 }
 
 /// O(1) circular ring buffer storing terminal scrollback history with bounded memory.
@@ -120,6 +161,7 @@ pub struct ScrollbackRing {
     head: usize,
     count: usize,
     capacity: usize,
+    total_evicted: usize,
 }
 
 impl ScrollbackRing {
@@ -129,6 +171,7 @@ impl ScrollbackRing {
             head: 0,
             count: 0,
             capacity,
+            total_evicted: 0,
         }
     }
 
@@ -147,6 +190,12 @@ impl ScrollbackRing {
         self.capacity
     }
 
+    /// Total number of oldest scrollback rows evicted since creation/clear.
+    #[inline(always)]
+    pub fn total_evicted(&self) -> usize {
+        self.total_evicted
+    }
+
     /// Pushes a row scrolled off the top of the viewport in O(1) time.
     pub fn push(&mut self, row: GridRow) {
         if self.capacity == 0 {
@@ -159,6 +208,7 @@ impl ScrollbackRing {
             self.storage[self.head] = row;
             self.head = (self.head + 1) % self.capacity;
             self.count = self.capacity;
+            self.total_evicted = self.total_evicted.saturating_add(1);
         }
     }
 
@@ -195,6 +245,19 @@ impl ScrollbackRing {
             self.storage.get(index)
         } else {
             self.storage.get((self.head + index) % self.capacity)
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut GridRow> {
+        if index >= self.count {
+            return None;
+        }
+        if self.storage.len() < self.capacity {
+            self.storage.get_mut(index)
+        } else {
+            let slot = (self.head + index) % self.capacity;
+            self.storage.get_mut(slot)
         }
     }
 
@@ -331,6 +394,16 @@ impl ScreenBuffer {
             self.scrollback.get(line)
         } else {
             self.lines.get(line - sb)
+        }
+    }
+
+    /// Mutable access to a row by absolute line index.
+    pub fn row_at_absolute_line_mut(&mut self, line: usize) -> Option<&mut GridRow> {
+        let sb = self.scrollback.len();
+        if line < sb {
+            self.scrollback.get_mut(line)
+        } else {
+            self.lines.get_mut(line - sb)
         }
     }
 
@@ -529,6 +602,8 @@ impl ScreenBuffer {
         while idx < active_input.len() {
             let mut logical_cells: Vec<Cell> = Vec::new();
             let mut logical_mark = active_input[idx].prompt_mark;
+            let mut logical_exit_code = active_input[idx].command_exit_code;
+            let mut logical_executed = active_input[idx].command_executed;
             let mut cursor_logical_offset: Option<usize> = None;
 
             let mut line_end = idx;
@@ -559,6 +634,8 @@ impl ScreenBuffer {
                 }
                 let mut empty_row = GridRow::new(target_cols, Cell::EMPTY);
                 empty_row.prompt_mark = logical_mark;
+                empty_row.command_exit_code = logical_exit_code;
+                empty_row.command_executed = logical_executed;
                 reflowed.push(empty_row);
             } else {
                 let mut pos = 0;
@@ -593,7 +670,7 @@ impl ScreenBuffer {
                         new_abs_cursor_row = reflowed.len();
                         new_abs_cursor_col = (cur_off - chunk_start).min(target_cols - 1);
                     }
-                    let new_row = GridRow::from_cells(
+                    let mut new_row = GridRow::from_cells(
                         chunk,
                         wrapped,
                         if is_first_chunk {
@@ -602,6 +679,11 @@ impl ScreenBuffer {
                             None
                         },
                     );
+                    if is_first_chunk {
+                        new_row.command_exit_code = logical_exit_code.take();
+                        new_row.command_executed = logical_executed;
+                        logical_executed = false;
+                    }
                     reflowed.push(new_row);
                     is_first_chunk = false;
                 }

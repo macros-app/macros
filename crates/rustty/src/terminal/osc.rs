@@ -150,11 +150,21 @@ impl Terminal {
         let Some(cmd) = KittyGraphicsCommand::parse(payload) else {
             return;
         };
-        let (row, col) = {
-            let cur = self.active_screen().cursor;
-            (cur.row, cur.col)
+        let is_alt = self.modes.alternate_screen;
+        let (row, col, evicted_base) = {
+            let scr = self.active_screen();
+            let cur = scr.cursor;
+            let row = if is_alt {
+                cur.row
+            } else {
+                scr.scrollback.len() + cur.row
+            };
+            (row, cur.col, scr.scrollback.total_evicted())
         };
-        if let Some(reply) = self.graphics.process(cmd, row, col) {
+        if let Some(reply) = self
+            .graphics
+            .process_on_screen(cmd, row, col, is_alt, evicted_base)
+        {
             self.emit_response(&reply);
         }
     }
@@ -216,16 +226,52 @@ impl Terminal {
             },
             _ => return,
         };
+        if let PromptMark::CommandFinished { exit_code } = mark {
+            self.last_exit_code = exit_code;
+        }
         let abs_line = {
             let scr = self.active_screen_mut();
             let row_idx = scr.cursor.row;
-            if mark == PromptMark::PromptStart
-                || scr.lines[row_idx].prompt_mark != Some(PromptMark::PromptStart)
-            {
-                scr.lines[row_idx].prompt_mark = Some(mark);
+            let abs = scr.scrollback.len() + row_idx;
+            match mark {
+                PromptMark::PromptStart => {
+                    scr.lines[row_idx].prompt_mark = Some(PromptMark::PromptStart);
+                    scr.lines[row_idx].command_exit_code = None;
+                    scr.lines[row_idx].command_executed = false;
+                }
+                PromptMark::CommandExecuted => {
+                    scr.lines[row_idx].command_executed = true;
+                    if scr.lines[row_idx].prompt_mark != Some(PromptMark::PromptStart) {
+                        scr.lines[row_idx].prompt_mark = Some(PromptMark::CommandExecuted);
+                    }
+                }
+                PromptMark::CommandFinished { exit_code } => {
+                    // Attach the exit code to the most recent preceding PromptStart row
+                    // (since shells emit `133;D;<code>` right before `133;A` on the new prompt
+                    // row, storing it on the previous prompt avoids losing it when `133;A` fires).
+                    for line in (0..=abs).rev() {
+                        if let Some(prev) = scr.row_at_absolute_line_mut(line)
+                            && prev.prompt_mark == Some(PromptMark::PromptStart)
+                        {
+                            if prev.command_exit_code.is_none() {
+                                prev.command_exit_code = exit_code;
+                                prev.dirty = true;
+                            }
+                            break;
+                        }
+                    }
+                    if scr.lines[row_idx].prompt_mark.is_none() {
+                        scr.lines[row_idx].prompt_mark = Some(mark);
+                    }
+                }
+                PromptMark::CommandStart => {
+                    if scr.lines[row_idx].prompt_mark != Some(PromptMark::PromptStart) {
+                        scr.lines[row_idx].prompt_mark = Some(mark);
+                    }
+                }
             }
             scr.lines[row_idx].dirty = true;
-            scr.scrollback.len() + row_idx
+            abs
         };
         if let Some(ref mut cb) = self.callbacks.on_prompt_event {
             cb(mark, abs_line);

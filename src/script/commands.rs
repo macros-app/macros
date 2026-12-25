@@ -1170,6 +1170,14 @@ pub enum EditorCommand {
     /// Open a terminal running `program` (login shell if empty) in a new
     /// `term-mode` buffer named `name`, backed by terminal `id`.
     MakeTerminal(Box<MakeTerminalArgs>),
+    /// Jump backward to the previous OSC 133 prompt in the active terminal.
+    TerminalPrevPrompt,
+    /// Jump forward to the next OSC 133 prompt in the active terminal.
+    TerminalNextPrompt,
+    /// Copy the last OSC 133 command's output from the active terminal.
+    TerminalCopyLastOutput,
+    /// Open incremental scrollback search in the active terminal.
+    TerminalSearch,
     /// Call Steel fn `callback` after `ms` milliseconds (Emacs `run-with-timer`).
     RunWithTimer {
         ms: u64,
@@ -1363,6 +1371,10 @@ impl EditorCommand {
                 | AppendToBuffer { .. }
                 | AnvilReplOpen
                 | MakeTerminal { .. }
+                | TerminalPrevPrompt
+                | TerminalNextPrompt
+                | TerminalCopyLastOutput
+                | TerminalSearch
                 | HexFindFile(_)
         ) || matches!(self, RenderBuffer { quiet: false, .. })
     }
