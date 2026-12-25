@@ -1,13 +1,16 @@
 ---
 title: Packages
-description: Install third-party Steel extensions straight from a git repository with package-install.
+description: Install and configure third-party Steel extensions from Settings → Plugins or declaratively in init.scm with package-install.
 ---
 
 # Packages
 
-`package-install` is a tiny git-based package manager. Point it at a repository and Macros clones it into your config directory on first launch, optionally pins it to a commit or tag, and loads its entry file — so your `init.scm` can pull in extensions other people have written. Later launches skip the clone and just load, so startup stays fast and works offline.
+Macros supports installing third-party Steel extensions two ways:
 
-It builds on existing primitives (git via `call-process`, the file predicates, and Steel's `load`), so there's nothing to enable — `package-install` is available in your `init.scm`.
+1. **Settings › Plugins** (<kbd>Cmd-,</kbd> on macOS / <kbd>Ctrl-,</kbd> on Windows and Linux, or **Macros › Plugins…**) — a native GUI to install official plugins with one click, clone any git URL (with optional ref/tag), add a local plugin folder via a directory picker, toggle plugins on/off, update, reload, remove, and configure plugin options (including linking `"secret"` options directly to [Passwords & secrets](/docs/secrets)).
+2. **`package-install` / `package-install-local` in `init.scm`** — a declarative git-based package manager. Point it at a repository (or local working tree) and Macros clones it into your config directory on first launch, optionally pins it to a commit or tag, and loads its entry file. Later launches skip the clone and just load, so startup stays fast and works offline.
+
+It builds on existing primitives (git via `call-process`, the file predicates, and Steel's `load`), so there's nothing to enable — `package-install` and `package-install-local` are available in your `init.scm`.
 
 ## Installing a package
 
@@ -109,7 +112,25 @@ binding keys, and setting options all re-run cleanly).
   'config  (lambda () (set-option "http-timeout" "30")))
 ```
 
+### Local packages (development workflow)
+
+When developing a package locally, use `package-install-local` (or **Add Local Folder…** in **Settings › Plugins**) to load straight from a working tree with no git clone:
+
+```scheme
+(package-install-local "~/src/macros-foo"
+  'name    "macros-foo"
+  'entry   "macros-foo.scm"
+  'depends '("async")
+  'config  (lambda () (set-option "foo-enabled" #t)))
+```
+
+`package-install-local` expands a leading `~/`, accepts `'name`, `'entry`, `'depends`, and `'config` (no `'ref`), and registers the directory with `(register-macros-scheme-dir dir)` so `.scm` files inside the repo automatically open in `macros-steel-mode` with the built-in `macros-scheme` LSP.
+
 ## Managing installed packages
+
+In **Settings › Plugins**, each installed plugin has an enable/disable toggle (disabling an already-loaded plugin notes *"Restart to unload"*), **Update**, **Reload**, and **Remove** buttons, plus GUI controls for every option the plugin declares (including `init.scm`-loaded packages under **Plugin Options from init.scm**).
+
+From <kbd>M-x</kbd>:
 
 | Command | What it does |
 | --- | --- |
@@ -118,30 +139,87 @@ binding keys, and setting options all re-run cleanly).
 
 `package-update` advances branch-tracking installs; a package pinned to a commit or tag is re-pinned from your `init.scm` on the next launch, and a pinned checkout that can't fast-forward is reported as failed and left untouched.
 
-To **remove** a package, delete its directory under `(packages-directory)` and remove its `package-install` line from `init.scm`.
+To **remove** an `init.scm`-managed package, delete its directory under `(packages-directory)` and remove its `package-install` line from `init.scm`.
 
 ## Creating a package
 
-A package is just a git repository containing Steel that uses the editor's scripting API. There's no manifest and no build step.
+A package is a git repository (or local folder) containing Steel that uses the editor's scripting API. There's no build step, and a manifest is **optional**.
 
-### Layout and the entry point
+### Layout, entry point, and optional `plugin.json`
 
-The **default entry point is a file named after the package, at the repo root**: `<name>.scm`, where `<name>` is the package name — the last path segment of the repo URL with `.git` removed, or the installer's `'name` override. So a repo at `github.com/you/macros-foo` is loaded from `macros-foo.scm`:
+Without a manifest, the **default entry point is `<name>.scm` at the repo root**, where `<name>` is the package name (derived from the repo URL minus `.git`, or the `'name` override):
 
 ```
 macros-foo/
+  plugin.json         ← optional manifest (metadata, dependencies, typed GUI options)
   macros-foo.scm      ← loaded by default
   README.md
 ```
 
-Name the entry file anything you like and have users point at it with `'entry "init.scm"`, but matching the repo name is the zero-config convention. A minimal entry:
+An optional **`plugin.json`** at the repo root integrates your plugin deeply with **Settings › Plugins**:
+
+```json
+{
+  "schema_version": 1,
+  "id": "macros-foo",
+  "name": "Macros Foo",
+  "version": "0.1.0",
+  "description": "Example plugin with typed Settings UI options.",
+  "author": "you",
+  "entry": "macros-foo.scm",
+  "depends": [],
+  "options": [
+    {
+      "key": "foo-timeout",
+      "label": "Request timeout (s)",
+      "description": "How long to wait before aborting.",
+      "type": "int",
+      "default": 30,
+      "min": 1,
+      "max": 300,
+      "step": 1,
+      "section": "Connection"
+    },
+    {
+      "key": "foo-token",
+      "label": "API token",
+      "type": "secret"
+    }
+  ]
+}
+```
+
+Supported option `type` values are `"bool"`, `"int"`, `"float"`, `"string"`, `"enum"` (with `"choices"`), and `"secret"` (links directly to an `authinfo.gpg` entry in **Settings › Secrets**). Dependencies in `depends` are loaded in topological order.
+
+### Declaring options & reacting to changes from Scheme
+
+You can also declare typed options dynamically from Scheme with **`define-option`** — they render in **Settings › Plugins** alongside (and taking precedence over) `plugin.json` options, even when the package is loaded from `init.scm`:
+
+```scheme
+(define-option "foo-timeout"
+  'plugin "macros-foo"
+  'label "Request timeout (s)"
+  'description "How long to wait before aborting."
+  'type "int"
+  'default 30
+  'min 1
+  'max 300)
+
+;; React immediately when an option changes in Settings or via set-option:
+(add-option-watcher "foo-timeout"
+  (lambda (key val) (message (string-append key " -> " (to-string val)))))
+```
+
+`(add-option-watcher "*" callback)` watches every option change.
+
+A minimal entry file:
 
 ```scheme
 ;; macros-foo.scm — define a command and bind it. define-command defines the
 ;; command AND makes it M-x-discoverable in one form.
 (define-command (foo-hello)
   (message "Hello from macros-foo!"))
-(define-key "global" "ctrl-c f" 'foo-hello) ; optional default binding
+(define-key "fundamental" "ctrl-c f" 'foo-hello) ; optional default binding
 ```
 
 ### What you can do in the entry
@@ -155,7 +233,7 @@ A few conventions that make a package well-behaved:
 - **Document with a `;;` comment** immediately above each `(define …)` — the editor scrapes it when your package loads, so your functions and variables get help text for free and become findable through `describe-function`, `apropos`, and the live `helm-apropos` search (<kbd>C-h C-a</kbd>), whose <kbd>Enter</kbd> jumps straight to your source. See [Getting help](/docs/getting-help).
 - **Stay idempotent.** Your entry (and the user's `'config` thunk) runs on *every* launch, not just install — see [Configuring a package after it loads](#configuring-a-package-after-it-loads). Defining commands, binding keys, and setting options are all naturally re-runnable; avoid one-time side effects like appending to a file.
 - **Never prompt for passwords or keep them in options.** Ask the [secrets store](/docs/secrets) with `secret-get` / `secret-lookup`, let users point your options at it with `(secret-get …)` references (gate commands with `option-ensure`), and pass secrets to subprocesses through the environment (`call-process-env`), never argv.
-- **Don't bind keys in `"global"` aggressively** — prefer a mode keymap or leave bindings to the user's `'config`, so installing your package doesn't clobber their keys.
+- **Don't bind keys in `"fundamental"` aggressively** — prefer a mode keymap or leave bindings to the user's `'config`, so installing your package doesn't clobber their keys.
 
 ### Multi-file packages
 

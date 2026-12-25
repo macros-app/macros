@@ -19,13 +19,14 @@ It's a working `~/.config/macros/init.scm` — a Doom/Spacemacs-style `evil-mode
 
 ;; Drop the built-in TODO vocabulary and define my own set of labels.
 (set! *org-todo-keywords* '())
-(set! *org-custom-keywords* (list "TODO" "BUG" "FEATURE" "IN-PROGRESS" "DONE"))
+(set! *org-custom-keywords* (list "TODO" "BUG" "FEATURE" "IDEA" "IN-PROGRESS" "DONE"))
 
 ;; Optional: give some/all a color (omitted labels inherit the title color).
 (set! *org-custom-keyword-colors*
   (list (cons "TODO"        "#fe8019")
         (cons "BUG"         "#fb4934")
         (cons "FEATURE"     "#83a598")
+        (cons "IDEA"        "#d3869b")
         (cons "IN-PROGRESS" "#fabd2f")
         (cons "DONE"        "#b8bb26")))
 (org--register-custom-keyword-faces)
@@ -66,14 +67,13 @@ It's a working `~/.config/macros/init.scm` — a Doom/Spacemacs-style `evil-mode
 (define (my/edit-config)
   (open-file "~/.config/macros/init.scm"))
 
-;; Font size +/-. font-size is a string option, so read/coerce it, then write back.
+;; Font size +/-. font-size is a numeric option, so read and increment it directly.
+;; (Built-in global-text-scale-increase / -decrease / -reset also exist on cmd-= / - / 0.)
 (define (my/font-size-num)
   (let ((v (get-option "font-size")))
-    (cond ((number? v) v)
-          ((string? v) (or (string->number v) 17))
-          (else 17))))
-(define (my/font-inc) (set-option "font-size" (number->string (+ (my/font-size-num) 1))))
-(define (my/font-dec) (set-option "font-size" (number->string (- (my/font-size-num) 1))))
+    (if (number? v) v 13)))
+(define (my/font-inc) (set-option "font-size" (+ (my/font-size-num) 1)))
+(define (my/font-dec) (set-option "font-size" (max 6 (- (my/font-size-num) 1))))
 
 ;; Insert an R source block and drop the cursor on the empty body line.
 (define (my/org-insert-src-r)
@@ -177,12 +177,13 @@ Two overrides of the [built-in defaults](/docs/configuration#editor-options): a 
 
 ```scheme
 (set! *org-todo-keywords* '())
-(set! *org-custom-keywords* (list "TODO" "BUG" "FEATURE" "IN-PROGRESS" "DONE"))
+(set! *org-custom-keywords* (list "TODO" "BUG" "FEATURE" "IDEA" "IN-PROGRESS" "DONE"))
 
 (set! *org-custom-keyword-colors*
   (list (cons "TODO"        "#fe8019")
         (cons "BUG"         "#fb4934")
         (cons "FEATURE"     "#83a598")
+        (cons "IDEA"        "#d3869b")
         (cons "IN-PROGRESS" "#fabd2f")
         (cons "DONE"        "#b8bb26")))
 (org--register-custom-keyword-faces)
@@ -232,15 +233,13 @@ Some commands are richer. `my/org-files` opens a [Helm](/docs/helm) picker scope
   (switch-to-buffer "*scratch*"))
 ```
 
-And `my/font-inc` / `my/font-dec` bump the font size at runtime. Because `font-size` is stored as a string option, the helper reads it, coerces it to a number, and writes the new value back as a string:
+And `my/font-inc` / `my/font-dec` bump the font size at runtime. Because `font-size` is a numeric option, `(get-option "font-size")` returns a number and `set-option` takes the new number directly (you can also bind directly to the built-in `global-text-scale-increase` / `global-text-scale-decrease` commands):
 
 ```scheme
 (define (my/font-size-num)
   (let ((v (get-option "font-size")))
-    (cond ((number? v) v)
-          ((string? v) (or (string->number v) 17))
-          (else 17))))
-(define (my/font-inc) (set-option "font-size" (number->string (+ (my/font-size-num) 1))))
+    (if (number? v) v 13)))
+(define (my/font-inc) (set-option "font-size" (+ (my/font-size-num) 1)))
 ```
 
 These are ordinary Steel — `let`, `cond`, `for-each`, list operations. [Scripting with Steel](/docs/scripting) is the full reference; the [Anvil REPL](/docs/anvil) lets you prototype them live.
@@ -291,7 +290,7 @@ In any Rust/Go/TypeScript/Steel buffer, <kbd>SPC g g</kbd> jumps to definition, 
 
 ## Installing packages
 
-The last section pulls in two [packages](/docs/packages) with `package-install`, which clones a git repo on first launch (only the first launch touches the network) and loads it:
+The last section pulls in two [packages](/docs/packages) declaratively with `package-install`, which clones a git repo on first launch (only the first launch touches the network) and loads it. You can also install, update, and configure packages through **Settings › Plugins** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>) if you prefer a GUI.
 
 ```scheme
 (setenv "MACROS_AGENT" "claude")

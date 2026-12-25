@@ -30,10 +30,10 @@ On macOS the `macros` program is inside the app bundle: use `/Applications/Macro
 | `--wait`, `-w` | Wait until every file is finished with <kbd>C-x #</kbd>. The default, as with `emacsclient`. |
 | `-n`, `--no-wait` | Return as soon as the files are open. |
 | `+LINE` / `+LINE:COLUMN` | Put point at that line (and column) of the next file. Both count from 1. |
-| `-a CMD`, `--alternate-editor=CMD` | Run `CMD FILE…` when no Macros is serving. `$ALTERNATE_EDITOR` works too. |
+| `-a CMD`, `--alternate-editor=CMD`, `--alternate-editor CMD` | Run `CMD FILE…` when no Macros is serving. `$ALTERNATE_EDITOR` works too. |
 | `--` | Everything after it is a file name, even if it starts with `-` or `+`. |
 
-When no Macros is running (or its server is off), the client starts Macros on the files instead, or runs the alternate editor. With `--wait` it waits for that editor to exit, so `$EDITOR` keeps working either way.
+When no Macros is running (or its server is off), the client starts Macros on the files instead, or runs the alternate editor (in fallback mode only file paths are forwarded, not `+LINE[:COLUMN]`). With `--wait` — or whenever an alternate editor is used — it waits for that editor to exit, so `$EDITOR` keeps working either way.
 
 ## The server
 

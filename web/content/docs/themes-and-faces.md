@@ -13,7 +13,7 @@ Macros styles text through **faces** (named foreground/background/weight bundles
 (load-theme "macros-dark")   ; built-in themes live in scheme/themes/*.scm
 ```
 
-Put `load-theme` in your `init.scm`. The two built-in themes are `"macros-light"` and `"macros-dark"`; the default config loads `"macros-dark"`.
+Put `load-theme` in your `init.scm` (it accepts either a string or a `'symbol`), or switch themes live in **Settings › Appearance › Color Theme** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>). The two built-in themes are `"macros-light"` and `"macros-dark"`; the default config loads `"macros-dark"`.
 
 ## Setting faces
 
@@ -40,7 +40,7 @@ Beyond a foreground color, a face can carry extra attributes. Each is its own ca
 
 A face with **only** a background (no `set-face` color) keeps the text color it lands on, so it can be layered under another face. The bundled **Macros Plot** font holds the [text chart](/docs/plotting) glyphs (braille, blocks, `■`) at exactly the editor font's cell width; the built-in themes point the `plot-*` faces at it.
 
-Like colors, attributes are reset by `load-theme`, so a theme file must declare every attribute it relies on.
+Like colors, theme-owned face attributes are reset by `load-theme`, so a theme file should declare every attribute it relies on; custom and module-defined faces are preserved.
 
 ## The overlay-face layer
 
@@ -51,12 +51,20 @@ Some features paint **overlay faces** — sub-line color spans layered on top of
 The display chrome is controlled with options (see [Configuration](/docs/configuration)):
 
 ```scheme
-(set-option "line-numbers"  #t)     ; gutter (per major mode)
-(set-option "scroll-bar"    #t)
-(set-option "buffer-header" #t)     ; per-buffer header bar with mode line + split/collapse/close buttons
-(set-option "mode-line"     #f)     ; classic bottom mode line
-(set-option "split-action"  "same") ; per-mode header split action ("same" | "new" | "scratch" | "term" | command)
-(set-option "cursor-style"  "auto") ; "auto" | "bar" | "block"
+(set-option "line-numbers"       #t)     ; gutter (per major mode)
+(set-option "diagnostics-gutter" #t)     ; LSP severity dots in the gutter
+(set-option "magit-gutter"       #t)     ; git diff bars in the gutter
+(set-option "scroll-bar"         #t)
+(set-option "buffer-header"      #t)     ; per-buffer header bar with mode line + split/collapse/close buttons
+(set-option "mode-line"          #f)     ; classic bottom mode line
+(set-option "buffer-dropdown"    #t)     ; "Buffers" dropdown in the title bar
+(set-option "buffer-bevel"       #f)     ; 3D beveled frame around buffer cards (off by default)
+(set-option "liquid-glass"       #t)     ; macOS translucent glass chrome styling
+(set-option "hl-line"            #f)     ; highlight the current line (per major mode)
+(set-option "word-wrap"          #t)     ; soft-wrap long lines (per major mode)
+(set-option "split-action"       "same") ; per-mode header split action ("same" | "new" | "scratch" | "term" | command)
+(set-option "cursor-style"       "auto") ; "auto" | "bar" | "block"
+(set-option "cursor-blink"       #t)     ; blink cursor while idle ("cursor-blink-interval" in ms)
 ```
 
 Line numbers are a per-mode option — toggle the current mode live with <kbd>M-x</kbd> `line-numbers-mode`, or scope it to one mode:
@@ -65,9 +73,9 @@ Line numbers are a per-mode option — toggle the current mode live with <kbd>M-
 (set-option "line-numbers:dired-sidebar-mode" #f)
 ```
 
-`scroll-bar-mode` similarly toggles the scroll bar live. For the mode line, `buffer-header-mode` and `mode-line-mode` toggle the per-buffer header bar and classic bottom mode line independently, and `toggle-mode-line-position` swaps between them in one step.
+`scroll-bar-mode` toggles the scroll bar live, `buffer-dropdown-mode` toggles the title-bar Buffers dropdown, and `buffer-bevel-mode` (also **View › Toggle Buffer Bevels**) toggles beveled buffer cards. For the mode line, `buffer-header-mode` and `mode-line-mode` toggle the per-buffer header bar and classic bottom mode line independently, and `toggle-mode-line-position` swaps between them in one step. Most of these toggles are also available in **Settings › Appearance**.
 
-Themes can also style the outer window chrome, title-bar hover pills, and beveled buffer cards with `title-bar-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks).
+Themes can also style the outer window chrome, title-bar hover pills, split dividers, and beveled buffer cards with `title-bar-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `window-divider`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks).
 
 ## Rainbow palette
 

@@ -25,7 +25,7 @@ The delimiter, quoting, encoding (UTF-8, UTF-16, Windows-1252), and header row a
 
 ## Workbooks with several sheets
 
-An `.xlsx` opens on its first sheet. <kbd>C-c t</kbd> (evil and helix: <kbd>g t</kbd>, or <kbd>M-x helm-grid-sheets</kbd>) lists the workbook's sheets in Helm, with the one you're on marked *current*; pick one to open it, or press <kbd>M-a</kbd> to rename or delete it instead. Each other sheet opens as a buffer of its own, named like `report.xlsx<Costs>`, so you can switch between sheets with your usual buffer keys. A sheet that's already open is reused, and picking the first sheet returns to the file's own buffer.
+An `.xlsx` opens on its first sheet. <kbd>C-c t</kbd> (evil and helix: <kbd>g t</kbd>, or <kbd>M-x helm-grid-sheets</kbd>) lists the workbook's sheets in Helm, with the one you're on marked *current*; pick one to open it, or press <kbd>M-a</kbd> to add, rename, or delete a sheet instead. Each other sheet opens as a buffer of its own, named like `report.xlsx<Costs>`, so you can switch between sheets with your usual buffer keys. A sheet that's already open is reused, and picking the first sheet returns to the file's own buffer.
 
 Saving from any sheet's buffer saves the **whole workbook**: every open sheet with its unsaved edits, and every other sheet as it was loaded, with formulas, their results and formatting. All the workbook's buffers are then unmodified. Formulas can read other sheets, as in Excel: `=Costs!B2`, `=SUM('Q1 Sales'!C:C)`. Until a sheet is open, its values are the ones last saved in the file; once it's open in a buffer, edits there update the formulas reading it right away, saved or not.
 
@@ -80,11 +80,13 @@ With a range selected, the mode line shows `24 cells · Sum 1,204 · Avg 50.2 ·
 | Emacs | Evil | Action |
 | --- | --- | --- |
 | just type, <kbd>RET</kbd>, <kbd>F2</kbd> | <kbd>i</kbd> <kbd>a</kbd> <kbd>RET</kbd> | Edit the cell (typing replaces it in Emacs mode) |
-| <kbd>Backspace</kbd> | <kbd>c</kbd> <kbd>s</kbd> <kbd>cc</kbd> | Clear the cell and type |
-| <kbd>C-d</kbd> / <kbd>Delete</kbd> | <kbd>x</kbd> | Clear the selection |
-| <kbd>C-c '</kbd> | <kbd>ge</kbd> | Edit the cell in a full buffer (<kbd>C-c C-c</kbd> writes it back) |
+| <kbd>Backspace</kbd> | <kbd>c</kbd> <kbd>s</kbd> | Clear the cell and type |
+| <kbd>C-d</kbd> / <kbd>Delete</kbd> | <kbd>x</kbd> (helix: <kbd>d</kbd>) | Clear the selection |
+| <kbd>C-c '</kbd> | <kbd>ge</kbd> (evil) | Edit the cell in a full buffer (<kbd>C-c C-c</kbd> writes it back) |
 
-While editing a cell: <kbd>Esc</kbd> saves the edit, <kbd>C-g</kbd> cancels it, <kbd>RET</kbd> / <kbd>Tab</kbd> save and move down / right (<kbd>S-RET</kbd> / <kbd>S-Tab</kbd> go back), <kbd>M-RET</kbd> inserts a newline, <kbd>C-RET</kbd> with a range selected writes the entry into every selected cell (Excel's <kbd>Ctrl</kbd>+<kbd>Enter</kbd>; see [Filling ranges](#filling-ranges)), and the usual line-editing keys (<kbd>C-a</kbd> <kbd>C-e</kbd> <kbd>M-f</kbd> <kbd>M-b</kbd> <kbd>C-w</kbd> <kbd>C-k</kbd>) work.
+While editing a cell: <kbd>Esc</kbd> saves the edit, <kbd>C-g</kbd> cancels it, <kbd>RET</kbd> / <kbd>Tab</kbd> save and move down / right (<kbd>S-RET</kbd> / <kbd>S-Tab</kbd> go back), <kbd>M-RET</kbd> inserts a newline, <kbd>C-RET</kbd> with a range selected writes the entry into every selected cell (Excel's <kbd>Ctrl</kbd>+<kbd>Enter</kbd>; see [Filling ranges](#filling-ranges)), and the usual line-editing keys (<kbd>C-a</kbd> <kbd>C-e</kbd> <kbd>M-f</kbd> <kbd>M-b</kbd> <kbd>C-w</kbd> <kbd>C-k</kbd>, <kbd>Cmd-a</kbd>, <kbd>Shift</kbd>+arrows/<kbd>Home</kbd>/<kbd>End</kbd>) work.
+
+In the **formula bar**, click anywhere to place the caret (and start editing), **double-click** to select a word, **triple-click** to select the whole entry (copy with <kbd>Cmd-c</kbd>/<kbd>M-w</kbd>, cut with <kbd>Cmd-x</kbd>, or <kbd>Backspace</kbd> to clear), or **click-and-drag** to select a span (auto-scrolling when dragged past either edge).
 
 ### Multiple cursors (helix)
 
@@ -121,7 +123,7 @@ Replacing works on the selection, or the whole sheet when nothing is selected (u
 | --- | --- | --- |
 | <kbd>C-c C-o</kbd> / <kbd>C-c M-o</kbd> | <kbd>o</kbd> / <kbd>O</kbd> | Insert a row below / above |
 | <kbd>C-c C-c</kbd> | <kbd>go</kbd> / <kbd>gO</kbd> | Insert a column right / left |
-| <kbd>C-c C-k</kbd> / <kbd>C-c M-k</kbd> | <kbd>dd</kbd> / <kbd>dc</kbd> | Delete row / column |
+| <kbd>C-c C-k</kbd> / <kbd>C-c M-k</kbd> | <kbd>dd</kbd> / <kbd>dc</kbd> (helix: <kbd>gd</kbd> / <kbd>gD</kbd>) | Delete row / column |
 | <kbd>C-c C-d</kbd> | <kbd>du</kbd> (helix: <kbd>gx</kbd>) | [Remove duplicate rows](#removing-duplicates) |
 | <kbd>M-↑</kbd> <kbd>M-↓</kbd> <kbd>M-←</kbd> <kbd>M-→</kbd> | <kbd>M-k</kbd> <kbd>M-j</kbd> <kbd>M-h</kbd> <kbd>M-l</kbd> | Move a row / column (org-table style) |
 | <kbd>C-c C-s</kbd> / <kbd>C-c C-r</kbd> | <kbd>S</kbd> / <kbd>gS</kbd> | Sort by the column, ascending / descending |
@@ -129,11 +131,11 @@ Replacing works on the selection, or the whole sheet when nothing is selected (u
 | <kbd>S-RET</kbd> | <kbd>S-RET</kbd> | Copy down, continuing a series (`1, 2, …`, dates, `Q1, Q2, …`) |
 | <kbd>C-c d</kbd> / <kbd>C-c r</kbd> | <kbd>M-d</kbd> / <kbd>M-r</kbd> | Fill the selection down / right from its first row / column |
 | <kbd>C-RET</kbd> | <kbd>C-RET</kbd> | Fill the selection with the cursor cell |
-| <kbd>C-w</kbd> <kbd>M-w</kbd> <kbd>C-y</kbd> <kbd>M-y</kbd> | <kbd>y</kbd> <kbd>p</kbd> | Cut / copy / paste through the kill ring |
+| <kbd>C-w</kbd> <kbd>M-w</kbd> <kbd>C-y</kbd> <kbd>M-y</kbd> | <kbd>dx</kbd> (helix: <kbd>d</kbd>) <kbd>y</kbd> <kbd>p</kbd> | Cut / copy / paste through the kill ring |
 | <kbd>C-c C-y</kbd> | <kbd>zp</kbd> | Paste values only: the copied formulas' results, not the formulas |
 | <kbd>C-c C-v</kbd> | <kbd>zP</kbd> | Paste special: values, formulas, formats, or transposed |
 | <kbd>C-c C-x v</kbd> | <kbd>zv</kbd> | Turn the selected formulas into their current values |
-| <kbd>C-/</kbd> / <kbd>C-?</kbd> | <kbd>u</kbd> / <kbd>C-r</kbd>, <kbd>.</kbd> | Undo / redo (every command is one step), repeat |
+| <kbd>C-/</kbd> / <kbd>C-?</kbd> | <kbd>u</kbd> / <kbd>C-r</kbd> (helix: <kbd>U</kbd>), <kbd>.</kbd> | Undo / redo (every command is one step), repeat |
 
 ### Filling ranges
 
@@ -169,12 +171,14 @@ Removing is one undo step. Formatting moves with the rows that stay, and formula
 | Emacs | Evil | Action |
 | --- | --- | --- |
 | <kbd>C-c ></kbd> <kbd>C-c <</kbd> <kbd>C-c =</kbd> | <kbd>&gt;</kbd> <kbd>&lt;</kbd> <kbd>=</kbd> | Widen / narrow / auto-fit the column |
+| | <kbd>z&gt;</kbd> / <kbd>z&lt;</kbd> | Make the current row taller / shorter |
 | drag a header border, double-click it | | Resize, or auto-fit |
 | <kbd>C-=</kbd> <kbd>C--</kbd> <kbd>C-0</kbd> | | Zoom in / out / reset |
+| <kbd>C-c C-f</kbd> | | Toggle the formula bar on / off |
 | <kbd>C-c C-z</kbd> | <kbd>gf</kbd> | Freeze the rows above the cursor (or row 1) |
 | <kbd>C-c M-z</kbd> | <kbd>gF</kbd> | Freeze panes: the rows above and the columns left of the cursor |
 | <kbd>C-c z</kbd> | <kbd>zf</kbd> | Freeze the first column |
-| <kbd>C-c C-h</kbd> | <kbd>gh</kbd> | Treat row 1 as a header (or not) |
+| <kbd>C-c C-h</kbd> | <kbd>gh</kbd> (evil; in helix <kbd>gh</kbd>/<kbd>gl</kbd> are row start/end, <kbd>ge</kbd> is last row, <kbd>x</kbd> selects rows) | Treat row 1 as a header (or not) |
 | <kbd>C-x n f</kbd> / <kbd>C-x n v</kbd> / <kbd>C-x n w</kbd> | <kbd>g/</kbd> / <kbd>g*</kbd> / <kbd>zw</kbd> | Filter rows / by this value / show all |
 | <kbd>C-c C-x h</kbd> / <kbd>C-c C-x s</kbd> | <kbd>zc</kbd> / <kbd>zo</kbd> | Hide a column / show hidden ones |
 | <kbd>C-c ?</kbd> | <kbd>?</kbd> | A menu of everything |
@@ -240,7 +244,7 @@ Rules take `>` `>=` `<` `<=` `=` `!=` `contains` `matches` (regex) `empty` `not-
 
 ## Scripting
 
-Everything above is a Scheme command (`grid-left`, `grid-sort-ascending`, …) bound in `scheme/grid.scm`, so every key can be rebound with `define-key` on `"grid-mode"`, `"evil-normal:grid-mode"`, or `"helix-normal:grid-mode"`. The grid is also readable and writable from Scheme:
+Everything above is a Scheme command (`grid-left`, `grid-sort-ascending`, …) bound in `scheme/grid-keys.scm` (with Scheme-implemented commands in `scheme/grid.scm`), so every key can be rebound with `define-key` on `"grid-mode"`, `"evil-normal:grid-mode"`, or `"helix-normal:grid-mode"`. The grid is also readable and writable from Scheme:
 
 ```scheme
 (grid-cursor)                    ; => (6 2)
@@ -254,7 +258,7 @@ Everything above is a Scheme command (`grid-left`, `grid-sort-ascending`, …) b
 (grid-replace-all "(\\d+)kg" "\\1 kg" 'regexp 'auto)              ; 'auto: the selection, else the sheet
 ```
 
-Hooks: `grid-load-hook`, `grid-cell-changed-hook` (the cells the user edited), `grid-selection-changed-hook`, and `grid-mode-hook`. The full API is documented at the top of `scheme/grid.scm`.
+Hooks: `grid-load-hook`, `grid-cell-changed-hook` (the cells the user edited), `grid-selection-changed-hook`, and `grid-mode-hook`. The full API is documented at the top of `scheme/grid-keys.scm`.
 
 ## Saving
 

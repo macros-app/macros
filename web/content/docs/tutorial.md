@@ -1,21 +1,26 @@
 ---
 title: Tutorial
-description: The interactive, in-editor tutorial — learn by doing.
+description: Interactive, in-editor tutorials for Emacs, Vim (evil), and Helix modes — learn by doing.
 ---
 
 # Tutorial
 
-The fastest way to learn Macros is the **interactive tutorial**, the same idea as GNU Emacs's `TUTORIAL`. Open it with:
+The fastest way to learn Macros is the **interactive tutorial**. Macros ships three dedicated tutorials — one each for **Emacs**, **Vim (evil)**, and **Helix** editing modes. Open the one matching your active mode with:
 
-| Key | Command |
-| --- | --- |
-| <kbd>C-h t</kbd> | `help-with-tutorial` |
+| Key | Command | Opens |
+| --- | --- | --- |
+| <kbd>C-h t</kbd> | `help-with-tutorial` | The tutorial for your currently active editing mode |
+| <kbd>M-x</kbd> | `help-with-emacs-tutorial` | `*TUTORIAL*` (switches to Emacs bindings) |
+| <kbd>M-x</kbd> | `help-with-vim-tutorial` | `*VIM-TUTORIAL*` (enables `evil-mode`) |
+| <kbd>M-x</kbd> | `help-with-helix-tutorial` | `*HELIX-TUTORIAL*` (enables `helix-mode`) |
+
+You can also open the tutorial from **Help › Macros Tutorial** in the menu bar, or click `[emacs]`, `[vim]`, or `[helix]` on the `*welcome*` buffer.
 
 ## How it works
 
-The tutorial opens a normal, **editable** buffer — you read the text and practice the commands right there, on your own copy. Lines beginning with `>>` tell you a command to try at that spot. Because it's a real buffer, nothing is simulated: when the tutorial says to delete a word or split a window, you actually do it.
+Each tutorial opens a normal, **editable** buffer — you read the text and practice the commands right there, on your own copy. Lines beginning with `>>` tell you a command to try at that spot. Because it's a real buffer, nothing is simulated: when the tutorial says to delete a word, select a block, or split a window, you actually do it.
 
-It stays faithful to the GNU Emacs tutorial, but every key it teaches is a binding that genuinely exists in Macros (see [Keybindings](/docs/keybindings)).
+Every key taught in all three tutorials is a binding that genuinely exists in Macros (see [Keybindings](/docs/keybindings), [Modal editing (evil)](/docs/modal-editing), and [Modal editing (helix)](/docs/helix)).
 
 ## Notation it uses
 
@@ -24,13 +29,11 @@ It stays faithful to the GNU Emacs tutorial, but every key it teaches is a bindi
 
 ## What it covers
 
-- Basic cursor motion and scrolling.
-- Deleting, killing (cutting), and yanking (pasting).
-- The mark and the region.
+- Basic cursor motion and scrolling (Emacs keys, Vim `hjkl` / operators / text objects, or Helix selection-first motions and multiple cursors).
+- Deleting, killing/yanking, and undo/redo.
+- Selections, marks, and regions.
 - Files and buffers — opening, saving, switching.
 - Windows — splitting and moving between panes.
 - Getting more help.
-
-> Macros uses standard Emacs bindings by default. If you've opted into modal editing — [evil](/docs/modal-editing) or [helix](/docs/helix) — remember you move in Normal state with <kbd>h</kbd>/<kbd>j</kbd>/<kbd>k</kbd>/<kbd>l</kbd> and type in Insert state. The tutorial's Emacs-style motion keys (<kbd>C-f</kbd>, <kbd>C-n</kbd>, …) work in every state.
 
 When you're done, explore further with <kbd>M-x</kbd>, <kbd>C-h f</kbd>, and <kbd>C-h a</kbd> — see [Getting help](/docs/getting-help).

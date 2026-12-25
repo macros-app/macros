@@ -35,19 +35,19 @@ Press <kbd>C-h k</kbd>, then **press the key** you're curious about (prefix sequ
 
 ### describe-function & apropos
 
-<kbd>C-h f</kbd> prompts for a command name and shows its documentation — the first lines of the source comment above its definition. <kbd>C-h a</kbd> searches **across** those docs, so you can find a command even when you don't remember its exact name. Try `C-h a` and type `region`, or `buffer`, or `git`. It dumps the matches into a read-only `*apropos*` buffer.
+<kbd>C-h f</kbd> prompts for a command name via Helm and shows its full doc-comment in `*Help*` (press <kbd>M-a</kbd> → **Jump to definition** in the picker to open the source instead). <kbd>C-h a</kbd> searches **across** those docs, so you can find a command even when you don't remember its exact name. Try `C-h a` and type `region`, or `buffer`, or `git`. It dumps the matches into a read-only `*apropos*` buffer.
 
 ### describe-variable
 
-<kbd>C-h v</kbd> completes over the Scheme globals written `*like-this*`, which is the convention every bundled file follows, plus the editor [options](/docs/configuration). You can also type any other global by name. It shows the variable's current value, its documentation, and how to set it. For an option it shows the current value and the `set-option` call that changes it.
+<kbd>C-h v</kbd> completes over documented Scheme globals written `*like-this*`, `*-hook` hooks, and editor [options](/docs/configuration). It shows the variable's current value, its documentation, and how to set it. For an option it shows the current value and the `set-option` call that changes it.
 
 ### describe-mode
 
-<kbd>C-h m</kbd> opens a `*help*` buffer showing:
+<kbd>C-h m</kbd> opens a `*Help*` buffer showing:
 
 - the buffer's major mode and highlighting language
 - the bindings the major mode's own keymap adds
-- the minor modes that are on: `abbrev-mode`, `spell-mode`, and `evil-mode` or `helix-mode`
+- every active minor mode — both modes defined with `define-minor-mode` and built-in/registered modes (`abbrev-mode`, `spell-mode`, `evil-mode` / `helix-mode`, etc.)
 - the modal keymap's bindings, when evil or helix is on
 
 Packages and your config can add their own minor modes to the list with a predicate:
@@ -99,6 +99,7 @@ In help/list buffers (`*Help*`, the diagnostics list, xref results, …) the sta
 
 ## Still stuck?
 
-- Open the [tutorial](/docs/tutorial) with <kbd>C-h t</kbd> and practice hands-on.
+- Open the [tutorial](/docs/tutorial) with <kbd>C-h t</kbd> (or **Help › Macros Tutorial** in the menu bar) and practice hands-on.
+- Check **Help** in the menu bar for quick access to Messages, LSP Log, and **Macros › About Macros** (version, release info, and update check).
 - Browse this documentation — start at the [overview](/docs).
 - File an issue on [GitHub](https://github.com/macros-app/macros/issues).

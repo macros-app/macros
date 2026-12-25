@@ -52,11 +52,11 @@ Unknown keywords raise an error at definition time. Not supported: `:variable`, 
 
 ## What the form defines
 
-Like Emacs, `define-minor-mode` defines `my-mode`, `my-mode-map`, and `my-mode-hook`:
+`define-minor-mode` defines `my-mode` and `my-mode-map` (and registers the `"my-mode-hook"` hook name in the editor hook registry — there is no `my-mode-hook` Scheme variable):
 
 - `my-mode` — the toggle command. Internally it queues `enable-minor-mode` / `disable-minor-mode`, and the editor applies the push/remove and fires the hooks. Reads in the same script already see the change: `(my-mode 1)` followed by `(minor-mode-enabled? 'my-mode)` returns `#t`, and `(my-mode) (my-mode)` flips twice (toggles queued after switching to another buffer or window aren't tracked this way, since they apply to the new buffer).
 - `my-mode-map` — an introspection alist of your `:keymap` bindings. The framework *also* installs the chords into the live `my-mode` / `evil-normal:my-mode` / `helix-normal:my-mode` keymaps, which resolve only while the mode is on the stack.
-- `my-mode-hook` — a parity binding holding `#f`. The **live** hook is keyed by the string `"my-mode-hook"`; add and remove hooks by that name:
+- `"my-mode-hook"` — lives in the editor hook registry (inspectable via <kbd>C-h v</kbd>, `hook-names`, and `hook-registered-functions`). Add and remove hooks by string name:
 
 ```scheme
 (add-hook "my-mode-hook" 'my-setup)       ; or the string "my-setup"
@@ -106,7 +106,7 @@ Switching `global-my-mode` off turns `my-mode` off in every buffer. `my-mode` st
 ## Deviations from Emacs
 
 - **The body runs only on an actual flip.** Emacs runs the body on every invocation, even when the mode's state doesn't change. If you need work done on every call regardless, put it on `my-mode-hook` instead (the hook runs after every enable *and* disable).
-- **`:init-value` applies on a buffer's first activation**, not "in every buffer until toggled". A buffer that existed before the mode was defined (or one where you disabled it) doesn't get it pushed again on later switches.
+- **`:init-value` applies on a buffer's first activation for that mode** (tracked per mode per buffer), so it is retroactive to buffers that already existed before the mode was defined when you next switch to them; once explicitly disabled in a buffer, it isn't pushed again there.
 - **Special buffers clear minors.** Modes set via the editor's special-mode path (magit-style buffers) take over the buffer and start from a fresh stack — the analog of Emacs's `kill-all-local-variables`.
 - **Global modes are a separate layer.** Emacs orders all minor-mode keymaps by definition order in `minor-mode-map-alist`; here buffer-local minors always beat global ones (see [Global minor modes](#global-minor-modes)).
 - **Globalized modes reach existing buffers lazily.** Emacs runs `TURN-ON` in every live buffer at once. Here it runs in the current buffer right away and in each other existing buffer when you next switch to it. That buffer's mode line, and its keys, are updated at that point.

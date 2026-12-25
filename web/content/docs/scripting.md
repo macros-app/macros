@@ -16,7 +16,7 @@ Any zero-argument function is bindable to a key and runnable by name. To also li
 ```scheme
 ;; define-command = define + register for M-x, in one form.
 (define-command (insert-date)
-  (insert-string (call-process "date" '("+%Y-%m-%d"))))
+  (insert (call-process "date" '("+%Y-%m-%d"))))
 
 ;; Now: M-x insert-date, or bind it.
 (bind-key "fundamental" "ctrl-c d" 'insert-date)
@@ -46,7 +46,7 @@ Macros exposes Emacs-style primitives. Point and the buffer are addressed by **b
 (point)               ; current cursor position
 (goto-char n)         ; move point (queued, so save-excursion restores it)
 (buffer-string)       ; whole buffer text
-(insert-string "x")   ; insert at point
+(insert "x")          ; insert at point
 (message "hello")     ; echo-area message
 ```
 
@@ -55,10 +55,10 @@ Macros exposes Emacs-style primitives. Point and the buffer are addressed by **b
 ```scheme
 (save-excursion
   (beginning-of-buffer)
-  (insert-string ";; generated\n"))
+  (insert ";; generated\n"))
 ```
 
-Other building blocks you'll reach for: `range-edit` (replace a byte range), regexp search, undo grouping (a command's edits coalesce into one undo step), buffer-local variables, marker tracking, and minibuffer reads for prompting the user (`read-string`, `completing-read`, `y-or-n-p`, and `read-passwd` for a masked, history-free secret). For passwords and API keys, don't prompt yourself: ask the [secrets store](/docs/secrets) with `secret-get`.
+Other building blocks you'll reach for: `replace-region` (`(replace-region start end text)`), `delete-region`, `insert-at`, regexp search, undo grouping (a command's edits coalesce into one undo step), buffer-local variables, marker tracking, options & watchers (`define-option`, `add-option-watcher`), environment/PATH helpers (`getenv`, `setenv`, `executable-find`), and minibuffer reads for prompting the user (`read-string`, `completing-read`, `y-or-n-p`, and `read-passwd` for a masked, history-free secret). For passwords and API keys, don't prompt yourself: ask the [secrets store](/docs/secrets) with `secret-get`.
 
 ## Running processes
 
@@ -104,14 +104,16 @@ Display-only overlays change how text *renders* without touching the buffer. The
 | Primitive | Effect |
 | --- | --- |
 | `(overlay-set-face start end "face")` | color a byte range |
+| `(overlay-set-faces triples)` | batch-set `(start end face)` overlay face spans |
 | `(overlay-hide start end)` | conceal a byte range (revealed while point is on the line) |
 | `(set-line-scale line n)` | render a line at `n`× the font size (e.g. headings) |
 | `(set-line-indent line cols)` | shift a line right by `cols` columns (display-only) |
 | `(put-text-property start end "key" "val")` | attach a property to a byte range |
-| `(clear-overlay-faces)` / `(clear-overlay-hides)` | reset faces / hides (each owner clears only its own) |
+| `(clear-overlay-faces-matching "face")` | clear only overlay faces with the given face name |
+| `(clear-overlay-faces)` / `(clear-overlay-hides)` | clear **all** overlay faces / hides on the buffer |
 | `(clear-line-scales)` / `(clear-line-indents)` | reset scaling / indentation |
 
-To target *syntax* rather than regex matches, query the buffer's tree-sitter grammar. `(tree-sitter-query "<query>" 'callback)` runs the query against whatever grammar the current buffer uses and calls `callback` with the captures — one `name⇥start⇥end⇥kind` record per line (tab-separated, byte offsets). `(tree-sitter-node-at byte 'callback)` reports the node chain at a position ("what am I inside?"). The callback name is a `'symbol` (a string also works).
+To target *syntax* rather than regex matches, query the buffer's tree-sitter grammar. `(tree-sitter-query "<query>" 'callback)` runs a query asynchronously against whatever grammar the current buffer uses and calls `callback` with the captures — one `name⇥start⇥end⇥kind` record per line (tab-separated, byte offsets). For synchronous syntax inspection without callbacks, use `(ts-ancestors pos)` (innermost-first `(kind start end …)` chain covering byte `pos`), `(ts-children start end)`, `(ts-ranges-of-kinds kinds)`, and `(buffer-language)`. The callback name is a `'symbol` (a string also works).
 
 Combined, they let you conceal — or recolor, or enlarge — a node type in *any* language. This is the markdown `## `-hiding machinery, generalized:
 
@@ -135,7 +137,7 @@ Combined, they let you conceal — or recolor, or enlarge — a node type in *an
 (hide-nodes "(visibility_modifier) @h")
 ```
 
-For a live effect, re-run on edit by scheduling from `after-change-functions` (debounced) — see how `org.scm` and `markdown.scm` drive their fontify passes, and gate the repaint on a structural signature so it doesn't run on every keystroke. Tree-sitter queries return matches only for buffers that have a bundled grammar.
+For a live effect, re-run on edit by scheduling from `after-change-functions` (debounced) — see how `org.scm` and `markdown.scm` drive their fontify passes, and gate the repaint on a structural signature so it doesn't run on every keystroke. Tree-sitter queries work for any buffer with an attached grammar (bundled or runtime-installed via `install-language`).
 
 ## Modes, faces, and themes
 
@@ -143,7 +145,7 @@ Define a major mode by giving it a keymap and activating it from `find-file-hook
 
 ## Editing Steel & evaluating it live
 
-Plain `.scm` files open in `steel-mode`. Editor-aware config and extension code opens in `macros-steel-mode`, the same mode with the editor API seeded for completion and docs. That means anything under `~/.config/macros` or a file named `*.macros.scm`; run <kbd>M-x</kbd> `macros-steel-mode` for any other buffer.
+Plain `.scm` files open in `steel-mode`. Editor-aware config and extension code opens in `macros-steel-mode`, the same mode with the editor API seeded for completion and docs. That means anything under `~/.config/macros`, a file named `*.macros.scm`, or a local plugin directory registered via `package-install-local` / **Settings › Plugins**; run <kbd>M-x</kbd> `macros-steel-mode` for any other buffer.
 
 In `macros-steel-mode`, the eval keys push code into the running editor without restarting:
 

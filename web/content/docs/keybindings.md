@@ -59,7 +59,10 @@ Sexp and defun motion works in every language, not just Lisp; see [Sexps and def
 | <kbd>Insert</kbd> | `overwrite-mode` |
 | <kbd>C-x z</kbd> | `repeat` (then <kbd>z</kbd> to repeat again) |
 | <kbd>C-x C-+</kbd> / <kbd>C-x C--</kbd> / <kbd>C-x C-0</kbd> | `text-scale-increase` / `-decrease` / `-reset` (then <kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd>) |
-| <kbd>cmd-=</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> | `global-text-scale-increase` / `-decrease` / `-reset` |
+| <kbd>cmd-=</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> | `global-text-scale-increase` / `-decrease` / `-reset` (also <kbd>C-x C-M-+</kbd> / <kbd>C-x C-M-=</kbd> / <kbd>C-x C-M--</kbd> / <kbd>C-x C-M-0</kbd>) |
+| <kbd>C-=</kbd> / <kbd>C--</kbd> | `er/expand-region` / `er/contract-region` |
+| <kbd>C-c f</kbd> | `fold-toggle-at-point` |
+| <kbd>C-c j</kbd> | `avy-goto-char` |
 | <kbd>C-M-t</kbd> | `transpose-sexps` |
 | <kbd>C-M-SPC</kbd> / <kbd>C-M-@</kbd> | `mark-sexp` |
 | <kbd>C-M-h</kbd> | `mark-defun` |
@@ -75,18 +78,19 @@ Sexp and defun motion works in every language, not just Lisp; see [Sexps and def
 
 More editing commands without a key (`delete-trailing-whitespace`, `align-regexp`, `keep-lines`, `flush-lines`, `delete-duplicate-lines`) are on <kbd>M-x</kbd>; see [Editing commands](/docs/editing-commands).
 
-The system clipboard always works, including inside modal states: <kbd>cmd-c</kbd> / <kbd>cmd-x</kbd> / <kbd>cmd-v</kbd> (`clipboard-copy` / `-cut` / `-paste`).
+The system clipboard always works, including inside modal states: <kbd>cmd-c</kbd> / <kbd>cmd-x</kbd> / <kbd>cmd-v</kbd> on macOS (plus <kbd>cmd-a</kbd> for `mark-whole-buffer`), <kbd>C-S-c</kbd> / <kbd>C-S-v</kbd> on Windows and Linux, and PC clipboard keys <kbd>C-Insert</kbd> (copy), <kbd>S-Insert</kbd> (paste), and <kbd>S-Delete</kbd> (cut) on all platforms.
 
 ## Files, buffers & windows
 
 | Key | Command |
 | --- | --- |
-| <kbd>C-x C-f</kbd> | `find-file` |
+| <kbd>C-x C-f</kbd> | `helm-find-files` (Helm default over `find-file`) |
+| <kbd>C-x C-r</kbd> | `helm-recentf` (recent files) |
 | <kbd>C-x C-s</kbd> | `save-buffer` |
 | <kbd>C-x C-w</kbd> | `write-file` (save as a new file and visit it) |
 | <kbd>C-x i</kbd> | `insert-file` |
 | <kbd>C-x C-q</kbd> | `read-only-mode` (toggle) |
-| <kbd>C-x b</kbd> | `switch-buffer` |
+| <kbd>C-x b</kbd> | `helm-buffers` (Helm default over `switch-buffer`) |
 | <kbd>C-x C-b</kbd> | `ibuffer` (the buffer manager) |
 | <kbd>C-x k</kbd> | `kill-buffer` |
 | <kbd>C-x 2</kbd> / <kbd>C-x 3</kbd> | `split-window-below` / `split-window-right` |
@@ -96,9 +100,14 @@ The system clipboard always works, including inside modal states: <kbd>cmd-c</kb
 | <kbd>C-x 4 b</kbd> | `switch-to-buffer-other-window` |
 | <kbd>C-x 4 0</kbd> | `kill-buffer-and-window` |
 | <kbd>C-x 4 C-o</kbd> | `display-buffer` (show a buffer in another window, stay here) |
+| <kbd>C-x +</kbd> | `balance-windows` (or double-click any split divider to reset 50/50) |
 | <kbd>C-x ^</kbd> / <kbd>C-x }</kbd> / <kbd>C-x {</kbd> | resize windows |
 | <kbd>C-c left</kbd> / <kbd>C-c right</kbd> | `winner-undo` / `winner-redo` (window layout history; evil: <kbd>C-w u</kbd> / <kbd>C-w U</kbd>) |
-| <kbd>C-x C-c</kbd> | `quit` |
+| <kbd>C-x g</kbd> | `magit-status` |
+| <kbd>C-c C-t</kbd> | `term` (embedded terminal) |
+| <kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd> | `settings` (open the Settings window) |
+| <kbd>Cmd-n</kbd> | new window |
+| <kbd>C-x C-c</kbd> / <kbd>Cmd-q</kbd> | `quit` |
 
 `M-x rename-buffer` renames the current buffer, and `M-x find-file-at-point` (alias `ffap`) opens the file or URL at point — see [Files and buffers](/docs/editing-commands#files-and-buffers).
 
@@ -115,7 +124,8 @@ In a [Dired](/docs/dired) listing, <kbd>C-x C-q</kbd> makes the file names edita
 | <kbd>M-s .</kbd> | `isearch-forward-symbol-at-point` |
 | <kbd>M-%</kbd> / <kbd>C-M-%</kbd> | `query-replace` / `query-replace-regexp` |
 | <kbd>C-c o</kbd> | `occur` |
-| <kbd>M-x</kbd> | `execute-extended-command` (command palette) |
+| <kbd>M-s o</kbd> | `helm-occur` (live Helm occur) |
+| <kbd>M-x</kbd> | `helm-execute-command` (Helm default over `execute-extended-command`) |
 | <kbd>M-:</kbd> | `eval-expression` |
 | <kbd>M-i</kbd> | `completion-at-point` |
 | <kbd>C-g</kbd> | `keyboard-quit` |
@@ -197,7 +207,7 @@ Add `bind-key` calls to your `init.scm` — it's the recommended way to bind a k
 ;; Bind a command of your own, or an inline lambda
 (define (hello) (message "hi"))
 (bind-key "fundamental" "ctrl-c h" 'hello)
-(bind-key "fundamental" "ctrl-c !" (lambda () (insert-string "!")))
+(bind-key "fundamental" "ctrl-c !" (lambda () (insert "!")))
 ```
 
 Prefer the **`'name` symbol** form. It names the command without evaluating it, so the binding works no matter what order your config files load in. Both your own `define`d commands and the built-in commands (`next-buffer`, `find-file`, `magit-status`, …) bind this way.
@@ -220,4 +230,4 @@ Prefer the **`'name` symbol** form. It names the command without evaluating it, 
 
 You'll see `define-key` throughout the bundled config and it's fully supported — reach for it when you specifically want the primitive or the exact Emacs spelling. For everyday rebinding, `bind-key` does everything it does and takes functions too.
 
-To see what a key currently does, press <kbd>C-h k</kbd> (`describe-key`) and then the key. To list everything active, <kbd>C-h b</kbd> (`describe-bindings`). See [Getting help](/docs/getting-help).
+To see what a key currently does, press <kbd>C-h k</kbd> (`describe-key`) and then the key. To list every binding in effect, press <kbd>C-h B</kbd> (`describe-bindings`), or <kbd>C-h b</kbd> (`which-key-top`) for top-level bindings. See [Getting help](/docs/getting-help).

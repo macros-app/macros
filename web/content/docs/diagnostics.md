@@ -5,11 +5,11 @@ description: A flycheck-style diagnostics list, gutter dots, and next-error navi
 
 # Diagnostics
 
-Macros surfaces LSP diagnostics two ways: a **gutter dot** beside each affected line, and a flycheck/flymake-style **`*diagnostics*` list** you can walk. Both are built on the `(diagnostics)` primitive, which records each problem as `line · column · severity · message`.
+Macros surfaces LSP diagnostics as **gutter dots**, inline **squiggly underlines**, **mode-line counts**, and a flycheck/flymake-style **`*diagnostics*` list** you can walk. Both are built on the `(diagnostics)` primitive, which returns tab-separated `"line\tcol\tseverity\tmessage"` entries (0-based line and column).
 
 ## Gutter dots
 
-Lines carrying a diagnostic get a colored dot next to the line number — **red** for errors, **orange** for warnings, **blue** for info/hints. When a line has several, the worst severity wins. On by default; disable with:
+When line numbers are enabled, lines carrying a diagnostic get a colored dot next to the line number (or a severity-colored fold chevron on foldable lines) — **red** for errors, **orange** for warnings, **blue** for info/hints. When a line has several, the worst severity wins. On by default; toggle in **Settings › Appearance › Diagnostics Gutter** or disable in `init.scm`:
 
 ```scheme
 (set-option "diagnostics-gutter" #f)

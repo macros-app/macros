@@ -21,7 +21,19 @@ machine psql-url-1 login alice password postgres://alice:s3cret@db.example.com/a
 
 An entry is looked up by **machine** (a real hostname, or any name you choose) plus **login**, optionally narrowed by **port**. Two keys are needed because one host can have several accounts. An empty login or port in a lookup matches any entry for that machine. Lines that aren't entries (comments, blanks, `default …`) are kept as-is when the editor rewrites the file.
 
-You don't create the file by hand. The first time you save a secret, Macros asks for a **new** master passphrase (twice) and writes the file, readable only by you (mode `0600`). Each later save re-encrypts it atomically: a temp file is renamed over the old one.
+You don't need to create or edit the file by hand. You can manage entries directly in **Settings › Secrets** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>, or **Macros › Secrets…**) or through minibuffer commands. The first time you save a secret, Macros asks for a **new** master passphrase (twice) and writes the file, readable only by you (mode `0600`). Each later save re-encrypts it atomically: a temp file is renamed over the old one.
+
+**Single-line values:** Master passphrases must be one non-empty line (no newlines). When saving a secret, trailing line endings (`\r`/`\n`) on the password are stripped, while embedded newlines in host, user, port, or password are rejected so each entry stays on one netrc line.
+
+## Managing secrets in Settings
+
+Open **Settings › Secrets** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>, or **Macros › Secrets…**) to inspect and edit `authinfo.gpg` without leaving the editor:
+
+- Shows the `authinfo.gpg` path, `gpg` availability, and store state (`Unlocked (N)`, `Locked`, `Not created yet`, or `gpg not found`).
+- **Unlock** or **Create Store** with your master passphrase (never written to `settings.json`; unlocking, locking, saving, deleting, or rotating the passphrase syncs across all open Macros windows immediately).
+- Filter entries by host, user, or port; view masked bullets (`•`) with per-entry **Reveal / Hide**, **Copy**, **Edit**, and **Delete** buttons.
+- **Add or Update Secret** (host and non-empty password required; user and port optional), **Change Passphrase**, and **Lock Store** (immediately wipes the in-memory vault, revealed rows, and form fields — also cleared automatically when navigating away from the Secrets tab).
+- Plugin options of type `"secret"` in **Settings › Plugins** link directly to entries here.
 
 ## What you see
 
@@ -44,7 +56,7 @@ If a service later **rejects** a stored password because it was changed or expir
 | `secrets-add` | Store an entry ahead of time: machine, login, port (both optional), then the secret |
 | `secrets-change-passphrase` | Re-encrypt the file with a new master passphrase |
 
-To edit the file by hand, decrypt it with gpg, edit it, and encrypt it again with the same passphrase (`gpg -c`).
+To edit the file outside Macros, decrypt it with gpg, edit it, and encrypt it again with the same passphrase (`gpg -c`).
 
 ## Options
 
@@ -67,7 +79,7 @@ Any option can be set to a **secret reference** instead of a value. Call `secret
 - **`(get-option "psql-url")` returns the real value** once the store (or this session) has it, and `#f` until then.
 - **The first command that needs it prompts.** A package gates its commands with `option-ensure` (below), which asks for the master passphrase and, if there's no entry yet, for the value itself, masked (`psql-url (alice@psql-url-1):`). It then offers to save it.
 
-Pass `'port "5432"` as a third argument to narrow the lookup to a port.
+Pass `'port "5432"` as a keyword/value pair to narrow the lookup to a port, e.g. `(secret-get "psql-url-1" "alice" 'port "5432")`.
 
 For example, the `macros-psql-dashboard` package keeps its whole connection URL in the store this way:
 

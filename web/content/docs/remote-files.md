@@ -28,8 +28,8 @@ and it reads and writes that file over ssh. `/scp:` works as a synonym.
 - **Finding files.** <kbd>C-x C-f</kbd> (`helm-find-files`) completes remote directories: type `/ssh:host:/` and the picker lists that directory. As with local paths, a `//` anywhere in the prompt drops what came before it, so you can type `/ssh:…` straight after the pre-filled directory. Finding a directory opens it in [dired](/docs/dired).
 - **Saving.** <kbd>C-x C-s</kbd>, `save-some-buffers`, `:w` and the quit prompt all write remote buffers.
 - **Reverting.** `revert-buffer` (`:e!`) re-reads the file from the host.
-- **Dired.** <kbd>C-x d</kbd> in a remote buffer lists its directory on the host. <kbd>RET</kbd> visits, <kbd>^</kbd> goes up, <kbd>g</kbd> refreshes, and copy (<kbd>C</kbd>), rename (<kbd>R</kbd>), mkdir (<kbd>+</kbd>) and delete (<kbd>d</kbd> / <kbd>x</kbd>) run on the host. Copying or moving *between* hosts (or between a host and this machine) isn't supported yet and says so.
-- **Scripts.** `read-file`, `read-file-strict`, `write-file`, `delete-file`, `file-exists?`, `file-directory?` and `list-directory` accept remote paths. `(file-remote? path)` tells you whether a path is remote. `(remote-call-process program args)` runs a program on the host named by its `/ssh:` arguments and returns `(exit-code stdout stderr)`, like `call-process-full`.
+- **Dired & wdired.** <kbd>C-x d</kbd> in a remote buffer lists its directory on the host. <kbd>RET</kbd> visits, <kbd>^</kbd> goes up, <kbd>g</kbd> refreshes, and copy (<kbd>C</kbd>), rename (<kbd>R</kbd>), mkdir (<kbd>+</kbd>) and delete (<kbd>d</kbd> / <kbd>x</kbd>) run on the host. Editable dired (**wdired**, <kbd>C-x C-q</kbd> or <kbd>C-c C-e</kbd>) also works over `/ssh:` — edit filenames in place and press <kbd>C-c C-c</kbd> to apply renames on the host (or <kbd>C-c C-k</kbd> to abort). Copying or moving *between* hosts (or between a host and this machine) isn't supported yet and says so.
+- **Scripts.** `read-file`, `read-file-strict`, `read-file-hex`, `write-file`, `write-file-text`, `write-file-hex`, `delete-file`, `file-exists?`, `file-directory?`, `list-directory`, `parent-directory`, and `file-truename` accept remote paths. `(file-remote? path)` tells you whether a path is remote. `(remote-call-process program args)` runs a program on the host named by its `/ssh:` arguments and returns `(exit-code stdout stderr)`, like `call-process-full`.
 
 ## How it connects
 
@@ -67,4 +67,4 @@ These features need the file on this machine, so they're switched off for remote
 
 ## Requirements on the host
 
-Any POSIX `/bin/sh` with the standard tools: `cat`, `stat` (GNU, BSD or busybox), `mv`, `chmod`, `dd`, `readlink`. Your login shell can be anything, including bash, zsh, fish or csh. Macros hands it one fixed command that starts `/bin/sh`, and sends the real script on stdin, so your shell's quoting rules never touch a file name.
+Any POSIX `/bin/sh` with the standard tools: `cat`, `stat` (GNU, BSD or busybox), `mv`, `chmod`, `dd`, `readlink`, `dirname`, `basename`, `id`, `rm` (plus `cp`, `mkdir`, `rmdir` for Dired/wdired operations). Your login shell can be anything, including bash, zsh, fish or csh. Macros hands it one fixed command that starts `/bin/sh`, and sends the real script on stdin, so your shell's quoting rules never touch a file name.

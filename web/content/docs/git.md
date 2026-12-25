@@ -5,11 +5,11 @@ description: A Magit-style git porcelain — stage, commit, branch, and read dif
 
 # Git (Magit)
 
-Macros includes a **Magit-style** git porcelain: an interactive status buffer where you stage hunks, write commits, branch, push, pull, stash, and read diffs. The porcelain — the sectioned view, the transient popups, the keymaps — is written **entirely in Scheme** on the editor's special-buffer and transient primitives. Underneath, git data comes from two sources: pure-Rust [**gitoxide** (`gix`)](https://github.com/GitoxideLabs/gitoxide) primitives for metadata reads (the HEAD commit, recent log, branches, tags, remotes, repo state, and blame) with no subprocess at all, falling back to shelling out (`call-process` to the `git` binary) for the working-tree scan, diffs, and mutating actions like stage / commit / push. The status buffer is a read-only faced buffer that's rebuilt on every refresh.
+Macros includes a **Magit-style** git porcelain: an interactive status buffer where you stage hunks, write commits, branch, push, pull, stash, and read diffs. The porcelain — the sectioned view, the transient popups, the keymaps — is written **entirely in Scheme** on the editor's special-buffer and transient primitives. Underneath, git data comes from two sources: pure-Rust [**gitoxide** (`gix`)](https://github.com/GitoxideLabs/gitoxide) primitives for read operations (working-tree status, staged/unstaged diffs, commit show, stash list, branch/ahead-behind headers, log, tags, remotes, repo state, and committed-file blame) with no subprocess at all, shelling out via `call-process` (`git`) only for mutating commands (stage, unstage, discard, commit, branch, merge, rebase, stash, tag, remote, reset, cherry-pick, revert), async network ops (`push`/`pull`/`fetch`), `git log --graph`, and blaming modified working-tree files. The status buffer is a read-only faced buffer that refreshes automatically on save and external filesystem changes, with within-line word diffs.
 
 ## Opening the status buffer
 
-Run `magit-status` with <kbd>C-x g</kbd> (or <kbd>M-x</kbd> `magit-status`). You get the familiar sectioned view: untracked, unstaged, staged, and recent commits, with colored diffs and per-file status labels.
+Run `magit-status` (or its alias `magit`) with <kbd>C-x g</kbd> (or <kbd>C-x M</kbd> for `helm-magit` to pick any repository). It targets the active project perspective and opens the familiar sectioned view: untracked, unstaged, staged, stashes, unpushed/unpulled, and recent commits, with colored diffs and per-file status labels.
 
 ## Status buffer keys
 
@@ -18,12 +18,16 @@ Run `magit-status` with <kbd>C-x g</kbd> (or <kbd>M-x</kbd> `magit-status`). You
 | Key | Action |
 | --- | --- |
 | <kbd>n</kbd> / <kbd>p</kbd> | move line by line |
-| <kbd>M-n</kbd> / <kbd>M-p</kbd> | next / previous section |
-| <kbd>Tab</kbd> | fold / unfold the section at point |
+| <kbd>M-n</kbd> / <kbd>M-p</kbd> | next / previous section (or function group in structural diff view) |
+| <kbd>Tab</kbd> | fold / unfold the section or function group at point |
 | <kbd>S-Tab</kbd> | cycle all sections |
-| <kbd>Enter</kbd> | visit the file at point |
-| <kbd>g</kbd> | refresh |
+| <kbd>Enter</kbd> | on a diff hunk: open the file in a right split at that line; on a commit/stash: show it |
+| <kbd>v</kbd> | toggle line diff vs. **structural (function-grouped) diff view** (`(set! *magit-diff-view* "structural")` sets the default) |
+| <kbd>g</kbd> | refresh (evil/helix: <kbd>g r</kbd>) |
+| <kbd>C-g</kbd> | cancel an in-progress async push/pull/fetch (evil/helix: <kbd>Esc</kbd>) |
 | <kbd>q</kbd> | close |
+
+Under **evil** or **helix**, <kbd>j</kbd>/<kbd>k</kbd> move line by line, so discard moves to <kbd>x</kbd>, refresh is <kbd>g r</kbd> (<kbd>g g</kbd> jumps to top; <kbd>G</kbd> / helix <kbd>g e</kbd> jumps to bottom), <kbd>0</kbd>/<kbd>^</kbd> jump to line start, and <kbd>Esc</kbd> cancels async network ops.
 
 ### Staging
 
@@ -31,9 +35,9 @@ Run `magit-status` with <kbd>C-x g</kbd> (or <kbd>M-x</kbd> `magit-status`). You
 | --- | --- |
 | <kbd>s</kbd> / <kbd>S</kbd> | stage the item / stage all |
 | <kbd>u</kbd> / <kbd>U</kbd> | unstage the item / unstage all |
-| <kbd>k</kbd> | discard the change at point |
+| <kbd>k</kbd> (evil/helix: <kbd>x</kbd>) | discard the change at point |
 
-The "item" follows point: a hunk, a file, a selected region of files/lines — or, on a section header (<kbd>s</kbd> on **Untracked files** / **Unstaged changes**, <kbd>u</kbd> on **Staged changes**), the whole section.
+The "item" follows point: a hunk, a function group (in structural diff view), a file, a selected region of files/lines — or, on a section header (<kbd>s</kbd> on **Untracked files** / **Unstaged changes**, <kbd>u</kbd> on **Staged changes**), the whole section.
 
 ### Transient popups
 
@@ -47,7 +51,7 @@ Each of these opens a transient menu (a popup of further keys), mirroring Magit:
 | <kbd>f</kbd> | fetch |
 | <kbd>l</kbd> | log |
 | <kbd>z</kbd> | stash |
-| <kbd>m</kbd> | merge |
+| <kbd>m</kbd> | merge (including conflict resolution: <kbd>m o</kbd> ours / <kbd>m t</kbd> theirs) |
 | <kbd>r</kbd> | rebase |
 | <kbd>t</kbd> | tag |
 | <kbd>X</kbd> | reset |
@@ -55,7 +59,9 @@ Each of these opens a transient menu (a popup of further keys), mirroring Magit:
 | <kbd>B</kbd> | blame |
 | <kbd>?</kbd> | dispatch (all commands) |
 
-Other handy keys: <kbd>i</kbd> add to `.gitignore`, <kbd>y</kbd> copy a ref, <kbd>$</kbd> show the git process output, <kbd>H</kbd> toggle history.
+Popups support toggleable transient switches (such as `-s` signoff, `-n` no-verify, `--force-with-lease`, `--rebase`, `--prune`, `--graph`). Push, pull, and fetch run asynchronously so the editor stays responsive (<kbd>C-g</kbd> / <kbd>Esc</kbd> cancels).
+
+Other handy keys: <kbd>i</kbd> add to `.gitignore`, <kbd>y</kbd> copy the commit/stash ref or file path at point, <kbd>$</kbd> show the git process output, <kbd>H</kbd> toggle history sections (stashes, unpushed, unpulled — shown by default).
 
 ## Committing
 
@@ -64,6 +70,7 @@ Press <kbd>c</kbd> to open the commit popup, then start a commit. The message bu
 | Key | Action |
 | --- | --- |
 | <kbd>C-c C-c</kbd> | confirm and create the commit |
+| <kbd>C-x k</kbd> | commit if the message is non-empty, or cancel if empty |
 | <kbd>C-c C-k</kbd> | cancel |
 
 ## Log
@@ -141,4 +148,4 @@ Like the [diagnostic gutter dots](/docs/diagnostics), the markers are only drawn
 
 ## How it's built
 
-Because Magit here is plain Scheme over a few primitives — `gix-*` (read metadata, log, and blame straight from gitoxide, no subprocess), `call-process` (run the `git` binary for the working-tree scan, diffs, and mutating actions), `render-buffer` (draw a faced read-only buffer), `buffer-line` / `goto-line` (find and restore the section at point), and `transient` (the popups) — you can read it, extend it, add your own popups, or change any binding. Folding works by regeneration: a refresh simply rebuilds the buffer text. See [Scripting with Steel](/docs/scripting).
+Because Magit here is plain Scheme over a few primitives — `gix-*` (read status, diffs, commits, stashes, log, metadata, and blame straight from gitoxide, no subprocess), `call-process` / `make-process` (run the `git` binary for mutations, async push/pull/fetch, and `log --graph`), `render-buffer` (draw a faced read-only buffer), `buffer-line` / `goto-line` (find and restore the section at point), and `transient` (the popups) — you can read it, extend it, add your own popups, or change any binding. Folding works by regeneration: a refresh simply rebuilds the buffer text. See [Scripting with Steel](/docs/scripting).

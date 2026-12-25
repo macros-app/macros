@@ -35,15 +35,22 @@ claude mcp add --transport http macros http://127.0.0.1:7811/mcp --header "Autho
 
 ## Tools
 
+The server exposes eight tools (annotated with MCP `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint` hints so clients can auto-approve read-only inspection):
+
 | Tool | What it does |
 |---|---|
 | `eval` | Evaluates Steel code in the editor and returns the value, any error, and echo-area messages. Editor commands it queues (insert, render a buffer, set an option, …) are applied. |
-| `buffer_text` | A buffer's text with its name, file, major mode, point, and modified flag. Takes an optional line range and can include overlay face spans. |
+| `buffer_text` | Reads a buffer with metadata. For **text** buffers: name, file, major mode, point, modified flag, optional line range, and optional overlay face spans. For **terminal** buffers: dimensions, title, live `cwd` (OSC 7), `exited`, `last_exit_code`, OSC 133 `prompts` line indices, and scrollback + screen lines. For **grid** (`.csv`/`.tsv`/`.xlsx`) buffers: dimensions, sheets, cursor/selection, filter count, tab-separated values, formulas, and optional cell formatting. |
 | `list_buffers` | Every open buffer with its mode and file. |
 | `messages` | Recent `*Messages*` lines, where errors from hooks and async callbacks end up. |
+| `press_keys` | Dispatches key sequences through the real GPUI window key path (OS actions, modal layers, keymaps, text input), waiting for Scheme to settle between keys. Accepts Emacs-style (`C-x C-f`, `M-x`, `RET`, `SPC`, `ESC`, `<left>`) or GPUI-style (`ctrl-x`, `alt-f`, `cmd-v`, `enter`) tokens plus double-quoted literal strings (`"hello"`), and returns buffer, modes, modal state, point/line/col, pending prefix, open prompt, and messages. |
 | `describe` | Documentation for a function, command, or option. |
 | `api` | The package-API reference. With no arguments, an index of every primitive category (buffers, overlays, processes, http, sockets, sqlite, git, …) and bundled Scheme library module. With `category`, each function's signature, argument and return types, and doc. With `search`, matches across names, signatures, and docs. |
 | `apropos` | Searches names and documentation. |
+
+## Protocol
+
+The server speaks Streamable HTTP (`POST /mcp` or `/` returning JSON; no SSE) and supports MCP **`2026-07-28`** (including stateless `server/discover` and per-request `MCP-Protocol-Version` / `Mcp-Method` headers) alongside backwards-compatible `initialize` handshakes for **`2025-11-25`**, `2025-06-18`, `2025-03-26` (including JSON-RPC batch requests), and `2024-11-05`.
 
 Before writing a package, have the agent call `api` to see what it can build on. The reference is generated from the running editor, so it always matches the build you're connected to. The same text is available from Scheme as `(api-reference category search)`.
 

@@ -1,15 +1,15 @@
 ---
 title: Terminal
-description: A full VT/ANSI terminal emulator embedded in a buffer.
+description: A full VT/ANSI terminal emulator embedded in a buffer, powered by rustty with shell integration, Kitty graphics, hyperlinks, and scrollback search.
 ---
 
 # Terminal
 
-Macros embeds a real terminal emulator (backed by **alacritty**'s VT engine). Unlike the line-oriented [shell](/docs/shell-and-compile#shell), this is a full ANSI/VT terminal — curses apps, REPLs, `vim`, `htop`, and color all work.
+Macros embeds a real terminal emulator backed by **`rustty`**, Macros's pure-Rust VT500 / xterm / Ghostty-inspired terminal engine. Unlike the line-oriented [shell](/docs/shell-and-compile#shell), this is a full ANSI/VT terminal — curses apps, REPLs, `vim`, `htop`, truecolor, SGR underline styles, Kitty Keyboard & Graphics protocols, Mode 2026 synchronized output, Mode 2004 bracketed paste, and soft-wrap reflow on resize all work.
 
 ## Opening a terminal
 
-When Macros launches with no files and no restored desktop session (including new <kbd>Cmd-N</kbd> windows), it opens straight into a terminal buffer by default. To start on the welcome screen or `*scratch*` instead, set `startup-buffer` in your `init.scm`:
+When Macros launches with no files and no restored desktop session (including new <kbd>Cmd-N</kbd> windows), it opens straight into a terminal buffer by default. To start on the welcome screen or `*scratch*` instead, change **Startup Buffer** in **Settings › General** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>) or set `startup-buffer` in your `init.scm`:
 
 ```scheme
 (set-option "startup-buffer" "welcome")  ; or "scratch"
@@ -17,25 +17,24 @@ When Macros launches with no files and no restored desktop session (including ne
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-c C-t</kbd> | `term` | Open a terminal running your login shell |
+| <kbd>C-c C-t</kbd> | `term` | Open a terminal running your login shell in the active project directory |
 | | `ansi-term` | Alias for `term` |
-| | `term-run` | Open a terminal running a specific program |
+| | `term-run` | Open a terminal running a command line (splits program and arguments on spaces, e.g. `htop -d 5`) |
 
-`term` (and `ansi-term`) launches your login shell in a read-only `term-mode` buffer. `term-run` prompts for a program and runs that instead.
+`term` (and `ansi-term`) launches your login shell in a read-only `term-mode` buffer rooted at the active project directory. `term-run` prompts for a command line and runs that instead.
 
 ## Keys go to the shell
 
-While a terminal buffer is focused, **almost every key is sent straight to the shell** — including <kbd>C-c</kbd>, <kbd>C-r</kbd>, the arrow keys, and <kbd>Tab</kbd>. The mouse wheel scrolls the terminal's scrollback.
+While a terminal buffer is focused, **almost every key is sent straight to the shell** — including <kbd>C-c</kbd>, <kbd>C-r</kbd>, the arrow keys, and <kbd>Tab</kbd>. The mouse wheel scrolls the terminal's 10,000-line scrollback.
 
 The exceptions that stay with the editor so window, buffer, and command shortcuts still work:
 
 | Key | Action |
 | --- | --- |
-| <kbd>C-x o</kbd> | switch to another pane |
-| <kbd>C-x k</kbd> | kill the terminal buffer |
-| <kbd>C-x 2</kbd> / <kbd>C-x 3</kbd> | split, e.g. to keep code and a terminal side by side |
-| <kbd>M-x</kbd> | run any editor command (via `terminal-passthrough-keys`) |
-| <kbd>M-:</kbd> | evaluate a Steel expression (via `terminal-passthrough-keys`) |
+| <kbd>C-x …</kbd> | Editor `C-x` prefix chords (`C-x o`, `C-x k`, `C-x 2`, `C-x 3`, `C-x b`, `C-x C-f`, …) |
+| <kbd>Cmd-…</kbd> | macOS Command chords (clipboard, new window, Settings, prompt navigation, scrollback search) |
+| <kbd>M-x</kbd> | Run any editor command (via `terminal-passthrough-keys`) |
+| <kbd>M-:</kbd> | Evaluate a Steel expression (via `terminal-passthrough-keys`) |
 
 Two more ways out of the shell:
 
@@ -46,6 +45,46 @@ Two more ways out of the shell:
 (set-option "terminal-passthrough-keys" "alt-x alt-: alt-o ctrl-]")
 (define-key "fundamental" "alt-o" 'other-window)
 ```
+
+## Shell integration (OSC 7 & OSC 133)
+
+Macros ships **zero-config shell integration** for **`zsh`**, **`bash`**, and **`fish`**, enabled by default (`terminal-shell-integration`). It injects temporary shim hooks when spawning your shell — without editing your dotfiles — to emit `OSC 7` (current working directory) and `OSC 133` (semantic prompt boundaries and command exit status):
+
+- **Live working directory (`OSC 7`).** As you `cd` in the terminal, Macros tracks the directory automatically. `(buffer-directory)`, <kbd>C-x C-f</kbd>, `grep`, and shell commands all follow the terminal's current directory, and **`terminal-cwd-hook`** fires with the new path whenever it changes.
+- **Prompt gutter & navigation (`OSC 133`).** Each command prompt gets a status bar in the left gutter (green for exit 0, red for non-zero exit, neutral for the active prompt — toggled via `terminal-prompt-gutter`). Jump between commands or copy the last command's output with:
+
+| Key | Command | Action |
+| --- | --- | --- |
+| <kbd>Cmd-Up</kbd> | `term-prev-prompt` | Jump to the previous command prompt |
+| <kbd>Cmd-Down</kbd> | `term-next-prompt` | Jump to the next command prompt |
+| <kbd>Shift-Cmd-C</kbd> | `term-copy-last-output` | Copy the output of the last command to the clipboard |
+
+## Scrollback search
+
+Press <kbd>Cmd-F</kbd> (or run <kbd>M-x</kbd> `term-search`) to run a smart-case incremental search across the terminal's 10,000-line scrollback and live screen:
+
+- <kbd>C-s</kbd> / <kbd>C-n</kbd> — next match
+- <kbd>C-r</kbd> / <kbd>C-p</kbd> — previous match
+- <kbd>Enter</kbd> — accept and stay scrolled at the match
+- <kbd>C-g</kbd> — cancel and restore the previous viewport
+
+## Hyperlinks, file paths & Kitty graphics
+
+- **Clickable links & file paths.** Hold <kbd>Cmd</kbd> (macOS) or <kbd>Ctrl</kbd> (Linux and Windows) and hover over any `OSC 8` hyperlink (drawn with a dotted underline by default), auto-detected URL, or `file:line[:col]` compiler/grep reference to preview it in the echo area; **Cmd+Click** / **Ctrl+Click** opens URLs in your browser and opens `file[:line[:col]]` paths directly in Macros at that exact line and column.
+- **Kitty Graphics Protocol.** Terminal programs that emit Kitty Graphics images render inline in the terminal grid with z-index layering above or below text.
+- **OSC 52 clipboard.** Controlled by `terminal-clipboard-policy` (default `"write-only"`): accepts clipboard writes up to 4 MiB while refusing clipboard reads (`OSC 52;c;?`). Set to `"allow"` to permit both reads and writes, or `"deny"` to disable OSC 52 completely.
+- **Rich text attributes.** Supports `Single`, `Double`, `Curly`, `Dotted`, and `Dashed` underlines, SGR 58 underline colors, and strikethrough.
+
+## Options & faces
+
+```scheme
+(set-option "terminal-shell-integration" #t)            ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
+(set-option "terminal-prompt-gutter"     #t)            ; OSC 133 prompt status bars in the left gutter
+(set-option "terminal-clipboard-policy"  "write-only")  ; "write-only" | "allow" | "deny"
+(set-option "terminal-passthrough-keys"  "alt-x alt-:") ; editor chords kept out of the PTY
+```
+
+Themes can style `terminal-foreground`, `terminal-background`, `terminal-selection`, `terminal-color-0` … `terminal-color-15`, `terminal-prompt`, `terminal-prompt-ok`, and `terminal-prompt-error`.
 
 ## When the shell exits
 

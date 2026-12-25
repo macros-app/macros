@@ -5,11 +5,11 @@ description: Emacs-style abbrevs — type a short word, expand it into something
 
 # Abbreviations
 
-Emacs-style abbreviations (`abbrev.el`). An abbrev is a short word that expands to something longer — `teh` → `the`. Expansion is explicit: you run `expand-abbrev` (<kbd>C-x '</kbd>) or leave insert mode with expand-on-insert-exit enabled. (Typing-time expansion — the word expanding the moment you type a terminator, as in Emacs — is planned once Macros has real minor-mode support.)
+Emacs-style abbreviations (`abbrev.el`). An abbrev is a short word that expands to something longer — `teh` → `the`. Expansion is explicit: you run `expand-abbrev` (<kbd>C-x '</kbd>) or leave insert mode with expand-on-insert-exit enabled. (Typing-time expansion on space/punctuation is intentionally disabled so expansion stays predictable and never races with buffer snapshots.)
 
 ## Expanding
 
-Expansion is manual for now: <kbd>C-x '</kbd> (`expand-abbrev`), or on insert exit (see below). `abbrev-mode` is a buffer-local minor mode with a global default, like in Emacs (there is no `global-abbrev-mode` — Emacs doesn't have one either), but it only toggles the abbrev completion source and the `abbrev` mode-line indicator — expansion as you type is coming later. Leave the mode off in a buffer and abbrevs don't complete there.
+Expansion is manual (<kbd>C-x '</kbd>, `expand-abbrev`) or on insert exit (see below). `abbrev-mode` is a buffer-local [minor mode](/docs/minor-mode) with a global default, like in Emacs (there is no `global-abbrev-mode` — Emacs doesn't have one either); enabling it turns on the abbrev completion source and the `abbrev` mode-line indicator. Leave the mode off in a buffer and abbrevs don't complete there.
 
 To enable it everywhere by default — Emacs's "enable Abbrev mode by default in all buffers" — put this in your `init.scm`:
 
@@ -17,7 +17,7 @@ To enable it everywhere by default — Emacs's "enable Abbrev mode by default in
 (set-abbrev-mode-default #t)
 ```
 
-Every buffer then starts with `abbrev-mode` on (it is the mode's `:init-value`, applied when a buffer is first shown); a buffer where you turn it off stays off. Buffers that were already open when the default changed keep their state, so set it from `init.scm`. Like any [minor mode](/docs/minor-mode), `abbrev-mode` survives a major-mode switch.
+Every buffer then gets `abbrev-mode` on its next activation (it sets the mode's `:init-value`, applied retroactively on first activation per buffer); a buffer where you explicitly turn it off stays off. Like any [minor mode](/docs/minor-mode), `abbrev-mode` survives a major-mode switch.
 
 | Key | Command | Action |
 | --- | --- | --- |
@@ -74,7 +74,7 @@ You can also declare a whole table at once (handy for mode groups):
 ```scheme
 (define-abbrev-table 'rust-mode-abbrev-table
   '(("fnr" "fn rec")
-    ("pdbg" "println!(\"{:?}\", $0)"))
+    ("pdbg" "println!(\"{:?}\", value)"))
   "Rust abbrevs")
 ```
 
@@ -82,8 +82,10 @@ Tables can inherit from other tables with `:parents`; listed tables are tried (i
 
 ```scheme
 (define-abbrev-table 'rust-mode-abbrev-table '()
-  nil '(:parents '(prog-mode-abbrev-table)))
+  #f '(:parents '(prog-mode-abbrev-table)))
 ```
+
+Utility helpers: `(clear-abbrev table name)` removes an entry, `(abbrev-symbol name)` looks up an abbrev across the active table chain, and `(abbrev-table-p sym)` checks whether a table exists.
 
 ## Properties
 
@@ -117,8 +119,8 @@ Abbrevs declared through `define-abbrev-table` are system abbrevs by default —
 Your abbrevs auto-save on exit to `abbrev-file-name` (`~/.config/macros/abbrevs.scm` by default), silently — no messages, and no file at all until you have at least one savable abbrev. Undefining your last abbrev (or making every remaining one a system abbrev) rewrites the existing file without them, so stale entries never come back at the next startup. The file is loaded back automatically at the end of startup, Emacs's `abbrev_defs` style: the file holds only the abbrevs you added interactively, and re-loading replaces entries rather than duplicating them. The file is Scheme data: exactly the `(define-abbrev …)` forms that rebuild the tables, so you can read, edit, or version it like any config.
 
 ```scheme
-(write-abbrev-file)            ; save now
-(read-abbrev-file)             ; reload
+(write-abbrev-file)            ; save now (also M-x write-abbrev-file; takes optional path)
+(read-abbrev-file)             ; reload (also M-x read-abbrev-file; takes optional path)
 (set-save-abbrevs #f)          ; disable auto-save
 (set-abbrev-file-name "~/sync/abbrevs.scm")
 ```
@@ -131,8 +133,7 @@ While `abbrev-mode` is on in a buffer, your abbrevs also appear as a completion 
 
 ## Clashing with snippets
 
-Abbrevs and [snippets](/docs/snippets) occupy the same territory: both replace the word before point with something longer, and an abbrev expansion can even contain snippet syntax like `$0`. Which system owns which word is up to you — Macros doesn't arbitrate — so keep a few things in mind:
+Abbrevs and [snippets](/docs/snippets) occupy similar territory: both replace the word before point with something longer (abbrevs insert plain text literally, while snippets expand `$1` / `$0` tab-stops). Which system owns which word is up to you — Macros doesn't arbitrate — so keep a few things in mind:
 
-- Keep short trigger words in **one** system only; a word defined as both expands by whichever runs first.
+- Keep short trigger words in **one** system only; a word defined in both expands via whichever command you invoke (<kbd>C-x '</kbd> for abbrevs, <kbd>C-c y</kbd> for snippets).
 - `set-abbrev-expand-on-insert-exit` rebinds <kbd>esc</kbd> in the evil/helix insert keymaps while enabled — your previous <kbd>esc</kbd> binding is saved and put back when you disable it. If you navigate snippet fields with <kbd>esc</kbd> or use `C-c C-f`/`C-c C-b` heavily, leave it off and expand with <kbd>C-x '</kbd> instead.
-- Abbrev completion and snippet completion are both completion-at-point functions; the order you enable them in `init.scm` decides their priority in the popup.

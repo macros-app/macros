@@ -18,15 +18,17 @@ One thing to know up front: a file type whose grammar is *already bundled* needs
 
 A grammar's highlights query tags nodes with standard capture names. The highlighter maps each capture to a theme face — by the capture's dotted prefix, so `constant.builtin` and `string.special` resolve to `constant` and `string`. The recognized faces are:
 
-`comment` · `string` · `keyword` · `function` · `number` · `constant` · `type` · `operator` · `punctuation` · `variable`
+`comment` · `string` · `keyword` · `function` · `number` · `constant` · `type` · `operator` · `punctuation` · `bracket` · `variable`
 
 Because the mapping is by capture name, any standard tree-sitter `highlights.scm` query colors correctly with no per-language wiring. To restyle, set those faces in your theme — see [Themes & faces](/docs/themes-and-faces).
 
 ## Highlighting a file type (bundled grammar)
 
-These grammars ship in the binary:
+These 32 grammars ship in the binary:
 
-`scheme` · `rust` · `python` · `javascript` · `typescript` · `tsx` · `json` · `c` · `cpp` · `go` · `java` · `scala` · `clojure` · `elixir` · `ruby` · `lua` · `zig` · `r` · `ocaml` · `haskell` · `sql` · `bash` · `powershell` · `html` · `css` · `yaml` · `toml` · `markdown` · `latex` · `typst` · `mermaid`
+`scheme` · `racket` · `rust` · `python` · `javascript` · `typescript` · `tsx` · `json` · `c` · `cpp` · `go` · `java` · `scala` · `clojure` · `elixir` · `ruby` · `lua` · `zig` · `r` · `ocaml` · `haskell` · `sql` · `bash` · `powershell` · `html` · `css` · `yaml` · `toml` · `markdown` · `latex` · `typst` · `mermaid`
+
+(Exact filenames like `dune`, `dune-project`, and `dune-workspace` are also matched to `scheme` automatically.)
 
 Map a file extension to one of them with `set-extension`, and highlighting (and the LSP language id) follows automatically:
 
@@ -170,6 +172,7 @@ Macros resolves captures to these faces (direct prefix matches plus the common a
 | `type` | `type`, `constructor`, `namespace`, `module` |
 | `operator` | `operator` |
 | `punctuation` | `punctuation`, `delimiter` |
+| `bracket` | `punctuation.bracket` |
 | `variable` | `variable`, `property`, `field`, `parameter`, `attribute` |
 
 Markup languages can also use the `@markup.*` / `@text.*` families (headings, bold, links) — those map onto the faces above too; the bundled `latex` and `markdown` queries are worked examples. To restyle any of these, set the face in your theme (see [Themes & faces](/docs/themes-and-faces)).
@@ -231,7 +234,7 @@ A layout language (no closing token for blocks) leans on `@extend` for its compo
 
 Keyword-delimited languages (Ruby, Lua) combine both: `@extend` on `def`/`class`/`do` blocks, with `"end"` as an `@outdent` token.
 
-The bundled queries live in `grammars/queries/indents/` and are the best templates. If a query won't compile against its grammar, the language silently falls back to copy-previous-indent — so a typo degrades gracefully rather than breaking. Lisps deliberately have **no** indent query (the built-in aligner is better at column alignment than the step model).
+The bundled queries live in `crates/highlights/grammars/queries/indents/` and are the best templates. If a query won't compile against its grammar, the language silently falls back to copy-previous-indent — so a typo degrades gracefully rather than breaking. Lisps deliberately have **no** indent query (the built-in aligner is better at column alignment than the step model).
 
 ### Trailing-token rules
 
@@ -259,10 +262,10 @@ This is the same layered approach Neovim's per-language indent scripts take, for
 
 ### Adding an indent query
 
-- **Bundled grammar:** drop a `queries/indents/<id>.scm` next to the others and add one `include_str!` arm to `indent_query` in `src/highlight.rs`. The `bundled_indent_queries_compile` test confirms it compiles against the grammar.
+- **Bundled grammar:** drop a `crates/highlights/grammars/queries/indents/<id>.scm` next to the others and wire it into the `indent:` field of the language's `LangSpec` entry in `crates/highlights/src/highlight/languages.rs`. The `bundled_indent_queries_compile` test confirms it compiles against the grammar.
 - **Runtime grammar:** if the repo you point `install-language` at ships a `queries/indents.scm`, it's picked up automatically and enables auto-indent — no extra arguments. (It must compile against the grammar, or the install fails, the same as the highlights query.)
 
-To discover the node names a grammar uses, open a file and run `(tree-sitter-node-at <byte> "callback")` (see [Custom fontification](#custom-fontification-from-scheme)) or read the grammar's own `queries/indents.scm` upstream.
+To discover the node names a grammar uses, open a file and run `(ts-ancestors (point))` (see [Custom fontification](#custom-fontification-from-scheme)) or read the grammar's own `queries/indents.scm` upstream.
 
 ## Building a major mode
 
@@ -292,7 +295,7 @@ A major mode is a keymap named after the mode, plus commands, activated on `find
 (add-hook "find-file-hook" 'env--maybe-activate)
 ```
 
-`set-major-mode` installs the keymap whose name you pass, so the mode name and the keymap name must match. It is also highlighting-aware: if the mode name matches a bundled grammar, switching to it attaches that grammar (and, via the `fundamental` `enable-lsp` hook, its language server *if one is configured* — see [Language servers](/docs/lsp)) and runs the mode's hooks. Bindings can use [`bind-key`](/docs/keybindings#rebinding), which takes the command as a `'name` symbol (or a bare function value) rather than a command-name string.
+`set-major-mode` installs the keymap whose name you pass, so the mode name and the keymap name must match. It is also highlighting-aware: if the mode name matches a bundled or runtime-installed grammar, switching to it attaches that grammar (and, via the `fundamental` `enable-lsp` hook, its language server *if one is configured* — see [Language servers](/docs/lsp)) and runs the mode's hooks. Bindings can use [`bind-key`](/docs/keybindings#rebinding), which takes the command as a `'name` symbol (or a bare function value) rather than a command-name string.
 
 The bundled modes are the best templates: `scheme/markdown.scm` is a compact tree-sitter-backed mode (the grammar highlights; the mode adds heading navigation and folding), and `scheme/org.scm` is a full mode with its own parser and fontification.
 
@@ -333,6 +336,11 @@ When the standard tree-sitter highlighting isn't enough — you want depth-based
 
 `scheme/rainbow.scm` is the full worked example (depth-colored brackets via a query plus `overlay-set-face`), and re-runs on `find-file-hook` and `after-change-functions` so it stays live as you type.
 
-**Ask what you're inside.** `(tree-sitter-node-at byte "callback")` reports the chain of nodes covering a byte (innermost first) — useful to, say, skip an action when point sits inside a string or comment node.
+**Inspect the tree synchronously.** Four synchronous snapshot primitives let you inspect syntax without a callback:
+
+- `(ts-ancestors pos)` — flat list `(kind start end …)` of nodes covering byte `pos`, innermost first (useful to skip an action inside a string or comment).
+- `(ts-children start end)` — flat list `(kind start end named? …)` of children of the node spanning `start..end`.
+- `(ts-ranges-of-kinds kinds)` — flat list `(start end …)` of every node matching the given kinds.
+- `(buffer-language)` — current buffer's tree-sitter language id string (`""` if none).
 
 **No grammar?** Fontify with regexes and `put-text-property` / `overlay-set-face`, the way `scheme/org.scm` colors headings and TODO keywords without any tree-sitter grammar.

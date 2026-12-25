@@ -41,8 +41,10 @@ Deviation from Emacs: Emacs's `major-mode` would hold `mylang-mode`. Macros' `(m
 
 ## Keywords
 
-- `:keymap ((CHORD COMMAND) ...)` — the mode's own bindings, active while the mode is in the buffer's major-mode chain. Steel list shape: chord and command as two elements.
+- `:keymap ((CHORD COMMAND) ...)` — the mode's own bindings, active while the mode is in the buffer's major-mode chain (installed into `bare`, `evil-normal:bare`, and `helix-normal:bare`). Steel list shape: chord and command as two elements.
 - `:language SYM-OR-STRING` — the tree-sitter language id to highlight with (a bundled grammar id, or a user-installed one). Inherited by children that don't set their own.
+
+Defining a child mode before its parent is allowed (Emacs forward-reference parity); parent existence is validated when switching to the mode, echoing an error naming the unknown parent if it is still unregistered.
 
 ## Order of operations
 
@@ -64,7 +66,7 @@ Emacs's `auto-mode-alist` is a separate mechanism and stays separate here. The b
 ```
 
 - The second argument is the **command** name (`<bare>-mode` for derived modes). Entries land in a Rust-side table consulted when a file opens — *before* the built-in extension→language detection — so a matching file opens straight into its final mode with its hooks fired exactly once, and a config reload replaces same-pattern entries instead of duplicating them.
-- Patterns are Rust-`regex` dialect — use `$` for end-of-string (Emacs's `'` is not supported).
+- Patterns are Rust-`regex` dialect — use `$` for end-of-string (Emacs's `\'` is not supported). An invalid regex warns non-fatally and skips only that entry (so `init.scm` keeps loading); an invalid mode-name identifier raises an error.
 - Later calls win for overlapping patterns (Emacs `add-to-list` priority semantics).
 
 ## A complete example

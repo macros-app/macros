@@ -21,11 +21,11 @@ Builds that can't update themselves — an unsigned development build, or a Linu
 
 ### Checking on demand
 
-<kbd>M-x</kbd> `check-for-updates` forces a check right away, ignoring the once-a-day gate. It reports the result in the echo area and, if an update is available, downloads and installs it directly. This command works **regardless** of the auto-update setting below.
+<kbd>M-x</kbd> `check-for-updates`, **Macros › Check for Updates…**, or the **Check for Updates** button in **Macros › About Macros** forces a check right away, ignoring the once-a-day gate. It reports the result and, if an update is available, downloads and installs it directly. This works **regardless** of the auto-update setting below.
 
 ## Turning auto-updating off
 
-The launch-time check is on by default. To disable it, add this to your `init.scm`:
+The launch-time check is on by default. Toggle it in **Settings › General › Check for Updates** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>), or disable it in your `init.scm`:
 
 ```scheme
 ;; No network check at launch, no background download, no "restart to update" notice.

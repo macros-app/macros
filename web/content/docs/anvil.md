@@ -19,7 +19,7 @@ Anvil is the opposite trade-off, for when you want a clean room:
 |---|---|---|
 | Engine | The editor's config engine | A separate, dedicated interpreter |
 | State | Shared with the live editor | Isolated; restartable |
-| Runaway loop | Wedges editor scripting | Interruptible (<kbd>C-c C-c</kbd>) |
+| Runaway loop | Interruptible (<kbd>C-g</kbd>); shares editor engine | Interruptible (<kbd>C-c C-c</kbd>) + resettable (<kbd>C-c C-k</kbd>) even if blocked in native code |
 | Editor primitives | Available (`insert`, `define-key`, …) | Not registered — pure values |
 | Printed output | Goes to the editor | Captured and shown with the result |
 | Introspection | Static (LSP, compile-only) | Live image (`apropos`, `doc`, `macroexpand`) |
@@ -113,7 +113,7 @@ These commands answer against the **actual running image** — its real bindings
 - <kbd>C-c C-d</kbd> — `anvil-doc`: show the docstring for the symbol at point. In `macros-steel` buffers (your config), <kbd>C-c C-d</kbd> stays bound to the editor-API docs (`macros-eldoc`); use <kbd>M-x</kbd> `anvil-doc` there.
 - <kbd>C-c C-s</kbd> — `anvil-signature`: the one-line signature for the symbol at point, in the echo area.
 - <kbd>C-c C-x</kbd> — `anvil-macroexpand`: macroexpand the region (or the form at point) and show the expansion. Uses the *un-optimized* expansion, so you see the real macro shape — `(when #t 1)` reveals its `if`, rather than being folded to `1`.
-- <kbd>C-c C-a</kbd> — `anvil-apropos`: prompt for a pattern and list every live binding whose name contains it. Because it queries the image, anything you've just `define`d shows up immediately.
+- <kbd>C-c C-a</kbd> — `anvil-apropos-prompt` (calls the `anvil-apropos` primitive): prompt for a pattern and list every live binding whose name contains it. Because it queries the image, anything you've just `define`d shows up immediately.
 
 Results that don't fit the minibuffer (doc, macroexpand, apropos) are rendered into an `*anvil*` buffer.
 
@@ -148,6 +148,7 @@ This is the SLIME model: completion asks the running interpreter, the same way `
 | <kbd>M-p</kbd> / <kbd>M-n</kbd> (in REPL) | `anvil-history-previous` / `-next` | Recall earlier input |
 | <kbd>C-c C-c</kbd> (in REPL) | `anvil-repl-interrupt` | Interrupt the current evaluation |
 | <kbd>C-c C-k</kbd> (in REPL) | `anvil-repl-reset` | Restart the image (fresh interpreter) |
+| <kbd>C-c C-d</kbd> / <kbd>C-c C-s</kbd> (in REPL) | `anvil-doc` / `anvil-signature` | Docstring / one-line signature for the symbol at point |
 | <kbd>M-i</kbd> (in REPL) | `completion-at-point` | Complete the symbol at point against the live image |
 | <kbd>C-c C-z</kbd> (in `steel`) | `anvil-repl` | Pop to the REPL from a source buffer |
 | <kbd>C-c C-n</kbd> (in `steel`) | `anvil-eval-region` | Evaluate the region in the Anvil image |
@@ -158,6 +159,6 @@ This is the SLIME model: completion asks the running interpreter, the same way `
 | <kbd>C-c C-d</kbd> (in `steel`) | `anvil-doc` | Docstring for the symbol at point |
 | <kbd>C-c C-s</kbd> (in `steel`) | `anvil-signature` | One-line signature for the symbol at point |
 | <kbd>C-c C-x</kbd> (in `steel`) | `anvil-macroexpand` | Macroexpand the region / form at point |
-| <kbd>C-c C-a</kbd> (in `steel`) | `anvil-apropos` | List live image bindings matching a pattern |
+| <kbd>C-c C-a</kbd> (in `steel`) | `anvil-apropos-prompt` | List live image bindings matching a pattern |
 
-The source-buffer commands are bound in both the `steel` and `macros-steel` modes, except <kbd>C-c C-d</kbd> (see above). All of these are ordinary Steel commands defined in the bundled runtime — see [Scripting with Steel](/docs/scripting) to rebind them or build on `anvil-eval`.
+In `macros-steel` buffers, <kbd>C-c C-z</kbd>, <kbd>C-c C-n</kbd>, <kbd>C-c C-l</kbd>, <kbd>C-c C-s</kbd>, <kbd>C-c C-x</kbd>, and <kbd>C-c C-a</kbd> remain bound to Anvil, while <kbd>C-x C-e</kbd>/<kbd>C-c C-e</kbd> (`eval-last-sexp`), <kbd>C-M-x</kbd> (`eval-defun`), <kbd>C-c C-b</kbd> (`eval-buffer`), and <kbd>C-c C-d</kbd> (`macros-eldoc`) target the live editor engine. All of these are ordinary Steel commands defined in the bundled runtime — see [Scripting with Steel](/docs/scripting) to rebind them or build on `anvil-eval`.

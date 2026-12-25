@@ -23,13 +23,16 @@ Macros runs on **macOS**, **Windows**, and **Linux**. It's native — built on Z
 
 ## First launch
 
-On first launch you get a `*scratch*` buffer and the built-in default configuration. **Macros uses standard Emacs keybindings by default.** If you prefer modal editing, add `(evil-mode)` (Vim-style) or `(helix-mode)` (Helix-style, selection-first) to your config (see [Configuration](/docs/configuration)).
+On first launch (with no files and no restored desktop session) Macros opens a live `*terminal*` buffer running your login shell. To start on the welcome screen or `*scratch*` instead, change **Startup Buffer** in **Settings** (<kbd>Cmd-,</kbd> on macOS, <kbd>Ctrl-,</kbd> on Windows and Linux) or set `startup-buffer` in `init.scm`. **Macros uses standard Emacs keybindings by default.** If you prefer modal editing, pick **Evil (Vim)** or **Helix** in **Settings › General**, or add `(evil-mode)` / `(helix-mode)` to your config (see [Configuration](/docs/configuration)).
 
 The fastest way to learn the editor is from inside it:
 
-- Press <kbd>C-h t</kbd> to open the **interactive tutorial**. It's a normal editable buffer — you read and practice the commands right there.
+- Press <kbd>C-h t</kbd> to open the **interactive tutorial** (automatically matched to Emacs, Vim/evil, or Helix mode). It's a normal editable buffer — you read and practice the commands right there.
 - Press <kbd>M-x</kbd> (that's <kbd>Alt-x</kbd>) to open the **command palette** and fuzzy-search every command.
-- Press <kbd>C-h b</kbd> to list **all active keybindings**.
+- Press <kbd>Cmd-,</kbd> (<kbd>Ctrl-,</kbd> on Windows and Linux) or run <kbd>M-x</kbd> `settings` to open the native **Settings** window.
+- Press <kbd>C-h B</kbd> to list **all active keybindings**, or <kbd>C-h b</kbd> for top-level bindings.
+
+You can also browse commands from the native menu bar (**File**, **Edit**, **View**, **Help**), switch open buffers from the **Buffers** dropdown in the title bar, and double-click any split divider to reset adjacent panes to 50/50.
 
 > Notation: <kbd>C-x</kbd> means hold **Control** and press **x**. <kbd>M-x</kbd> means hold **Meta** (Alt/Option) and press **x**, or press <kbd>Esc</kbd> then **x**. <kbd>C-x C-f</kbd> is a two-key chord: <kbd>C-x</kbd> followed by <kbd>C-f</kbd>.
 
@@ -55,14 +58,15 @@ Whether or not you use modal editing, these editor-level commands always work:
 
 | Key | Command | Does |
 | --- | --- | --- |
-| <kbd>C-x C-f</kbd> | `find-file` | Open a file |
+| <kbd>C-x C-f</kbd> | `helm-find-files` (`find-file`) | Open a file (Helm) |
 | <kbd>C-x C-s</kbd> | `save-buffer` | Save |
-| <kbd>C-x b</kbd> | `switch-buffer` | Switch buffers (Helm) |
+| <kbd>C-x b</kbd> | `helm-buffers` (`switch-buffer`) | Switch buffers (Helm) |
 | <kbd>C-x k</kbd> | `kill-buffer` | Close the current buffer |
 | <kbd>C-x o</kbd> | `other-window` | Move focus to the next pane |
 | <kbd>C-x 2</kbd> / <kbd>C-x 3</kbd> | split | Split below / to the right |
 | <kbd>C-x 1</kbd> | `delete-other-windows` | Close other panes |
-| <kbd>M-x</kbd> | `execute-extended-command` | Run any command by name |
+| <kbd>M-x</kbd> | `helm-execute-command` (`execute-extended-command`) | Run any command by name |
+| <kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd> | `settings` | Open the Settings window |
 | <kbd>C-g</kbd> | `keyboard-quit` | Cancel / escape the current action |
 | <kbd>C-x C-c</kbd> | `quit` | Quit Macros |
 

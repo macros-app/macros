@@ -218,7 +218,7 @@ const FEATURES: Feature[] = [
   },
   {
     title: "Embedded terminal",
-    body: "A real VT/ANSI terminal, alacritty-backed, running your login shell inside a buffer.",
+    body: "A real VT/ANSI terminal backed by rustty, with shell integration, Kitty graphics, hyperlinks, and scrollback search.",
     href: "/docs/terminal",
     accent: "heat",
   },

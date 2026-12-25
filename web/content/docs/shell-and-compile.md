@@ -17,12 +17,12 @@ Macros integrates with external processes the Emacs way: one-shot **shell comman
 | <kbd>C-u M-\|</kbd> | | …and **replace** the region with the output |
 | <kbd>M-&</kbd> | `async-shell-command` | Run a command in the background, streaming into `*Async Shell Command*` |
 
-Commands run through your shell, `$SHELL -c` (`cmd /C` on Windows), so pipes, globs, environment variables and your shell's own syntax all work. They run in the current buffer's directory (Emacs's `default-directory`): the visited file's folder, or the editor's working directory for a buffer with no file.
+Commands run through your shell, `$SHELL -c` (`%COMSPEC% /D /C` on Windows, defaulting to `cmd.exe`), so pipes, globs, environment variables and your shell's own syntax all work. They run in the current buffer's directory (Emacs's `default-directory`): the visited file's folder, an embedded terminal's live OSC 7 working directory, or the editor's working directory for a buffer with no file.
 
 - **Output.** stderr is merged into the output, as in Emacs. Output of one line is shown in the echo area. Longer output goes to `*Shell Command Output*`, which opens below without taking focus; press <kbd>q</kbd> there to close it. No output at all is reported as `(Shell command succeeded with no output)`.
 - **Exit status.** A non-zero exit is always reported, for example `Shell command exited with code 2`. If the shell couldn't be started at all, you get the error message instead.
 - **Filtering the region.** <kbd>C-u M-|</kbd> is the one to remember. It sends the region to the command's stdin and puts the result in its place: <kbd>C-u M-| sort</kbd>, <kbd>C-u M-| jq .</kbd>, <kbd>C-u M-| column -t</kbd>. The replacement is a single undo step. If the command fails, its output still replaces the region (undo with <kbd>C-/</kbd>) and the exit status is shown. A command that can't be started leaves the region untouched.
-- **Asynchronous.** <kbd>M-&</kbd>, or an <kbd>M-!</kbd> command that ends in `&`, runs without blocking the editor. Output streams into `*Async Shell Command*`, and the exit status is appended when the command finishes. Only one runs at a time. <kbd>C-g</kbd> in its buffer, or <kbd>M-x</kbd> `kill-async-shell-command`, stops it, and killing the buffer kills the process.
+- **Asynchronous.** <kbd>M-&</kbd>, or an <kbd>M-!</kbd> command that ends in `&`, runs without blocking the editor. Output streams into `*Async Shell Command*`, and the exit status is appended when the command finishes. Only one runs at a time. <kbd>C-g</kbd> (or <kbd>Esc</kbd> in evil/helix normal mode) in its buffer, or <kbd>M-x</kbd> `kill-async-shell-command`, stops it, and killing the buffer kills the process.
 
 <kbd>M-!</kbd> and <kbd>M-|</kbd> wait for the command to finish, like in Emacs. Use <kbd>M-&</kbd> for anything long-running.
 
@@ -30,10 +30,12 @@ Commands run through your shell, `$SHELL -c` (`cmd /C` on Windows), so pipes, gl
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-c b</kbd> | `compile` | Prompt for a command and run it |
+| <kbd>C-c b</kbd> | `compile` | Prompt for a command and run it in the active project directory (or buffer directory) |
 | | `recompile` | Re-run the last compile (also <kbd>g</kbd> in the buffer) |
+| | `kill-compilation` | Stop the running build (also <kbd>C-g</kbd> or <kbd>Esc</kbd> in `*compilation*`) |
+| | `compile-first-error` | Jump straight to the first parsed error |
 
-Output streams into a `*compilation*` buffer. When the process finishes, Macros parses each line for an error location and faces it. It recognizes the common compiler and grep formats (the first matching pattern wins, like Emacs's `compilation-error-regexp-alist`).
+Only one compilation runs at a time. Output streams into a `*compilation*` buffer (headed by `$ cd <dir> && <cmd>`). When the process finishes, Macros parses each line for an error location and faces it. It recognizes the common compiler and grep formats (the first matching pattern wins, like Emacs's `compilation-error-regexp-alist`).
 
 ### In the compilation buffer
 
@@ -41,6 +43,7 @@ Output streams into a `*compilation*` buffer. When the process finishes, Macros 
 | --- | --- |
 | <kbd>Enter</kbd> | visit the source for the error on this line |
 | <kbd>g</kbd> | recompile |
+| <kbd>C-g</kbd> / <kbd>Esc</kbd> | stop a running build |
 | <kbd>n</kbd> / <kbd>p</kbd> | move |
 | <kbd>q</kbd> | close |
 

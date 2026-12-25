@@ -5,7 +5,7 @@ description: Headings, TODOs, agenda, capture, tables, and babel — a full org-
 
 # Org mode
 
-Macros implements **Org mode** entirely in Scheme on the editor primitives. Opening a `.org` file activates it automatically (via `find-file-hook`), turning on fontification and the `org-mode` keymap.
+Macros implements **Org mode** entirely in Scheme on the editor primitives. Opening a `.org` file activates it automatically (via `find-file-hook`), turning on fontification and the `org-mode` keymap (`*scratch*` also starts in `org-mode`).
 
 It's built in five independently useful layers:
 
@@ -19,24 +19,35 @@ It's built in five independently useful layers:
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>Tab</kbd> | `org-cycle` | Cycle the heading at point: folded → children → subtree |
-| <kbd>S-Tab</kbd> | `org-global-cycle` | Cycle the whole buffer: overview → contents → show-all |
-| <kbd>M-Enter</kbd> | `org-insert-heading` | Insert a sibling heading |
-| <kbd>M-←</kbd> / <kbd>M-→</kbd> | `org-promote` / `org-demote` | Change the heading's level (only on a heading line) |
-| <kbd>M-↑</kbd> / <kbd>M-↓</kbd> | `org-move-subtree-up` / `org-move-subtree-down` | Move the subtree up / down (only on a heading line) |
+| <kbd>Tab</kbd> | `org-tab` | Context-aware: cycle heading visibility (folded → children → subtree) or advance table cell |
+| <kbd>S-Tab</kbd> | `org-shift-tab` | Context-aware: cycle whole buffer (overview → contents → show-all) or previous table cell |
+| <kbd>M-Enter</kbd> | `org-meta-return` | Insert a sibling heading (or list item) |
+| <kbd>M-←</kbd> / <kbd>M-→</kbd> | `org-meta-left` / `org-meta-right` | Promote / demote a heading (or move table column) |
+| <kbd>M-↑</kbd> / <kbd>M-↓</kbd> | `org-meta-up` / `org-meta-down` | Move a subtree up / down (or move table row) |
+| <kbd>C-k</kbd> | `org-kill-line` | Kill line (aware of folded subtrees) |
+| <kbd>C-x n s</kbd> | `org-narrow-to-subtree` | Narrow the buffer to the current subtree (<kbd>C-x n w</kbd> widens) |
 
 Leading stars are hidden, so a heading shows only its colored title (all stars collapse from display — the buffer text is untouched). Toggle it with `M-x org-toggle-leading-stars`, or set `(set! *org-hide-leading-stars* #f)` in `init.scm`.
 
 Headings and their body text are **virtually indented** by depth, like Emacs `org-indent-mode`: a level-N heading is indented `(N-1)` levels and its body one level further. The indentation is display-only — no spaces are written to the file, so there is nothing for the cursor to step through (there is no "indent wall"; `C-a`, backspace, etc. behave exactly as on flush text). Toggle with `M-x org-toggle-indent`, set the step (default 4) with `(set! *org-indent-per-level* 4)`, or disable with `(set! *org-indent* #f)` in `init.scm`. When the cursor is on a heading line, its stars are revealed so you can edit the level.
 
-## TODOs, tags, priorities
+## TODOs, tags, priorities, planning & clocking
 
 | Key | Command | Action |
 | --- | --- | --- |
 | <kbd>C-c C-t</kbd> | `org-todo` | Cycle the TODO state |
 | <kbd>C-c C-q</kbd> | `org-set-tags` | Set tags |
 | <kbd>C-c ,</kbd> | `org-set-priority` | Set priority |
-| <kbd>C-c C-c</kbd> | `org-ctrl-c-ctrl-c` | Context action (toggle checkbox, align table, run block…) |
+| <kbd>C-c C-s</kbd> / <kbd>C-c C-d</kbd> | `org-schedule` / `org-deadline` | Set a `SCHEDULED:` or `DEADLINE:` timestamp |
+| <kbd>C-c .</kbd> | `org-time-stamp` | Insert an active timestamp |
+| <kbd>C-c C-w</kbd> | `org-refile` | Refile the current subtree under another heading |
+| <kbd>C-c C-x C-a</kbd> | `org-archive-subtree` | Archive the current subtree |
+| <kbd>C-c C-x C-i</kbd> / <kbd>C-c C-x C-o</kbd> | `org-clock-in` / `org-clock-out` | Start / stop time clocking on a heading |
+| <kbd>C-c C-x C-x</kbd> / <kbd>C-c C-x C-r</kbd> | `org-clock-cancel` / `org-clock-report` | Cancel active clock / insert clock report |
+| <kbd>C-c C-x p</kbd> / <kbd>C-c C-x C-c</kbd> | `org-set-property` / `org-columns` | Set a drawer property / toggle column view |
+| <kbd>C-c C-x f</kbd> | `org-footnote-new` | Insert or jump to a footnote |
+| <kbd>C-c l</kbd> / <kbd>C-c C-l</kbd> | `org-store-link` / `org-insert-link` | Store link (global) / insert an Org link |
+| <kbd>C-c C-c</kbd> | `org-ctrl-c-ctrl-c` | Context action (toggle checkbox, recalculate/align table, run block…) |
 
 ## Heading navigation
 
@@ -47,13 +58,17 @@ Headings and their body text are **virtually indented** by depth, like Emacs `or
 
 ## Agenda & capture
 
+<kbd>C-c a</kbd>, <kbd>C-c c</kbd>, and <kbd>C-c l</kbd> are bound globally so you can reach your agenda, capture, and link store from any buffer:
+
 | Key | Command | Action |
 | --- | --- | --- |
 | <kbd>C-c a</kbd> | `org-agenda` | Open the agenda across your org files |
+| <kbd>C-c A</kbd> | `org-agenda-dispatch` | Open the agenda dispatcher (including custom commands via `org-set-agenda-custom-commands!`) |
 | <kbd>C-c t</kbd> | `org-todo-list` | List all TODOs |
+| <kbd>C-c \</kbd> | `org-tags-view` | Search headings by tag/property match |
 | <kbd>C-c c</kbd> | `org-capture` | Capture a new note/task |
 
-In the agenda buffer: <kbd>Enter</kbd> visits the entry, <kbd>g</kbd> refreshes, <kbd>n</kbd>/<kbd>p</kbd> move, <kbd>q</kbd> closes.
+In the agenda buffer: <kbd>Enter</kbd> visits the entry, <kbd>g</kbd> refreshes, <kbd>n</kbd>/<kbd>p</kbd> move, <kbd>q</kbd> closes. Configure paths, templates, and custom keywords in `init.scm` with `org-set-agenda-files`, `org-set-capture-file`, `org-set-capture-templates!`, `org-set-custom-keywords!`, and `org-set-custom-keyword-colors!`.
 
 ## Tables & babel
 
@@ -67,10 +82,10 @@ Tables are interactive, like Emacs. Inside a table:
 | <kbd>M-↑</kbd> / <kbd>M-↓</kbd> | Move the current row up / down |
 | <kbd>M-S-→</kbd> / <kbd>M-S-←</kbd> | Insert / delete a column |
 | <kbd>M-S-↓</kbd> / <kbd>M-S-↑</kbd> | Insert / delete a row |
-| <kbd>C-c C-c</kbd> | Re-align the table |
+| <kbd>C-c C-c</kbd> | Recalculate `#+TBLFM:` table formulas and re-align the table |
 | <kbd>C-c " g</kbd> | Chart the table (`org-plot/text`) |
 
-Outside a table these keys keep their heading meanings (fold, promote/demote, move subtree). `C-c C-c` also executes the source block at point and writes its output to a `#+RESULTS:` block below it. Blocks can be `sh`/`bash`, `python`, `ruby`, `js`, or `scheme`. The Org AST parser drives tables, babel, and export, so they all see the same structure.
+Outside a table these keys keep their heading meanings (fold, promote/demote, move subtree). `C-c C-c` also executes the source block at point (including inline `src_lang{code}` blocks → `{{{results(…)}}}` and noweb `<<name>>` / `#+name:` expansion) and writes its output to a `#+RESULTS:` block below it. Blocks can be `sh`/`bash`/`shell`, `python`/`python3`, `ruby`, `js`/`javascript`/`node`, or `scheme`/`steel`. The Org AST parser drives tables, babel, and export, so they all see the same structure.
 
 ### Scheme blocks
 
@@ -111,13 +126,16 @@ Org repaints its colors on every edit, so it keeps the colors of charts written 
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-c C-e</kbd> | `org-export-html` | Export the buffer to HTML |
+| <kbd>C-c C-e h</kbd> | `org-export-html` | Export the buffer to HTML |
+| <kbd>C-c C-e m</kbd> | `org-export-markdown` | Export the buffer to Markdown |
+| <kbd>C-c C-e l</kbd> | `org-export-latex` | Export the buffer to LaTeX |
+| <kbd>C-c C-e a</kbd> | `org-export-ascii` | Export the buffer to plain ASCII |
 | <kbd>C-c C-x C-v</kbd> | `org-toggle-inline-images` | Toggle inline image display |
 | <kbd>C-c C-x C-l</kbd> | `org-toggle-latex-preview` | Toggle LaTeX fragment previews |
 
 ## Org-roam (linked notes)
 
-A Zettelkasten layer over your org files — the Macros port of Emacs **org-roam**. Each note is an `.org` file with an `:ID:` property and a `#+title:`, and you link notes to each other by ID. Backlinks and a graph view come for free.
+A Zettelkasten layer over your org files — the Macros port of Emacs **org-roam**. Each note is an `.org` file (or heading with an `:ID:` property) with a `#+title:` and optional `#+ROAM_ALIASES:` / `#+ROAM_REFS:`, and you link notes to each other by ID. Backlinks, dailies, unlinked references, persistent index caching (`org-roam-db-save` / `org-roam-db-load`), templated capture (`*org-roam-capture-templates*`), and a graph view come built in.
 
 Notes live in `~/org-roam` by default. Point it somewhere else from `init.scm`:
 
@@ -125,22 +143,28 @@ Notes live in `~/org-roam` by default. Point it somewhere else from `init.scm`:
 (org-roam-set-directory "~/notes")
 ```
 
-### Nodes
+### Nodes & dailies
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-c n f</kbd> | `org-roam-node-find` | Find a node by title — creates it if the title is new |
-| <kbd>C-c n c</kbd> | `org-roam-capture` | Create a new node, then open it |
-| <kbd>C-c n i</kbd> | `org-roam-node-insert` | Insert an `[[id:…]]` link to a node (org buffers only) |
-| <kbd>C-c n s</kbd> | `org-roam-db-sync` | Re-scan the directory and rebuild the index |
+| <kbd>C-c n f</kbd> | `org-roam-node-find` | Find a node by title or alias — creates it if new (global) |
+| <kbd>C-c n c</kbd> | `org-roam-capture` | Create a new node with capture templates, then open it (global) |
+| <kbd>C-c n t</kbd> | `org-roam-tag-find` | Find nodes by tag (global) |
+| <kbd>C-c n i</kbd> | `org-roam-node-insert` | Insert an `[[id:…]]` link to a node |
+| <kbd>C-c n h</kbd> | `org-roam-node-from-heading` | Promote the heading at point into a subtree node |
+| <kbd>C-c n r</kbd> | `org-roam-rename-node` | Rename a node and update its references |
+| <kbd>C-c n u</kbd> | `org-roam-unlinked-references` | Find unlinked mentions of the current node |
+| <kbd>C-c n s</kbd> | `org-roam-db-sync` | Re-scan the directory and rebuild the index (global) |
+| <kbd>C-c n d t</kbd> / <kbd>C-c n d d</kbd> | `org-roam-dailies-goto-today` / `-goto-date` | Open today's or a chosen date's daily note (global) |
+| <kbd>C-c n d f</kbd> / <kbd>C-c n d b</kbd> | `org-roam-dailies-goto-next-note` / `-previous-note` | Step to the next / previous daily note |
 
-`C-c n f`, `C-c n c`, `C-c n s`, and `C-c n g` are bound globally as well as in org buffers; `C-c n i` and the backlinks toggle are org-mode only.
+`C-c n f`, `C-c n c`, `C-c n t`, `C-c n s`, `C-c n g`, `C-c n d t`, and `C-c n d d` are bound globally as well as in org buffers; the remaining `C-c n …` commands are `org-mode` only.
 
 ### Links & backlinks
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-c C-o</kbd> | `org-open-at-point` | Follow the link at point — `id:` (node), `file:`, or `http(s)://` |
+| <kbd>C-c C-o</kbd> | `org-open-at-point` | Follow the link at point — `id:` (node), `file:`, or `http(s)://` (customize external opener with `org-set-open-command!`) |
 | <kbd>C-c n l</kbd> | `org-roam-buffer-toggle` | Show notes that link **to** the current node in a side buffer |
 
 In the `*org-roam-backlinks*` buffer: <kbd>Enter</kbd> visits the entry, <kbd>g</kbd> refreshes, <kbd>n</kbd>/<kbd>p</kbd> move, <kbd>q</kbd> closes.
@@ -150,8 +174,8 @@ In the `*org-roam-backlinks*` buffer: <kbd>Enter</kbd> visits the entry, <kbd>g<
 <kbd>C-c n g</kbd> (`org-roam-graph`) renders the note network with Graphviz and shows it inline as an image, so it needs the `dot` command (`graphviz`) on your `PATH`. In the graph buffer, <kbd>g</kbd> re-renders and <kbd>q</kbd> closes. Tune the render from `init.scm`:
 
 ```scheme
-(set! *org-roam-graph-width* 1600)  ; display width in px (default 1200)
-(set! *org-roam-graph-dpi* 200)     ; Graphviz DPI (default 150)
+(org-roam-set-graph-width! 1600)    ; display width in px (default 1200)
+(org-roam-set-graph-dpi! 200)       ; Graphviz DPI (default 150)
 ```
 
 ## Fontification & the overlay layer

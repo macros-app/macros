@@ -9,20 +9,20 @@ Macros has a **corfu-style** in-buffer completion popup. It can appear automatic
 
 ## Triggering completion
 
-- **On demand:** <kbd>M-i</kbd> (`completion-at-point`). In modal editing, <kbd>Space c</kbd>.
+- **On demand:** <kbd>M-i</kbd> (`completion-at-point`). (In Helix normal state, <kbd>M-i</kbd> is bound to `er/contract`; use <kbd>M-i</kbd> in Insert state or bind your own chord.)
 - **Automatically:** when `completion-auto` is on (the default), the popup appears after you've typed `completion-auto-prefix` word characters.
 - **On a trigger character:** the popup opens immediately — no word prefix — after a *trigger character* such as `.` for member access (`List.` → members). Trigger characters come from the language server plus a configurable per-language set (see [Options](#options)); this is what makes `Stdlib.` complete on the dot.
 
 ## Popup keys
 
-These bindings are active **only while the popup is open**:
+These bindings live in the `"completion"` keymap and are active **only while the popup is open** (you can also click a candidate row with the mouse to accept it):
 
 | Key | Action |
 | --- | --- |
-| <kbd>C-n</kbd> / <kbd>↓</kbd> | next candidate |
-| <kbd>C-p</kbd> / <kbd>↑</kbd> | previous candidate |
-| <kbd>Tab</kbd> / <kbd>Enter</kbd> | accept |
-| <kbd>C-g</kbd> | abort |
+| <kbd>C-n</kbd> / <kbd>↓</kbd> / <kbd>Tab</kbd> | next candidate (`completion-next`) |
+| <kbd>C-p</kbd> / <kbd>↑</kbd> | previous candidate (`completion-prev`) |
+| <kbd>Enter</kbd> | accept (`completion-accept`) |
+| <kbd>C-g</kbd> | abort (`completion-abort`) |
 
 ## Options
 
@@ -55,6 +55,14 @@ The key is `completion-trigger-chars:<language-id>` (a [per-language option](/do
 - `'()` / `#f` to decline (the next CAPF, then LSP, is tried).
 
 Each candidate is either a bare string or a `(text annotation)` pair, where the annotation renders dimmed beside the candidate (marginalia-style).
+
+### Built-in CAPFs
+
+Macros registers three CAPFs by default:
+
+- **`arg-completion-capf`** — completes specific call arguments registered with `(define-arg-completion head index producer)` (used out of the box for `(load-theme '…)`).
+- **`dabbrev-capf`** — buffer-word completion across a ±128 KiB window (`*dabbrev-capf-window*`), declining automatically when an LSP server is ready for the buffer.
+- **`abbrev-capf`** — expands [abbreviations](/docs/abbrev) in the popup whenever `abbrev-mode` is enabled in the buffer.
 
 ### Registering a CAPF
 

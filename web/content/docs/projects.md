@@ -16,6 +16,7 @@ Macros follows the **projectile.el** pattern: a project is the directory tree ab
 | <kbd>C-c p g</kbd> | `projectile-grep` | Live grep across the project (Helm) |
 | <kbd>C-c p G</kbd> | `projectile-grep-buffer` | Grep into a `grep-mode` results buffer |
 | <kbd>C-c p r</kbd> | `projectile-replace` | Query-replace across the project |
+| <kbd>C-c p %</kbd> | `projectile-replace-regexp` | Regexp query-replace across the project |
 | <kbd>C-c p s</kbd> | `perspective-switch` | Switch perspective — reopen a project at its last file (Helm) |
 
 The project root is shown in the mode line.
@@ -30,7 +31,7 @@ The project root is shown in the mode line.
 
 ### Grep
 
-`projectile-grep` is a **live** [Helm](/docs/helm) picker — the `helm-ag` / `counsel-rg` experience. Type a regexp and matches narrow in the panel as you type; <kbd>Enter</kbd> jumps to the file at that line, and <kbd>C-SPC</kbd> multi-marks like any Helm source. The search re-runs on every keystroke (above two characters), backed by ripgrep's gitignore-aware content searcher.
+`projectile-grep` is a **live** [Helm](/docs/helm) picker — the `helm-ag` / `counsel-rg` experience. Type a regexp and matches narrow in the panel as you type; <kbd>Enter</kbd> jumps to the file at that line, and <kbd>C-SPC</kbd> multi-marks like any Helm source. The search re-runs on every keystroke (at two or more characters), backed by ripgrep's gitignore-aware content searcher.
 
 When you'd rather keep a persistent, walkable result set, `projectile-grep-buffer` (<kbd>C-c p G</kbd>) prompts for a pattern and dumps the matches into a `grep-mode` buffer instead:
 
@@ -62,6 +63,8 @@ If you also want a **"Projects"** dropdown in the title bar alongside the defaul
 (titlebar-menu-show "Projects")
 ```
 
+To hide the default **"Buffers"** dropdown, toggle **Settings › Appearance › Buffer Dropdown**, **View › Toggle Buffer Dropdown**, <kbd>M-x</kbd> `buffer-dropdown-mode`, or `(set-option "buffer-dropdown" #f)`.
+
 If a project's resume file has been deleted since your last visit, switching to it falls back to the project's find-file picker instead of opening a dead path.
 
 ### Names and persistence
@@ -84,7 +87,9 @@ The ripgrep walker is configured through `search-*` primitives in your `init.scm
 (search-include "*.rs")                          ; whitelist: only walk matching files
 (set-search-option "hidden" #t)                 ; include dotfiles
 (set-search-option "respect-gitignore" #f)      ; walk ignored files too
+(set-search-option "follow-symlinks" #t)        ; follow symlinked files/dirs
 (set-search-option "max-depth" 8)               ; cap recursion depth
+(search-reset)                                  ; restore default search options
 ```
 
-The root resolver (`project-root`) is itself a Scheme function — `walk-up-to-marker` — so you can teach Macros about project markers beyond `.git` if your repos use something else.
+The root resolver (`project-root`) is a Scheme function (`project-root-walk`) driven by `*vcs-markers*` (`(".git" ".hg")`) and `*project-markers*` (`(".git" ".hg" ".projectile" "Cargo.toml" "package.json" "go.mod")`), with VCS markers taking precedence (including `.git` files for worktrees and submodules) — so you can add custom markers if your repos use something else.

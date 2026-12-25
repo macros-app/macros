@@ -1,23 +1,34 @@
 ---
 title: Configuration
-description: Where your config lives, how it loads, and the editor options you can set.
+description: The native Settings window, init.scm, how configuration loads, and every editor option.
 ---
 
 # Configuration
 
-Macros has no settings panel. Your configuration is a **Steel program** — `init.scm` — evaluated at startup. It can set options, rebind keys, define commands, load themes, and call any of the editor's primitives.
+Macros can be configured two ways that work together:
+
+1. **The Settings window** (<kbd>Cmd-,</kbd> on macOS, <kbd>Ctrl-,</kbd> on Windows and Linux, <kbd>M-x</kbd> `settings` / `preferences`, or **Macros › Settings…**) — a native 7-tab window covering **General**, **Appearance**, **Editing**, **Languages & LSP**, **Plugins**, **Secrets**, and **Server**. Changes take effect immediately and save sparsely to `settings.json` in your config directory.
+2. **`init.scm`** — a **Steel program** evaluated at startup. It can set options, rebind keys, define commands, load themes, install packages, and call any of the editor's primitives.
+
+At startup, configuration loads in this order:
+
+```
+built-in defaults  <  settings.json (Settings window)  <  init.scm
+```
+
+Anything set explicitly in `init.scm` wins over `settings.json`, and the Settings window marks those rows with an **Overridden by init.scm** badge alongside **Reset** and **Open init.scm** buttons.
 
 ## Config file location
 
-The built-in defaults load first (they ship inside the binary). Then your personal `init.scm` loads and can override anything. Macros looks for it in the first of:
+The built-in defaults load first (they ship inside the binary), then `settings.json`, and finally your personal `init.scm`. Macros checks config directories in this order (using the first that exists):
 
-| Platform | Path |
-| --- | --- |
-| macOS / Linux | `~/.config/macros/init.scm` |
-| with `$XDG_CONFIG_HOME` set | `$XDG_CONFIG_HOME/macros/init.scm` |
-| Windows | `%APPDATA%\macros\init.scm` |
+| Priority | Condition | Path |
+| --- | --- | --- |
+| 1 | `$XDG_CONFIG_HOME` is set (any OS) | `$XDG_CONFIG_HOME/macros/` |
+| 2 | macOS / Linux / Windows (if present) | `~/.config/macros/` |
+| 3 | Windows fallback | `%APPDATA%\macros\` |
 
-If none exists, the editor just uses its defaults. Create the file and start adding to it.
+Both `init.scm` and `settings.json` live in that directory. If neither exists, the editor uses its built-in defaults.
 
 ### Splitting your config across files
 
@@ -32,62 +43,106 @@ If none exists, the editor just uses its defaults. Create the file and start add
 
 ## Editor options
 
-Set options with `(set-option "name" value)`. Values are **typed** — pass a number, a boolean (`#t` / `#f`), or a string, and the value is coerced to the option's type when you set it. (A quoted `"string"` works for any option too, so older configs keep running.) These are the defaults, set in the built-in config:
+Set options with `(set-option "name" value)`. Values are **typed** — pass a number, boolean (`#t` / `#f`), string, symbol, list, hash, or [secret reference](/docs/secrets#secrets-in-your-config), and scalar values are coerced to the option's type when you set them. (A quoted `"string"` still works for scalar options too, so older configs keep running.) These are the built-in defaults:
 
 ```scheme
 ;; Theme — see Themes & faces
 (load-theme "macros-dark")
 
 ;; Typography
+(set-option "font-family" "Lilex")
 (set-option "font-size"   13)
 (set-option "line-height" 20)
 (set-option "tab-width"   4)
 
 ;; Completion popup (corfu-style) — see Completion
-(set-option "completion-style"       "popup")  ; "popup" or "minibuffer"
-(set-option "completion-auto"        #t)       ; pop up while typing
-(set-option "completion-auto-prefix" 1)        ; min chars before auto-popup
-(set-option "completion-max-rows"    10)
-(set-option "completion-show-detail" #t)       ; signature/type beside name
-(set-option "completion-show-kind"   #t)       ; kind tag (fn, var, kw, …)
+(set-option "completion-style"         "popup")  ; "popup" or "minibuffer"
+(set-option "completion-capf"          #t)       ; enable completion-at-point functions
+(set-option "completion-auto"          #t)       ; pop up while typing
+(set-option "completion-auto-prefix"   1)        ; min chars before auto-popup
+(set-option "completion-max-rows"      10)
+(set-option "completion-show-detail"   #t)       ; signature/type beside name
+(set-option "completion-show-kind"     #t)       ; kind tag (fn, var, kw, …)
+(set-option "completion-trigger-chars" ".")      ; per-mode extra trigger chars
 
 ;; Cursor
-(set-option "cursor-style" "auto")  ; "auto" | "bar" | "block"
-(set-option "cursor-width" 2)       ; bar width in px
+(set-option "cursor-style"          "auto") ; "auto" | "bar" | "block"
+(set-option "cursor-width"          2)      ; bar width in px
+(set-option "cursor-blink"          #t)     ; blink the cursor while idle
+(set-option "cursor-blink-interval" 530)    ; blink interval in ms
+(set-option "cursor-visible"        #t)     ; per-mode cursor visibility
 
-;; Editing
+;; Editing & indentation
 (set-option "electric-indent" #t)   ; RET keeps/structures indent, TAB reindents
+(set-option "indent-after"    "")   ; per-mode trailing tokens that increase indent
+(set-option "align-after"     "")   ; per-mode trailing tokens that align continuation lines
+(set-option "word-wrap"       #t)   ; soft-wrap long lines (per-mode)
+(set-option "hl-line"         #f)   ; highlight the current line (per-mode)
 ;; show-paren: on by default for code, off for markdown / toml / plain text.
 ;; Per-major-mode, so re-enable (or disable) it per language:
-(set-option "show-paren:markdown" #t)  ; e.g. turn it back on in Markdown
+(set-option "show-paren:markdown" #t)
 
 ;; Gutter & chrome
-(set-option "line-numbers"  #t)
-(set-option "scroll-bar"    #t)
-(set-option "buffer-header" #t)     ; show each buffer's mode-line header + split/close buttons
-(set-option "mode-line"     #f)     ; classic bottom mode line (toggle live with M-x toggle-mode-line-position)
-(set-option "buffer-dropdown" #t)   ; show the "Buffers" dropdown in the title bar (toggle with M-x buffer-dropdown-mode)
-(set-option "split-action"  "same") ; what header split buttons open: "same", "new", "scratch", "term", or any command
-(set-option "divider-width" 1)      ; minimum width (px) of the draggable gap between split cards
-(set-option "startup-buffer" "terminal") ; initial buffer on empty launch: "terminal", "welcome", or "scratch"
-(set-option "terminal-passthrough-keys" "alt-x alt-:") ; chords a live terminal hands to the editor
+(set-option "line-numbers"        #t)     ; per-mode line numbers
+(set-option "diagnostics-gutter"  #t)     ; LSP severity dots in the gutter
+(set-option "magit-gutter"        #t)     ; git diff bars in the gutter
+(set-option "magit-gutter-width"  2)      ; git gutter bar width in px
+(set-option "magit-gutter-deleted" #t)    ; show deleted-line markers in the git gutter
+(set-option "scroll-bar"          #t)
+(set-option "buffer-header"       #t)     ; per-buffer mode-line header + split/close buttons
+(set-option "mode-line"           #f)     ; classic bottom mode line (M-x toggle-mode-line-position)
+(set-option "buffer-dropdown"     #t)     ; "Buffers" dropdown in the title bar (M-x buffer-dropdown-mode)
+(set-option "buffer-bevel"        #f)     ; 3D beveled frame around buffer cards (M-x buffer-bevel-mode)
+(set-option "liquid-glass"        #t)     ; macOS translucent glass chrome styling
+(set-option "split-action"        "same") ; header split action: "same", "new", "scratch", "term", or command
+                                          ; (defaults to "term" in term mode via "split-action:term")
+(set-option "divider-width"       1)      ; minimum width (px) of the draggable gap between splits
+(set-option "winner-mode"         #t)     ; record window layout history (C-c left / C-c right)
+(set-option "startup-buffer"      "terminal") ; empty-launch buffer: "terminal", "welcome", or "scratch"
 
-;; Files on disk
-(set-option "auto-revert"   #f)     ; re-read a buffer when its file changes on disk
+;; Terminal — see Terminal
+(set-option "terminal-passthrough-keys"  "alt-x alt-:") ; chords a live terminal hands to the editor
+(set-option "terminal-shell-integration" #t)            ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
+(set-option "terminal-clipboard-policy"  "write-only")  ; OSC 52: "write-only" | "allow" | "deny"
+(set-option "terminal-prompt-gutter"     #t)            ; OSC 133 prompt status bars in the left gutter
+
+;; Files on disk & updates
+(set-option "auto-revert"       #f) ; re-read a buffer when its file changes on disk
 (set-option "make-backup-files" #t) ; copy a file aside before its first save
-(set-option "backup-directory" "")  ; "" = backups/ in ~/.config/macros
-(set-option "create-lockfiles" #f)  ; .#file locks while a buffer has unsaved changes
+(set-option "backup-directory"  "") ; "" = backups/ in ~/.config/macros
+(set-option "create-lockfiles"  #f) ; .#file locks while a buffer has unsaved changes
+(set-option "auto-update"       #t) ; daily update check on launch (see Updates)
+
+;; LSP — see Language servers (LSP)
+(set-option "lsp-log-on-start" #f)  ; pop open *lsp-log* when a server starts
 
 ;; Helm selection UI — see Helm
-(set-option "helm-fuzzy"  #t)       ; fuzzy (nucleo) vs substring matching
-(set-option "helm-height" 0.5)      ; fraction of the window height
+(set-option "helm-fuzzy"        #t)  ; fuzzy (nucleo) vs substring matching
+(set-option "helm-height"       0.5) ; fraction of the window height
+(set-option "helm-bevel-top"    1)   ; Helm panel bevel edge widths (px)
+(set-option "helm-bevel-right"  0)
+(set-option "helm-bevel-bottom" 0)
+(set-option "helm-bevel-left"   0)
 
 ;; MCP server for AI-assisted debugging — off by default; see MCP server
-(set-option "mcp-server"      #f)
-(set-option "mcp-server-port" 7811)
+(set-option "mcp-server"       #f)
+(set-option "mcp-server-port"  7811)
+(set-option "mcp-server-token" "")  ; empty = auto-generated 256-bit token
 
 ;; Edit server for `macros --client` / $EDITOR — on by default; see Edit server
 (set-option "server" #t)
+
+;; Buffer multiplexer — see Buffer multiplexer
+(set-option "multiplexer-transport"              "tailscale") ; "tailscale" | "local-https"
+(set-option "multiplexer-hostname"               "")
+(set-option "multiplexer-control-url"            "https://controlplane.tailscale.com")
+(set-option "multiplexer-ephemeral"              #f)
+(set-option "multiplexer-auth-policy"            "owner-only") ; "owner-only" | "tailnet-allowlist" | "token"
+(set-option "multiplexer-terminal-resize-policy" "active")     ; "active" | "smallest" | "host"
+(set-option "multiplexer-local-https-port"       7820)
+(set-option "multiplexer-exclude-patterns"       "")
+(set-option "multiplexer-auto-start"             #f)
+(set-option "multiplexer-auto-reconnect"         #f)
 ```
 
 ### Reading an option
@@ -166,7 +221,7 @@ Some state persists across restarts automatically, no configuration required:
 - **Cursor position** — when you reopen a file, point jumps back to where you left it (Emacs `save-place-mode`).
 - **Recent files** — the recent-files ring survives a restart (Emacs `recentf`).
 - **Histories** — minibuffer, search, and <kbd>M-x</kbd> command history, and the kill ring (Emacs `savehist-mode`).
-- **Open buffers and windows** — the files you had open, where point was in each, the window splits, and the current perspective (Emacs `desktop-save-mode`). When you launch Macros on specific files (from a terminal, or with **Open With** from your file manager), you get just those files: the saved buffers and windows are neither restored nor overwritten, so they're still there next time you launch without files.
+- **Open buffers and windows** — the files you had open, where point was in each, the window splits, and the current perspective (Emacs `desktop-save-mode`). When you launch Macros on specific files (from a terminal, with **Open With**, or with `--attach`), you get just those files or the remote session: the saved buffers and windows are neither restored nor overwritten, so they're still there next time you launch normally. You can also manage the saved desktop manually with <kbd>M-x</kbd> `desktop-save`, `desktop-read`, and `desktop-clear`.
 - **Projects and perspectives** — recent projects for the welcome screen, and the [perspective](/docs/projects#names-and-persistence) list.
 - **Breakpoints** — debugger breakpoints and their conditions.
 
@@ -218,8 +273,8 @@ Motions select, then verbs act on the selection, with first-class multiple selec
 (bind-key "fundamental" "ctrl-c d" 'lsp-find-definition)
 
 ;; A command of your own, callable with M-x insert-date.
-(define (insert-date)
-  (insert-string (call-process "date" '("+%Y-%m-%d"))))
+(define-command (insert-date)
+  (insert (call-process "date" '("+%Y-%m-%d"))))
 ```
 
 Reload by restarting, or evaluate expressions live with <kbd>M-:</kbd> (`eval-expression`). For the full API, see [Scripting with Steel](/docs/scripting).

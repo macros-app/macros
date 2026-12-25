@@ -13,9 +13,9 @@ Dired is a **directory editor**: a buffer that lists a directory's contents and 
 | --- | --- |
 | <kbd>C-x d</kbd> | `dired` |
 
-You're prompted for a directory; Dired opens a listing where directories keep a trailing `/`.
+Dired immediately opens a listing of the current buffer's directory (`(buffer-directory)`), where directories keep a trailing `/`. The active directory is watched for filesystem changes so the listing refreshes automatically.
 
-Dired works on other machines too. Open a `/ssh:host:/dir` path, or press <kbd>C-x d</kbd> in a remote buffer, and the listing, copy, rename, mkdir and delete all run on that host. See [Remote files](/docs/remote-files).
+Dired and **wdired** work on other machines too. Open a `/ssh:host:/dir` path, or press <kbd>C-x d</kbd> in a remote buffer, and the listing, copy, rename, mkdir, delete, and editable-dired renames all run on that host. See [Remote files](/docs/remote-files).
 
 ## Keys
 
@@ -27,11 +27,11 @@ Dired works on other machines too. Open a `/ssh:host:/dir` path, or press <kbd>C
 | <kbd>d</kbd> | `dired-mark` | Mark the file (for deletion) |
 | <kbd>u</kbd> | `dired-unmark` | Remove the mark |
 | <kbd>x</kbd> | `dired-do-delete` | Delete the marked files |
-| <kbd>R</kbd> | `dired-rename` | Rename the file at point |
-| <kbd>C</kbd> | `dired-copy` | Copy the file at point |
+| <kbd>R</kbd> | `dired-rename` | Rename or move the file at point (supports `~/` and absolute paths, prompts before overwriting, retargets open buffers and marks) |
+| <kbd>C</kbd> | `dired-copy` | Copy the file at point (prompts before overwriting) |
 | <kbd>+</kbd> | `dired-mkdir` | Create a directory |
 | <kbd>n</kbd> / <kbd>p</kbd> | | Move down / up |
-| <kbd>q</kbd> | `kill-buffer` | Close |
+| <kbd>q</kbd> | `dired-quit` | Close and stop watching the directory |
 | <kbd>C-x C-q</kbd> / <kbd>C-c C-e</kbd> | `wdired-change-to-wdired-mode` | Edit the file names (below) |
 
 ## Renaming by editing (wdired)

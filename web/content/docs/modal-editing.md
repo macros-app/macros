@@ -29,7 +29,7 @@ The Rust side only decides *when* plain keys are commands (Normal/Visual states)
 
 - **Normal** — keys are commands. This is where you start.
 - **Insert** — keys insert text. Enter with <kbd>i</kbd> / <kbd>a</kbd> / <kbd>o</kbd> (and capitals); leave with <kbd>Esc</kbd>.
-- **Visual** — character selection for operators. Enter with <kbd>v</kbd>.
+- **Visual** — charwise (<kbd>v</kbd>), linewise (<kbd>V</kbd>), and blockwise (<kbd>C-v</kbd>) selections for operators. In Visual Block state, <kbd>I</kbd> / <kbd>A</kbd> insert/append on every line of the block, <kbd>c</kbd>/<kbd>s</kbd>/<kbd>d</kbd>/<kbd>x</kbd>/<kbd>y</kbd>/<kbd>r</kbd> edit the block, and <kbd>o</kbd> swaps selection corners.
 
 <kbd>Esc</kbd> (`keyboard-quit`) always returns you to Normal.
 
@@ -38,16 +38,19 @@ The Rust side only decides *when* plain keys are commands (Normal/Visual states)
 | Key | Moves |
 | --- | --- |
 | <kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd> | left / down / up / right |
-| <kbd>w</kbd> <kbd>b</kbd> <kbd>e</kbd> <kbd>g e</kbd> (and <kbd>W</kbd> <kbd>B</kbd> <kbd>E</kbd> <kbd>g E</kbd>) | word / WORD motions |
+| <kbd>w</kbd> <kbd>b</kbd> <kbd>e</kbd> (and <kbd>W</kbd> <kbd>B</kbd> <kbd>E</kbd>) | word / WORD motions (<kbd>g e</kbd> / <kbd>g E</kbd> work as operator motions) |
 | <kbd>0</kbd> <kbd>^</kbd> <kbd>$</kbd> | start / first non-blank / end of line |
 | <kbd>g g</kbd> / <kbd>G</kbd> | first / last line (<kbd>5 G</kbd>: line 5) |
 | <kbd>{</kbd> <kbd>}</kbd> / <kbd>(</kbd> <kbd>)</kbd> | paragraph / sentence |
 | <kbd>%</kbd> | matching bracket |
 | <kbd>f</kbd> <kbd>F</kbd> <kbd>t</kbd> <kbd>T</kbd> + char, <kbd>;</kbd> <kbd>,</kbd> | find on the line, repeat |
+| <kbd>g s</kbd> | jump to any visible character (`avy-goto-char`) |
 | <kbd>H</kbd> <kbd>M</kbd> <kbd>L</kbd> | top / middle / bottom of the window |
-| <kbd>] m</kbd> <kbd>[ m</kbd> (<kbd>] f</kbd> <kbd>[ f</kbd>), <kbd>] M</kbd> <kbd>[ M</kbd> | next / previous function start, end (tree-sitter) |
+| <kbd>g d</kbd> / <kbd>K</kbd> | LSP go to definition / hover docs |
+| <kbd>] m</kbd> <kbd>[ m</kbd> (<kbd>] f</kbd> <kbd>[ f</kbd>), <kbd>] M</kbd> <kbd>[ M</kbd> (<kbd>] F</kbd> <kbd>[ F</kbd>) | next / previous function start, end (tree-sitter) |
 | <kbd>] ]</kbd> <kbd>[ [</kbd>, <kbd>] [</kbd> <kbd>[ ]</kbd> | next / previous class (section) start, end |
 | <kbd>] d</kbd> <kbd>[ d</kbd> | next / previous diagnostic |
+| <kbd>] s</kbd> <kbd>[ s</kbd>, <kbd>z =</kbd> / <kbd>z g</kbd> | next / previous misspelling, correct / learn word (`spell-mode`) |
 
 Counts work everywhere: <kbd>3 w</kbd>, <kbd>5 j</kbd>, <kbd>2 ] m</kbd>.
 
@@ -73,7 +76,7 @@ Operators combine with **any** motion or text object, with a count on either sid
 | <kbd>g q</kbd> <kbd>g w</kbd> | format to `*fill-column*` (`gw` keeps the cursor) |
 | <kbd>g c</kbd> | toggle line comments |
 
-Text objects: <kbd>i w</kbd> <kbd>a w</kbd>, quotes (<kbd>i "</kbd> <kbd>i '</kbd> <kbd>i `</kbd>), brackets (<kbd>i (</kbd> / <kbd>i b</kbd>, <kbd>i {</kbd> / <kbd>i B</kbd>, <kbd>i [</kbd>, <kbd>i &lt;</kbd>), paragraphs (<kbd>i p</kbd>), and — from the syntax tree — functions (<kbd>a f</kbd> <kbd>i f</kbd>), classes / types (<kbd>a c</kbd> <kbd>i c</kbd>), arguments / parameters (<kbd>a a</kbd> <kbd>i a</kbd>) and comments (<kbd>a /</kbd> <kbd>i /</kbd>). In Visual state the same keys select the object, and operator keys act on the selection.
+Text objects: <kbd>i w</kbd> <kbd>a w</kbd>, quotes (<kbd>i "</kbd> <kbd>i '</kbd> <kbd>i `</kbd>), brackets (<kbd>i (</kbd> / <kbd>i b</kbd>, <kbd>i {</kbd> / <kbd>i B</kbd>, <kbd>i [</kbd>, <kbd>i &lt;</kbd>), paragraphs (<kbd>i p</kbd>), and — from the syntax tree — functions (<kbd>a f</kbd> <kbd>i f</kbd>), classes / types (<kbd>a c</kbd> <kbd>i c</kbd>), arguments / parameters (<kbd>a a</kbd> <kbd>i a</kbd>) and comments (<kbd>a /</kbd> <kbd>i /</kbd>). In Visual state the same keys select the object, <kbd>+</kbd> / <kbd>-</kbd> expand / contract the syntax selection (`er/expand` / `er/contract`), <kbd>o</kbd> swaps ends, and operator keys (<kbd>d</kbd>/<kbd>c</kbd>/<kbd>y</kbd>/<kbd>p</kbd>/<kbd>r</kbd>/<kbd>u</kbd>/<kbd>U</kbd>/<kbd>~</kbd>/<kbd>&gt;</kbd>/<kbd>&lt;</kbd>/<kbd>=</kbd>/<kbd>J</kbd>/<kbd>gq</kbd>/<kbd>gw</kbd>/<kbd>gc</kbd>) act on the selection.
 
 Single-key edits: <kbd>x</kbd> <kbd>s</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>C</kbd> <kbd>Y</kbd> <kbd>r</kbd> <kbd>~</kbd> <kbd>J</kbd> <kbd>g J</kbd> <kbd>p</kbd> <kbd>P</kbd>, <kbd>u</kbd> / <kbd>C-r</kbd> undo / redo. <kbd>C-a</kbd> increments the number at or after the cursor (decimal, hex, binary; with a count) and <kbd>g -</kbd> decrements; in Visual, <kbd>C-a</kbd> / <kbd>g C-a</kbd> / <kbd>g C-x</kbd> work per line. Vim's <kbd>C-x</kbd> decrement is off by default because <kbd>C-x</kbd> is the Emacs prefix — enable it with `(evil-enable-ctrl-x-decrement)`.
 
@@ -83,7 +86,7 @@ Single-key edits: <kbd>x</kbd> <kbd>s</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>C</kb
 
 ## Registers
 
-<kbd>"</kbd> + a name picks the register for the next yank, delete, or put: `"a`–`"z` (`"A`–`"Z` append), `"0` (last yank), `"1`–`"9` (deleted lines), `"-` (small deletes), `"_` (black hole), `"+` / `"*` (system clipboard), and the read-only `".` (last insert), `":` (last command line), `"/` (last search). The unnamed register is the kill ring, kept in sync with the system clipboard. `:registers` lists them.
+<kbd>"</kbd> + a name picks the register for the next yank, delete, or put: `"a`–`"z` (`"A`–`"Z` append), `"0` (last yank), `"1`–`"9` (deleted lines), `"-` (small deletes), `"_` (black hole), `"+` / `"*` (system clipboard), and the read-only `"%` (current buffer path/name), `".` (last insert), `":` (last command line), `"/` (last search). The unnamed register is the kill ring, kept in sync with the system clipboard. `:registers` lists them.
 
 ## Macros
 
@@ -97,7 +100,7 @@ Jumps (<kbd>G</kbd>, <kbd>/</kbd>, <kbd>n</kbd>, <kbd>%</kbd>, <kbd>{</kbd>, mar
 
 ## Windows
 
-<kbd>C-w</kbd> then: <kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd> move between windows, <kbd>w</kbd> / <kbd>W</kbd> cycle, <kbd>p</kbd> previous; <kbd>s</kbd> / <kbd>v</kbd> split, <kbd>n</kbd> new buffer, <kbd>c</kbd> / <kbd>q</kbd> close, <kbd>o</kbd> only; <kbd>=</kbd> balance, <kbd>+</kbd> <kbd>-</kbd> <kbd>&lt;</kbd> <kbd>&gt;</kbd> resize, <kbd>_</kbd> <kbd>|</kbd> maximize; <kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> move the window to the far side, <kbd>x</kbd> exchange, <kbd>r</kbd> rotate. Emacs users get `windmove-left`/`-right`/`-up`/`-down` and `balance-windows` (<kbd>C-x +</kbd>).
+<kbd>C-w</kbd> then: <kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd> (or arrow keys, or <kbd>C-h</kbd>/<kbd>C-j</kbd>/<kbd>C-k</kbd>/<kbd>C-l</kbd>) move between windows, <kbd>w</kbd> / <kbd>W</kbd> cycle, <kbd>p</kbd> previous, <kbd>t</kbd> / <kbd>b</kbd> top-left / bottom-right; <kbd>s</kbd> / <kbd>v</kbd> split, <kbd>n</kbd> new buffer, <kbd>c</kbd> / <kbd>q</kbd> close, <kbd>o</kbd> only; <kbd>=</kbd> balance, <kbd>+</kbd> <kbd>-</kbd> <kbd>&lt;</kbd> <kbd>&gt;</kbd> resize, <kbd>_</kbd> <kbd>|</kbd> maximize; <kbd>H</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> move the window to the far side, <kbd>x</kbd> exchange, <kbd>r</kbd> / <kbd>R</kbd> rotate down / up, <kbd>u</kbd> / <kbd>U</kbd> winner undo / redo. Emacs users get `windmove-left`/`-right`/`-up`/`-down` and `balance-windows` (<kbd>C-x +</kbd>).
 
 ## Folds
 
@@ -116,15 +119,17 @@ Jumps (<kbd>G</kbd>, <kbd>/</kbd>, <kbd>n</kbd>, <kbd>%</kbd>, <kbd>{</kbd>, mar
 Press <kbd>:</kbd> to enter an Ex command (from Visual it starts with `'<,'>`). Ranges: `%`, `.`, `$`, line numbers, `'a` marks, `/pat/` and `?pat?`, with `+n` / `-n` offsets and `,` or `;` between.
 
 ```
+:w  :q  :wq  :x  :wqa  :xa  :e file     file / quit commands
+:b  :bn  :bp  :bd  :sp  :vs  :only  :close
 :%s/old/new/g          substitute (flags: g c i I n e &, and a count)
 :'<,'>s/x/y/c          …asking y/n/a/q/l for each match
 :&&  &  g&             repeat the last substitute
 :g/pat/d   :v/pat/d    run a command on (non-)matching lines
 :g/TODO/normal A!      …including Normal-state keys
 :%norm A;              run keys on every line of a range
-:5   :$   :.+3         go to a line
+:5   :$   :.+3   :=    go to or print a line number
 :d  :y  :m0  :t.  :co$  :j  :>  :<  :sort[!] [inu]  :put
-:noh  :registers  :marks  :jumps  :new  :vnew  :wincmd h
+:noh  :registers  :marks  :delmarks  :k a  :jumps  :clearjumps  :new  :vnew  :wincmd h
 ```
 
 ## Scrolling
@@ -132,10 +137,12 @@ Press <kbd>:</kbd> to enter an Ex command (from Visual it starts with `'<,'>`). 
 | Key | Action |
 | --- | --- |
 | <kbd>C-d</kbd> / <kbd>C-u</kbd> | half-page down / up |
+| <kbd>C-f</kbd> / <kbd>C-b</kbd> | full-page down / up |
+| <kbd>z z</kbd> | recenter window on cursor |
 
 ## Copying from special buffers
 
-Special buffers (magit, dired, dashboards) take every key through their own keymap, so evil's states don't apply there. To copy text out of one, press <kbd>v</kbd> (or <kbd>V</kbd> for whole lines) where the buffer doesn't bind that key itself, extend the selection with the motions (<kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd>, <kbd>w</kbd> <kbd>b</kbd> <kbd>e</kbd>, <kbd>0</kbd> <kbd>$</kbd>, <kbd>g g</kbd> <kbd>G</kbd>), then <kbd>y</kbd> to copy it or <kbd>Esc</kbd> to cancel. A mouse drag selects too, and <kbd>Cmd-C</kbd> copies a dragged selection.
+Special buffers (magit, dired, dashboards) take every key through their own keymap, so evil's states don't apply there. To copy text out of one, press <kbd>v</kbd> (or <kbd>V</kbd> for whole lines) where the buffer doesn't bind that key itself, extend the selection with the motions (<kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd>, <kbd>w</kbd> <kbd>b</kbd> <kbd>e</kbd>, <kbd>W</kbd> <kbd>E</kbd>, <kbd>0</kbd> <kbd>^</kbd> <kbd>$</kbd>, <kbd>g g</kbd> <kbd>G</kbd>, <kbd>C-d</kbd> <kbd>C-u</kbd>, <kbd>o</kbd>), then <kbd>y</kbd> to copy it or <kbd>Esc</kbd> / <kbd>C-g</kbd> / re-pressing <kbd>v</kbd> to cancel. A mouse drag selects too, and <kbd>Cmd-C</kbd> (or <kbd>C-Insert</kbd> / <kbd>C-S-c</kbd> on Windows and Linux) copies a dragged selection.
 
 ## No leader key by default
 
@@ -167,7 +174,7 @@ Per-mode leader bindings shadow the global ones in that mode, including special-
 
 ## Customizing
 
-evil bindings live in the `"evil-normal"`, `"evil-insert"`, `"evil-visual"` (and `-line` / `-block`) maps, and motions / text objects for operators in `"evil-operator"`. Rebind exactly like any other key:
+evil bindings live in the `"evil-normal"`, `"evil-insert"`, `"evil-visual"` (and `-line` / `-block`) maps, and motions / text objects for operators in `"evil-operator"`. Rebind with `define-key`, or scope bindings to specific modes with `evil-define-key` / `evil-define-keys-for-modes` (and customize which special buffers get vim-style navigation via `*evil-collection-modes*`, `evil-set-collection-modes!`, and `evil-collection-init`):
 
 ```scheme
 (define-key "evil-normal" "shift-q" 'kill-buffer)
@@ -178,10 +185,11 @@ Because it's all Scheme, you can add operators, motions, and text objects of you
 ```scheme
 ;; An operator: bind a key to (evil-operator "name") and define what it does
 ;; with the range [start, end) of kind "char" or "line".
+;; (Note: `g s` is bound to `avy-goto-char` by default; pick an unused chord like `g S`.)
 (evil-define-operator "sort-lines"
   (lambda (kind start end) (evil-ex (string-append (number->string (+ 1 (line-of-pos start))) ","
                                                     (number->string (+ 1 (line-of-pos (- end 1)))) "sort"))))
-(define-key "evil-normal" "g s" "evil-operator \"sort-lines\"")
+(define-key "evil-normal" "g shift-s" "evil-operator \"sort-lines\"")
 
 ;; A motion for operators: return (list type (point) target).
 (evil-define-motion "next-blank-line"

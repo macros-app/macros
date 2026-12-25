@@ -44,7 +44,7 @@ Each function takes data and then optional settings as a flat list of `'key valu
 
 `plot-sparkline-string` returns just the glyphs, for building your own line of text.
 
-Line and scatter plots draw in braille by default (2 × 4 dots per character); `'mode 'quadrant` uses 2 × 2 blocks instead. Where two series cross in one character cell, the series drawn later wins the color.
+Line and scatter plots draw in braille by default (2 × 4 dots per character); `'mode 'quadrant` uses 2 × 2 blocks and `'mode 'block` uses 1 × 8 bars instead. Where two series cross in one character cell, the series drawn later wins the color.
 
 ## Functions and shaded areas
 
@@ -103,7 +103,7 @@ Shaded plots are always drawn in braille. The shade has its own face, `plot-shad
 
 ## Heatmaps
 
-Heatmaps default to `'cell` mode: each value is a run of spaces on a background color, which looks the same with any font and line height. `'half` mode packs two rows of data into each line using `▀` with separate foreground and background colors.
+Heatmaps default to `'cell` mode: each value is a run of spaces on a background color (which supports `'row-labels` and `'col-labels` and looks the same with any font and line height). `'half` mode packs two rows of data into each line using `▀` with separate foreground and background colors (`'row-labels` and `'col-labels` are ignored in `'half` mode).
 
 ## Putting a plot in a buffer
 

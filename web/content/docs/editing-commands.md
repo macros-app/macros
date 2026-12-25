@@ -34,7 +34,7 @@ After <kbd>C-u C-Space</kbd>, each further plain <kbd>C-Space</kbd> pops again, 
 
 The **global mark ring** keeps one entry per buffer change: setting a mark in a different buffer from the last one adds an entry. <kbd>C-x C-Space</kbd> switches to that buffer and position, and repeating it walks further back across buffers.
 
-The kill ring and the system clipboard are kept in sync by the clipboard commands (<kbd>cmd-c</kbd>/<kbd>x</kbd>/<kbd>v</kbd>), so copying in Macros and pasting in another app just works.
+The kill ring and the system clipboard are kept in sync by the clipboard commands (<kbd>cmd-c</kbd>/<kbd>x</kbd>/<kbd>v</kbd> on macOS; <kbd>C-S-c</kbd>/<kbd>C-S-v</kbd> on Windows and Linux; and <kbd>C-Insert</kbd> copy / <kbd>S-Insert</kbd> paste / <kbd>S-Delete</kbd> cut on all platforms), so copying in Macros and pasting in another app just works.
 
 The same keys paste into a **minibuffer** prompt: <kbd>cmd-v</kbd> inserts the clipboard, and <kbd>C-y</kbd> inserts the latest kill (taking in anything copied elsewhere first). A prompt is one line, so a trailing newline is dropped and only the first line of a multi-line paste goes in. In a password prompt both read the clipboard directly and never put the secret on the kill ring; see [Passwords & secrets](/docs/secrets#what-you-see).
 
@@ -46,10 +46,15 @@ The same keys paste into a **minibuffer** prompt: <kbd>cmd-v</kbd> inserts the c
 | <kbd>C-S-Backspace</kbd> | `kill-whole-line` — the whole line and its newline, wherever point is |
 | <kbd>M-d</kbd> / <kbd>M-Backspace</kbd> | `kill-word` / `backward-kill-word` |
 | <kbd>M-z</kbd> | `zap-to-char` |
-| <kbd>C-t</kbd> | `transpose-chars` |
+| <kbd>C-t</kbd> / <kbd>M-t</kbd> | `transpose-chars` / `transpose-words` |
 | <kbd>C-x C-t</kbd> | `transpose-lines` |
 | <kbd>M-^</kbd> | `join-line` |
 | <kbd>C-o</kbd> | `open-line` |
+| <kbd>M-m</kbd> | `back-to-indentation` |
+| <kbd>M-{</kbd> / <kbd>M-}</kbd> / <kbd>M-h</kbd> | `backward-paragraph` / `forward-paragraph` / `mark-paragraph` |
+| <kbd>M-q</kbd> | `fill-paragraph` (also `M-x fill-region`, `M-x set-fill-column`) |
+| <kbd>C-M-\\</kbd> | `reindent-region` |
+| <kbd>M-g g</kbd> | `goto-line-cmd` |
 
 ## Rectangles
 
@@ -80,7 +85,7 @@ A **register** is a slot named by one character that holds text, a number, a rec
 | <kbd>C-x r s</kbd> / <kbd>C-x r x</kbd> | `copy-to-register` | Copy the region into a register (with <kbd>C-u</kbd>, delete it too) |
 | <kbd>C-x r i</kbd> / <kbd>C-x r g</kbd> | `insert-register` | Insert a register's text, number or rectangle. Point stays before it (after it with <kbd>C-u</kbd>) |
 | <kbd>C-x r r</kbd> | `copy-rectangle-to-register` | Copy the region's rectangle into a register (with <kbd>C-u</kbd>, delete it too) |
-| <kbd>C-x r SPC</kbd> | `point-to-register` | Remember point |
+| <kbd>C-x r SPC</kbd> / <kbd>C-x r C-SPC</kbd> | `point-to-register` | Remember point |
 | <kbd>C-x r j</kbd> | `jump-to-register` | Jump to a remembered position, or restore a window layout |
 | <kbd>C-x r n</kbd> | `number-to-register` | Store a number: the prefix argument, otherwise the number at point (and move past it), otherwise 0 |
 | <kbd>C-x r +</kbd> | `increment-register` | Add the prefix argument (default 1) to a number register. For a text register, append the region to it |
@@ -133,7 +138,7 @@ The paredit edits (slurp, barf, wrap, raise, splice) remain Lisp-only. See [Stru
 
 After <kbd>C-x TAB</kbd>, <kbd>←</kbd> / <kbd>→</kbd> move the lines one column left or right, and <kbd>S-←</kbd> / <kbd>S-→</kbd> move them four. Any other key stops. With a prefix count it shifts by that many columns at once (<kbd>C-u 8 C-x TAB</kbd>). Blank lines are left alone.
 
-`keep-lines` and `flush-lines` act on the region, or on the lines from point to the end of the buffer. As with search, an all-lower-case regexp ignores case. `delete-duplicate-lines` acts on the region, or on the whole buffer. `align-regexp` adds spaces before each match so all the matches start one column past the longest text before them. For example, aligning `=` turns `a = 1` / `bbb = 2` into `a   = 1` / `bbb = 2`.
+`keep-lines` and `flush-lines` act on the region, or without a region from point (or the line after point if point is past column 0) to the end of the buffer. As with search, an all-lower-case regexp ignores case. `delete-duplicate-lines` acts on the region, or on the whole buffer. `align-regexp` adds spaces before each match so all the matches start one column past the longest text before them. For example, aligning `=` turns `a = 1` / `bbb = 2` into `a   = 1` / `bbb = 2`.
 
 ## Counting and position
 
@@ -203,7 +208,7 @@ The project versions find the files with ripgrep (gitignore-aware), then run a q
 
 In `*occur*` and in the project grep buffer (<kbd>C-c p G</kbd>), press <kbd>e</kbd> or <kbd>C-c C-p</kbd> (<kbd>i</kbd> under evil/helix) to make the results editable. Only the text after each `file:line:` prefix can change — the prefixes are read-only. Then:
 
-- <kbd>C-c C-c</kbd> applies every changed line. Sources open in a buffer are edited in that buffer and left modified for you to review and save; files that aren't open are patched directly on disk. A line that changed since the search is skipped and reported.
+- <kbd>C-c C-c</kbd> (or <kbd>C-x C-s</kbd>) applies every changed line. Sources open in a buffer are edited in that buffer and left modified for you to review and save; files that aren't open are patched directly on disk. A line that changed since the search is skipped and reported.
 - <kbd>C-c C-k</kbd> throws the edits away.
 
 ## Narrowing
@@ -231,16 +236,27 @@ In a grid buffer, <kbd>C-x n n</kbd> and <kbd>C-x n w</kbd> keep their grid mean
 
 ## Comment toggling
 
-<kbd>M-;</kbd> (`comment-dwim`) toggles a line comment on the current line (or region). The comment prefix is a buffer-local string set per mode (`comment-string`), defaulting to `// `; modes like `steel-mode` set their own.
+<kbd>M-;</kbd> (`comment-dwim`) toggles a line comment on the current line (or inserts the comment leader on a blank line). The comment prefix checks a buffer-local `comment-string` first, then falls back to the built-in per-language table (`# ` for Python/Bash/YAML/TOML/Ruby/R/PowerShell, `-- ` for Lua/SQL/Haskell, `;; ` for Scheme/Racket/Clojure/Steel, `% ` for LaTeX, `(* *)` for OCaml, `<!-- -->` for HTML/Markdown, `/* */` for CSS, etc.), and defaults to `// `.
 
 ## Sorting & case
 
-These act on the region, or the whole buffer when there's no region:
+- `sort-lines` (<kbd>M-x</kbd>) — sorts lines in the region, or the whole buffer when there is no active region.
+- `upcase-region` / `downcase-region` / `capitalize-region` (<kbd>M-x</kbd>) — change case of the active region (no-op without a region).
+- <kbd>M-u</kbd> / <kbd>M-l</kbd> / <kbd>M-c</kbd> (`upcase-word` / `downcase-word` / `capitalize-word`) — change case of the word at point (or the active region).
 
-- `sort-lines` — sort the lines.
-- `upcase-region` / `downcase-region` / `capitalize-region` — case conversion.
+## Live spell checking (`spell-mode`)
 
-Run them by name with <kbd>M-x</kbd>, or bind them in your `init.scm`.
+`M-x spell-mode` is a buffer-local minor mode (`spell` in the mode line) that underlines misspelled words with a wavy `spell-error` face. On macOS it uses native `NSSpellChecker` automatically; elsewhere (or if you prefer) it pipes to `aspell -a --encoding=utf-8` (retarget to `hunspell` or `enchant` via `(spell-set-program "hunspell" '("-a"))`).
+
+| Key (evil / helix) | Command | Action |
+| --- | --- | --- |
+| <kbd>M-x</kbd> | `spell-mode` | Toggle live spell checking in this buffer |
+| <kbd>] s</kbd> / <kbd>[ s</kbd> | `spell-next-error` / `spell-prev-error` | Jump to the next / previous misspelling |
+| <kbd>z =</kbd> | `spell-correct-word` | Pick a suggestion in Helm (<kbd>M-a</kbd> to add to dictionary or ignore this session) |
+| <kbd>z g</kbd> | `spell-learn-word-at-point` | Add the word at point to your personal dictionary |
+| <kbd>M-x</kbd> | `spell-ignore-word-at-point` | Ignore the word for this session |
+
+Configure in `init.scm` with `(spell-set-delay 400)` (debounce in ms) and `(spell-auto-enable '(".org" ".md" ".txt"))` to turn `spell-mode` on automatically for prose files.
 
 ## Typing
 
@@ -260,9 +276,9 @@ In **overwrite mode** each typed character replaces the one after point, but nev
 | <kbd>C-x C-+</kbd> / <kbd>C-x C-=</kbd> | `text-scale-increase` | Larger text in this buffer |
 | <kbd>C-x C--</kbd> | `text-scale-decrease` | Smaller text in this buffer |
 | <kbd>C-x C-0</kbd> | `text-scale-reset` | Back to the default size |
-| <kbd>cmd-=</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> | `global-text-scale-increase` / `-decrease` / `-reset` | Zoom everything (every buffer and the UI) |
+| <kbd>cmd-=</kbd> / <kbd>cmd-+</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> | `global-text-scale-increase` / `-decrease` / `-reset` | Zoom everything (every buffer and the UI) |
 
-After any <kbd>C-x C-+</kbd> / <kbd>C-x C--</kbd> / <kbd>C-x C-0</kbd>, the plain keys <kbd>+</kbd> (or <kbd>=</kbd>), <kbd>-</kbd> and <kbd>0</kbd> keep adjusting until you press anything else, as in Emacs. Each step is a factor of 1.2, and <kbd>C-u</kbd> *N* takes *N* steps. The buffer scale belongs to the buffer, so every window showing it changes together. The global zoom (also <kbd>C-x C-M-+</kbd> / <kbd>C-x C-M--</kbd> / <kbd>C-x C-M-0</kbd>) moves in steps of 1.1. In a [grid](/docs/grid) buffer <kbd>cmd-=</kbd> and <kbd>C-=</kbd> zoom the grid instead, and outside one <kbd>C-=</kbd> stays `er/expand`.
+After any <kbd>C-x C-+</kbd> / <kbd>C-x C--</kbd> / <kbd>C-x C-0</kbd>, the plain keys <kbd>+</kbd> (or <kbd>=</kbd>), <kbd>-</kbd> and <kbd>0</kbd> keep adjusting until you press anything else, as in Emacs. Each step is a factor of 1.2, and <kbd>C-u</kbd> *N* takes *N* steps. The buffer scale belongs to the buffer, so every window showing it changes together. The global zoom (also <kbd>C-x C-M-+</kbd> / <kbd>C-x C-M-=</kbd> / <kbd>C-x C-M--</kbd> / <kbd>C-x C-M-0</kbd>) moves in steps of 1.1. In a [grid](/docs/grid) buffer <kbd>cmd-=</kbd> and <kbd>C-=</kbd> zoom the grid instead, and outside one <kbd>C-=</kbd> stays `er/expand`.
 
 ## Repeating a command
 
@@ -281,8 +297,8 @@ Point stays in the window you're in, so you can page through a reference beside 
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-/</kbd> | `undo` | Undo the last change |
-| <kbd>C-?</kbd> | `redo` | Redo |
+| <kbd>C-/</kbd> / <kbd>C-_</kbd> / <kbd>C-x C-u</kbd> | `undo` | Undo the last change |
+| <kbd>C-?</kbd> | `redo` | Redo (re-applies the most recently created branch) |
 
 Undo is **branching** (Emacs `undo-tree`): undoing and then making a new edit starts a branch rather than discarding the redone edits, so no work is ever lost. <kbd>M-x</kbd> `vundo` opens a read-only view of the undo tree (<kbd>g</kbd> refreshes, <kbd>q</kbd> closes); navigate the history itself with <kbd>C-/</kbd> and <kbd>C-?</kbd>.
 
@@ -295,7 +311,7 @@ Grow the region outward along tree-sitter syntax boundaries — word, then expre
 | <kbd>C-=</kbd> | `er/expand` | Widen the selection to the enclosing node |
 | <kbd>C--</kbd> | `er/contract` | Step back to the previous, narrower selection |
 
-In evil visual state, <kbd>+</kbd> and <kbd>-</kbd> do the same.
+In evil visual state, <kbd>+</kbd> and <kbd>-</kbd> do the same; in helix normal state, <kbd>M-o</kbd> and <kbd>M-i</kbd> do.
 
 ## Multiple cursors
 
@@ -306,7 +322,7 @@ Edit in many places at once (Emacs `mc.el`). Add secondary cursors, then typed t
 | <kbd>C-c C-n</kbd> | `mc-add-cursor-below` | Add a cursor on the next line |
 | <kbd>C-c C-p</kbd> | `mc-add-cursor-above` | Add a cursor on the previous line |
 | <kbd>C-c C-d</kbd> | `mc-mark-next-like-this` | Add a cursor at the next occurrence of the word at point |
-| <kbd>C-g</kbd> | `mc-clear` | Collapse back to a single cursor |
+| <kbd>C-g</kbd> | `keyboard-quit` (or <kbd>M-x</kbd> `mc-clear`) | Collapse back to a single cursor |
 
 Plain motions move only the primary cursor — add the cursors first, then type or delete.
 
@@ -318,7 +334,7 @@ Jump anywhere on screen in a couple of keystrokes (Emacs `avy` / `ace-jump`).
 | --- | --- | --- |
 | <kbd>C-c j</kbd> | `avy-goto-char` | Type a character; every visible occurrence is tagged with a hint letter — press the letter to jump |
 
-In evil normal state this is <kbd>g s</kbd>. <kbd>C-g</kbd> cancels the jump.
+In evil normal state this is <kbd>g s</kbd>; in helix normal state it is <kbd>g w</kbd>. <kbd>C-g</kbd> cancels the jump.
 
 ## Files and buffers
 
@@ -334,7 +350,7 @@ The <kbd>C-x 4</kbd> prefix does the same things in another window, splitting th
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-x 4 f</kbd> | `find-file-other-window` | Visit a file in the other window and select it |
+| <kbd>C-x 4 f</kbd> / <kbd>C-x 4 C-f</kbd> | `find-file-other-window` | Visit a file in the other window and select it |
 | <kbd>C-x 4 b</kbd> | `switch-to-buffer-other-window` | Show a buffer in the other window and select it |
 | <kbd>C-x 4 C-o</kbd> | `display-buffer` | Show a buffer in the other window, but stay where you are |
 | <kbd>C-x 4 0</kbd> | `kill-buffer-and-window` | Kill the current buffer and close its window |
@@ -345,4 +361,4 @@ In Scheme, each of these commands takes its argument directly instead of prompti
 
 ## The buffer list
 
-<kbd>C-x C-b</kbd> (`ibuffer`) opens a buffer manager (Emacs `ibuffer`) listing every open buffer. <kbd>Enter</kbd> switches to the buffer on the line, <kbd>d</kbd> or <kbd>x</kbd> kills it, <kbd>g</kbd> refreshes. (To pick a buffer through Helm instead, use <kbd>C-x b</kbd>.)
+<kbd>C-x C-b</kbd> (`ibuffer`) opens a buffer manager (Emacs `ibuffer`) listing every open buffer. <kbd>Enter</kbd> switches to the buffer on the line, <kbd>d</kbd> or <kbd>x</kbd> kills it, <kbd>f</kbd> toggles remote-focused mode for a multiplexer host, <kbd>g</kbd> refreshes. (To pick a buffer through Helm instead, use <kbd>C-x b</kbd>.)

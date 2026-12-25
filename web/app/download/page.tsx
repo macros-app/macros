@@ -91,8 +91,8 @@ export default function DownloadPage() {
 
         <p style={{ color: "var(--text2)", fontSize: 16, lineHeight: 1.6, maxWidth: 620 }}>
           Free and open source. Each button downloads the latest release (v
-          {VERSION}) directly. macOS keeps itself up to date automatically; on
-          Windows and Linux, re-download to update.
+          {VERSION}) directly. Installed builds on macOS, Windows, and Linux
+          check for updates automatically and update in-app.
         </p>
 
         <div

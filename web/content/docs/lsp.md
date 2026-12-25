@@ -9,7 +9,10 @@ Macros speaks the **Language Server Protocol**. The protocol layer — sending r
 
 ## Setting up a language server
 
-Language servers are **opt-in**: none are configured out of the box (the one exception is the built-in, in-process Scheme server, which needs no binary). You enable a language by declaring it with the `lsp-language` form in your `init.scm`; the server then starts lazily the first time you open a matching file — provided the server binary is on your `PATH`. (Syntax highlighting is separate — it comes from the bundled tree-sitter grammars and is always on, with or without a server.)
+Language servers are **opt-in**: none are enabled out of the box (except the built-in, in-process Scheme server, which needs no binary). You can enable and configure them two ways:
+
+- **In the Settings window:** press <kbd>Cmd-,</kbd> (macOS) / <kbd>Ctrl-,</kbd> (Windows and Linux), choose **Macros › Languages & LSP…**, or run <kbd>M-x</kbd> `settings` and open **Languages & LSP**. Macros ships a 16-language catalog (`rust`, `go`, `typescript`, `javascript`, `python`, `c`, `cpp`, `zig`, `lua`, `ocaml`, `ruby`, `scala`, `clojure`, `elixir`, `haskell`, `scheme`) with automatic background `PATH` detection (**Re-scan PATH**), live status pills (`Running`, `Starting`, `Built-in`, `On PATH`, `Not found`), install hints, per-language enable/disable toggles, editable server commands, per-language toggles for **Format on save (LSP)**, **Inlay hints**, **Code lens**, and **Semantic tokens**, plus **Restart Server**, **Reset to Default**, and **Open `*lsp-log*`**.
+- **In `init.scm`:** declare a language with the `lsp-language` form (which overrides `settings.json`, marked with an *Overridden by init.scm* badge in Settings). The server starts lazily the first time you open a matching file — provided the server binary is on your `PATH`. (Syntax highlighting is separate — it comes from the bundled tree-sitter grammars and is always on, with or without a server.)
 
 The smallest useful example — Rust, via `rust-analyzer`, formatting on save:
 
@@ -101,7 +104,7 @@ Declaring a language is idempotent — re-declaring it (e.g. to flip `'inlay-hin
 
 ## The built-in Scheme server
 
-The in-process Scheme server needs no binary and runs automatically for `.scm` files. Editor config and extension code (anything under `~/.config/macros`, or a `*.macros.scm` file) get the `macros-scheme` variant, which additionally seeds the whole editor API. It provides:
+The in-process Scheme server needs no binary and runs automatically for `.scm` files. Editor config and extension code (anything under `~/.config/macros`, `*.macros.scm` files, and local plugin directories registered via `package-install-local` or **Settings › Plugins**) get the `macros-scheme` variant, which additionally seeds the whole editor API. It provides:
 - **Diagnostics**: compile errors and "unknown function" warnings.
 - **Completion**, including the names defined in files you `include`, `require` or `load`.
 - **Go-to-definition** (<kbd>M-.</kbd>), which finds internal defines too.
@@ -125,8 +128,8 @@ All are <kbd>M-x</kbd>-discoverable. The most common two have short bindings; th
 | --- | --- | --- |
 | <kbd>M-.</kbd> | `lsp-find-definition` | Go to definition |
 | <kbd>M-?</kbd> | `lsp-find-references` | List all references |
-| <kbd>M-*</kbd> | `xref-pop-marker` | Jump back |
-| <kbd>C-c C-d</kbd> | `lsp-hover` | Documentation at point |
+| <kbd>M-*</kbd> / <kbd>C-c C-l p</kbd> | `xref-pop-marker` | Jump back |
+| <kbd>C-c d</kbd> | `lsp-hover` | Documentation at point |
 | <kbd>C-c C-l d</kbd> | `lsp-find-definition` | Definition |
 | <kbd>C-c C-l D</kbd> | `lsp-find-declaration` | Declaration |
 | <kbd>C-c C-l t</kbd> | `lsp-find-type-definition` | Type definition |
@@ -149,9 +152,11 @@ All are <kbd>M-x</kbd>-discoverable. The most common two have short bindings; th
 | <kbd>C-c C-l L</kbd> | `lsp-code-lens` |
 | <kbd>C-c C-l e</kbd> / <kbd>C-c C-l E</kbd> | `lsp-expand-selection` / `lsp-contract-selection` |
 | <kbd>C-c C-l z</kbd> | `lsp-fold-all` |
-| <kbd>C-c C-l c</kbd> / <kbd>C-c C-l C</kbd> | call hierarchy incoming / outgoing |
+| <kbd>C-c C-l c</kbd> / <kbd>C-c C-l C</kbd> | `lsp-call-hierarchy-incoming` / `lsp-call-hierarchy-outgoing` |
 | <kbd>C-c C-l T</kbd> | `lsp-semantic-tokens-apply` |
 | <kbd>C-c C-l o</kbd> | `lsp-open-link` |
+| <kbd>M-x</kbd> `lsp-restart` | Restart the active language server |
+| <kbd>M-x</kbd> `lsp-highlight-clear` | Clear document-highlight overlays |
 
 ## Result buffers
 
@@ -163,7 +168,7 @@ References and symbol queries open read-only list buffers (`*lsp-xref*`, `*lsp-s
 | <kbd>n</kbd> / <kbd>p</kbd> | move down / up |
 | <kbd>q</kbd> | close |
 
-Hover docs open in an `*lsp-doc*` buffer (<kbd>q</kbd> to dismiss). Code actions open an actions list where <kbd>Enter</kbd> applies the selected action.
+Hover docs open in an `*lsp-doc*` buffer (<kbd>q</kbd> to dismiss). Code actions open an `*lsp-actions*` list where <kbd>Enter</kbd> applies the selected action.
 
 ## Rename
 
@@ -171,7 +176,7 @@ Hover docs open in an `*lsp-doc*` buffer (<kbd>q</kbd> to dismiss). Code actions
 
 ## Logging
 
-The language server's stderr is captured. View it with <kbd>C-h l</kbd> (`list-lsp-log`). To log server startup, set:
+The language server's stderr is captured. View it with <kbd>C-h l</kbd> (`list-lsp-log`), **Help › LSP Log (`*lsp-log*`)**, or the **Open `*lsp-log*`** button in **Settings › Languages & LSP**. To open the log automatically on server startup, toggle **Open `*lsp-log*` on server start** in Settings or set:
 
 ```scheme
 (set-option "lsp-log-on-start" #t)
