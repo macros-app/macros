@@ -107,6 +107,10 @@ pub(crate) struct Watchdog {
 struct WatchState {
     /// The running job's id; 0 while the engine waits for work.
     running: u64,
+    /// Highest job id that has already started (monotonic since jobs run in
+    /// FIFO order), so a late `cancel(id)` for a finished job doesn't leak `id`
+    /// into `cancelled`.
+    last_started: u64,
     /// When the running job started.
     started: Option<Instant>,
     /// Jobs whose blocking caller timed out before they started: skipped
@@ -140,6 +144,7 @@ impl Watchdog {
             return false;
         }
         s.running = id;
+        s.last_started = s.last_started.max(id);
         s.started = Some(Instant::now());
         if let Some(c) = &s.controller {
             c.resume();
@@ -151,6 +156,7 @@ impl Watchdog {
     fn cancel(&self, id: u64) {
         if let Ok(mut s) = self.state.lock()
             && s.running != id
+            && id > s.last_started
         {
             s.cancelled.insert(id);
         }
@@ -276,8 +282,11 @@ impl ScriptEngine {
     /// bytes: markers inside the deleted span collapse to `start`, markers after
     /// it shift by the length delta.
     pub fn adjust_markers(&self, start: usize, old_end: usize, new_len: usize) {
+        if old_end < start {
+            return;
+        }
         let delta = new_len as isize - (old_end - start) as isize;
-        let mut store = self.shared.markers.lock().unwrap();
+        let mut store = super::state::lock_recover(&self.shared.markers);
         for pos in store.positions.values_mut() {
             if *pos >= old_end {
                 *pos = (*pos as isize + delta).max(0) as usize;
@@ -291,21 +300,18 @@ impl ScriptEngine {
     /// markers (they are positions in `left`) and swap the buffer-bound ones
     /// (see [`MarkerStore::switch`](super::state::MarkerStore::switch)).
     pub fn switch_markers(&self, left: &str, entered: &str) {
-        self.shared.markers.lock().unwrap().switch(left, entered);
+        super::state::lock_recover(&self.shared.markers).switch(left, entered);
     }
 
     /// Create a marker at `pos`, returning its id. The snippet session uses these
     /// to track tab-stop fields, which then ride along on `adjust_markers`.
     pub fn add_marker(&self, pos: usize) -> u64 {
-        self.shared.markers.lock().unwrap().alloc(pos)
+        super::state::lock_recover(&self.shared.markers).alloc(pos)
     }
 
     /// Current byte position of marker `id`, if it still exists.
     pub fn marker_pos(&self, id: u64) -> Option<usize> {
-        self.shared
-            .markers
-            .lock()
-            .unwrap()
+        super::state::lock_recover(&self.shared.markers)
             .positions
             .get(&id)
             .copied()
@@ -612,6 +618,9 @@ impl ActionHandle {
         self.watchdog.interrupt(id);
         let secs = timeout.as_secs_f32();
         match rx.recv_timeout(INTERRUPT_GRACE) {
+            // The job finished cleanly just before the interrupt landed: keep
+            // its successful result instead of reporting a bogus timeout.
+            Ok(raw) if raw.error.is_none() => Ok(raw),
             // The interrupted job unwound: keep what it queued, but report the
             // timeout rather than Steel's generic interrupt error.
             Ok(raw) => Ok(RawResult {

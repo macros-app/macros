@@ -80,39 +80,50 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // the client must not have read past it, so a non-empty buffer here would
     // be a plaintext-injection attempt; refusing it is correct.
     reg.register_fn("tls-upgrade", |NonNeg(id): NonNeg, host: String| -> bool {
-        let mut conns = CONNS.lock();
-        let Some(conn) = conns.remove(&id) else {
-            set_last_error(format!("tls-upgrade: no connection {id}"));
-            return false;
+        let (tcp, pending) = {
+            let mut conns = CONNS.lock();
+            let Some(conn) = conns.remove(&id) else {
+                set_last_error(format!("tls-upgrade: no connection {id}"));
+                return false;
+            };
+            if !conn.reader.buffer().is_empty() {
+                conns.insert(id, conn);
+                set_last_error("tls-upgrade: buffered data before TLS (injection?)".into());
+                return false;
+            }
+            let Conn { reader, pending } = conn;
+            match reader.into_inner() {
+                Sock::Tls(tls) => {
+                    conns.insert(
+                        id,
+                        Conn {
+                            reader: std::io::BufReader::new(Sock::Tls(tls)),
+                            pending,
+                        },
+                    );
+                    set_last_error(format!("tls-upgrade: {id} is already TLS"));
+                    return false;
+                }
+                Sock::Plain(tcp) => (tcp, pending),
+            }
         };
-        if !conn.reader.buffer().is_empty() {
-            conns.insert(id, conn);
-            set_last_error("tls-upgrade: buffered data before TLS (injection?)".into());
-            return false;
-        }
-        // Bytes held back by an interrupted recv stay pending across the
-        // upgrade, as they did when they lived in a separate table.
-        let Conn { reader, pending } = conn;
-        let wrapped = |sock| Conn {
-            reader: std::io::BufReader::new(sock),
-            pending,
-        };
-        match reader.into_inner() {
-            Sock::Tls(tls) => {
-                conns.insert(id, wrapped(Sock::Tls(tls)));
-                set_last_error(format!("tls-upgrade: {id} is already TLS"));
+        // Run the blocking TLS handshake outside `CONNS.lock()` so other
+        // connections aren't stalled while the peer handshakes.
+        match tls_wrap(tcp, &host) {
+            Ok(tls) => {
+                CONNS.lock().insert(
+                    id,
+                    Conn {
+                        reader: std::io::BufReader::new(Sock::Tls(Box::new(tls))),
+                        pending,
+                    },
+                );
+                true
+            }
+            Err(e) => {
+                set_last_error(e);
                 false
             }
-            Sock::Plain(tcp) => match tls_wrap(tcp, &host) {
-                Ok(tls) => {
-                    conns.insert(id, wrapped(Sock::Tls(Box::new(tls))));
-                    true
-                }
-                Err(e) => {
-                    set_last_error(e);
-                    false
-                }
-            },
         }
     });
     reg.register_fn(
@@ -128,7 +139,15 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             } else {
                 Some(std::time::Duration::from_millis(ms as u64))
             };
-            conn.reader.get_ref().tcp().set_read_timeout(dur).is_ok()
+            or_report(
+                conn.reader
+                    .get_ref()
+                    .tcp()
+                    .set_read_timeout(dur)
+                    .map(|()| true)
+                    .map_err(|e| format!("socket-set-timeout: {e}")),
+                false,
+            )
         },
     );
     // Each under its name and the original TLS-only alias (back-compat).
@@ -200,10 +219,20 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 set_last_error("udp-send: bad hex".into());
                 return false;
             };
-            let socks = UDP.lock();
-            let Some(sock) = socks.get(&id) else {
-                set_last_error(format!("udp-send: no socket {id}"));
-                return false;
+            // Clone the fd handle so blocking I/O never holds `UDP.lock()`.
+            let sock = {
+                let socks = UDP.lock();
+                let Some(s) = socks.get(&id) else {
+                    set_last_error(format!("udp-send: no socket {id}"));
+                    return false;
+                };
+                match s.try_clone() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        set_last_error(format!("udp-send: {e}"));
+                        return false;
+                    }
+                }
             };
             let sent = sock
                 .send_to(&bytes, (host.as_str(), port))
@@ -214,10 +243,20 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     reg.register_fn(
         "udp-recv",
         |NonNeg(id): NonNeg, NonNeg(max): NonNeg| -> String {
-            let socks = UDP.lock();
-            let Some(sock) = socks.get(&id) else {
-                set_last_error(format!("udp-recv: no socket {id}"));
-                return String::new();
+            // Clone the fd handle so up to 10s blocking `recv_from` never holds `UDP.lock()`.
+            let sock = {
+                let socks = UDP.lock();
+                let Some(s) = socks.get(&id) else {
+                    set_last_error(format!("udp-recv: no socket {id}"));
+                    return String::new();
+                };
+                match s.try_clone() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        set_last_error(format!("udp-recv: {e}"));
+                        return String::new();
+                    }
+                }
             };
             // A UDP datagram can't exceed ~64 KiB; clamp so a huge `max` can't
             // pre-allocate unboundedly (and 1 is the floor so recv has room).

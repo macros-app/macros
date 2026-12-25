@@ -341,8 +341,9 @@
                        name " is a Scheme global.\n\n"
                        "Value: " (help--value-text (eval-string name)) "\n\n"
                        (if (equal? doc "") "(no documentation)" doc) "\n\n"
-                       "Set it from your config or M-: with\n"
-                       "  (set! " name " <value>)")
+                       "Note: prefer a module setter (or `set-option` for editor options) when\n"
+                       "configuring from init.scm; direct cross-file `(set! " name " <value>)`\n"
+                       "only propagates if the defining module mutates the binding.")
                       '())))))
 
 ;; --- describe-mode (C-h m) ----------------------------------------------------

@@ -60,10 +60,10 @@ fn layout_to_steel(spec: &LayoutSpec) -> SteelVal {
     }
 }
 
-/// A non-negative integer from a Steel number (ints, or floats truncated).
+/// A non-negative integer from a Steel number (ints, or finite floats truncated).
 fn steel_usize(v: &SteelVal) -> Option<usize> {
     steel_index(v).or(match v {
-        SteelVal::NumV(f) if *f >= 0.0 => Some(*f as usize),
+        SteelVal::NumV(f) if f.is_finite() && *f >= 0.0 => Some(*f as usize),
         _ => None,
     })
 }
@@ -86,12 +86,18 @@ fn steel_to_layout(value: &SteelVal) -> Option<LayoutSpec> {
             point: items.get(3).and_then(steel_usize).unwrap_or(0),
             selected: items.get(4).is_some_and(truthy),
         }),
-        "split" => Some(LayoutSpec::Split {
-            vertical: truthy(items.get(1)?),
-            ratio: (steel_f64(items.get(2)?)? as f32).clamp(0.1, 0.9),
-            a: Box::new(steel_to_layout(items.get(3)?)?),
-            b: Box::new(steel_to_layout(items.get(4)?)?),
-        }),
+        "split" => {
+            let raw_ratio = steel_f64(items.get(2)?)? as f32;
+            if !raw_ratio.is_finite() {
+                return None;
+            }
+            Some(LayoutSpec::Split {
+                vertical: truthy(items.get(1)?),
+                ratio: raw_ratio.clamp(0.1, 0.9),
+                a: Box::new(steel_to_layout(items.get(3)?)?),
+                b: Box::new(steel_to_layout(items.get(4)?)?),
+            })
+        }
         _ => None,
     }
 }

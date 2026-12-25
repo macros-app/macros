@@ -541,6 +541,8 @@
 ;; Capture templates (see Layer 7f for the engine). Defined here so org-capture,
 ;; below, can test it; populate from init.scm.
 (define *org-capture-templates* '())
+(define (org-set-capture-templates! templates)
+  (set! *org-capture-templates* templates))
 ;; C-c c — capture. With no templates configured this is the simple "* TODO"
 ;; prompt; configure *org-capture-templates* (see Layer 7f) for the full flow.
 (define-command (org-capture)
@@ -629,6 +631,8 @@
 ;;     (list (list "w" "Waiting" "todo" "WAITING")
 ;;           (list "u" "Urgent"  "tags" "urgent")))
 (define *org-agenda-custom-commands* '())
+(define (org-set-agenda-custom-commands! cmds)
+  (set! *org-agenda-custom-commands* cmds))
 (define-command (org-agenda-dispatch)
   (if (null? *org-agenda-custom-commands*)
       (org-agenda)

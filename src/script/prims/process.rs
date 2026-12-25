@@ -198,10 +198,25 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
 fn shell_argv(dir: &str, command: &str, merge: bool, shell: Option<&str>) -> Vec<String> {
     let redirect = if merge { " 2>&1" } else { "" };
     if cfg!(windows) {
+        // Strip characters illegal in Windows paths (`"`, CR, LF) so a
+        // directory path cannot break out of the quoted `cd /d "…"` argument,
+        // and escape `%` as `%%` so cmd.exe doesn't expand environment variables
+        // inside directory names.
         let cd = if dir.is_empty() {
             String::new()
         } else {
-            format!("cd /d \"{dir}\" && ")
+            let safe_dir: String = dir
+                .chars()
+                .filter(|&c| c != '"' && c != '\r' && c != '\n')
+                .flat_map(|c| {
+                    if c == '%' {
+                        vec!['%', '%']
+                    } else {
+                        vec![c]
+                    }
+                })
+                .collect();
+            format!("cd /d \"{safe_dir}\" && ")
         };
         let comspec = crate::process::getenv("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
         return vec![

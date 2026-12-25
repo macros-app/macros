@@ -706,6 +706,7 @@
 ;; python — debugpy speaks DAP on stdio (`python -m debugpy.adapter`).
 ;; `pip install debugpy`; point *dap-python* at a venv's python if needed.
 (define *dap-python* "python3")
+(define (dap-set-python! path) (set! *dap-python* path))
 (dap-register-adapter "debugpy" (list "py")
   (lambda ()
     (dap--session-up

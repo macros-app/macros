@@ -209,12 +209,14 @@ pub(crate) fn steel_cell_text(v: &SteelVal) -> Option<String> {
     }
 }
 
-/// A rule/filter value from Scheme as text: numbers print plainly, strings
-/// and symbols as themselves.
+/// A rule/filter value from Scheme as text: numbers print plainly, booleans as
+/// `TRUE`/`FALSE` (matching [`steel_cell_text`]), strings and symbols as
+/// themselves.
 pub(crate) fn steel_value_text(v: &SteelVal) -> String {
     match v {
         SteelVal::IntV(i) => i.to_string(),
-        SteelVal::NumV(n) => n.to_string(),
+        SteelVal::NumV(n) if n.is_finite() => n.to_string(),
+        SteelVal::BoolV(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
         other => steel_name(other),
     }
 }

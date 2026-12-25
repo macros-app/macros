@@ -75,11 +75,15 @@
 ;;   (define-key "org-mode" "ctrl-c ctrl-b" "org-toggle-bug")
 ;;   (register-command "org-toggle-bug")
 (define *org-custom-keywords* '())
+(define (org-set-custom-keywords! kws) (set! *org-custom-keywords* kws))
 
 ;; Per-keyword colors: an alist (LABEL . "#rrggbb"). Empty by default, so every
 ;; custom keyword inherits the title color. Set from init.scm, then call
 ;; `org--register-custom-keyword-faces` to apply.
 (define *org-custom-keyword-colors* '())
+(define (org-set-custom-keyword-colors! colors)
+  (set! *org-custom-keyword-colors* colors)
+  (org--register-custom-keyword-faces))
 
 ;; The face name carrying a custom keyword's color (e.g. "org-kw-BUG").
 (define (org--keyword-face-name kw) (string-append "org-kw-" kw))
@@ -375,15 +379,16 @@
     (let* ((rest (substring line (min (+ level 1) (string-length line)) (string-length line)))
            (kw (org--leading-keyword rest)))
       (when kw
-        (let ((ks (+ lstart level 1)))
+        (let ((ks (+ lstart level 1))
+              (kw-bytes (utf8-length kw)))
           (cond
             ((org--custom-keyword? kw)
              (when (org--keyword-color kw)
-               (org--span ks (+ ks (string-length kw)) (org--keyword-face-name kw))))
+               (org--span ks (+ ks kw-bytes) (org--keyword-face-name kw))))
             ((org--done-keyword? kw)
-             (org--span ks (+ ks (string-length kw)) "org-done"))
+             (org--span ks (+ ks kw-bytes) "org-done"))
             (else
-             (org--span ks (+ ks (string-length kw)) "org-todo"))))))
+             (org--span ks (+ ks kw-bytes) "org-todo"))))))
     ;; priority cookie [#A]
     (let ((b (string-match org--priority-re line)))
       (when (>= b 0) (org--span (+ lstart b) (+ lstart b 4) "org-priority")))

@@ -8,6 +8,35 @@ use net::{Handles, last_error, or_report, set_last_error};
 /// sound. Shares the socket id source so every handle id is globally unique.
 static SQLITE: Handles<rusqlite::Connection> = Handles::new();
 
+/// Convert a Scheme bind-parameter list into typed SQLite values.
+/// Accepts strings, symbols, integers, finite floats, and booleans; rejects
+/// unsupported values instead of silently dropping them (which previously made
+/// `sqlite-exec` fall through to `execute_batch` and bind `NULL`s).
+fn sql_params(val: &steel::rvals::SteelVal) -> Result<Vec<rusqlite::types::Value>, String> {
+    use rusqlite::types::Value as SqlVal;
+    use steel::rvals::SteelVal;
+    let SteelVal::ListV(list) = val else {
+        return Err("expected a list of bind parameters".into());
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        let v = match item {
+            SteelVal::StringV(s) => SqlVal::Text(s.to_string()),
+            SteelVal::SymbolV(s) => SqlVal::Text(s.to_string()),
+            SteelVal::IntV(i) => SqlVal::Integer(*i as i64),
+            SteelVal::NumV(f) if f.is_finite() => SqlVal::Real(*f),
+            SteelVal::BoolV(b) => SqlVal::Integer(i64::from(*b)),
+            other => {
+                return Err(format!(
+                    "unsupported SQL bind parameter (expected string, number, or boolean): {other:?}"
+                ));
+            }
+        };
+        out.push(v);
+    }
+    Ok(out)
+}
+
 pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     reg.section(Section::Sqlite);
     // --- SQLite (generic embedded database; bundled, with FTS5) -----------
@@ -21,20 +50,32 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     //   (sqlite-open path)          → db id, 0 on failure (":memory:" ok)
     //   (sqlite-exec db sql params) → #t; runs one or more statements. With an
     //     EMPTY params list, `sql` may contain several `;`-separated statements
-    //     (schema setup); with params, it is ONE statement and `params` (a flat
-    //     string list) binds ?1, ?2, … in order.
+    //     (schema setup); with params, it is ONE statement and `params` (a list
+    //     of strings, numbers, or booleans) binds ?1, ?2, … in order.
     //   (sqlite-query db sql params)→ rows of a SELECT: a list of strings, one
     //     per row, columns joined by US (0x1f); NULLs become "". Bind like exec.
     //   (sqlite-close db)           → #t if the id existed
     //   (sqlite-last-error)         → the most recent failure text
     reg.register_fn("sqlite-open", |path: String| -> usize {
-        let conn =
-            rusqlite::Connection::open(&path).map_err(|e| format!("sqlite-open {path}: {e}"));
+        let expanded = if path == ":memory:" {
+            path
+        } else {
+            crate::util::expand_tilde(&path)
+        };
+        let conn = rusqlite::Connection::open(&expanded)
+            .map_err(|e| format!("sqlite-open {expanded}: {e}"));
         or_report(conn.map(|c| SQLITE.insert(c)), 0)
     });
     reg.register_fn(
         "sqlite-exec",
-        |NonNeg(id): NonNeg, sql: String, StringList(ps): StringList| -> bool {
+        |NonNeg(id): NonNeg, sql: String, params: steel::rvals::SteelVal| -> bool {
+            let ps = match sql_params(&params) {
+                Ok(ps) => ps,
+                Err(e) => {
+                    set_last_error(format!("sqlite-exec: {e}"));
+                    return false;
+                }
+            };
             let conns = SQLITE.lock();
             let Some(conn) = conns.get(&id) else {
                 set_last_error(format!("sqlite-exec: no db {id}"));
@@ -57,7 +98,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     );
     reg.register_fn(
         "sqlite-query",
-        |NonNeg(id): NonNeg, sql: String, StringList(ps): StringList| -> Vec<String> {
+        |NonNeg(id): NonNeg, sql: String, params: steel::rvals::SteelVal| -> Vec<String> {
+            let ps = match sql_params(&params) {
+                Ok(ps) => ps,
+                Err(e) => {
+                    set_last_error(format!("sqlite-query: {e}"));
+                    return Vec::new();
+                }
+            };
             let conns = SQLITE.lock();
             let Some(conn) = conns.get(&id) else {
                 set_last_error(format!("sqlite-query: no db {id}"));
@@ -87,7 +135,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
                 Ok(cells.join("\u{1f}"))
             });
             let rows = rows
-                .map(|iter| iter.filter_map(|r| r.ok()).collect())
+                .and_then(|iter| iter.collect::<Result<Vec<_>, _>>())
                 .map_err(|e| format!("sqlite-query: {e}"));
             or_report(rows, Vec::new())
         },

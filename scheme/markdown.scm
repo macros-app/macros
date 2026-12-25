@@ -313,7 +313,7 @@
       ;; between the delimiters relative to where they were inserted.
       (let ((p (point)))
         (insert (string-append left right))
-        (goto-char (+ p (string-length left))))))
+        (goto-char (+ p (utf8-length left))))))
 
 (define-command (md-bold)   (md-wrap-region "**" "**"))
 (define-command (md-italic) (md-wrap-region "*" "*"))

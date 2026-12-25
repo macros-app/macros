@@ -90,6 +90,7 @@
     "method" "singleton_method" "function_signature_item" "fn_declaration"
     "local_function" "test_declaration" "value_definition" "function_clause"
     "decorated_definition"))
+(define (set-defun-node-kinds! kinds) (set! *defun-node-kinds* kinds))
 
 (define (extras--flat->pairs flat)
   (if (or (null? flat) (null? (cdr flat)))
@@ -413,7 +414,7 @@
 ;; first backward then forward through this buffer, then the other file
 ;; buffers. Repeating M/ right away replaces the expansion with the next
 ;; candidate; after the last one the original text comes back.
-(define *dabbrev-state* #f)   ; (start prefix candidates index end)
+(define *dabbrev-state* #f)   ; (start prefix candidates index end buffer)
 
 (define (extras--word-char? c)
   (or (extras--alnum? c) (char=? c #\_)))
@@ -435,7 +436,9 @@
          (others (apply append
                         (map (lambda (b)
                                (let ((f (buffer-file-name-of b)))
-                                 (if (or (equal? f "") (equal? b (current-buffer)))
+                                 (if (or (equal? f "")
+                                         (equal? b (current-buffer))
+                                         (file-remote? f))
                                      '()
                                      (regexp-all-matches re (read-file f)))))
                              (buffer-names)))))
@@ -449,8 +452,10 @@
 (define (dabbrev--continuing?)
   (and *dabbrev-state*
        (let* ((st *dabbrev-state*) (start (car st)) (end (list-ref st 4))
+              (buf (list-ref st 5))
               (cands (caddr st)) (i (list-ref st 3)))
-         (and (= (point) end)
+         (and (equal? buf (current-buffer))
+              (= (point) end)
               (equal? (buffer-substring start end) (list-ref cands i))))))
 
 (define (dabbrev-expand)
@@ -464,7 +469,8 @@
               (message "No further dynamic expansions"))
             (let ((w (list-ref cands i)))
               (dabbrev--insert start end w)
-              (set! *dabbrev-state* (list start prefix cands i (+ start (utf8-length w)))))))
+              (set! *dabbrev-state*
+                    (list start prefix cands i (+ start (utf8-length w)) (current-buffer))))))
       (let* ((prefix (dabbrev--prefix)) (p (point)) (start (- p (utf8-length prefix))))
         (if (equal? prefix "")
             (message "No dynamic expansion here")
@@ -474,7 +480,8 @@
                          (message (string-append "No dynamic expansion for \"" prefix "\"")))
                   (let ((w (car cands)))
                     (dabbrev--insert start p w)
-                    (set! *dabbrev-state* (list start prefix cands 0 (+ start (utf8-length w)))))))))))
+                    (set! *dabbrev-state*
+                          (list start prefix cands 0 (+ start (utf8-length w)) (current-buffer))))))))))
 
 ;; --- insert-char (C-x 8 RET) -------------------------------------------------------
 ;; Type a hex code point (`1F600`, `U+00E9`) or pick from a table of common

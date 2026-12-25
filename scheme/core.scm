@@ -212,10 +212,10 @@
 (define (mru-push x lst n)
   (take (cons x (remove-equal x lst)) n))
 
-;; Trim leading and trailing spaces/tabs.
+;; Trim leading and trailing spaces, tabs, and CR (CRLF-safe).
 (define (string-trim s)
-  (replace-regexp-in-string "^[ \t]+" ""
-    (replace-regexp-in-string "[ \t]+$" "" s)))
+  (replace-regexp-in-string "^[ \t\r]+" ""
+    (replace-regexp-in-string "[ \t\r]+$" "" s)))
 
 ;; Toggle the case of every cased character in `s` (vim `~`); uncased chars
 ;; pass through. Char-indexed — safe on multibyte text.
@@ -306,8 +306,10 @@
 ;; Column the fill commands wrap at (Emacs `fill-column`, Vim `textwidth`).
 ;; Shared by fill-paragraph (M-q, editing.scm), evil's gq family (evil.scm) and
 ;; helix's gq reflow (helix.scm). Change it in init.scm with
-;; (set! *fill-column* 100) or interactively with M-x set-fill-column.
+;; (set-fill-column! 100) / (set! *fill-column* 100) or interactively with
+;; M-x set-fill-column.
 (define *fill-column* 80)
+(define (set-fill-column! n) (set! *fill-column* n))
 
 ;; Comment leaders that wrapping continues onto every new line (Vim keeps the
 ;; comment leader when formatting; Emacs calls this the fill prefix). Longest
@@ -504,7 +506,7 @@
 ;; can capture its operands instead of smuggling them through globals:
 ;;   (read-string "Tags: " (lambda (input) (apply-tags H input)))
 (define (read-string prompt callback . rest)
-  (read-string-impl prompt (callback->name callback) (if (null? rest) "" (car rest))))
+  (read-string-impl prompt (callback->name-once callback) (if (null? rest) "" (car rest))))
 ;; Masked read for a secret (Emacs `read-passwd`): echoed as •, never added
 ;; to minibuffer history, passed to `callback` untrimmed. The optional
 ;; `on-cancel` runs (with "") if the read is aborted or displaced by another,
@@ -518,7 +520,7 @@
                 (list callback (if (null? rest) #f (car rest))))))
     (read-passwd-impl prompt (car names) (cadr names))))
 (define (completing-read prompt candidates callback . rest)
-  (completing-read-impl prompt candidates (callback->name callback)
+  (completing-read-impl prompt candidates (callback->name-once callback)
                         (if (null? rest) "" (car rest))))
 
 ;; (set-line-image line path [max-width]) — display an image on rows below
@@ -714,6 +716,14 @@
        (eval-string (string-append "(define (" name " x) (run-thunk-1 \"" id "\" x))"))
        name))))
 
+;; Like `callback->name`, but frees the closure from `*thunk-table*` the first
+;; time it fires — used by one-shot prompts (`read-string`, `completing-read`)
+;; so interactive closures don't leak captured environments across a session.
+(define (callback->name-once proc)
+  (if (procedure? proc)
+      (car (callback-group->names (list proc)))
+      (callback->name proc)))
+
 ;; One-shot callbacks for a read with alternative outcomes (submit vs cancel):
 ;; → one name per entry of `cbs` ("" for #f). Procedures are stashed like
 ;; `callback->name`, but the first of the group to fire frees EVERY closure in
@@ -750,9 +760,15 @@
 ;;     (lambda () (call-process-full "psql" args "")))
 (define (with-process-env env thunk)
   (process-env-push! env)
-  (let ((result (thunk)))
+  (let* ((failed #f)
+         (caught #f)
+         (result (with-handler (lambda (err)
+                                 (set! failed #t)
+                                 (set! caught err)
+                                 #f)
+                               (thunk))))
     (process-env-pop!)
-    result))
+    (if failed (error caught) result)))
 
 ;; --- debounce ----------------------------------------------------------------
 ;; (make-debounce name delay-ms thunk) → a schedule procedure. Each call bumps a
@@ -787,7 +803,7 @@
 ;; (Entries for killed buffers linger until overwritten — same as before; a
 ;; buffer-local migration needs non-string value support in the primitive.)
 (define (buffer-state-get alist default)
-  (let ((e (alist-ref alist (current-buffer)))) (if e e default)))
+  (let ((e (assoc (current-buffer) alist))) (if e (cdr e) default)))
 (define (buffer-state-set alist v) (alist-set alist (current-buffer) v))
 
 ;; --- list-buffer keymap boilerplate --------------------------------------------
@@ -1023,6 +1039,7 @@
                                    (html--codepoint->string (string->number (substring r 2 (string-length r)) 16) nbsp))
                                   ((starts-with? r "#")
                                    (html--codepoint->string (string->number (substring r 1 (string-length r))) nbsp))
+                                  ((equal? r "nbsp") nbsp)
                                   (else (or (hash-try-get *html-entity-table* r)
                                             (string-append "&" r ";"))))))
                           acc)))))))

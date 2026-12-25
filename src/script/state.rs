@@ -6,47 +6,57 @@ use ropey::Rope;
 
 use super::EditorCommand;
 
+/// Lock `m`, recovering the inner value if a caught panic poisoned it so
+/// `catch_unwind` crash isolation on the engine thread cannot cascade into a
+/// permanent panic on the UI or engine thread.
+pub(crate) fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+struct QueueInner {
+    cmds: Vec<EditorCommand>,
+    minor: MinorOverlay,
+}
+
 /// The engine thread's outbox: the [`EditorCommand`]s Scheme queued during the
 /// current job, handed to the editor (in order) when the job finishes.
 #[derive(Clone, Default)]
-pub(crate) struct Queue {
-    cmds: Arc<Mutex<Vec<EditorCommand>>>,
-    minor: Arc<Mutex<MinorOverlay>>,
-}
+pub(crate) struct Queue(Arc<Mutex<QueueInner>>);
 
 impl Queue {
     /// Queue one command.
     pub(crate) fn push(&self, cmd: EditorCommand) {
-        self.minor.lock().unwrap().note(&cmd);
-        self.cmds.lock().unwrap().push(cmd);
+        let mut inner = lock_recover(&self.0);
+        inner.minor.note(&cmd);
+        inner.cmds.push(cmd);
     }
 
     /// Queue several commands under one lock (a batch primitive's output).
     pub(crate) fn extend(&self, cmds: impl IntoIterator<Item = EditorCommand>) {
-        let mut minor = self.minor.lock().unwrap();
-        let mut queued = self.cmds.lock().unwrap();
+        let mut inner = lock_recover(&self.0);
         for cmd in cmds {
-            minor.note(&cmd);
-            queued.push(cmd);
+            inner.minor.note(&cmd);
+            inner.cmds.push(cmd);
         }
     }
 
     /// Take everything queued so far, oldest first.
     pub(crate) fn drain(&self) -> Vec<EditorCommand> {
-        std::mem::take(&mut *self.cmds.lock().unwrap())
+        std::mem::take(&mut lock_recover(&self.0).cmds)
     }
 
     /// The snapshot's space-joined minor modes with the toggles queued since
     /// it was published applied on top (see [`MinorOverlay`]).
     pub(crate) fn minor_modes(&self, snapshot: &str) -> String {
-        self.minor.lock().unwrap().apply(snapshot)
+        lock_recover(&self.0).minor.apply(snapshot)
     }
 
     /// Forget the recorded toggles — at the start of each engine job, so a
     /// job never sees another's (the editor has applied or will apply them,
     /// and the snapshot it publishes then carries them).
     pub(crate) fn reset_minor_overlay(&self) {
-        *self.minor.lock().unwrap() = MinorOverlay::default();
+        lock_recover(&self.0).minor = MinorOverlay::default();
     }
 }
 

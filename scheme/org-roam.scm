@@ -57,14 +57,17 @@
 ;; Command used to open external (http / file) links. macOS "open"; set to
 ;; "xdg-open" on Linux from init.scm via (set! *org-open-command* "xdg-open").
 (define *org-open-command* "open")
+(define (org-set-open-command! cmd) (set! *org-open-command* cmd))
 
 ;; Inline display width (px) of the graph image, and the graphviz render DPI.
 ;; Raise the width to see a large graph bigger (it's capped to its natural size,
 ;; so the DPI controls how much detail there is to show). Set from init.scm:
-;;   (set! *org-roam-graph-width* 1600)
-;;   (set! *org-roam-graph-dpi* 200)
+;;   (org-roam-set-graph-width! 1600)
+;;   (org-roam-set-graph-dpi! 200)
 (define *org-roam-graph-width* 1200)
 (define *org-roam-graph-dpi* 150)
+(define (org-roam-set-graph-width! px) (set! *org-roam-graph-width* px))
+(define (org-roam-set-graph-dpi! dpi) (set! *org-roam-graph-dpi* dpi))
 
 (define (org-roam-directory)
   (expand-file-name

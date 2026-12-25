@@ -12,7 +12,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(make-marker pos)` → a marker id (allocated synchronously).
         let m = markers.clone();
         reg.register_fn("make-marker", move |Pos(pos): Pos| -> usize {
-            m.lock().unwrap().alloc(pos) as usize
+            lock_recover(&m).alloc(pos) as usize
         });
     }
     {
@@ -24,7 +24,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         let m = markers.clone();
         let shared = snapshot.clone();
         reg.register_fn("make-buffer-marker", move |Pos(pos): Pos| -> usize {
-            let mut store = m.lock().unwrap();
+            let mut store = lock_recover(&m);
             let id = store.alloc(pos);
             store.owners.insert(id, shared.load().name.clone());
             id as usize
@@ -34,26 +34,26 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(marker-position id)` → its current byte position, or -1.
         let m = markers.clone();
         reg.register_fn("marker-position", move |NonNeg64(id): NonNeg64| -> isize {
-            m.lock().unwrap().position(id).map_or(-1, |p| p as isize)
+            lock_recover(&m).position(id).map_or(-1, |p| p as isize)
         });
     }
     {
         let m = markers.clone();
         reg.register_fn("set-marker", move |NonNeg64(id): NonNeg64, Pos(pos): Pos| {
-            let mut store = m.lock().unwrap();
-            // A parked marker stays parked (its buffer isn't the active one).
-            match store.parked.get_mut(&id) {
-                Some(p) => *p = pos,
-                None => {
-                    store.positions.insert(id, pos);
-                }
+            let mut store = lock_recover(&m);
+            // Update only an existing marker (parked stays parked); never
+            // fabricate an unallocated id that would collide with `alloc`.
+            if let Some(p) = store.parked.get_mut(&id) {
+                *p = pos;
+            } else if let Some(p) = store.positions.get_mut(&id) {
+                *p = pos;
             }
         });
     }
     {
         let m = markers.clone();
         reg.register_fn("delete-marker", move |NonNeg64(id): NonNeg64| {
-            m.lock().unwrap().remove(id);
+            lock_recover(&m).remove(id);
         });
     }
 }

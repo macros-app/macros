@@ -2987,4 +2987,143 @@ mod audit_fixes {
         assert!(val("(socket-close conn)").contains("#t"));
         assert!(val("(tcp-listener-close srv)").contains("#t"));
     }
+
+    #[test]
+    fn sqlite_binds_numbers_and_rejects_bad_params() {
+        let (engine, _rx) = ScriptEngine::new();
+        let val = |src: &str| engine.eval(src).unwrap().value.unwrap();
+        engine
+            .eval(r#"(define db (sqlite-open ":memory:"))"#)
+            .unwrap();
+        assert_eq!(
+            val(r#"(sqlite-exec db "CREATE TABLE t (n INTEGER, ok INTEGER);" (list))"#),
+            "#true"
+        );
+        // Numbers and booleans bind cleanly instead of being silently dropped into NULL.
+        assert_eq!(
+            val(r#"(sqlite-exec db "INSERT INTO t VALUES (?, ?)" (list 42 #t))"#),
+            "#true"
+        );
+        assert_eq!(
+            val(r#"(sqlite-query db "SELECT n, ok FROM t" (list))"#),
+            "(\"42\\u{1f}1\")"
+        );
+        // An unsupported bind parameter fails cleanly instead of inserting NULL.
+        assert_eq!(
+            val(r#"(sqlite-exec db "INSERT INTO t VALUES (?, ?)" (list (hash) 1))"#),
+            "#false"
+        );
+        assert!(
+            val("(sqlite-last-error)").contains("unsupported SQL bind parameter"),
+            "expected sqlite-last-error to report bad param"
+        );
+        assert_eq!(
+            val(r#"(sqlite-query db "SELECT COUNT(*) FROM t" (list))"#),
+            "(\"1\")"
+        );
+        assert_eq!(val("(sqlite-close db)"), "#true");
+    }
+
+    #[test]
+    fn set_marker_ignores_unallocated_ids_and_adjust_guards_inverted_ranges() {
+        let (engine, _rx) = ScriptEngine::new();
+        let val = |src: &str| engine.eval(src).unwrap().value.unwrap();
+        engine.eval("(set-marker 1 99)").unwrap();
+        assert_eq!(val("(marker-position 1)"), "-1");
+        let id = val("(make-marker 10)");
+        assert_eq!(id, "1");
+        assert_eq!(val("(marker-position 1)"), "10");
+        engine.eval("(set-marker 1 25)").unwrap();
+        assert_eq!(val("(marker-position 1)"), "25");
+        // Inverted range must be a safe no-op rather than panic/wrap.
+        engine.adjust_markers(20, 10, 5);
+        assert_eq!(val("(marker-position 1)"), "25");
+    }
+
+    #[test]
+    fn non_finite_ratios_are_rejected_and_bools_render_as_excel_text() {
+        let (engine, _rx) = ScriptEngine::new();
+        let cmds = engine
+            .eval("(split-window-right-ratio (/ 0.0 0.0))")
+            .unwrap()
+            .commands;
+        assert!(matches!(
+            cmds.as_slice(),
+            [EditorCommand::SplitWindowRightRatio(r)] if r.is_finite()
+        ));
+        let cmds = engine
+            .eval(r#"(set-window-layout (list 'split #t (/ 0.0 0.0) (list 'leaf "a" "" 0 #t) (list 'leaf "b" "" 0 #f)))"#)
+            .unwrap()
+            .commands;
+        assert!(cmds.is_empty(), "NaN split ratio must be rejected");
+        assert_eq!(
+            crate::script::convert::steel_value_text(&steel::rvals::SteelVal::BoolV(true)),
+            "TRUE"
+        );
+        assert_eq!(
+            crate::script::convert::steel_value_text(&steel::rvals::SteelVal::BoolV(false)),
+            "FALSE"
+        );
+    }
+
+    #[test]
+    fn scheme_correctness_hooks_core_helpers_and_setters() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::script_with_deps("hooks") {
+            engine.eval(src).unwrap();
+        }
+        // `add-hook` and `remove-hook` accept symbol hook names.
+        let added = engine.eval("(add-hook 'my-test-hook 'my-fn)").unwrap();
+        assert!(matches!(
+            added.commands.as_slice(),
+            [EditorCommand::AddHook(hook, function)]
+                if hook == "my-test-hook" && function == "my-fn"
+        ));
+        let removed = engine.eval("(remove-hook 'my-test-hook 'my-fn)").unwrap();
+        assert!(matches!(
+            removed.commands.as_slice(),
+            [EditorCommand::RemoveHook(hook, function)]
+                if hook == "my-test-hook" && function == "my-fn"
+        ));
+        // `buffer-state-get` preserves stored `#f`.
+        let v = engine
+            .eval(r#"(let ((st (buffer-state-set '() #f))) (buffer-state-get st #t))"#)
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(v, "#false");
+        // `html-decode-entities` honors nbsp override for `&nbsp;`.
+        let nbsp = engine
+            .eval(r#"(html-decode-entities "a&nbsp;b&#160;c" "_")"#)
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(nbsp, "\"a_b_c\"");
+        // `string-trim` strips CRLF `\r` too.
+        let trimmed = engine
+            .eval(r#"(string-trim "  \t\r")"#)
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(trimmed, "\"\"");
+        // `with-process-env` pops its env frame even when thunk raises an error.
+        let popped = engine
+            .eval(
+                r#"(begin
+                     (with-handler (lambda (_) #f)
+                       (with-process-env (list "TEST_LEAK=secret") (lambda () (error "boom"))))
+                     (getenv "TEST_LEAK"))"#,
+            )
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(popped, "\"\"");
+        // `set-fill-column!` mutates `*fill-column*` inside core.scm.
+        let fc = engine
+            .eval("(begin (set-fill-column! 100) *fill-column*)")
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(fc, "100");
+    }
 }

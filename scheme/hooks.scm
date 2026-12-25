@@ -22,18 +22,22 @@
 ;; that capture into a forward reference. core.scm sorts first, so its bindings
 ;; are in scope here.
 
+(define (hook--name h)
+  (if (symbol? h) (symbol->string h) h))
+
 (define (add-hook hook proc)
-  (raw-add-hook hook (hook->name proc)))
+  (raw-add-hook (hook--name hook) (hook->name proc)))
 
 ;; A 'symbol or string removes the matching registration; an anonymous procedure
 ;; can't be matched (each `add-hook` of a lambda gets a fresh stub name — the
 ;; same limitation Emacs has), so name it or use a 'symbol if you need removal.
 (define (remove-hook hook proc)
-  (cond
-    ((string? proc) (raw-remove-hook hook proc))
-    ((symbol? proc) (raw-remove-hook hook (symbol->string proc)))
-    (else
-     (message "remove-hook: can't remove an anonymous procedure; add it by name or 'symbol"))))
+  (let ((h (hook--name hook)))
+    (cond
+      ((string? proc) (raw-remove-hook h proc))
+      ((symbol? proc) (raw-remove-hook h (symbol->string proc)))
+      (else
+       (message "remove-hook: can't remove an anonymous procedure; add it by name or 'symbol")))))
 
 ;; (run-hooks h1 h2 …) — run each hook in order, like Emacs `run-hooks`.
 ;; Each argument is a hook name (a 'symbol or "string"); every function

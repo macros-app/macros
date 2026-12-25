@@ -458,6 +458,7 @@
         "diagnostics-mode" "help-mode" "diff-mode" "welcome-mode" "multiplexer-mode"
         "org-roam-backlinks-mode" "org-roam-unlinked-mode"
         "org-roam-graph-mode" "org-agenda-mode" "org-columns-mode"))
+(define (evil-set-collection-modes! modes) (set! *evil-collection-modes* modes))
 
 ;; Vim motion shared by every special buffer. Only `j`/`k` by default: single
 ;; `g` is `refresh` in several of these modes, so a `g g` top-motion would

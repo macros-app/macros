@@ -218,7 +218,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         queue,
         "split-window-right-ratio",
         |ratio: steel::rvals::SteelVal| {
-            EditorCommand::SplitWindowRightRatio(steel_f64(&ratio).unwrap_or(0.5))
+            let r = steel_f64(&ratio).filter(|v| v.is_finite()).unwrap_or(0.5);
+            EditorCommand::SplitWindowRightRatio(r)
         },
     );
     {

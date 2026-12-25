@@ -252,18 +252,26 @@
 ;; `post-command-hook`, which fires (once per cursor-line change) only while the
 ;; hook is registered — so there's zero cost unless this mode is on.
 (define *magit-blame-line-on* #f)
-(define *magit-blame-line-last* -1)
+(define *magit-blame-line-last* #f)          ; (buffer-name . 1-based-line)
 (define (magit-blame-line-refresh)
-  ;; Skip special buffers (`*magit*`, `*Help*`, …): they visit no file, so
-  ;; blaming them just spawns a failing git on every cursor move.
-  (when (and *magit-blame-line-on* (not (starts-with? (current-buffer) "*")))
-    (let ((ln (+ (buffer-line) 1)))          ; buffer-line is 0-based; cache is 1-based
-      (when (not (equal? ln *magit-blame-line-last*))
-        (set! *magit-blame-line-last* ln)
+  ;; Skip fileless/special buffers (`*magit*`, `*Help*`, scratch): they visit no
+  ;; file, so blaming them just spawns a failing git on every cursor move.
+  (when (and *magit-blame-line-on* (not (equal? (buffer-file-name) "")))
+    (let* ((ln (+ (buffer-line) 1))          ; buffer-line is 0-based; cache is 1-based
+           (key (cons (current-buffer) ln)))
+      (when (not (equal? key *magit-blame-line-last*))
+        (set! *magit-blame-line-last* key)
         (clear-line-suffixes)
         (let ((rec (magit-blame-rec-at ln)))
           (when rec
             (set-line-suffix (- ln 1) (magit-blame-rec-suffix rec) "magit-blame-line")))))))
+
+(define (magit-blame--invalidate-on-save)
+  (when (equal? (magit-blame-file) *magit-blame-buf*)
+    (set! *magit-blame-buf* "")
+    (set! *magit-blame-cache* (hash))
+    (set! *magit-blame-line-last* #f)))
+(add-hook "after-save-hook" "magit-blame--invalidate-on-save")
 
 ;; --- shared teardown + toggles ----------------------------------------------
 (define (magit-blame-off)
@@ -271,7 +279,7 @@
   (set! *magit-blame-on* #f)
   (when *magit-blame-line-on*
     (set! *magit-blame-line-on* #f)
-    (set! *magit-blame-line-last* -1)
+    (set! *magit-blame-line-last* #f)
     (remove-hook "post-command-hook" "magit-blame-line-refresh")))
 (define-command (magit-blame-toggle)
   (if *magit-blame-on*

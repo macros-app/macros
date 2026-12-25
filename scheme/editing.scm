@@ -82,8 +82,9 @@
           (replace-region s e (folder (buffer-substring s e)))))
       (let* ((p (point)) (e (word-forward p)))
         (when (> e p)
-          (replace-region p e (folder (buffer-substring p e)))
-          (goto-char e)))))
+          (let ((folded (folder (buffer-substring p e))))
+            (replace-region p e folded)
+            (goto-char (+ p (utf8-length folded))))))))
 (define (upcase-word)     (fold-word string-upcase))
 (define (downcase-word)   (fold-word string-downcase))
 (define (capitalize-word) (fold-word capitalize-token))
@@ -181,7 +182,7 @@
 (define (set-fill-column-finish s)
   (let ((n (string->number (trim-end s))))
     (when (and n (> n 0))
-      (set! *fill-column* n)
+      (set-fill-column! n)
       (message (string-append "Fill column set to " (number->string n))))))
 
 ;; M-; — toggle a line comment on the current line (at its indentation). A

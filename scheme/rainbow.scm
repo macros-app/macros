@@ -68,29 +68,38 @@
       (clear-overlay-faces-matching (string-append "rainbow-" (number->string i)))
       (loop (+ i 1)))))
 
+;; Target snapshot captured when `rainbow-refresh` fires an async query, so
+;; switching buffers or editing while the query is in flight cannot paint
+;; stale byte offsets onto the wrong buffer.
+(define *rainbow-pending-target* #f)
+
 ;; Callback for `tree-sitter-query`: `records` is newline-separated bracket
 ;; captures. Sweep left to right, tracking depth, and overlay each bracket with
 ;; its depth's face (an opener and its matching closer get the same color).
 (define (rainbow--apply records)
-  (rainbow--clear)
-  (let ((brackets (rainbow--sort
-                   (filter (lambda (x) x)
-                           (map rainbow--parse (non-empty-lines records))))))
-    ;; Accumulate the spans and paint them with ONE overlay-set-faces call — a
-    ;; bracket-heavy buffer has thousands, and per-span calls dominated.
-    (let loop ((bs brackets) (depth 0) (spans '()))
-      (if (null? bs)
-          (overlay-set-faces (reverse spans))
-          (let* ((b (car bs)) (start (nth b 0)) (end (nth b 1)) (kind (nth b 2)))
-            (cond
-              ((rainbow--open? kind)
-               (loop (cdr bs) (+ depth 1)
-                     (cons (list start end (rainbow--face depth)) spans)))
-              ((rainbow--close? kind)
-               (let ((d (max 0 (- depth 1))))
-                 (loop (cdr bs) d
-                       (cons (list start end (rainbow--face d)) spans))))
-              (else (loop (cdr bs) depth spans))))))))
+  (when (and *rainbow-enabled*
+             (or (not *rainbow-pending-target*)
+                 (and (equal? (car *rainbow-pending-target*) (current-buffer))
+                      (= (cdr *rainbow-pending-target*) (buffer-size)))))
+    (rainbow--clear)
+    (let ((brackets (rainbow--sort
+                     (filter (lambda (x) x)
+                             (map rainbow--parse (non-empty-lines records))))))
+      ;; Accumulate the spans and paint them with ONE overlay-set-faces call — a
+      ;; bracket-heavy buffer has thousands, and per-span calls dominated.
+      (let loop ((bs brackets) (depth 0) (spans '()))
+        (if (null? bs)
+            (overlay-set-faces (reverse spans))
+            (let* ((b (car bs)) (start (nth b 0)) (end (nth b 1)) (kind (nth b 2)))
+              (cond
+                ((rainbow--open? kind)
+                 (loop (cdr bs) (+ depth 1)
+                       (cons (list start end (rainbow--face depth)) spans)))
+                ((rainbow--close? kind)
+                 (let ((d (max 0 (- depth 1))))
+                   (loop (cdr bs) d
+                         (cons (list start end (rainbow--face d)) spans))))
+                (else (loop (cdr bs) depth spans)))))))))
 
 ;; Buffers where rainbow-delimiters is unwanted, matched by extension. Two
 ;; reasons land here:
@@ -114,6 +123,7 @@
 ;; the result arrives.
 (define (rainbow-refresh)
   (when (and *rainbow-enabled* (not (rainbow--skip?)))
+    (set! *rainbow-pending-target* (cons (current-buffer) (buffer-size)))
     (tree-sitter-query *rainbow-query* 'rainbow--apply)))
 (register-command 'rainbow-refresh)
 
