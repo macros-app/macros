@@ -636,3 +636,41 @@ fn live_unix_pty_streams_output_osc7_and_exit_status() {
         Some("/tmp")
     );
 }
+
+#[test]
+fn kitty_graphics_anonymous_transmit_suppresses_reply() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r_cb = Arc::clone(&responses);
+    let mut term = Terminal::with_configuration(
+        TerminalConfiguration::default(),
+        TerminalCallbacks {
+            on_response_bytes: Some(Box::new(move |b| {
+                r_cb.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&b).into_owned());
+            })),
+            ..TerminalCallbacks::default()
+        },
+    );
+
+    let b64 = base64::encode(&[255u8, 0, 0, 0, 255, 0]);
+    // Anonymous transmit (no `i=`) must store/place the image without writing a reply to stdin.
+    term.feed_str(&format!("\x1b_Ga=T,f=24,s=2,v=1;{b64}\x1b\\"));
+    assert_eq!(term.graphics.placements.len(), 1);
+    assert!(
+        responses.lock().unwrap().is_empty(),
+        "anonymous transmit must not emit unsolicited OK reply: {:?}",
+        responses.lock().unwrap()
+    );
+
+    // Explicit `i=7` with default `q=0` emits `\x1b_Gi=7;OK\x1b\\`.
+    term.feed_str(&format!("\x1b_Ga=T,f=24,s=2,v=1,i=7;{b64}\x1b\\"));
+    assert_eq!(
+        responses.lock().unwrap().as_slice(),
+        &["\x1b_Gi=7;OK\x1b\\".to_string()]
+    );
+
+    // Explicit `i=8` with `q=1` suppresses OK reply.
+    term.feed_str(&format!("\x1b_Ga=T,f=24,s=2,v=1,i=8,q=1;{b64}\x1b\\"));
+    assert_eq!(responses.lock().unwrap().len(), 1);
+}

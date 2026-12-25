@@ -326,7 +326,10 @@ impl KittyGraphicsStore {
                         evicted_base,
                     });
                 }
-                (cmd.quiet == 0).then(|| format!("\x1b_Gi={assigned_id};OK\x1b\\"))
+                // Per the Kitty Graphics Protocol spec, terminals must not send
+                // a response when the client did not supply an explicit image id.
+                (cmd.image_id != 0 && cmd.quiet == 0)
+                    .then(|| format!("\x1b_Gi={assigned_id};OK\x1b\\"))
             }
             'p' => {
                 if !self.images.contains_key(&cmd.image_id) {

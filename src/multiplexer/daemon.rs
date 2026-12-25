@@ -1067,10 +1067,10 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }];
                 }
                 let doc = core.docs.get_mut(&buf_id).unwrap();
-                if doc.kind != BufferKind::Hex {
+                if doc.kind != BufferKind::Text {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::InvalidRequest,
-                        message: "buffer is not a hex buffer".into(),
+                        message: "buffer is not a text buffer".into(),
                         client_op_id: Some(client_op_id),
                     }];
                 }
@@ -1224,36 +1224,44 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         client_op_id: None,
                     }];
                 }
-                let mut core = self.core.lock().unwrap();
-                let policy = core.resize_policy;
-                let Some(doc) = core.docs.get_mut(&buf_id) else {
-                    return vec![];
-                };
-                if let Some(term) = doc.terminal.as_mut() {
-                    let c = cols.clamp(2, 500);
-                    let r = rows.clamp(1, 200);
-                    term.client_sizes.insert(client_id, (c, r));
-                    let (target_c, target_r) = match policy {
-                        TerminalResizePolicy::Active => (c as usize, r as usize),
-                        TerminalResizePolicy::Smallest => {
-                            let min_c = term
-                                .client_sizes
-                                .values()
-                                .map(|&(cc, _)| cc)
-                                .min()
-                                .unwrap_or(c);
-                            let min_r = term
-                                .client_sizes
-                                .values()
-                                .map(|&(_, rr)| rr)
-                                .min()
-                                .unwrap_or(r);
-                            (min_c as usize, min_r as usize)
-                        }
-                        TerminalResizePolicy::Host => return vec![],
+                let resize_op = {
+                    let mut core = self.core.lock().unwrap();
+                    let policy = core.resize_policy;
+                    let Some(doc) = core.docs.get_mut(&buf_id) else {
+                        return vec![];
                     };
-                    term.session
-                        .resize(target_c, target_r, target_c * 8, target_r * 16);
+                    if let Some(term) = doc.terminal.as_mut() {
+                        let c = cols.clamp(2, 500);
+                        let r = rows.clamp(1, 200);
+                        term.client_sizes.insert(client_id, (c, r));
+                        let (target_c, target_r) = match policy {
+                            TerminalResizePolicy::Active => (c as usize, r as usize),
+                            TerminalResizePolicy::Smallest => {
+                                let min_c = term
+                                    .client_sizes
+                                    .values()
+                                    .map(|&(cc, _)| cc)
+                                    .min()
+                                    .unwrap_or(c);
+                                let min_r = term
+                                    .client_sizes
+                                    .values()
+                                    .map(|&(_, rr)| rr)
+                                    .min()
+                                    .unwrap_or(r);
+                                (min_c as usize, min_r as usize)
+                            }
+                            TerminalResizePolicy::Host => return vec![],
+                        };
+                        Some((term.session.clone(), target_c, target_r))
+                    } else {
+                        None
+                    }
+                };
+                // Resize outside `self.core` lock: `TerminalSession::resize` broadcasts
+                // `DidUpdate` synchronously to our observer, which locks `self.core`.
+                if let Some((session, target_c, target_r)) = resize_op {
+                    session.resize(target_c, target_r, target_c * 8, target_r * 16);
                 }
                 vec![]
             }
@@ -1722,28 +1730,35 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
     }
 
     fn on_client_disconnected(&self, client_id: ClientId) {
-        let mut core = self.core.lock().unwrap();
-        let policy = core.resize_policy;
-        for doc in core.docs.values_mut() {
-            if let Some(term) = doc.terminal.as_mut()
-                && term.client_sizes.remove(&client_id).is_some()
-                && policy == TerminalResizePolicy::Smallest
-                && !term.client_sizes.is_empty()
-            {
-                let min_c = term
-                    .client_sizes
-                    .values()
-                    .map(|&(c, _)| c as usize)
-                    .min()
-                    .unwrap_or(80);
-                let min_r = term
-                    .client_sizes
-                    .values()
-                    .map(|&(_, r)| r as usize)
-                    .min()
-                    .unwrap_or(24);
-                term.session.resize(min_c, min_r, min_c * 8, min_r * 16);
+        let pending_resizes: Vec<(Arc<rustty::TerminalSession>, usize, usize)> = {
+            let mut core = self.core.lock().unwrap();
+            let policy = core.resize_policy;
+            let mut resizes = Vec::new();
+            for doc in core.docs.values_mut() {
+                if let Some(term) = doc.terminal.as_mut()
+                    && term.client_sizes.remove(&client_id).is_some()
+                    && policy == TerminalResizePolicy::Smallest
+                    && !term.client_sizes.is_empty()
+                {
+                    let min_c = term
+                        .client_sizes
+                        .values()
+                        .map(|&(c, _)| c as usize)
+                        .min()
+                        .unwrap_or(80);
+                    let min_r = term
+                        .client_sizes
+                        .values()
+                        .map(|&(_, r)| r as usize)
+                        .min()
+                        .unwrap_or(24);
+                    resizes.push((term.session.clone(), min_c, min_r));
+                }
             }
+            resizes
+        };
+        for (session, min_c, min_r) in pending_resizes {
+            session.resize(min_c, min_r, min_c * 8, min_r * 16);
         }
     }
 
@@ -2144,14 +2159,19 @@ mod tests {
             crate::multiplexer::random_hex(6).unwrap()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
+        let txt_file = tmp.join("notes.txt");
+        std::fs::write(&txt_file, "hello world\n").unwrap();
         let csv_file = tmp.join("budget.csv");
         std::fs::write(&csv_file, "Item,Amount\nCoffee,5\nTea,7\n").unwrap();
         let bin_file = tmp.join("patch.bin");
         std::fs::write(&bin_file, [0x00u8, 0x01, 0x02]).unwrap();
 
         let mut core = SessionCore::new("rich-box".into(), tmp.to_string_lossy().into());
+        core.resize_policy = TerminalResizePolicy::Smallest;
+        let txt_id = core.open_file(&txt_file).unwrap();
         let csv_id = core.open_file(&csv_file).unwrap();
         let hex_id = core.open_file(&bin_file).unwrap();
+        assert_eq!(core.docs[&txt_id].kind, BufferKind::Text);
         assert_eq!(core.docs[&csv_id].kind, BufferKind::Grid);
         assert_eq!(core.docs[&hex_id].kind, BufferKind::Hex);
 
@@ -2162,6 +2182,29 @@ mod tests {
             hub: hub.clone(),
         };
         let owner = PeerPermissions::for_level(AccessLevel::Owner);
+
+        // 0. TextEdit works on Text buffers (regression test for wrong BufferKind::Hex check).
+        let text_msgs = backend.handle_client_msg(
+            1,
+            &owner,
+            ClientMsg::TextEdit {
+                buf_id: txt_id,
+                base_rev: 0,
+                client_op_id: 99,
+                edits: vec![crate::multiplexer::protocol::ByteEdit::new(0, 5, "HELLO")],
+            },
+        );
+        assert!(matches!(
+            text_msgs[0],
+            ServerMsg::TextDelta {
+                ack_client_op: Some(99),
+                ..
+            }
+        ));
+        assert_eq!(
+            core_arc.lock().unwrap().docs[&txt_id].buffer.full_text(),
+            "HELLO world\n"
+        );
 
         // 1. Grid subscribe + formula SetCell + live recalculation.
         let snap_msgs = backend.subscribe(1, csv_id, None, None).unwrap();
@@ -2253,6 +2296,39 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(saw_text, "headless terminal did not stream output");
+
+            // TermResize and Smallest-policy disconnect must NOT deadlock `self.core`.
+            let _ = backend.handle_client_msg(
+                1,
+                &owner,
+                ClientMsg::TermResize {
+                    buf_id: term_id,
+                    cols: 100,
+                    rows: 30,
+                },
+            );
+            let _ = backend.handle_client_msg(
+                2,
+                &owner,
+                ClientMsg::TermResize {
+                    buf_id: term_id,
+                    cols: 70,
+                    rows: 20,
+                },
+            );
+            backend.on_client_disconnected(2);
+            let msgs = backend.subscribe(1, term_id, None, None).unwrap();
+            assert!(matches!(
+                msgs[0],
+                ServerMsg::TermSnapshot {
+                    snapshot: WireTermSnapshot {
+                        cols: 100,
+                        rows: 30,
+                        ..
+                    },
+                    ..
+                }
+            ));
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

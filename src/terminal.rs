@@ -682,8 +682,8 @@ fn parse_file_url(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let path_str = if rest.starts_with('/') {
         rest
-    } else if let Some(after_host) = rest.strip_prefix("localhost/") {
-        return Some(PathBuf::from(format!("/{after_host}")));
+    } else if rest.starts_with("localhost/") {
+        &rest["localhost".len()..]
     } else {
         let idx = rest.find('/')?;
         &rest[idx..]
@@ -1140,5 +1140,29 @@ mod tests {
         };
         let dec = decode_kitty_image(&png_img).expect("png decode");
         assert_eq!((dec.pixel_width, dec.pixel_height), (2, 2));
+    }
+
+    #[test]
+    fn parse_file_url_decodes_localhost_and_checks_existence() {
+        let dir = std::env::temp_dir().join(format!("macros file url test {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hello world.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let encoded_path = file.to_string_lossy().replace(' ', "%20");
+        assert_eq!(
+            parse_file_url(&format!("file://localhost{encoded_path}")),
+            Some(file.clone())
+        );
+        assert_eq!(
+            parse_file_url(&format!("file://{encoded_path}")),
+            Some(file.clone())
+        );
+        assert_eq!(
+            parse_file_url(&format!("file://localhost{encoded_path}.missing")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
