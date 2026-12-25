@@ -675,7 +675,13 @@ impl Settings {
         mcp_server: bool("mcp-server");
         /// Whether the edit server (`macros --client`) is enabled.
         server: bool("server");
-        /// Bevel edge widths (px) per side.
+    }
+}
+
+#[allow(dead_code)]
+impl Settings {
+    option_getters! {
+        /// Legacy Helm bevel edge widths (px) per side; kept for config backwards compatibility.
         helm_bevel_top: f32("helm-bevel-top");
         helm_bevel_right: f32("helm-bevel-right");
         helm_bevel_bottom: f32("helm-bevel-bottom");

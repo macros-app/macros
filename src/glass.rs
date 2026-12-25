@@ -10,8 +10,8 @@
 //! Settings → Appearance or `(set-option "liquid-glass" #f)` in `init.scm`.
 
 use gpui::{
-    Background, BoxShadow, ColorExt, Hsla, Pixels, Window, WindowBackgroundAppearance,
-    WindowOptions, linear_color_stop, linear_gradient, px,
+    Background, BoxShadow, ColorExt, Div, Hsla, IntoElement, ParentElement, Pixels, Styled, Window,
+    WindowBackgroundAppearance, WindowOptions, div, linear_color_stop, linear_gradient, px,
 };
 
 /// Blur radius (logical px) for floating overlays: dropdown menus, completion
@@ -336,6 +336,102 @@ pub fn pill_shadows(dark: bool) -> Vec<BoxShadow> {
                 .inset(),
         ]
     }
+}
+
+/// Wrap `body` in the standard double-beveled card used by buffer panes, Helm,
+/// and transient popups when `buffer-bevel` is enabled.
+///
+/// Shares one exact frame everywhere: outer groove (`bevel_outer`, 11px radius),
+/// inner catchlight ring (`bevel_inner` or translucent white in dark Liquid
+/// Glass, 10px radius), subtle top-lip highlight (`9px` top radius), and subtle
+/// card shadow (`card_shadows` with Liquid Glass, or 4px drop shadow without).
+#[allow(clippy::too_many_arguments)]
+pub fn beveled_card(
+    body: impl IntoElement,
+    card_bg: Hsla,
+    bevel_outer: Hsla,
+    bevel_inner: Hsla,
+    dark: bool,
+    selected: bool,
+    glass: bool,
+) -> Div {
+    let shadow_alpha = if dark { 0.35 } else { 0.07 };
+    // Subtle white top highlight along the upper lip of the beveled card —
+    // slightly brighter on the focused pane. GPUI's `overflow_hidden()` clips
+    // to a rectangle rather than the parent's rounded corners, so match
+    // `inner`'s inner radius (`10 - 1 = 9px`) and keep the element tall enough
+    // (`>= 2*r`, capped to the card height) that GPUI doesn't clamp the corner
+    // radius down.
+    let top_highlight = if dark {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(18.))
+            .max_h_full()
+            .rounded_t(px(9.))
+            .border_t_1()
+            .border_color(gpui::white().opacity(if selected { 0.14 } else { 0.06 }))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(
+                    gpui::white().opacity(if selected { 0.055 } else { 0.025 }),
+                    0.,
+                ),
+                linear_color_stop(gpui::transparent_black(), 6. / 18.),
+            ))
+    } else {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(18.))
+            .max_h_full()
+            .rounded_t(px(9.))
+            .border_t_1()
+            .border_color(gpui::white().opacity(if selected { 0.95 } else { 0.6 }))
+    };
+    let mut inner = div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .relative()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if glass && dark {
+            gpui::white().opacity(if selected { 0.16 } else { 0.09 })
+        } else {
+            bevel_inner
+        })
+        .bg(card_bg)
+        .overflow_hidden()
+        .child(top_highlight)
+        .child(body);
+    if glass {
+        inner = inner.rounded_smoothing_ios();
+    }
+    let mut outer = div()
+        .flex()
+        .flex_col()
+        .rounded(px(11.))
+        .border_1()
+        .border_color(bevel_outer)
+        .child(inner);
+    if glass {
+        outer = outer.rounded_smoothing_ios().shadow(card_shadows(dark));
+    } else {
+        outer = outer.shadow(vec![BoxShadow {
+            color: gpui::black().opacity(shadow_alpha).into(),
+            blur_radius: px(4.),
+            spread_radius: px(0.),
+            offset: gpui::point(px(0.), px(1.)),
+            inset: false,
+        }]);
+    }
+    outer
 }
 
 #[cfg(test)]

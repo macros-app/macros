@@ -1064,11 +1064,6 @@ impl Editor {
         let bevel_outer = theme.buffer_bevel_outer();
         let bevel_inner = theme.buffer_bevel_inner();
         let divider_color = theme.color("window-divider", bevel_outer);
-        let buffer_shadow_alpha = if title_bar_bg.lightness < 0.5 {
-            0.35
-        } else {
-            0.07
-        };
         let settings = cx.global::<crate::settings::Settings>();
         let show_header = settings.buffer_header();
         let buffer_bevel = settings.buffer_bevel();
@@ -1144,86 +1139,17 @@ impl Editor {
                         .child(body)
                         .into_any_element();
                 }
-                // Subtle white top highlight along the upper lip of the beveled
-                // buffer card — slightly brighter on the focused pane. GPUI's
-                // `overflow_hidden()` clips to a rectangle rather than the
-                // parent's rounded corners, so match `inner`'s inner radius
-                // (`10 - 1 = 9px`) and keep the element tall enough (`>= 2*r`,
-                // capped to the card height) that GPUI doesn't clamp the corner
-                // radius down.
-                let top_highlight = if dark {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(18.))
-                        .max_h_full()
-                        .rounded_t(px(9.))
-                        .border_t_1()
-                        .border_color(gpui::white().opacity(if selected { 0.14 } else { 0.06 }))
-                        .bg(gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(
-                                gpui::white().opacity(if selected { 0.055 } else { 0.025 }),
-                                0.,
-                            ),
-                            gpui::linear_color_stop(gpui::transparent_black(), 6. / 18.),
-                        ))
-                } else {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(18.))
-                        .max_h_full()
-                        .rounded_t(px(9.))
-                        .border_t_1()
-                        .border_color(gpui::white().opacity(if selected { 0.95 } else { 0.6 }))
-                };
-                let mut inner = div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .relative()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if glass && dark {
-                        gpui::white().opacity(if selected { 0.16 } else { 0.09 })
-                    } else {
-                        bevel_inner
-                    })
-                    .bg(card_bg)
-                    .overflow_hidden()
-                    .child(top_highlight)
-                    .child(body);
-                if glass {
-                    inner = inner.rounded_smoothing_ios();
-                }
-                let mut outer = div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(11.))
-                    .border_1()
-                    .border_color(bevel_outer)
-                    .child(inner);
-                if glass {
-                    outer = outer
-                        .rounded_smoothing_ios()
-                        .shadow(crate::glass::card_shadows(dark));
-                } else {
-                    outer = outer.shadow(vec![gpui::BoxShadow {
-                        color: gpui::black().opacity(buffer_shadow_alpha).into(),
-                        blur_radius: px(4.),
-                        spread_radius: px(0.),
-                        offset: gpui::point(px(0.), px(1.)),
-                        inset: false,
-                    }]);
-                }
-                outer.into_any_element()
+                crate::glass::beveled_card(
+                    body,
+                    card_bg,
+                    bevel_outer,
+                    bevel_inner,
+                    dark,
+                    selected,
+                    glass,
+                )
+                .size_full()
+                .into_any_element()
             }
             WindowLayout::Split {
                 axis, ratio, a, b, ..

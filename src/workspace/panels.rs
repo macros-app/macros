@@ -68,40 +68,42 @@ impl Workspace {
         let settings = cx.global::<crate::settings::Settings>();
         let glass = settings.liquid_glass();
         let buffer_bevel = settings.buffer_bevel();
-        let divider_color = theme.color("window-divider", theme.buffer_bevel_outer());
-        let dark = crate::glass::is_dark(panel_bg);
-        let mut box_el = div()
+        let bevel_outer = theme.buffer_bevel_outer();
+        let bevel_inner = theme.buffer_bevel_inner();
+        let divider_color = theme.color("window-divider", bevel_outer);
+        let dark = theme.title_bar_bg().lightness < 0.5;
+        let card_bg = crate::glass::buffer_card_bg(panel_bg, glass);
+        let box_el = div()
             .flex()
             .flex_col()
             .text_color(foreground)
             .text_size(px(13.))
-            .px_2()
-            .py_1()
             .children(header)
             .child(columns_row);
-        if buffer_bevel && glass {
-            box_el = box_el
-                .mx(px(6.))
-                .mb(px(6.))
-                .rounded(px(12.))
-                .rounded_smoothing_ios()
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(panel_bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, dim.opacity(0.35), true))
-                .shadow(crate::glass::floating_shadows(dark))
-                .px_3()
-                .py_2();
-        } else if !buffer_bevel {
-            box_el = box_el
+        if buffer_bevel {
+            crate::glass::beveled_card(
+                box_el.px_3().py_2(),
+                card_bg,
+                bevel_outer,
+                bevel_inner,
+                dark,
+                true,
+                glass,
+            )
+            .mx(px(6.))
+            .mt(px(3.))
+            .mb(px(6.))
+            .into_any_element()
+        } else {
+            box_el
                 .w_full()
+                .px_2()
+                .py_1()
                 .border_t_1()
                 .border_color(divider_color)
-                .bg(crate::glass::buffer_card_bg(panel_bg, glass));
-        } else {
-            box_el = box_el.w_full().bg(panel_bg);
+                .bg(card_bg)
+                .into_any_element()
         }
-        box_el.into_any_element()
     }
 
     /// How many rows (candidates and source headers) fit in the Helm panel for
@@ -110,14 +112,12 @@ impl Workspace {
         window_height: f32,
         settings: &crate::settings::Settings,
     ) -> usize {
-        let chrome_overhead = if !settings.buffer_bevel() {
+        let chrome_overhead = if settings.buffer_bevel() {
+            // 3px top margin + 6px bottom margin + 4px double bevel borders + 4px bottom inner pad.
+            17.0
+        } else {
             // Flat 1px top hairline divider only.
             1.0
-        } else if settings.liquid_glass() {
-            // 6px bottom margin + 2px top/bottom border + 4px bottom inner pad.
-            12.0
-        } else {
-            settings.helm_bevel_top() + settings.helm_bevel_bottom()
         };
         let panel = window_height * settings.helm_height() - chrome_overhead - HELM_PROMPT_HEIGHT;
         (panel / HELM_ROW_HEIGHT).floor().max(0.) as usize
@@ -125,9 +125,9 @@ impl Workspace {
 
     /// The Helm selection panel: a fixed-height box with a prompt + live filter
     /// pattern on top, candidate rows beneath, and an optional preview pane on
-    /// the right. Rows are clickable and run the default action. Renders flat
-    /// when `buffer-bevel` is off, and as a floating glass or beveled card when
-    /// `buffer-bevel` is on.
+    /// the right. Rows are clickable and run the default action. Renders using
+    /// the same double-beveled card chrome as buffer panes when `buffer-bevel`
+    /// is on, and flush edge-to-edge with a flat 1px hairline when off.
     pub(super) fn render_helm(
         &self,
         helm: crate::editor::HelmView,
@@ -143,26 +143,17 @@ impl Workspace {
         let dim = colors.dim;
         let settings = cx.global::<crate::settings::Settings>();
         let helm_height = settings.helm_height();
-        let helm_bevel_top = settings.helm_bevel_top();
-        let helm_bevel_left = settings.helm_bevel_left();
-        let helm_bevel_right = settings.helm_bevel_right();
-        let helm_bevel_bottom = settings.helm_bevel_bottom();
         let buffer_bevel = settings.buffer_bevel();
         let panel_bg = theme.color("completion-bg", background);
         let selected_bg = theme.color("completion-selected-bg", theme.color("region", background));
         let selected_fg = theme.color("completion-selected-fg", theme.foreground());
-        // Bevel: a light top/left edge and a dark bottom/right edge give the
-        // panel a raised look. Set both faces to the panel bg for a flat one.
-        let bevel_light = theme.color("helm-bevel-light", panel_bg);
-        let bevel_shadow = theme.color("helm-bevel-shadow", panel_bg);
-        let divider_color = theme.color("window-divider", theme.buffer_bevel_outer());
+        let bevel_outer = theme.buffer_bevel_outer();
+        let bevel_inner = theme.buffer_bevel_inner();
+        let divider_color = theme.color("window-divider", bevel_outer);
         let glass = settings.liquid_glass();
-        let dark = crate::glass::is_dark(panel_bg);
-        let inner_bg = if !buffer_bevel || glass {
-            gpui::transparent_black()
-        } else {
-            panel_bg
-        };
+        let dark = theme.title_bar_bg().lightness < 0.5;
+        let card_bg = crate::glass::buffer_card_bg(panel_bg, glass);
+        let inner_bg = gpui::transparent_black();
         // Optional preview pane (right half) for the current selection.
         let preview_pane = helm.preview.map(|text| {
             div()
@@ -279,14 +270,31 @@ impl Workspace {
             };
             content = content.child(line.h(px(HELM_ROW_HEIGHT)).flex_none());
         }
-        // Frame: when `buffer-bevel` is off, render flush edge-to-edge with a
-        // 1px flat top hairline matching flat buffer panes. When `buffer-bevel`
-        // is on, render as a floating frosted-glass card (in Liquid Glass mode)
-        // or the classic 4-sided beveled box. Using an explicit pixel height
-        // avoids `relative(...)` collapsing to a fraction of the wrapper div's
-        // auto height when `overflow_hidden()` clips rows.
+        // Frame: when `buffer-bevel` is on, use the exact same double-beveled
+        // card chrome as buffer panes (matching outer groove, inner catchlight,
+        // top highlight, corner radii, shadow, and 6px gap below the buffer
+        // card). When `buffer-bevel` is off, render flush edge-to-edge with a
+        // 1px flat top hairline. Using an explicit pixel height avoids
+        // `relative(...)` collapsing to a fraction of the wrapper div's auto
+        // height when `overflow_hidden()` clips rows.
         let panel_px = (window_height * helm_height).round();
-        if !buffer_bevel {
+        if buffer_bevel {
+            let card_h = (panel_px - 9.0).max(HELM_PROMPT_HEIGHT + HELM_ROW_HEIGHT);
+            let body = div()
+                .flex_1()
+                .min_h_0()
+                .pb(px(4.))
+                .flex()
+                .flex_row()
+                .child(content)
+                .children(preview_pane);
+            crate::glass::beveled_card(body, card_bg, bevel_outer, bevel_inner, dark, true, glass)
+                .h(px(card_h))
+                .mx(px(6.))
+                .mt(px(3.))
+                .mb(px(6.))
+                .into_any_element()
+        } else {
             let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
             div()
                 .w_full()
@@ -294,55 +302,11 @@ impl Workspace {
                 .overflow_hidden()
                 .border_t_1()
                 .border_color(divider_color)
-                .bg(crate::glass::buffer_card_bg(panel_bg, glass))
+                .bg(card_bg)
                 .flex()
                 .flex_row()
                 .child(content)
                 .children(preview_pane)
-                .into_any_element()
-        } else if glass {
-            let card_h = (panel_px - 6.0).max(HELM_PROMPT_HEIGHT + HELM_ROW_HEIGHT);
-            div()
-                .h(px(card_h))
-                .mx(px(6.))
-                .mb(px(6.))
-                .pb(px(4.))
-                .rounded(px(12.))
-                .rounded_smoothing_ios()
-                .overflow_hidden()
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(panel_bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, bevel_light, true))
-                .shadow(crate::glass::floating_shadows(dark))
-                .flex()
-                .flex_row()
-                .child(content)
-                .children(preview_pane)
-                .into_any_element()
-        } else {
-            let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
-            div()
-                .w_full()
-                .h(px(box_h))
-                .flex()
-                .flex_col()
-                // Fill the whole box so empty space below the rows is panel bg.
-                .bg(panel_bg)
-                .child(div().w_full().h(px(helm_bevel_top)).bg(bevel_light))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_1()
-                        .child(div().w(px(helm_bevel_left)).bg(bevel_light))
-                        .child(content)
-                        .children(preview_pane)
-                        .child(div().w(px(helm_bevel_right)).bg(bevel_shadow))
-                        // The content row fills the panel; its bg shows under rows.
-                        .bg(panel_bg),
-                )
-                .child(div().w_full().h(px(helm_bevel_bottom)).bg(bevel_shadow))
                 .into_any_element()
         }
     }
@@ -532,20 +496,16 @@ mod tests {
     }
 
     #[test]
-    fn helm_max_lines_applies_glass_or_bevel_overhead_when_bevel_is_on() {
+    fn helm_max_lines_applies_beveled_card_overhead_when_bevel_is_on() {
         let mut s = crate::settings::Settings::default();
         assert!(s.buffer_bevel());
+        let expected =
+            ((800.0 * 0.5 - 17.0 - HELM_PROMPT_HEIGHT) / HELM_ROW_HEIGHT).floor() as usize;
 
         s.set("liquid-glass".to_string(), OptionValue::Bool(true));
-        let glass_expected =
-            ((800.0 * 0.5 - 12.0 - HELM_PROMPT_HEIGHT) / HELM_ROW_HEIGHT).floor() as usize;
-        assert_eq!(Workspace::helm_max_lines(800.0, &s), glass_expected);
+        assert_eq!(Workspace::helm_max_lines(800.0, &s), expected);
 
         s.set("liquid-glass".to_string(), OptionValue::Bool(false));
-        s.set("helm-bevel-top".to_string(), OptionValue::Float(10.0));
-        s.set("helm-bevel-bottom".to_string(), OptionValue::Float(11.0));
-        let classic_expected =
-            ((800.0 * 0.5 - 21.0 - HELM_PROMPT_HEIGHT) / HELM_ROW_HEIGHT).floor() as usize;
-        assert_eq!(Workspace::helm_max_lines(800.0, &s), classic_expected);
+        assert_eq!(Workspace::helm_max_lines(800.0, &s), expected);
     }
 }
