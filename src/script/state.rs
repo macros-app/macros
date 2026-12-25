@@ -139,8 +139,8 @@ pub struct EditorSnapshot {
     pub point: usize,
     /// The full buffer text. A [`Rope`] handle, not an owned `String`: the editor
     /// publishes it with an O(1) copy-on-write clone (no per-command full-text
-    /// copy), and the read bridges materialize only the slice they need, outside
-    /// the snapshot lock.
+    /// copy), and the read bridges materialize only the slice they need from
+    /// the lock-free `ArcSwap` snapshot.
     pub text: Rope,
     /// The published buffer's edit tick (see `Buffer::tick`): captured by
     /// `(guard-buffer-unchanged …)` so a decoration batch computed from this

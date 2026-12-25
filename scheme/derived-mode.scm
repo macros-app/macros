@@ -47,13 +47,15 @@
 ;; "rust") simply has no setup to run. Explicit string=? loop — assq/memq on
 ;; runtime-built strings only match interned literals.
 (define (derived-mode--run-setup name)
-  (let loop ((entries *derived-mode-setups*))
-    (cond ((null? entries) #f)
-          ((string=? (caar entries) name)
-           (let ((e (car entries)))
-             (when (cadr e) (derived-mode--run-setup (cadr e)))
-             ((cddr e))))
-          (else (loop (cdr entries))))))
+  (let run ((cur name) (seen '()))
+    (when (not (any? (lambda (s) (string=? s cur)) seen))
+      (let loop ((entries *derived-mode-setups*))
+        (cond ((null? entries) #f)
+              ((string=? (caar entries) cur)
+               (let ((e (car entries)))
+                 (when (cadr e) (run (cadr e) (cons cur seen)))
+                 ((cddr e))))
+              (else (loop (cdr entries))))))))
 
 ;; Commands this framework defined — re-defining them (a config reload) is
 ;; allowed, unlike replacing a bundled command.

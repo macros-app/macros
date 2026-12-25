@@ -112,6 +112,27 @@
 (set-face "magit-gutter-added" "#3f8b2f")    ; git-gutter added bar
 (set-face "magit-gutter-modified" "#b07d1a") ; git-gutter modified bar
 (set-face "magit-gutter-removed" "#bf3340")  ; git-gutter deletion mark
+(set-face "magit-blame-recent" "#2e7d32")    ; blame < ~1 month
+(set-face "magit-blame-mid"    "#9a6700")    ; blame < ~1 year
+(set-face "magit-blame-old"    "#777777")    ; blame older
+(set-face "magit-blame-line"   "#888888")    ; inline blame suffix
+
+;; Compilation & diff / ediff faces — darkened for contrast on light background
+(set-face "compilation-error"   "#c41030")
+(set-face "compilation-warning" "#9a6700")
+(set-face "compilation-info"    "#2e7d32")
+(set-face "diff-added"   "#2e7d32")
+(set-face "diff-removed" "#c41030")
+(set-face "ediff-header" "#206595")
+
+;; Rainbow delimiters (rainbow.scm) — saturated, dark-enough for white background
+(set-face "rainbow-1" "#c41030")
+(set-face "rainbow-2" "#b35a00")
+(set-face "rainbow-3" "#9a6700")
+(set-face "rainbow-4" "#2e7d32")
+(set-face "rainbow-5" "#206595")
+(set-face "rainbow-6" "#7b2cbf")
+(set-face "rainbow-7" "#a61c7c")
 
 ;; Org / tabulated / projectile — light-tuned. The modules' load-time defaults are
 ;; dark-theme colors, and `load-theme` wipes every face first, so these must live

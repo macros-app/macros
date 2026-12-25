@@ -52,7 +52,8 @@ mod compile_lib {
         let result = engine.eval(r#"(compile-run "make")"#).unwrap();
         let cd_in_proj = result.commands.iter().any(|c| match c {
             EditorCommand::MakeProcess(p) => {
-                p.args.iter().any(|a| a.contains("cd '/w/proj' && make"))
+                p.args.iter().any(|a| a.contains("/w/proj"))
+                    && p.args.iter().any(|a| a.contains("make"))
             }
             _ => false,
         });
@@ -944,11 +945,12 @@ mod tests {
         });
         let ran = |out: &EvalResult| {
             out.commands.iter().any(|c| match c {
-                EditorCommand::MakeProcess(p) => p.args.iter().any(|a| {
-                    a.contains(&format!(
-                        "cd '{root}' && cargo test calc::tests::adds_numbers"
-                    ))
-                }),
+                EditorCommand::MakeProcess(p) => {
+                    p.args.iter().any(|a| a.contains(&root))
+                        && p.args
+                            .iter()
+                            .any(|a| a.contains("cargo test calc::tests::adds_numbers"))
+                }
                 _ => false,
             })
         };

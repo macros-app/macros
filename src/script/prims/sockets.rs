@@ -150,26 +150,35 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             )
         },
     );
-    // Each under its name and the original TLS-only alias (back-compat).
+    // `(socket-send id text)` / `(tls-send id text)` → #t when all UTF-8 bytes
+    // of `text` were written and flushed to connection `id`.
     for name in ["socket-send", "tls-send"] {
         reg.register_fn(name, |NonNeg(id): NonNeg, text: String| -> bool {
             socket_send_impl(id, text.as_bytes())
         });
     }
+    // `(socket-recv-line id)` / `(tls-recv-line id)` → one CRLF/LF line from
+    // connection `id`, or "" on EOF/timeout/error.
     for name in ["socket-recv-line", "tls-recv-line"] {
         reg.register_fn(name, |NonNeg(id): NonNeg| -> String {
             socket_recv_line_impl(id)
         });
     }
+    // `(socket-recv-bytes id n)` / `(tls-recv-bytes id n)` → up to `n` bytes
+    // from connection `id` as UTF-8 (lossy), or "" on EOF/error.
     for name in ["socket-recv-bytes", "tls-recv-bytes"] {
         reg.register_fn(name, |NonNeg(id): NonNeg, NonNeg(n): NonNeg| -> String {
             socket_recv_bytes_impl(id, n)
         });
     }
+    // `(socket-close id)` / `(tls-close id)` → #t if connection `id` existed
+    // and was closed.
     for name in ["socket-close", "tls-close"] {
         reg.register_fn(name, |NonNeg(id): NonNeg| -> bool { CONNS.remove(id) });
     }
+    // `(socket-last-error)` / `(tls-last-error)` → most recent socket/TLS error text.
     reg.register_fn("socket-last-error", last_error);
+    // Alias for `socket-last-error`.
     reg.register_fn("tls-last-error", last_error);
     // TCP server.
     reg.register_fn("tcp-listen", |host: String, Port(port): Port| -> usize {

@@ -71,6 +71,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
     }
+    reg.section(Section::Prompts);
     // `(transient title rows)` — `rows` is a list of `(key label command)`, or
     // a list of `(column-title (key label command) …)` for columns. An empty
     // `title` ("") shows no header row, just the columns. In the
@@ -80,6 +81,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_transient(reg, queue, "transient", false);
     register_transient(reg, queue, "transient-sticky", true);
     register_nullary(reg, queue, "transient-quit", EditorCommand::TransientQuit);
+    reg.section(Section::SpecialBuffers);
     // `(set-special-mode "occur-mode")` makes the active buffer a read-only
     // special buffer on that keymap; `(set-special-mode "")` makes it editable.
     register_unary(

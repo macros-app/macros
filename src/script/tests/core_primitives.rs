@@ -3203,4 +3203,31 @@ mod audit_fixes {
             Some("(\"ctrl-x a\\tfirst\" \"ctrl-x b\\tnew\")")
         );
     }
+
+    #[test]
+    fn ergonomics_callbacks_cycles_and_cross_platform_guards() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::script_with_deps("derived-mode") {
+            engine.eval(src).unwrap();
+        }
+        // `grid-read-range` uses `Callback`, rejecting raw lambdas with a hint.
+        let Err(err) = engine.eval(r#"(grid-read-range "A1:B2" (lambda (x) x))"#) else {
+            panic!("grid-read-range should reject a raw lambda");
+        };
+        assert!(
+            err.contains("callback->name"),
+            "expected callback->name hint, got: {err}"
+        );
+        // `multiplexer-host-kick-client` rejects negative client ids.
+        assert!(engine.eval("(multiplexer-host-kick-client -1)").is_err());
+        // `derived-mode--run-setup` breaks cycles instead of recursing forever.
+        engine
+            .eval(
+                r#"(begin
+                     (derived-mode--register-setup! "cyc-a" "cyc-b" (lambda () #t))
+                     (derived-mode--register-setup! "cyc-b" "cyc-a" (lambda () #t))
+                     (derived-mode--run-setup "cyc-a"))"#,
+            )
+            .unwrap();
+    }
 }

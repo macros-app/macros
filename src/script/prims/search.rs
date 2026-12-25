@@ -37,7 +37,8 @@ impl Default for SearchConfig {
 
 /// Build ripgrep's gitignore-aware walker for `dir` under the current config.
 fn build_walk(dir: &str, config: &SearchConfig) -> ignore::Walk {
-    let mut wb = ignore::WalkBuilder::new(dir);
+    let dir = crate::util::expand_tilde(dir);
+    let mut wb = ignore::WalkBuilder::new(&dir);
     wb.hidden(!config.hidden)
         .git_ignore(config.respect_gitignore)
         .git_global(config.respect_gitignore)
@@ -46,7 +47,7 @@ fn build_walk(dir: &str, config: &SearchConfig) -> ignore::Walk {
         .follow_links(config.follow_links)
         .max_depth(config.max_depth);
     if !config.includes.is_empty() || !config.excludes.is_empty() {
-        let mut ob = ignore::overrides::OverrideBuilder::new(dir);
+        let mut ob = ignore::overrides::OverrideBuilder::new(&dir);
         for inc in &config.includes {
             let _ = ob.add(inc);
         }
@@ -71,26 +72,26 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         {
             let s = search.clone();
             reg.register_fn("search-exclude", move |glob: String| {
-                s.lock().unwrap().excludes.push(glob);
+                lock_recover(&s).excludes.push(glob);
             });
         }
         {
             let s = search.clone();
             reg.register_fn("search-include", move |glob: String| {
-                s.lock().unwrap().includes.push(glob);
+                lock_recover(&s).includes.push(glob);
             });
         }
         {
             let s = search.clone();
             reg.register_fn("search-reset", move || {
-                *s.lock().unwrap() = SearchConfig::default();
+                *lock_recover(&s) = SearchConfig::default();
             });
         }
         {
             let s = search.clone();
             reg.register_fn("set-search-option", move |key: String, value: SteelVal| {
                 let v = option_from_steelval(&value);
-                let mut c = s.lock().unwrap();
+                let mut c = lock_recover(&s);
                 match key.as_str() {
                     "hidden" => c.hidden = v.truthy(),
                     "follow-symlinks" => c.follow_links = v.truthy(),
@@ -104,7 +105,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             // `(walk-files dir)` → file paths under `dir`, gitignore-aware.
             let s = search.clone();
             reg.register_fn("walk-files", move |dir: String| -> Vec<String> {
-                let config = s.lock().unwrap().clone();
+                let config = lock_recover(&s).clone();
                 build_walk(&dir, &config)
                     .filter_map(|e| e.ok())
                     .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -118,7 +119,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             reg.register_fn(
                 "grep-files",
                 move |dir: String, pattern: String| -> Vec<String> {
-                    let config = s.lock().unwrap().clone();
+                    let config = lock_recover(&s).clone();
                     grep_walk(&dir, &pattern, &config).unwrap_or_default()
                 },
             );
@@ -136,7 +137,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
                       glob: String,
                       recursive: bool|
                       -> Result<Vec<String>, String> {
-                    let mut config = s.lock().unwrap().clone();
+                    let mut config = lock_recover(&s).clone();
                     let glob = glob.trim();
                     if !glob.is_empty() && glob != "*" {
                         config.includes = glob.split_whitespace().map(String::from).collect();

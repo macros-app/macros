@@ -135,6 +135,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // even though it's outside the config dir. `package-install-local` calls this
     // so a local working tree's sources resolve correctly on open.
     reg.register_fn("register-macros-scheme-dir", |dir: String| {
+        let dir = crate::util::expand_tilde(&dir);
         crate::runtime::register_local_scheme_dir(std::path::PathBuf::from(dir));
     });
     reg.register_fn("parent-directory", |path: String| -> String {
@@ -207,6 +208,11 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // → hex of the file's bytes, "" on error; `write-file-hex` decodes hex
     // and writes the bytes, creating parent dirs like `write-file`.
     reg.register_fn("read-file-hex", |path: String| -> String {
+        if let Some(remote) = crate::remote::parse(&path) {
+            return crate::remote::read_file(&remote)
+                .map(|r| crate::util::hex_encode(r.bytes))
+                .unwrap_or_default();
+        }
         let path = crate::util::expand_tilde(&path);
         std::fs::read(&path)
             .map(crate::util::hex_encode)

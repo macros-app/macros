@@ -123,18 +123,19 @@
          (st (tabulated-get buffer)))
     (when st
       (let* ((columns (tab-columns st))
-             (n (length columns))
-             (idx (tab-sort-idx st))
-             (desc (tab-sort-desc st))
-             (same? (>= idx 0))
-             (next-idx (if (and same? (not desc)) idx (modulo (+ idx 1) n)))
-             (next-desc (if (and same? (not desc)) #t #f)))
-        (tabulated-set! buffer
-                        (list (tab-mode st) columns (tab-rows st) (tab-action st)
-                              next-idx next-desc (tab-display-rows st)))
-        (tabulated-draw buffer)
-        (message (string-append "Sorted by " (nth (nth columns next-idx) 0)
-                                (if next-desc " (desc)" " (asc)")))))))
+             (n (length columns)))
+        (when (> n 0)
+          (let* ((idx (tab-sort-idx st))
+                 (desc (tab-sort-desc st))
+                 (same? (>= idx 0))
+                 (next-idx (if (and same? (not desc)) idx (modulo (+ idx 1) n)))
+                 (next-desc (if (and same? (not desc)) #t #f)))
+            (tabulated-set! buffer
+                            (list (tab-mode st) columns (tab-rows st) (tab-action st)
+                                  next-idx next-desc (tab-display-rows st)))
+            (tabulated-draw buffer)
+            (message (string-append "Sorted by " (nth (nth columns next-idx) 0)
+                                    (if next-desc " (desc)" " (asc)")))))))))
 
 ;; Sort programmatically by a specific column index.
 (define (tabulated-sort-by-column idx desc)

@@ -266,14 +266,24 @@ pub(crate) fn scrape_rust_docs(src: &str, docs: &mut HashMap<String, String>) {
             pending = false;
             continue;
         }
-        // `for (name, …) in [("a", …), ("b", …)] {` registering in a loop:
-        // the block documents every name in the table, which may run over
-        // several lines (until the line that closes it with `]`).
+        // `for (name, …) in [("a", …), ("b", …)] {` or `for name in ["a", "b"] {`
+        // registering in a loop: the block documents every name in the table,
+        // which may run over several lines (until the line that closes it with `]`).
         if t.starts_with("for ") && t.contains("in [") || table.is_some() {
             let doc = table
                 .take()
                 .unwrap_or_else(|| comment.join("\n").trim().to_string());
-            for name in t.split("(\"").skip(1).filter_map(|r| r.split('"').next()) {
+            let names: Vec<&str> = if t.contains("(\"") {
+                t.split("(\"")
+                    .skip(1)
+                    .filter_map(|r| r.split('"').next())
+                    .collect()
+            } else {
+                let slice = t.split_once('[').map_or(t, |(_, after)| after);
+                let slice = slice.split_once(']').map_or(slice, |(before, _)| before);
+                slice.split('"').skip(1).step_by(2).collect()
+            };
+            for name in names {
                 if !doc.is_empty() {
                     docs.entry(name.to_string()).or_insert_with(|| doc.clone());
                 }
@@ -567,6 +577,13 @@ mod tests {
             "grid-clear-cell-formats",
             "grid-set-cell-number-format",
             "grid-set-number-format",
+            "make-process",
+            "make-process-env",
+            "socket-send",
+            "tls-send",
+            "sqlite-open",
+            "sqlite-exec",
+            "sqlite-query",
         ] {
             assert!(docs.contains_key(name), "no doc for {name}");
         }

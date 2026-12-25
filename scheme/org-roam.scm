@@ -317,6 +317,16 @@
                (when (> (org-roam--node-line n) 0)
                  (goto-when-visiting "" (nth n 2) (org-roam--node-line n) 0))))))
 
+;; Open an external URL: use Macros's cross-platform `open-url` by default
+;; (macOS `open`, Linux `xdg-open`, Windows `cmd /c start`), or honour a custom
+;; `*org-open-command*` override set via `(org-set-open-command! ...)`.
+(define (org--open-external url)
+  (if (or (not *org-open-command*)
+          (equal? *org-open-command* "")
+          (equal? *org-open-command* "open"))
+      (open-url url)
+      (call-process *org-open-command* (list url))))
+
 ;; C-c C-o — open the link at point.
 (define-command (org-open-at-point)
   (let ((lk (org-roam--link-at-point)))
@@ -326,9 +336,9 @@
           (cond
             ((equal? prefix "id:") (org-roam--visit-id target))
             ((and (not (equal? prefix "")) (>= (string-match "^https?://" prefix) 0))
-             (call-process *org-open-command* (list (string-append prefix target))))
+             (org--open-external (string-append prefix target)))
             ((>= (string-match "^https?://" target) 0)
-             (call-process *org-open-command* (list target)))
+             (org--open-external target))
             ((equal? prefix "file:") (open-file (org-roam--resolve target)))
             (else (open-file (org-roam--resolve target))))))))
 

@@ -78,21 +78,22 @@
   (when (not (equal? (trim-end cmd) ""))
     ;; lib-async's "compile" lane: one build at a time (a second is refused),
     ;; cancellable via kill-compilation / C-g in *compilation*.
-    ;; `2>&1`: make-process captures stdout only, but compilers report on stderr.
-    (when (async-lane-run "compile" "/bin/sh"
-                          (list "-c" (string-append "cd " (shell-quote dir) " && " cmd " 2>&1"))
-                          'compile-output 'compile-done)
-      (set! *compile-dir* dir)
-      (set! *compile-fixed-dir* (and pinned dir))
-      (set! *compile-last* cmd)
-      (set! *compile-out* '())
-      (set! *compile-errors* '())
-      (set! *compile-line* 2)
-      (set! *compile-idx* -1)
-      (set! *next-error-source* "compile")
-      ;; Show the cwd in the command line (Emacs's "Entering directory"): the
-      ;; visible ground truth of where this build ran, whatever selected it.
-      (compile-display (string-append "$ cd " dir " && " cmd "\n\n")))))
+    ;; `shell-command-argv` merges stderr into stdout (across the whole command,
+    ;; including `a && b`) and selects the native platform shell (sh / cmd.exe).
+    (let ((argv (shell-command-argv dir cmd #t)))
+      (when (async-lane-run "compile" (car argv) (cdr argv)
+                            'compile-output 'compile-done)
+        (set! *compile-dir* dir)
+        (set! *compile-fixed-dir* (and pinned dir))
+        (set! *compile-last* cmd)
+        (set! *compile-out* '())
+        (set! *compile-errors* '())
+        (set! *compile-line* 2)
+        (set! *compile-idx* -1)
+        (set! *next-error-source* "compile")
+        ;; Show the cwd in the command line (Emacs's "Entering directory"): the
+        ;; visible ground truth of where this build ran, whatever selected it.
+        (compile-display (string-append "$ cd " dir " && " cmd "\n\n"))))))
 
 ;; Stream each line live; record any error with the *compilation* line it sits on.
 (define (compile-output line)
@@ -231,7 +232,9 @@
     ;; Break the line at its END: RET mid-line used to split the command.
     (goto-char (cadr b))
     (insert "\n")
-    (process-send-string *shell-proc* (string-append line "\n"))))
+    (if (>= *shell-proc* 0)
+        (process-send-string *shell-proc* (string-append line "\n"))
+        (message "Shell process is not running (run M-x shell to restart)"))))
 
 (define-key "shell-mode" "enter" 'shell-send-input)
 (define-key "fundamental" "ctrl-c s" 'shell)

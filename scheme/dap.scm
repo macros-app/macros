@@ -681,6 +681,8 @@
 (define (dap-console-send-input)
   (let* ((b (line-bounds))
          (line (string-trim (buffer-substring (car b) (cadr b)))))
+    ;; Move to end of line first so pressing RET mid-line doesn't split input.
+    (goto-char (cadr b))
     (insert "\n")
     (cond
       ((equal? line "") #f)

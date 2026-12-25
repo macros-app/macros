@@ -109,6 +109,27 @@
 (set-face "magit-gutter-added" "#6cae3e")    ; git-gutter added bar
 (set-face "magit-gutter-modified" "#c7a23a") ; git-gutter modified bar
 (set-face "magit-gutter-removed" "#c1574b")  ; git-gutter deletion mark
+(set-face "magit-blame-recent" "#a6e22e")    ; blame < ~1 month
+(set-face "magit-blame-mid"    "#b58900")    ; blame < ~1 year
+(set-face "magit-blame-old"    "#6a6a6a")    ; blame older
+(set-face "magit-blame-line"   "#5c5c5c")    ; inline blame suffix
+
+;; Compilation & diff / ediff faces
+(set-face "compilation-error"   "#f92672")
+(set-face "compilation-warning" "#e6db74")
+(set-face "compilation-info"    "#a6e22e")
+(set-face "diff-added"   "#98c379")
+(set-face "diff-removed" "#e06c75")
+(set-face "ediff-header" "#61afef")
+
+;; Rainbow delimiters (rainbow.scm)
+(set-face "rainbow-1" "#e6194b")
+(set-face "rainbow-2" "#f58231")
+(set-face "rainbow-3" "#ffe119")
+(set-face "rainbow-4" "#3cb44b")
+(set-face "rainbow-5" "#4363d8")
+(set-face "rainbow-6" "#911eb4")
+(set-face "rainbow-7" "#f032e6")
 
 ;; Org / tabulated / projectile. Each module sets these same defaults at load
 ;; time, but `load-theme` wipes every face first, so they must live here too or

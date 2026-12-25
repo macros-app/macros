@@ -10,7 +10,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     let EngineShared {
         queue, snapshot, ..
     } = ctx;
-    reg.section(Section::Editing);
+    reg.section(Section::Grid);
     // Grid buffers: which file extensions open as a grid, and jumping to an
     // address (`C7`, `B2:D9`) from Scheme.
     {
@@ -26,7 +26,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         EditorCommand::GridGotoAddress,
     );
 
-    reg.section(Section::Grid);
     register_grid_api(reg, queue, snapshot);
 }
 
@@ -236,11 +235,8 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-read-range",
-        move |range: String, callback: SteelVal| {
-            p(GridOp::ReadRange {
-                range,
-                callback: steel_name(&callback),
-            })
+        move |range: String, Callback(callback): Callback| {
+            p(GridOp::ReadRange { range, callback })
         },
     );
     // `(grid-remove-duplicates-impl cols)` — what `grid-remove-duplicates`

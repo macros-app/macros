@@ -66,6 +66,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             .map_err(|e| format!("sqlite-open {expanded}: {e}"));
         or_report(conn.map(|c| SQLITE.insert(c)), 0)
     });
+    // `(sqlite-exec db sql params)` → #t on success. With an empty params list,
+    // `sql` may contain multiple `;`-separated statements; with params (strings,
+    // symbols, ints, finite floats, booleans), binds ?1, ?2, … in order.
     reg.register_fn(
         "sqlite-exec",
         |NonNeg(id): NonNeg, sql: String, params: steel::rvals::SteelVal| -> bool {
@@ -96,6 +99,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             )
         },
     );
+    // `(sqlite-query db sql params)` → list of rows from a SELECT, columns
+    // joined by ASCII US (0x1f), NULLs as "". Binds `params` like `sqlite-exec`.
     reg.register_fn(
         "sqlite-query",
         |NonNeg(id): NonNeg, sql: String, params: steel::rvals::SteelVal| -> Vec<String> {
@@ -140,8 +145,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             or_report(rows, Vec::new())
         },
     );
+    // `(sqlite-close db)` → #t if handle `db` existed and was closed.
     reg.register_fn("sqlite-close", |NonNeg(id): NonNeg| -> bool {
         SQLITE.remove(id)
     });
+    // `(sqlite-last-error)` → most recent SQLite error text, or "".
     reg.register_fn("sqlite-last-error", last_error);
 }

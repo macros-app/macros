@@ -101,13 +101,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         crate::process::set_global(&name, &value);
     });
     {
-        // `(make-process program args on-output on-exit)` → a process id (used by
-        // process-send-string / kill-process). on-exit "" = none; it receives the
-        // exit code as a string.
-        // `(make-process-env program args on-output on-exit env)` — the same,
-        // with `env` ("KEY=VALUE" / bare "KEY" = unset) for the child only (see
-        // `call-process-env`). Both capture the `with-process-env` overrides
-        // NOW: the spawn itself happens later, on the UI thread.
         let make = |ids: IdGen, q: Queue| {
             move |program: String,
                   StringList(args): StringList,
@@ -127,6 +120,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 id as usize
             }
         };
+        // `(make-process program args on-output on-exit)` → a process id (used by
+        // process-send-string / kill-process). on-exit "" = none; it receives the
+        // exit code as a string. Captures `with-process-env` overrides at call time.
         let spawn = make(async_ids.clone(), queue.clone());
         reg.register_fn(
             "make-process",
@@ -134,6 +130,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 spawn(program, args, on_output, on_exit, crate::process::current())
             },
         );
+        // `(make-process-env program args on-output on-exit env)` — like
+        // `make-process`, with `env` ("KEY=VALUE" / bare "KEY" = unset) for the
+        // child only (see `call-process-env`).
         let spawn = make(async_ids.clone(), queue.clone());
         reg.register_fn(
             "make-process-env",
@@ -147,9 +146,11 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
     }
+    // `(process-send-string id text)`: write `text` to async process `id`'s stdin.
     register_binary(reg, queue, "process-send-string", |id, text| {
         EditorCommand::SendProcess { id, text }
     });
+    // `(kill-process id)`: terminate async process `id` (and its process group).
     register_unary(reg, queue, "kill-process", |id| {
         EditorCommand::KillProcess { id }
     });

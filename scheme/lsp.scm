@@ -338,10 +338,13 @@
 ;; Scheme-function name is just called. (LSP 'lsp formatting is async and runs
 ;; in Rust as part of the save.) Runs SYNCHRONOUSLY before the write.
 (define (lsp--shell-format cmd)
-  (let* ((result (call-process-full (car cmd) (cdr cmd) (buffer-string)))
+  (let* ((before (buffer-string))
+         (result (call-process-full (car cmd) (cdr cmd) before))
          (code (car result))
          (out  (car (cdr result))))
-    (when (and (equal? code "0") (> (string-length out) 0))
+    (when (and (equal? code "0")
+               (> (string-length out) 0)
+               (not (equal? out before)))
       (replace-region 0 (buffer-size) out))))
 (define (lsp-run-before-save-formatter)
   (let ((spec (alist-ref *lsp-formatters* (lsp--file-ext (lsp--buffer-path)))))
@@ -444,7 +447,7 @@
 ;;; highlighting is unaffected by any of this: it comes from the bundled
 ;;; tree-sitter grammars and is always on.
 ;;;
-;;; The autostart hook (`(add-hook "fundamental" "enable-lsp")`) stays enabled,
+;;; The autostart hook (`(add-hook "find-file-hook" "enable-lsp")`) stays enabled,
 ;;; but `enable-lsp` is a no-op for any language with no server configured — so
 ;;; nothing launches until you declare a server with the ergonomic
 ;;; `lsp-language` form in ~/.config/macros/init.scm (loaded last, so it wins).

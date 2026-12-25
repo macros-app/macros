@@ -87,10 +87,11 @@ pub(in crate::script) fn register(
         // jumpable. Returns the number of defines indexed (0 if unreadable).
         let d = docs.clone();
         reg.register_fn("index-doc-file", move |path: String| -> usize {
-            let Ok(src) = std::fs::read_to_string(&path) else {
+            let expanded = crate::util::expand_tilde(&path);
+            let Ok(src) = std::fs::read_to_string(&expanded) else {
                 return 0;
             };
-            let entries = crate::runtime::scrape_docs(&src, &path);
+            let entries = crate::runtime::scrape_docs(&src, &expanded);
             let n = entries.len();
             let mut idx = d.write().unwrap();
             for e in entries {

@@ -75,7 +75,7 @@
 (define *feeds-title-width* 90)
 (define *feeds-show-width* 80)
 
-;; Extra request headers. Some hosts refuse the default ureq agent string.
+;; Extra request headers. Some hosts refuse bare HTTP client user agents.
 (define *feeds-user-agent*
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) macros-feeds")
 

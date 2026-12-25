@@ -82,16 +82,19 @@
       ((not (file-exists? entry-path))
        (message (string-append "package: " name " — entry not found: " entry)))
       (else
-       (with-handler
-         (lambda (err)
-           (message (string-append "package: " name " — load error: "
-                                   (pkg--error->string err))))
-         (set! *package-directory* dir)   ; entry may read this to find siblings
-         (load entry-path)
-         (when config (config))
-         (pkg--index-docs dir)            ; make its commented defs discoverable
-         (set! *packages-loaded* (cons name *packages-loaded*))
-         (message (string-append "package: " name " ready")))))))
+       (let ((prev *package-directory*))
+         (with-handler
+           (lambda (err)
+             (set! *package-directory* prev)
+             (message (string-append "package: " name " — load error: "
+                                     (pkg--error->string err))))
+           (set! *package-directory* dir)   ; entry may read this to find siblings
+           (load entry-path)
+           (when config (config))
+           (pkg--index-docs dir)            ; make its commented defs discoverable
+           (set! *packages-loaded* (cons name *packages-loaded*))
+           (set! *package-directory* prev)
+           (message (string-append "package: " name " ready"))))))))
 
 ;; Feed a freshly loaded package's `;;`-documented defines into the doc index, so
 ;; `helm-apropos` / `describe-function` find and jump to them just like built-ins.
@@ -135,12 +138,14 @@
        (message (string-append "package: " name " skipped — install these first: "
                                (string-join missing ", "))))
       (else
-       (when (not (file-directory? dir))
-         (message (string-append "package: cloning " name " …"))
-         (pkg--git (list "clone" "--quiet" url dir) "clone"))
-       (when (and ref (file-directory? dir))
-         (pkg--git (list "-C" dir "checkout" "--quiet" ref) "checkout"))
-       (pkg--load name dir entry config)))))
+       (let ((ok #t))
+         (when (not (file-directory? dir))
+           (message (string-append "package: cloning " name " …"))
+           (set! ok (pkg--git (list "clone" "--quiet" url dir) "clone")))
+         (when (and ok ref (file-directory? dir))
+           (set! ok (pkg--git (list "-C" dir "checkout" "--quiet" ref) "checkout")))
+         (when ok
+           (pkg--load name dir entry config)))))))
 
 ;; (package-install-local DIR 'option value …) — load a package from a local
 ;; directory IN PLACE, without cloning or copying. This is the workflow for

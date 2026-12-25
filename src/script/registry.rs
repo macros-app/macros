@@ -440,8 +440,8 @@ pub(crate) fn register_ternary<T, U, V>(
 /// Register a nullary Steel *read* bridge: `name` returns a value derived from
 /// the editor's published snapshot. Collapses the repeated
 /// `{ let shared = snapshot.clone(); engine.register_fn(name, move || …) }`
-/// boilerplate for the many single-snapshot readers. `get` runs under the
-/// snapshot lock and must produce an owned value (clone out anything borrowed).
+/// boilerplate for the many single-snapshot readers. `get` reads from the
+/// lock-free `ArcSwap` snapshot guard and produces an owned value.
 pub(crate) fn register_snapshot_read<T: IntoSteelVal + 'static>(
     reg: &mut Registrar,
     snapshot: &SharedSnapshot,

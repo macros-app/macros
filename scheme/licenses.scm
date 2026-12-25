@@ -32,7 +32,7 @@ licensed under the SIL Open Font License, Version 1.1.
 Third-party Rust crates
 -----------------------
 Macros links many Rust crates — the tree-sitter grammars, the GPUI renderer,
-the Steel interpreter, the Alacritty terminal core, and their dependencies.
+the Steel interpreter, and their dependencies.
 Each crate's full license text is reproduced in THIRD-PARTY-LICENSES.md,
 distributed with the Macros source.
 

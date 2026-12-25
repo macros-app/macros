@@ -601,9 +601,12 @@ mod theme_face_tests {
         let names = super::theme_face_names();
         assert!(names.contains("background"));
         assert!(names.contains("comment"));
-        // Module-owned faces survive a theme switch.
-        assert!(!names.contains("diff-added"));
-        assert!(!names.contains("rainbow-1"));
+        assert!(names.contains("compilation-error"));
+        assert!(names.contains("diff-added"));
+        assert!(names.contains("magit-blame-recent"));
+        assert!(names.contains("rainbow-1"));
+        // Faces not declared by any bundled theme survive a theme switch.
+        assert!(!names.contains("custom-package-face"));
     }
 }
 

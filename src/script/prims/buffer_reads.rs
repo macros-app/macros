@@ -19,8 +19,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_snapshot_read(reg, snapshot, "point", |s| s.point);
     {
         // The whole buffer (Emacs `(buffer-string)`). Clone the cheap rope handle
-        // under the lock, then materialize the String outside it so the snapshot
-        // lock isn't held for a full-buffer copy.
+        // from the lock-free snapshot, then materialize the String.
         let shared = snapshot.clone();
         reg.register_fn("buffer-string", move || -> String {
             let rope = shared.load().text.clone();

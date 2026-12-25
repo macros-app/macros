@@ -281,20 +281,20 @@ fn dropdown_switch_then_first_compile_uses_new_project() {
     // resume file and find-file-hook fires perspective-track.
     snap(b, &format!("{b}/main.txt"));
     engine.call_action("perspective-track", None);
-    let compile_cd = |engine: &ScriptEngine| {
+    let compile_args = |engine: &ScriptEngine| -> Vec<String> {
         let cmds = engine.call_action("compile-run", Some("make"));
         cmds.iter()
             .find_map(|c| match c {
-                EditorCommand::MakeProcess(p) => p.args.iter().find(|s| s.contains("cd ")).cloned(),
+                EditorCommand::MakeProcess(p) => Some(p.args.clone()),
                 _ => None,
             })
             .expect("compile should spawn a process")
     };
     // FIRST compile after the switch — regression: it ran in alpha.
-    let cd = compile_cd(&engine);
+    let args = compile_args(&engine);
     assert!(
-        cd.contains(&format!("cd '{b}' && make")),
-        "first compile after switch must run in beta, ran: {cd}"
+        args.iter().any(|s| s.contains(b)) && args.iter().any(|s| s.contains("make")),
+        "first compile after switch must run in beta, ran: {args:?}"
     );
     engine.call_action("compile-done", Some("0"));
     // An INCIDENTAL activation of an alpha buffer — killing *compilation*
@@ -309,10 +309,10 @@ fn dropdown_switch_then_first_compile_uses_new_project() {
         format!("\"{b}\""),
         "incidental buffer activation must not switch the perspective"
     );
-    let cd = compile_cd(&engine);
+    let args = compile_args(&engine);
     assert!(
-        cd.contains(&format!("cd '{b}' && make")),
-        "second compile must still run in beta, ran: {cd}"
+        args.iter().any(|s| s.contains(b)) && args.iter().any(|s| s.contains("make")),
+        "second compile must still run in beta, ran: {args:?}"
     );
 }
 

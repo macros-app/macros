@@ -115,10 +115,9 @@
 ;; want it to auto-pop in a split when a server starts (once per language).
 (set-option "lsp-log-on-start" #f)
 
-;; Tip: the lines above use the low-level primitives. In YOUR config
-;; (~/.config/macros/init.scm, loaded after the built-ins) you can set a whole
-;; language up at once with the ergonomic `lsp-language` form, including
-;; format-on-save and feature toggles:
+;; Tip: in YOUR config (~/.config/macros/init.scm, loaded after the built-ins)
+;; you can set a whole language up at once with the ergonomic `lsp-language`
+;; form, including format-on-save and feature toggles:
 ;;
 ;;   (lsp-language "rust"
 ;;     'extensions     '("rs")

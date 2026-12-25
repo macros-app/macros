@@ -322,7 +322,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-host-kick-client",
-        (id: isize) => EditorCommand::MultiplexerHostKickClient(id.max(0) as u64)
+        (NonNeg64(id): NonNeg64) => EditorCommand::MultiplexerHostKickClient(id)
     );
 
     // (multiplexer-host-set-auth-policy policy): set and persist the host auth policy

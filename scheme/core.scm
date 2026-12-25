@@ -231,9 +231,9 @@
         (string->list s))))
 
 ;; --- line comments -----------------------------------------------------------
-;; Shared by comment-dwim (M-;, edit.scm) and evil's `gc` operator (evil.scm).
+;; Shared by comment-dwim (M-;, editing.scm) and evil's `gc` operator (evil.scm).
 ;; The comment leader is the buffer-local "comment-string" when a mode set one
-;; (e.g. steel-mode in edit.scm), else by language / major mode, else "// ".
+;; (e.g. steel-mode in editing.scm), else by language / major mode, else "// ".
 (define *comment-strings*
   (list (cons "python" "# ") (cons "ruby" "# ") (cons "bash" "# ") (cons "yaml" "# ")
         (cons "toml" "# ") (cons "r" "# ") (cons "elixir" "# ") (cons "makefile" "# ")
