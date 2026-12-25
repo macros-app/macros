@@ -1599,30 +1599,20 @@ impl Render for SettingsWindow {
 
         for &tab in SettingsTab::ALL {
             let active = self.active_tab == tab;
-            let mut item = div()
+            let item = div()
                 .id(("settings-tab", tab as usize))
                 .px(px(9.))
                 .py(px(5.5))
-                .rounded(px(if glass { 7. } else { 5. }))
+                .rounded(px(5.))
                 .text_size(px(12.))
                 .cursor(gpui::CursorStyle::PointingHand)
                 .when(active, |d| {
-                    let mut d = d.text_color(p.fg).font_weight(gpui::FontWeight::MEDIUM);
-                    if glass {
-                        d = d
-                            .bg(crate::glass::pill_fill(p.control_bg, p.dark))
-                            .border_1()
-                            .border_color(crate::glass::floating_border(p.dark, p.border, true))
-                            .shadow(crate::glass::pill_shadows(p.dark));
-                    } else {
-                        d = d.bg(p.active_bg);
-                    }
-                    d
+                    d.bg(p.active_bg)
+                        .text_color(p.fg)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                 })
                 .when(!active, |d| {
-                    d.border_1()
-                        .border_color(gpui::transparent_black())
-                        .text_color(p.fg_muted)
+                    d.text_color(p.fg_muted)
                         .hover(|s| s.bg(p.hover_bg).text_color(p.fg))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1647,9 +1637,6 @@ impl Render for SettingsWindow {
                     cx.notify();
                 }))
                 .child(tab.label());
-            if glass {
-                item = item.rounded_smoothing_ios();
-            }
             nav_items = nav_items.child(item);
         }
 
@@ -1797,13 +1784,8 @@ impl Render for SettingsWindow {
                             .mb(px(10.))
                             .px(px(10.))
                             .py(px(6.))
-                            .rounded(px(if glass { 8. } else { 5. }))
-                            .when(glass, |el| {
-                                el.rounded_smoothing_ios()
-                                    .bg(crate::glass::card_fill(p.card_bg, true))
-                                    .shadow(crate::glass::card_shadows(p.dark))
-                            })
-                            .when(!glass, |el| el.bg(p.card_bg))
+                            .rounded(px(5.))
+                            .bg(p.card_bg)
                             .border_1()
                             .border_color(p.accent.opacity(0.5))
                             .text_size(px(11.5))

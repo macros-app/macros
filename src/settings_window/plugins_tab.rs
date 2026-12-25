@@ -1,5 +1,5 @@
-//! Plugins tab for the native Settings window: install Git/local plugins,
-//! browse official Macros packages, and edit declared plugin options live.
+//! Plugins tab for the native Settings window: install Git/local plugins
+//! and edit declared plugin options live.
 
 use std::path::PathBuf;
 
@@ -7,9 +7,9 @@ use gpui::{AnyElement, ColorExt, Context, PathPromptOptions, SharedString, div, 
 
 use crate::gui_settings::GuiSettingsState;
 use crate::plugins::{
-    OFFICIAL_PLUGINS, PluginOptionKind, PluginOptionSpec, PluginRegistry, PluginSource,
-    PluginStatus, SavedPlugin, derive_plugin_id_from_path, derive_plugin_id_from_url,
-    load_manifest, plugin_dir,
+    PluginOptionKind, PluginOptionSpec, PluginRegistry, PluginSource, PluginStatus, SavedPlugin,
+    derive_plugin_id_from_path, derive_plugin_id_from_url, known_plugin_id_for_url, load_manifest,
+    plugin_dir,
 };
 use crate::settings::{OptionValue, Settings};
 
@@ -196,10 +196,8 @@ impl SettingsWindow {
             .get(&FieldId::PluginRef)
             .map(|f| f.text.trim().to_string())
             .filter(|s| !s.is_empty());
-        let id = OFFICIAL_PLUGINS
-            .iter()
-            .find(|o| o.url == url.trim_end_matches(".git").trim_end_matches('/'))
-            .map(|o| o.id.to_string())
+        let id = known_plugin_id_for_url(&url)
+            .map(str::to_string)
             .unwrap_or_else(|| derive_plugin_id_from_url(&url));
 
         self.pending_plugin_install = Some(PendingPluginInstall {
@@ -295,6 +293,8 @@ impl SettingsWindow {
                         .gap(px(8.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(10.5))
                                 .text_color(p.fg_dim)
                                 .child("Clones into ~/.config/macros/packages and loads automatically at startup."),
@@ -399,7 +399,7 @@ impl SettingsWindow {
                     .py(px(6.))
                     .text_size(px(11.5))
                     .text_color(p.fg_dim)
-                    .child("No GUI-managed plugins installed yet. Install one above or pick from Official Plugins below.")
+                    .child("No GUI-managed plugins installed yet. Install a Git repository or add a local folder above.")
                     .into_any_element(),
             ]
         } else {
@@ -421,97 +421,6 @@ impl SettingsWindow {
             Some(section_card(p, "Plugin Options from init.scm", rows))
         };
 
-        // 4. Official Plugins catalog
-        let official_rows: Vec<AnyElement> = OFFICIAL_PLUGINS
-            .iter()
-            .map(|item| {
-                let already = saved_plugins.iter().any(|sp| sp.id == item.id);
-                let id = item.id;
-                let url = item.url;
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(p.fg)
-                                            .child(item.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(5.))
-                                            .py(px(0.5))
-                                            .rounded(px(4.))
-                                            .bg(p.control_bg)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .text_size(px(9.5))
-                                            .text_color(p.fg_muted)
-                                            .child(item.launch_command),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(p.fg_dim)
-                                    .child(item.description),
-                            ),
-                    )
-                    .child(if already {
-                        div()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded_full()
-                            .bg(p.success.opacity(0.16))
-                            .border_1()
-                            .border_color(p.success.opacity(0.4))
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(p.success)
-                            .child("Installed")
-                            .into_any_element()
-                    } else {
-                        action_button(
-                            p,
-                            format!("official-install-{id}"),
-                            "Install",
-                            ButtonStyle::Secondary,
-                            move |this, cx| {
-                                this.pending_plugin_install = Some(PendingPluginInstall {
-                                    id: id.to_string(),
-                                    source: PluginSource::Git {
-                                        url: url.to_string(),
-                                        git_ref: None,
-                                    },
-                                });
-                                cx.notify();
-                            },
-                            cx,
-                        )
-                    })
-                    .into_any_element()
-            })
-            .collect();
-        let official_card = section_card(p, "Official Plugins", official_rows);
-
         let mut col = div()
             .flex()
             .flex_col()
@@ -520,7 +429,7 @@ impl SettingsWindow {
         if let Some(extra) = extra_card {
             col = col.child(extra);
         }
-        col.child(official_card).into_any_element()
+        col.into_any_element()
     }
 
     fn render_installed_plugin_row(

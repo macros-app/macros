@@ -29,7 +29,6 @@ pub(super) struct Palette {
     pub warning: Hsla,
     pub danger: Hsla,
     pub dark: bool,
-    pub glass: bool,
 }
 
 impl Palette {
@@ -80,7 +79,7 @@ impl Palette {
             gpui::black().opacity(0.08)
         };
         let border = if dark {
-            gpui::white().opacity(if glass { 0.14 } else { 0.11 })
+            gpui::white().opacity(0.11)
         } else {
             gpui::black().opacity(0.12)
         };
@@ -107,12 +106,11 @@ impl Palette {
             warning,
             danger,
             dark,
-            glass,
         }
     }
 }
 
-/// A titled group of setting rows inside a soft rounded card.
+/// A titled group of setting rows inside a clean, flat rounded card.
 pub(super) fn section_card(
     p: &Palette,
     title: impl Into<SharedString>,
@@ -128,19 +126,12 @@ pub(super) fn section_card(
     );
 
     let mut body = div()
-        .rounded(px(if p.glass { 9. } else { 7. }))
+        .rounded(px(7.))
         .border_1()
         .border_color(p.border)
+        .bg(p.card_bg)
         .flex()
         .flex_col();
-    if p.glass {
-        body = body
-            .rounded_smoothing_ios()
-            .bg(crate::glass::card_fill(p.card_bg, true))
-            .shadow(crate::glass::card_shadows(p.dark));
-    } else {
-        body = body.bg(p.card_bg);
-    }
 
     let count = rows.len();
     for (i, row) in rows.into_iter().enumerate() {
@@ -458,6 +449,12 @@ pub(super) fn dropdown(
             .take(60)
             .collect();
 
+        let shadow = gpui::BoxShadow::new(
+            px(0.),
+            px(6.),
+            gpui::black().opacity(if p.dark { 0.45 } else { 0.16 }),
+        )
+        .blur_radius(px(16.));
         let mut panel = div()
             .occlude()
             .absolute()
@@ -465,9 +462,11 @@ pub(super) fn dropdown(
             .top(px(28.))
             .w(px(width.max(190.)))
             .max_h(px(240.))
-            .rounded(px(if p.glass { 10. } else { 7. }))
+            .rounded(px(7.))
             .border_1()
-            .border_color(crate::glass::floating_border(p.dark, p.border, p.glass))
+            .border_color(p.border)
+            .bg(p.card_bg)
+            .shadow(vec![shadow])
             .p(px(4.))
             .flex()
             .flex_col()
@@ -477,21 +476,6 @@ pub(super) fn dropdown(
                     cx.stop_propagation();
                 }),
             );
-        if p.glass {
-            panel = panel
-                .rounded_smoothing_ios()
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(p.card_bg, true))
-                .shadow(crate::glass::floating_shadows(p.dark));
-        } else {
-            let shadow = gpui::BoxShadow::new(
-                px(0.),
-                px(6.),
-                gpui::black().opacity(if p.dark { 0.45 } else { 0.16 }),
-            )
-            .blur_radius(px(16.));
-            panel = panel.bg(p.card_bg).shadow(vec![shadow]);
-        }
 
         if searchable {
             let filter_state = this
@@ -725,15 +709,12 @@ pub(super) fn action_button(
 
     div()
         .id(id.into())
+        .flex_none()
+        .whitespace_nowrap()
         .h(px(24.))
         .px(px(9.))
-        .rounded(px(if p.glass { 6. } else { 5. }))
-        .when(p.glass, |d| {
-            d.rounded_smoothing_ios()
-                .bg(crate::glass::pill_fill(bg, p.dark))
-                .shadow(crate::glass::pill_shadows(p.dark))
-        })
-        .when(!p.glass, |d| d.bg(bg))
+        .rounded(px(5.))
+        .bg(bg)
         .border_1()
         .border_color(border)
         .hover(move |s| s.bg(hover_bg))

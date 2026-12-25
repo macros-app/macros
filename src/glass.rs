@@ -201,29 +201,6 @@ pub fn floating_fill(base: Hsla, glass: bool) -> Background {
     )
 }
 
-/// Translucent card surface fill for Settings section cards.
-pub fn card_fill(base: Hsla, glass: bool) -> Background {
-    if !glass {
-        return base.into();
-    }
-    let dark = is_dark(base);
-    let alpha = if dark { 0.76 } else { 0.82 };
-    let mut top = base.opacity(alpha);
-    let mut bottom = base.opacity(alpha);
-    if dark {
-        top.lightness = (top.lightness + 0.025).min(1.0);
-        bottom.lightness = (bottom.lightness - 0.008).max(0.0);
-    } else {
-        top.lightness = (top.lightness + 0.02).min(1.0);
-        bottom.lightness = (bottom.lightness - 0.01).max(0.0);
-    }
-    linear_gradient(
-        180.,
-        linear_color_stop(top, 0.),
-        linear_color_stop(bottom, 1.),
-    )
-}
-
 /// Specular glass border for floating overlays and elevated panels.
 pub fn floating_border(dark: bool, fallback: Hsla, glass: bool) -> Hsla {
     if !glass {
@@ -288,50 +265,6 @@ pub fn card_shadows(dark: bool) -> Vec<BoxShadow> {
                 .blur_radius(px(5.))
                 .inset(),
             BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.95))
-                .blur_radius(px(1.))
-                .inset(),
-        ]
-    }
-}
-
-/// Capsule / pill sheen fill (shared by title-bar pills, Settings active nav
-/// pills, and elevated interactive buttons).
-pub fn pill_fill(base: Hsla, dark: bool) -> Background {
-    let mut top = base;
-    let mut bottom = base;
-    if dark {
-        top.lightness = (base.lightness + 0.04).min(1.0);
-        bottom.lightness = (base.lightness - 0.015).max(0.0);
-    } else {
-        top.lightness = (base.lightness + 0.035).min(1.0);
-        bottom.lightness = (base.lightness - 0.025).max(0.0);
-    }
-    linear_gradient(
-        180.,
-        linear_color_stop(top, 0.),
-        linear_color_stop(bottom, 1.),
-    )
-}
-
-/// Capsule / pill specular rim & contact shadow stack.
-pub fn pill_shadows(dark: bool) -> Vec<BoxShadow> {
-    if dark {
-        vec![
-            BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.35)).blur_radius(px(4.)),
-            BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.14))
-                .blur_radius(px(7.))
-                .inset(),
-            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.18))
-                .blur_radius(px(1.))
-                .inset(),
-        ]
-    } else {
-        vec![
-            BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.08)).blur_radius(px(3.)),
-            BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.78))
-                .blur_radius(px(6.))
-                .inset(),
-            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.92))
                 .blur_radius(px(1.))
                 .inset(),
         ]
@@ -461,7 +394,6 @@ mod tests {
         assert!(!floating_shadows(true).is_empty());
         assert!(!floating_shadows(false).is_empty());
         assert!(!card_shadows(true).is_empty());
-        assert!(!pill_shadows(true).is_empty());
         let _ = frame_fill(dark, true);
         let _ = frame_bg(light, true);
         let _ = sidebar_bg(dark, true);

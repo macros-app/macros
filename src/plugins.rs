@@ -152,52 +152,18 @@ impl PluginManifest {
 }
 
 /// Curated catalog of official `macros-app` packages.
-#[derive(Debug, Clone, Copy)]
-pub struct OfficialPlugin {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub url: &'static str,
-    pub description: &'static str,
-    pub launch_command: &'static str,
+/// Resolve the conventional `macros-*` entry-file ID for known first-party
+/// repositories under `github.com/macros-app` when pasted as a Git URL.
+pub fn known_plugin_id_for_url(url: &str) -> Option<&'static str> {
+    match url.trim().trim_end_matches('/').trim_end_matches(".git") {
+        "https://github.com/macros-app/agent-shell" => Some("macros-agent-shell"),
+        "https://github.com/macros-app/email-client" => Some("macros-email-client"),
+        "https://github.com/macros-app/feeds" => Some("macros-feeds"),
+        "https://github.com/macros-app/k8s-dashboard" => Some("macros-k8s"),
+        "https://github.com/macros-app/psql-dashboard" => Some("macros-psql-dashboard"),
+        _ => None,
+    }
 }
-
-pub const OFFICIAL_PLUGINS: &[OfficialPlugin] = &[
-    OfficialPlugin {
-        id: "macros-agent-shell",
-        name: "Agent Shell",
-        url: "https://github.com/macros-app/agent-shell",
-        description: "ACP chat client and agent; the transcript is an Org buffer.",
-        launch_command: "M-x agent-shell",
-    },
-    OfficialPlugin {
-        id: "macros-email-client",
-        name: "Email Client",
-        url: "https://github.com/macros-app/email-client",
-        description: "mu4e-style mail client supporting Gmail via OAuth or IMAP/SMTP.",
-        launch_command: "M-x email",
-    },
-    OfficialPlugin {
-        id: "macros-feeds",
-        name: "Feeds",
-        url: "https://github.com/macros-app/feeds",
-        description: "elfeed-style RSS and Atom reader.",
-        launch_command: "M-x feeds",
-    },
-    OfficialPlugin {
-        id: "macros-k8s",
-        name: "Kubernetes Dashboard",
-        url: "https://github.com/macros-app/k8s-dashboard",
-        description: "Magit-style kubectl dashboard for inspecting and managing clusters.",
-        launch_command: "M-x k8s-dashboard",
-    },
-    OfficialPlugin {
-        id: "macros-psql-dashboard",
-        name: "PostgreSQL Dashboard",
-        url: "https://github.com/macros-app/psql-dashboard",
-        description: "PostgreSQL dashboard with an interactive SQL query pane.",
-        launch_command: "M-x psql-dashboard",
-    },
-];
 
 /// Runtime lifecycle status for one plugin in the current session.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -7,7 +7,7 @@ description: Install and configure third-party Steel extensions from Settings �
 
 Macros supports installing third-party Steel extensions two ways:
 
-1. **Settings › Plugins** (<kbd>Cmd-,</kbd> on macOS / <kbd>Ctrl-,</kbd> on Windows and Linux, or **Macros › Plugins…**) — a native GUI to install official plugins with one click, clone any git URL (with optional ref/tag), add a local plugin folder via a directory picker, toggle plugins on/off, update, reload, remove, and configure plugin options (including linking `"secret"` options directly to [Passwords & secrets](/docs/secrets)).
+1. **Settings › Plugins** (<kbd>Cmd-,</kbd> on macOS / <kbd>Ctrl-,</kbd> on Windows and Linux, or **Macros › Plugins…**) — a native GUI to clone any git URL (with optional ref/tag), add a local plugin folder via a directory picker, toggle plugins on/off, update, reload, remove, and configure plugin options (including linking `"secret"` options directly to [Passwords & secrets](/docs/secrets)).
 2. **`package-install` / `package-install-local` in `init.scm`** — a declarative git-based package manager. Point it at a repository (or local working tree) and Macros clones it into your config directory on first launch, optionally pins it to a commit or tag, and loads its entry file. Later launches skip the clone and just load, so startup stays fast and works offline.
 
 It builds on existing primitives (git via `call-process`, the file predicates, and Steel's `load`), so there's nothing to enable — `package-install` and `package-install-local` are available in your `init.scm`.
