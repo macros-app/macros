@@ -1538,6 +1538,7 @@ impl Editor {
                 // `buffer-dropdown` toggles visibility of the built-in Buffers menu.
                 let touched_buffer_dropdown = key == "buffer-dropdown";
                 let touched_term_clipboard = key == "terminal-clipboard-policy";
+                let touched_term_cursor = key == "terminal-cursor-style";
                 let notify_key = (!self.config_pending).then(|| key.clone());
                 cx.update_global::<crate::settings::Settings, _>(|settings, _| {
                     settings.set(key, value);
@@ -1555,6 +1556,15 @@ impl Editor {
                     );
                     for term in self.terminals.values() {
                         term.set_clipboard_policy(policy);
+                    }
+                }
+                if touched_term_cursor {
+                    let shape = crate::terminal::parse_cursor_shape(
+                        cx.global::<crate::settings::Settings>()
+                            .terminal_cursor_style(),
+                    );
+                    for term in self.terminals.values() {
+                        term.set_cursor_shape(shape);
                     }
                 }
                 if touched_buffer_dropdown {

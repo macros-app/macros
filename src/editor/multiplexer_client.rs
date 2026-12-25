@@ -144,7 +144,7 @@ impl RemoteTerminalState {
             .then_some(crate::terminal::TermCursor {
                 col: self.snapshot.cursor_col as usize,
                 row: self.snapshot.cursor_row as usize,
-                block: true,
+                shape: crate::terminal::TermCursorShape::Block,
             });
         crate::terminal::TermSnapshot {
             cols: (self.snapshot.cols as usize).max(1),

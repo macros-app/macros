@@ -16,16 +16,20 @@ use std::sync::{Arc, Mutex};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::RenderImage;
 pub use rustty::ClipboardPolicy;
+pub use rustty::CursorShape as TermCursorShape;
 pub use rustty::Side;
 pub use rustty::UnderlineStyle as TermUnderline;
 use rustty::{
-    CellFlags, CursorShape, GridPoint, KittyImage, KittyImageFormat, PromptMark, SearchMatch,
-    SelectionMode, ShellCommand, StyleFlags, TerminalColor, TerminalConfiguration, TerminalEvent,
-    TerminalObservation, TerminalRgb, TerminalSession,
+    CellFlags, GridPoint, KittyImage, KittyImageFormat, PromptMark, SearchMatch, SelectionMode,
+    ShellCommand, StyleFlags, TerminalColor, TerminalConfiguration, TerminalEvent,
+    TerminalObservation, TerminalRgb, TerminalSession, TerminalTheme,
 };
 
-/// How many lines of scrollback each terminal keeps.
-const SCROLLING_HISTORY: usize = 10_000;
+/// Default number of scrollback lines each terminal keeps.
+const DEFAULT_SCROLLING_HISTORY: usize = 10_000;
+
+/// Default `TERM` value when `terminal-term` is unset or blank.
+const DEFAULT_TERM: &str = "xterm-256color";
 
 /// Parse a `terminal-clipboard-policy` option string into [`ClipboardPolicy`].
 pub fn parse_clipboard_policy(raw: &str) -> ClipboardPolicy {
@@ -33,6 +37,124 @@ pub fn parse_clipboard_policy(raw: &str) -> ClipboardPolicy {
         "allow" => ClipboardPolicy::Allow,
         "deny" => ClipboardPolicy::Deny,
         _ => ClipboardPolicy::WriteOnly,
+    }
+}
+
+/// Parse a `terminal-cursor-style` option string into [`TermCursorShape`].
+pub fn parse_cursor_shape(raw: &str) -> TermCursorShape {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bar" | "beam" => TermCursorShape::Bar,
+        "underline" => TermCursorShape::Underline,
+        _ => TermCursorShape::Block,
+    }
+}
+
+/// Configuration for launching a new [`Terminal`], populated from Scheme options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLaunchConfig {
+    pub scrollback: usize,
+    pub shell: String,
+    pub login_shell: bool,
+    pub term: String,
+    pub cursor_shape: TermCursorShape,
+    pub bold_is_bright: bool,
+    pub shell_integration: bool,
+    pub clipboard_policy: ClipboardPolicy,
+}
+
+impl Default for TerminalLaunchConfig {
+    fn default() -> Self {
+        Self {
+            scrollback: DEFAULT_SCROLLING_HISTORY,
+            shell: String::new(),
+            login_shell: true,
+            term: DEFAULT_TERM.to_string(),
+            cursor_shape: TermCursorShape::Block,
+            bold_is_bright: false,
+            shell_integration: true,
+            clipboard_policy: ClipboardPolicy::WriteOnly,
+        }
+    }
+}
+
+impl TerminalLaunchConfig {
+    pub fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self {
+            scrollback: settings.terminal_scrollback(),
+            shell: settings.terminal_shell().to_string(),
+            login_shell: settings.terminal_login_shell(),
+            term: settings.terminal_term().to_string(),
+            cursor_shape: parse_cursor_shape(settings.terminal_cursor_style()),
+            bold_is_bright: settings.terminal_bold_is_bright(),
+            shell_integration: settings.terminal_shell_integration(),
+            clipboard_policy: parse_clipboard_policy(settings.terminal_clipboard_policy()),
+        }
+    }
+
+    fn effective_term(&self) -> &str {
+        let trimmed = self.term.trim();
+        if trimmed.is_empty() {
+            DEFAULT_TERM
+        } else {
+            trimmed
+        }
+    }
+}
+
+/// Build the [`ShellCommand`] for a terminal launch, honoring explicit `program`
+/// invocations, a configured `terminal-shell`, `terminal-login-shell`, and
+/// `terminal-shell-integration`.
+fn build_shell_command(
+    program: Option<(String, Vec<String>)>,
+    launch: &TerminalLaunchConfig,
+    working_directory: Option<PathBuf>,
+    env: HashMap<String, String>,
+) -> ShellCommand {
+    match program {
+        Some((prog, args)) => ShellCommand::command(prog, args, working_directory, env),
+        None => {
+            let custom_shell = launch.shell.trim();
+            if !custom_shell.is_empty() {
+                #[cfg(unix)]
+                let args = if launch.login_shell {
+                    vec!["-l".to_string()]
+                } else {
+                    Vec::new()
+                };
+                #[cfg(not(unix))]
+                let args = Vec::new();
+                let cmd = ShellCommand::command(custom_shell, args, working_directory, env);
+                if launch.shell_integration {
+                    cmd.with_shell_integration()
+                } else {
+                    cmd
+                }
+            } else {
+                ShellCommand::default_shell(
+                    launch.login_shell,
+                    working_directory,
+                    env,
+                    launch.shell_integration,
+                )
+            }
+        }
+    }
+}
+
+/// Resolve a cell's foreground [`TerminalColor`], promoting ANSI colors 0..=7 to
+/// their bright 8..=15 variants when `bold_is_bright` and bold are both active.
+fn resolve_bold_fg_color(
+    color: TerminalColor,
+    is_bold: bool,
+    bold_is_bright: bool,
+) -> TerminalColor {
+    if bold_is_bright && is_bold {
+        match color {
+            TerminalColor::Palette(idx @ 0..=7) => TerminalColor::Palette(idx + 8),
+            other => other,
+        }
+    } else {
+        color
     }
 }
 
@@ -141,33 +263,36 @@ impl Terminal {
         program: Option<(String, Vec<String>)>,
         working_directory: Option<PathBuf>,
         extra_env: &crate::process::EnvOverrides,
-        shell_integration: bool,
-        clipboard_policy: ClipboardPolicy,
+        launch: TerminalLaunchConfig,
         tx: UnboundedSender<(u64, TermEvent)>,
     ) -> std::io::Result<Self> {
         let columns = columns.max(1);
         let screen_lines = screen_lines.max(1);
+        let term_name = launch.effective_term().to_string();
 
         let mut env = HashMap::new();
-        env.insert("TERM".to_string(), "xterm-256color".to_string());
+        env.insert("TERM".to_string(), term_name.clone());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         extra_env.apply_to_map(&mut env);
 
         let initial_cwd = working_directory.clone();
-        let command = match program {
-            Some((prog, args)) => ShellCommand::command(prog, args, working_directory, env),
-            None => ShellCommand::default_shell(true, working_directory, env, shell_integration),
+        let command = build_shell_command(program, &launch, working_directory, env);
+
+        let theme = TerminalTheme {
+            bold_is_bright: launch.bold_is_bright,
+            ..TerminalTheme::default()
         };
 
         let config = TerminalConfiguration {
             cols: columns,
             rows: screen_lines,
-            max_scrollback: SCROLLING_HISTORY,
-            term: "xterm-256color".to_string(),
+            max_scrollback: launch.scrollback,
+            theme,
+            cursor_shape: launch.cursor_shape,
+            term: term_name,
             term_program: "Macros".to_string(),
             term_program_version: env!("CARGO_PKG_VERSION").to_string(),
-            clipboard_policy,
-            ..TerminalConfiguration::default()
+            clipboard_policy: launch.clipboard_policy,
         };
 
         let session = TerminalSession::new(config);
@@ -251,6 +376,10 @@ impl Terminal {
 
     pub fn set_clipboard_policy(&self, policy: ClipboardPolicy) {
         self.session.set_clipboard_policy(policy);
+    }
+
+    pub fn set_cursor_shape(&self, shape: TermCursorShape) {
+        self.session.set_cursor_shape(shape);
     }
 
     pub fn respond_clipboard_query(&self, selection: &str, text: &str) {
@@ -430,7 +559,13 @@ impl Terminal {
     /// / `default_bg` are the editor theme's terminal colors (`0xRRGGBB`), used
     /// for cells that reference the default foreground/background; `ansi` is the
     /// theme's 16 system colors (see [`DEFAULT_ANSI16`]).
-    pub fn snapshot(&self, default_fg: u32, default_bg: u32, ansi: &[u32; 16]) -> TermSnapshot {
+    pub fn snapshot(
+        &self,
+        default_fg: u32,
+        default_bg: u32,
+        ansi: &[u32; 16],
+        bold_is_bright: bool,
+    ) -> TermSnapshot {
         let dfg = TerminalRgb::from_hex(default_fg);
         let dbg = TerminalRgb::from_hex(default_bg);
         let sys = ansi.map(TerminalRgb::from_hex);
@@ -447,13 +582,14 @@ impl Terminal {
                         continue;
                     }
                     let style = snap.styles.get(cell.style_id);
-                    let mut fg_rgb = snap.palette.resolve_with_host_theme(
+                    let fg_color = resolve_bold_fg_color(
                         style.foreground,
-                        true,
-                        &sys,
-                        dfg,
-                        dbg,
+                        style.flags.contains(StyleFlags::BOLD),
+                        bold_is_bright,
                     );
+                    let mut fg_rgb = snap
+                        .palette
+                        .resolve_with_host_theme(fg_color, true, &sys, dfg, dbg);
                     let mut bg_rgb = snap.palette.resolve_with_host_theme(
                         style.background,
                         false,
@@ -549,7 +685,7 @@ impl Terminal {
                     Some(TermCursor {
                         col: ccol,
                         row: crow,
-                        block: !matches!(snap.cursor.shape, CursorShape::Bar),
+                        shape: snap.cursor.shape,
                     })
                 } else {
                     None
@@ -868,8 +1004,8 @@ pub struct TermCell {
 pub struct TermCursor {
     pub col: usize,
     pub row: usize,
-    /// Block cursor (vs. a thin beam).
-    pub block: bool,
+    /// Cursor shape (`Block`, `Bar`, or `Underline`).
+    pub shape: TermCursorShape,
 }
 
 /// The 16 system colors used when a theme sets no `terminal-color-N` face —
@@ -953,8 +1089,10 @@ mod tests {
             )),
             None,
             &Default::default(),
-            false,
-            ClipboardPolicy::WriteOnly,
+            TerminalLaunchConfig {
+                shell_integration: false,
+                ..TerminalLaunchConfig::default()
+            },
             tx,
         )
         .expect("spawn pty");
@@ -962,7 +1100,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
-            let snap = term.snapshot(0xffffff, 0x000000, &DEFAULT_ANSI16);
+            let snap = term.snapshot(0xffffff, 0x000000, &DEFAULT_ANSI16, false);
             found = snap.cells.iter().map(|c| c.ch).collect();
             if found.contains("ZXCV") {
                 break;
@@ -998,8 +1136,10 @@ mod tests {
             )),
             None,
             &Default::default(),
-            false,
-            ClipboardPolicy::WriteOnly,
+            TerminalLaunchConfig {
+                shell_integration: false,
+                ..TerminalLaunchConfig::default()
+            },
             tx,
         )
         .expect("spawn pty");
@@ -1007,7 +1147,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
-            let snap = term.snapshot(0xffffff, 0x000000, &DEFAULT_ANSI16);
+            let snap = term.snapshot(0xffffff, 0x000000, &DEFAULT_ANSI16, false);
             found = snap.cells.iter().map(|c| c.ch).collect();
             if found.contains("DA1OK") {
                 break;
@@ -1035,15 +1175,17 @@ mod tests {
             )),
             None,
             &Default::default(),
-            false,
-            ClipboardPolicy::WriteOnly,
+            TerminalLaunchConfig {
+                shell_integration: false,
+                ..TerminalLaunchConfig::default()
+            },
             tx,
         )
         .expect("spawn pty");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let snap = term.snapshot(0xffffff, 0x000000, &DEFAULT_ANSI16);
+            let snap = term.snapshot(0xffffff, 0x000000, &DEFAULT_ANSI16, false);
             let row0: String = snap.cells.iter().map(|c| c.ch).collect();
             if row0.contains("ABCD") || std::time::Instant::now() >= deadline {
                 break;
@@ -1072,6 +1214,120 @@ mod tests {
             parse_clipboard_policy("unknown"),
             ClipboardPolicy::WriteOnly
         );
+    }
+
+    #[test]
+    fn cursor_shape_parsing() {
+        assert_eq!(parse_cursor_shape("block"), TermCursorShape::Block);
+        assert_eq!(parse_cursor_shape("bar"), TermCursorShape::Bar);
+        assert_eq!(parse_cursor_shape("BEAM"), TermCursorShape::Bar);
+        assert_eq!(parse_cursor_shape("underline"), TermCursorShape::Underline);
+        assert_eq!(parse_cursor_shape("unknown"), TermCursorShape::Block);
+    }
+
+    #[test]
+    fn bold_is_bright_promotes_only_ansi_0_to_7() {
+        assert_eq!(
+            resolve_bold_fg_color(TerminalColor::Palette(1), true, true),
+            TerminalColor::Palette(9)
+        );
+        assert_eq!(
+            resolve_bold_fg_color(TerminalColor::Palette(7), true, true),
+            TerminalColor::Palette(15)
+        );
+        // Bright colors (8..=15), 256-palette colors, default, and non-bold cells are unchanged.
+        assert_eq!(
+            resolve_bold_fg_color(TerminalColor::Palette(9), true, true),
+            TerminalColor::Palette(9)
+        );
+        assert_eq!(
+            resolve_bold_fg_color(TerminalColor::Palette(196), true, true),
+            TerminalColor::Palette(196)
+        );
+        assert_eq!(
+            resolve_bold_fg_color(TerminalColor::Palette(1), false, true),
+            TerminalColor::Palette(1)
+        );
+        assert_eq!(
+            resolve_bold_fg_color(TerminalColor::Palette(1), true, false),
+            TerminalColor::Palette(1)
+        );
+    }
+
+    #[test]
+    fn build_shell_command_respects_custom_shell_and_login_option() {
+        let mut launch = TerminalLaunchConfig {
+            shell: "/bin/sh".to_string(),
+            login_shell: false,
+            shell_integration: false,
+            ..TerminalLaunchConfig::default()
+        };
+        let cmd = build_shell_command(None, &launch, None, HashMap::new());
+        assert_eq!(cmd.executable, "/bin/sh");
+        assert!(cmd.arguments.is_empty());
+
+        launch.login_shell = true;
+        let cmd = build_shell_command(None, &launch, None, HashMap::new());
+        assert_eq!(cmd.executable, "/bin/sh");
+        #[cfg(unix)]
+        assert_eq!(cmd.arguments, vec!["-l".to_string()]);
+
+        // Explicit program overrides `terminal-shell`.
+        let cmd = build_shell_command(
+            Some(("htop".to_string(), vec!["-d".to_string(), "5".to_string()])),
+            &launch,
+            None,
+            HashMap::new(),
+        );
+        assert_eq!(cmd.executable, "htop");
+        assert_eq!(cmd.arguments, vec!["-d".to_string(), "5".to_string()]);
+    }
+
+    #[test]
+    fn launch_config_reads_settings_and_falls_back_on_blank_term() {
+        let mut settings = crate::settings::Settings::default();
+        settings.set(
+            "terminal-scrollback".into(),
+            crate::settings::OptionValue::Int(25_000),
+        );
+        settings.set(
+            "terminal-shell".into(),
+            crate::settings::OptionValue::Str("/opt/homebrew/bin/fish".into()),
+        );
+        settings.set(
+            "terminal-login-shell".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+        settings.set(
+            "terminal-term".into(),
+            crate::settings::OptionValue::Str("   ".into()),
+        );
+        settings.set(
+            "terminal-cursor-style".into(),
+            crate::settings::OptionValue::Str("underline".into()),
+        );
+        settings.set(
+            "terminal-bold-is-bright".into(),
+            crate::settings::OptionValue::Bool(true),
+        );
+        settings.set(
+            "terminal-shell-integration".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+        settings.set(
+            "terminal-clipboard-policy".into(),
+            crate::settings::OptionValue::Str("deny".into()),
+        );
+
+        let launch = TerminalLaunchConfig::from_settings(&settings);
+        assert_eq!(launch.scrollback, 25_000);
+        assert_eq!(launch.shell, "/opt/homebrew/bin/fish");
+        assert!(!launch.login_shell);
+        assert_eq!(launch.effective_term(), "xterm-256color");
+        assert_eq!(launch.cursor_shape, TermCursorShape::Underline);
+        assert!(launch.bold_is_bright);
+        assert!(!launch.shell_integration);
+        assert_eq!(launch.clipboard_policy, ClipboardPolicy::Deny);
     }
 
     #[test]

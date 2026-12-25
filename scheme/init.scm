@@ -60,10 +60,20 @@
 ;; Initial buffer opened when Macros launches with no files and no restored
 ;; session: "terminal" (default), "welcome", or "scratch".
 (set-option "startup-buffer" "terminal")
+;; Embedded terminal options (defaults live in Rust; override them here).
 ;; A live terminal grabs the keyboard; let M-x and M-: through to the editor
 ;; (C-x, Cmd chords, and the alt leader always pass through; set to "" to send
 ;; M-x/M-: to the shell as well).
 (set-option "terminal-passthrough-keys" "alt-x alt-:")
+;; (set-option "terminal-shell" "")                 ; "" = OS default ($SHELL); e.g. "/bin/zsh"
+;; (set-option "terminal-login-shell" #t)           ; launch the shell as a login shell (-l on Unix)
+;; (set-option "terminal-term" "xterm-256color")    ; TERM environment variable
+;; (set-option "terminal-scrollback" 10000)         ; scrollback history lines (0..1000000)
+;; (set-option "terminal-cursor-style" "block")     ; "block", "bar", or "underline"
+;; (set-option "terminal-bold-is-bright" #f)        ; map bold ANSI 0..7 to bright 8..15
+;; (set-option "terminal-shell-integration" #t)     ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
+;; (set-option "terminal-clipboard-policy" "write-only") ; OSC 52: "write-only", "allow", or "deny"
+;; (set-option "terminal-prompt-gutter" #f)         ; optional OSC 133 status bars in the left gutter
 ;; Width (px) of the line between split windows. Also the drag-to-resize hit
 ;; area — raise it (e.g. 3) if the divider is hard to grab with the mouse.
 (set-option "divider-width" 1)

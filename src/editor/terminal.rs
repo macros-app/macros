@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use gpui::{Context, Pixels, Point, RenderImage};
 
-use crate::terminal::{Side, TermEvent, TermLinkTarget, Terminal, parse_clipboard_policy};
+use crate::terminal::{
+    Side, TermEvent, TermLinkTarget, Terminal, TerminalLaunchConfig, parse_clipboard_policy,
+};
 use rustty::{
     ClipboardPolicy, InputEncoder, KeyEvent, KeyModifiers, KittyKeyboardFlags, SearchMatch,
     TerminalKey, TerminalModes,
@@ -168,9 +170,7 @@ impl Editor {
             Some(std::path::PathBuf::from(directory))
         };
 
-        let settings = cx.global::<crate::settings::Settings>();
-        let shell_integration = settings.terminal_shell_integration();
-        let clipboard_policy = parse_clipboard_policy(settings.terminal_clipboard_policy());
+        let launch = TerminalLaunchConfig::from_settings(cx.global::<crate::settings::Settings>());
 
         match Terminal::new(
             id,
@@ -182,8 +182,7 @@ impl Editor {
             program,
             cwd,
             &env,
-            shell_integration,
-            clipboard_policy,
+            launch,
             self.term_events_tx.clone(),
         ) {
             Ok(terminal) => {
@@ -483,10 +482,11 @@ impl Editor {
         default_fg: u32,
         default_bg: u32,
         ansi: &[u32; 16],
+        bold_is_bright: bool,
     ) -> Option<crate::terminal::TermSnapshot> {
         self.terminals
             .get(&id)
-            .map(|t| t.snapshot(default_fg, default_bg, ansi))
+            .map(|t| t.snapshot(default_fg, default_bg, ansi, bold_is_bright))
             .or_else(|| {
                 self.multiplexer_clients
                     .remote_terminals

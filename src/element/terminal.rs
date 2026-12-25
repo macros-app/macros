@@ -6,7 +6,7 @@ use gpui::{
     ColorExt, Corners, CursorStyle, Hitbox, HitboxBehavior, RenderImage, StrikethroughStyle,
 };
 
-use crate::terminal::{TermPromptMark, TermUnderline};
+use crate::terminal::{TermCursorShape, TermPromptMark, TermUnderline};
 
 use super::*;
 
@@ -149,6 +149,7 @@ impl Element for TerminalElement {
         let settings = cx.global::<crate::settings::Settings>();
         let cursor_width = px(settings.cursor_width());
         let show_prompt_gutter = settings.terminal_prompt_gutter();
+        let bold_is_bright = settings.terminal_bold_is_bright();
         let prompt_ok_color = theme.color(
             "terminal-prompt-ok",
             theme.color("magit-gutter-added", rgb(0x3fb950)),
@@ -181,7 +182,10 @@ impl Element for TerminalElement {
         let id = self.id;
         // Peek snapshot first to know whether semantic prompt marks are present so
         // gutter width is factored into the column count accurately.
-        let snapshot = self.editor.read(cx).terminal_snapshot(id, dfg, dbg, &ansi);
+        let snapshot = self
+            .editor
+            .read(cx)
+            .terminal_snapshot(id, dfg, dbg, &ansi, bold_is_bright);
         let has_prompt_marks = show_prompt_gutter
             && snapshot
                 .as_ref()
@@ -218,7 +222,9 @@ impl Element for TerminalElement {
             );
         });
         let snapshot = if resized {
-            self.editor.read(cx).terminal_snapshot(id, dfg, dbg, &ansi)
+            self.editor
+                .read(cx)
+                .terminal_snapshot(id, dfg, dbg, &ansi, bold_is_bright)
         } else {
             snapshot
         };
@@ -569,19 +575,26 @@ impl Element for TerminalElement {
             if let Some(cur) = snapshot.cursor {
                 let x = origin_x + em * cur.col as f32;
                 let y = bounds.top() + line_height * cur.row as f32;
-                let (w, mut color) = if cur.block {
-                    (em, cursor_color)
-                } else {
-                    (cursor_width, cursor_color)
+                let (cur_bounds, color) = match cur.shape {
+                    TermCursorShape::Block => {
+                        let mut c = cursor_color;
+                        // A block cursor is translucent so the glyph under it stays legible.
+                        c.alpha *= BLOCK_CURSOR_ALPHA;
+                        (Bounds::new(point(x, y), size(em, line_height)), c)
+                    }
+                    TermCursorShape::Bar => (
+                        Bounds::new(point(x, y), size(cursor_width, line_height)),
+                        cursor_color,
+                    ),
+                    TermCursorShape::Underline => {
+                        let h = cursor_width.min(line_height);
+                        (
+                            Bounds::new(point(x, y + line_height - h), size(em, h)),
+                            cursor_color,
+                        )
+                    }
                 };
-                // A block cursor is translucent so the glyph under it stays legible.
-                if cur.block {
-                    color.alpha *= BLOCK_CURSOR_ALPHA;
-                }
-                cursor = Some(
-                    PaintQuad::new(Bounds::new(point(x, y), size(w, line_height)))
-                        .background(color),
-                );
+                cursor = Some(PaintQuad::new(cur_bounds).background(color));
             }
         }
 

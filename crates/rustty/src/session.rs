@@ -285,6 +285,16 @@ impl TerminalSession {
             .with_terminal_locked(|t| t.clipboard_policy = policy);
     }
 
+    pub fn set_cursor_shape(&self, shape: crate::grid::CursorShape) {
+        let generation = self.inner.with_terminal_locked(|t| {
+            t.primary_screen.cursor.shape = shape;
+            t.alternate_screen.cursor.shape = shape;
+            t.generation()
+        });
+        self.inner
+            .broadcast(TerminalEvent::DidUpdate { generation });
+    }
+
     // --- Stream Feeding, Snapshots, Scrollback & Resizing -------------------
 
     /// Feeds raw bytes directly into the VT emulator (useful for synthetic/offline testing).

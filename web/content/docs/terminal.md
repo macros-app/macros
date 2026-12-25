@@ -51,7 +51,7 @@ Two more ways out of the shell:
 Macros ships **zero-config shell integration** for **`zsh`**, **`bash`**, and **`fish`**, enabled by default (`terminal-shell-integration`). It injects temporary shim hooks when spawning your shell — without editing your dotfiles — to emit `OSC 7` (current working directory) and `OSC 133` (semantic prompt boundaries and command exit status):
 
 - **Live working directory (`OSC 7`).** As you `cd` in the terminal, Macros tracks the directory automatically. `(buffer-directory)`, <kbd>C-x C-f</kbd>, `grep`, and shell commands all follow the terminal's current directory, and **`terminal-cwd-hook`** fires with the new path whenever it changes.
-- **Prompt gutter & navigation (`OSC 133`).** Each command prompt gets a status bar in the left gutter (green for exit 0, red for non-zero exit, neutral for the active prompt — toggled via `terminal-prompt-gutter`). Jump between commands or copy the last command's output with:
+- **Semantic prompt navigation (`OSC 133`).** Jump between commands or copy the last command's output with the shortcuts below. (An optional left-gutter status bar per prompt can be enabled via `(set-option "terminal-prompt-gutter" #t)` — off by default.)
 
 | Key | Command | Action |
 | --- | --- | --- |
@@ -77,9 +77,17 @@ Press <kbd>Cmd-F</kbd> (or run <kbd>M-x</kbd> `term-search`) to run a smart-case
 
 ## Options & faces
 
+All terminal settings are exposed as Scheme configuration options via `set-option` / `get-option`:
+
 ```scheme
+(set-option "terminal-shell"             "")            ; "" = OS default ($SHELL); e.g. "/bin/zsh"
+(set-option "terminal-login-shell"       #t)            ; launch the shell as a login shell (-l on Unix)
+(set-option "terminal-term"              "xterm-256color") ; TERM environment variable
+(set-option "terminal-scrollback"        10000)         ; scrollback history lines (0..1000000)
+(set-option "terminal-cursor-style"      "block")       ; "block" | "bar" | "underline"
+(set-option "terminal-bold-is-bright"    #f)            ; map bold ANSI 0..7 colors to bright 8..15
 (set-option "terminal-shell-integration" #t)            ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
-(set-option "terminal-prompt-gutter"     #t)            ; OSC 133 prompt status bars in the left gutter
+(set-option "terminal-prompt-gutter"     #f)            ; optional OSC 133 prompt status bars in the left gutter
 (set-option "terminal-clipboard-policy"  "write-only")  ; "write-only" | "allow" | "deny"
 (set-option "terminal-passthrough-keys"  "alt-x alt-:") ; editor chords kept out of the PTY
 ```

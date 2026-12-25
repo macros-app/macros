@@ -2854,7 +2854,7 @@ fn build_text_meta(doc: &Document) -> TextMeta {
 }
 
 fn snapshot_terminal(term: &Terminal) -> WireTermSnapshot {
-    let snap = term.snapshot(0xdddddd, 0x1e1e1e, &crate::terminal::DEFAULT_ANSI16);
+    let snap = term.snapshot(0xdddddd, 0x1e1e1e, &crate::terminal::DEFAULT_ANSI16, false);
     let mut by_row: Vec<Vec<crate::terminal::TermCell>> =
         (0..snap.rows).map(|_| Vec::new()).collect();
     for cell in snap.cells {

@@ -273,7 +273,13 @@ const OPTIONS: &[OptionSpec] = &[
     flag("multiplexer-auto-reconnect", false),
     flag("terminal-shell-integration", true),
     text("terminal-clipboard-policy", "write-only"),
-    flag("terminal-prompt-gutter", true),
+    flag("terminal-prompt-gutter", false),
+    int("terminal-scrollback", 10_000, Some(0.0), Some(1_000_000.0)),
+    text("terminal-shell", ""),
+    flag("terminal-login-shell", true),
+    text("terminal-term", "xterm-256color"),
+    text("terminal-cursor-style", "block"),
+    flag("terminal-bold-is-bright", false),
     flag("server", true),
 ];
 
@@ -715,8 +721,20 @@ impl Settings {
         terminal_shell_integration: bool("terminal-shell-integration");
         /// OSC 52 terminal clipboard policy (`"write-only"`, `"allow"`, or `"deny"`).
         terminal_clipboard_policy: str("terminal-clipboard-policy");
-        /// Show OSC 133 command status indicators in a narrow terminal gutter.
+        /// Show OSC 133 command status indicators in a narrow terminal gutter (off by default).
         terminal_prompt_gutter: bool("terminal-prompt-gutter");
+        /// Maximum scrollback history lines kept per terminal (0..=1_000_000).
+        terminal_scrollback: usize("terminal-scrollback");
+        /// Shell executable override for new terminals (empty = OS default `$SHELL`).
+        terminal_shell: str("terminal-shell");
+        /// Launch the terminal shell as a login shell (`-l` on Unix).
+        terminal_login_shell: bool("terminal-login-shell");
+        /// Value of the `TERM` environment variable for embedded terminals.
+        terminal_term: str("terminal-term");
+        /// Default terminal cursor shape (`"block"`, `"bar"`, or `"underline"`).
+        terminal_cursor_style: str("terminal-cursor-style");
+        /// Render bold text using ANSI colors 0..=7 with bright variants 8..=15.
+        terminal_bold_is_bright: bool("terminal-bold-is-bright");
     }
 }
 
@@ -834,6 +852,15 @@ mod tests {
         assert!(s.electric_indent());
         assert!(s.show_paren_for(Some("rust")));
         assert_eq!(s.terminal_passthrough_keys(), "alt-x alt-:");
+        assert!(s.terminal_shell_integration());
+        assert_eq!(s.terminal_clipboard_policy(), "write-only");
+        assert!(!s.terminal_prompt_gutter());
+        assert_eq!(s.terminal_scrollback(), 10_000);
+        assert_eq!(s.terminal_shell(), "");
+        assert!(s.terminal_login_shell());
+        assert_eq!(s.terminal_term(), "xterm-256color");
+        assert_eq!(s.terminal_cursor_style(), "block");
+        assert!(!s.terminal_bold_is_bright());
         assert!(KNOWN_OPTIONS.contains(&"startup-buffer"));
         assert_eq!(s.completion_style(), CompletionStyle::Popup);
         assert!(s.completion_auto());
@@ -979,6 +1006,10 @@ mod tests {
         assert_eq!(s.helm_height(), 0.95);
         s.set("completion-max-rows".into(), OptionValue::Int(0)); // below the 1 min
         assert_eq!(s.completion_max_rows(), 1);
+        s.set("terminal-scrollback".into(), OptionValue::Int(-10));
+        assert_eq!(s.terminal_scrollback(), 0);
+        s.set("terminal-scrollback".into(), OptionValue::Int(5_000_000));
+        assert_eq!(s.terminal_scrollback(), 1_000_000);
     }
 
     #[test]

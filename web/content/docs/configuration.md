@@ -101,10 +101,16 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "startup-buffer"      "terminal") ; empty-launch buffer: "terminal", "welcome", or "scratch"
 
 ;; Terminal — see Terminal
-(set-option "terminal-passthrough-keys"  "alt-x alt-:") ; chords a live terminal hands to the editor
-(set-option "terminal-shell-integration" #t)            ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
-(set-option "terminal-clipboard-policy"  "write-only")  ; OSC 52: "write-only" | "allow" | "deny"
-(set-option "terminal-prompt-gutter"     #t)            ; OSC 133 prompt status bars in the left gutter
+(set-option "terminal-passthrough-keys"  "alt-x alt-:")    ; chords a live terminal hands to the editor
+(set-option "terminal-shell"             "")               ; "" = OS default ($SHELL); e.g. "/bin/zsh"
+(set-option "terminal-login-shell"       #t)               ; launch the shell as a login shell (-l on Unix)
+(set-option "terminal-term"              "xterm-256color") ; TERM environment variable
+(set-option "terminal-scrollback"        10000)            ; scrollback history lines (0..1000000)
+(set-option "terminal-cursor-style"      "block")          ; "block" | "bar" | "underline"
+(set-option "terminal-bold-is-bright"    #f)               ; map bold ANSI 0..7 colors to bright 8..15
+(set-option "terminal-shell-integration" #t)               ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
+(set-option "terminal-clipboard-policy"  "write-only")     ; OSC 52: "write-only" | "allow" | "deny"
+(set-option "terminal-prompt-gutter"     #f)               ; optional OSC 133 prompt status bars in the left gutter
 
 ;; Files on disk & updates
 (set-option "auto-revert"       #f) ; re-read a buffer when its file changes on disk
