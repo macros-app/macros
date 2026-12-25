@@ -247,6 +247,40 @@ pub fn effective_command(id: &str, cfg: Option<&SavedLspConfig>) -> String {
         .unwrap_or_default()
 }
 
+/// Split a command string into `(program, args...)`, honoring single and double
+/// quotes so executable paths or arguments containing spaces work consistently
+/// across PATH detection and process spawning.
+pub fn split_command(command: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut has_token = false;
+    for ch in command.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            has_token = true;
+        } else if ch.is_whitespace() {
+            if has_token {
+                parts.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+    if has_token {
+        parts.push(current);
+    }
+    parts
+}
+
 /// Extract the executable token from a shell command string (handles simple
 /// leading quotes or plain whitespace separation).
 pub fn command_binary(command: &str) -> Option<&str> {
@@ -537,5 +571,13 @@ mod tests {
             c,
             crate::script::EditorCommand::SetLspFormatOnSave(l, false) if l == "rust"
         )));
+    }
+
+    #[test]
+    fn split_command_handles_quoted_paths_with_spaces() {
+        assert_eq!(
+            split_command("  \"/opt/my lsp/bin\" --stdio '--flag=a b'"),
+            vec!["/opt/my lsp/bin", "--stdio", "--flag=a b"]
+        );
     }
 }

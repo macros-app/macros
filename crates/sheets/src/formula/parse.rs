@@ -479,20 +479,30 @@ impl Parser {
 
     fn postfix(&mut self) -> Result<Expr, ParseError> {
         let mut e = self.primary()?;
+        let base_height = self.height;
         loop {
             match self.peek() {
                 Tok::Op("%") => {
+                    if self.height >= MAX_HEIGHT {
+                        self.height = base_height;
+                        return Err(self.err("formula is nested too deeply"));
+                    }
+                    self.height += 1;
                     self.next();
                     e = Expr::Percent(Box::new(e));
                 }
                 Tok::Op("#") => {
                     if !is_cell(&e) {
+                        self.height = base_height;
                         return Err(self.err("'#' follows a single cell (A1#)"));
                     }
                     self.next();
                     e = Expr::Spill(Box::new(e));
                 }
-                _ => return Ok(e),
+                _ => {
+                    self.height = base_height;
+                    return Ok(e);
+                }
             }
         }
     }
@@ -970,5 +980,11 @@ mod tests {
             let p2 = parse(&printed).unwrap_or_else(|e| panic!("{src} -> {printed}: {e}"));
             assert_eq!(p1, p2, "{src} -> {printed}");
         }
+    }
+
+    #[test]
+    fn postfix_percent_chain_respects_max_height() {
+        let deep = format!("=1{}", "%".repeat(MAX_HEIGHT + 10));
+        assert!(parse(&deep).is_err());
     }
 }

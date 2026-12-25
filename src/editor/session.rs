@@ -332,12 +332,14 @@ impl Editor {
                 doc.selection_reversed = false;
                 continue;
             }
+            let stamp = crate::save::stamp(&path);
             let Ok(bytes) = std::fs::read(&path) else {
                 continue; // vanished / unreadable: skip silently
             };
             let Some(name) = path.file_name().map(|f| f.to_string_lossy().into_owned()) else {
                 continue;
             };
+            crate::save::note_synced(&path, stamp, &bytes);
             // A binary file comes back as the hex buffer it was.
             let contents = match String::from_utf8(bytes) {
                 Ok(text) if !crate::hexview::looks_binary(text.as_bytes()) => text,
@@ -360,7 +362,9 @@ impl Editor {
             // Two restored `mod.rs` files get distinct names (`mod.rs<a>`), as
             // a visit would give them — buffer names are identity everywhere.
             let name = self.unique_buffer_name(&name, &path);
+            let read_only = !crate::save::writable(&path);
             let mut doc = make_document(name, Some(path), &contents);
+            doc.read_only = read_only;
             doc.selected_range = p..p;
             doc.selection_reversed = false;
             self.inactive.push(doc);

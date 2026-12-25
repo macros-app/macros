@@ -147,8 +147,8 @@ impl RemoteTerminalState {
                 block: true,
             });
         crate::terminal::TermSnapshot {
-            cols: self.snapshot.cols as usize,
-            rows: self.snapshot.rows as usize,
+            cols: (self.snapshot.cols as usize).max(1),
+            rows: (self.snapshot.rows as usize).max(1),
             cells,
             cursor,
             selection: None,

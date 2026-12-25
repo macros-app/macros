@@ -227,7 +227,7 @@ While a buffer is narrowed, the mode line shows `Narrow` after the mode names, a
 
 From Scheme, `(narrow-to-region start end)` narrows to explicit byte offsets. `(point-min)` and `(point-max)` return the accessible range, `(buffer-narrowed?)` reports whether the buffer is narrowed, and `(buffer-size)` is always the whole buffer's length. As in Emacs, offsets stay absolute while narrowed. To rewrite a whole buffer, replace `0` to `(buffer-size)`, not `(point-max)`.
 
-In a grid buffer, <kbd>C-x n n</kbd> and <kbd>C-x n w</kbd> keep their grid meaning (`grid-narrow-to-selection` / `grid-widen`; see [Grid](grid.md)).
+In a grid buffer, <kbd>C-x n n</kbd> and <kbd>C-x n w</kbd> keep their grid meaning (`grid-narrow-to-selection` / `grid-widen`; see [Grid](/docs/grid)).
 
 ## Comment toggling
 

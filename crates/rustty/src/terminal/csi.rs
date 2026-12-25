@@ -589,11 +589,11 @@ impl Terminal {
                 }
                 7 => self.modes.auto_wrap = enabled,
                 9 => {
-                    self.modes.mouse_tracking = if enabled {
-                        MouseTrackingMode::X10
-                    } else {
-                        MouseTrackingMode::None
-                    };
+                    if enabled {
+                        self.modes.mouse_tracking = MouseTrackingMode::X10;
+                    } else if self.modes.mouse_tracking == MouseTrackingMode::X10 {
+                        self.modes.mouse_tracking = MouseTrackingMode::None;
+                    }
                 }
                 12 => {
                     self.modes.cursor_blink = enabled;
@@ -613,25 +613,25 @@ impl Terminal {
                     }
                 }
                 1000 => {
-                    self.modes.mouse_tracking = if enabled {
-                        MouseTrackingMode::Normal
-                    } else {
-                        MouseTrackingMode::None
-                    };
+                    if enabled {
+                        self.modes.mouse_tracking = MouseTrackingMode::Normal;
+                    } else if self.modes.mouse_tracking == MouseTrackingMode::Normal {
+                        self.modes.mouse_tracking = MouseTrackingMode::None;
+                    }
                 }
                 1002 => {
-                    self.modes.mouse_tracking = if enabled {
-                        MouseTrackingMode::ButtonEvent
-                    } else {
-                        MouseTrackingMode::None
-                    };
+                    if enabled {
+                        self.modes.mouse_tracking = MouseTrackingMode::ButtonEvent;
+                    } else if self.modes.mouse_tracking == MouseTrackingMode::ButtonEvent {
+                        self.modes.mouse_tracking = MouseTrackingMode::None;
+                    }
                 }
                 1003 => {
-                    self.modes.mouse_tracking = if enabled {
-                        MouseTrackingMode::AnyEvent
-                    } else {
-                        MouseTrackingMode::None
-                    };
+                    if enabled {
+                        self.modes.mouse_tracking = MouseTrackingMode::AnyEvent;
+                    } else if self.modes.mouse_tracking == MouseTrackingMode::AnyEvent {
+                        self.modes.mouse_tracking = MouseTrackingMode::None;
+                    }
                 }
                 1004 => self.modes.focus_events = enabled,
                 1006 => {

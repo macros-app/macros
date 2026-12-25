@@ -328,7 +328,8 @@ impl FrameCtx<'_> {
         // `clip` is how many bytes that cut off the line's start.
         let (mut clipped, mut clip) = (false, 0);
         if let Some(n) = &self.narrow {
-            let (s, e) = (range.start.max(n.start), range.end.min(n.end).max(n.start));
+            let s = range.start.max(n.start).min(range.end);
+            let e = range.end.min(n.end).max(s);
             if (s..e) != range {
                 (clipped, clip) = (true, s - range.start);
                 text = text[clip..e - range.start].to_string();
@@ -1353,6 +1354,13 @@ impl Element for EditorElement {
                 }
             },
         );
+
+        let retired_term_images = self.editor.update(cx, |editor, _| {
+            editor.drain_orphan_retired_terminal_images()
+        });
+        for img in retired_term_images {
+            let _ = window.drop_image(img);
+        }
 
         // Report this pane's bounds for click-to-focus, and (for the selected
         // pane only) hand back the visible layout for hit-testing / IME / cursor.

@@ -565,6 +565,21 @@ fn spell_pipe_output_reassembles_chunks_and_fires_on_final_terminator() {
     // FIFO drained; nothing left buffered.
     assert_eq!(val("(length *spell-pipe-fifo*)"), "0");
     assert_eq!(val("(string-length *spell-pipe-buf*)"), "0");
+
+    // Also verify real `make-process` line-by-line delivery (no trailing `\n`).
+    let _ = engine
+        .eval(
+            r#"(set! *spell-errors* '())
+               (set! *spell-pipe-fifo*
+                 (list (list 0 "helllo world" #t (buffer-tick) (current-buffer))))"#,
+        )
+        .unwrap();
+    let _ = engine
+        .eval(r#"(spell--pipe-output "& helllo 2 1: hello, hell")"#)
+        .unwrap();
+    let _ = engine.eval(r#"(spell--pipe-output "")"#).unwrap();
+    assert_eq!(val("(length *spell-errors*)"), "1");
+    assert_eq!(val("(length *spell-pipe-fifo*)"), "0");
 }
 
 #[test]

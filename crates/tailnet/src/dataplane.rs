@@ -428,6 +428,8 @@ struct PipeInner {
     tx: VecDeque<u8>,
     closed_rx: bool,
     closed_tx: bool,
+    /// Socket is completely gone/dropped; `tx` will never be drained again.
+    net_closed: bool,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     nonblocking: bool,
@@ -483,6 +485,16 @@ impl ChannelPipe {
         let (lock, cv) = &*self.inner;
         let mut g = lock.lock().unwrap();
         g.closed_rx = true;
+        cv.notify_all();
+    }
+
+    /// Mark both directions dead once the underlying TCP socket is removed or dropped
+    /// so blocked writers return `BrokenPipe` instead of waiting forever.
+    pub fn mark_net_dead(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut g = lock.lock().unwrap();
+        g.closed_rx = true;
+        g.net_closed = true;
         cv.notify_all();
     }
 
@@ -548,7 +560,7 @@ impl Write for ChannelPipe {
         let (lock, cv) = &*self.inner;
         let mut g = lock.lock().unwrap();
         let deadline = g.write_timeout.map(|d| Instant::now() + d);
-        while g.tx.len() >= CHANNEL_PIPE_TX_CAP && !g.closed_tx {
+        while g.tx.len() >= CHANNEL_PIPE_TX_CAP && !(g.closed_tx || g.net_closed) {
             if g.nonblocking {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -565,7 +577,10 @@ impl Write for ChannelPipe {
                 }
                 let (ng, res) = cv.wait_timeout(g, dl - now).unwrap();
                 g = ng;
-                if res.timed_out() && g.tx.len() >= CHANNEL_PIPE_TX_CAP && !g.closed_tx {
+                if res.timed_out()
+                    && g.tx.len() >= CHANNEL_PIPE_TX_CAP
+                    && !(g.closed_tx || g.net_closed)
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "tailnet write timeout",
@@ -575,7 +590,7 @@ impl Write for ChannelPipe {
                 g = cv.wait(g).unwrap();
             }
         }
-        if g.closed_tx {
+        if g.closed_tx || g.net_closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "tailnet stream closed",
@@ -849,7 +864,7 @@ impl TailnetDataPlane {
                 sock.close();
             }
             if !sock.is_active() || sock.state() == TcpState::Closed {
-                conn.pipe.mark_net_closed();
+                conn.pipe.mark_net_dead();
                 to_remove.push(idx);
             }
         }
@@ -920,7 +935,7 @@ impl TailnetDataPlane {
 impl Drop for TailnetDataPlane {
     fn drop(&mut self) {
         for conn in &self.active {
-            conn.pipe.mark_net_closed();
+            conn.pipe.mark_net_dead();
         }
     }
 }

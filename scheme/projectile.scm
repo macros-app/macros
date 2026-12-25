@@ -203,7 +203,7 @@
 (define-key "fundamental" "ctrl-c p f" 'projectile-find-file)
 (define-key "fundamental" "ctrl-c p p" 'projectile-switch-project)
 (define-key "fundamental" "ctrl-c p g" 'projectile-grep)
-(define-key "fundamental" "ctrl-c p G" 'projectile-grep-buffer)
+(define-key "fundamental" "ctrl-c p shift-g" 'projectile-grep-buffer)
 
 ;; grep results buffer: occur's view keys (RET/mouse visit, n/p, e / C-c C-p
 ;; to edit, q to close). Its `g` (grep again) is grep.scm's `grep-again`,

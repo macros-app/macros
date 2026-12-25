@@ -256,7 +256,8 @@ impl Editor {
         self.undo_grouping.boundary(); // next edit branches a new node
         self.active.modified = true;
         self.parse_full();
-        self.collapse_to(self.active.buffer.snap(cursor));
+        let clamped = self.clamp_accessible(self.active.buffer.snap(cursor));
+        self.collapse_to(clamped);
         self.ensure_cursor_visible();
         // Emacs runs `after-change-functions` for undo like any other edit —
         // this is what schedules org/markdown's debounced refontify.
@@ -301,6 +302,18 @@ impl Editor {
             self.echo("No further undo information", cx);
             return;
         };
+        if let Some(acc) = &self.active.narrow {
+            let outside = group
+                .iter()
+                .any(|r| r.at < acc.start || r.at.saturating_add(r.inserted.len()) > acc.end);
+            if outside {
+                self.echo(
+                    "Changes to be undone are outside visible portion of buffer",
+                    cx,
+                );
+                return;
+            }
+        }
         // Undo mutates the buffer directly (below), bypassing `edit()` — so the
         // ghost suggestion must be dropped here too, or a stale one could
         // re-anchor over rewritten content when a later move/redo puts point
@@ -355,6 +368,18 @@ impl Editor {
             self.echo("No further redo information", cx);
             return;
         };
+        if let Some(acc) = &self.active.narrow {
+            let outside = group
+                .iter()
+                .any(|r| r.at < acc.start || r.at.saturating_add(r.removed.len()) > acc.end);
+            if outside {
+                self.echo(
+                    "Changes to be redone are outside visible portion of buffer",
+                    cx,
+                );
+                return;
+            }
+        }
         self.active.ghost = None; // direct buffer mutation, like undo() above
         // Re-apply the child's edit group forward: `inserted` over the removed
         // span.

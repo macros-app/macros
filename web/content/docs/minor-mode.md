@@ -23,7 +23,7 @@ Then `M-x my-mode` toggles it in the current buffer.
 
 ## How it works
 
-A minor mode is a real entry on the buffer's [mode stack](derived-mode), pushed **above** the major mode when enabled and removed when disabled. The editor owns the per-buffer state; Scheme is a thin layer on top. This gives minor modes the same machinery as major modes:
+A minor mode is a real entry on the buffer's [mode stack](/docs/derived-mode), pushed **above** the major mode when enabled and removed when disabled. The editor owns the per-buffer state; Scheme is a thin layer on top. This gives minor modes the same machinery as major modes:
 
 - **Keys** resolve over the stack top-down, so an enabled minor mode's bindings shadow the major mode's — as in Emacs.
 - **The mode line** renders the lighter straight from the stack entry.

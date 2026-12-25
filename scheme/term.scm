@@ -56,7 +56,7 @@
 (define-key "term" "cmd-up" 'term-prev-prompt)
 (define-key "term" "cmd-down" 'term-next-prompt)
 (define-key "term" "cmd-f" 'term-search)
-(define-key "term" "cmd-shift-c" 'term-copy-last-output)
+(define-key "term" "shift-cmd-c" 'term-copy-last-output)
 
 ;; When the shell exits (`exit`, C-d), kill its buffer rather than leave a dead
 ;; terminal behind. Opt out in init.scm with

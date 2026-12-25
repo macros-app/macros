@@ -521,17 +521,24 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| format!("invalid chunk size '{hex_part}'"))?;
         if chunk_len == 0 {
-            // Drain trailer lines up to final CRLF.
-            loop {
+            // Drain trailer lines up to final CRLF (bounded to avoid OOM on malformed input).
+            let mut trailer_bytes = 0u64;
+            for _ in 0..64 {
                 let mut trailer = String::new();
                 let tn = reader
+                    .by_ref()
+                    .take(MAX_HTTP_HEAD + 1)
                     .read_line(&mut trailer)
                     .map_err(|e| format!("read chunk trailer: {e}"))?;
+                trailer_bytes = trailer_bytes.saturating_add(tn as u64);
+                if trailer_bytes > MAX_HTTP_HEAD {
+                    return Err("HTTP chunk trailers exceeded header limit".into());
+                }
                 if tn == 0 || trailer == "\r\n" || trailer == "\n" {
-                    break;
+                    return Ok(out);
                 }
             }
-            return Ok(out);
+            return Err("too many HTTP chunk trailer lines".into());
         }
         if out.len().saturating_add(chunk_len) > max_bytes {
             return Err(format!("chunked body exceeded limit ({max_bytes} bytes)"));

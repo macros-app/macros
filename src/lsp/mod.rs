@@ -137,15 +137,17 @@ impl LspClient {
         root: &Path,
         env: &EnvOverrides,
     ) -> Result<(Self, UnboundedReceiver<Value>), String> {
-        // The command may include arguments, e.g. "typescript-language-server --stdio".
-        let mut parts = command.split_whitespace();
+        // The command may include quoted paths with spaces and arguments,
+        // e.g. `"/opt/my lsp/server" --stdio`.
+        let mut parts = crate::lsp_catalog::split_command(command).into_iter();
         let program = parts
             .next()
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "empty LSP command".to_string())?;
         // `Command::new` does no shell expansion, so expand a leading `~/` in the
         // program path ourselves — otherwise `~/.opam/…/ocaml_lsp` is looked up
         // as a literal path and fails with NotFound.
-        let program = crate::util::expand_tilde(program);
+        let program = crate::util::expand_tilde(&program);
         // Its own process group, so dropping the client takes down whatever a
         // wrapper (`npx`, `sh -c`, `opam exec`) spawned too, not just the
         // wrapper (mirrors `make-process` and DAP adapters).

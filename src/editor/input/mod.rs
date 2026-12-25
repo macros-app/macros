@@ -963,6 +963,9 @@ impl Editor {
         if self.transient.is_some() {
             return true; // transient is modal; unbound keys are ignored
         }
+        if self.vim.sub_confirm.is_some() {
+            return true; // `:s///c` is modal; action keys must not mutate the buffer
+        }
         if self.helm.is_some() {
             // Helm is modal: a key with no Helm meaning must still not edit or
             // move in the buffer underneath.

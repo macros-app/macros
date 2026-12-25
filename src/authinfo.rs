@@ -438,7 +438,11 @@ fn lookup(q: Query) -> Option<String> {
 fn save(q: Query, password: &str) -> Result<(), AuthError> {
     // A pasted key often carries a trailing newline; anything inside is an error.
     let password = password.trim_end_matches(['\r', '\n']);
-    if password.contains(['\r', '\n']) {
+    if password.contains(['\r', '\n'])
+        || q.host.contains(['\r', '\n'])
+        || q.user.contains(['\r', '\n'])
+        || q.port.contains(['\r', '\n'])
+    {
         return Err(AuthError::MultiLineSecret);
     }
     STORE.with_borrow_mut(|s| {

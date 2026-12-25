@@ -73,9 +73,7 @@
 
 ;; --- backend probe --------------------------------------------------------------
 (define (spell--pipe-program-exists?)
-  (> (string-length
-      (call-process "sh" (list "-c" (string-append "command -v " (shell-quote *spell-program*)))))
-     0))
+  (not (equal? (executable-find *spell-program*) "")))
 
 (define (spell--resolve-backend)
   (cond ((spell-native-available?) 'native)
@@ -190,17 +188,23 @@
       (substring line 0 (- (string-length line) 1))
       line))
 
-;; Stdout arrives in arbitrary chunks; keep the trailing partial line buffered.
+;; `make-process` delivers stdout one line at a time (with `\n` stripped),
+;; while callers/tests may also feed raw `\n`-delimited chunks. Handle both:
+;; dispatch directly when a single newline-free line arrives on an empty buffer,
+;; and reassemble across chunks whenever `\n` or buffered partial data is present.
 (define (spell--pipe-output chunk)
-  (set! *spell-pipe-buf* (string-append *spell-pipe-buf* chunk))
-  (let ((parts (split-many *spell-pipe-buf* "\n")))
-    (when (and (pair? parts) (pair? (cdr parts)))
-      (let loop ((ps parts))
-        (if (null? (cdr ps))
-            (set! *spell-pipe-buf* (car ps))
-            (begin
-              (spell--pipe-line (spell--strip-cr (car ps)))
-              (loop (cdr ps))))))))
+  (if (and (equal? *spell-pipe-buf* "") (not (string-contains? chunk "\n")))
+      (spell--pipe-line (spell--strip-cr chunk))
+      (begin
+        (set! *spell-pipe-buf* (string-append *spell-pipe-buf* chunk))
+        (let ((parts (split-many *spell-pipe-buf* "\n")))
+          (when (and (pair? parts) (pair? (cdr parts)))
+            (let loop ((ps parts))
+              (if (null? (cdr ps))
+                  (set! *spell-pipe-buf* (car ps))
+                  (begin
+                    (spell--pipe-line (spell--strip-cr (car ps)))
+                    (loop (cdr ps))))))))))
 
 (define (spell--pipe-line line)
   (cond

@@ -720,7 +720,12 @@ pub(crate) fn detect_file_ref_at(
     if chars.is_empty() || char_cols.len() != chars.len() {
         return None;
     }
-    let center = char_cols.iter().position(|&c| c == col || c + 1 == col)?;
+    let center = char_cols.iter().position(|&c| c == col).or_else(|| {
+        // Only match the trailing half (`c + 1`) of a double-width character.
+        char_cols.iter().enumerate().position(|(idx, &c)| {
+            c + 1 == col && char_cols.get(idx + 1).is_none_or(|&next| next > c + 1)
+        })
+    })?;
     if chars[center].is_whitespace() {
         return None;
     }
@@ -1078,7 +1083,8 @@ mod tests {
 
         let line = "error at (sample.rs:42:10): boom";
         let cols: Vec<usize> = (0..line.chars().count()).collect();
-        let (target, s, e) = detect_file_ref_at(line, &cols, 14, &dir).expect("should match");
+        // First char ('s' at col 10) must hit; preceding '(' at col 9 and trailing space must not.
+        let (target, s, e) = detect_file_ref_at(line, &cols, 10, &dir).expect("first char hit");
         assert_eq!(
             target,
             TermLinkTarget::File {
@@ -1088,6 +1094,7 @@ mod tests {
             }
         );
         assert_eq!(&line[s..=e], "sample.rs:42:10");
+        assert!(detect_file_ref_at(line, &cols, 8, &dir).is_none());
 
         // Non-existent path returns None.
         let miss = "missing.rs:10:2";

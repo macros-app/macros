@@ -60,4 +60,3 @@
 (define-key "fundamental" "ctrl-c ctrl-b" 'snippet-prev-field)
 
 (register-command 'yas-expand)
-(register-command 'yas-define-snippet)

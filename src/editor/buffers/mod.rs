@@ -216,6 +216,7 @@ impl Editor {
         // hook or process output surfaces a different buffer.
         self.last_yank = None;
         self.last_was_yank = false;
+        self.vim.sub_confirm = None;
         self.completion_popup = None;
         self.completion_popup_hit = None;
         self.completion_range = None;

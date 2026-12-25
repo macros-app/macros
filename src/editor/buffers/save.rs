@@ -157,7 +157,7 @@ impl Editor {
         match std::fs::read_to_string(&path) {
             Ok(contents) => {
                 let point = self.point();
-                self.replace_whole_buffer(&contents, point, cx);
+                self.replace_whole_buffer_force(&contents, point, cx);
                 self.active.modified = false;
                 crate::save::note_synced(&path, stamp, contents.as_bytes());
                 self.echo(format!("Reverted {}", self.active.name), cx);
@@ -242,7 +242,7 @@ impl Editor {
                 return;
             }
             let point = self.point();
-            self.replace_whole_buffer(&disk, point, cx);
+            self.replace_whole_buffer_force(&disk, point, cx);
             self.active.modified = false;
             synced();
             self.echo(
@@ -307,9 +307,24 @@ impl Editor {
         }
         let snap = |p: usize| doc.buffer.snap(p);
         doc.selected_range = snap(doc.selected_range.start)..snap(doc.selected_range.end);
+        if let Some(n) = doc.narrow.take() {
+            let s = snap(n.start);
+            let e = snap(n.end).max(s);
+            if e > s && (s > 0 || e < doc.buffer.len()) {
+                doc.narrow = Some(s..e);
+                let cs = doc.selected_range.start.clamp(s, e);
+                let ce = doc.selected_range.end.clamp(s, e).max(cs);
+                doc.selected_range = cs..ce;
+            }
+        }
         let (doc_id, name, uri) = (doc.id, doc.name.clone(), document_uri(doc));
+        let narrow = doc.narrow.clone();
         for pane in self.panes.iter_mut().filter(|p| p.buffer == name) {
-            pane.point = self.inactive[idx].buffer.snap(pane.point);
+            let mut p = self.inactive[idx].buffer.snap(pane.point);
+            if let Some(n) = &narrow {
+                p = p.clamp(n.start, n.end);
+            }
+            pane.point = p;
         }
         self.lsp_sync_document(&uri, new);
         self.multiplexer_host_on_doc_replaced(doc_id);
@@ -629,9 +644,18 @@ impl Editor {
                 return;
             }
             let point = self.point();
+            let tick = self.active.buffer.tick();
             self.edit(start..old_end, &new[start..new_end]);
-            if point >= old_end {
-                self.collapse_to(point - old_end + new_end);
+            if self.active.buffer.tick() != tick {
+                let next_point = if point >= old_end {
+                    point - old_end + new_end
+                } else if point > start {
+                    start + (new_end - start).min(point - start)
+                } else {
+                    point
+                };
+                let clamped = self.clamp_accessible(self.active.buffer.snap(next_point));
+                self.collapse_to(clamped);
             }
             cx.notify();
         } else if let Some(idx) = self.inactive_index(name) {

@@ -198,16 +198,38 @@ impl SteelServer {
     /// one document (or a since-deleted one) must not keep expanding in later
     /// compiles of this or any other document.
     fn try_compile(&mut self, text: &str, path: Option<&Path>) -> CompileResult {
+        use std::cell::Cell;
+        use std::sync::Once;
+
+        thread_local! {
+            static SUPPRESS_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+        }
+        static INSTALL_HOOK: Once = Once::new();
+        INSTALL_HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if !SUPPRESS_PANIC_HOOK.with(Cell::get) {
+                    previous(info);
+                }
+            }));
+        });
+        struct SuppressGuard(bool);
+        impl Drop for SuppressGuard {
+            fn drop(&mut self) {
+                SUPPRESS_PANIC_HOOK.with(|c| c.set(self.0));
+            }
+        }
+
         let macros = self.engine.in_scope_macros().clone();
-        let previous_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
+        let prev = SUPPRESS_PANIC_HOOK.with(|c| c.replace(true));
+        let _guard = SuppressGuard(prev);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match path {
             Some(p) => self
                 .engine
                 .emit_raw_program(text.to_string(), p.to_path_buf()),
             None => self.engine.emit_raw_program_no_path(text.to_string()),
         }));
-        std::panic::set_hook(previous_hook);
+        drop(_guard);
         *self.engine.in_scope_macros_mut() = macros;
         match outcome {
             Ok(Ok(_)) => CompileResult::Ok,

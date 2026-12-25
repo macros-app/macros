@@ -142,11 +142,6 @@ impl Editor {
                 let o = self.active.buffer.forward_bigword_end(self.point());
                 self.goto(o, cx);
             }
-            IndentRegion => self.shift_lines(1, cx),
-            OutdentRegion => self.shift_lines(-1, cx),
-            ReindentRegion => self.reindent_region(cx),
-            JsonPrettyPrintBuffer => self.json_pretty_print_buffer(cx),
-            JsonPrettyPrintRegion => self.json_pretty_print_region(cx),
             BeginningOfLine => {
                 let o = self.active.buffer.line_range_at(self.point()).start;
                 self.goto(o, cx);
@@ -245,6 +240,11 @@ impl Editor {
             Newline => self.newline(cx),
             OpenLine => self.open_line(cx),
             IndentForTab => self.indent_for_tab(cx),
+            IndentRegion => self.shift_lines(1, cx),
+            OutdentRegion => self.shift_lines(-1, cx),
+            ReindentRegion => self.reindent_region(cx),
+            JsonPrettyPrintBuffer => self.json_pretty_print_buffer(cx),
+            JsonPrettyPrintRegion => self.json_pretty_print_region(cx),
             DeleteChar => self.delete_char_forward(cx),
             DeleteBackwardChar => self.delete_char_backward(cx),
             TransposeChars => self.transpose_chars(cx),
@@ -2327,6 +2327,8 @@ impl EditorCommand {
             Newline
                 | OpenLine
                 | IndentForTab
+                | IndentRegion
+                | OutdentRegion
                 | ReindentRegion
                 | JsonPrettyPrintBuffer
                 | JsonPrettyPrintRegion

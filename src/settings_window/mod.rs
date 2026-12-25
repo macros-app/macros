@@ -1145,7 +1145,9 @@ impl SettingsWindow {
         {
             self.commit_field(prev, cx);
         }
-        self.open_dropdown = None;
+        if id != FieldId::FontFilter {
+            self.open_dropdown = None;
+        }
         self.active_field = Some(id.clone());
         self.fields.entry(id).or_default().move_end();
         cx.notify();

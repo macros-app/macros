@@ -187,18 +187,24 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 // before GUI settings or init.scm modify anything, so the
                 // Settings GUI's "Reset" restores Macros' true shipped defaults.
                 cx.update(|_, cx| {
-                    let builtin_options = cx.global::<settings::Settings>().snapshot();
-                    let builtin_theme = cx
-                        .global::<theme::Theme>()
-                        .active_name()
-                        .unwrap_or("macros-dark")
-                        .to_string();
-                    let saved = gui_settings::load();
-                    cx.update_global::<gui_settings::GuiSettingsState, _>(|state, _| {
-                        state.builtin_options = builtin_options;
-                        state.builtin_theme = builtin_theme;
-                        state.saved = saved;
-                    });
+                    let already_captured = !cx
+                        .global::<gui_settings::GuiSettingsState>()
+                        .builtin_options
+                        .is_empty();
+                    if !already_captured {
+                        let builtin_options = cx.global::<settings::Settings>().snapshot();
+                        let builtin_theme = cx
+                            .global::<theme::Theme>()
+                            .active_name()
+                            .unwrap_or("macros-dark")
+                            .to_string();
+                        let saved = gui_settings::load();
+                        cx.update_global::<gui_settings::GuiSettingsState, _>(|state, _| {
+                            state.builtin_options = builtin_options;
+                            state.builtin_theme = builtin_theme;
+                            state.saved = saved;
+                        });
+                    }
                 })
                 .ok();
                 // GUI settings (`settings.json`): runs after built-in defaults
@@ -500,7 +506,19 @@ fn start_app(
     // fails first (returning Err) when the app is gone, which keeps an
     // open-files event arriving during shutdown from panicking.
     struct OpenFilesAnchor;
-    let open_files_anchor = cx.new(|_| OpenFilesAnchor).downgrade();
+    struct AppEventAnchors {
+        _open_files: gpui::Entity<OpenFilesAnchor>,
+        _client: gpui::Entity<OpenFilesAnchor>,
+    }
+    impl gpui::Global for AppEventAnchors {}
+    let open_files_entity = cx.new(|_| OpenFilesAnchor);
+    let client_entity = cx.new(|_| OpenFilesAnchor);
+    let open_files_anchor = open_files_entity.downgrade();
+    let client_anchor = client_entity.downgrade();
+    cx.set_global(AppEventAnchors {
+        _open_files: open_files_entity,
+        _client: client_entity,
+    });
     cx.spawn(async move |cx| {
         while let Some(paths) = open_rx.next().await {
             open_files_anchor
@@ -509,7 +527,6 @@ fn start_app(
         }
     })
     .detach();
-    let client_anchor = cx.new(|_| OpenFilesAnchor).downgrade();
     cx.spawn(async move |cx| {
         while let Some(incoming) = client_rx.next().await {
             client_anchor

@@ -1333,8 +1333,8 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     } if sheet < sheet_count => {
                         sheet_idx = sheet;
                         let mut batch = Vec::new();
-                        for r in row_start..row_end.min(row_start + 10_000) {
-                            for c in col_start..col_end.min(col_start + 256) {
+                        for r in row_start..row_end.min(row_start.saturating_add(10_000)) {
+                            for c in col_start..col_end.min(col_start.saturating_add(256)) {
                                 batch.push((r, c, String::new()));
                                 changed_coords.push((r, c));
                             }

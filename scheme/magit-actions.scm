@@ -181,11 +181,12 @@
   (map sec-path (filter (lambda (s) (and (equal? (sec-type s) type)
                                          (>= (sec-heading s) lo) (<= (sec-heading s) hi)))
                         *magit-sections*)))
-;; Hunks of `type` whose line range overlaps [lo hi].
+;; Hunks of `type` whose line range overlaps [lo hi], in file order.
 (define (magit-hunks-in lo hi type)
-  (filter (lambda (h) (and (equal? (nth h 4) type)
-                           (<= (nth h 0) hi) (> (nth h 1) lo)))
-          *magit-hunks*))
+  (reverse
+   (filter (lambda (h) (and (equal? (nth h 4) type)
+                            (<= (nth h 0) hi) (> (nth h 1) lo)))
+           *magit-hunks*)))
 
 ;; A region selects a SET of things — whole files (when their headings are in the
 ;; region) and/or individual diff lines. Magit applies the op to all of them;

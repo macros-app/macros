@@ -324,8 +324,9 @@
         ;; window, not whichever pane happens to be selected. The split keeps
         ;; that pane selected, so it (now the left 20%) is where the tree
         ;; renders; the right 80% keeps its buffer.
-        (select-window (car (window-list)))
-        (set! *dired-sidebar-window* (selected-window))
+        (let ((win (car (window-list))))
+          (select-window win)
+          (set! *dired-sidebar-window* win))
         (split-window-right-ratio 0.2)
         (dired-sidebar-render)
         ;; Land point on the revealed file (no-op if it isn't under the root).

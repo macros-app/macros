@@ -525,6 +525,45 @@ impl Editor {
         self.move_to(point, cx);
     }
 
+    /// Replace the active buffer's entire text even when it is read-only or
+    /// narrowed (used by disk reverts so `note_synced` never records new on-disk
+    /// bytes against stale buffer content). Restores the `read_only` flag.
+    pub(super) fn replace_whole_buffer_force(
+        &mut self,
+        new: &str,
+        point: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let was_read_only = self.active.read_only;
+        let saved_props = std::mem::take(&mut self.active.overlays.props);
+        let saved_narrow = self.active.narrow.take();
+        self.active.read_only = false;
+        self.replace_whole_buffer(new, point, cx);
+        self.active.read_only = was_read_only;
+        // Re-clamp any surviving narrowing to the reverted buffer; drop if it
+        // collapsed or spans the whole buffer.
+        if let Some(n) = saved_narrow {
+            let s = self.active.buffer.snap(n.start);
+            let e = self.active.buffer.snap(n.end).max(s);
+            if e > s && (s > 0 || e < self.active.buffer.len()) {
+                self.active.narrow = Some(s..e);
+                let clamped = self.clamp_accessible(self.point());
+                self.collapse_to(clamped);
+            }
+        }
+        // Preserve non-read-only properties clamped to the new buffer; drop
+        // stale read-only spans that belonged to the previous text.
+        let len = self.active.buffer.len();
+        self.active.overlays.props = saved_props
+            .into_iter()
+            .filter_map(|(r, k, v)| {
+                let s = self.active.buffer.snap(r.start.min(len));
+                let e = self.active.buffer.snap(r.end.min(len)).max(s);
+                (e > s).then_some((s..e, k, v))
+            })
+            .collect();
+    }
+
     /// Insert `text`, replacing the active region if any.
     pub(super) fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let cursor = self.edit(self.active.selected_range.clone(), text);

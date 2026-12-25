@@ -86,7 +86,7 @@ impl Editor {
                 };
                 if editor.active.path.as_deref() == Some(path.as_path()) {
                     let point = editor.point();
-                    editor.replace_whole_buffer(&text, point, cx);
+                    editor.replace_whole_buffer_force(&text, point, cx);
                     editor.active.modified = false;
                     let name = editor.active.name.clone();
                     editor.echo(format!("Reverted {name}"), cx);

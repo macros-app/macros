@@ -674,3 +674,17 @@ fn kitty_graphics_anonymous_transmit_suppresses_reply() {
     term.feed_str(&format!("\x1b_Ga=T,f=24,s=2,v=1,i=8,q=1;{b64}\x1b\\"));
     assert_eq!(responses.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn mouse_tracking_decrst_does_not_clobber_different_active_mode() {
+    let mut term = Terminal::new(80, 24, 100);
+    // Enable ButtonEvent (?1002h), then disable Normal (?1000l): ButtonEvent must stay active.
+    term.feed_str("\x1b[?1002h\x1b[?1000l");
+    assert_eq!(
+        term.modes.mouse_tracking,
+        rustty::MouseTrackingMode::ButtonEvent
+    );
+    // Disabling the actually active mode (?1002l) clears it.
+    term.feed_str("\x1b[?1002l");
+    assert_eq!(term.modes.mouse_tracking, rustty::MouseTrackingMode::None);
+}

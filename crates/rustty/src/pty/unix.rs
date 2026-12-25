@@ -376,15 +376,18 @@ fn reader_loop(
         }
     }
 
-    if !terminated_by_host {
-        let exit_code = reap_child(pid);
-        if running.swap(false, Ordering::AcqRel) {
-            (callbacks.on_exit)(exit_code);
-        }
+    // Always reap the child process so terminating a terminal never leaves a
+    // permanent zombie in the process table; only notify `on_exit` on organic exits.
+    let exit_code = reap_child(pid, terminated_by_host);
+    if !terminated_by_host && running.swap(false, Ordering::AcqRel) {
+        (callbacks.on_exit)(exit_code);
     }
 }
 
-fn reap_child(pid: libc::pid_t) -> i32 {
+fn reap_child(pid: libc::pid_t, escalate_kill: bool) -> i32 {
+    if pid <= 0 {
+        return 0;
+    }
     let mut status: libc::c_int = 0;
     for _ in 0..40 {
         // SAFETY: `pid` is a valid child PID and `status` is valid stack storage.
@@ -396,6 +399,25 @@ fn reap_child(pid: libc::pid_t) -> i32 {
             return 0;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if escalate_kill {
+        // Child ignored SIGHUP during host-initiated termination: force kill and reap.
+        // SAFETY: `pid` is a valid positive child process ID.
+        unsafe {
+            if libc::kill(-pid, libc::SIGKILL) != 0 {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            for _ in 0..20 {
+                let r = libc::waitpid(pid, &mut status, libc::WNOHANG);
+                if r == pid {
+                    return decode_wait_status(status);
+                }
+                if r < 0 {
+                    return 0;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
     }
     0
 }

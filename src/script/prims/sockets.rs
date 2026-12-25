@@ -86,7 +86,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 set_last_error(format!("tls-upgrade: no connection {id}"));
                 return false;
             };
-            if !conn.reader.buffer().is_empty() {
+            if !conn.reader.buffer().is_empty() || !conn.pending.is_empty() {
                 conns.insert(id, conn);
                 set_last_error("tls-upgrade: buffered data before TLS (injection?)".into());
                 return false;

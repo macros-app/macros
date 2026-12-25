@@ -14,7 +14,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             .unwrap_or_default()
     });
     reg.register_fn("directory-of", |path: String| -> String {
-        if path.ends_with('/') {
+        if path.chars().last().is_some_and(std::path::is_separator) {
             return path;
         }
         std::path::Path::new(&path)
@@ -26,8 +26,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 if s.is_empty() {
                     return "./".to_string();
                 }
-                if !s.ends_with('/') {
-                    s.push('/');
+                if !s.chars().last().is_some_and(std::path::is_separator) {
+                    s.push(std::path::MAIN_SEPARATOR);
                 }
                 s
             })

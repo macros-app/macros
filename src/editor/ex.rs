@@ -220,7 +220,8 @@ pub(super) fn parse_addr(s: &str) -> Option<(Addr, &str)> {
         };
         saw_offset = true;
         let (n, r) = take_number(&rest[1..]);
-        offset += sign * n.unwrap_or(1);
+        let delta = (sign as i64).saturating_mul(n.unwrap_or(1));
+        offset = offset.saturating_add(delta);
         rest = r;
     }
     match base {
@@ -838,7 +839,7 @@ impl Editor {
                     .ok_or_else(|| ExError::PatternNotFound(Some(pat.clone())))?
             }
         };
-        Ok(base + a.offset)
+        Ok(base.saturating_add(a.offset))
     }
 
     /// Resolve a range to `(start, end)` 1-based lines (swapped into order),
@@ -942,7 +943,14 @@ impl Editor {
     /// `count` lines from its last line.
     fn ex_apply_count(&self, s: i64, e: i64, count: Option<usize>) -> (i64, i64) {
         match count {
-            Some(n) if n > 0 => (e, (e + n as i64 - 1).min(self.ex_last_line())),
+            Some(n) if n > 0 => {
+                let n = i64::try_from(n).unwrap_or(i64::MAX);
+                (
+                    e,
+                    e.saturating_add(n.saturating_sub(1))
+                        .min(self.ex_last_line()),
+                )
+            }
             _ => (s, e),
         }
     }
@@ -1067,9 +1075,9 @@ impl Editor {
         let (mut s, mut e) = self.ex_resolve_range(line.range.as_ref(), (cur, cur))?;
         if let Ok(n) = line.arg.trim().parse::<i64>() {
             s = e;
-            e = s + n - 1;
+            e = s.saturating_add(n.saturating_sub(1));
         } else if s == e {
-            e = s + 1;
+            e = s.saturating_add(1);
         }
         let e = e.min(self.ex_last_line());
         if e <= s {
@@ -1248,6 +1256,9 @@ impl Editor {
         global: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), ExError> {
+        if self.refuse_read_only(cx) {
+            return Ok(());
+        }
         let mut matches = std::collections::VecDeque::new();
         for l in s..=e {
             let base = self.ex_line_range(l).start;
@@ -1311,19 +1322,30 @@ impl Editor {
     }
 
     /// Replace the match at the front of the confirm queue.
-    fn ex_sub_confirm_replace_front(&mut self) {
-        let Some(c) = self.vim.sub_confirm.as_mut() else {
-            return;
+    fn ex_sub_confirm_replace_front(&mut self) -> bool {
+        let Some((span, a, b, rep)) = self.vim.sub_confirm.as_mut().and_then(|c| {
+            let (a, b, rep) = c.matches.pop_front()?;
+            Some((c.shifted(a, b), a, b, rep))
+        }) else {
+            return false;
         };
-        let Some((a, b, rep)) = c.matches.pop_front() else {
-            return;
-        };
-        let span = c.shifted(a, b);
-        c.shift += rep.len() as isize - (b - a) as isize;
-        c.done += 1;
         self.active.mark_active = false;
+        let tick = self.active.buffer.tick();
         let end = self.edit(span, &rep);
+        if self.active.buffer.tick() == tick {
+            // Edit was refused (e.g. read-only property or narrowed range): stop
+            // without drifting offsets for subsequent matches.
+            if let Some(c) = self.vim.sub_confirm.as_mut() {
+                c.matches.clear();
+            }
+            return false;
+        }
+        if let Some(c) = self.vim.sub_confirm.as_mut() {
+            c.shift += rep.len() as isize - (b - a) as isize;
+            c.done += 1;
+        }
         self.collapse_to(end);
+        true
     }
 
     /// Keys while `:s///c` prompts: y (replace), n (skip), a (all the rest),
@@ -1335,7 +1357,9 @@ impl Editor {
         cx.stop_propagation();
         let chord = chord_string(ks);
         match chord.as_str() {
-            "y" => self.ex_sub_confirm_replace_front(),
+            "y" => {
+                let _ = self.ex_sub_confirm_replace_front();
+            }
             "n" => {
                 if let Some(c) = self.vim.sub_confirm.as_mut() {
                     c.matches.pop_front();
@@ -1348,11 +1372,13 @@ impl Editor {
                     .as_ref()
                     .is_some_and(|c| !c.matches.is_empty())
                 {
-                    self.ex_sub_confirm_replace_front();
+                    if !self.ex_sub_confirm_replace_front() {
+                        break;
+                    }
                 }
             }
             "l" => {
-                self.ex_sub_confirm_replace_front();
+                let _ = self.ex_sub_confirm_replace_front();
                 self.ex_sub_confirm_finish(cx);
                 return Handled::Yes;
             }

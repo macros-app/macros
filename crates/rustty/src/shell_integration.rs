@@ -228,19 +228,20 @@ fi
 
 if [[ -z "${_RUSTTY_BASH_HOOKED:-}" ]]; then
   _RUSTTY_BASH_HOOKED=1
-  _rustty_cmd_running=0
+  _rustty_initialized=0
 
   _rustty_prompt_command() {
     local exit_code=$?
-    if [[ "$_rustty_cmd_running" == "1" ]]; then
+    if [[ "$_rustty_initialized" == "1" ]]; then
       printf '\033]133;D;%d\007' "$exit_code"
-      _rustty_cmd_running=0
+    else
+      _rustty_initialized=1
     fi
     printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
     printf '\033]133;A\007'
   }
 
-  PS0="${PS0:-}\[\033]133;C\007\]"
+  PS0="${PS0:-}\033]133;C\007"
   if [[ -n "${PROMPT_COMMAND:-}" ]]; then
     PROMPT_COMMAND="_rustty_prompt_command; $PROMPT_COMMAND"
   else

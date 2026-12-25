@@ -508,20 +508,18 @@ fn sheet_xml<'a>(
     s.push_str("<sheetData>");
     // Rows with a height but no cells go in order among the others.
     let mut sized = heights.iter().peekable();
-    let mut empty_rows_before = |s: &mut String, row: usize| {
-        while let Some((&r, h)) = sized.next_if(|(r, _)| **r < row) {
-            open_row(s, r, Some(h));
-            s.push_str("/>");
-        }
-    };
     let mut row = None;
     for c in &cells {
         if row != Some(c.row) {
             if row.is_some() {
                 s.push_str("</row>");
             }
-            empty_rows_before(&mut s, c.row);
-            open_row(&mut s, c.row, heights.get(&c.row).copied());
+            while let Some((&r, h)) = sized.next_if(|(r, _)| **r < c.row) {
+                open_row(&mut s, r, Some(h));
+                s.push_str("/>");
+            }
+            let h = sized.next_if(|(r, _)| **r == c.row).map(|(_, h)| *h);
+            open_row(&mut s, c.row, h);
             s.push('>');
             row = Some(c.row);
         }
@@ -530,7 +528,10 @@ fn sheet_xml<'a>(
     if row.is_some() {
         s.push_str("</row>");
     }
-    empty_rows_before(&mut s, usize::MAX);
+    for (&r, h) in sized {
+        open_row(&mut s, r, Some(h));
+        s.push_str("/>");
+    }
     s.push_str("</sheetData></worksheet>");
     (s, dynamic)
 }

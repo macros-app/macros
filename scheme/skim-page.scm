@@ -311,7 +311,7 @@
          (small? (<= (string-length (caddr r)) 30000000))
          (path (and ok? small? (skim--save-image url (caddr r) (if (equal? ct "") (skim--guess-image-type url) ct)))))
     (if path
-        (if (skim--showing?)
+        (if (equal? (current-buffer) skim--buffer)
             (for-each (lambda (x) (when (equal? (cadr x) url) (set-line-image (car x) path (caddr x))))
                       (skim--st 'img-lines))
             (run-with-timer 300 "skim--show-images"))
@@ -334,7 +334,7 @@
 
 ;; Paint every image line whose file is cached; queue the rest.
 (define (skim--show-images)
-  (when (skim--showing?)
+  (when (equal? (current-buffer) skim--buffer)
     (let loop ((xs (skim--st 'img-lines)) (missing '()))
       (if (null? xs)
           (begin
@@ -414,9 +414,10 @@
                    ((and (not (equal? frag "")) (hash-try-get (skim--st 'anchors) (url-decode frag)))
                     (hash-try-get (skim--st 'anchors) (url-decode frag)))
                    (else 0))))
-      (goto-line line)
-      (when (and (not (eq? where 'keep)) (not (equal? frag "")) (hash-try-get (skim--st 'anchors) (url-decode frag)))
-        (scroll-cursor-to-row 0))
+      (when (equal? (current-buffer) skim--buffer)
+        (goto-line line)
+        (when (and (not (eq? where 'keep)) (not (equal? frag "")) (hash-try-get (skim--st 'anchors) (url-decode frag)))
+          (scroll-cursor-to-row 0)))
       (skim--st! 'placed (cons line (current-inexact-milliseconds))))
     (message (string-append "skim: " (skim--st 'title)))))
 

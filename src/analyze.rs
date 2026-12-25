@@ -261,21 +261,45 @@ impl Parsed {
     }
 }
 
+/// Full byte `(start, end)` enclosing `expr` and all of its descendants.
+/// Steel's `ExprKind::span()` returns only the keyword token for `Define`,
+/// `Begin`, `LambdaFunction`, etc., so scope checks must take the hull.
+fn tree_span(expr: &ExprKind) -> (usize, usize) {
+    let mut best: Option<(usize, usize)> = None;
+    let mut fold = |(s, e): (usize, usize)| {
+        if s == 0 && e == 0 {
+            return;
+        }
+        best = Some(match best {
+            None => (s, e),
+            Some((bs, be)) => (bs.min(s), be.max(e)),
+        });
+    };
+    fold(byte_span(expr));
+    for child in children(expr) {
+        fold(tree_span(child));
+    }
+    best.unwrap_or((0, 0))
+}
+
 fn local_bindings_in(exprs: &[ExprKind], cursor: usize) -> HashSet<String> {
     let mut out = HashSet::new();
     for expr in exprs {
+        if !covers(tree_span(expr), cursor) {
+            continue;
+        }
         match expr {
             // A top-level define's own name is global; only its params and
             // body bindings are local.
             ExprKind::Define(define) => {
-                if let ExprKind::List(sig) = &define.name
-                    && covers(byte_span(&define.body), cursor)
-                {
-                    for param in sig.args.iter().skip(1) {
-                        insert_ident(param, &mut out);
+                if covers(tree_span(&define.body), cursor) {
+                    if let ExprKind::List(sig) = &define.name {
+                        for param in sig.args.iter().skip(1) {
+                            insert_ident(param, &mut out);
+                        }
                     }
+                    scope_at(&define.body, cursor, &mut out);
                 }
-                scope_at(&define.body, cursor, &mut out);
             }
             _ => scope_at(expr, cursor, &mut out),
         }
@@ -311,52 +335,75 @@ fn scope_at(expr: &ExprKind, cursor: usize, out: &mut HashSet<String>) {
     match expr {
         ExprKind::Quote(_) => {}
         ExprKind::LambdaFunction(lambda) => {
-            if covers(byte_span(&lambda.body), cursor) {
+            if covers(tree_span(&lambda.body), cursor) {
                 for arg in &lambda.args {
                     insert_ident(arg, out);
                 }
+                scope_at(&lambda.body, cursor, out);
             }
-            scope_at(&lambda.body, cursor, out);
         }
         ExprKind::Define(define) => {
-            // A nested define is visible to its siblings; surface it.
+            // A nested define is visible to its siblings within the enclosing
+            // body (which already covers `cursor`); only descend into its own
+            // body when `cursor` lies inside it.
             if let Some(name) = top_define_name(expr) {
                 out.insert(name);
             }
-            if let ExprKind::List(sig) = &define.name
-                && covers(byte_span(&define.body), cursor)
-            {
-                for param in sig.args.iter().skip(1) {
-                    insert_ident(param, out);
+            if covers(tree_span(&define.body), cursor) {
+                if let ExprKind::List(sig) = &define.name {
+                    for param in sig.args.iter().skip(1) {
+                        insert_ident(param, out);
+                    }
+                }
+                scope_at(&define.body, cursor, out);
+            }
+        }
+        ExprKind::Begin(begin) => {
+            if !covers(tree_span(expr), cursor) {
+                return;
+            }
+            for child in &begin.exprs {
+                if matches!(child, ExprKind::Define(_)) || covers(tree_span(child), cursor) {
+                    scope_at(child, cursor, out);
                 }
             }
-            scope_at(&define.body, cursor, out);
         }
         ExprKind::Let(let_expr) => {
-            if covers(byte_span(&let_expr.body_expr), cursor) {
+            for (_, value) in &let_expr.bindings {
+                if covers(tree_span(value), cursor) {
+                    scope_at(value, cursor, out);
+                }
+            }
+            if covers(tree_span(&let_expr.body_expr), cursor) {
                 for (name, _) in &let_expr.bindings {
                     insert_ident(name, out);
                 }
+                scope_at(&let_expr.body_expr, cursor, out);
             }
-            for (_, value) in &let_expr.bindings {
-                scope_at(value, cursor, out);
-            }
-            scope_at(&let_expr.body_expr, cursor, out);
         }
         ExprKind::List(list) => {
-            if covers(byte_span(expr), cursor)
-                && let Some(head) = list.args.first().and_then(ident)
+            if !covers(tree_span(expr), cursor) {
+                return;
+            }
+            if let Some(head) = list.args.first().and_then(ident)
                 && matches!(head, "let" | "let*" | "letrec" | "letrec*")
             {
                 collect_let_like_bindings(&list.args[1..], out);
             }
             for arg in &list.args {
-                scope_at(arg, cursor, out);
+                if matches!(arg, ExprKind::Define(_)) || covers(tree_span(arg), cursor) {
+                    scope_at(arg, cursor, out);
+                }
             }
         }
         _ => {
+            if !covers(tree_span(expr), cursor) {
+                return;
+            }
             for child in children(expr) {
-                scope_at(child, cursor, out);
+                if matches!(child, ExprKind::Define(_)) || covers(tree_span(child), cursor) {
+                    scope_at(child, cursor, out);
+                }
             }
         }
     }
@@ -466,5 +513,21 @@ mod tests {
         let scope = bindings_in_scope_at(src, cursor);
         assert!(scope.contains("x"), "params in scope: {scope:?}");
         assert!(scope.contains("f"), "top-level define in scope: {scope:?}");
+    }
+
+    #[test]
+    fn internal_define_does_not_leak_to_sibling_top_level_functions() {
+        let src = "(define x 1)\n(define (f) (define x 2) x)\n(define (g) (+ x 1))";
+        let parsed = Parsed::new(src).unwrap();
+        let cursor_in_g = src.find("(+ x 1)").unwrap() + 3;
+        assert!(
+            !parsed.local_bindings_at(cursor_in_g).contains("x"),
+            "internal define inside `f` must not shadow top-level `x` in `g`"
+        );
+        let cursor_in_f = src.rfind(" x)").unwrap() + 1;
+        assert!(
+            parsed.local_bindings_at(cursor_in_f).contains("x"),
+            "internal define inside `f` must remain local inside `f`"
+        );
     }
 }

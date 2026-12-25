@@ -402,7 +402,10 @@ impl Editor {
         let mut end = range.start;
         for _ in 0..text.chars().count() {
             let next = buffer.next_grapheme(end);
-            if next == end || next > limit || buffer.slice_to_string(end..next) == "\n" {
+            if next == end
+                || next > limit
+                || matches!(buffer.slice_to_string(end..next).as_str(), "\n" | "\r\n")
+            {
                 break;
             }
             end = next;
@@ -518,9 +521,14 @@ impl Editor {
         let p = self.point();
         let acc = self.accessible();
         let line = buffer.line_range(buffer.line_index_at_byte(p));
-        let line = line.start.max(acc.start)..line.end.min(acc.end);
+        let line_start = line.start.max(acc.start);
+        let line_end = line.end.min(acc.end);
+        if line_start > line_end || p < line_start || p > line_end {
+            return None;
+        }
+        let line = line_start..line_end;
         let text = buffer.slice_to_string(line.clone());
-        let at = p - line.start;
+        let at = text.floor_char_boundary((p - line.start).min(text.len()));
         let is_sym = |c: char| self.is_symbol_char(c);
         let start = text[..at]
             .char_indices()

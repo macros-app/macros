@@ -146,6 +146,17 @@ pub(super) fn download_verified(
 /// Open `url` in the user's default browser. Used when a build can't update
 /// itself in place (see [`InstallOutcome::OpenedDownloadPage`]).
 pub fn open_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("refusing to open invalid URL".into());
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err(format!("unsupported URL scheme: {url}"));
+    }
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("/usr/bin/open");
@@ -154,8 +165,10 @@ pub fn open_url(url: &str) -> Result<(), String> {
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        // Avoid `cmd /C start`, which interprets `&`, `|`, `^`, `%` as shell
+        // metacharacters (breaking query strings and permitting injection).
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
         crate::util::HideConsole::hide_console(&mut c);
         c
     };

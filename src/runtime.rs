@@ -374,12 +374,15 @@ pub fn import_shell_env() {
     // `-l -i` so login + interactive rc files run — nvm/pyenv/asdf typically
     // inject `PATH` from `.zshrc`/`.bashrc` (interactive), not just profile.
     // A null stdin means an interactive shell can't block waiting for input.
+    // Invoke `env` rather than expanding `"$PATH"` inside the shell: in `fish`,
+    // `"$PATH"` joins list elements with spaces instead of `:`, whereas `env`
+    // always receives the exported colon-separated `PATH`.
     let Ok(mut child) = Command::new(&shell)
         .args([
             "-l",
             "-i",
             "-c",
-            &format!("command -v printf >/dev/null && printf '{START}%s{END}' \"$PATH\""),
+            &format!("printf '{START}\\n'; env; printf '\\n{END}\\n'"),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -414,10 +417,17 @@ pub fn import_shell_env() {
         return;
     };
     let out = String::from_utf8_lossy(&out);
-    let Some(path) = out
+    let Some(block) = out
         .split_once(START)
         .and_then(|(_, rest)| rest.split_once(END))
-        .map(|(path, _)| path.trim())
+        .map(|(block, _)| block)
+    else {
+        return;
+    };
+    let Some(path) = block
+        .lines()
+        .find_map(|line| line.strip_prefix("PATH="))
+        .map(str::trim)
     else {
         return;
     };

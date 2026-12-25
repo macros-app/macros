@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use super::args::{Area, MANY, area, def, fold_args, given, opt_num};
+use super::args::{Area, MANY, area, def, dense_cells, fold_args, given, opt_num};
 use super::lookup::Key;
 use super::{Arg, Ctx, FuncDef, num, numbers, scalar};
 use crate::formula::criteria::Criterion;
@@ -172,6 +172,9 @@ fn countblank(args: &[Arg], ctx: &mut dyn Ctx) -> Value {
     };
     let total = ar.len();
     let (r, c) = ar.data_dims(ctx);
+    if let Err(e) = dense_cells(r, c) {
+        return Value::Error(e);
+    }
     let filled = ar
         .window(ctx, r, c)
         .iter()
@@ -385,7 +388,8 @@ fn match_cells(
         wr = wr.max(r.min(rows));
         wc = wc.max(c.min(cols));
     }
-    let mut ok = vec![true; wr * wc];
+    let n = dense_cells(wr, wc)?;
+    let mut ok = vec![true; n];
     for (a, crit) in pairs {
         for (i, v) in a.window(ctx, wr, wc).iter().enumerate() {
             if ok[i] && !crit.matches(v) {

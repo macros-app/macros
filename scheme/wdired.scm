@@ -220,9 +220,11 @@
                                         (list (wdired-op-from op) (wdired-op-to op))))
                                  done))))))))
 
-;; The real file-system calls.
+;; The real file-system calls (routes `/ssh:host:...` paths over remote SSH).
 (define (wdired-call program args)
-  (let ((r (call-process-full program args "")))
+  (let ((r (if (not (null? (filter file-remote? args)))
+               (remote-call-process program args)
+               (call-process-full program args ""))))
     (if (equal? (car r) "0")
         #t
         (let ((err (trim-end (nth r 2))))
@@ -253,11 +255,16 @@
                                              wdired-fs-rmdir file-exists?)))
                  (if (equal? (car result) 'ok)
                      (begin
-                       (for-each (lambda (r)
-                                   (let ((dest (dired-resolve dir (cdr r))))
-                                     (retarget-file-buffers (strip-trailing-slash (car r)) dest)
-                                     (dired-retarget-marks! (car r) dest)))
-                                 parsed)
+                       ;; Retarget open buffers and marks along `plan`'s execution
+                       ;; steps (which route swaps/chains through temporary names)
+                       ;; so `a <-> b` or `a -> b, b -> c` never collide.
+                       (for-each (lambda (op)
+                                   (when (equal? (car op) 'mv)
+                                     (let ((from (wdired-op-from op))
+                                           (to (wdired-op-to op)))
+                                       (retarget-file-buffers (strip-trailing-slash from) to)
+                                       (dired-retarget-marks! from to))))
+                                 plan)
                        (wdired-leave line)
                        (let ((n (length parsed)))
                          (message (string-append "Renamed " (int->string n) " file"

@@ -807,10 +807,8 @@ impl MultiplexerServer {
             AuthPolicy::Token {
                 token,
                 level: policy_level,
-            } => (Some(token.clone()), *policy_level),
-            AuthPolicy::OwnerOnly { bearer_token, .. } => {
-                (bearer_token.clone(), AccessLevel::Owner)
-            }
+            } => (Some(token.clone()), level.min(*policy_level)),
+            AuthPolicy::OwnerOnly { bearer_token, .. } => (bearer_token.clone(), level),
             AuthPolicy::TailnetAllowlist { bearer_token, .. } => (bearer_token.clone(), level),
         };
         let fp = self.transport.cert_fingerprint();

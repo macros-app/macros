@@ -16,8 +16,20 @@
 
 (define-key "fundamental" "ctrl-?" 'redo)
 
+(define *vundo-source* "")
+
 ;; --- vundo: draw the branch structure --------------------------------------
-(define (vundo) (undo-tree-dump "vundo--render"))
+(define (vundo)
+  (when (not (equal? (current-buffer) "*vundo*"))
+    (set! *vundo-source* (current-buffer)))
+  (undo-tree-dump "vundo--render"))
+
+(define (vundo-refresh)
+  (if (and (not (equal? *vundo-source* "")) (buffer-live? *vundo-source*))
+      (begin
+        (switch-to-buffer *vundo-source*)
+        (undo-tree-dump "vundo--render"))
+      (message "vundo: source buffer no longer exists")))
 
 (define (vundo--indent depth) (string-repeat "  " depth))
 
@@ -46,7 +58,7 @@
 
 (set-option "line-numbers:vundo-mode" "false")
 (define-key "vundo-mode" "q" 'kill-buffer)
-(define-key "vundo-mode" "g" 'vundo)
+(define-key "vundo-mode" "g" 'vundo-refresh)
 
 (register-command 'redo)
 (register-command 'vundo)

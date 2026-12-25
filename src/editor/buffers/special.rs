@@ -380,7 +380,11 @@ impl Editor {
             let (s, e) = line_span(&self.active.buffer, ds, de);
             self.replace_region(s, e, &text, cx);
         } else if let Some(doc) = self.inactive_doc_mut(dst) {
-            let (len, uri, full) = {
+            if doc.read_only {
+                self.echo("Buffer is read-only", cx);
+                return;
+            }
+            let (uri, full, narrow) = {
                 let (s, e) = line_span(&doc.buffer, ds, de);
                 doc.buffer.replace(s..e, &text);
                 doc.reset_undo(); // unrecorded edit: old records are stale
@@ -388,23 +392,51 @@ impl Editor {
                 if let Some(h) = doc.highlighter.as_mut() {
                     h.set_text(doc.buffer.rope());
                 }
-                let len = doc.buffer.len();
-                if doc.selected_range.start > len {
-                    doc.selected_range.start = len;
+                let snap = |p: usize| doc.buffer.snap(p);
+                doc.selected_range = snap(doc.selected_range.start)..snap(doc.selected_range.end);
+                if let Some(n) = doc.narrow.take() {
+                    let ns = snap(crate::editor::narrow::shift_bound(
+                        n.start,
+                        s,
+                        e,
+                        text.len(),
+                        false,
+                    ));
+                    let ne = snap(crate::editor::narrow::shift_bound(
+                        n.end,
+                        s,
+                        e,
+                        text.len(),
+                        true,
+                    ))
+                    .max(ns);
+                    if ne > ns && (ns > 0 || ne < doc.buffer.len()) {
+                        doc.narrow = Some(ns..ne);
+                        let cs = doc.selected_range.start.clamp(ns, ne);
+                        let ce = doc.selected_range.end.clamp(ns, ne).max(cs);
+                        doc.selected_range = cs..ce;
+                    }
                 }
-                if doc.selected_range.end > len {
-                    doc.selected_range.end = len;
-                }
-                (len, document_uri(doc), doc.buffer.full_text())
+                (
+                    document_uri(doc),
+                    doc.buffer.full_text(),
+                    doc.narrow.clone(),
+                )
             };
             // Like `replace_inactive_text`: an open LSP document must see the
             // new text, or later positions/diagnostics are computed against
             // the stale copy.
             self.lsp_sync_document(&uri, &full);
-            // Keep any pane viewing this buffer in bounds after the edit.
-            for p in &mut self.panes {
-                if p.buffer == dst && p.point > len {
-                    p.point = len;
+            // Keep any pane viewing this buffer on a valid char boundary in bounds.
+            if let Some(idx) = self.inactive_index(dst) {
+                for p in &mut self.panes {
+                    if p.buffer == dst {
+                        let mut pt = self.inactive[idx].buffer.snap(p.point);
+                        if let Some(n) = &narrow {
+                            pt = pt.clamp(n.start, n.end);
+                        }
+                        p.point = pt;
+                    }
                 }
             }
             cx.notify();

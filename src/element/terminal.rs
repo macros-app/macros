@@ -376,173 +376,177 @@ impl Element for TerminalElement {
                 }
             }
 
-            for (r, row_cells) in grid.chunks(cols).enumerate() {
-                let y = bounds.top() + line_height * r as f32;
-                // Background fills first.
-                for (c, cell) in row_cells.iter().enumerate() {
-                    if let Some(cell) = cell
-                        && let Some(bg) = cell.bg
-                    {
-                        let x = origin_x + em * c as f32;
-                        let w = if cell.wide { em * 2. } else { em };
-                        cell_backgrounds.push(
-                            PaintQuad::new(Bounds::new(point(x, y), size(w, line_height)))
-                                .background(Hsla::from(rgb(bg))),
-                        );
+            if rows > 0 && cols > 0 {
+                for (r, row_cells) in grid.chunks(cols).enumerate() {
+                    let y = bounds.top() + line_height * r as f32;
+                    // Background fills first.
+                    for (c, cell) in row_cells.iter().enumerate() {
+                        if let Some(cell) = cell
+                            && let Some(bg) = cell.bg
+                        {
+                            let x = origin_x + em * c as f32;
+                            let w = if cell.wide { em * 2. } else { em };
+                            cell_backgrounds.push(
+                                PaintQuad::new(Bounds::new(point(x, y), size(w, line_height)))
+                                    .background(Hsla::from(rgb(bg))),
+                            );
+                        }
                     }
-                }
-                // Build the row as grid-anchored segments of styled runs.
-                let mut text = String::with_capacity(cols);
-                let mut runs: Vec<TextRun> = Vec::with_capacity(cols);
-                let mut seg_col = 0usize;
-                let mut skip_spacer = false;
-                for (c, cell) in row_cells.iter().enumerate() {
-                    if skip_spacer {
-                        skip_spacer = false;
-                        seg_col = c + 1;
-                        continue;
-                    }
-                    let hovered =
-                        hover_link.is_some_and(|(hr, c0, c1)| hr == r && c >= c0 && c <= c1);
-                    let (ch, color, bold, italic, ul_style, ul_color, strikethrough) = match cell {
-                        Some(cell) => {
-                            let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
-                            let fg = Hsla::from(rgb(cell.fg));
-                            let ul_col = cell
-                                .underline_color
-                                .map(|hex| Hsla::from(rgb(hex)))
-                                .unwrap_or(fg);
-                            let eff_ul = if hovered {
-                                TermUnderline::Single
-                            } else if cell.underline_style != TermUnderline::None {
-                                cell.underline_style
-                            } else if cell.has_hyperlink {
-                                TermUnderline::Dotted
-                            } else {
-                                TermUnderline::None
+                    // Build the row as grid-anchored segments of styled runs.
+                    let mut text = String::with_capacity(cols);
+                    let mut runs: Vec<TextRun> = Vec::with_capacity(cols);
+                    let mut seg_col = 0usize;
+                    let mut skip_spacer = false;
+                    for (c, cell) in row_cells.iter().enumerate() {
+                        if skip_spacer {
+                            skip_spacer = false;
+                            seg_col = c + 1;
+                            continue;
+                        }
+                        let hovered =
+                            hover_link.is_some_and(|(hr, c0, c1)| hr == r && c >= c0 && c <= c1);
+                        let (ch, color, bold, italic, ul_style, ul_color, strikethrough) =
+                            match cell {
+                                Some(cell) => {
+                                    let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                                    let fg = Hsla::from(rgb(cell.fg));
+                                    let ul_col = cell
+                                        .underline_color
+                                        .map(|hex| Hsla::from(rgb(hex)))
+                                        .unwrap_or(fg);
+                                    let eff_ul = if hovered {
+                                        TermUnderline::Single
+                                    } else if cell.underline_style != TermUnderline::None {
+                                        cell.underline_style
+                                    } else if cell.has_hyperlink {
+                                        TermUnderline::Dotted
+                                    } else {
+                                        TermUnderline::None
+                                    };
+                                    (
+                                        ch,
+                                        fg,
+                                        cell.bold,
+                                        cell.italic,
+                                        eff_ul,
+                                        ul_col,
+                                        cell.strikethrough,
+                                    )
+                                }
+                                None => (
+                                    ' ',
+                                    default_fg,
+                                    false,
+                                    false,
+                                    if hovered {
+                                        TermUnderline::Single
+                                    } else {
+                                        TermUnderline::None
+                                    },
+                                    default_fg,
+                                    false,
+                                ),
                             };
-                            (
-                                ch,
-                                fg,
-                                cell.bold,
-                                cell.italic,
-                                eff_ul,
-                                ul_col,
-                                cell.strikethrough,
-                            )
-                        }
-                        None => (
-                            ' ',
-                            default_fg,
-                            false,
-                            false,
-                            if hovered {
-                                TermUnderline::Single
-                            } else {
-                                TermUnderline::None
-                            },
-                            default_fg,
-                            false,
-                        ),
-                    };
-                    let wide = cell.is_some_and(|c| c.wide);
-                    let cell_w = if wide { em * 2. } else { em };
-                    let cell_x = origin_x + em * c as f32;
-                    let gpui_underline = match ul_style {
-                        TermUnderline::None => None,
-                        TermUnderline::Single => Some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(ul_color),
-                            wavy: false,
-                        }),
-                        TermUnderline::Curly => Some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(ul_color),
-                            wavy: true,
-                        }),
-                        TermUnderline::Double => {
-                            let y1 = y + line_height - px(3.);
-                            let y2 = y + line_height - px(1.);
-                            decorations.push(
-                                PaintQuad::new(Bounds::new(
-                                    point(cell_x, y1),
-                                    size(cell_w, px(1.)),
-                                ))
-                                .background(ul_color),
-                            );
-                            decorations.push(
-                                PaintQuad::new(Bounds::new(
-                                    point(cell_x, y2),
-                                    size(cell_w, px(1.)),
-                                ))
-                                .background(ul_color),
-                            );
-                            None
-                        }
-                        TermUnderline::Dotted => {
-                            let uy = y + line_height - px(1.5);
-                            let mut dx = px(0.);
-                            while dx + px(1.5) <= cell_w {
+                        let wide = cell.is_some_and(|c| c.wide);
+                        let cell_w = if wide { em * 2. } else { em };
+                        let cell_x = origin_x + em * c as f32;
+                        let gpui_underline = match ul_style {
+                            TermUnderline::None => None,
+                            TermUnderline::Single => Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(ul_color),
+                                wavy: false,
+                            }),
+                            TermUnderline::Curly => Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(ul_color),
+                                wavy: true,
+                            }),
+                            TermUnderline::Double => {
+                                let y1 = y + line_height - px(3.);
+                                let y2 = y + line_height - px(1.);
                                 decorations.push(
                                     PaintQuad::new(Bounds::new(
-                                        point(cell_x + dx, uy),
-                                        size(px(1.5), px(1.)),
+                                        point(cell_x, y1),
+                                        size(cell_w, px(1.)),
                                     ))
                                     .background(ul_color),
                                 );
-                                dx += px(3.5);
+                                decorations.push(
+                                    PaintQuad::new(Bounds::new(
+                                        point(cell_x, y2),
+                                        size(cell_w, px(1.)),
+                                    ))
+                                    .background(ul_color),
+                                );
+                                None
                             }
-                            None
+                            TermUnderline::Dotted => {
+                                let uy = y + line_height - px(1.5);
+                                let mut dx = px(0.);
+                                while dx + px(1.5) <= cell_w {
+                                    decorations.push(
+                                        PaintQuad::new(Bounds::new(
+                                            point(cell_x + dx, uy),
+                                            size(px(1.5), px(1.)),
+                                        ))
+                                        .background(ul_color),
+                                    );
+                                    dx += px(3.5);
+                                }
+                                None
+                            }
+                            TermUnderline::Dashed => {
+                                let uy = y + line_height - px(1.5);
+                                let dash_w = (cell_w * 0.6).max(px(2.));
+                                decorations.push(
+                                    PaintQuad::new(Bounds::new(
+                                        point(cell_x + (cell_w - dash_w) * 0.5, uy),
+                                        size(dash_w, px(1.)),
+                                    ))
+                                    .background(ul_color),
+                                );
+                                None
+                            }
+                        };
+                        text.push(ch);
+                        let mut f = term_font.clone();
+                        if bold {
+                            f.weight = FontWeight::BOLD;
                         }
-                        TermUnderline::Dashed => {
-                            let uy = y + line_height - px(1.5);
-                            let dash_w = (cell_w * 0.6).max(px(2.));
-                            decorations.push(
-                                PaintQuad::new(Bounds::new(
-                                    point(cell_x + (cell_w - dash_w) * 0.5, uy),
-                                    size(dash_w, px(1.)),
-                                ))
-                                .background(ul_color),
+                        if italic {
+                            f.style = FontStyle::Italic;
+                        }
+                        runs.push(TextRun {
+                            len: ch.len_utf8(),
+                            font: f,
+                            color,
+                            background_color: None,
+                            underline: gpui_underline,
+                            strikethrough: strikethrough.then(|| StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(color),
+                            }),
+                            letter_spacing: None,
+                        });
+                        if wide {
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(std::mem::take(&mut text)),
+                                font_size,
+                                &std::mem::take(&mut runs),
                             );
-                            None
+                            shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
+                            skip_spacer = true;
                         }
-                    };
-                    text.push(ch);
-                    let mut f = term_font.clone();
-                    if bold {
-                        f.weight = FontWeight::BOLD;
                     }
-                    if italic {
-                        f.style = FontStyle::Italic;
-                    }
-                    runs.push(TextRun {
-                        len: ch.len_utf8(),
-                        font: f,
-                        color,
-                        background_color: None,
-                        underline: gpui_underline,
-                        strikethrough: strikethrough.then(|| StrikethroughStyle {
-                            thickness: px(1.),
-                            color: Some(color),
-                        }),
-                        letter_spacing: None,
-                    });
-                    if wide {
+                    if !text.is_empty() {
                         let shaped = window.text_system().shape_line(
-                            SharedString::from(std::mem::take(&mut text)),
+                            SharedString::from(text),
                             font_size,
-                            &std::mem::take(&mut runs),
+                            &runs,
                         );
                         shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
-                        skip_spacer = true;
                     }
-                }
-                if !text.is_empty() {
-                    let shaped =
-                        window
-                            .text_system()
-                            .shape_line(SharedString::from(text), font_size, &runs);
-                    shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
                 }
             }
 

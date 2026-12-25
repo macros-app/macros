@@ -357,7 +357,31 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
         // worker thread so large directory walks never freeze GPUI's UI thread!
         match msg {
             ClientMsg::CompletePath { req_id, prefix } => {
-                let entries = file_completions(&prefix);
+                let exclude = self.sync.lock().unwrap().exclude_patterns.clone();
+                let entries = file_completions(&prefix)
+                    .into_iter()
+                    .filter(|entry| {
+                        let p = Path::new(entry);
+                        let base = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| entry.clone());
+                        if is_excluded_buffer(&base, Some(entry), &exclude) {
+                            return false;
+                        }
+                        if let Ok(canon) = std::fs::canonicalize(p) {
+                            let cstr = canon.to_string_lossy();
+                            let cbase = canon
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| cstr.to_string());
+                            if is_excluded_buffer(&cbase, Some(&cstr), &exclude) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .collect();
                 vec![ServerMsg::PathCompletions { req_id, entries }]
             }
             ClientMsg::SearchProject {
@@ -365,8 +389,12 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
                 query,
                 root,
             } => {
-                let dir = root.unwrap_or_else(|| self.sync.lock().unwrap().cwd.clone());
-                let matches = search_project_files(&dir, &query, 100);
+                let (cwd, exclude) = {
+                    let sync = self.sync.lock().unwrap();
+                    (sync.cwd.clone(), sync.exclude_patterns.clone())
+                };
+                let dir = root.unwrap_or(cwd);
+                let matches = search_project_files(&dir, &query, 100, &exclude);
                 vec![ServerMsg::SearchResults { req_id, matches }]
             }
             other => self
@@ -1724,8 +1752,8 @@ impl Editor {
             } => {
                 sheet_idx = sheet;
                 let mut batch = Vec::new();
-                for r in row_start..row_end.min(row_start + 10_000) {
-                    for c in col_start..col_end.min(col_start + 256) {
+                for r in row_start..row_end.min(row_start.saturating_add(10_000)) {
+                    for c in col_start..col_end.min(col_start.saturating_add(256)) {
                         batch.push((r, c, String::new()));
                         changed_coords.push((r, c));
                     }
@@ -2473,28 +2501,32 @@ impl Editor {
     ) -> Vec<ServerMsg> {
         let expanded = crate::util::expand_tilde(raw_path.trim());
         let path = PathBuf::from(&expanded);
-        let abs = if path.is_absolute() {
+        let joined = if path.is_absolute() {
             path
         } else {
             PathBuf::from(&self.process_cwd).join(path)
         };
-        let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
+        let raw_base = joined
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| joined.to_string_lossy().to_string());
+        let abs = std::fs::canonicalize(&joined).unwrap_or(joined.clone());
         let base_name = abs
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| abs.to_string_lossy().to_string());
-        if let Some(host) = &self.multiplexer_host
-            && is_excluded_buffer(
-                &base_name,
-                Some(&abs.to_string_lossy()),
-                &host.sync.lock().unwrap().exclude_patterns,
-            )
-        {
-            return vec![ServerMsg::Error {
-                code: ErrorCode::Forbidden,
-                message: format!("path '{raw_path}' matches sensitive exclusion pattern"),
-                client_op_id: None,
-            }];
+        if let Some(host) = &self.multiplexer_host {
+            let exclude = host.sync.lock().unwrap().exclude_patterns.clone();
+            if is_excluded_buffer(&base_name, Some(&abs.to_string_lossy()), &exclude)
+                || is_excluded_buffer(&raw_base, Some(raw_path), &exclude)
+                || is_excluded_buffer(&raw_base, Some(&joined.to_string_lossy()), &exclude)
+            {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: format!("path '{raw_path}' matches sensitive exclusion pattern"),
+                    client_op_id: None,
+                }];
+            }
         }
         // Already open? Just re-announce its summary without switching focus.
         if let Some(existing_id) = self
@@ -2505,7 +2537,36 @@ impl Editor {
             self.multiplexer_host_on_buffer_added(existing_id);
             return Vec::new();
         }
+        const MAX_HOST_OPEN_BYTES: u64 = 64 << 20;
         let bytes = if abs.exists() {
+            let meta = match std::fs::metadata(&abs) {
+                Ok(m) => m,
+                Err(e) => {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("stat {}: {e}", abs.display()),
+                        client_op_id: None,
+                    }];
+                }
+            };
+            if !meta.is_file() {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("refusing to open non-regular file {}", abs.display()),
+                    client_op_id: None,
+                }];
+            }
+            if meta.len() > MAX_HOST_OPEN_BYTES {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::PayloadTooLarge,
+                    message: format!(
+                        "file {} exceeds {} MiB limit",
+                        abs.display(),
+                        MAX_HOST_OPEN_BYTES >> 20
+                    ),
+                    client_op_id: None,
+                }];
+            }
             match std::fs::read(&abs) {
                 Ok(b) => b,
                 Err(e) => {
@@ -2982,8 +3043,16 @@ fn build_grid_viewport(
     col_start: usize,
     col_end: usize,
 ) -> GridViewportData {
-    let max_r = grid.wb.used_rows(sheet).min(row_end);
-    let max_c = grid.wb.used_cols(sheet).min(col_end);
+    let max_r = grid
+        .wb
+        .used_rows(sheet)
+        .min(row_end)
+        .min(row_start.saturating_add(500));
+    let max_c = grid
+        .wb
+        .used_cols(sheet)
+        .min(col_end)
+        .min(col_start.saturating_add(128));
     let mut cells = Vec::new();
     for r in row_start..max_r {
         for c in col_start..max_c {
@@ -3003,9 +3072,32 @@ fn build_grid_viewport(
     }
 }
 
-fn search_project_files(root: &str, query: &str, max_hits: usize) -> Vec<SearchHit> {
+fn search_project_files(
+    root: &str,
+    query: &str,
+    max_hits: usize,
+    exclude_patterns: &[String],
+) -> Vec<SearchHit> {
     if query.is_empty() {
         return Vec::new();
+    }
+    let root_path = Path::new(root);
+    let root_base = root_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string());
+    if is_excluded_buffer(&root_base, Some(root), exclude_patterns) {
+        return Vec::new();
+    }
+    if let Ok(canon) = std::fs::canonicalize(root_path) {
+        let cstr = canon.to_string_lossy();
+        let cbase = canon
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cstr.to_string());
+        if is_excluded_buffer(&cbase, Some(&cstr), exclude_patterns) {
+            return Vec::new();
+        }
     }
     let Ok(matcher) = grep_regex::RegexMatcher::new(query) else {
         return Vec::new();
@@ -3020,6 +3112,24 @@ fn search_project_files(root: &str, query: &str, max_hits: usize) -> Vec<SearchH
             continue;
         }
         let path_str = entry.path().to_string_lossy().into_owned();
+        let base = entry
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.clone());
+        if is_excluded_buffer(&base, Some(&path_str), exclude_patterns) {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(entry.path()) {
+            let cstr = canon.to_string_lossy();
+            let cbase = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| cstr.to_string());
+            if is_excluded_buffer(&cbase, Some(&cstr), exclude_patterns) {
+                continue;
+            }
+        }
         let _ = searcher.search_path(
             &matcher,
             entry.path(),

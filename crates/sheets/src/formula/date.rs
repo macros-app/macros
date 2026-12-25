@@ -182,12 +182,16 @@ pub fn edate(serial: f64, months: i64, date1904: bool) -> Option<f64> {
 
 /// `EOMONTH`: the last day of the month `months` after `serial`'s month.
 pub fn eomonth(serial: f64, months: i64, date1904: bool) -> Option<f64> {
-    let (y, m, _) = serial_to_ymd(serial, date1904)?;
-    let (ny, nm) = add_months(y, m, months);
-    let d = days_in_month_excel(ny, nm, date1904);
-    if !(1900..10_000).contains(&ny) && !date1904 {
+    if months.unsigned_abs() > 120_000 {
         return None;
     }
+    let (y, m, _) = serial_to_ymd(serial, date1904)?;
+    let (ny, nm) = add_months(y, m, months);
+    let min_year = if date1904 { 1904 } else { 1900 };
+    if !(min_year..10_000).contains(&ny) {
+        return None;
+    }
+    let d = days_in_month_excel(ny, nm, date1904);
     let s = ymd_to_serial(ny, nm, d, date1904)? as f64;
     (s <= max_serial(date1904)).then_some(s)
 }
@@ -678,5 +682,13 @@ mod tests {
         assert_eq!(parse_time("14"), None);
         let t = parse_datetime("2:30 PM", None, false).unwrap();
         assert_eq!(t.date, None);
+    }
+
+    #[test]
+    fn eomonth_date1904_huge_months_returns_none() {
+        assert_eq!(eomonth(0.0, i64::MAX, true), None);
+        assert_eq!(eomonth(0.0, i64::MIN, true), None);
+        assert_eq!(eomonth(0.0, 1_000_000_000_000, true), None);
+        assert_eq!(eomonth(0.0, -1, true), None);
     }
 }

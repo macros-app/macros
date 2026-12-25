@@ -970,9 +970,9 @@ impl Engine {
             let mut cycle = false;
             for &p in &pending {
                 if self.slot(p).map(|s| s.state) == Some(State::Waiting) {
-                    if let Some(s) = self.slot_mut(p) {
-                        s.settle(Value::Error(ErrorKind::Circ));
-                    }
+                    self.finish(src, p, Value::Error(ErrorKind::Circ), None);
+                    self.evaluations += 1;
+                    self.waiting_on_calls.remove(&p);
                     cycle = true;
                 }
             }

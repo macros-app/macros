@@ -533,20 +533,41 @@ fn run_git(args: &[&str]) -> Result<String, String> {
     }
 }
 
+fn validate_plugin_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        return Err("invalid plugin id".to_string());
+    }
+    Ok(())
+}
+
+fn validate_git_arg(label: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
+        return Err(format!("invalid {label}: {trimmed:?}"));
+    }
+    Ok(())
+}
+
 /// Clone `url` into `<packages_dir>/<id>` (if not already present) and check
 /// out `git_ref` when provided. Intended to run on `background_executor()`.
 pub fn clone_git_plugin(url: &str, id: &str, git_ref: Option<&str>) -> Result<PathBuf, String> {
+    validate_plugin_id(id)?;
+    let url = url.trim();
+    validate_git_arg("git url", url)?;
+    if let Some(r) = git_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_git_arg("git ref", r)?;
+    }
     let root = packages_dir();
     std::fs::create_dir_all(&root).map_err(|e| format!("cannot create packages dir: {e}"))?;
     let dir = root.join(id);
     if !dir.is_dir() {
         let dir_s = dir.to_string_lossy();
-        run_git(&["clone", "--quiet", url, &dir_s])?;
+        run_git(&["clone", "--quiet", "--", url, &dir_s])?;
     }
     if let Some(r) = git_ref.map(str::trim).filter(|s| !s.is_empty()) {
         let dir_s = dir.to_string_lossy();
         run_git(&["-C", &dir_s, "fetch", "--quiet"])?;
-        run_git(&["-C", &dir_s, "checkout", "--quiet", r])?;
+        run_git(&["-C", &dir_s, "checkout", "--quiet", r, "--"])?;
     }
     Ok(dir)
 }
@@ -559,8 +580,9 @@ pub fn update_git_plugin(dir: &Path, git_ref: Option<&str>) -> Result<String, St
     }
     let dir_s = dir.to_string_lossy();
     if let Some(r) = git_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_git_arg("git ref", r)?;
         run_git(&["-C", &dir_s, "fetch", "--quiet"])?;
-        run_git(&["-C", &dir_s, "checkout", "--quiet", r])?;
+        run_git(&["-C", &dir_s, "checkout", "--quiet", r, "--"])?;
         Ok(format!("Checked out {r}"))
     } else {
         let out = run_git(&["-C", &dir_s, "pull", "--ff-only"])?;
@@ -575,9 +597,7 @@ pub fn update_git_plugin(dir: &Path, git_ref: Option<&str>) -> Result<String, St
 /// Delete a Git-cloned plugin's directory under `<packages_dir>/<id>`.
 /// Refuses to remove anything outside `packages_dir()`.
 pub fn remove_git_plugin_dir(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
-        return Err("invalid plugin id".to_string());
-    }
+    validate_plugin_id(id)?;
     let dir = packages_dir().join(id);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("failed to remove plugin dir: {e}"))?;
@@ -809,5 +829,13 @@ mod tests {
             c,
             crate::script::EditorCommand::Message(m) if m == "77"
         )));
+    }
+
+    #[test]
+    fn clone_git_plugin_rejects_flag_injection_and_path_traversal() {
+        assert!(clone_git_plugin("--upload-pack=sh", "demo", None).is_err());
+        assert!(clone_git_plugin("https://example.com/a.git", "../escape", None).is_err());
+        assert!(clone_git_plugin("https://example.com/a.git", "a/b", None).is_err());
+        assert!(clone_git_plugin("https://example.com/a.git", "demo", Some("--detach")).is_err());
     }
 }

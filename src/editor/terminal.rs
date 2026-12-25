@@ -867,4 +867,10 @@ impl Editor {
         }
         out
     }
+
+    /// Drain Kitty Graphics [`RenderImage`] handles left behind by closed terminals
+    /// so non-terminal frames can still release their GPU atlas entries.
+    pub fn drain_orphan_retired_terminal_images(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired_term_images)
+    }
 }
