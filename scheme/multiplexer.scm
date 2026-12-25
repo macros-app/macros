@@ -69,16 +69,18 @@
          (auth-policy (multiplexer--get cfg "auth-policy" "owner-only"))
          (allowlist (multiplexer--get cfg "allowlist" ""))
          (lines '())
+         (line-count 0)
          (faces '())
          (qr-line #f))
 
     (set! *multiplexer-line-actions* '())
 
     (define (add-line text face)
-      (let ((idx (length lines)))
-        (set! lines (append lines (list text)))
+      (let ((idx line-count))
+        (set! lines (cons text lines))
+        (set! line-count (+ line-count 1))
         (when face
-          (set! faces (append faces (list (list idx face)))))
+          (set! faces (cons (list idx face) faces)))
         idx))
 
     ;; Header
@@ -243,10 +245,11 @@
       (add-line "  No remote hosts yet. Press [a] to paste a macros+pair:// URI or host URL." "comment"))
 
     ;; Render into *multiplexer* (clears stale inline images) and attach crisp PNG QR if active.
-    (let ((text (string-join lines "\n")))
+    (let ((text (string-join (reverse lines) "\n"))
+          (face-list (reverse faces)))
       (if quiet?
-          (render-buffer-quiet "*multiplexer*" "multiplexer-mode" text faces)
-          (render-buffer "*multiplexer*" "multiplexer-mode" text faces))
+          (render-buffer-quiet "*multiplexer*" "multiplexer-mode" text face-list)
+          (render-buffer "*multiplexer*" "multiplexer-mode" text face-list))
       (when (and qr-line (not (equal? pair-qr "")))
         (set-line-image qr-line pair-qr 220)))))
 

@@ -267,21 +267,24 @@ pub fn scrape_docs(src: &str, file: &str) -> Vec<DocEntry> {
 /// (`$CARGO_MANIFEST_DIR/scheme/…`): present when running from a checkout (so a
 /// jump opens the real file) and gracefully absent for an installed binary,
 /// where the caller falls back to showing the doc.
-pub fn builtin_docs() -> Vec<DocEntry> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/scheme");
-    let mut files: Vec<_> = SCHEME
-        .files()
-        .filter(|f| f.path().extension().is_some_and(|e| e == "scm"))
-        .collect();
-    files.sort_by_key(|f| f.path());
-    let mut docs = Vec::new();
-    for f in files {
-        if let Some(src) = f.contents_utf8() {
-            let file = format!("{root}/{}", f.path().display());
-            docs.extend(scrape_docs(src, &file));
+pub fn builtin_docs() -> &'static [DocEntry] {
+    static DOCS: std::sync::OnceLock<Vec<DocEntry>> = std::sync::OnceLock::new();
+    DOCS.get_or_init(|| {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/scheme");
+        let mut files: Vec<_> = SCHEME
+            .files()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "scm"))
+            .collect();
+        files.sort_by_key(|f| f.path());
+        let mut docs = Vec::new();
+        for f in files {
+            if let Some(src) = f.contents_utf8() {
+                let file = format!("{root}/{}", f.path().display());
+                docs.extend(scrape_docs(src, &file));
+            }
         }
-    }
-    docs
+        docs
+    })
 }
 
 /// The names of the bundled themes — the stems of `scheme/themes/*.scm`, sorted.

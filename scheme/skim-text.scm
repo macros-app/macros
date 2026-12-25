@@ -173,16 +173,25 @@
 
 ;; Lines → one line, joined with single spaces (spans kept).
 (define (skim--join-lines lines)
-  (let loop ((ls lines) (text "") (spans '()))
+  (let loop ((ls lines) (parts '()) (text-len 0) (rev-spans '()))
     (if (null? ls)
-        (skim--line text spans '())
+        (skim--line (if (null? parts) "" (apply string-append (reverse parts)))
+                    (reverse rev-spans)
+                    '())
         (let* ((raw (skim--line-text (car ls)))
                (t (skim--trim raw))
                (lead (skim--lead-spaces raw))
-               (sep (if (or (equal? text "") (equal? t "")) "" " "))
-               (off (- (+ (string-length text) (string-length sep)) lead)))
-          (loop (cdr ls) (string-append text sep t)
-                (append spans (skim--shift-spans (skim--line-spans (car ls)) off)))))))
+               (sep (if (or (= text-len 0) (equal? t "")) "" " "))
+               (sep-len (string-length sep))
+               (off (- (+ text-len sep-len) lead))
+               (next-parts (if (equal? sep "") (cons t parts) (cons t (cons sep parts))))
+               (next-spans (foldl (lambda (sp acc) (cons sp acc))
+                                  rev-spans
+                                  (skim--shift-spans (skim--line-spans (car ls)) off))))
+          (loop (cdr ls)
+                next-parts
+                (+ text-len sep-len (string-length t))
+                next-spans)))))
 
 ;; A line back into paragraph text items, one per run of identical styling.
 (define (skim--line->items l)

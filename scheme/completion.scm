@@ -151,22 +151,36 @@
            (else
             (loop (cdr chars) stack (cons c cur) #f #f #f))))))))
 
+;; Fast pre-filter: check in native Rust whether any registered head name even
+;; appears in `text` before paying for a Scheme `string->list` scan on every
+;; keystroke in non-Lisp buffers.
+(define (arg-completion--any-head-in? text)
+  (let loop ((entries *arg-completions*))
+    (cond ((null? entries) #f)
+          ((string-contains? text (car (car (car entries)))) #t)
+          (else (loop (cdr entries))))))
+
 ;; CAPF: if point is in a registered argument position, offer that producer's
 ;; candidates filtered by the symbol under point, replacing the symbol itself
 ;; (an explicit (start end cands) range, so hyphenated ids replace whole).
 (define (arg-completion-capf prefix)
-  (let* ((p (point))
-         (text (buffer-substring (max 0 (- p 2048)) p))
-         (ctx (capf-arg-context text)))
-    (if (not ctx)
-        '()
-        (let ((producer (arg-completion-lookup (car ctx) (cdr ctx))))
-          (if (not producer)
-              '()
-              (let* ((sym (capf-symbol-prefix text))
-                     (start (- p (string-length sym)))
-                     (cands (filter (lambda (c) (starts-with? c sym)) (producer sym))))
-                (if (null? cands) '() (list start p cands))))))))
+  (if (null? *arg-completions*)
+      '()
+      (let* ((p (point))
+             (text (buffer-substring (max 0 (- p 2048)) p)))
+        (if (or (not (string-contains? text "("))
+                (not (arg-completion--any-head-in? text)))
+            '()
+            (let ((ctx (capf-arg-context text)))
+              (if (not ctx)
+                  '()
+                  (let ((producer (arg-completion-lookup (car ctx) (cdr ctx))))
+                    (if (not producer)
+                        '()
+                        (let* ((sym (capf-symbol-prefix text))
+                               (start (- p (string-length sym)))
+                               (cands (filter (lambda (c) (starts-with? c sym)) (producer sym))))
+                          (if (null? cands) '() (list start p cands)))))))))))
 
 (add-completion-at-point-function "arg-completion-capf")
 
@@ -175,14 +189,23 @@
 ;; `load-theme` command lives in core.scm.
 (define-arg-completion 'load-theme 0 (lambda (_) (theme-names)))
 
+;; Maximum bytes scanned on each side of point by `dabbrev-capf`.
+(define *dabbrev-capf-window* 131072)
+
 ;; dabbrev: complete `prefix` from words already in the current buffer. Declines
 ;; (returns '()) when a language server is ready — so in code buffers LSP wins,
 ;; and dabbrev only kicks in for plain-text / config / scratch buffers.
+;; Uses Rust's `buffer-search-all` over a bounded window around point instead of
+;; copying the entire buffer through `string->list` on every keystroke.
 (define (dabbrev-capf prefix)
   (if (or (lsp-server-ready?) (< (string-length prefix) 1))
       '()
-      (dedup
-        (filter (lambda (w) (and (starts-with? w prefix) (not (equal? w prefix))))
-                (capf-buffer-words (buffer-string))))))
+      (let* ((p (point))
+             (sz (buffer-size))
+             (lo (max 0 (- p *dabbrev-capf-window*)))
+             (hi (min sz (+ p *dabbrev-capf-window*)))
+             (pat (string-append "(?:^|[^A-Za-z0-9_-])(" (regexp-quote prefix) "[A-Za-z0-9_-]+)"))
+             (hits (buffer-search-all pat lo hi)))
+        (dedup (map (lambda (m) (nth m 3)) hits)))))
 
 (add-completion-at-point-function "dabbrev-capf")

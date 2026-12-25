@@ -6,27 +6,28 @@ use super::*;
 
 /// Parse a list of `(line-number face-name)` pairs for `render-buffer`.
 pub(crate) fn parse_line_faces(value: &SteelVal) -> Vec<(usize, String)> {
-    steel_list(value)
-        .unwrap_or_default()
-        .iter()
+    let Some(items) = steel_list_iter(value) else {
+        return Vec::new();
+    };
+    items
         .filter_map(|item| {
-            let pair = steel_list(item)?;
-            let line = match pair.first()? {
+            let mut pair = steel_list_iter(item)?;
+            let line = match pair.next()? {
                 SteelVal::IntV(n) => (*n).max(0) as usize,
                 _ => return None,
             };
-            Some((line, steel_string(pair.get(1)?)?))
+            Some((line, steel_string(pair.next()?)?))
         })
         .collect()
 }
 
 /// Parse a list of `(key label command)` rows for `transient`.
 pub(crate) fn parse_transient_item(item: &SteelVal) -> Option<TransientItem> {
-    let row = steel_list(item)?;
+    let mut row = steel_list_iter(item)?;
     Some(TransientItem {
-        key: steel_string(row.first()?)?,
-        label: steel_string(row.get(1)?)?,
-        command: steel_string(row.get(2)?)?,
+        key: steel_string(row.next()?)?,
+        label: steel_string(row.next()?)?,
+        command: steel_string(row.next()?)?,
     })
 }
 
@@ -324,11 +325,17 @@ pub(crate) fn steel_f64(value: &SteelVal) -> Option<f64> {
     }
 }
 
-pub(crate) fn steel_list(value: &SteelVal) -> Option<Vec<SteelVal>> {
+/// Zero-allocation borrowing iterator over a Steel list value. Prefer this over
+/// [`steel_list`] in hot paths so elements aren't cloned into a temporary `Vec`.
+pub(crate) fn steel_list_iter(value: &SteelVal) -> Option<impl Iterator<Item = &SteelVal>> {
     match value {
-        SteelVal::ListV(list) => Some(list.iter().cloned().collect()),
+        SteelVal::ListV(list) => Some(list.iter()),
         _ => None,
     }
+}
+
+pub(crate) fn steel_list(value: &SteelVal) -> Option<Vec<SteelVal>> {
+    steel_list_iter(value).map(|it| it.cloned().collect())
 }
 
 /// Rank `candidates` against `pattern` with nucleo (best first), dropping
@@ -338,19 +345,25 @@ pub(crate) fn fuzzy_rank(pattern: &str, candidates: &[String]) -> Vec<String> {
     if pattern.is_empty() {
         return candidates.to_vec();
     }
-    let mut matcher = Matcher::new(Config::DEFAULT);
+    thread_local! {
+        static MATCHER: std::cell::RefCell<Matcher> =
+            std::cell::RefCell::new(Matcher::new(Config::DEFAULT));
+    }
     let parsed = Pattern::parse(pattern, CaseMatching::Smart, Normalization::Smart);
-    parsed
-        .match_list(candidates.iter(), &mut matcher)
-        .into_iter()
-        .map(|(c, _score)| c.clone())
-        .collect()
+    MATCHER.with(|m| {
+        let mut matcher = m.borrow_mut();
+        parsed
+            .match_list(candidates.iter(), &mut matcher)
+            .into_iter()
+            .map(|(c, _score)| c.clone())
+            .collect()
+    })
 }
 
 /// A list of strings (anything that isn't a string is dropped).
 pub(crate) fn steel_string_list(value: &SteelVal) -> Vec<String> {
-    steel_list(value)
-        .map(|items| items.iter().filter_map(steel_string).collect())
+    steel_list_iter(value)
+        .map(|items| items.filter_map(steel_string).collect())
         .unwrap_or_default()
 }
 
@@ -366,10 +379,9 @@ pub(crate) fn scheme_pos(n: isize) -> usize {
 /// A list of non-negative integers (anything else dropped). Used by
 /// `(set-selections …)` to read its flat anchor/head offset list.
 pub(crate) fn steel_usize_list(value: &SteelVal) -> Vec<usize> {
-    steel_list(value)
+    steel_list_iter(value)
         .map(|items| {
             items
-                .iter()
                 .filter_map(|v| match v {
                     SteelVal::IntV(i) if *i >= 0 => Some(*i as usize),
                     _ => None,
@@ -383,8 +395,8 @@ pub(crate) fn steel_usize_list(value: &SteelVal) -> Vec<usize> {
 /// `(candidate annotation)` pair (the marginalia form). Non-conforming entries
 /// are dropped.
 pub(crate) fn steel_candidate_list(value: &SteelVal) -> Vec<(String, Option<String>)> {
-    steel_list(value)
-        .map(|items| items.iter().filter_map(steel_candidate).collect())
+    steel_list_iter(value)
+        .map(|items| items.filter_map(steel_candidate).collect())
         .unwrap_or_default()
 }
 
@@ -394,9 +406,9 @@ pub(crate) fn steel_candidate_list(value: &SteelVal) -> Vec<(String, Option<Stri
 /// candidates. The head must be a *symbol* so a candidate list whose first entry
 /// happens to be the string `"raw"` is not misread.
 pub(crate) fn steel_raw_dynamic(value: &SteelVal) -> Option<String> {
-    let items = steel_list(value)?;
-    match items.first()? {
-        SteelVal::SymbolV(s) if s.as_str() == "raw" => steel_string(items.get(1)?),
+    let mut items = steel_list_iter(value)?;
+    match items.next()? {
+        SteelVal::SymbolV(s) if s.as_str() == "raw" => steel_string(items.next()?),
         _ => None,
     }
 }
@@ -406,9 +418,9 @@ pub(crate) fn steel_candidate(value: &SteelVal) -> Option<(String, Option<String
     if let Some(s) = steel_string(value) {
         return Some((s, None));
     }
-    let pair = steel_list(value)?;
-    let cand = steel_string(pair.first()?)?;
-    let annotation = pair.get(1).and_then(steel_string);
+    let mut pair = steel_list_iter(value)?;
+    let cand = steel_string(pair.next()?)?;
+    let annotation = pair.next().and_then(steel_string);
     Some((cand, annotation))
 }
 
@@ -421,9 +433,9 @@ pub(crate) fn parse_capf_result(
     default_end: usize,
 ) -> (usize, usize, Vec<(String, Option<String>)>) {
     // `(start end candidate-list)` — integers in the first two slots.
-    if let Some(items) = steel_list(value)
+    if let Some(mut items) = steel_list_iter(value)
         && let (Some(SteelVal::IntV(s)), Some(SteelVal::IntV(e)), Some(cands)) =
-            (items.first(), items.get(1), items.get(2))
+            (items.next(), items.next(), items.next())
     {
         return (
             (*s).max(0) as usize,
@@ -437,11 +449,9 @@ pub(crate) fn parse_capf_result(
 
 /// Parse `(helm …)` / `(helm-from …)`'s sources argument: a list of specs.
 pub(crate) fn parse_helm_sources(sources: &SteelVal) -> Vec<HelmSourceSpec> {
-    steel_list(sources)
+    steel_list_iter(sources)
+        .map(|items| items.filter_map(parse_helm_source).collect())
         .unwrap_or_default()
-        .iter()
-        .filter_map(parse_helm_source)
-        .collect()
 }
 
 /// Parse one `(name candidates actions)` source spec.

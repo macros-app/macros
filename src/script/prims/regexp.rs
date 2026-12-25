@@ -127,10 +127,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             };
             let from = snap_byte(&rope, p);
             // A match must end by `point-max` (the narrowing's end).
-            let limit = narrow.map_or(usize::MAX, |(_, e)| e);
-            match re_search_forward_rope(&rope, from, &pattern) {
-                Some((start, end)) if end <= limit => vec![start, end],
-                _ => Vec::new(),
+            let limit = narrow.map_or(rope.len_bytes(), |(_, e)| snap_byte(&rope, e));
+            match re_search_forward_rope_bounded(&rope, from, limit, &pattern) {
+                Some((start, end)) => vec![start, end],
+                None => Vec::new(),
             }
         });
     }
@@ -160,21 +160,48 @@ pub(crate) fn re_search_forward_in(
 /// inspects at most one codepoint on either side — and since `from` stays
 /// past the slice start, `\A` still can't match there (the whole-text search
 /// only allows it at byte 0). `from` must be a char boundary.
+#[cfg(test)]
 pub(crate) fn re_search_forward_rope(
     rope: &Rope,
     from: usize,
     pattern: &str,
 ) -> Option<(usize, usize)> {
+    re_search_forward_rope_bounded(rope, from, rope.len_bytes(), pattern)
+}
+
+/// Like [`re_search_forward_rope`], but never materializes past `limit` (plus
+/// one codepoint of trailing context so `$`/`\b` look-arounds at `limit` see
+/// the real next character). Avoids copying megabytes to EOF in narrowed buffers.
+pub(crate) fn re_search_forward_rope_bounded(
+    rope: &Rope,
+    from: usize,
+    limit: usize,
+    pattern: &str,
+) -> Option<(usize, usize)> {
+    let limit = limit.min(rope.len_bytes());
+    if from > limit {
+        return None;
+    }
     let base = match rope.byte_to_char(from) {
         0 => 0,
         c => rope.char_to_byte(c - 1),
     };
-    let text = rope.byte_slice(base..).to_string();
-    re_search_forward_in(&text, from - base, pattern).map(|(s, e)| (base + s, base + e))
+    let end_ctx = {
+        let c = rope.byte_to_char(limit);
+        if c < rope.len_chars() {
+            rope.char_to_byte(c + 1)
+        } else {
+            rope.len_bytes()
+        }
+    };
+    let text = rope.byte_slice(base..end_ctx).to_string();
+    re_search_forward_in(&text, from - base, pattern)
+        .map(|(s, e)| (base + s, base + e))
+        .filter(|&(_, e)| e <= limit)
 }
 
 /// How many compiled regexes [`regex`] / [`ml_regex`] keep per thread.
-const REGEX_CACHE_SIZE: usize = 8;
+const REGEX_CACHE_SIZE: usize = 64;
 
 /// `pattern` compiled (with `^`/`$` as line anchors when `multi_line`),
 /// reusing a recent compile: Scheme calls the regex primitives with the same

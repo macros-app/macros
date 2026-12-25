@@ -175,26 +175,32 @@
         (tick (buffer-tick))
         (buf (current-buffer)))
     (when (null? *spell-pipe-fifo*) (set! *spell-pipe-acc* '()))
-    (let loop ((ls (split-many text "\n")) (off start))
-      (unless (null? ls)
-        (let ((line (car ls)))
-          (set! *spell-pipe-fifo*
-                (append *spell-pipe-fifo*
-                        (list (list off line (null? (cdr ls)) tick buf))))
-          (process-send-string id (string-append "^" line "\n"))
-          (loop (cdr ls) (+ off (utf8-length line) 1)))))))
+    (let loop ((ls (split-many text "\n")) (off start) (batch '()))
+      (if (null? ls)
+          (set! *spell-pipe-fifo* (append *spell-pipe-fifo* (reverse batch)))
+          (let ((line (car ls)))
+            (process-send-string id (string-append "^" line "\n"))
+            (loop (cdr ls)
+                  (+ off (utf8-length line) 1)
+                  (cons (list off line (null? (cdr ls)) tick buf) batch)))))))
+
+;; Strip a single trailing CR (Windows hunspell/ispell emits CRLF).
+(define (spell--strip-cr line)
+  (if (ends-with? line "\r")
+      (substring line 0 (- (string-length line) 1))
+      line))
 
 ;; Stdout arrives in arbitrary chunks; keep the trailing partial line buffered.
 (define (spell--pipe-output chunk)
   (set! *spell-pipe-buf* (string-append *spell-pipe-buf* chunk))
-  (let* ((parts (split-many *spell-pipe-buf* "\n"))
-         (n (length parts)))
-    (when (> n 1)
-      (set! *spell-pipe-buf* (nth parts (- n 1)))
-      (let loop ((k 0))
-        (when (< k (- n 1))
-          (spell--pipe-line (nth parts k))
-          (loop (+ k 1)))))))
+  (let ((parts (split-many *spell-pipe-buf* "\n")))
+    (when (and (pair? parts) (pair? (cdr parts)))
+      (let loop ((ps parts))
+        (if (null? (cdr ps))
+            (set! *spell-pipe-buf* (car ps))
+            (begin
+              (spell--pipe-line (spell--strip-cr (car ps)))
+              (loop (cdr ps))))))))
 
 (define (spell--pipe-line line)
   (cond

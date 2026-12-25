@@ -63,8 +63,10 @@
 
 ;; Byte offset of the start of line `i` in a `lines` list (each line + newline).
 (define (lines-byte-offset lines i)
-  (let loop ((k 0) (acc 0))
-    (if (>= k i) acc (loop (+ k 1) (+ acc (utf8-length (nth lines k)) 1)))))
+  (let loop ((ls lines) (k 0) (acc 0))
+    (if (or (>= k i) (null? ls))
+        acc
+        (loop (cdr ls) (+ k 1) (+ acc (utf8-length (car ls)) 1)))))
 
 (define (alist-ref alist key)
   (cond ((null? alist) #f)

@@ -46,7 +46,7 @@ impl SteelServer {
             // the bundled implementation of an editor command referenced by name,
             // and hover can show its doc-comment.
             for d in crate::runtime::builtin_docs() {
-                defs.insert(d.name, (d.doc, d.file, d.line));
+                defs.insert(d.name.clone(), (d.doc.clone(), d.file.clone(), d.line));
             }
         }
         let server = Self {

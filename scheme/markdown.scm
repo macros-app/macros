@@ -75,14 +75,12 @@
 ;; buffers whose heading levels happened to match skipped each other's repaint.
 (define *md-heading-signature* '())
 (define (md--heading-signature lines)
-  (let loop ((ls lines) (acc ""))
+  (let loop ((ls lines) (acc '()))
     (if (null? ls)
-        acc
+        (string-join (reverse acc) ";")
         (let ((lvl (md-heading-level (car ls))))
           (loop (cdr ls)
-                (if (> lvl 0)
-                    (string-append acc (int->string lvl) ";")
-                    acc))))))
+                (if (> lvl 0) (cons (int->string lvl) acc) acc))))))
 
 ;; Whole-buffer fontification walks every line twice and rebuilds the fold
 ;; markers — O(lines) work in interpreted Scheme, run synchronously on the engine
@@ -129,7 +127,7 @@
                   (set-line-scale i (md--heading-scale lvl))))
               (loop (cdr ls) (+ lend 1) (+ i 1)))))
         ;; Repaint the fold chevrons whenever the heading structure changes.
-        (md--refresh-fold-markers)))))
+        (md--refresh-fold-markers lines)))))
 
 ;; Force the next `md--fontify` to repaint even if the structure is unchanged —
 ;; used after a toggle, where the desired overlays changed but the headings
@@ -176,18 +174,23 @@
 
 ;; --- navigation -------------------------------------------------------------
 (define-command (md-next-heading)
-  (let ((lines (md-lines)))
-    (let loop ((n (+ (buffer-line) 1)))
-      (cond ((>= n (length lines)) (message "No next heading"))
-            ((md-heading-line? (nth lines n)) (goto-line n))
-            (else (loop (+ n 1)))))))
+  (let* ((lines (md-lines))
+         (start (+ (buffer-line) 1)))
+    (if (>= start (length lines))
+        (message "No next heading")
+        (let loop ((ls (list-tail lines start)) (n start))
+          (cond ((null? ls) (message "No next heading"))
+                ((md-heading-line? (car ls)) (goto-line n))
+                (else (loop (cdr ls) (+ n 1))))))))
 
 (define-command (md-previous-heading)
-  (let ((lines (md-lines)))
-    (let loop ((n (- (buffer-line) 1)))
-      (cond ((< n 0) (message "No previous heading"))
-            ((md-heading-line? (nth lines n)) (goto-line n))
-            (else (loop (- n 1)))))))
+  (let* ((lines (md-lines))
+         (limit (buffer-line)))
+    (let loop ((ls lines) (n 0) (best #f))
+      (cond ((or (null? ls) (>= n limit))
+             (if best (goto-line best) (message "No previous heading")))
+            ((md-heading-line? (car ls)) (loop (cdr ls) (+ n 1) n))
+            (else (loop (cdr ls) (+ n 1) best))))))
 
 ;; --- folding ----------------------------------------------------------------
 ;; Markdown folds by heading, the same model Org uses: a heading's section is
@@ -198,10 +201,10 @@
 
 ;; Nearest heading at or above `line`, or #f.
 (define (md-section-heading-line lines line)
-  (let loop ((n line))
-    (cond ((< n 0) #f)
-          ((md-heading-line? (nth lines n)) n)
-          (else (loop (- n 1))))))
+  (let loop ((ls lines) (n 0) (best #f))
+    (cond ((or (null? ls) (> n line)) best)
+          ((md-heading-line? (car ls)) (loop (cdr ls) (+ n 1) n))
+          (else (loop (cdr ls) (+ n 1) best)))))
 
 ;; Walk `ls` (the lines from index `n` on) to the first heading whose level is
 ;; `level` or higher → its index, else the index just past the last line. One
@@ -241,7 +244,10 @@
 ;; the lines (see fold-anchors-capture in folding.scm).
 (define *md-fold-store* (make-fold-store (lambda (n) n) (lambda (n m) m)))
 (define (md--folded-get) (fold-store-get *md-fold-store*))
-(define (md--folded-set v) (fold-store-set *md-fold-store* v))
+(define (md--folded-set v . lines)
+  (if (null? lines)
+      (fold-store-set *md-fold-store* v)
+      (fold-store-set *md-fold-store* v (car lines))))
 ;; Relocate the recorded folded lines to where their headings are now.
 (define (md--folded-resync lines) (fold-store-resync *md-fold-store* lines))
 (define (md--folded? line) (if (member line (md--folded-get)) #t #f))
@@ -260,11 +266,12 @@
 ;; Paint a chevron on every foldable heading (down = expanded, right = folded),
 ;; and drop folded entries that are no longer foldable headings. Also claims the
 ;; buffer's fold style so chevron clicks route here and the generic indentation
-;; folder leaves this buffer alone.
-(define (md--refresh-fold-markers)
+;; folder leaves this buffer alone. Optional `pre-lines` reuses already-split lines.
+(define (md--refresh-fold-markers . pre-lines)
   (when (md--active?)
     (buffer-local-set "fold-style" "md")
-    (let ((lines (md-lines)) (still '()))
+    (let ((lines (if (null? pre-lines) (md-lines) (car pre-lines)))
+          (still '()))
       (md--folded-resync lines)
       (clear-fold-markers)
       (for-each (lambda (h)
@@ -272,7 +279,7 @@
                     (set-fold-marker h (not folded))
                     (when folded (set! still (cons h still)))))
                 (md--foldable-headings lines))
-      (md--folded-set still))))
+      (md--folded-set still lines))))
 
 ;; Toggle the fold of the heading on `line` — the chevron click entry point.
 (define (md--fold-toggle-at-line line)
@@ -283,9 +290,10 @@
       (md--folded-set
        (if (md--folded? line)
            (filter (lambda (x) (not (= x line))) (md--folded-get))
-           (cons line (md--folded-get))))
+           (cons line (md--folded-get)))
+       lines)
       (md--reapply-folds lines)
-      (md--refresh-fold-markers))))
+      (md--refresh-fold-markers lines))))
 
 ;; Route chevron clicks in Markdown buffers (fold-style "md") to the toggle.
 (fold-register-style "md" md--fold-toggle-at-line)

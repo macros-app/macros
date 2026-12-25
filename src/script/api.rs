@@ -312,13 +312,13 @@ fn scheme_entries() -> &'static Vec<(String, String, String)> {
     static ENTRIES: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
         crate::runtime::builtin_docs()
-            .into_iter()
+            .iter()
             .map(|e| {
                 let module = std::path::Path::new(&e.file)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("?");
-                (format!("lib/{module}"), e.sig, e.doc)
+                (format!("lib/{module}"), e.sig.clone(), e.doc.clone())
             })
             .collect()
     })

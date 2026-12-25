@@ -20,13 +20,15 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // the unary form dominated it. Malformed entries are skipped.
         let q = queue.clone();
         reg.register_fn("overlay-set-faces", move |triples: SteelVal| {
-            let faces = steel_list(&triples).unwrap_or_default();
-            q.extend(faces.iter().filter_map(|t| {
-                let items = steel_list(t)?;
+            let Some(faces) = steel_list_iter(&triples) else {
+                return;
+            };
+            q.extend(faces.filter_map(|t| {
+                let mut items = steel_list_iter(t)?;
                 Some(EditorCommand::OverlayFace {
-                    start: items.first().and_then(steel_index)?,
-                    end: items.get(1).and_then(steel_index)?,
-                    face: items.get(2).and_then(steel_string)?,
+                    start: items.next().and_then(steel_index)?,
+                    end: items.next().and_then(steel_index)?,
+                    face: items.next().and_then(steel_string)?,
                 })
             }));
         });

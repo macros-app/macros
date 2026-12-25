@@ -29,9 +29,20 @@
 (define (fold--line-text lines i)
   (if (and (>= i 0) (< i (length lines))) (list-ref lines i) ""))
 
-;; Anchors (line . text) for each line number in `nums`.
+;; Anchors (line . text) for each line number in `nums` in a single O(N + K) pass.
 (define (fold-anchors-capture lines nums)
-  (map (lambda (n) (cons n (fold--line-text lines n))) nums))
+  (if (null? nums)
+      '()
+      (let* ((wanted (foldl (lambda (n h) (hash-insert h n #t)) (hash) nums))
+             (found (let loop ((ls lines) (i 0) (m (hash)))
+                      (if (null? ls)
+                          m
+                          (loop (cdr ls)
+                                (+ i 1)
+                                (if (hash-contains? wanted i)
+                                    (hash-insert m i (car ls))
+                                    m))))))
+        (map (lambda (n) (cons n (or (hash-try-get found n) ""))) nums))))
 
 ;; Current line of anchor (line . text) in `lines`, or #f when no line has that
 ;; text any more. Ties (duplicate text) go to the line nearest the old one.
@@ -64,12 +75,12 @@
 (define (make-fold-store line-of with-line)
   (let ((entries '()) (anchors '()))
     (letrec ((get (lambda () (buffer-state-get entries '())))
-             (put (lambda (v)
+             (put (lambda (v lines)
                     (set! entries (buffer-state-set entries v))
                     (set! anchors
                           (buffer-state-set anchors
                                             (if (null? v) '()
-                                                (fold-anchors-capture (buffer-lines)
+                                                (fold-anchors-capture (or lines (buffer-lines))
                                                                       (map line-of v)))))))
              ;; Relocate every entry to its anchor's current line in `lines`
              ;; (#f = read the buffer), dropping vanished ones and line repeats.
@@ -83,10 +94,13 @@
                                                         (let ((n (fold-anchor-remap as ls (line-of e))))
                                                           (if n (with-line e n) #f)))
                                                       v))
-                                         line-of))))))))
+                                         line-of)
+                                  ls)))))))
       (list get put resync))))
 (define (fold-store-get s) ((list-ref s 0)))
-(define (fold-store-set s v) ((list-ref s 1) v))
+;; Optional `lines`: reuse the caller's already-split buffer lines.
+(define (fold-store-set s v . lines)
+  ((list-ref s 1) v (if (null? lines) #f (car lines))))
 ;; Optional `lines`: the caller's already-split buffer text.
 (define (fold-store-resync s . lines) ((list-ref s 2) (if (null? lines) #f (car lines))))
 

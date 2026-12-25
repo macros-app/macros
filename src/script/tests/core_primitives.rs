@@ -3126,4 +3126,81 @@ mod audit_fixes {
             .unwrap();
         assert_eq!(fc, "100");
     }
+
+    #[test]
+    fn hotpath_perf_optimizations_preserve_semantics() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::script_with_deps("completion") {
+            engine.eval(src).unwrap();
+        }
+        // `re-search-forward` respects narrow limit and trailing context.
+        let text = "alpha beta\ngamma delta\n";
+        engine.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(text),
+            point: 0,
+            narrow: Some((0, 10)),
+            ..Default::default()
+        });
+        assert_eq!(
+            engine
+                .eval(r#"(re-search-forward "beta$")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("(6 10)")
+        );
+        assert_eq!(
+            engine
+                .eval(r#"(re-search-forward "gamma")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("()")
+        );
+        // `dabbrev-capf` uses `buffer-search-all`: finds matching prefix words,
+        // skips exact prefix and mid-word suffixes.
+        let code = "foo foo-bar baz_foo-qux foo_1 foo-bar";
+        engine.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(code),
+            point: 3,
+            ..Default::default()
+        });
+        assert_eq!(
+            engine
+                .eval(r#"(dabbrev-capf "foo")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("(\"foo-bar\" \"foo_1\")")
+        );
+        // `lines-byte-offset` O(i) walk handles multibyte lines.
+        assert_eq!(
+            engine
+                .eval(r#"(lines-byte-offset (list "ab" "é" "cd") 2)"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("6")
+        );
+        // `define-key` / `key-binding` / `keys-with-prefix` map shadow overwrites cleanly.
+        engine
+            .eval(r#"(begin (define-key "m" "ctrl-x b" 'old) (define-key "m" "ctrl-x b" 'new) (define-key "m" "ctrl-x a" 'first))"#)
+            .unwrap();
+        assert_eq!(
+            engine
+                .eval(r#"(key-binding "m" "ctrl-x b")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("\"new\"")
+        );
+        assert_eq!(
+            engine
+                .eval(r#"(keys-with-prefix "m" "ctrl-x ")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("(\"ctrl-x a\\tfirst\" \"ctrl-x b\\tnew\")")
+        );
+    }
 }

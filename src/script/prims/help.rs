@@ -28,8 +28,8 @@ pub(in crate::script) fn register(
         type DocIndex = HashMap<String, (String, String, usize)>;
         let docs: Arc<RwLock<DocIndex>> = Arc::new(RwLock::new(
             crate::runtime::builtin_docs()
-                .into_iter()
-                .map(|e| (e.name, (e.doc, e.file, e.line)))
+                .iter()
+                .map(|e| (e.name.clone(), (e.doc.clone(), e.file.clone(), e.line)))
                 .collect(),
         ));
 

@@ -136,23 +136,27 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     );
     let p = push(queue);
     reg.register_fn("grid-set-cells", move |cells: SteelVal| {
-        let items = steel_list(&cells).unwrap_or_default();
-        let triples = items
-            .iter()
-            .map(|item| {
-                // An item that isn't `(row col value)` with a value a cell
-                // can hold is reported as skipped (invalid position).
-                let parts = steel_list(item).unwrap_or_default();
-                match (
-                    parts.first(),
-                    parts.get(1),
-                    parts.get(2).and_then(steel_cell_text),
-                ) {
-                    (Some(r), Some(c), Some(text)) => (steel_index(r), steel_col(c), text),
-                    _ => (None, None, String::new()),
-                }
+        let triples = steel_list_iter(&cells)
+            .map(|items| {
+                items
+                    .map(|item| {
+                        // An item that isn't `(row col value)` with a value a cell
+                        // can hold is reported as skipped (invalid position).
+                        let Some(mut parts) = steel_list_iter(item) else {
+                            return (None, None, String::new());
+                        };
+                        match (
+                            parts.next(),
+                            parts.next(),
+                            parts.next().and_then(steel_cell_text),
+                        ) {
+                            (Some(r), Some(c), Some(text)) => (steel_index(r), steel_col(c), text),
+                            _ => (None, None, String::new()),
+                        }
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         p(GridOp::SetCells(triples))
     });
     let p = push(queue);

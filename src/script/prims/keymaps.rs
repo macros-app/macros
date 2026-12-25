@@ -1,5 +1,6 @@
 //! Key bindings and the command list: `define-key` plus its read-side shadow.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -7,10 +8,11 @@ use super::*;
 pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     let EngineShared { queue, .. } = ctx;
     reg.section(Section::Keymaps);
-    // Shadow of every binding (mode, chord, command), for help/discoverability
+    // Shadow of every binding (mode -> chord -> command), for help/discoverability
     // read bridges. Written alongside the DefineKey command; lives on the engine
     // thread with the read fns.
-    let bindings: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let bindings: Arc<Mutex<HashMap<String, BTreeMap<String, String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     {
         let q = queue.clone();
         let shadow = bindings.clone();
@@ -22,10 +24,11 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 // looked up and run by name at keypress time.
                 let Callback(command) = command;
                 {
-                    let mut s = shadow.lock().unwrap();
+                    let mut s = lock_recover(&shadow);
                     // Last definition for a (mode, chord) wins (matches the keymap).
-                    s.retain(|(m, c, _)| !(m == &mode && c == &chord));
-                    s.push((mode.clone(), chord.clone(), command.clone()));
+                    s.entry(mode.clone())
+                        .or_default()
+                        .insert(chord.clone(), command.clone());
                 }
                 q.push(EditorCommand::DefineKey(mode, chord, command));
             },
@@ -37,12 +40,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg.register_fn(
             "key-binding",
             move |mode: String, chord: String| -> String {
-                shadow
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(m, c, _)| m == &mode && c == &chord)
-                    .map(|(_, _, cmd)| cmd.clone())
+                lock_recover(&shadow)
+                    .get(&mode)
+                    .and_then(|m| m.get(&chord))
+                    .cloned()
                     .unwrap_or_default()
             },
         );
@@ -54,12 +55,13 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg.register_fn(
             "keys-with-prefix",
             move |mode: String, prefix: String| -> Vec<String> {
-                shadow
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(m, c, _)| m == &mode && c.starts_with(&prefix))
-                    .map(|(_, c, cmd)| format!("{c}\t{cmd}"))
+                let s = lock_recover(&shadow);
+                let Some(map) = s.get(&mode) else {
+                    return Vec::new();
+                };
+                map.range(prefix.clone()..)
+                    .take_while(|(c, _)| c.starts_with(&prefix))
+                    .map(|(c, cmd)| format!("{c}\t{cmd}"))
                     .collect()
             },
         );

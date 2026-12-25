@@ -231,16 +231,18 @@
   (let* ((text (replace-regexp-in-string "(?s)/\\*.*?\\*/" "" text))
          (toks (split-many (replace-regexp-in-string "([{}])" (string-append skim--S1 "${1}" skim--S1) text)
                            skim--S1)))
-    ;; `prelude` holds the selector text of the rule being collected; the
+    ;; `prelude` holds the selector text of the rule being collected; `pending`
+    ;; collects token fragments in reverse so concatenation stays O(n); the
     ;; sheet is threaded uniquely (a second reference would make Steel copy
     ;; the whole hash on every insert).
-    (let loop ((ts toks) (stack '()) (pending "") (sheet sheet) (prelude ""))
+    (let loop ((ts toks) (stack '()) (pending '()) (sheet sheet) (prelude ""))
       (if (null? ts)
           sheet
           (let ((t (car ts)))
             (cond
               ((equal? t "{")
-               (let* ((pre (skim--trim (skim--after-last-semicolon pending)))
+               (let* ((raw (if (null? pending) "" (apply string-append (reverse pending))))
+                      (pre (skim--trim (skim--after-last-semicolon raw)))
                       (skipping? (and (pair? stack) (memq (car stack) '(skip rule))))
                       (kind (cond (skipping? 'skip)
                                   ((starts-with? pre "@media")
@@ -251,15 +253,16 @@
                                    'keep)
                                   ((starts-with? pre "@") 'skip)
                                   (else 'rule))))
-                 (loop (cdr ts) (cons kind stack) "" sheet (if (eq? kind 'rule) pre prelude))))
+                 (loop (cdr ts) (cons kind stack) '() sheet (if (eq? kind 'rule) pre prelude))))
               ((equal? t "}")
                (cond
-                 ((null? stack) (loop (cdr ts) stack "" sheet prelude))
+                 ((null? stack) (loop (cdr ts) stack '() sheet prelude))
                  ((eq? (car stack) 'rule)
-                  (loop (cdr ts) (cdr stack) "" (skim--add-rules sheet prelude pending origin) ""))
-                 (else (loop (cdr ts) (cdr stack) "" sheet prelude))))
-              ((and (pair? stack) (eq? (car stack) 'skip)) (loop (cdr ts) stack "" sheet prelude))
-              (else (loop (cdr ts) stack (string-append pending t) sheet prelude))))))))
+                  (let ((decl (if (null? pending) "" (apply string-append (reverse pending)))))
+                    (loop (cdr ts) (cdr stack) '() (skim--add-rules sheet prelude decl origin) "")))
+                 (else (loop (cdr ts) (cdr stack) '() sheet prelude))))
+              ((and (pair? stack) (eq? (car stack) 'skip)) (loop (cdr ts) stack '() sheet prelude))
+              (else (loop (cdr ts) stack (cons t pending) sheet prelude))))))))
 
 (define (skim--after-last-semicolon s)
   (if (string-contains? s ";")
