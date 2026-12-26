@@ -930,6 +930,80 @@ impl Editor {
         cx.notify();
     }
 
+    /// Request a rename of remote buffer `buf_id` on connected host `alias`.
+    pub(crate) fn multiplexer_rename_remote_buffer(
+        &mut self,
+        alias: &str,
+        buf_id: BufferId,
+        new_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            self.echo("Empty buffer name", cx);
+            return;
+        }
+        let Some(conn) = self
+            .multiplexer_clients
+            .connections
+            .get(alias)
+            .filter(|c| c.connected)
+        else {
+            self.echo(format!("multiplexer: host '{alias}' is not connected"), cx);
+            return;
+        };
+        conn.handle.send(ClientMsg::RenameBuffer {
+            buf_id,
+            name: trimmed.to_string(),
+        });
+        self.echo(format!("multiplexer: renaming buffer on {alias}…"), cx);
+    }
+
+    /// Request a save of remote buffer `buf_id` on connected host `alias`.
+    pub(crate) fn multiplexer_save_remote_buffer(
+        &mut self,
+        alias: &str,
+        buf_id: BufferId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self
+            .multiplexer_clients
+            .connections
+            .get(alias)
+            .filter(|c| c.connected)
+        else {
+            self.echo(format!("multiplexer: host '{alias}' is not connected"), cx);
+            return;
+        };
+        conn.handle.send(ClientMsg::SaveBuffer { buf_id });
+        self.echo(format!("multiplexer: saving buffer on {alias}…"), cx);
+    }
+
+    /// Kill remote buffer `buf_id` on connected host `alias` and close any local
+    /// proxy buffer mirroring it.
+    pub(crate) fn multiplexer_kill_remote_buffer(
+        &mut self,
+        alias: &str,
+        buf_id: BufferId,
+        full_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self
+            .multiplexer_clients
+            .connections
+            .get(alias)
+            .filter(|c| c.connected)
+        else {
+            self.echo(format!("multiplexer: host '{alias}' is not connected"), cx);
+            return;
+        };
+        conn.handle.send(ClientMsg::KillBuffer { buf_id });
+        if self.has_buffer(full_name) {
+            self.kill_buffer_named(full_name, cx);
+        }
+        self.echo(format!("multiplexer: killed {full_name} on host"), cx);
+    }
+
     // ── Local -> Remote forwarding hooks ────────────────────────────────────
 
     /// Called by `apply_tracked_replace` when the local user edits a remote Text buffer.

@@ -237,6 +237,13 @@ enum MinibufferPurpose {
     FindFile,
     /// `C-x b`: switch to the entered buffer name.
     SwitchBuffer,
+    /// Rename a specific local buffer (active or inactive) from the buffer switcher.
+    RenameBuffer(String),
+    /// Rename a remote multiplexer buffer on host `alias` (`buf_id`).
+    RenameRemoteBuffer {
+        alias: String,
+        buf_id: crate::multiplexer::BufferId,
+    },
     /// A yes/no confirmation gating `action`.
     Confirm(PendingAction),
     /// Quit-time save offer: `yes` saves all modified buffers then quits, `no`

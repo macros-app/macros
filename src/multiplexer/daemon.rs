@@ -2014,6 +2014,54 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }
                 vec![]
             }
+            ClientMsg::RenameBuffer { buf_id, name } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "empty buffer name".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let mut core = self.core.lock().unwrap();
+                let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                if !allowed {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                }
+                if core
+                    .docs
+                    .iter()
+                    .any(|(&id, d)| id != buf_id && d.name == trimmed)
+                {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("buffer name `{trimmed}' is in use"),
+                        client_op_id: None,
+                    }];
+                }
+                let summary = if let Some(doc) = core.docs.get_mut(&buf_id) {
+                    doc.name = trimmed.to_string();
+                    Some(SessionCore::summary_of(doc))
+                } else {
+                    None
+                };
+                drop(core);
+                if let Some(summary) = summary {
+                    self.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
+                }
+                vec![]
+            }
             _ => vec![ServerMsg::Error {
                 code: ErrorCode::InvalidRequest,
                 message: "operation not supported by headless multiplexer daemon".into(),

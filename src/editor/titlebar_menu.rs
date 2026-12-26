@@ -245,6 +245,10 @@ impl Editor {
         self.buffer_switcher.scroll_offset = 0.0;
     }
 
+    pub(super) fn buffer_switcher_fold_menu(&mut self) {
+        self.buffer_switcher_fold();
+    }
+
     /// Build the filtered host groups and selectable actions for the buffer
     /// switcher from the editor's live local buffers, active remote multiplexer
     /// connections, and cached saved remote hosts.
@@ -576,6 +580,7 @@ impl Editor {
     /// Scheme title-bar dropdown. When opening, refreshes saved hosts and
     /// scrolls the active buffer into view if it sits below the fold.
     pub fn buffer_switcher_toggle(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let opening = !self.buffer_switcher.open;
         for d in &mut self.titlebar_dropdowns {
             Self::titlebar_dropdown_fold(d);
@@ -628,6 +633,7 @@ impl Editor {
     /// Activate the selectable row at `sel_index` (from the current filtered
     /// view): close the popover and switch/open/connect as appropriate.
     pub fn buffer_switcher_activate(&mut self, sel_index: usize, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let (_, actions) = self.buffer_switcher_groups();
         let Some(action) = actions.get(sel_index).cloned() else {
             return;
@@ -653,8 +659,85 @@ impl Editor {
         }
     }
 
-    /// Create a fresh local buffer from the buffer switcher's header/footer button.
+    /// Open a right-click context menu for the selectable buffer switcher row
+    /// at `sel_index`, anchored at window coordinate `position`.
+    pub fn buffer_switcher_open_context_menu(
+        &mut self,
+        sel_index: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, actions) = self.buffer_switcher_groups();
+        let Some(action) = actions.get(sel_index).cloned() else {
+            return;
+        };
+        let target = match action {
+            BufferSwitcherRowAction::SwitchLocal(name) => {
+                let Some(doc) = self.doc_by_name(&name) else {
+                    return;
+                };
+                let other_local_count = self
+                    .docs()
+                    .filter(|d| d.remote.is_none() && d.name != name)
+                    .count();
+                context_menu::BufferSwitcherContextTarget::Local {
+                    name: doc.name.clone(),
+                    path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    modified: doc.modified,
+                    read_only: doc.read_only,
+                    can_toggle_read_only: doc.special.is_none() && doc.grid.is_none(),
+                    is_active: doc.id == self.active.id,
+                    other_local_count,
+                }
+            }
+            BufferSwitcherRowAction::OpenRemote { alias, remote_name } => {
+                let Some(conn) = self.multiplexer_clients.connections.get(&alias) else {
+                    return;
+                };
+                let Some(summary) = conn.remote_buffers.iter().find(|b| b.name == remote_name)
+                else {
+                    return;
+                };
+                let full_name =
+                    crate::editor::multiplexer_client::remote_buffer_name(&alias, &summary.name);
+                context_menu::BufferSwitcherContextTarget::Remote {
+                    alias,
+                    buf_id: summary.buf_id,
+                    remote_name: summary.name.clone(),
+                    path: summary.path.clone(),
+                    modified: summary.modified,
+                    is_open_locally: self.has_buffer(&full_name),
+                }
+            }
+            BufferSwitcherRowAction::SwitchLocalProxy(full_name) => {
+                let remote_name = self
+                    .doc_by_name(&full_name)
+                    .and_then(|d| d.remote.as_deref())
+                    .map(|r| r.remote_name.clone())
+                    .unwrap_or_else(|| full_name.clone());
+                context_menu::BufferSwitcherContextTarget::LocalProxy {
+                    full_name,
+                    remote_name,
+                }
+            }
+            BufferSwitcherRowAction::ConnectHost {
+                alias,
+                url,
+                token,
+                fingerprint,
+            } => context_menu::BufferSwitcherContextTarget::OfflineHost {
+                alias,
+                url,
+                token,
+                fingerprint,
+            },
+        };
+        self.open_buffer_switcher_context_menu(position, target, cx);
+    }
+
+    /// Create a fresh local buffer from the buffer switcher's header button.
     pub fn buffer_switcher_new_buffer(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.buffer_switcher_fold();
         self.new_empty_buffer(cx);
     }
@@ -662,6 +745,7 @@ impl Editor {
     /// Trigger the "Add Remote Host…" flow from the buffer switcher footer to
     /// add or pair a new remote multiplexer server.
     pub fn buffer_switcher_add_remote_host(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.buffer_switcher_fold();
         cx.notify();
         self.script.dispatch_action("multiplexer-attach", None);
@@ -904,7 +988,7 @@ impl Editor {
     /// Fold the open menu (buffer switcher or Scheme dropdown) without
     /// selecting (backdrop click, Escape, C-g).
     pub fn titlebar_dropdown_close(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
+        let mut changed = self.context_menu.take().is_some();
         if self.buffer_switcher.open {
             self.buffer_switcher_fold();
             changed = true;

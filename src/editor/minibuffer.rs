@@ -519,7 +519,9 @@ impl Editor {
                 | MinibufferPurpose::GridSaveAsXlsx
                 | MinibufferPurpose::GridFilter(_)
                 | MinibufferPurpose::EvalExpression
-                | MinibufferPurpose::SchemeCallback(_),
+                | MinibufferPurpose::SchemeCallback(_)
+                | MinibufferPurpose::RenameBuffer(_)
+                | MinibufferPurpose::RenameRemoteBuffer { .. },
             ) => Vec::new(),
             None => Vec::new(),
         }
@@ -623,6 +625,17 @@ impl Editor {
             MinibufferPurpose::SwitchBuffer => {
                 if !input.is_empty() {
                     self.switch_to_buffer(&input, cx);
+                }
+            }
+            MinibufferPurpose::RenameBuffer(old_name) => {
+                if !input.trim().is_empty() {
+                    let _ = self.rename_buffer_named(&old_name, &input, cx);
+                }
+            }
+            MinibufferPurpose::RenameRemoteBuffer { alias, buf_id } => {
+                let new_name = input.trim().to_string();
+                if !new_name.is_empty() {
+                    self.multiplexer_rename_remote_buffer(&alias, buf_id, new_name, cx);
                 }
             }
             MinibufferPurpose::Confirm(action) => {

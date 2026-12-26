@@ -501,6 +501,16 @@ impl Workspace {
                                     });
                                     cx.stop_propagation();
                                 }),
+                            )
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                                    let pos = ev.position;
+                                    this.editor.update(cx, |editor, cx| {
+                                        editor.buffer_switcher_open_context_menu(sel_idx, pos, cx)
+                                    });
+                                    cx.stop_propagation();
+                                }),
                             );
                         if row.active && is_selected {
                             item = item.bg(active_selected_bg);

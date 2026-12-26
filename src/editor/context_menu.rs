@@ -104,6 +104,44 @@ pub(super) struct ContextMenuDiagnostic {
     pub(super) actions: Vec<lsp::CodeAction>,
 }
 
+/// Target of a right-click context menu opened from the title-bar buffer switcher.
+#[derive(Clone, Debug)]
+pub(super) enum BufferSwitcherContextTarget {
+    Local {
+        name: String,
+        path: Option<String>,
+        modified: bool,
+        read_only: bool,
+        can_toggle_read_only: bool,
+        is_active: bool,
+        other_local_count: usize,
+    },
+    Remote {
+        alias: String,
+        buf_id: crate::multiplexer::BufferId,
+        remote_name: String,
+        path: Option<String>,
+        modified: bool,
+        is_open_locally: bool,
+    },
+    LocalProxy {
+        full_name: String,
+        remote_name: String,
+    },
+    OfflineHost {
+        alias: String,
+        url: String,
+        token: Option<String>,
+        fingerprint: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum BufferSplitTarget {
+    Local(String),
+    Remote { alias: String, remote_name: String },
+}
+
 /// Executable action backing one clickable [`ContextMenuRow::Action`].
 #[derive(Clone, Debug)]
 pub(super) enum ContextMenuAction {
@@ -127,13 +165,47 @@ pub(super) enum ContextMenuAction {
     Copy,
     Paste,
     SelectAll,
+    BufferSwitchLocal(String),
+    BufferOpenRemote {
+        alias: String,
+        remote_name: String,
+    },
+    BufferOpenSplit {
+        target: BufferSplitTarget,
+        axis: SplitAxis,
+    },
+    BufferRenameLocal(String),
+    BufferRenameRemote {
+        alias: String,
+        buf_id: crate::multiplexer::BufferId,
+        remote_name: String,
+    },
+    BufferSaveLocal(String),
+    BufferSaveRemote {
+        alias: String,
+        buf_id: crate::multiplexer::BufferId,
+    },
+    BufferRevertLocal(String),
+    BufferToggleReadOnly(String),
+    BufferCloseLocal(String),
+    BufferCloseOtherLocal(String),
+    BufferKillRemote {
+        alias: String,
+        buf_id: crate::multiplexer::BufferId,
+        full_name: String,
+    },
+    HostConnect {
+        alias: String,
+        url: String,
+        token: Option<String>,
+        fingerprint: Option<String>,
+    },
+    HostForget(String),
 }
 
-/// Live state for the editor's floating right-click context menu.
+/// Content state for an editor-body right-click context menu.
 #[derive(Clone, Debug)]
-pub(super) struct ContextMenuState {
-    pub(super) seq: u64,
-    pub(super) position: Point<Pixels>,
+pub(super) struct EditorContextMenuData {
     pub(super) buffer_name: String,
     pub(super) buffer_tick: u64,
     pub(super) prose: ContextMenuProse,
@@ -142,6 +214,21 @@ pub(super) struct ContextMenuState {
     pub(super) read_only: bool,
     pub(super) is_terminal: bool,
     pub(super) has_selection: bool,
+}
+
+/// Which surface owns the currently open floating context menu.
+#[derive(Clone, Debug)]
+pub(super) enum ContextMenuKind {
+    Editor(Box<EditorContextMenuData>),
+    BufferSwitcher(BufferSwitcherContextTarget),
+}
+
+/// Live state for the editor's floating right-click context menu.
+#[derive(Clone, Debug)]
+pub(super) struct ContextMenuState {
+    pub(super) seq: u64,
+    pub(super) position: Point<Pixels>,
+    pub(super) kind: ContextMenuKind,
     /// Currently keyboard-highlighted action id (always an enabled action).
     pub(super) selected: Option<usize>,
 }
@@ -189,6 +276,408 @@ impl ContextMenuState {
     /// Materialize the ordered rows and parallel action table for rendering and
     /// dispatch.
     pub(super) fn build(&self) -> (Vec<ContextMenuRow>, Vec<ContextMenuAction>) {
+        match &self.kind {
+            ContextMenuKind::Editor(data) => Self::build_editor(data),
+            ContextMenuKind::BufferSwitcher(target) => Self::build_buffer_switcher(target),
+        }
+    }
+
+    fn build_buffer_switcher(
+        target: &BufferSwitcherContextTarget,
+    ) -> (Vec<ContextMenuRow>, Vec<ContextMenuAction>) {
+        let mut rows = Vec::new();
+        let mut actions = Vec::new();
+
+        let push_action = |rows: &mut Vec<ContextMenuRow>,
+                           actions: &mut Vec<ContextMenuAction>,
+                           label: &str,
+                           disabled: bool,
+                           primary: bool,
+                           action: ContextMenuAction| {
+            let id = actions.len();
+            actions.push(action);
+            rows.push(ContextMenuRow::Action {
+                id,
+                label: SharedString::from(label.to_string()),
+                shortcut: None,
+                disabled,
+                primary,
+            });
+        };
+
+        match target {
+            BufferSwitcherContextTarget::Local {
+                name,
+                path,
+                modified,
+                read_only,
+                can_toggle_read_only,
+                is_active,
+                other_local_count,
+            } => {
+                rows.push(ContextMenuRow::Heading {
+                    text: SharedString::from(truncate_heading(name, 42)),
+                    dot: None,
+                });
+                if !*is_active {
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Switch to Buffer",
+                        false,
+                        true,
+                        ContextMenuAction::BufferSwitchLocal(name.clone()),
+                    );
+                }
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Open in Split Right",
+                    false,
+                    false,
+                    ContextMenuAction::BufferOpenSplit {
+                        target: BufferSplitTarget::Local(name.clone()),
+                        axis: SplitAxis::Horizontal,
+                    },
+                );
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Open in Split Below",
+                    false,
+                    false,
+                    ContextMenuAction::BufferOpenSplit {
+                        target: BufferSplitTarget::Local(name.clone()),
+                        axis: SplitAxis::Vertical,
+                    },
+                );
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Rename Buffer…",
+                    false,
+                    false,
+                    ContextMenuAction::BufferRenameLocal(name.clone()),
+                );
+                if path.is_some() {
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Save Buffer",
+                        !*modified,
+                        false,
+                        ContextMenuAction::BufferSaveLocal(name.clone()),
+                    );
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Revert Buffer",
+                        false,
+                        false,
+                        ContextMenuAction::BufferRevertLocal(name.clone()),
+                    );
+                }
+                if *can_toggle_read_only {
+                    let ro_label = if *read_only {
+                        "Make Writable"
+                    } else {
+                        "Make Read-Only"
+                    };
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        ro_label,
+                        false,
+                        false,
+                        ContextMenuAction::BufferToggleReadOnly(name.clone()),
+                    );
+                }
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Copy Buffer Name",
+                    false,
+                    false,
+                    ContextMenuAction::CopyText {
+                        text: name.clone(),
+                        echo: "Copied buffer name",
+                    },
+                );
+                if let Some(p) = path {
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Copy File Path",
+                        false,
+                        false,
+                        ContextMenuAction::CopyText {
+                            text: p.clone(),
+                            echo: "Copied file path",
+                        },
+                    );
+                }
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Close Buffer",
+                    false,
+                    false,
+                    ContextMenuAction::BufferCloseLocal(name.clone()),
+                );
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Close Other Buffers",
+                    *other_local_count == 0,
+                    false,
+                    ContextMenuAction::BufferCloseOtherLocal(name.clone()),
+                );
+            }
+            BufferSwitcherContextTarget::Remote {
+                alias,
+                buf_id,
+                remote_name,
+                path,
+                modified,
+                is_open_locally,
+            } => {
+                let full_name =
+                    crate::editor::multiplexer_client::remote_buffer_name(alias, remote_name);
+                rows.push(ContextMenuRow::Heading {
+                    text: SharedString::from(truncate_heading(&full_name, 42)),
+                    dot: None,
+                });
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    if *is_open_locally {
+                        "Switch to Buffer"
+                    } else {
+                        "Open Buffer"
+                    },
+                    false,
+                    true,
+                    ContextMenuAction::BufferOpenRemote {
+                        alias: alias.clone(),
+                        remote_name: remote_name.clone(),
+                    },
+                );
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Open in Split Right",
+                    false,
+                    false,
+                    ContextMenuAction::BufferOpenSplit {
+                        target: BufferSplitTarget::Remote {
+                            alias: alias.clone(),
+                            remote_name: remote_name.clone(),
+                        },
+                        axis: SplitAxis::Horizontal,
+                    },
+                );
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Open in Split Below",
+                    false,
+                    false,
+                    ContextMenuAction::BufferOpenSplit {
+                        target: BufferSplitTarget::Remote {
+                            alias: alias.clone(),
+                            remote_name: remote_name.clone(),
+                        },
+                        axis: SplitAxis::Vertical,
+                    },
+                );
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Rename Buffer…",
+                    false,
+                    false,
+                    ContextMenuAction::BufferRenameRemote {
+                        alias: alias.clone(),
+                        buf_id: *buf_id,
+                        remote_name: remote_name.clone(),
+                    },
+                );
+                if path.is_some() || *modified {
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Save Buffer",
+                        !*modified,
+                        false,
+                        ContextMenuAction::BufferSaveRemote {
+                            alias: alias.clone(),
+                            buf_id: *buf_id,
+                        },
+                    );
+                }
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Copy Buffer Name",
+                    false,
+                    false,
+                    ContextMenuAction::CopyText {
+                        text: remote_name.clone(),
+                        echo: "Copied buffer name",
+                    },
+                );
+                if let Some(p) = path {
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Copy File Path",
+                        false,
+                        false,
+                        ContextMenuAction::CopyText {
+                            text: p.clone(),
+                            echo: "Copied file path",
+                        },
+                    );
+                }
+                rows.push(ContextMenuRow::Separator);
+                if *is_open_locally {
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Close Local View",
+                        false,
+                        false,
+                        ContextMenuAction::BufferCloseLocal(full_name.clone()),
+                    );
+                }
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Kill Buffer on Host",
+                    false,
+                    false,
+                    ContextMenuAction::BufferKillRemote {
+                        alias: alias.clone(),
+                        buf_id: *buf_id,
+                        full_name,
+                    },
+                );
+            }
+            BufferSwitcherContextTarget::LocalProxy {
+                full_name,
+                remote_name,
+            } => {
+                rows.push(ContextMenuRow::Heading {
+                    text: SharedString::from(truncate_heading(full_name, 42)),
+                    dot: None,
+                });
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Switch to Buffer",
+                    false,
+                    true,
+                    ContextMenuAction::BufferSwitchLocal(full_name.clone()),
+                );
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Open in Split Right",
+                    false,
+                    false,
+                    ContextMenuAction::BufferOpenSplit {
+                        target: BufferSplitTarget::Local(full_name.clone()),
+                        axis: SplitAxis::Horizontal,
+                    },
+                );
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Open in Split Below",
+                    false,
+                    false,
+                    ContextMenuAction::BufferOpenSplit {
+                        target: BufferSplitTarget::Local(full_name.clone()),
+                        axis: SplitAxis::Vertical,
+                    },
+                );
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Copy Buffer Name",
+                    false,
+                    false,
+                    ContextMenuAction::CopyText {
+                        text: remote_name.clone(),
+                        echo: "Copied buffer name",
+                    },
+                );
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Close Buffer",
+                    false,
+                    false,
+                    ContextMenuAction::BufferCloseLocal(full_name.clone()),
+                );
+            }
+            BufferSwitcherContextTarget::OfflineHost {
+                alias,
+                url,
+                token,
+                fingerprint,
+            } => {
+                rows.push(ContextMenuRow::Heading {
+                    text: SharedString::from(truncate_heading(alias, 42)),
+                    dot: None,
+                });
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Connect",
+                    false,
+                    true,
+                    ContextMenuAction::HostConnect {
+                        alias: alias.clone(),
+                        url: url.clone(),
+                        token: token.clone(),
+                        fingerprint: fingerprint.clone(),
+                    },
+                );
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Copy Host URL",
+                    false,
+                    false,
+                    ContextMenuAction::CopyText {
+                        text: url.clone(),
+                        echo: "Copied host URL",
+                    },
+                );
+                rows.push(ContextMenuRow::Separator);
+                push_action(
+                    &mut rows,
+                    &mut actions,
+                    "Forget Host",
+                    false,
+                    false,
+                    ContextMenuAction::HostForget(alias.clone()),
+                );
+            }
+        }
+
+        (rows, actions)
+    }
+
+    fn build_editor(data: &EditorContextMenuData) -> (Vec<ContextMenuRow>, Vec<ContextMenuAction>) {
         let mut rows = Vec::new();
         let mut actions = Vec::new();
 
@@ -211,7 +700,7 @@ impl ContextMenuState {
         };
 
         // 1. Spelling / grammar section.
-        match &self.prose {
+        match &data.prose {
             ContextMenuProse::None => {}
             ContextMenuProse::Loading { is_grammar, word } => {
                 let heading = if *is_grammar {
@@ -246,7 +735,7 @@ impl ContextMenuState {
                             &mut actions,
                             sug.clone(),
                             None,
-                            self.read_only,
+                            data.read_only,
                             true,
                             ContextMenuAction::ProseReplace {
                                 start: *start,
@@ -304,7 +793,7 @@ impl ContextMenuState {
                             &mut actions,
                             sug.clone(),
                             None,
-                            self.read_only,
+                            data.read_only,
                             true,
                             ContextMenuAction::ProseReplace {
                                 start: *start,
@@ -328,7 +817,7 @@ impl ContextMenuState {
         }
 
         // 2. Coding error / LSP diagnostic section.
-        if let Some(diag) = &self.diagnostic {
+        if let Some(diag) = &data.diagnostic {
             if !rows.is_empty() {
                 rows.push(ContextMenuRow::Separator);
             }
@@ -345,7 +834,7 @@ impl ContextMenuState {
                         &mut actions,
                         truncate_heading(&action.title, MAX_HEADING_CHARS),
                         None,
-                        self.read_only,
+                        data.read_only,
                         true,
                         ContextMenuAction::ApplyCodeAction(action.clone()),
                     );
@@ -375,7 +864,7 @@ impl ContextMenuState {
         }
 
         // 3. LSP navigation (normal buffers with a ready language server).
-        if self.lsp_ready && !self.read_only && !self.is_terminal {
+        if data.lsp_ready && !data.read_only && !data.is_terminal {
             if !rows.is_empty() {
                 rows.push(ContextMenuRow::Separator);
             }
@@ -403,13 +892,13 @@ impl ContextMenuState {
         if !rows.is_empty() {
             rows.push(ContextMenuRow::Separator);
         }
-        if self.is_terminal {
+        if data.is_terminal {
             push_action(
                 &mut rows,
                 &mut actions,
                 "Copy".to_string(),
                 edit_shortcut("⌘C"),
-                !self.has_selection,
+                !data.has_selection,
                 false,
                 ContextMenuAction::Copy,
             );
@@ -428,7 +917,7 @@ impl ContextMenuState {
                 &mut actions,
                 "Cut".to_string(),
                 edit_shortcut("⌘X"),
-                self.read_only || !self.has_selection,
+                data.read_only || !data.has_selection,
                 false,
                 ContextMenuAction::Cut,
             );
@@ -437,7 +926,7 @@ impl ContextMenuState {
                 &mut actions,
                 "Copy".to_string(),
                 edit_shortcut("⌘C"),
-                !self.has_selection,
+                !data.has_selection,
                 false,
                 ContextMenuAction::Copy,
             );
@@ -446,7 +935,7 @@ impl ContextMenuState {
                 &mut actions,
                 "Paste".to_string(),
                 edit_shortcut("⌘V"),
-                self.read_only,
+                data.read_only,
                 false,
                 ContextMenuAction::Paste,
             );
@@ -582,6 +1071,7 @@ impl Editor {
         offset: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        self.buffer_switcher_fold_menu();
         self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
         let seq = self.context_menu_seq;
         let is_terminal = self.pane_terminal_id(self.selected_pane).is_some();
@@ -634,14 +1124,16 @@ impl Editor {
         self.context_menu = Some(ContextMenuState {
             seq,
             position,
-            buffer_name: self.active.name.clone(),
-            buffer_tick: self.active.buffer.tick(),
-            prose,
-            diagnostic,
-            lsp_ready,
-            read_only,
-            is_terminal,
-            has_selection,
+            kind: ContextMenuKind::Editor(Box::new(EditorContextMenuData {
+                buffer_name: self.active.name.clone(),
+                buffer_tick: self.active.buffer.tick(),
+                prose,
+                diagnostic,
+                lsp_ready,
+                read_only,
+                is_terminal,
+                has_selection,
+            })),
             selected: None,
         });
         cx.notify();
@@ -664,12 +1156,32 @@ impl Editor {
             );
             if !sent
                 && let Some(menu) = self.context_menu.as_mut().filter(|m| m.seq == seq)
-                && let Some(diag) = menu.diagnostic.as_mut()
+                && let ContextMenuKind::Editor(data) = &mut menu.kind
+                && let Some(diag) = data.diagnostic.as_mut()
             {
                 diag.loading_actions = false;
                 cx.notify();
             }
         }
+    }
+
+    /// Open a right-click context menu anchored at `position` for a row in the
+    /// title-bar buffer switcher dropdown.
+    pub(super) fn open_buffer_switcher_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        target: BufferSwitcherContextTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
+        let seq = self.context_menu_seq;
+        self.context_menu = Some(ContextMenuState {
+            seq,
+            position,
+            kind: ContextMenuKind::BufferSwitcher(target),
+            selected: None,
+        });
+        cx.notify();
     }
 
     /// Populate the open context menu's spelling or grammar section from Scheme.
@@ -681,13 +1193,16 @@ impl Editor {
         let Some(menu) = self.context_menu.as_mut() else {
             return;
         };
-        if menu.seq != args.seq
-            || menu.buffer_name != self.active.name
-            || menu.buffer_tick != self.active.buffer.tick()
-        {
+        if menu.seq != args.seq {
             return;
         }
-        menu.prose = match args.kind.as_str() {
+        let ContextMenuKind::Editor(data) = &mut menu.kind else {
+            return;
+        };
+        if data.buffer_name != self.active.name || data.buffer_tick != self.active.buffer.tick() {
+            return;
+        }
+        data.prose = match args.kind.as_str() {
             "spell" => ContextMenuProse::Spell {
                 start: args.start,
                 end: args.end,
@@ -716,13 +1231,16 @@ impl Editor {
         let Some(menu) = self.context_menu.as_mut() else {
             return;
         };
-        if menu.seq != seq
-            || menu.buffer_name != self.active.name
-            || menu.buffer_tick != self.active.buffer.tick()
-        {
+        if menu.seq != seq {
             return;
         }
-        if let Some(diag) = menu.diagnostic.as_mut() {
+        let ContextMenuKind::Editor(data) = &mut menu.kind else {
+            return;
+        };
+        if data.buffer_name != self.active.name || data.buffer_tick != self.active.buffer.tick() {
+            return;
+        }
+        if let Some(diag) = data.diagnostic.as_mut() {
             diag.loading_actions = false;
             diag.actions = actions;
         }
@@ -787,15 +1305,23 @@ impl Editor {
         let Some(action) = actions.get(id).cloned() else {
             return;
         };
+        let is_buffer_switcher = matches!(menu.kind, ContextMenuKind::BufferSwitcher(_));
+        let editor_stamp = match &menu.kind {
+            ContextMenuKind::Editor(data) => Some((data.buffer_name.clone(), data.buffer_tick)),
+            ContextMenuKind::BufferSwitcher(_) => None,
+        };
+        if is_buffer_switcher {
+            self.buffer_switcher_fold_menu();
+        }
         match action {
             ContextMenuAction::ProseReplace {
                 start,
                 end,
                 replacement,
             } => {
-                if menu.buffer_name != self.active.name
-                    || menu.buffer_tick != self.active.buffer.tick()
-                {
+                if editor_stamp.as_ref().is_none_or(|(name, tick)| {
+                    *name != self.active.name || *tick != self.active.buffer.tick()
+                }) {
                     self.echo("Buffer changed; replacement cancelled", cx);
                     return;
                 }
@@ -820,9 +1346,9 @@ impl Editor {
                 self.run_script(&format!("(spell--ignore-grammar {q})"), cx);
             }
             ContextMenuAction::ApplyCodeAction(code_action) => {
-                if menu.buffer_name != self.active.name
-                    || menu.buffer_tick != self.active.buffer.tick()
-                {
+                if editor_stamp.as_ref().is_none_or(|(name, tick)| {
+                    *name != self.active.name || *tick != self.active.buffer.tick()
+                }) {
                     self.echo("Buffer changed; code action not applied", cx);
                     return;
                 }
@@ -852,6 +1378,141 @@ impl Editor {
             }
             ContextMenuAction::SelectAll => {
                 self.apply_command(EditorCommand::MarkWholeBuffer, cx);
+            }
+            ContextMenuAction::BufferSwitchLocal(name) => {
+                self.switch_to_buffer(&name, cx);
+            }
+            ContextMenuAction::BufferOpenRemote { alias, remote_name } => {
+                self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
+            }
+            ContextMenuAction::BufferOpenSplit { target, axis } => {
+                let new_id = self.next_pane_id;
+                self.split_window(axis, cx);
+                self.select_pane(new_id, cx);
+                match target {
+                    BufferSplitTarget::Local(name) => self.switch_to_buffer(&name, cx),
+                    BufferSplitTarget::Remote { alias, remote_name } => {
+                        self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
+                    }
+                }
+            }
+            ContextMenuAction::BufferRenameLocal(name) => {
+                let prompt = format!("Rename buffer {name} to: ");
+                self.open_minibuffer(
+                    &prompt,
+                    MinibufferPurpose::RenameBuffer(name.clone()),
+                    &name,
+                    cx,
+                );
+            }
+            ContextMenuAction::BufferRenameRemote {
+                alias,
+                buf_id,
+                remote_name,
+            } => {
+                let prompt = format!("Rename {alias}:{remote_name} to: ");
+                self.open_minibuffer(
+                    &prompt,
+                    MinibufferPurpose::RenameRemoteBuffer { alias, buf_id },
+                    &remote_name,
+                    cx,
+                );
+            }
+            ContextMenuAction::BufferSaveLocal(name) => {
+                if self.active.name != name {
+                    self.switch_to_buffer(&name, cx);
+                }
+                if self.active.name == name {
+                    self.save_buffer(cx);
+                }
+            }
+            ContextMenuAction::BufferSaveRemote { alias, buf_id } => {
+                self.multiplexer_save_remote_buffer(&alias, buf_id, cx);
+            }
+            ContextMenuAction::BufferRevertLocal(name) => {
+                if self.active.name != name {
+                    self.switch_to_buffer(&name, cx);
+                }
+                if self.active.name == name {
+                    self.revert_buffer(cx);
+                }
+            }
+            ContextMenuAction::BufferToggleReadOnly(name) => {
+                if self.active.name == name {
+                    self.toggle_read_only(cx);
+                } else if let Some(idx) = self.inactive_index(&name) {
+                    if self.inactive[idx].special.is_some() || self.inactive[idx].grid.is_some() {
+                        self.echo(format!("{name} has its own editing rules"), cx);
+                    } else {
+                        self.inactive[idx].read_only = !self.inactive[idx].read_only;
+                        let state = if self.inactive[idx].read_only {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        };
+                        self.echo(format!("Read-Only mode {state} in {name}"), cx);
+                    }
+                }
+                cx.notify();
+            }
+            ContextMenuAction::BufferCloseLocal(name) => {
+                self.kill_buffer_named_confirming(&name, cx);
+            }
+            ContextMenuAction::BufferCloseOtherLocal(keep_name) => {
+                if self.active.name != keep_name && self.has_buffer(&keep_name) {
+                    self.switch_to_buffer(&keep_name, cx);
+                }
+                let others: Vec<(String, bool)> = self
+                    .docs()
+                    .filter(|d| d.remote.is_none() && d.name != keep_name)
+                    .map(|d| {
+                        (
+                            d.name.clone(),
+                            d.modified && (d.path.is_some() || d.grid.is_some()),
+                        )
+                    })
+                    .collect();
+                let mut closed = 0usize;
+                let mut skipped = 0usize;
+                for (name, needs_save) in others {
+                    if needs_save {
+                        skipped += 1;
+                    } else {
+                        self.kill_buffer_named(&name, cx);
+                        closed += 1;
+                    }
+                }
+                let msg = match (closed, skipped) {
+                    (0, 0) => "No other local buffers to close".to_string(),
+                    (0, s) => format!("Skipped {s} modified buffer(s)"),
+                    (c, 0) => format!("Closed {c} other buffer(s)"),
+                    (c, s) => format!("Closed {c} other buffer(s); skipped {s} modified"),
+                };
+                self.echo(msg, cx);
+            }
+            ContextMenuAction::BufferKillRemote {
+                alias,
+                buf_id,
+                full_name,
+            } => {
+                self.multiplexer_kill_remote_buffer(&alias, buf_id, &full_name, cx);
+            }
+            ContextMenuAction::HostConnect {
+                alias,
+                url,
+                token,
+                fingerprint,
+            } => {
+                self.multiplexer_connect(alias, url, token, fingerprint, false, cx);
+            }
+            ContextMenuAction::HostForget(alias) => {
+                self.multiplexer_disconnect(&alias, cx);
+                let _ = crate::multiplexer::config::remove_host(
+                    &crate::multiplexer::multiplexer_state_dir(),
+                    &alias,
+                );
+                self.multiplexer_ui_changed(cx);
+                self.echo(format!("multiplexer: forgot host {alias}"), cx);
             }
         }
     }
@@ -949,11 +1610,9 @@ mod tests {
             e.open_context_menu(point(px(10.), px(20.)), Some(6), cx);
             let seq = e.context_menu.as_ref().unwrap().seq;
             assert!(matches!(
-                e.context_menu.as_ref().unwrap().prose,
-                ContextMenuProse::Loading {
-                    is_grammar: false,
-                    ..
-                }
+                e.context_menu.as_ref().unwrap().kind,
+                ContextMenuKind::Editor(ref data)
+                    if matches!(data.prose, ContextMenuProse::Loading { is_grammar: false, .. })
             ));
 
             // Stale seq is ignored.
@@ -970,8 +1629,9 @@ mod tests {
                 cx,
             );
             assert!(matches!(
-                e.context_menu.as_ref().unwrap().prose,
-                ContextMenuProse::Loading { .. }
+                e.context_menu.as_ref().unwrap().kind,
+                ContextMenuKind::Editor(ref data)
+                    if matches!(data.prose, ContextMenuProse::Loading { .. })
             ));
 
             // Fresh seq populates suggestions + dictionary/ignore items.
@@ -1095,6 +1755,212 @@ mod tests {
             e.context_menu_click(fix, cx);
             assert!(!e.context_menu_open());
             assert_eq!(e.active.buffer.full_text(), "let x = bar;\n");
+        });
+    }
+
+    #[gpui::test]
+    fn buffer_switcher_right_click_local_rename_split_readonly_and_close_others(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Create two additional local buffers: one file-backed, one scratch.
+            let mut file_doc = make_document(
+                "notes.md".into(),
+                Some(PathBuf::from("/tmp/example/notes.md")),
+                "hello",
+            );
+            file_doc.modified = true;
+            e.switch_to_doc(file_doc);
+            e.switch_to_doc(make_document("work.rs".into(), None, "fn main() {}"));
+
+            // Open the buffer switcher: rows are [0: *scratch*, 1: notes.md, 2: work.rs (active)].
+            e.buffer_switcher_toggle(cx);
+            let sw = e.buffer_switcher_view(312.0);
+            assert_eq!(sw.groups[0].rows[1].label.as_ref(), "notes.md");
+            let notes_idx = sw.groups[0].rows[1].selectable_index.unwrap();
+
+            // Right-click inactive file-backed buffer `notes.md`.
+            e.buffer_switcher_open_context_menu(notes_idx, point(px(120.), px(90.)), cx);
+            let menu = e.context_menu_view().expect("context menu should open");
+            let got = labels(&menu);
+            assert!(got.contains(&"Switch to Buffer".to_string()));
+            assert!(got.contains(&"Open in Split Right".to_string()));
+            assert!(got.contains(&"Open in Split Below".to_string()));
+            assert!(got.contains(&"Rename Buffer…".to_string()));
+            assert!(got.contains(&"Save Buffer".to_string()));
+            assert!(got.contains(&"Revert Buffer".to_string()));
+            assert!(got.contains(&"Make Read-Only".to_string()));
+            assert!(got.contains(&"Copy Buffer Name".to_string()));
+            assert!(got.contains(&"Copy File Path".to_string()));
+            assert!(got.contains(&"Close Buffer".to_string()));
+            assert!(got.contains(&"Close Other Buffers".to_string()));
+
+            // Click "Rename Buffer…" on inactive `notes.md` -> opens minibuffer prefilled.
+            let rename_id = action_id(&menu, "Rename Buffer…").unwrap();
+            e.context_menu_click(rename_id, cx);
+            assert!(!e.context_menu_open());
+            assert!(!e.titlebar_dropdown_open());
+            let mb = e
+                .minibuffer
+                .as_mut()
+                .expect("rename minibuffer should open");
+            assert!(
+                matches!(mb.purpose, MinibufferPurpose::RenameBuffer(ref n) if n == "notes.md")
+            );
+            assert_eq!(mb.input, "notes.md");
+            mb.set_input("journal.md".into());
+            e.mb_submit(cx);
+            // Active buffer stayed `work.rs`, while `notes.md` was renamed to `journal.md`!
+            assert_eq!(e.buffer_name(), "work.rs");
+            assert!(e.has_buffer("journal.md"));
+            assert!(!e.has_buffer("notes.md"));
+
+            // Toggle read-only on inactive `journal.md`.
+            e.buffer_switcher_toggle(cx);
+            let sw = e.buffer_switcher_view(312.0);
+            let journal_idx = sw.groups[0]
+                .rows
+                .iter()
+                .find(|r| r.label.as_ref() == "journal.md")
+                .unwrap()
+                .selectable_index
+                .unwrap();
+            e.buffer_switcher_open_context_menu(journal_idx, point(px(120.), px(90.)), cx);
+            let ro_id = action_id(&e.context_menu_view().unwrap(), "Make Read-Only").unwrap();
+            e.context_menu_click(ro_id, cx);
+            assert!(e.doc_by_name("journal.md").unwrap().read_only);
+
+            // Open `journal.md` in Split Right -> creates a second pane showing `journal.md`.
+            assert_eq!(e.panes.len(), 1);
+            e.buffer_switcher_toggle(cx);
+            e.buffer_switcher_open_context_menu(journal_idx, point(px(120.), px(90.)), cx);
+            let split_id =
+                action_id(&e.context_menu_view().unwrap(), "Open in Split Right").unwrap();
+            e.context_menu_click(split_id, cx);
+            assert_eq!(e.panes.len(), 2);
+            assert_eq!(e.buffer_name(), "journal.md");
+
+            // Close Other Buffers keeping `work.rs`: closes unmodified `*scratch*`, preserves modified `journal.md`.
+            e.buffer_switcher_toggle(cx);
+            let sw = e.buffer_switcher_view(312.0);
+            let work_idx = sw.groups[0]
+                .rows
+                .iter()
+                .find(|r| r.label.as_ref() == "work.rs")
+                .unwrap()
+                .selectable_index
+                .unwrap();
+            e.buffer_switcher_open_context_menu(work_idx, point(px(120.), px(90.)), cx);
+            let close_others_id =
+                action_id(&e.context_menu_view().unwrap(), "Close Other Buffers").unwrap();
+            e.context_menu_click(close_others_id, cx);
+            assert!(e.has_buffer("work.rs"));
+            assert!(
+                e.has_buffer("journal.md"),
+                "modified file buffer must be preserved"
+            );
+            assert!(
+                !e.has_buffer("*scratch*"),
+                "unmodified buffer should be closed"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn buffer_switcher_right_click_remote_buffer_and_offline_host(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Connected remote host with a buffer.
+            let handle = crate::multiplexer::client::MultiplexerClientHandle::closed_for_test();
+            e.multiplexer_clients.connections.insert(
+                "mac-mini".into(),
+                crate::editor::multiplexer_client::MultiplexerHostConnection {
+                    conn_id: 1,
+                    alias: "mac-mini".into(),
+                    url: "https://mac-mini.tail.ts.net".into(),
+                    handle,
+                    client_id: 1,
+                    last_session_id: None,
+                    session: None,
+                    remote_buffers: vec![crate::multiplexer::protocol::BufferSummary {
+                        buf_id: 42,
+                        name: "macros".into(),
+                        kind: crate::multiplexer::BufferKind::Text,
+                        major_mode: "fundamental".into(),
+                        path: Some("/Users/dev/macros/README.md".into()),
+                        modified: true,
+                        read_only: false,
+                        rev: 1,
+                        special_mode: None,
+                        size_hint: 100,
+                    }],
+                    connected: true,
+                    last_error: None,
+                },
+            );
+            // Saved offline host.
+            crate::multiplexer::config::upsert_host(
+                &crate::multiplexer::multiplexer_state_dir(),
+                crate::multiplexer::config::SavedHost {
+                    alias: "offline-box".into(),
+                    url: "https://offline-box.tail.ts.net".into(),
+                    cert_fingerprint: None,
+                    token: None,
+                },
+            )
+            .unwrap();
+
+            e.buffer_switcher_toggle(cx);
+            let sw = e.buffer_switcher_view(312.0);
+            let remote_idx = sw.groups[1].rows[0].selectable_index.unwrap();
+            let offline_idx = sw.groups[2].rows[0].selectable_index.unwrap();
+
+            // Right-click remote buffer `macros`: verify Rename, Save, Split, Copy, Kill.
+            e.buffer_switcher_open_context_menu(remote_idx, point(px(140.), px(140.)), cx);
+            let menu = e.context_menu_view().unwrap();
+            let got = labels(&menu);
+            assert!(got.contains(&"Open Buffer".to_string()));
+            assert!(got.contains(&"Open in Split Right".to_string()));
+            assert!(got.contains(&"Open in Split Below".to_string()));
+            assert!(got.contains(&"Rename Buffer…".to_string()));
+            assert!(got.contains(&"Save Buffer".to_string()));
+            assert!(got.contains(&"Copy Buffer Name".to_string()));
+            assert!(got.contains(&"Copy File Path".to_string()));
+            assert!(got.contains(&"Kill Buffer on Host".to_string()));
+
+            let rename_id = action_id(&menu, "Rename Buffer…").unwrap();
+            e.context_menu_click(rename_id, cx);
+            let mb = e
+                .minibuffer
+                .as_ref()
+                .expect("remote rename minibuffer should open");
+            assert!(matches!(
+                mb.purpose,
+                MinibufferPurpose::RenameRemoteBuffer { ref alias, buf_id: 42 }
+                if alias == "mac-mini"
+            ));
+            assert_eq!(mb.input, "macros");
+            e.minibuffer = None;
+
+            // Right-click offline host row: verify Connect, Copy Host URL, Forget Host.
+            e.buffer_switcher_toggle(cx);
+            e.buffer_switcher_open_context_menu(offline_idx, point(px(140.), px(200.)), cx);
+            let host_menu = e.context_menu_view().unwrap();
+            assert_eq!(
+                labels(&host_menu),
+                vec!["Connect", "Copy Host URL", "Forget Host"]
+            );
+            let forget_id = action_id(&host_menu, "Forget Host").unwrap();
+            e.context_menu_click(forget_id, cx);
+            assert!(
+                crate::multiplexer::config::load_hosts(
+                    &crate::multiplexer::multiplexer_state_dir()
+                )
+                .is_empty()
+            );
         });
     }
 }

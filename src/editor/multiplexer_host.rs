@@ -1660,6 +1660,31 @@ impl Editor {
                 }
             }
 
+            ClientMsg::RenameBuffer { buf_id, name } => {
+                let allowed_name = self.doc_by_id(buf_id).and_then(|d| {
+                    let ok = self
+                        .multiplexer_host
+                        .as_ref()
+                        .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(d));
+                    ok.then(|| d.name.clone())
+                });
+                let Some(old_name) = allowed_name else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "buffer not found or private".into(),
+                        client_op_id: None,
+                    }];
+                };
+                match self.rename_buffer_named(&old_name, &name, cx) {
+                    Ok(()) => Vec::new(),
+                    Err(message) => vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message,
+                        client_op_id: None,
+                    }],
+                }
+            }
+
             ClientMsg::LspRequest {
                 req_id,
                 buf_id,

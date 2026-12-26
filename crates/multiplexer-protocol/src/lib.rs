@@ -1021,6 +1021,10 @@ pub enum ClientMsg {
     KillBuffer {
         buf_id: BufferId,
     },
+    RenameBuffer {
+        buf_id: BufferId,
+        name: String,
+    },
     EvalCommand {
         command: String,
         #[serde(default)]

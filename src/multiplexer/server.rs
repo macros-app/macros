@@ -1893,7 +1893,8 @@ fn dispatch_client_msg(
                 | ClientMsg::PromptResponse { .. }
                 | ClientMsg::TransientInvoke { .. }
                 | ClientMsg::TransientDismiss { .. }
-                | ClientMsg::KillBuffer { .. } => !perms.can_edit,
+                | ClientMsg::KillBuffer { .. }
+                | ClientMsg::RenameBuffer { .. } => !perms.can_edit,
                 ClientMsg::LspRequest {
                     kind: super::protocol::RemoteLspKind::Rename { .. },
                     ..

@@ -123,30 +123,77 @@ impl Editor {
 
     /// `M-x rename-buffer`: give the active buffer a new, unused name.
     pub(super) fn rename_buffer(&mut self, name: &str, cx: &mut Context<Self>) {
-        let name = name.trim();
-        if name.is_empty() {
-            self.echo("Empty buffer name", cx);
-            return;
+        let old = self.active.name.clone();
+        let _ = self.rename_buffer_named(&old, name, cx);
+    }
+
+    /// Rename any local buffer `old_name` (active or inactive) to a new, unused
+    /// name, updating panes, terminals, processes, untitled LSP URIs, and any
+    /// active multiplexer host clients.
+    pub(super) fn rename_buffer_named(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            let msg = "Empty buffer name".to_string();
+            self.echo(msg.clone(), cx);
+            return Err(msg);
         }
-        if name == self.active.name {
-            return;
+        if new_name == old_name {
+            return Ok(());
         }
-        if self.has_buffer(name) {
-            self.echo(format!("Buffer name `{name}' is in use"), cx);
-            return;
+        if self.has_buffer(new_name) {
+            let msg = format!("Buffer name `{new_name}' is in use");
+            self.echo(msg.clone(), cx);
+            return Err(msg);
         }
-        // An untitled buffer's language-server URI is its name.
-        let old_uri = document_uri(&self.active);
-        let renamed_uri = self.active.path.is_none();
-        if renamed_uri {
-            self.lsp_close_document(&old_uri);
-        }
-        self.rename_active(name.to_string());
-        if renamed_uri && let Some(language) = self.active_language() {
-            self.lsp_open_active(&language);
-        }
+
+        let buf_id = if self.active.name == old_name {
+            if self.active.remote.is_some() {
+                let msg = "Use remote rename for multiplexer buffers".to_string();
+                self.echo(msg.clone(), cx);
+                return Err(msg);
+            }
+            // An untitled buffer's language-server URI is its name.
+            let old_uri = document_uri(&self.active);
+            let renamed_uri = self.active.path.is_none();
+            if renamed_uri {
+                self.lsp_close_document(&old_uri);
+            }
+            let id = self.active.id;
+            self.rename_active(new_name.to_string());
+            if renamed_uri && let Some(language) = self.active_language() {
+                self.lsp_open_active(&language);
+            }
+            id
+        } else if let Some(idx) = self.inactive_index(old_name) {
+            if self.inactive[idx].remote.is_some() {
+                let msg = "Use remote rename for multiplexer buffers".to_string();
+                self.echo(msg.clone(), cx);
+                return Err(msg);
+            }
+            let old_uri = document_uri(&self.inactive[idx]);
+            let renamed_uri = self.inactive[idx].path.is_none();
+            if renamed_uri {
+                self.lsp_close_document(&old_uri);
+            }
+            let id = self.inactive[idx].id;
+            self.inactive[idx].name = new_name.to_string();
+            self.rename_buffer_references(old_name, new_name);
+            id
+        } else {
+            let msg = format!("No buffer named {old_name}");
+            self.echo(msg.clone(), cx);
+            return Err(msg);
+        };
+
         self.sync_buffers();
+        self.multiplexer_host_on_buffer_updated(buf_id);
         cx.notify();
+        Ok(())
     }
 
     /// Rename the active buffer, carrying along everything that refers to it
@@ -154,17 +201,21 @@ impl Editor {
     /// render redirect.
     pub(super) fn rename_active(&mut self, name: String) {
         let old = std::mem::replace(&mut self.active.name, name.clone());
+        self.rename_buffer_references(&old, &name);
+    }
+
+    fn rename_buffer_references(&mut self, old: &str, new: &str) {
         for pane in self.panes.iter_mut().filter(|p| p.buffer == old) {
-            pane.buffer = name.clone();
+            pane.buffer = new.to_string();
         }
         for terminal in self.terminals.values_mut() {
             if terminal.buffer_name == old {
-                terminal.buffer_name = name.clone();
+                terminal.buffer_name = new.to_string();
             }
         }
-        self.rename_process_buffers(&old, &name);
-        if self.render_redirect.as_deref() == Some(old.as_str()) {
-            self.render_redirect = Some(name);
+        self.rename_process_buffers(old, new);
+        if self.render_redirect.as_deref() == Some(old) {
+            self.render_redirect = Some(new.to_string());
         }
     }
 
