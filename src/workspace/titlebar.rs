@@ -252,8 +252,8 @@ impl Workspace {
         .detach();
     }
 
-    /// Top-right "+" button in the title bar: adds a new workspace tab so the
-    /// user can start a fresh workspace layout.
+    /// Top-right "+" button in the title bar: adds a new workspace tab group
+    /// defaulting to the configured `startup-buffer`.
     pub(super) fn render_new_workspace_tab_button(
         &self,
         _colors: Colors,

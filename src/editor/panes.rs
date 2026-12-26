@@ -705,33 +705,21 @@ impl Editor {
         }
     }
 
-    /// Create a fresh title-bar workspace tab (`+` button on the top right of
-    /// the title bar) with a new empty buffer so the user can start a separate
-    /// workspace layout.
+    /// Create a fresh title-bar workspace tab / tab group (`+` button on the
+    /// far right of the title bar), defaulting to whatever buffer is configured
+    /// by the `startup-buffer` setting (`"welcome"`, `"terminal"`, or `"scratch"`).
     pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
         self.save_selected_pane();
         let cur = self.active_workspace_idx;
+        let seed_buffer = self.active.name.clone();
         self.workspace_tabs[cur].panes = std::mem::take(&mut self.panes);
         self.workspace_tabs[cur].layout =
             std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
         self.workspace_tabs[cur].selected_pane = self.selected_pane;
         self.workspace_tabs[cur].last_pane = self.last_pane;
         self.workspace_tabs[cur].next_pane_id = self.next_pane_id;
-
-        let mut n = 1;
-        let name = loop {
-            let candidate = if n == 1 {
-                "[No Name]".to_string()
-            } else {
-                format!("[No Name]<{n}>")
-            };
-            if !self.has_buffer(&candidate) {
-                break candidate;
-            }
-            n += 1;
-        };
 
         let id = self.next_workspace_id;
         self.next_workspace_id += 1;
@@ -744,7 +732,7 @@ impl Editor {
             next_pane_id: 1,
         });
         self.active_workspace_idx = self.workspace_tabs.len() - 1;
-        self.panes = vec![Pane::new(0, name.clone(), 0, px(0.))];
+        self.panes = vec![Pane::new(0, seed_buffer, 0, px(0.))];
         self.mark_pane_ephemeral(0);
         self.layout = WindowLayout::Leaf(0);
         self.selected_pane = 0;
@@ -754,7 +742,44 @@ impl Editor {
         self.pane_card_bounds.borrow_mut().clear();
         self.pane_drag = None;
         self.hovered_pane_title = None;
-        self.switch_to_doc(make_document(name, None, ""));
+
+        let choice = cx
+            .global::<crate::settings::Settings>()
+            .startup_buffer()
+            .trim()
+            .to_ascii_lowercase();
+        match choice.as_str() {
+            "terminal" | "term" => {
+                self.script.dispatch_action("term", None);
+            }
+            "scratch" => {
+                if self.has_buffer("*scratch*") {
+                    self.switch_to_buffer("*scratch*", cx);
+                } else {
+                    self.switch_to_doc(make_document("*scratch*".into(), None, ""));
+                    self.after_activation(true, cx);
+                }
+                self.clear_pane_ephemeral(0);
+            }
+            _ => {
+                // Default ("welcome"): show `*welcome*` immediately (creating a
+                // placeholder if not yet rendered so the new tab shows it with
+                // zero flicker and stays reusable), then dispatch `welcome` to
+                // render/refresh its content.
+                if self.has_buffer("*welcome*") {
+                    self.switch_to_buffer("*welcome*", cx);
+                } else {
+                    self.switch_to_doc(make_special_document(
+                        "*welcome*".into(),
+                        "welcome-mode",
+                        "",
+                    ));
+                    self.after_activation(true, cx);
+                }
+                self.clear_pane_ephemeral(0);
+                self.script.dispatch_action("welcome", None);
+            }
+        }
         cx.notify();
     }
 
@@ -2857,14 +2882,58 @@ mod tests {
             assert_eq!(e.layout.leaves().len(), 3);
             assert_eq!(e.layout.leaves()[1], e.selected_pane);
 
-            // In a brand-new workspace tab with an empty `[No Name]` placeholder,
+            // In a brand-new workspace tab (defaulting to `*welcome*`),
             // opening the first term/file reuses the placeholder pane without splitting.
             e.new_workspace_tab(cx);
             assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "*welcome*");
             e.split_right_for_minibuffer_open(cx);
             assert_eq!(e.layout.leaves().len(), 1);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn new_workspace_tab_honors_startup_buffer_setting(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, make_document};
+        use crate::settings::{OptionValue, Settings};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            let initial_tabs = e.workspace_tabs.len();
+
+            // 1. Default ("welcome"): creates a new tab group showing `*welcome*`.
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 1);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "*welcome*");
+            assert_eq!(e.active.special.as_deref(), Some("welcome-mode"));
+            assert!(!e.pane(0).unwrap().ephemeral_initial);
+            assert!(!e.has_buffer("[No Name]"));
+
+            // 2. Explicit "scratch": creates a new tab group showing `*scratch*`.
+            cx.global_mut::<Settings>()
+                .set("startup-buffer".into(), OptionValue::Str("scratch".into()));
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 2);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "*scratch*");
+            assert!(!e.pane(0).unwrap().ephemeral_initial);
+            assert!(!e.has_buffer("[No Name]"));
+
+            // 3. Explicit "terminal": creates a new tab group with an ephemeral
+            //    initial pane ready to be replaced by the dispatched `term`.
+            cx.global_mut::<Settings>()
+                .set("startup-buffer".into(), OptionValue::Str("terminal".into()));
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 3);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.pane(0).unwrap().ephemeral_initial);
+            assert!(!e.has_buffer("[No Name]"));
+        });
     }
 
     #[gpui::test]
