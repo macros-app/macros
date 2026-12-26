@@ -7,6 +7,7 @@ use gpui::{
 
 use crate::editor::Editor;
 use crate::lsp::Severity;
+use crate::settings::LineNumbersStyle;
 use crate::theme::{Theme, rgb};
 
 use super::{Accum, DIAG_DOT, LineCtx, LineX, plain_run};
@@ -60,12 +61,32 @@ pub(super) struct GutterCfg {
     pub(super) gg_modified: Hsla,
     pub(super) gg_removed: Hsla,
     pub(super) number_color: Hsla,
+    pub(super) current_number_color: Hsla,
+    pub(super) number_style: LineNumbersStyle,
+    /// Cursor's buffer line in the selected pane (`None` for inactive panes).
+    pub(super) cursor_line: Option<usize>,
     /// Buffer line shown as line 1 — the narrowing's first line, so numbers
     /// count from the accessible portion (Emacs's default).
     pub(super) line_base: usize,
     pub(super) font: Font,
     pub(super) font_size: Pixels,
     pub(super) diag_colors: DiagnosticColors,
+}
+
+/// Format the line-number label for buffer line `line_idx` under `style`.
+pub(super) fn gutter_line_label(
+    line_idx: usize,
+    line_base: usize,
+    style: LineNumbersStyle,
+    cursor_line: Option<usize>,
+) -> String {
+    match (style, cursor_line) {
+        (LineNumbersStyle::Relative, Some(cur)) => line_idx.abs_diff(cur).to_string(),
+        (LineNumbersStyle::Hybrid, Some(cur)) if line_idx != cur => {
+            line_idx.abs_diff(cur).to_string()
+        }
+        _ => (line_idx - line_base + 1).to_string(),
+    }
 }
 
 /// diagnostic dot, and the git-gutter change bar. Only called when the
@@ -87,12 +108,22 @@ pub(super) fn layout_gutter(
 
     // Line-number label, right-aligned in the gutter. Shares the line's
     // content offset, so on a scaled line it centers to the same midpoint.
-    let label = SharedString::from((i - cfg.line_base + 1).to_string());
+    let label = SharedString::from(gutter_line_label(
+        i,
+        cfg.line_base,
+        cfg.number_style,
+        cfg.cursor_line,
+    ));
+    let num_color = if cfg.cursor_line == Some(i) {
+        cfg.current_number_color
+    } else {
+        cfg.number_color
+    };
     let n = label.len();
     let shaped_num = window.text_system().shape_line(
         label,
         cfg.font_size,
-        &[plain_run(n, cfg.font.clone(), cfg.number_color)],
+        &[plain_run(n, cfg.font.clone(), num_color)],
     );
     let nx = bounds.left() + cfg.gutter_width - cfg.gutter_pad - shaped_num.x_for_index(n);
     acc.gutter.push((shaped_num, point(nx, line.line_origin.y)));
@@ -201,5 +232,49 @@ pub(super) fn layout_gutter(
             // A deletion mark with the deleted-wedge option off, or no mark.
             Some(DiffMark::Removed) | None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gutter_line_label;
+    use crate::settings::LineNumbersStyle;
+
+    #[test]
+    fn gutter_line_labels_support_absolute_relative_and_hybrid() {
+        assert_eq!(
+            gutter_line_label(9, 0, LineNumbersStyle::Absolute, Some(5)),
+            "10"
+        );
+        assert_eq!(
+            gutter_line_label(5, 0, LineNumbersStyle::Relative, Some(5)),
+            "0"
+        );
+        assert_eq!(
+            gutter_line_label(8, 0, LineNumbersStyle::Relative, Some(5)),
+            "3"
+        );
+        assert_eq!(
+            gutter_line_label(2, 0, LineNumbersStyle::Relative, Some(5)),
+            "3"
+        );
+        assert_eq!(
+            gutter_line_label(5, 0, LineNumbersStyle::Hybrid, Some(5)),
+            "6"
+        );
+        assert_eq!(
+            gutter_line_label(7, 0, LineNumbersStyle::Hybrid, Some(5)),
+            "2"
+        );
+        // Narrowing base shifts absolute numbers, including hybrid cursor line.
+        assert_eq!(
+            gutter_line_label(15, 10, LineNumbersStyle::Hybrid, Some(15)),
+            "6"
+        );
+        // Inactive panes (no cursor_line) always fall back to absolute.
+        assert_eq!(
+            gutter_line_label(5, 0, LineNumbersStyle::Relative, None),
+            "6"
+        );
     }
 }

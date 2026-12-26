@@ -226,3 +226,78 @@ fn a_file_edit_reruns_on_text_changed_in_between(cx: &mut TestAppContext) {
     });
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn save_hygiene_trims_trailing_whitespace_and_adds_final_newline() {
+    use super::buffers::apply_save_hygiene_text;
+
+    assert_eq!(apply_save_hygiene_text("abc  \n", false, false), None);
+    assert_eq!(
+        apply_save_hygiene_text("a  \t\nb \r\nc\t ", true, false).as_deref(),
+        Some("a\nb\r\nc")
+    );
+    assert_eq!(
+        apply_save_hygiene_text("hello", false, true).as_deref(),
+        Some("hello\n")
+    );
+    // Already terminated or empty text is left untouched.
+    assert_eq!(apply_save_hygiene_text("hello\n", false, true), None);
+    assert_eq!(apply_save_hygiene_text("", true, true), None);
+    // Both enabled together.
+    assert_eq!(
+        apply_save_hygiene_text("one  \ntwo\t", true, true).as_deref(),
+        Some("one\ntwo\n")
+    );
+}
+
+#[gpui::test]
+fn save_buffer_applies_hygiene_options_and_scroll_margin(cx: &mut TestAppContext) {
+    let (ed, dir) = setup(cx);
+    let path = dir.join("hygiene.txt");
+    std::fs::write(&path, "hello   \nworld\t").unwrap();
+    visit(&ed, cx, &path);
+
+    ed.update(cx, |e, cx| {
+        e.run_editor_command(
+            crate::script::EditorCommand::SetOption(
+                "delete-trailing-whitespace-on-save".into(),
+                crate::settings::OptionValue::Bool(true),
+            ),
+            cx,
+        );
+        e.run_editor_command(
+            crate::script::EditorCommand::SetOption(
+                "require-final-newline".into(),
+                crate::settings::OptionValue::Bool(true),
+            ),
+            cx,
+        );
+        e.save_buffer(cx);
+    });
+    settle(&ed, cx);
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nworld\n");
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.buffer.full_text(), "hello\nworld\n");
+    });
+
+    // Verify scroll-margin keeps context rows visible above/below point.
+    ed.update(cx, |e, cx| {
+        let lines: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        e.edit(0..e.active.buffer.len(), &lines);
+        e.line_height = gpui::px(20.0);
+        e.viewport_height = gpui::px(200.0); // 10 visible rows
+        e.run_editor_command(
+            crate::script::EditorCommand::SetOption(
+                "scroll-margin".into(),
+                crate::settings::OptionValue::Int(3),
+            ),
+            cx,
+        );
+        // Move to line 8 (top=160, bottom=180); with margin=3*20=60, viewport
+        // must scroll so bottom+margin (240) <= scroll+200 => scroll >= 40.
+        let pos = e.active.buffer.line_range(8).start;
+        e.move_to(pos, cx);
+        assert!(f32::from(e.active.scroll_offset) >= 40.0);
+    });
+}

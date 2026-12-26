@@ -354,7 +354,7 @@ impl Editor {
             theme.clear_faces(|face| owned.contains(face));
             theme.set_active_name(name.to_string());
         });
-        self.run_script_blocking(source, cx);
+        self.run_script_blocking(&source, cx);
         cx.notify();
         true
     }

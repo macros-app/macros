@@ -68,6 +68,18 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "set-lsp-format-on-save",
         EditorCommand::SetLspFormatOnSave,
     );
+    // `(set-lsp-init-options language json)` — JSON object string sent as
+    // `initializationOptions` in the server's `initialize` request (`""` clears).
+    register_binary(
+        reg,
+        queue,
+        "set-lsp-init-options",
+        EditorCommand::SetLspInitOptions,
+    );
+    // `(set-lsp-settings language json)` — JSON object string pushed via
+    // `workspace/didChangeConfiguration` and returned to `workspace/configuration`
+    // requests (`""` clears).
+    register_binary(reg, queue, "set-lsp-settings", EditorCommand::SetLspSettings);
     register_unary(reg, queue, "lsp-semantic-tokens", |Callback(cb)| {
         EditorCommand::LspSemanticTokens(cb)
     });

@@ -167,14 +167,15 @@
          (s (line-start-pos (car r)))
          (e (line-end-pos (max (car r) (- (cadr r) 1)))))
     (when (< s e)
-      (replace-region s e (fill-text (buffer-substring s e) *fill-column*)))))
+      (replace-region s e (fill-text (buffer-substring s e) (effective-fill-column))))))
 (define (fill-paragraph)
   (if (region-active?)
       (fill-region)
       (let ((b (paragraph-bounds (point))))
         (when b
           (replace-region (car b) (cadr b)
-                          (fill-string (buffer-substring (car b) (cadr b)) *fill-column*))))))
+                          (fill-string (buffer-substring (car b) (cadr b))
+                                       (effective-fill-column)))))))
 
 ;; M-x set-fill-column — read a new wrap column. (Emacs's C-x f; that chord is
 ;; find-file here, so M-x only.)

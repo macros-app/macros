@@ -90,6 +90,7 @@ pub struct TerminalPrepaint {
     cursor: Option<PaintQuad>,
     hover_hitbox: Option<Hitbox>,
     retired_images: Vec<Arc<RenderImage>>,
+    line_height: Pixels,
 }
 
 impl IntoElement for TerminalElement {
@@ -174,9 +175,11 @@ impl Element for TerminalElement {
         }
 
         let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line_height = window.line_height();
-        let term_font = settings.font();
+        let base_font_size = style.font_size.to_pixels(window.rem_size());
+        let base_line_height = window.line_height();
+        let font_size = px(settings.effective_terminal_font_size(f32::from(base_font_size)));
+        let line_height = px(settings.effective_terminal_line_height(f32::from(base_line_height)));
+        let term_font = settings.terminal_font();
         let mk_run = |len: usize, color: Hsla| plain_run(len, term_font.clone(), color);
         // One monospace cell advance.
         let em = window
@@ -673,6 +676,7 @@ impl Element for TerminalElement {
             cursor,
             hover_hitbox,
             retired_images,
+            line_height,
         }
     }
 
@@ -711,7 +715,7 @@ impl Element for TerminalElement {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
 
-        let line_height = window.line_height();
+        let line_height = prepaint.line_height;
         window.with_content_mask(
             Some(ContentMask {
                 bounds,

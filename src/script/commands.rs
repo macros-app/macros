@@ -513,6 +513,12 @@ pub enum EditorCommand {
     XrefPopMarker,
     /// Enable/disable LSP format-on-save for a language.
     SetLspFormatOnSave(String, bool),
+    /// Configure `initializationOptions` (JSON string, or `""` to clear) sent
+    /// in `initialize` for a language server.
+    SetLspInitOptions(String, String),
+    /// Configure workspace settings (JSON string, or `""` to clear) pushed via
+    /// `workspace/didChangeConfiguration` and served to `workspace/configuration`.
+    SetLspSettings(String, String),
     /// Request `textDocument/semanticTokens/full`, decode it, and deliver the
     /// tokens (one `"line\tcol\tlength\ttype"` record per line) to Steel `callback`.
     LspSemanticTokens(String),

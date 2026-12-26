@@ -1394,7 +1394,7 @@ mod scheme_audit_fixes {
         for theme in ["macros-dark", "macros-light"] {
             let e = engine_at("a", "", "", 0, 0);
             let cmds = e
-                .eval(crate::runtime::theme_script(theme).unwrap())
+                .eval(&crate::runtime::theme_script(theme).unwrap())
                 .unwrap()
                 .commands;
             for face in [

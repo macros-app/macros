@@ -375,7 +375,7 @@ mod plot_tests {
         for theme in ["macros-dark", "macros-light"] {
             let e = engine_with("", 0);
             let cmds = e
-                .eval(crate::runtime::theme_script(theme).unwrap())
+                .eval(&crate::runtime::theme_script(theme).unwrap())
                 .unwrap()
                 .commands;
             let font = cmds.iter().filter(|c| matches!(c, EditorCommand::SetFaceFont(f, fam) if f.starts_with("plot-") && fam == "Macros Plot")).count();

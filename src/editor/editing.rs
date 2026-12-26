@@ -162,11 +162,13 @@ impl Editor {
             _ => 0.0,
         };
         let bottom = top + lh * (1.0 + ghost_rows);
+        let max_margin = ((vh - lh) / 2.0).max(0.0);
+        let margin = (self.scroll_margin as f32 * lh).min(max_margin);
         let mut scroll = f32::from(self.active.scroll_offset);
-        if top < scroll {
-            scroll = top;
-        } else if bottom > scroll + vh {
-            scroll = bottom - vh;
+        if top < scroll + margin {
+            scroll = (top - margin).max(0.0);
+        } else if bottom > scroll + vh - margin {
+            scroll = bottom + margin - vh;
         }
         let max = self.max_scroll_offset(vh);
         self.active.scroll_offset = px(scroll.clamp(0.0, max));
@@ -196,11 +198,13 @@ impl Editor {
         }
         let top = f32::from(cursor_top);
         let bottom = top + lh;
+        let max_margin = ((vh - lh) / 2.0).max(0.0);
+        let margin = (self.scroll_margin as f32 * lh).min(max_margin);
         let scroll = f32::from(self.active.scroll_offset);
-        let target = if bottom > vh {
-            scroll + (bottom - vh)
-        } else if top < 0.0 {
-            scroll + top
+        let target = if bottom > vh - margin {
+            scroll + (bottom - (vh - margin))
+        } else if top < margin {
+            scroll + (top - margin)
         } else {
             scroll
         };
@@ -232,7 +236,8 @@ impl Editor {
             .line_range(self.active.buffer.line_index_at_byte(self.point()))
             .start;
         let cursor_x = (self.point() - line_start) as f32 * cw;
-        let margin = cw; // keep a character's breathing room at the edge
+        let max_margin = (vw / 2.0 - cw).max(0.0);
+        let margin = (self.hscroll_margin as f32 * cw).min(max_margin);
         let mut h = f32::from(self.h_scroll_offset);
         if cursor_x < h + margin {
             h = (cursor_x - margin).max(0.0);

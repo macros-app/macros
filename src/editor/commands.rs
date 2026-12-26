@@ -909,6 +909,44 @@ impl Editor {
                     self.lsp_format_on_save.remove(&lang);
                 }
             }
+            SetLspInitOptions(lang, json_str) => {
+                let trimmed = json_str.trim();
+                if trimmed.is_empty() {
+                    self.lsp_init_options.remove(&lang);
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(trimmed) {
+                        Ok(val) => {
+                            self.lsp_init_options.insert(lang, val);
+                        }
+                        Err(err) => {
+                            self.echo(
+                                format!("Invalid LSP init-options JSON for {lang}: {err}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }
+            SetLspSettings(lang, json_str) => {
+                let trimmed = json_str.trim();
+                if trimmed.is_empty() {
+                    self.lsp_settings.remove(&lang);
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(trimmed) {
+                        Ok(val) => {
+                            if let Some(server) = self.servers.get_mut(&lang)
+                                && server.ready
+                            {
+                                server.client.did_change_configuration(val.clone());
+                            }
+                            self.lsp_settings.insert(lang, val);
+                        }
+                        Err(err) => {
+                            self.echo(format!("Invalid LSP settings JSON for {lang}: {err}"), cx);
+                        }
+                    }
+                }
+            }
             LspSemanticTokens(callback) => self.lsp_semantic_tokens(callback, cx),
             LspSemanticTokensRange(callback) => self.lsp_semantic_tokens_range(callback, cx),
             LspSemanticTokensDelta(callback) => self.lsp_semantic_tokens_delta(callback, cx),
@@ -1693,7 +1731,7 @@ impl Editor {
                         theme.clear_faces(|face| owned.contains(face));
                         theme.set_active_name(theme_name);
                     });
-                    self.run_script(source, cx);
+                    self.run_script(&source, cx);
                 }
                 None => self.echo(format!("No theme named {name}"), cx),
             },

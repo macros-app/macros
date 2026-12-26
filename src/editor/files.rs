@@ -24,6 +24,10 @@ impl Editor {
         let backups = settings
             .make_backup_files()
             .then(|| settings.backup_directory());
+        self.scroll_margin = settings.scroll_margin();
+        self.hscroll_margin = settings.hscroll_margin();
+        self.completion_case_insensitive = settings.completion_case_insensitive();
+        self.completion_fuzzy = settings.completion_fuzzy();
         crate::save::set_backup_directory(backups);
         crate::filelock::set_enabled(settings.create_lockfiles());
         self.reconcile_locks(cx);

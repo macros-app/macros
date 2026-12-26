@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use gpui::Global;
 
-/// Families tried after the editor font for characters it lacks.
+/// Platform default symbol fallback families tried after the editor font for
+/// characters it lacks.
 ///
 /// gpui-ce 0.3's Parley text stack picks a last-resort face for many symbols
 /// the bundled Lilex doesn't cover (`▾ ▸ ✕ ❯ ↵ ␟ ⇒` render as boxes) and an
@@ -10,8 +11,8 @@ use gpui::Global;
 /// symbol font. Naming symbol-rich system families first restores that; a
 /// family that isn't installed is skipped, and the platform fallback still
 /// handles everything else (CJK, emoji).
-pub fn symbol_fallbacks() -> gpui::FontFallbacks {
-    let families: &[&str] = if cfg!(target_os = "macos") {
+fn platform_symbol_fallback_names() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
         &["Menlo", "Apple Symbols"]
     } else if cfg!(windows) {
         &["Cascadia Mono", "Consolas", "Segoe UI Symbol"]
@@ -21,8 +22,7 @@ pub fn symbol_fallbacks() -> gpui::FontFallbacks {
             "Noto Sans Symbols 2",
             "Noto Sans Symbols",
         ]
-    };
-    gpui::FontFallbacks::from_fonts(families.iter().map(|f| f.to_string()).collect())
+    }
 }
 
 /// Parse a string as a boolean. The single source of truth for which spellings
@@ -113,6 +113,17 @@ pub enum CompletionStyle {
     Popup,
     /// The minibuffer.
     Minibuffer,
+}
+
+/// The `line-numbers-style` option: how line numbers in the gutter are numbered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineNumbersStyle {
+    /// 1-based absolute buffer line numbers (default).
+    Absolute,
+    /// Distance from the cursor line (0 on the cursor line).
+    Relative,
+    /// Absolute line number on the cursor line, relative distance on all others.
+    Hybrid,
 }
 
 /// The declared type of an option (the family it belongs to). Per-mode options
@@ -210,14 +221,28 @@ const OPTIONS: &[OptionSpec] = &[
     float("helm-bevel-bottom", 1.0, Some(0.0), None),
     float("helm-bevel-left", 1.0, Some(0.0), None),
     int("tab-width", 4, Some(0.0), None),
+    flag("indent-tabs-mode", false),
+    int("scroll-margin", 0, Some(0.0), Some(50.0)),
+    int("hscroll-margin", 1, Some(0.0), Some(50.0)),
+    int("fill-column", 80, Some(1.0), Some(1000.0)),
+    flag("fill-column-indicator", false),
+    flag("require-final-newline", false),
+    flag("delete-trailing-whitespace-on-save", false),
     int("completion-auto-prefix", 1, Some(0.0), None),
     int("completion-max-rows", 10, Some(1.0), None),
     text("completion-style", "popup"),
     text("completion-trigger-chars", "."),
+    flag("completion-case-insensitive", false),
+    flag("completion-fuzzy", false),
+    int("lsp-live-debounce-ms", 300, Some(0.0), Some(10_000.0)),
     text("indent-after", ""),
     text("align-after", ""),
     text("cursor-style", "block"),
     text("font-family", "Lilex"),
+    text("font-fallbacks", ""),
+    text("terminal-font-family", ""),
+    float("terminal-font-size", 0.0, Some(0.0), Some(128.0)),
+    float("terminal-line-height", 0.0, Some(0.0), Some(200.0)),
     text("terminal-passthrough-keys", "alt-x alt-:"),
     text("startup-buffer", "welcome"),
     text("split-action", "term"),
@@ -240,6 +265,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("auto-update", true),
     flag("helm-fuzzy", true),
     flag("line-numbers", true),
+    text("line-numbers-style", "absolute"),
     flag("hl-line", false),
     flag("cursor-visible", true),
     flag("word-wrap", true),
@@ -629,6 +655,32 @@ impl Settings {
         winner_mode: bool("winner-mode");
         /// Per-major-mode line-number gutter toggle (`line-numbers[:<mode>]`).
         line_numbers_for: bool_per_mode("line-numbers");
+        /// Per-major-mode indent with tabs instead of spaces (`indent-tabs-mode[:<mode>]`).
+        indent_tabs_mode_for: bool_per_mode("indent-tabs-mode");
+        /// Vertical cursor scroll margin in visual lines (`scroll-margin`).
+        scroll_margin: usize("scroll-margin");
+        /// Horizontal cursor scroll margin in characters when word-wrap is off (`hscroll-margin`).
+        hscroll_margin: usize("hscroll-margin");
+        /// Per-major-mode fill column (`fill-column[:<mode>]`).
+        fill_column_for: usize_per_mode("fill-column");
+        /// Per-major-mode vertical column ruler at `fill-column` (`fill-column-indicator[:<mode>]`).
+        fill_column_indicator_for: bool_per_mode("fill-column-indicator");
+        /// Per-major-mode ensure non-empty text files end with `\n` on save (`require-final-newline[:<mode>]`).
+        require_final_newline_for: bool_per_mode("require-final-newline");
+        /// Per-major-mode strip trailing spaces/tabs before saving (`delete-trailing-whitespace-on-save[:<mode>]`).
+        delete_trailing_whitespace_on_save_for: bool_per_mode("delete-trailing-whitespace-on-save");
+        /// Whether completion popup filtering ignores case (`completion-case-insensitive`).
+        completion_case_insensitive: bool("completion-case-insensitive");
+        /// Whether completion popup filtering uses nucleo fuzzy matching (`completion-fuzzy`).
+        completion_fuzzy: bool("completion-fuzzy");
+        /// Comma-separated user fallback font families tried before platform symbol fallbacks.
+        font_fallbacks_raw: str("font-fallbacks");
+        /// Independent font family for embedded terminals (empty = inherit `font-family`).
+        terminal_font_family: str("terminal-font-family");
+        /// Independent font size (px) for embedded terminals (`0` = inherit `font-size`).
+        terminal_font_size: f32("terminal-font-size");
+        /// Independent line height (px) for embedded terminals (`0` = inherit `line-height`).
+        terminal_line_height: f32("terminal-line-height");
         /// Per-major-mode current-line highlight (`hl-line[:<mode>]`).
         hl_line_for: bool_per_mode("hl-line");
         /// Per-major-mode cursor visibility (`cursor-visible[:<mode>]`).
@@ -678,6 +730,14 @@ impl Settings {
         mcp_server: bool("mcp-server");
         /// Whether the edit server (`macros --client`) is enabled.
         server: bool("server");
+    }
+}
+
+#[cfg(test)]
+impl Settings {
+    option_getters! {
+        /// Debounce delay in ms for live LSP inlay hints / semantic tokens (`lsp-live-debounce-ms`).
+        lsp_live_debounce_ms: usize("lsp-live-debounce-ms");
     }
 }
 
@@ -736,12 +796,80 @@ impl Settings {
 }
 
 impl Settings {
-    /// The editor font: [`Self::font_family`] plus [`symbol_fallbacks`]. Build
+    /// Ordered fallback font family names: any user-configured `font-fallbacks`
+    /// (comma-separated, trimmed, non-empty) prepended ahead of the platform
+    /// symbol fallbacks, deduplicated while preserving order.
+    pub fn font_fallback_families(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for family in self.font_fallbacks_raw().split(',') {
+            let trimmed = family.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        for &platform in platform_symbol_fallback_names() {
+            if !out.iter().any(|existing| existing == platform) {
+                out.push(platform.to_string());
+            }
+        }
+        out
+    }
+
+    /// Resolved [`gpui::FontFallbacks`] combining `font-fallbacks` and platform
+    /// symbol fallbacks.
+    pub fn font_fallbacks(&self) -> gpui::FontFallbacks {
+        gpui::FontFallbacks::from_fonts(self.font_fallback_families())
+    }
+
+    /// The editor font: [`Self::font_family`] plus [`Self::font_fallbacks`]. Build
     /// every editor/UI font from this rather than `gpui::font(family)`.
     pub fn font(&self) -> gpui::Font {
         let mut font = gpui::font(self.font_family().to_string());
-        font.fallbacks = Some(symbol_fallbacks());
+        font.fallbacks = Some(self.font_fallbacks());
         font
+    }
+
+    /// The embedded terminal font: [`Self::terminal_font_family`] if non-empty,
+    /// otherwise [`Self::font_family`], with [`Self::font_fallbacks`].
+    pub fn terminal_font(&self) -> gpui::Font {
+        let family = self.terminal_font_family().trim();
+        let family = if family.is_empty() {
+            self.font_family()
+        } else {
+            family
+        };
+        let mut font = gpui::font(family.to_string());
+        font.fallbacks = Some(self.font_fallbacks());
+        font
+    }
+
+    /// Terminal font size in pixels: `terminal-font-size` when `>= 4.0`, else
+    /// `fallback` (the active editor font size, including zoom).
+    pub fn effective_terminal_font_size(&self, fallback: f32) -> f32 {
+        let custom = self.terminal_font_size();
+        if custom >= 4.0 { custom } else { fallback }
+    }
+
+    /// Terminal line height in pixels: `terminal-line-height` when `>= 4.0`, else
+    /// `fallback` (the active editor line height, including zoom).
+    pub fn effective_terminal_line_height(&self, fallback: f32) -> f32 {
+        let custom = self.terminal_line_height();
+        if custom >= 4.0 { custom } else { fallback }
+    }
+
+    /// Per-major-mode line-number numbering style (`line-numbers-style[:<mode>]`):
+    /// `"absolute"` (default), `"relative"`, or `"hybrid"`.
+    pub fn line_numbers_style_for(&self, mode: Option<&str>) -> LineNumbersStyle {
+        match self
+            .str_per_mode(const { spec("line-numbers-style") }, mode)
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "relative" => LineNumbersStyle::Relative,
+            "hybrid" => LineNumbersStyle::Hybrid,
+            _ => LineNumbersStyle::Absolute,
+        }
     }
 
     /// Whether the bracket at (or just before) point and its match are
@@ -1086,5 +1214,101 @@ mod tests {
             OptionValue::Str("find-file".into()),
         );
         assert_eq!(s.split_action_for(Some("rust-mode")), "find-file");
+    }
+
+    #[test]
+    fn editing_typography_and_lsp_options() {
+        use super::LineNumbersStyle;
+        let mut s = Settings::default();
+
+        // Defaults.
+        assert!(!s.indent_tabs_mode_for(None));
+        assert_eq!(s.line_numbers_style_for(None), LineNumbersStyle::Absolute);
+        assert_eq!(s.scroll_margin(), 0);
+        assert_eq!(s.hscroll_margin(), 1);
+        assert_eq!(s.fill_column_for(None), 80);
+        assert!(!s.fill_column_indicator_for(None));
+        assert!(!s.require_final_newline_for(None));
+        assert!(!s.delete_trailing_whitespace_on_save_for(None));
+        assert!(!s.completion_case_insensitive());
+        assert!(!s.completion_fuzzy());
+        assert_eq!(s.lsp_live_debounce_ms(), 300);
+        assert_eq!(s.terminal_font_family(), "");
+        assert_eq!(s.effective_terminal_font_size(14.0), 14.0);
+        assert_eq!(s.effective_terminal_line_height(21.0), 21.0);
+
+        // Per-mode overrides.
+        s.set("indent-tabs-mode:go".into(), OptionValue::Bool(true));
+        assert!(s.indent_tabs_mode_for(Some("go")));
+        assert!(!s.indent_tabs_mode_for(Some("rust")));
+
+        s.set(
+            "line-numbers-style".into(),
+            OptionValue::Str("hybrid".into()),
+        );
+        s.set(
+            "line-numbers-style:org-mode".into(),
+            OptionValue::Str("relative".into()),
+        );
+        assert_eq!(s.line_numbers_style_for(None), LineNumbersStyle::Hybrid);
+        assert_eq!(
+            s.line_numbers_style_for(Some("org-mode")),
+            LineNumbersStyle::Relative
+        );
+
+        s.set("fill-column:rust".into(), OptionValue::Int(100));
+        s.set("fill-column-indicator:rust".into(), OptionValue::Bool(true));
+        assert_eq!(s.fill_column_for(Some("rust")), 100);
+        assert_eq!(s.fill_column_for(Some("go")), 80);
+        assert!(s.fill_column_indicator_for(Some("rust")));
+        assert!(!s.fill_column_indicator_for(Some("go")));
+
+        s.set("require-final-newline".into(), OptionValue::Bool(true));
+        s.set(
+            "require-final-newline:markdown".into(),
+            OptionValue::Bool(false),
+        );
+        assert!(s.require_final_newline_for(Some("rust")));
+        assert!(!s.require_final_newline_for(Some("markdown")));
+
+        s.set(
+            "delete-trailing-whitespace-on-save:rust".into(),
+            OptionValue::Bool(true),
+        );
+        assert!(s.delete_trailing_whitespace_on_save_for(Some("rust")));
+        assert!(!s.delete_trailing_whitespace_on_save_for(Some("markdown")));
+
+        // Clamping.
+        s.set("scroll-margin".into(), OptionValue::Int(200));
+        assert_eq!(s.scroll_margin(), 50);
+        s.set("hscroll-margin".into(), OptionValue::Int(-5));
+        assert_eq!(s.hscroll_margin(), 0);
+        s.set("lsp-live-debounce-ms".into(), OptionValue::Int(50_000));
+        assert_eq!(s.lsp_live_debounce_ms(), 10_000);
+
+        // Font fallbacks prepend user families ahead of platform defaults and dedupe.
+        s.set(
+            "font-fallbacks".into(),
+            OptionValue::Str("Symbols Nerd Font Mono, , Menlo, PingFang SC".into()),
+        );
+        let fbs = s.font_fallback_families();
+        assert_eq!(fbs[0], "Symbols Nerd Font Mono");
+        assert_eq!(fbs[1], "Menlo");
+        assert_eq!(fbs[2], "PingFang SC");
+        assert_eq!(fbs.iter().filter(|f| f.as_str() == "Menlo").count(), 1);
+
+        // Independent terminal typography overrides editor defaults when set.
+        s.set(
+            "terminal-font-family".into(),
+            OptionValue::Str("JetBrainsMono Nerd Font".into()),
+        );
+        s.set("terminal-font-size".into(), OptionValue::Float(12.0));
+        s.set("terminal-line-height".into(), OptionValue::Float(16.0));
+        assert_eq!(s.terminal_font().family.as_ref(), "JetBrainsMono Nerd Font");
+        assert_eq!(s.effective_terminal_font_size(14.0), 12.0);
+        assert_eq!(s.effective_terminal_line_height(21.0), 16.0);
+        // Sub-4px terminal size falls back to editor size.
+        s.set("terminal-font-size".into(), OptionValue::Float(2.0));
+        assert_eq!(s.effective_terminal_font_size(14.0), 14.0);
     }
 }

@@ -457,7 +457,7 @@
 ;; reflow): re-wrap each selection's lines at *fill-column* (fill-text,
 ;; core.scm).
 (define (helix-reflow)
-  (helix-transform-line-blocks (lambda (text) (fill-text text *fill-column*)) #f))
+  (helix-transform-line-blocks (lambda (text) (fill-text text (effective-fill-column))) #f))
 
 ;; J — join the selected lines (a bare cursor joins the next line up),
 ;; collapsing each newline + following indentation to one space.

@@ -252,6 +252,15 @@
 (define (lsp--plist-get plist key) (plist-get plist key))
 (define (lsp--plist-has? plist key) (plist-has? plist key))
 
+;; Encode a Scheme value (hash, list, string, or #f) as a JSON string for
+;; `set-lsp-init-options` / `set-lsp-settings`. Strings are passed through
+;; verbatim (assumed to be JSON); `#f` clears (`""`); everything else is
+;; serialized with Steel's `value->jsexpr-string`.
+(define (lsp--encode-json val)
+  (cond ((not val) "")
+        ((string? val) val)
+        (else (value->jsexpr-string val))))
+
 (define (lsp-language lang . opts)
   (let ((exts     (lsp--plist-get opts 'extensions))
         (cmd      (lsp--plist-get opts 'command))
@@ -265,6 +274,10 @@
         (lenses   (lsp--plist-get opts 'code-lens))
         (has-sem  (lsp--plist-has? opts 'semantic-tokens))
         (semantic (lsp--plist-get opts 'semantic-tokens))
+        (has-init (lsp--plist-has? opts 'init-options))
+        (init-opt (lsp--plist-get opts 'init-options))
+        (has-cfg  (lsp--plist-has? opts 'settings))
+        (cfg-opt  (lsp--plist-get opts 'settings))
         ;; Optional per-extension wire languageId overrides, as an alist of
         ;; (ext . id) — e.g. '(("tsx" . "typescriptreact")). When an extension
         ;; isn't listed, the server uses `lang` as the id (the common case).
@@ -274,6 +287,8 @@
       (set! *lsp-lang-exts* (alist-set *lsp-lang-exts* lang exts)))
     (when lang-ids
       (for-each (lambda (pair) (set-language-id (car pair) (cdr pair))) lang-ids))
+    (when has-init (set-lsp-init-options lang (lsp--encode-json init-opt)))
+    (when has-cfg  (set-lsp-settings lang (lsp--encode-json cfg-opt)))
     (when cmd (set-lsp lang cmd))
     (when has-fos
       (if fos
@@ -378,14 +393,18 @@
             (else (loop (cdr fs)))))))
 
 ;; Live refresh (core's make-debounce): coalesce bursts of edits — every edit
-;; schedules a 300ms timer, but only the last to fire runs the features. Zero
-;; cost for buffers/languages with nothing configured. This is what makes inlay
-;; hints / semantic tokens update as you type (Zed-style).
+;; schedules a debounced timer (default 300ms, tunable via `lsp-live-debounce-ms`),
+;; and only the last to fire runs the features. Zero cost for buffers/languages
+;; with nothing configured. This is what makes inlay hints / semantic tokens
+;; update as you type (Zed-style).
+(define (lsp--live-debounce-ms)
+  (let ((v (get-option "lsp-live-debounce-ms")))
+    (if (and (number? v) (>= v 0)) v 300)))
 (define lsp--live-debounce
   (make-debounce "lsp-live" 300
                  (lambda () (when (lsp-server-ready?) (lsp-run-auto-features)))))
 (define (lsp-schedule-live)
-  (when (lsp--has-live-features?) (lsp--live-debounce)))
+  (when (lsp--has-live-features?) (lsp--live-debounce (lsp--live-debounce-ms))))
 (add-hook "after-change-functions" "lsp-schedule-live")
 
 ;; --- default keybindings (Emacs / eglot-style) ------------------------------

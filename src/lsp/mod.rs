@@ -20,7 +20,7 @@ pub use builtin::SteelLsp;
 pub use capabilities::METHOD_NOT_FOUND;
 pub use capabilities::{
     RawDiagnostic, ServerCapabilities, SyncKind, client_capabilities, default_server_reply,
-    progress_text,
+    progress_text, resolve_workspace_configuration,
 };
 #[cfg(test)]
 pub use protocol::PrepareRename;
@@ -124,6 +124,7 @@ pub struct LspClient {
     outgoing: Sender<String>,
     next_id: i64,
     root_uri: String,
+    init_options: Option<Value>,
 }
 
 impl LspClient {
@@ -132,10 +133,22 @@ impl LspClient {
     /// process can't start — the reason is human-readable and, for a missing
     /// executable, names the program and the `PATH` it was searched in (the
     /// usual GUI-launch failure mode).
+    #[cfg(test)]
     pub fn start(
         command: &str,
         root: &Path,
         env: &EnvOverrides,
+    ) -> Result<(Self, UnboundedReceiver<Value>), String> {
+        Self::start_with_options(command, root, env, None)
+    }
+
+    /// Spawn `command` rooted at `root` with `env` and optional LSP
+    /// `initializationOptions` included in the `initialize` request.
+    pub fn start_with_options(
+        command: &str,
+        root: &Path,
+        env: &EnvOverrides,
+        init_options: Option<Value>,
     ) -> Result<(Self, UnboundedReceiver<Value>), String> {
         // The command may include quoted paths with spaces and arguments,
         // e.g. `"/opt/my lsp/server" --stdio`.
@@ -177,6 +190,7 @@ impl LspClient {
             outgoing: transport::spawn_writer(stdin),
             next_id: 1,
             root_uri: path_to_uri(root),
+            init_options,
         };
         client.send_initialize();
         Ok((client, rx))
@@ -201,14 +215,15 @@ impl LspClient {
 
     fn send_initialize(&mut self) {
         let root = self.root_uri.clone();
-        self.send_request(
-            "initialize",
-            json!({
-                "processId": std::process::id(),
-                "rootUri": root,
-                "capabilities": client_capabilities(),
-            }),
-        );
+        let mut params = json!({
+            "processId": std::process::id(),
+            "rootUri": root,
+            "capabilities": client_capabilities(),
+        });
+        if let Some(opts) = &self.init_options {
+            params["initializationOptions"] = opts.clone();
+        }
+        self.send_request("initialize", params);
     }
 }
 
@@ -216,6 +231,13 @@ impl LanguageServer for LspClient {
     /// Acknowledge the server's `initialize` response.
     fn initialized(&mut self) {
         self.notify("initialized", json!({}));
+    }
+
+    fn did_change_configuration(&mut self, settings: Value) {
+        self.notify(
+            "workspace/didChangeConfiguration",
+            json!({ "settings": settings }),
+        );
     }
 
     /// The spec's polite exit: servers flush caches and stop their own
@@ -350,6 +372,9 @@ impl Drop for LspClient {
 pub trait LanguageServer {
     /// Acknowledge the server's `initialize` response.
     fn initialized(&mut self) {}
+
+    /// Push updated workspace settings (`workspace/didChangeConfiguration`).
+    fn did_change_configuration(&mut self, _settings: Value) {}
 
     /// Ask the server to exit (`shutdown` + `exit`) and hand back its process
     /// group for the caller to reap with a grace period. `None` for an

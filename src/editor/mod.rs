@@ -813,6 +813,14 @@ pub struct Editor {
     /// Mirror of the `word-wrap` setting, cached from the renderer so the
     /// (cx-less) scroll helpers can branch on it.
     word_wrap: bool,
+    /// Mirror of `scroll-margin` (vertical scrolloff in visual lines).
+    scroll_margin: usize,
+    /// Mirror of `hscroll-margin` (horizontal scroll margin in characters).
+    hscroll_margin: usize,
+    /// Mirror of `completion-case-insensitive` for live popup filtering.
+    completion_case_insensitive: bool,
+    /// Mirror of `completion-fuzzy` for live popup filtering.
+    completion_fuzzy: bool,
 
     /// Grammar installs from untrusted repos awaiting first-trust confirmation
     /// (see `install_grammar`). A queue, not a single slot, so several
@@ -834,6 +842,11 @@ pub struct Editor {
     // --- LSP (one server per language, many at once) ---
     /// Configured servers: LSP language id -> launch command (from `set-lsp`).
     lsp_commands: HashMap<String, lsp_methods::LspCommand>,
+    /// Per-language `initializationOptions` JSON sent in `initialize`.
+    lsp_init_options: HashMap<String, serde_json::Value>,
+    /// Per-language workspace settings JSON pushed via `didChangeConfiguration`
+    /// and served in response to `workspace/configuration`.
+    lsp_settings: HashMap<String, serde_json::Value>,
     /// File extension -> server key / config language (from `set-extension`).
     extensions: HashMap<String, String>,
     /// File extension -> wire `languageId` sent in `didOpen` (from
@@ -1761,6 +1774,10 @@ impl Editor {
             viewport_width: px(0.),
             char_width: px(8.),
             word_wrap: true,
+            scroll_margin: 0,
+            hscroll_margin: 1,
+            completion_case_insensitive: false,
+            completion_fuzzy: false,
             lines: Vec::new(),
             last_bounds: None,
             line_height: px(0.),
@@ -1773,6 +1790,8 @@ impl Editor {
             pending_opens: HashSet::new(),
             inactive: Vec::new(),
             lsp_commands: HashMap::new(),
+            lsp_init_options: HashMap::new(),
+            lsp_settings: HashMap::new(),
             extensions: HashMap::new(),
             language_ids: HashMap::new(),
             servers: HashMap::new(),

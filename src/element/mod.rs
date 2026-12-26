@@ -97,6 +97,8 @@ pub struct PrepaintState {
     cursor: Option<PaintQuad>,
     /// Full-width background band behind the cursor's line (Emacs `hl-line-mode`).
     hl_line: Option<PaintQuad>,
+    /// Optional 1px vertical column ruler at `fill-column` (`fill-column-indicator`).
+    fill_column_ruler: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     /// Background highlight quads for the active search query's matches.
     search: Vec<PaintQuad>,
@@ -266,6 +268,8 @@ struct FrameColors {
     paren: Hsla,
     hl_line: Hsla,
     line_number: Hsla,
+    line_number_current: Hsla,
+    fill_column_indicator: Hsla,
     git_added: Hsla,
     git_modified: Hsla,
     git_removed: Hsla,
@@ -291,6 +295,14 @@ impl FrameColors {
             paren: theme.color("show-paren", rgba(0x5fafef66)),
             hl_line: theme.color("hl-line", rgba(0xffffff10)),
             line_number: theme.color("line-number", theme.color("dim", text)),
+            line_number_current: theme.color(
+                "line-number-current",
+                theme.color("line-number", theme.color("dim", text)),
+            ),
+            fill_column_indicator: theme.color(
+                "fill-column-indicator",
+                theme.color("border", rgba(0x88888833)),
+            ),
             git_added: theme.color("magit-gutter-added", rgb(0x6cae3e)),
             git_modified: theme.color("magit-gutter-modified", rgb(0xc7a23a)),
             git_removed: theme.color("magit-gutter-removed", rgb(0xc1574b)),
@@ -1046,6 +1058,25 @@ impl Element for EditorElement {
         } else {
             Vec::new()
         };
+        let major = editor.pane_major_mode(pane);
+        let line_numbers_style = settings.line_numbers_style_for(major);
+        let fill_column_ruler = if settings.fill_column_indicator_for(major) {
+            let col = settings.fill_column_for(major);
+            let rx = text_x + em * col as f32;
+            if rx >= text_left && rx < bounds.right() {
+                Some(
+                    PaintQuad::new(Bounds::new(
+                        point(rx, bounds.top()),
+                        size(px(1.), bounds.size.height),
+                    ))
+                    .background(colors.fill_column_indicator),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let gutter = GutterCfg {
             bounds,
             gutter_width,
@@ -1061,6 +1092,9 @@ impl Element for EditorElement {
             gg_modified: colors.git_modified,
             gg_removed: colors.git_removed,
             number_color: colors.line_number,
+            current_number_color: colors.line_number_current,
+            number_style: line_numbers_style,
+            cursor_line: selected.then(|| buffer.line_index_at_byte(cursor)),
             line_base: narrow_lines.map_or(0, |(first, _)| first),
             font: editor_font.clone(),
             font_size,
@@ -1198,6 +1232,7 @@ impl Element for EditorElement {
             lines: acc.lines,
             cursor: acc.cursor,
             hl_line: acc.hl_line,
+            fill_column_ruler,
             selections: acc.selections,
             search: acc.search,
             paren: acc.paren,
@@ -1262,6 +1297,10 @@ impl Element for EditorElement {
             |window| {
                 // hl-line band sits behind everything else on its row.
                 if let Some(quad) = prepaint.hl_line.take() {
+                    window.paint_quad(quad);
+                }
+                // Fill-column vertical ruler sits behind highlights and text.
+                if let Some(quad) = prepaint.fill_column_ruler.take() {
                     window.paint_quad(quad);
                 }
                 // Face backgrounds (`set-face-background` overlay faces) sit just

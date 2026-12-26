@@ -1097,8 +1097,10 @@ impl Editor {
         let (s, e) = self.ex_apply_count(s, e, line.arg.trim().parse().ok());
         let dir: isize = if line.name.starts_with('>') { 1 } else { -1 };
         let step = self.structural_indent_width(cx).max(1);
+        let tab = cx.global::<crate::settings::Settings>().tab_width();
+        let use_tabs = self.use_tabs(cx);
         for _ in 0..line.name.len() {
-            self.shift_line_range(line_index(s), line_index(e), dir, step);
+            self.shift_line_range(line_index(s), line_index(e), dir, step, tab, use_tabs);
         }
         self.ex_land_on(e);
         Ok(())

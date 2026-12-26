@@ -287,11 +287,24 @@ pub fn builtin_docs() -> &'static [DocEntry] {
     })
 }
 
-/// The names of the bundled themes — the stems of `scheme/themes/*.scm`, sorted.
-/// Scheme reads this via `(theme-names)` to offer completion for `load-theme`
-/// (both the minibuffer prompt and the in-buffer argument CAPF).
-pub fn theme_names() -> Vec<String> {
-    let mut names: Vec<String> = SCHEME
+/// Directory scanned for user-authored themes (`<config_dir>/themes/*.scm`).
+pub fn themes_directory() -> PathBuf {
+    config_directory().join("themes")
+}
+
+/// Reject path separators or traversal segments in a theme name so
+/// `(load-theme "../init")` can never read outside the themes directory.
+fn is_safe_theme_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.contains("..")
+}
+
+/// Bundled theme names (the stems of `scheme/themes/*.scm`).
+fn bundled_theme_names() -> Vec<String> {
+    SCHEME
         .get_dir("themes")
         .into_iter()
         .flat_map(|d| d.files())
@@ -302,12 +315,60 @@ pub fn theme_names() -> Vec<String> {
                 .and_then(|s| s.to_str())
                 .map(String::from)
         })
-        .collect();
+        .collect()
+}
+
+/// Every discoverable theme name (bundled `scheme/themes/*.scm` plus any
+/// user-authored `*.scm` inside `user_dir`), sorted and deduplicated.
+pub fn theme_names_with_user_dir(user_dir: &Path) -> Vec<String> {
+    let mut names = bundled_theme_names();
+    if let Ok(entries) = std::fs::read_dir(user_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().is_some_and(|e| e == "scm")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && is_safe_theme_name(stem)
+                && !names.iter().any(|existing| existing == stem)
+            {
+                names.push(stem.to_string());
+            }
+        }
+    }
     names.sort();
     names
 }
 
-/// A theme definition by name — the contents of `scheme/themes/<name>.scm`.
+/// The names of all bundled and user themes (`~/.config/macros/themes/*.scm`),
+/// sorted and deduplicated. Scheme reads this via `(theme-names)` to offer
+/// completion for `load-theme`, and the Settings Appearance tab uses it to
+/// populate its theme pickers.
+pub fn theme_names() -> Vec<String> {
+    theme_names_with_user_dir(&themes_directory())
+}
+
+/// A theme definition by name — checks `<user_dir>/<name>.scm` first (so users
+/// can add custom themes or override bundled ones), then falls back to the
+/// bundled `scheme/themes/<name>.scm`.
+pub fn theme_script_with_user_dir(
+    name: &str,
+    user_dir: &Path,
+) -> Option<std::borrow::Cow<'static, str>> {
+    if !is_safe_theme_name(name) {
+        return None;
+    }
+    let user_path = user_dir.join(format!("{name}.scm"));
+    if user_path.is_file()
+        && let Ok(contents) = std::fs::read_to_string(&user_path)
+    {
+        return Some(std::borrow::Cow::Owned(contents));
+    }
+    SCHEME
+        .get_file(format!("themes/{name}.scm"))
+        .and_then(|f| f.contents_utf8())
+        .map(std::borrow::Cow::Borrowed)
+}
+
 /// Every face name some bundled theme sets (`(set-face "name" …)` and the
 /// `set-face-*` attribute setters). Loading a theme clears exactly these, so
 /// switching themes leaves no stale theme colors while faces that only a
@@ -318,9 +379,13 @@ pub fn theme_face_names() -> &'static std::collections::HashSet<String> {
         std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         let re = regex::Regex::new(r#"\(set-face[a-z-]*\s+"([^"]+)""#).expect("valid regex");
-        theme_names()
+        bundled_theme_names()
             .iter()
-            .filter_map(|n| theme_script(n))
+            .filter_map(|n| {
+                SCHEME
+                    .get_file(format!("themes/{n}.scm"))
+                    .and_then(|f| f.contents_utf8())
+            })
             .flat_map(|src| {
                 re.captures_iter(src)
                     .map(|c| c[1].to_string())
@@ -330,28 +395,32 @@ pub fn theme_face_names() -> &'static std::collections::HashSet<String> {
     })
 }
 
-pub fn theme_script(name: &str) -> Option<&'static str> {
-    SCHEME
-        .get_file(format!("themes/{name}.scm"))
-        .and_then(|f| f.contents_utf8())
+pub fn theme_script(name: &str) -> Option<std::borrow::Cow<'static, str>> {
+    theme_script_with_user_dir(name, &themes_directory())
 }
 
-/// Whether the bundled theme `name` has a light background (`lightness >= 0.5`).
-/// Inspects `(set-face "background" "#…")` in the theme script, falling back
-/// to checking whether `name` contains `"light"`.
-pub fn theme_is_light(name: &str) -> bool {
+/// Whether theme `name` (user or bundled) has a light background
+/// (`lightness >= 0.5`). Inspects `(set-face "background" "#…")` in the theme
+/// script, falling back to checking whether `name` contains `"light"`.
+pub fn theme_is_light_with_user_dir(name: &str, user_dir: &Path) -> bool {
     static BG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    if let Some(src) = theme_script(name) {
+    if let Some(src) = theme_script_with_user_dir(name, user_dir) {
         let re = BG_RE.get_or_init(|| {
             regex::Regex::new(r#"\(set-face\s+"background"\s+"([^"]+)""#).expect("valid regex")
         });
-        if let Some(cap) = re.captures(src)
+        if let Some(cap) = re.captures(&src)
             && let Some(color) = crate::theme::parse_color(&cap[1])
         {
             return color.lightness >= 0.5;
         }
     }
     name.to_ascii_lowercase().contains("light")
+}
+
+/// Whether theme `name` (user or bundled) has a light background
+/// (`lightness >= 0.5`).
+pub fn theme_is_light(name: &str) -> bool {
+    theme_is_light_with_user_dir(name, &themes_directory())
 }
 
 /// Import the login shell's `PATH` into our own environment, so subprocesses
@@ -903,6 +972,54 @@ mod tests {
         // A POSIX path passes through cleanly.
         let prelude = include_prelude(Path::new("/home/me/.config/macros"));
         assert!(prelude.contains(r#""/home/me/.config/macros""#));
+    }
+
+    #[test]
+    fn user_theme_discovery_override_and_traversal_guard() {
+        let dir = std::env::temp_dir().join(format!("macros-user-themes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("solarized-light.scm"),
+            "(set-face \"background\" \"#fdf6e3\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("custom-night.scm"),
+            "(set-face \"background\" \"#11111b\")\n",
+        )
+        .unwrap();
+        // User override of a bundled theme name.
+        std::fs::write(
+            dir.join("macros-dark.scm"),
+            "(set-face \"background\" \"#000000\")\n",
+        )
+        .unwrap();
+        // Non-scheme files are ignored.
+        std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
+
+        let names = theme_names_with_user_dir(&dir);
+        assert!(names.contains(&"solarized-light".to_string()));
+        assert!(names.contains(&"custom-night".to_string()));
+        assert!(names.contains(&"macros-light".to_string()));
+        assert!(!names.contains(&"notes".to_string()));
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == "macros-dark").count(),
+            1
+        );
+
+        let override_src = theme_script_with_user_dir("macros-dark", &dir).unwrap();
+        assert!(override_src.contains("#000000"));
+        assert!(theme_is_light_with_user_dir("solarized-light", &dir));
+        assert!(!theme_is_light_with_user_dir("custom-night", &dir));
+
+        // Path traversal names are rejected.
+        assert!(theme_script_with_user_dir("../init", &dir).is_none());
+        assert!(theme_script_with_user_dir("a/b", &dir).is_none());
+        assert!(theme_script_with_user_dir("", &dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -6,7 +6,33 @@ use gpui::Context;
 
 use super::*;
 
+/// Format `columns` of leading indentation as tabs + remainder spaces when
+/// `use_tabs` is true (Emacs `indent-tabs-mode`), or plain spaces otherwise.
+pub(super) fn indent_string(columns: usize, tab_width: usize, use_tabs: bool) -> String {
+    if !use_tabs || tab_width == 0 {
+        return " ".repeat(columns);
+    }
+    let tabs = columns / tab_width;
+    let spaces = columns % tab_width;
+    let mut out = String::with_capacity(tabs + spaces);
+    for _ in 0..tabs {
+        out.push('\t');
+    }
+    for _ in 0..spaces {
+        out.push(' ');
+    }
+    out
+}
+
 impl Editor {
+    /// Whether the active buffer indents with literal tabs (`indent-tabs-mode[:<mode>]`).
+    pub(super) fn use_tabs(&self, cx: &Context<Self>) -> bool {
+        let lang = self.active_language();
+        let mode = lang.as_deref().unwrap_or_else(|| self.active.modes.major());
+        cx.global::<crate::settings::Settings>()
+            .indent_tabs_mode_for(Some(mode))
+    }
+
     pub(super) fn newline(&mut self, cx: &mut Context<Self>) {
         if self.has_extra_cursors() {
             // Multi-cursor RET stays a plain split; per-cursor reindent would
@@ -22,12 +48,14 @@ impl Editor {
 
         // Lisp: dedicated paren-aligning indenter (column alignment, which the
         // step-based tree-sitter model can't express).
+        let use_tabs = self.use_tabs(cx);
+        let tab = cx.global::<crate::settings::Settings>().tab_width();
         if self
             .active_language()
             .as_deref()
             .is_some_and(is_lisp_language)
         {
-            let tab = self.structural_indent_width(cx);
+            let step = self.structural_indent_width(cx);
             // Inside a multi-line string the new line is string content: no
             // indentation is added to it.
             let clojure = self
@@ -37,12 +65,11 @@ impl Editor {
             let indent = self
                 .lisp_indent_context(p)
                 .map(|text| {
-                    " ".repeat(lisp_indent_for_dialect(
-                        &text,
+                    indent_string(
+                        lisp_indent_for_dialect(&text, step, &self.lisp_indent_rules, clojure),
                         tab,
-                        &self.lisp_indent_rules,
-                        clojure,
-                    ))
+                        use_tabs,
+                    )
                 })
                 .unwrap_or_default();
             self.insert_text(&format!("\n{indent}"), cx);
@@ -53,7 +80,6 @@ impl Editor {
         // `tab` is the literal-tab display width; `step` is the columns added per
         // structural level (per-language — e.g. OCaml is 2 regardless of a user's
         // tab-width, matching ocamlformat).
-        let tab = cx.global::<crate::settings::Settings>().tab_width();
         let step = self.structural_indent_width(cx);
         let target_row = self.active.buffer.byte_to_position(p).0 + 1;
         let anchor = self.prev_nonspace(p);
@@ -61,7 +87,7 @@ impl Editor {
         // query defines it — continuation lines align under a delimiter (e.g. call
         // arguments under the first one) rather than stepping in a fixed amount.
         if let Some(col) = self.tree_align(anchor, p, target_row) {
-            self.insert_text(&format!("\n{}", " ".repeat(col)), cx);
+            self.insert_text(&format!("\n{}", indent_string(col, tab, use_tabs)), cx);
             return;
         }
         if let Some(level) = self.tree_indent(anchor, p, target_row, Some(p)) {
@@ -75,8 +101,8 @@ impl Editor {
                 && let Some(body) = self.tree_indent(anchor, p, target_row, None)
                 && body > level
             {
-                let first = " ".repeat(body * step);
-                let second = " ".repeat(level * step);
+                let first = indent_string(body * step, tab, use_tabs);
+                let second = indent_string(level * step, tab, use_tabs);
                 self.edit(
                     self.active.selected_range.clone(),
                     &format!("\n{first}\n{second}"),
@@ -159,7 +185,7 @@ impl Editor {
             if self.line_opens_block(&before, flat, &indent_after) {
                 indent = indent.max(cur + step);
             }
-            self.insert_text(&format!("\n{}", " ".repeat(indent)), cx);
+            self.insert_text(&format!("\n{}", indent_string(indent, tab, use_tabs)), cx);
             return;
         }
 
@@ -176,7 +202,7 @@ impl Editor {
         // opening bracket indents the body a step, and pushes a closer sitting
         // right at point down to its own line at the opener's indent.
         if self.bracket_indent_fallback() && before.trim_end().ends_with(['{', '[', '(']) {
-            let body = format!("{indent}{}", " ".repeat(step));
+            let body = format!("{indent}{}", indent_string(step, tab, use_tabs));
             let next = self
                 .active
                 .buffer
@@ -555,9 +581,10 @@ impl Editor {
         0
     }
 
-    /// Replace the current line's leading whitespace with `target` spaces,
+    /// Replace the current line's leading whitespace with `target` columns of
+    /// indentation (tabs+spaces when `indent-tabs-mode` is on, else spaces),
     /// keeping point in the same place relative to the line's text (Emacs TAB
-    /// reindent). A no-op move when the line is already correctly space-indented.
+    /// reindent). A no-op move when the line already has the desired indent.
     pub(super) fn reindent_current_line(&mut self, target: usize, cx: &mut Context<Self>) {
         let p = self.point();
         let line = self.active.buffer.line_range_at(p);
@@ -568,18 +595,22 @@ impl Editor {
             .collect();
         let cur_bytes = cur.len();
         let indent_end = line.start + cur_bytes;
-        if target == cur.chars().count() && cur.bytes().all(|b| b == b' ') {
+        let tab = cx.global::<crate::settings::Settings>().tab_width();
+        let use_tabs = self.use_tabs(cx);
+        let desired = indent_string(target, tab, use_tabs);
+        if cur == desired {
             if p < indent_end {
                 self.move_to(indent_end, cx);
             }
             return;
         }
-        self.edit(line.start..indent_end, &" ".repeat(target));
-        let new_indent_end = line.start + target;
+        let desired_len = desired.len();
+        self.edit(line.start..indent_end, &desired);
+        let new_indent_end = line.start + desired_len;
         let cursor = if p <= indent_end {
             new_indent_end
         } else {
-            (p + target).saturating_sub(cur_bytes)
+            (p + desired_len).saturating_sub(cur_bytes)
         };
         self.collapse_to(cursor);
         cx.notify();
@@ -683,7 +714,14 @@ impl Editor {
                 return;
             }
         }
-        self.insert_text(&" ".repeat(step), cx);
+        let tab = cx.global::<crate::settings::Settings>().tab_width();
+        let use_tabs = self.use_tabs(cx);
+        let pad = if use_tabs {
+            "\t".to_string()
+        } else {
+            indent_string(step, tab, false)
+        };
+        self.insert_text(&pad, cx);
     }
 
     /// Reindent point's line from the language's structure: the Lisp aligner,
@@ -858,8 +896,10 @@ impl Editor {
         // must not indent that line, so anchor on the last byte inside it.
         let last_byte = region.end.saturating_sub(1).max(region.start);
         let last = self.active.buffer.line_index_at_byte(last_byte);
+        let tab = cx.global::<crate::settings::Settings>().tab_width();
+        let use_tabs = self.use_tabs(cx);
         self.begin_undo_group();
-        self.shift_line_range(first, last, 1, step);
+        self.shift_line_range(first, last, 1, step, tab, use_tabs);
         self.end_undo_group();
         self.active.selected_range =
             self.active.buffer.line_range(first).start..self.active.buffer.line_range(last).end;
@@ -874,8 +914,20 @@ impl Editor {
     /// left, skipping blank lines; outdenting removes up to `step` columns of
     /// leading whitespace (a tab counts as the whole step). No undo grouping —
     /// callers group.
-    pub(super) fn shift_line_range(&mut self, first: usize, last: usize, dir: isize, step: usize) {
-        let pad = " ".repeat(step);
+    pub(super) fn shift_line_range(
+        &mut self,
+        first: usize,
+        last: usize,
+        dir: isize,
+        step: usize,
+        tab: usize,
+        use_tabs: bool,
+    ) {
+        let pad = if use_tabs {
+            "\t".to_string()
+        } else {
+            indent_string(step, tab, false)
+        };
         // Bottom-up, so an earlier line's edit can't shift the offsets of the
         // lines still to come.
         for line in (first..=last).rev() {
@@ -933,8 +985,10 @@ impl Editor {
             last = (first + self.prefix_count - 1)
                 .min(self.active.buffer.line_count().saturating_sub(1));
         }
+        let tab = cx.global::<crate::settings::Settings>().tab_width();
+        let use_tabs = self.use_tabs(cx);
         self.begin_undo_group();
-        self.shift_line_range(first, last, dir, step);
+        self.shift_line_range(first, last, dir, step, tab, use_tabs);
         self.end_undo_group();
         if had_region {
             self.active.selected_range =
@@ -990,5 +1044,20 @@ impl Editor {
         self.collapse_to((fnb + past).min(lr.end));
         self.ensure_cursor_visible();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::indent_string;
+
+    #[test]
+    fn indent_string_respects_tabs_and_spaces() {
+        assert_eq!(indent_string(8, 4, false), "        ");
+        assert_eq!(indent_string(8, 4, true), "\t\t");
+        assert_eq!(indent_string(6, 4, true), "\t  ");
+        assert_eq!(indent_string(3, 4, true), "   ");
+        assert_eq!(indent_string(0, 4, true), "");
+        assert_eq!(indent_string(4, 0, true), "    ");
     }
 }

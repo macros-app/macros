@@ -255,7 +255,7 @@
 ;; Snapshot model: read the range, wrap it, issue ONE replace-region.
 (define (evil-fill-range s e keep-point)
   (when (< s e)
-    (let ((new (fill-text (buffer-substring s e) *fill-column*)))
+    (let ((new (fill-text (buffer-substring s e) (effective-fill-column))))
       (replace-region s e new)
       ;; gq leaves the cursor at the start of the formatted text; gw clamps the
       ;; old point into the new text (Vim restores it exactly).

@@ -311,7 +311,17 @@
 ;; (set-fill-column! 100) / (set! *fill-column* 100) or interactively with
 ;; M-x set-fill-column.
 (define *fill-column* 80)
-(define (set-fill-column! n) (set! *fill-column* n))
+(define (set-fill-column! n)
+  (set! *fill-column* n)
+  (set-option "fill-column" n))
+;; Effective fill column for the current buffer: per-mode `fill-column:<mode>`
+;; option, then global `fill-column` option, falling back to `*fill-column*`.
+(define (effective-fill-column)
+  (let* ((mode (major-mode))
+         (per-mode (and (string? mode) (not (equal? mode ""))
+                        (get-option (string-append "fill-column:" mode))))
+         (val (or per-mode (get-option "fill-column"))))
+    (if (and (number? val) (> val 0)) val *fill-column*)))
 
 ;; Comment leaders that wrapping continues onto every new line (Vim keeps the
 ;; comment leader when formatting; Emacs calls this the fill prefix). Longest

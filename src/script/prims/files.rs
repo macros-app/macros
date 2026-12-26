@@ -121,6 +121,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             .to_string_lossy()
             .into_owned()
     });
+    // `(themes-directory)` → where user-authored themes live:
+    // `<config-dir>/themes/`. Any `*.scm` file here is discovered by
+    // `(theme-names)` and loadable via `(load-theme 'name)`.
+    reg.register_fn("themes-directory", || -> String {
+        crate::runtime::themes_directory()
+            .to_string_lossy()
+            .into_owned()
+    });
     // `(persistence-directory)` → where session state (saveplace, recentf,
     // savehist, desktop, perspectives, dap-breakpoints, …) is saved. Resolved
     // in Rust so test builds can sandbox it per engine (see

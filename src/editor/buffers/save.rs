@@ -10,7 +10,95 @@ use crate::buffer::Buffer;
 use super::super::*;
 use super::*;
 
+/// Apply declarative save-time text hygiene (`delete-trailing-whitespace-on-save`
+/// and `require-final-newline`). Preserves CRLF line endings where present and
+/// returns `None` when the text is already clean.
+pub(in crate::editor) fn apply_save_hygiene_text(
+    text: &str,
+    trim_trailing: bool,
+    require_final_newline: bool,
+) -> Option<String> {
+    if !trim_trailing && !require_final_newline {
+        return None;
+    }
+    let mut out = if trim_trailing {
+        let mut buf = String::with_capacity(text.len() + 1);
+        for segment in text.split_inclusive('\n') {
+            if let Some(body) = segment.strip_suffix("\r\n") {
+                buf.push_str(body.trim_end_matches([' ', '\t']));
+                buf.push_str("\r\n");
+            } else if let Some(body) = segment.strip_suffix('\n') {
+                buf.push_str(body.trim_end_matches([' ', '\t']));
+                buf.push('\n');
+            } else {
+                buf.push_str(segment.trim_end_matches([' ', '\t']));
+            }
+        }
+        buf
+    } else {
+        text.to_string()
+    };
+    if require_final_newline && !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out != text).then_some(out)
+}
+
 impl Editor {
+    /// Apply `delete-trailing-whitespace-on-save` and `require-final-newline`
+    /// to the active text buffer (no-op for hex/grid/special buffers).
+    pub(in crate::editor) fn apply_active_save_hygiene(&mut self, cx: &mut Context<Self>) {
+        if self.active.hex.is_some() || self.active.grid.is_some() || self.active.special.is_some()
+        {
+            return;
+        }
+        let Some(settings) = cx.try_global::<crate::settings::Settings>() else {
+            return;
+        };
+        let lang = self.active_language();
+        let mode = lang.as_deref().unwrap_or_else(|| self.active.modes.major());
+        let trim = settings.delete_trailing_whitespace_on_save_for(Some(mode));
+        let nl = settings.require_final_newline_for(Some(mode));
+        if !trim && !nl {
+            return;
+        }
+        let current = self.active.buffer.full_text();
+        if let Some(cleaned) = apply_save_hygiene_text(&current, trim, nl) {
+            let name = self.active.name.clone();
+            self.set_buffer_text(&name, &cleaned, cx);
+        }
+    }
+
+    /// Apply `delete-trailing-whitespace-on-save` and `require-final-newline`
+    /// to an inactive text buffer before writing it to disk.
+    pub(in crate::editor) fn apply_inactive_save_hygiene(
+        &mut self,
+        idx: usize,
+        cx: &Context<Self>,
+    ) {
+        let Some(doc) = self.inactive.get(idx) else {
+            return;
+        };
+        if doc.hex.is_some() || doc.grid.is_some() || doc.special.is_some() {
+            return;
+        }
+        let Some(settings) = cx.try_global::<crate::settings::Settings>() else {
+            return;
+        };
+        let mode = doc
+            .modes
+            .active_language()
+            .unwrap_or_else(|| doc.modes.major());
+        let trim = settings.delete_trailing_whitespace_on_save_for(Some(mode));
+        let nl = settings.require_final_newline_for(Some(mode));
+        if !trim && !nl {
+            return;
+        }
+        let current = doc.buffer.full_text();
+        if let Some(cleaned) = apply_save_hygiene_text(&current, trim, nl) {
+            self.replace_inactive_text(idx, &cleaned, true);
+        }
+    }
     /// Open files dropped onto the window from the OS (Finder, a terminal, etc.).
     ///
     /// When dropped onto a running terminal pane, files are sent to the
@@ -705,19 +793,18 @@ impl Editor {
         let mut remote = Vec::new();
         // Workbooks with several sheets save whole, once each.
         failed.extend(self.grid_save_modified_books(true));
-        for doc in &mut self.inactive {
-            if doc.modified
-                && let Some(r) = doc.remote.as_deref()
-            {
+        for idx in 0..self.inactive.len() {
+            let is_modified = self.inactive[idx].modified;
+            if is_modified && let Some(r) = self.inactive[idx].remote.as_deref() {
                 if !r.disconnected {
                     multiplexer_remote_saves.push((r.host_alias.clone(), r.remote_buf_id));
                 }
                 continue;
             }
-            if doc.modified
-                && let Some(path) = doc.path.clone()
-            {
-                if crate::remote::is_remote(&path) && doc.grid.is_none() {
+            if is_modified && let Some(path) = self.inactive[idx].path.clone() {
+                if crate::remote::is_remote(&path) && self.inactive[idx].grid.is_none() {
+                    self.apply_inactive_save_hygiene(idx, cx);
+                    let doc = &mut self.inactive[idx];
                     doc.modified = false;
                     saved += 1;
                     // A hex buffer's bytes, else the text.
@@ -732,9 +819,11 @@ impl Editor {
                     continue;
                 }
                 if crate::save::changed_on_disk(&path) {
-                    failed.push(changed_on_disk_failure(&doc.name));
+                    failed.push(changed_on_disk_failure(&self.inactive[idx].name));
                     continue;
                 }
+                self.apply_inactive_save_hygiene(idx, cx);
+                let doc = &mut self.inactive[idx];
                 match doc
                     .save_bytes()
                     .and_then(|b| crate::save::write_now(&path, &b))
@@ -829,6 +918,7 @@ impl Editor {
         let Some(path) = self.active.path.clone() else {
             return;
         };
+        self.apply_active_save_hygiene(cx);
         // A hex buffer writes its bytes; everything else its text.
         let text = match self.active.hex.as_deref_mut() {
             Some(h) => {

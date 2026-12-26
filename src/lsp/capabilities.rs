@@ -78,6 +78,38 @@ pub fn client_capabilities() -> Value {
 /// JSON-RPC `MethodNotFound`, for server→client requests we don't implement.
 pub const METHOD_NOT_FOUND: i64 = -32601;
 
+/// Resolve a server's `workspace/configuration` request against configured
+/// per-language `settings`. Each item's optional `section` is looked up either
+/// as an exact top-level key or by walking dot-separated object keys; an empty
+/// section returns the full settings object. Missing sections resolve to `null`.
+pub fn resolve_workspace_configuration(settings: &Value, params: &Value) -> Value {
+    let items = params["items"].as_array();
+    let Some(items) = items else {
+        return Value::Array(Vec::new());
+    };
+    let values = items
+        .iter()
+        .map(|item| {
+            let section = item["section"].as_str().unwrap_or("");
+            if section.is_empty() {
+                return settings.clone();
+            }
+            if let Some(exact) = settings.get(section) {
+                return exact.clone();
+            }
+            let mut cur = settings;
+            for part in section.split('.') {
+                match cur.get(part) {
+                    Some(next) => cur = next,
+                    None => return Value::Null,
+                }
+            }
+            cur.clone()
+        })
+        .collect();
+    Value::Array(values)
+}
+
 /// The reply to a server→client request that needs no editor state:
 /// `Ok(result)` to answer, or `Err((code, message))` for an error response.
 /// `workspace/applyEdit` is NOT handled here — it edits buffers, so the editor
@@ -311,5 +343,39 @@ impl From<WireCapabilities> for ServerCapabilities {
             code_action_resolve: wire.code_action_provider.and_then(|p| p.resolve_provider)
                 == Some(true),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_workspace_configuration;
+    use serde_json::json;
+
+    #[test]
+    fn workspace_configuration_resolves_nested_and_exact_sections() {
+        let settings = json!({
+            "rust-analyzer": {
+                "check": { "command": "clippy" },
+                "cargo": { "allFeatures": true }
+            },
+            "flat.key": 42
+        });
+        let params = json!({
+            "items": [
+                { "section": "rust-analyzer" },
+                { "section": "rust-analyzer.check.command" },
+                { "section": "flat.key" },
+                { "section": "" },
+                { "section": "missing.section" }
+            ]
+        });
+        let reply = resolve_workspace_configuration(&settings, &params);
+        let arr = reply.as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr[0]["cargo"]["allFeatures"], json!(true));
+        assert_eq!(arr[1], json!("clippy"));
+        assert_eq!(arr[2], json!(42));
+        assert_eq!(arr[3], settings);
+        assert_eq!(arr[4], serde_json::Value::Null);
     }
 }

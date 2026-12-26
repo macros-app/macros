@@ -493,7 +493,7 @@ fn bundled_theme_scripts_load_cleanly() {
     let (engine, _rx) = ScriptEngine::new();
     for name in crate::runtime::theme_names() {
         let src = crate::runtime::theme_script(&name).expect("theme script");
-        if let Err(e) = engine.eval(src) {
+        if let Err(e) = engine.eval(&src) {
             panic!("theme {name} failed to load: {e}");
         }
     }
@@ -3549,5 +3549,115 @@ mod audit_fixes {
                      (derived-mode--run-setup "cyc-a"))"#,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn lsp_language_init_options_settings_and_debounce() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::script_with_deps("lsp") {
+            engine.eval(src).unwrap();
+        }
+        let res = engine
+            .eval(
+                r#"(lsp-language "rust"
+                     'extensions '("rs")
+                     'command "rust-analyzer"
+                     'init-options (hash 'check (hash 'command "clippy"))
+                     'settings "{\"rust-analyzer\":{\"cargo\":{\"allFeatures\":true}}}")"#,
+            )
+            .unwrap();
+
+        let init_json = res.commands.iter().find_map(|c| match c {
+            EditorCommand::SetLspInitOptions(lang, json) if lang == "rust" => Some(json.as_str()),
+            _ => None,
+        });
+        let init_val: serde_json::Value =
+            serde_json::from_str(init_json.expect("SetLspInitOptions queued")).unwrap();
+        assert_eq!(init_val["check"]["command"], "clippy");
+
+        let settings_json = res.commands.iter().find_map(|c| match c {
+            EditorCommand::SetLspSettings(lang, json) if lang == "rust" => Some(json.as_str()),
+            _ => None,
+        });
+        let settings_val: serde_json::Value =
+            serde_json::from_str(settings_json.expect("SetLspSettings queued")).unwrap();
+        assert_eq!(settings_val["rust-analyzer"]["cargo"]["allFeatures"], true);
+
+        // Passing #f clears init-options and settings with empty strings.
+        let cleared = engine
+            .eval(r#"(lsp-language "rust" 'init-options #f 'settings #f)"#)
+            .unwrap();
+        assert!(cleared.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetLspInitOptions(lang, s) if lang == "rust" && s.is_empty()
+        )));
+        assert!(cleared.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetLspSettings(lang, s) if lang == "rust" && s.is_empty()
+        )));
+
+        // `lsp--live-debounce-ms` defaults to 300 and respects `lsp-live-debounce-ms`.
+        assert_eq!(
+            engine
+                .eval("(lsp--live-debounce-ms)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("300")
+        );
+        let mut opts = std::collections::HashMap::new();
+        opts.insert(
+            "lsp-live-debounce-ms".to_string(),
+            crate::settings::OptionValue::Int(125),
+        );
+        engine.set_options(opts);
+        assert_eq!(
+            engine
+                .eval("(lsp--live-debounce-ms)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("125")
+        );
+    }
+
+    #[test]
+    fn fill_column_option_and_themes_directory_primitive() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::script_with_deps("core") {
+            engine.eval(src).unwrap();
+        }
+        // `set-fill-column!` updates `*fill-column*` and emits `set-option "fill-column"`.
+        let res = engine.eval("(set-fill-column! 100)").unwrap();
+        assert!(res.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetOption(k, crate::settings::OptionValue::Int(100)) if k == "fill-column"
+        )));
+        // `effective-fill-column` falls back to `*fill-column*` when unset, and honors `fill-column` option.
+        assert_eq!(
+            engine
+                .eval("(effective-fill-column)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("100")
+        );
+        let mut opts = std::collections::HashMap::new();
+        opts.insert(
+            "fill-column".to_string(),
+            crate::settings::OptionValue::Int(120),
+        );
+        engine.set_options(opts);
+        assert_eq!(
+            engine
+                .eval("(effective-fill-column)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("120")
+        );
+        // `(themes-directory)` returns `<config-dir>/themes`.
+        let dir = engine.eval("(themes-directory)").unwrap().value.unwrap();
+        assert!(dir.ends_with("themes\""), "expected themes dir, got {dir}");
     }
 }

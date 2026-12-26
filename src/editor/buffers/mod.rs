@@ -9,6 +9,9 @@ use gpui::Context;
 mod save;
 mod special;
 
+#[cfg(test)]
+pub(in crate::editor) use save::apply_save_hygiene_text;
+
 use super::*;
 
 /// The longest the UI thread waits on a Scheme call it must block on

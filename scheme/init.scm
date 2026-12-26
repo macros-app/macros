@@ -12,16 +12,19 @@
 ;; itself across files with `(include "other.scm")`, resolved relative to the
 ;; config directory; `(load "/abs/path.scm")` works for absolute paths.
 
-;; Select the default theme (see scheme/themes/*.scm). A string also works.
+;; Select the default theme (see scheme/themes/*.scm, or drop custom `*.scm`
+;; themes in `~/.config/macros/themes/`). A string also works.
 (load-theme 'macros-dark)
 
 ;; Editor options (defaults live in Rust; override them here). Values are typed:
 ;; pass a number, a boolean (#t / #f), or a string — a "string" works too and is
 ;; coerced to the option's declared type.
 (set-option "font-family" "Lilex")           ; single family name; must be installed
+;; (set-option "font-fallbacks" "")          ; comma-separated fallback font families tried before platform symbol fallbacks
 (set-option "font-size" 13)
 (set-option "line-height" 20)
 (set-option "tab-width" 4)            ; spaces per auto-indent step, all languages (Lisp body offset too)
+;; (set-option "indent-tabs-mode" #f)        ; indent with tabs instead of spaces (supports per-mode, e.g. indent-tabs-mode:go)
 ;; Completion popup (corfu-style). Behaviour is in Rust; policy lives here.
 (set-option "completion-style" "popup")     ; "popup" or "minibuffer"
 (set-option "completion-auto" #t)            ; pop up automatically while typing
@@ -29,6 +32,8 @@
 (set-option "completion-max-rows" 10)        ; visible rows in the popup
 (set-option "completion-show-detail" #t)     ; show signature/type next to name
 (set-option "completion-show-kind" #t)       ; show kind tag (fn, var, kw, …)
+;; (set-option "completion-case-insensitive" #f) ; ignore case when filtering completions
+;; (set-option "completion-fuzzy" #f)            ; use nucleo fuzzy matching in the completion popup
 
 ;; Cursor shape: "auto" (block in evil normal/visual, bar otherwise), "bar", "block".
 (set-option "cursor-style" "auto")
@@ -38,6 +43,7 @@
 ;; Toggle the current mode live with M-x line-numbers-mode, or override one mode:
 ;;   (set-option "line-numbers:dired-sidebar-mode" #f)
 (set-option "line-numbers" #t)
+;; (set-option "line-numbers-style" "absolute") ; "absolute", "relative", or "hybrid" (supports per-mode)
 ;; Scroll bar on each pane's right edge (Emacs scroll-bar-mode). On by default.
 ;; Toggle live with M-x scroll-bar-mode.
 (set-option "scroll-bar" #t)
@@ -70,6 +76,9 @@
 ;; (set-option "terminal-shell-integration" #t)     ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
 ;; (set-option "terminal-clipboard-policy" "write-only") ; OSC 52: "write-only", "allow", or "deny"
 ;; (set-option "terminal-prompt-gutter" #f)         ; optional OSC 133 status bars in the left gutter
+;; (set-option "terminal-font-family" "")           ; "" = inherit editor font-family
+;; (set-option "terminal-font-size" 0)              ; 0 = inherit editor font-size
+;; (set-option "terminal-line-height" 0)            ; 0 = inherit editor line-height
 ;; Width (px) of the line between split windows. Also the drag-to-resize hit
 ;; area — raise it (e.g. 3) if the divider is hard to grab with the mouse.
 (set-option "divider-width" 1)
@@ -80,6 +89,12 @@
 ;; (set-option "electric-indent" #t)     ; auto-indent on RET, reindent on TAB; #f → plain newline
 ;; (set-option "show-paren" #t)          ; highlight the matching bracket at point (off in prose modes)
 ;; (set-option "word-wrap" #t)           ; soft-wrap long lines; #f → truncate + horizontal scroll
+;; (set-option "scroll-margin" 0)        ; vertical scrolloff in lines (0..50)
+;; (set-option "hscroll-margin" 1)       ; horizontal scroll margin in chars when word-wrap is off (0..50)
+;; (set-option "fill-column" 80)         ; wrap/ruler column (supports per-mode, e.g. fill-column:rust)
+;; (set-option "fill-column-indicator" #f) ; draw a 1px vertical ruler at fill-column (supports per-mode)
+;; (set-option "require-final-newline" #f) ; append trailing newline on save for non-empty text files (per-mode)
+;; (set-option "delete-trailing-whitespace-on-save" #f) ; strip trailing spaces/tabs before saving (per-mode)
 ;; (set-option "hl-line" #f)             ; highlight the cursor's line (off by default)
 ;; (set-option "buffer-bevel" #f)        ; rounded, beveled buffer & minibuffer cards (off by default)
 ;; (set-option "liquid-glass" #t)        ; translucent glass chrome & frosted floating overlays
@@ -120,14 +135,17 @@
 ;; C-h l (M-x list-lsp-log); it streams live once open. Set this to "true" if you
 ;; want it to auto-pop in a split when a server starts (once per language).
 (set-option "lsp-log-on-start" #f)
+;; (set-option "lsp-live-debounce-ms" 300) ; debounce delay (ms) for live inlay hints / semantic tokens
 
 ;; Tip: in YOUR config (~/.config/macros/init.scm, loaded after the built-ins)
 ;; you can set a whole language up at once with the ergonomic `lsp-language`
-;; form, including format-on-save and feature toggles:
+;; form, including format-on-save, server settings, and feature toggles:
 ;;
 ;;   (lsp-language "rust"
 ;;     'extensions     '("rs")
 ;;     'command        "rust-analyzer"
+;;     'init-options   (hash 'check (hash 'command "clippy")) ; sent in initialize
+;;     'settings       (hash 'rust-analyzer (hash 'cargo (hash 'allFeatures #t)))
 ;;     'format-on-save 'lsp)              ; LSP formatting on save
 ;;
 ;;   (lsp-language "go"

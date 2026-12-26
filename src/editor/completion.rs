@@ -13,6 +13,59 @@ pub(super) struct CompletionStamp {
     len: usize,
 }
 
+/// Filter (and, when `fuzzy` is true, score-rank) completion candidates against
+/// the live typed `prefix`.
+pub(super) fn filter_completion_items(
+    items: &[CompletionItem],
+    prefix: &str,
+    case_insensitive: bool,
+    fuzzy: bool,
+) -> Vec<CompletionItem> {
+    if prefix.is_empty() {
+        return items.to_vec();
+    }
+    if fuzzy {
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let case = if case_insensitive {
+            CaseMatching::Ignore
+        } else {
+            CaseMatching::Respect
+        };
+        let pat = Pattern::parse(prefix, case, Normalization::Smart);
+        let mut buf = Vec::new();
+        let mut scored: Vec<(u32, usize, &CompletionItem)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let score = pat.score(
+                    nucleo_matcher::Utf32Str::new(&item.label, &mut buf),
+                    &mut matcher,
+                )?;
+                Some((score, idx, item))
+            })
+            .collect();
+        // Best match first; preserve original server order on equal scores.
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        return scored
+            .into_iter()
+            .map(|(_, _, item)| item.clone())
+            .collect();
+    }
+    if case_insensitive {
+        let prefix_lower = prefix.to_lowercase();
+        return items
+            .iter()
+            .filter(|c| c.label.to_lowercase().starts_with(&prefix_lower))
+            .cloned()
+            .collect();
+    }
+    items
+        .iter()
+        .filter(|c| c.label.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
 impl Editor {
     fn completion_stamp_now(&self) -> CompletionStamp {
         CompletionStamp {
@@ -58,12 +111,12 @@ impl Editor {
             return Vec::new();
         }
         let prefix = self.active.buffer.slice_to_string(popup.anchor..point);
-        popup
-            .items
-            .iter()
-            .filter(|c| c.label.starts_with(&prefix))
-            .cloned()
-            .collect()
+        filter_completion_items(
+            &popup.items,
+            &prefix,
+            self.completion_case_insensitive,
+            self.completion_fuzzy,
+        )
     }
 
     /// Render snapshot for the element: visible rows (label + detail + kind) and
@@ -290,5 +343,71 @@ impl Editor {
         // Route through the full completion-at-point path so CAPFs get a chance
         // before the language server; a CAPF that declines falls back to LSP.
         self.completion_at_point(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_completion_items;
+    use crate::lsp::CompletionItem;
+
+    fn item(label: &str) -> CompletionItem {
+        CompletionItem {
+            label: label.to_string(),
+            insert_text: label.to_string(),
+            detail: None,
+            kind: None,
+            documentation: None,
+            additional_edits: Vec::new(),
+            data: serde_json::Value::Null,
+            resolved: true,
+        }
+    }
+
+    #[test]
+    fn completion_filtering_prefix_case_and_fuzzy() {
+        let items = vec![
+            item("FileSystem"),
+            item("find_file"),
+            item("foo_bar_baz"),
+            item("buffer_file_name"),
+        ];
+
+        // Default: case-sensitive prefix.
+        let exact: Vec<_> = filter_completion_items(&items, "fi", false, false)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(exact, vec!["find_file"]);
+
+        // Case-insensitive prefix.
+        let ci: Vec<_> = filter_completion_items(&items, "fi", true, false)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(ci, vec!["FileSystem", "find_file"]);
+
+        // Fuzzy case-insensitive matches non-contiguous characters and ranks matches.
+        let fuzzy: Vec<_> = filter_completion_items(&items, "fbb", true, true)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(fuzzy, vec!["foo_bar_baz"]);
+
+        let fuzzy_ci: Vec<_> = filter_completion_items(&items, "fs", true, true)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert!(fuzzy_ci.contains(&"FileSystem".to_string()));
+
+        // Fuzzy case-sensitive rejects wrong case.
+        let fuzzy_cs: Vec<_> = filter_completion_items(&items, "FS", false, true)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(fuzzy_cs, vec!["FileSystem"]);
+
+        // Empty prefix keeps all items in original order.
+        assert_eq!(filter_completion_items(&items, "", true, true).len(), 4);
     }
 }

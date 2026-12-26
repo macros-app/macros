@@ -101,7 +101,8 @@ impl Editor {
                 .map(Path::to_path_buf)
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
-            LspClient::start(&command, &root, &env)
+            let init_options = self.lsp_init_options.get(&language).cloned();
+            LspClient::start_with_options(&command, &root, &env, init_options)
                 .map(|(c, rx)| (Box::new(c) as Box<dyn LanguageServer>, rx))
         };
         let (client, mut rx) = match started {
@@ -290,10 +291,14 @@ impl Editor {
         };
         let is_init = self.servers.get(&language).is_some_and(|s| !s.ready);
         if is_init {
+            let settings = self.lsp_settings.get(&language).cloned();
             if let Some(server) = self.servers.get_mut(&language) {
                 server.ready = true;
                 server.caps = lsp::ServerCapabilities::from_initialize(&result);
                 server.client.initialized();
+                if let Some(settings) = settings {
+                    server.client.did_change_configuration(settings);
+                }
             }
             // Open the buffer that triggered the server (if it's this language).
             if self.active_language().as_deref() == Some(&language) {
@@ -398,6 +403,15 @@ impl Editor {
                     json!({ "applied": false, "failureReason": failed.join("; ") })
                 };
                 server.client.respond(id, result);
+            }
+            return;
+        }
+        if method == "workspace/configuration"
+            && let Some(settings) = self.lsp_settings.get(language).cloned()
+        {
+            let reply = lsp::resolve_workspace_configuration(&settings, params);
+            if let Some(server) = self.servers.get_mut(language) {
+                server.client.respond(id, reply);
             }
             return;
         }
@@ -543,6 +557,7 @@ impl Editor {
         match self.document_for_uri(uri) {
             Some(None) => self.write_active_to_disk(cx),
             Some(Some(idx)) => {
+                self.apply_inactive_save_hygiene(idx, cx);
                 let doc = &mut self.inactive[idx];
                 let Some(path) = doc.path.clone() else {
                     return;
