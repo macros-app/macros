@@ -14,7 +14,7 @@ export default function DocsLayout({
       <div
         className="docs-shell"
         style={{
-          maxWidth: 1280,
+          maxWidth: 1180,
           margin: "0 auto",
           display: "flex",
           alignItems: "flex-start",
@@ -24,13 +24,13 @@ export default function DocsLayout({
           className="docs-rail"
           style={{
             position: "sticky",
-            top: 57,
+            top: 60,
             alignSelf: "flex-start",
-            width: 264,
+            width: 248,
             flexShrink: 0,
-            height: "calc(100vh - 57px)",
+            height: "calc(100vh - 60px)",
             overflowY: "auto",
-            padding: "28px 16px 40px",
+            padding: "28px 18px 40px 24px",
             borderRight: "1px solid var(--border)",
           }}
         >

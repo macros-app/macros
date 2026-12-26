@@ -6,9 +6,6 @@ import localFont from "next/font/local";
    root layout as `--font-plot`, so home-page art and docs code blocks share it. */
 export const plotFont = localFont({
   src: "./MacrosPlot-Regular.ttf",
-  // Chart glyphs only (blocks, ■, braille). The font also carries a blank
-  // "m" (gpui won't load a font without one); limiting the range keeps every
-  // letter on the text font instead.
   declarations: [{ prop: "unicode-range", value: "U+2580-25A0, U+2800-28FF" }],
   variable: "--font-plot",
   display: "swap",

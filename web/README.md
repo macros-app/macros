@@ -9,7 +9,7 @@ Cloudflare as static assets.
 
 ```sh
 bun install
-bun run dev        # http://localhost:3000
+bun run dev        # http://localhost:4001
 ```
 
 ## Build
@@ -56,14 +56,18 @@ all read from `NAV_GROUPS`. `##`/`###` headings get anchor links and feed the
 
 ### Design
 
-The site is dark-only, built on the "Spectrum" palette: viridis ramp
-colors over near-black ink, defined as CSS tokens in `app/globals.css`.
+The site uses an adaptive "Paper & Ink" palette with automatic system
+light/dark mode (plus a live Light/Dark toggle): warm-stone `#f3f3f1` in light
+mode and deep ink `#121211` in dark mode, defined as CSS tokens in
+`app/globals.css` and coordinated by `app/components/ThemeProvider.tsx`.
 
-- **Homepage** — `app/page.tsx` renders `app/_spectrum/SpectrumHome.tsx`.
-  The hero (`SpectrumHero.tsx`) is a canvas heatmap of half-block text
-  cells; the gallery and feature art are generated text charts
-  (`textplot.ts`, rendered by `Art.tsx`) in the bundled `MacrosPlot` font.
-  Styles live in `spectrum.module.css`.
+- **Homepage** — `app/page.tsx` composes the hero (`RotatingPhrase.tsx`,
+  `DownloadButton.tsx`), an unboxed capabilities workbench displaying real
+  light/dark editor screenshots (`CapabilitiesWorkbench.tsx`), and an
+  interactive Grid ↔ raw CSV wipe comparison (`GridWipe.tsx`). Styles live in
+  `app/_home/home.module.css`.
+- **Plot font** — `app/fonts/plotFont.ts` loads the bundled `MacrosPlot` font
+  for braille and block chart glyphs in code blocks.
 
 ### Screenshots
 

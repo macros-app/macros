@@ -1,11 +1,11 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
-import { plotFont } from "./_spectrum/plotFont";
+import { plotFont } from "./fonts/plotFont";
+import { ThemeProvider } from "./components/ThemeProvider";
 
 const DESCRIPTION =
   "Macros is an Emacs-style, GPU-rendered code editor written in Rust and scripted in Steel (Scheme). Spreadsheet buffers, charts drawn in text, Magit, Org mode, LSP, and Emacs, evil, or helix keys — every keybinding and command is yours to redefine.";
 
-// Rendered at build time by app/og.png/route.tsx.
 const OG_IMAGE = {
   url: "/og.png",
   width: 1200,
@@ -64,9 +64,15 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#0b0a10",
-  colorScheme: "dark",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#f3f3f1" },
+    { media: "(prefers-color-scheme: dark)", color: "#121211" },
+  ],
+  colorScheme: "light dark",
 };
+
+// Apply saved or OS theme before first paint to prevent a flash of wrong theme.
+const THEME_INIT_SCRIPT = `(function(){try{var s=localStorage.getItem("macros-theme");var t=(s==="dark"||s==="light")?s:(window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");document.documentElement.setAttribute("data-theme",t);}catch(e){}})();`;
 
 export default function RootLayout({
   children,
@@ -74,8 +80,13 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className={plotFont.variable}>
-      <body>{children}</body>
+    <html lang="en" className={plotFont.variable} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
+      <body>
+        <ThemeProvider>{children}</ThemeProvider>
+      </body>
     </html>
   );
 }

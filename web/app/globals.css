@@ -1,46 +1,91 @@
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
 @import "tailwindcss";
 
-/* ── Theme variables ──────────────────────────────────────────────────────
-   "Spectrum": a near-black ink base and the editor's viridis heat ramp
-   (the same eight colors as its plot-heat faces). The ramp is decoration;
-   reading surfaces stay calm: soft off-white text, one bright accent. */
+/* ── Theme variables ("Paper & Ink" — Light & Dark) ─────────────────────
+   Warm-stone light / warm-ink dark, deep typography contrast, hairline
+   dividers, and a single restrained accent. */
 
-:root {
-  /* viridis ramp, low → high */
-  --v0: #440154;
-  --v1: #46327e;
-  --v2: #365c8d;
-  --v3: #277f8e;
-  --v4: #1fa187;
-  --v5: #4ac16d;
-  --v6: #a0da39;
-  --v7: #fde725;
-  --ramp: linear-gradient(90deg,
-    var(--v0) 0 12.5%, var(--v1) 0 25%, var(--v2) 0 37.5%, var(--v3) 0 50%,
-    var(--v4) 0 62.5%, var(--v5) 0 75%, var(--v6) 0 87.5%, var(--v7) 0);
+:root,
+[data-theme="light"] {
+  --bg:              #f3f3f1;
+  --surface:         #ffffff;
+  --surface-subtle:  #eaeae6;
+  --surface-thead:   #fafaf8;
+  --border:          rgba(20, 20, 19, 0.10);
+  --border2:         rgba(20, 20, 19, 0.18);
+  --border3:         rgba(20, 20, 19, 0.30);
+  --text:            #141413;
+  --text2:           #575652;
+  --text3:           #8a8882;
+  --prose:           #3a3936;
+  --btn-bg:          #141413;
+  --btn-fg:          #ffffff;
+  --btn-hover-bg:    rgba(255, 255, 255, 0.55);
+  --accent:          #d95d39;
+  --gradient-accent: linear-gradient(180deg, #ff8f5c 0%, #f1be78 36%, #ebb0c8 72%, #d9c4ff 100%);
+  --link:            #206595;
+  --link-border:     rgba(32, 101, 149, 0.32);
+  --nav-bg:          rgba(243, 243, 241, 0.86);
+  --code-bg:         #ffffff;
+  --code-border:     rgba(20, 20, 19, 0.10);
+  --shot-shadow:     0 32px 72px -30px rgba(20, 20, 19, 0.24), 0 2px 6px rgba(20, 20, 19, 0.06);
+  --sans:            'Inter', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif;
+  --mono:            'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: light;
+}
 
-  --bg:            #0b0a10;   /* ink */
-  --surface:       #13111b;   /* panels / table heads */
-  --card:          #1b1826;   /* raised cards */
-  --card-hover:    #232031;
-  --border:        rgba(242,239,247,0.09);
-  --border2:       rgba(242,239,247,0.16);
-  --border3:       rgba(242,239,247,0.30);
-  --text:          #f2eff7;
-  --text2:         #b9b2c8;   /* 9.6:1 on --bg */
-  --text3:         #8f88a0;   /* 5.9:1 on --bg */
-  --prose:         #dcd7e6;   /* long-form body text, a touch softer than --text */
-  --accent:        #fde725;   /* viridis yellow: CTAs, active states */
-  --accent2:       #fff27a;
-  --accent-ink:    #0b0a10;   /* text on an --accent fill */
-  --accent-border: rgba(253,231,37,0.32);
-  --link:          #a0da39;   /* viridis lime: inline links, 11:1 on --bg */
-  --link-border:   rgba(160,218,57,0.35);
-  --nav-bg:        rgba(11,10,16,0.82);
-  --code-bg:       #13111b;
-  --code-border:   rgba(242,239,247,0.09);
+[data-theme="dark"] {
+  --bg:              #121211;
+  --surface:         #1b1b19;
+  --surface-subtle:  #242421;
+  --surface-thead:   #1f1f1d;
+  --border:          rgba(243, 243, 241, 0.10);
+  --border2:         rgba(243, 243, 241, 0.18);
+  --border3:         rgba(243, 243, 241, 0.30);
+  --text:            #f3f3f1;
+  --text2:           #a8a7a1;
+  --text3:           #787771;
+  --prose:           #d4d3cd;
+  --btn-bg:          #f3f3f1;
+  --btn-fg:          #141413;
+  --btn-hover-bg:    rgba(255, 255, 255, 0.06);
+  --accent:          #e87a56;
+  --gradient-accent: linear-gradient(180deg, #ff8f5c 0%, #f1be78 36%, #ebb0c8 72%, #d9c4ff 100%);
+  --link:            #87c3ff;
+  --link-border:     rgba(135, 195, 255, 0.32);
+  --nav-bg:          rgba(18, 18, 17, 0.86);
+  --code-bg:         #1b1b19;
+  --code-border:     rgba(243, 243, 241, 0.10);
+  --shot-shadow:     0 36px 84px -28px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
   color-scheme: dark;
+}
+
+/* Fallback for no-JS visitors matching OS dark mode */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg:              #121211;
+    --surface:         #1b1b19;
+    --surface-subtle:  #242421;
+    --surface-thead:   #1f1f1d;
+    --border:          rgba(243, 243, 241, 0.10);
+    --border2:         rgba(243, 243, 241, 0.18);
+    --border3:         rgba(243, 243, 241, 0.30);
+    --text:            #f3f3f1;
+    --text2:           #a8a7a1;
+    --text3:           #787771;
+    --prose:           #d4d3cd;
+    --btn-bg:          #f3f3f1;
+    --btn-fg:          #141413;
+    --btn-hover-bg:    rgba(255, 255, 255, 0.06);
+    --accent:          #e87a56;
+    --link:            #87c3ff;
+    --link-border:     rgba(135, 195, 255, 0.32);
+    --nav-bg:          rgba(18, 18, 17, 0.86);
+    --code-bg:         #1b1b19;
+    --code-border:     rgba(243, 243, 241, 0.10);
+    --shot-shadow:     0 36px 84px -28px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+    color-scheme: dark;
+  }
 }
 
 /* ── Base ──────────────────────────────────────────────────────────────── */
@@ -53,16 +98,19 @@ body {
   color: var(--text);
   margin: 0;
   padding: 0;
-  font-family: 'IBM Plex Sans', sans-serif;
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 html, body { overflow-x: clip; max-width: 100%; }
 
 a { color: inherit; }
 
-::selection { background: rgba(253,231,37,0.28); color: var(--text); }
+::selection { background: rgba(217, 93, 57, 0.22); color: var(--text); }
 
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -73,7 +121,7 @@ a { color: inherit; }
 .section-anchor-hash { opacity: 0; transition: opacity 150ms ease; }
 .section-anchor:hover .section-anchor-hash { opacity: 1; }
 
-/* ── Top nav ───────────────────────────────────────────────────────────── */
+/* ── Inner-page top nav (no logo, no bottom border) ────────────────────── */
 
 .topnav {
   position: sticky;
@@ -82,123 +130,147 @@ a { color: inherit; }
   backdrop-filter: saturate(140%) blur(14px);
   -webkit-backdrop-filter: saturate(140%) blur(14px);
   background: var(--nav-bg);
-  border-bottom: 1px solid var(--border);
-}
-/* The heat ramp as a 2px rule under the nav: the one loud stripe on docs pages. */
-.topnav::after {
-  content: "";
-  position: absolute;
-  left: 0; right: 0; bottom: -1px;
-  height: 2px;
-  background: var(--ramp);
-  opacity: 0.85;
 }
 
 .nav-link {
   font-size: 13.5px;
-  font-weight: 500;
+  font-weight: 450;
   color: var(--text2);
   text-decoration: none;
   transition: color 0.15s;
 }
 .nav-link:hover { color: var(--text); }
-.nav-link[aria-current="page"] { color: var(--text); }
+.nav-link[aria-current="page"] { color: var(--text); font-weight: 500; }
 
-.nav-pill {
+.theme-toggle {
   display: inline-flex;
   align-items: center;
-  font-size: 13.5px;
-  font-weight: 500;
-  padding: 6px 16px;
-  border-radius: 3px;
-  text-decoration: none;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
-}
-.nav-pill-light {
-  color: var(--text);
-  background-color: var(--card);
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
   border: 1px solid var(--border2);
+  background: transparent;
+  color: var(--text2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background-color 0.15s;
 }
-.nav-pill-light:hover { background-color: var(--card-hover); }
-.nav-pill-dark {
-  color: var(--accent-ink);
-  background-color: var(--accent);
-  border: 1px solid var(--accent);
-  font-weight: 600;
-  border-radius: 8px;
+.theme-toggle:hover {
+  color: var(--text);
+  border-color: var(--border3);
+  background: var(--btn-hover-bg);
 }
-.nav-pill-dark:hover { background-color: var(--accent2); border-color: var(--accent2); }
 
 /* ── Buttons ───────────────────────────────────────────────────────────── */
 
-.btn-accent {
+.btn-primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
+  font: inherit;
   font-size: 14px;
-  font-weight: 600;
-  color: var(--accent-ink);
-  background-color: var(--accent);
-  border: 1px solid var(--accent);
-  padding: 10px 20px;
-  border-radius: 8px;
+  font-weight: 500;
+  color: var(--btn-fg);
+  background-color: var(--btn-bg);
+  border: 1px solid var(--btn-bg);
+  padding: 11px 22px;
+  border-radius: 999px;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.15s, border-color 0.15s;
+  transition: opacity 0.15s;
 }
-.btn-accent:hover { background-color: var(--accent2); border-color: var(--accent2); }
+.btn-primary:hover { opacity: 0.85; }
 
-.btn-ghost {
+.btn-secondary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
+  font: inherit;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text);
-  background-color: var(--card);
+  background-color: transparent;
   border: 1px solid var(--border2);
-  padding: 10px 20px;
-  border-radius: 8px;
+  padding: 11px 22px;
+  border-radius: 999px;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.15s, border-color 0.15s;
+  transition: border-color 0.15s, background-color 0.15s;
 }
-.btn-ghost:hover { background-color: var(--card-hover); border-color: var(--border3); }
+.btn-secondary:hover {
+  border-color: var(--text2);
+  background-color: var(--btn-hover-bg);
+}
 
-/* ── Cards ─────────────────────────────────────────────────────────────── */
-
-.feature-card {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+.btn-primary-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--btn-fg);
+  background-color: var(--btn-bg);
+  border: 1px solid var(--btn-bg);
+  padding: 6px 15px;
+  border-radius: 999px;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 0.15s;
 }
-.feature-card:hover {
-  border-color: var(--accent-border);
-  background: var(--card-hover);
-  transform: translateY(-2px);
-}
+.btn-primary-sm:hover { opacity: 0.85; }
 
 /* ── Code (shared by docs + landing) ───────────────────────────────────── */
 
-/* --font-plot only covers braille/block glyphs (unicode-range), so text
-   charts in code blocks line up while every letter stays Plex Mono. */
-code, pre, .mono, kbd { font-family: var(--font-plot), 'IBM Plex Mono', monospace; font-variant-ligatures: none; }
+code, pre, .mono, kbd {
+  font-family: var(--font-plot), var(--mono);
+  font-variant-ligatures: none;
+}
+
+/* ── Unboxed index rows (docs overview, blog list, download rows) ──────── */
+
+.index-list {
+  border-top: 1px solid var(--border);
+}
+.index-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px 28px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+  text-decoration: none;
+  color: inherit;
+  transition: opacity 0.15s;
+}
+a.index-row:hover .index-row-title {
+  color: var(--accent);
+}
+.index-row-title {
+  font-size: 15.5px;
+  font-weight: 500;
+  color: var(--text);
+  transition: color 0.15s;
+}
+.index-row-desc {
+  font-size: 14px;
+  color: var(--text2);
+  line-height: 1.55;
+}
 
 /* ── Docs side rail ────────────────────────────────────────────────────── */
 
 .docs-group-title {
-  font-family: 'IBM Plex Mono', monospace;
+  font-family: var(--mono);
   font-size: 11px;
   font-weight: 500;
   text-transform: uppercase;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.08em;
   color: var(--text3);
   padding: 0 10px;
   margin-bottom: 6px;
@@ -206,159 +278,129 @@ code, pre, .mono, kbd { font-family: var(--font-plot), 'IBM Plex Mono', monospac
 .docs-nav-link {
   position: relative;
   display: block;
-  padding: 6px 10px 6px 12px;
-  border-radius: 7px;
+  padding: 5px 10px;
+  border-radius: 6px;
   font-size: 13.5px;
   text-decoration: none;
   color: var(--text2);
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 .docs-nav-link:not([aria-current="page"]):hover {
-  background-color: var(--card);
+  background-color: var(--surface-subtle);
   color: var(--text);
 }
 .docs-nav-link[aria-current="page"] {
   color: var(--text);
-  font-weight: 600;
-  background: linear-gradient(90deg, rgba(253,231,37,0.10), rgba(253,231,37,0) 85%);
-}
-/* Active page: a tiny vertical slice of the heat ramp. */
-.docs-nav-link[aria-current="page"]::before {
-  content: "";
-  position: absolute;
-  left: 0; top: 6px; bottom: 6px;
-  width: 3px;
-  border-radius: 2px;
-  background: linear-gradient(var(--v7), var(--v5), var(--v3));
+  font-weight: 550;
+  background: var(--surface);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 .docs-search-input::placeholder { color: var(--text3); }
 .docs-search-input:focus {
   outline: none;
-  border-color: var(--accent-border);
-  box-shadow: 0 0 0 3px rgba(253,231,37,0.22);
+  border-color: var(--text2);
 }
 
-/* A faint viridis glow behind the top of the docs: atmosphere only, it sits
-   well below the text contrast budget. */
-.docs-shell {
-  background:
-    radial-gradient(900px 340px at 78% -120px, rgba(70,50,126,0.28), transparent 70%),
-    radial-gradient(700px 300px at 18% -160px, rgba(31,161,135,0.16), transparent 70%);
-}
-
-/* Per-page heat strip above the title (generated text art, decorative). */
-.doc-strip {
-  display: block;
-  font-family: var(--font-plot), 'IBM Plex Mono', monospace;
-  font-size: 14px;
-  line-height: 1.3;
-  letter-spacing: 0;
-  white-space: pre;
-  overflow: hidden;
-  margin-bottom: 18px;
-  border-radius: 3px;
-  max-width: 100%;
-}
 .doc-eyebrow {
-  font-family: 'IBM Plex Mono', monospace;
+  font-family: var(--mono);
   font-size: 12px;
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.14em;
-  color: var(--v6);
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: var(--text3);
   margin-bottom: 12px;
 }
 
-/* ── Markdown article (rendered docs body) ─────────────────────────────── */
+/* ── Markdown article (rendered docs & blog body) ──────────────────────── */
 
-.prose { color: var(--prose); font-size: 16px; line-height: 1.75; }
+.prose { color: var(--prose); font-size: 15.5px; line-height: 1.72; }
 .prose > :first-child { margin-top: 0; }
 .prose h1 {
-  font-size: clamp(32px, 5vw, 44px); font-weight: 700; letter-spacing: -1.2px;
-  margin: 0 0 14px; line-height: 1.08; color: var(--text);
-}
-/* The first paragraph after the title reads as a lede. */
-.prose h1 + p { font-size: 18px; line-height: 1.65; color: var(--text2); margin-bottom: 26px; }
-.prose h2 {
-  position: relative;
-  font-size: 25px; font-weight: 650; letter-spacing: -0.4px; line-height: 1.25;
+  font-size: clamp(30px, 4.4vw, 40px);
+  font-weight: 550;
+  letter-spacing: -0.03em;
+  margin: 0 0 14px;
+  line-height: 1.12;
   color: var(--text);
-  margin: 52px 0 14px; padding-top: 22px;
-  scroll-margin-top: 84px;
 }
-/* A short ramp bar above each section heading instead of a full rule. */
-.prose h2::before {
-  content: "";
-  position: absolute;
-  left: 0; top: 0;
-  width: 48px; height: 3px;
-  border-radius: 2px;
-  background: linear-gradient(90deg, var(--v3), var(--v5), var(--v7));
+.prose h1 + p {
+  font-size: 17px;
+  line-height: 1.62;
+  color: var(--text2);
+  margin-bottom: 28px;
+}
+.prose h2 {
+  font-size: 21px;
+  font-weight: 550;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text);
+  margin: 44px 0 12px;
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+  scroll-margin-top: 84px;
 }
 .prose h3 {
-  font-size: 19px; font-weight: 600; margin: 34px 0 10px; color: var(--text);
+  font-size: 17px;
+  font-weight: 550;
+  margin: 30px 0 8px;
+  color: var(--text);
   scroll-margin-top: 84px;
 }
-.prose h4 { font-size: 16px; font-weight: 600; margin: 24px 0 8px; color: var(--text); }
-.prose p { margin: 0 0 18px; }
-.prose ul, .prose ol { margin: 0 0 18px; padding-left: 24px; }
-.prose li { margin: 7px 0; }
-.prose li::marker { color: var(--v4); }
+.prose h4 { font-size: 15px; font-weight: 600; margin: 22px 0 8px; color: var(--text); }
+.prose p { margin: 0 0 16px; }
+.prose ul, .prose ol { margin: 0 0 18px; padding-left: 22px; }
+.prose li { margin: 6px 0; }
+.prose li::marker { color: var(--text3); }
 .prose li > ul, .prose li > ol { margin: 6px 0; }
 .prose a {
-  color: var(--link); text-decoration: none;
+  color: var(--link);
+  text-decoration: none;
   border-bottom: 1px solid var(--link-border);
   transition: border-color 0.12s, color 0.12s;
 }
-.prose a:hover { color: var(--v7); border-bottom-color: var(--v7); }
+.prose a:hover { color: var(--text); border-bottom-color: var(--text); }
 .prose strong { font-weight: 600; color: var(--text); }
-.prose hr { border: none; height: 1px; background: var(--border2); margin: 40px 0; }
+.prose hr { border: none; height: 1px; background: var(--border); margin: 36px 0; }
 .prose blockquote {
-  margin: 0 0 18px; padding: 12px 18px;
-  border-left: 3px solid var(--v4);
-  background: rgba(31,161,135,0.07);
+  margin: 0 0 18px;
+  padding: 12px 18px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface);
   border-radius: 0 8px 8px 0;
   color: var(--text2);
 }
 .prose blockquote > :last-child { margin-bottom: 0; }
 .prose code {
   font-size: 0.86em;
-  color: #e9e4f2;
-  background: var(--card);
+  color: var(--text);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 5px;
-  padding: 1.5px 6px;
+  padding: 1px 5px;
 }
 .prose pre {
-  position: relative;
   background: var(--code-bg);
   border: 1px solid var(--code-border);
   border-radius: 10px;
-  padding: 18px 20px;
+  padding: 16px 18px;
   overflow-x: auto;
   margin: 0 0 22px;
-  line-height: 1.6;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
-}
-/* A faint ramp along the top edge of every code block. */
-.prose pre::before {
-  content: "";
-  position: absolute;
-  left: 0; right: 0; top: 0;
-  height: 2px;
-  border-radius: 10px 10px 0 0;
-  background: var(--ramp);
-  opacity: 0.35;
+  line-height: 1.62;
 }
 .prose pre code {
-  background: none; border: none; padding: 0; font-size: 13.5px; color: #e4dfee;
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 13px;
+  color: var(--text);
 }
 .prose table {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   margin: 0 0 24px;
-  font-size: 14.5px;
+  font-size: 14px;
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   overflow: hidden;
@@ -371,27 +413,34 @@ code, pre, .mono, kbd { font-family: var(--font-plot), 'IBM Plex Mono', monospac
 }
 .prose tr:last-child td { border-bottom: none; }
 .prose th {
-  background: var(--surface); font-weight: 600; color: var(--text);
-  font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.06em;
+  background: var(--surface-thead);
+  font-family: var(--mono);
+  font-weight: 500;
+  color: var(--text3);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
 }
-.prose tbody tr:hover td { background: rgba(242,239,247,0.025); }
+.prose tbody tr:hover td { background: var(--btn-hover-bg); }
 .prose td code { white-space: nowrap; }
 .prose kbd {
-  font-size: 0.8em;
+  font-size: 0.82em;
   color: var(--text);
-  background: linear-gradient(var(--card-hover), var(--card));
+  background: var(--surface);
   border: 1px solid var(--border2);
-  border-bottom-width: 2px;
-  border-radius: 6px;
-  padding: 1px 7px;
+  border-radius: 4px;
+  padding: 1px 6px;
   white-space: nowrap;
 }
-.prose img { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); }
+.prose img {
+  max-width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
 
-/* Mobile: wide tables and code scroll inside themselves, never the page. */
 @media (max-width: 700px) {
   .prose table { display: block; overflow-x: auto; }
-  .prose { font-size: 15.5px; }
+  .prose { font-size: 15px; }
 }
 
 /* ── Responsive ────────────────────────────────────────────────────────── */
@@ -407,19 +456,17 @@ code, pre, .mono, kbd { font-family: var(--font-plot), 'IBM Plex Mono', monospac
     height: auto !important;
     border-right: none !important;
     border-bottom: 1px solid var(--border) !important;
+    padding: 14px 16px !important;
   }
   .docs-toc { display: none !important; }
-  .docs-rail { padding: 14px 16px !important; }
   .docs-menu-toggle { display: flex !important; }
   .docs-nav-groups[data-open="false"] { display: none; }
 }
 
-/* Phones: keep the nav to the logo, Docs, and Download. */
 @media (max-width: 560px) {
   .nav-hide-sm { display: none !important; }
 }
 
-/* The docs menu toggle only exists on narrow screens. */
 .docs-menu-toggle {
   display: none;
   width: 100%;
@@ -431,7 +478,7 @@ code, pre, .mono, kbd { font-family: var(--font-plot), 'IBM Plex Mono', monospac
   border: 1px solid var(--border2);
   background: var(--surface);
   color: var(--text);
-  font: 500 13.5px 'IBM Plex Sans', sans-serif;
+  font: 500 13.5px var(--sans);
   cursor: pointer;
 }
 .docs-menu-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

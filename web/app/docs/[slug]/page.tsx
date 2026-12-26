@@ -8,7 +8,6 @@ import {
   navItem,
   NAV_GROUPS,
 } from "@/lib/docs";
-import { DocStrip } from "../DocStrip";
 
 export const dynamicParams = false;
 
@@ -36,7 +35,6 @@ export default async function DocPage({
   const doc = getDoc(slug);
   if (!doc) notFound();
 
-  // Prev / next paging follows nav order.
   const flat = flatNav();
   const idx = flat.findIndex((i) => i.slug === slug);
   const prev = idx > 0 ? flat[idx - 1] : undefined;
@@ -45,14 +43,26 @@ export default async function DocPage({
 
   return (
     <div style={{ display: "flex", alignItems: "flex-start" }}>
-      <article className="doc-article" style={{ flex: 1, minWidth: 0, padding: "44px 40px 24px", maxWidth: 820 }}>
-        <DocStrip seed={slug} />
-        {item && <div className="doc-eyebrow">{groupTitleFor(slug)}</div>}
+      <article
+        className="doc-article"
+        style={{
+          flex: 1,
+          minWidth: 0,
+          padding: "40px 44px 72px",
+          maxWidth: 760,
+        }}
+      >
+        {item && (
+          <div className="doc-eyebrow">
+            Docs / {groupTitleFor(slug)}
+          </div>
+        )}
 
         <div className="prose" dangerouslySetInnerHTML={{ __html: doc.html }} />
 
         <nav
           className="doc-pager"
+          aria-label="Pagination"
           style={{
             display: "flex",
             justifyContent: "space-between",
@@ -89,16 +99,19 @@ export default async function DocPage({
           className="docs-toc"
           style={{
             position: "sticky",
-            top: 57,
+            top: 60,
             alignSelf: "flex-start",
             width: 210,
             flexShrink: 0,
-            maxHeight: "calc(100vh - 57px)",
+            maxHeight: "calc(100vh - 60px)",
             overflowY: "auto",
-            padding: "52px 20px 40px 4px",
+            padding: "44px 20px 40px 4px",
           }}
         >
-          <div className="docs-group-title" style={{ padding: 0, marginBottom: 12 }}>
+          <div
+            className="docs-group-title"
+            style={{ padding: 0, marginBottom: 12 }}
+          >
             On this page
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
@@ -126,24 +139,21 @@ export default async function DocPage({
 const pagerStyle: React.CSSProperties = {
   display: "flex",
   flexDirection: "column",
-  gap: 4,
-  padding: "14px 18px",
-  border: "1px solid var(--border)",
-  borderRadius: 10,
-  background: "var(--surface)",
+  gap: 3,
+  padding: "8px 0",
   textDecoration: "none",
   color: "inherit",
   flex: "0 1 auto",
   maxWidth: "48%",
 };
 const pagerLabel: React.CSSProperties = {
-  fontSize: 12,
+  fontFamily: "var(--mono)",
+  fontSize: 11.5,
   color: "var(--text3)",
-  fontWeight: 500,
 };
 const pagerTitle: React.CSSProperties = {
-  fontSize: 14.5,
-  fontWeight: 600,
+  fontSize: 15,
+  fontWeight: 500,
   color: "var(--text)",
 };
 
