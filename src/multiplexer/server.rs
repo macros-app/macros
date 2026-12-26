@@ -172,6 +172,7 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "term_rich".into(),
             "term_scrollback".into(),
             "spawn_terminal".into(),
+            "magit".into(),
             "uploads".into(),
             "grid".into(),
             "hex".into(),
@@ -1909,6 +1910,7 @@ fn dispatch_client_msg(
                 } => !perms.can_edit,
                 ClientMsg::SaveBuffer { .. } => !perms.can_save,
                 ClientMsg::OpenFile { .. }
+                | ClientMsg::OpenMagit { .. }
                 | ClientMsg::SearchProject { .. }
                 | ClientMsg::CompletePath { .. } => !perms.can_open_files,
                 ClientMsg::EvalCommand { .. } => !perms.can_eval_commands,

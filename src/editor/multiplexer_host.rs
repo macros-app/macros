@@ -1640,6 +1640,10 @@ impl Editor {
 
             ClientMsg::OpenFile { path } => self.multiplexer_open_file_inactive(&path, cx),
 
+            ClientMsg::OpenMagit { directory } => {
+                self.multiplexer_open_magit_inactive(client_id, directory, cx)
+            }
+
             ClientMsg::KillBuffer { buf_id } => {
                 let allowed_name = self.doc_by_id(buf_id).and_then(|d| {
                     let ok = self
@@ -2442,6 +2446,7 @@ impl Editor {
             let clamped_pt = point.min(doc.buffer.len());
             doc.selected_range = clamped_pt..clamped_pt;
         }
+        let orig_active_id = self.active.id;
         let target_is_active = self.active.id == buf_id;
         let saved_pane = self
             .panes
@@ -2621,6 +2626,23 @@ impl Editor {
                 let mutated_target = std::mem::replace(&mut self.active, orig_active);
                 if !self.inactive.iter().any(|d| d.id == mutated_target.id) {
                     self.inactive.push(mutated_target);
+                }
+            }
+            if let Some(prev_pane) = saved_pane
+                && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
+            {
+                *pane = prev_pane;
+            }
+            self.publish_point();
+        } else if self.active.id != orig_active_id {
+            // Even when the remote command ran against the host's active buffer
+            // (or `buf_id == 0`), restore the host user's original active buffer
+            // and pane if Scheme switched buffers (e.g. `(magit-status-in ...)`).
+            if let Some(idx) = self.inactive.iter().position(|d| d.id == orig_active_id) {
+                let orig_active = self.inactive.remove(idx);
+                let opened = std::mem::replace(&mut self.active, orig_active);
+                if !self.inactive.iter().any(|d| d.id == opened.id) {
+                    self.inactive.push(opened);
                 }
             }
             if let Some(prev_pane) = saved_pane
@@ -3033,6 +3055,49 @@ impl Editor {
                 client_op_id: None,
             }],
         }
+    }
+
+    /// Open (or refresh) `*magit*` on the host for the git repository enclosing
+    /// `directory` without stealing host focus, and send `BufferAdded` directly
+    /// to the requesting client so it switches straight to `host:*magit*`.
+    fn multiplexer_open_magit_inactive(
+        &mut self,
+        client_id: ClientId,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let target_dir = directory
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                let expanded = PathBuf::from(crate::util::expand_tilde(&d));
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    PathBuf::from(&self.process_cwd).join(expanded)
+                }
+            })
+            .unwrap_or_else(|| PathBuf::from(&self.process_cwd));
+
+        let repo_root = ::gix::discover(&target_dir)
+            .ok()
+            .and_then(|repo| repo.workdir().map(|p| p.to_string_lossy().into_owned()));
+        let Some(repo_root) = repo_root else {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "Not inside a git repository".into(),
+                client_op_id: None,
+            }];
+        };
+
+        let expr = format!("(magit-status-in {repo_root:?})");
+        let mut replies = self.multiplexer_eval_and_intercept(client_id, 0, None, &expr, None, cx);
+        if let Some(magit_id) = self.doc_by_name("*magit*").map(|d| d.id)
+            && let Some(summary) = self.multiplexer_summary_for_id(magit_id)
+        {
+            replies.push(ServerMsg::BufferAdded { summary });
+        }
+        replies
     }
 
     // ── Save any buffer by BufferId without stealing host focus ─────────────
@@ -4989,5 +5054,201 @@ mod tests {
 
         server.stop("test done");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn remote_terminal_magit_opens_remote_repo_without_stealing_host_focus(
+        cx: &mut TestAppContext,
+    ) {
+        test_context(cx);
+        let repo_root = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let repo_sub = format!("{repo_root}/src");
+        let non_repo = std::env::temp_dir().join(format!(
+            "macros-e2e-non-repo-{}-{}",
+            std::process::id(),
+            crate::multiplexer::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(&non_repo).unwrap();
+        let non_repo_s = non_repo.to_string_lossy().into_owned();
+
+        let host = cx.new(Editor::new);
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+
+        host.update(cx, |e, cx| {
+            // Register a lightweight `magit-status-in` stub on the host so the
+            // test runs fast without shelling out to `git` in CI, while still
+            // exercising real `gix::discover`, `multiplexer_eval_and_intercept`,
+            // `render-buffer "*magit*"`, host focus restoration, and wire sync.
+            e.script
+                .eval(
+                    r#"(define *test-magit-opened-dir* "")
+                       (define (magit-status-in dir)
+                         (set! *test-magit-opened-dir* dir)
+                         (render-buffer "*magit*" "magit-status"
+                           (string-append "Head: main\nRepo: " dir "\n")
+                           (list (list 0 "magit-section-heading"))))"#,
+                )
+                .unwrap();
+            e.switch_to_doc(make_document("host.rs".into(), None, "fn host() {}"));
+            e.start_multiplexer_host(
+                transport,
+                AuthPolicy::Token {
+                    token: "magit-tok".into(),
+                    level: AccessLevel::Owner,
+                },
+                "box".into(),
+                cx,
+            );
+        });
+
+        let client = cx.new(Editor::new);
+        client.update(cx, |e, cx| {
+            e.multiplexer_connect(
+                "box".into(),
+                format!("https://127.0.0.1:{}", addr.port()),
+                Some("magit-tok".into()),
+                Some(fp.clone()),
+                false,
+                cx,
+            );
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if client.read_with(cx, |e, _| {
+                e.multiplexer_clients
+                    .connections
+                    .get("box")
+                    .is_some_and(|c| c.connected)
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.read_with(cx, |e, _| {
+            e.multiplexer_clients
+                .connections
+                .get("box")
+                .is_some_and(|c| c.connected)
+        }));
+
+        // Simulate an active remote terminal on `box` whose live OSC 7 CWD is
+        // inside a subdirectory of a real git repository (`repo_sub`).
+        client.update(cx, |e, cx| {
+            let mut doc = make_document("box:*terminal*".into(), None, "");
+            doc.remote = Some(Box::new(multiplexer_client::RemoteDocHandle {
+                host_alias: "box".into(),
+                remote_buf_id: 99,
+                remote_name: "*terminal*".into(),
+                kind: BufferKind::Terminal,
+                rev: 0,
+                inflight: None,
+                pending: vec![],
+                remote_peers: vec![],
+                disconnected: false,
+                suppress_send: false,
+            }));
+            let tid = multiplexer_client::REMOTE_TERM_ID_BIT | doc.id;
+            e.multiplexer_clients.remote_terminals.insert(
+                tid,
+                multiplexer_client::RemoteTerminalState::new(
+                    tid,
+                    "box:*terminal*".into(),
+                    "box".into(),
+                    99,
+                    WireTermSnapshot {
+                        cols: 80,
+                        rows: 24,
+                        cursor_visible: true,
+                        cwd: Some(repo_sub.clone()),
+                        ..Default::default()
+                    },
+                ),
+            );
+            e.switch_to_doc(doc);
+            e.multiplexer_open_remote_magit("box", None, cx);
+        });
+
+        // Wait until client receives `box:*magit*` AND its rendered TextSnapshot.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            let got = client.read_with(cx, |e, _| {
+                e.active.name == "box:*magit*" && e.active.buffer.full_text().contains("Head: main")
+            });
+            if got {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        client.read_with(cx, |e, _| {
+            assert_eq!(e.active.name, "box:*magit*");
+            let text = e.active.buffer.full_text();
+            assert!(
+                text.contains("Head: main"),
+                "unexpected magit text: {text:?} (status={:?})",
+                e.status
+            );
+            assert!(
+                text.contains(&repo_root),
+                "expected repo root {repo_root} in {text}"
+            );
+            assert_eq!(
+                e.active.line_faces.get(&0).map(|s| s.as_str()),
+                Some("magit-section-heading")
+            );
+        });
+
+        // Host's active buffer stayed on `host.rs` (never stolen by remote Magit!).
+        host.read_with(cx, |e, _| {
+            assert_eq!(e.active.name, "host.rs");
+            let opened = e
+                .script
+                .eval("*test-magit-opened-dir*")
+                .unwrap()
+                .value
+                .unwrap();
+            assert_eq!(
+                std::fs::canonicalize(opened.trim_matches('"')).unwrap(),
+                std::path::PathBuf::from(&repo_root)
+            );
+        });
+
+        // Non-git directory returns "Not inside a git repository" and keeps
+        // client on `box:*terminal*`.
+        client.update(cx, |e, cx| {
+            e.switch_to_buffer("box:*terminal*", cx);
+            for rt in e.multiplexer_clients.remote_terminals.values_mut() {
+                rt.snapshot.cwd = Some(non_repo_s.clone());
+            }
+            e.multiplexer_open_remote_magit("box", None, cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if client.read_with(cx, |e, _| e.status.contains("Not inside a git repository")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        client.update(cx, |e, cx| {
+            assert_eq!(e.active.name, "box:*terminal*");
+            assert!(
+                e.status.contains("Not inside a git repository"),
+                "expected error status, got {:?}",
+                e.status
+            );
+            e.multiplexer_disconnect("box", cx);
+        });
+        host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
+        let _ = std::fs::remove_dir_all(&non_repo);
     }
 }

@@ -195,6 +195,11 @@
 ;; cycling. buffer-switch-hook fires on every activation — keep the indicator
 ;; pointed at whatever buffer is now current.
 (add-hook "buffer-switch-hook" "projectile-update-modeline")
+;; Keep the project and git-branch mode-line indicators updated live when
+;; `cd`-ing in an embedded terminal (OSC 7 fires `terminal-cwd-hook`).
+(define (projectile-on-terminal-cwd _dir)
+  (projectile-update-modeline))
+(add-hook "terminal-cwd-hook" "projectile-on-terminal-cwd")
 
 ;; Restore the persisted recent-project list at startup.
 (projectile-recent-load)

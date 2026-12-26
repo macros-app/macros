@@ -2062,6 +2062,13 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }
                 vec![]
             }
+            ClientMsg::OpenMagit { .. } => vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message:
+                    "remote magit requires a GUI Macros host (not supported by headless --serve daemon)"
+                        .into(),
+                client_op_id: None,
+            }],
             _ => vec![ServerMsg::Error {
                 code: ErrorCode::InvalidRequest,
                 message: "operation not supported by headless multiplexer daemon".into(),
@@ -2805,6 +2812,23 @@ mod tests {
                     )
                     .is_empty()
             );
+
+            // OpenMagit on the headless daemon returns a clear InvalidRequest error.
+            assert!(matches!(
+                backend
+                    .handle_client_msg(
+                        1,
+                        &owner,
+                        ClientMsg::OpenMagit {
+                            directory: Some(tmp.to_string_lossy().into_owned()),
+                        },
+                    )
+                    .as_slice(),
+                [ServerMsg::Error {
+                    code: ErrorCode::InvalidRequest,
+                    ..
+                }]
+            ));
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

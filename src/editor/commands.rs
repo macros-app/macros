@@ -2208,6 +2208,10 @@ impl Editor {
                 let dir = (!directory.trim().is_empty()).then_some(directory);
                 self.multiplexer_spawn_remote_terminal(&alias, dir, cx);
             }
+            MultiplexerOpenMagit { alias, directory } => {
+                let dir = (!directory.trim().is_empty()).then_some(directory);
+                self.multiplexer_open_remote_magit(&alias, dir, cx);
+            }
             MultiplexerFocusHost(alias) => {
                 let target = alias.trim();
                 self.multiplexer_set_focused_host(

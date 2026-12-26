@@ -895,29 +895,43 @@
 (define *magit-scope-hook* #f)
 (define (set-magit-scope-hook! f) (set! *magit-scope-hook* f))
 
-;; The git work-tree magit should operate on, or #f when none applies. Prefers
-;; the title-bar project (via *magit-scope-hook*); with no active perspective it
-;; falls back to the CURRENT buffer's work-tree. A buffer that visits no file
-;; (e.g. *scratch*, *Messages*) resolves to #f under the fallback — its
-;; `buffer-directory` falls back to the process cwd, so without the file guard
-;; launching magit from *scratch* would silently open whatever repo the app
-;; happened to be started in.
+;; The git work-tree magit should operate on, or #f when none applies.
+;;
+;; When the active buffer is an embedded terminal (`major-mode` = "term"),
+;; detects the git repo enclosing the terminal's live working directory
+;; (tracked via OSC 7 and published to `buffer-directory`) so `C-x g` /
+;; `M-x magit` opens Magit for whatever repo the terminal is currently in
+;; (and refuses when the terminal is outside any git repo).
+;;
+;; Otherwise prefers the title-bar project (via *magit-scope-hook*); with no
+;; active perspective it falls back to the CURRENT file buffer's work-tree. A
+;; fileless buffer (e.g. *scratch*, *Messages*) resolves to #f under the
+;; fallback so launching magit from *scratch* never silently opens whatever
+;; repo the app happened to be started in.
 (define (magit-current-repo)
-  (or (and *magit-scope-hook* (*magit-scope-hook*))
-      (and (not (equal? (buffer-file-name) ""))
-           (let ((top (gix-toplevel (buffer-directory))))
-             (and (not (equal? top "")) top)))))
+  (if (equal? (major-mode) "term")
+      (let ((top (gix-toplevel (buffer-directory))))
+        (and (not (equal? top "")) top))
+      (or (and *magit-scope-hook* (*magit-scope-hook*))
+          (and (not (equal? (buffer-file-name) ""))
+               (let ((top (gix-toplevel (buffer-directory))))
+                 (and (not (equal? top "")) top))))))
 
-;; Launch: scope to the title-bar project (or the current buffer's repo when no
-;; perspective is active), then render. With neither available, a refresh from
+;; Launch: when the active buffer is a remote multiplexed buffer (terminal or
+;; file), open Magit on that remote host for its live directory. Otherwise
+;; scope to the active terminal's git repo, the title-bar project, or the
+;; current file buffer's repo, then render. With none available, a refresh from
 ;; inside a *magit…* buffer keeps the repo we're already viewing; any other
 ;; buffer isn't part of a repo, so refuse (like projectile).
 (define-command (magit-status)
-  (let ((repo (magit-current-repo)))
-    (cond
-      (repo (set! *magit-dir* repo) (magit-render))
-      ((starts-with? (current-buffer) "*magit") (magit-render))
-      (else (message "Not inside a git repository")))))
+  (let ((remote-host (multiplexer-remote-buffer-host (current-buffer))))
+    (if (not (equal? remote-host ""))
+        (multiplexer-open-magit remote-host "")
+        (let ((repo (magit-current-repo)))
+          (cond
+            (repo (set! *magit-dir* repo) (magit-render))
+            ((starts-with? (current-buffer) "*magit") (magit-render))
+            (else (message "Not inside a git repository")))))))
 
 ;; Open magit on an explicitly chosen directory (the override path — used by the
 ;; Helm picker below, or callable directly for any repo).

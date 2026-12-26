@@ -1342,6 +1342,13 @@ pub enum EditorCommand {
         alias: String,
         directory: String,
     },
+    /// Open Magit status on a connected remote host (`ClientMsg::OpenMagit`)
+    /// for `directory` (or the active remote terminal/file directory) and
+    /// switch to `host:*magit*` once advertised.
+    MultiplexerOpenMagit {
+        alias: String,
+        directory: String,
+    },
     /// Enter or exit remote-focused mode (`""` exits back to hybrid mode).
     MultiplexerFocusHost(String),
     /// Reply to a remote Special-buffer prompt (`PromptRequest`).
@@ -1370,6 +1377,7 @@ impl EditorCommand {
                 | MultiplexerOpenRemoteBuffer { .. }
                 | MultiplexerOpenRemoteFile { .. }
                 | MultiplexerSpawnTerminal { .. }
+                | MultiplexerOpenMagit { .. }
                 | NextBuffer
                 | PreviousBuffer
                 | SelectWindow(_)

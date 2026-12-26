@@ -50,7 +50,7 @@ Two more ways out of the shell:
 
 Macros ships **zero-config shell integration** for **`zsh`**, **`bash`**, and **`fish`**, enabled by default (`terminal-shell-integration`). It injects temporary shim hooks when spawning your shell — without editing your dotfiles — to emit `OSC 7` (current working directory) and `OSC 133` (semantic prompt boundaries and command exit status):
 
-- **Live working directory (`OSC 7`).** As you `cd` in the terminal, Macros tracks the directory automatically. `(buffer-directory)`, <kbd>C-x C-f</kbd>, `grep`, and shell commands all follow the terminal's current directory, and **`terminal-cwd-hook`** fires with the new path whenever it changes.
+- **Live working directory (`OSC 7`).** As you `cd` in the terminal, Macros tracks the directory automatically. `(buffer-directory)`, <kbd>C-x C-f</kbd>, <kbd>C-x g</kbd> (Magit), `grep`, shell commands, and the mode-line project/git-branch indicator all follow the terminal's current directory, and **`terminal-cwd-hook`** fires with the new path whenever it changes. For [multiplexed](/docs/multiplexer) remote terminals, <kbd>C-x g</kbd> opens Magit on the remote host (`host:*magit*`) for the remote terminal's current git repository without disturbing the host's active window.
 - **Semantic prompt navigation (`OSC 133`).** Jump between commands or copy the last command's output with the shortcuts below. (An optional left-gutter status bar per prompt can be enabled via `(set-option "terminal-prompt-gutter" #t)` — off by default.)
 
 | Key | Command | Action |

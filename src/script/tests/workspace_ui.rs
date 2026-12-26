@@ -202,6 +202,110 @@ fn perspective_switch_repoints_project_directory_and_magit() {
     );
 }
 
+#[test]
+fn terminal_magit_repo_detection_for_local_terminal_and_files() {
+    let (engine, _rx) = ScriptEngine::new();
+    for src in crate::runtime::startup_scripts() {
+        engine.eval(src).expect("a startup script failed to load");
+    }
+    let v = |q: &str| engine.eval(q).unwrap().value.unwrap();
+
+    // Real git repo root (`CARGO_MANIFEST_DIR`) and a subdirectory inside it.
+    let repo_root = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let repo_sub = format!("{repo_root}/src");
+    let non_repo =
+        std::env::temp_dir().join(format!("macros-non-repo-magit-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&non_repo);
+    let non_repo_s = non_repo.to_string_lossy().into_owned();
+
+    // 1. Local terminal in a git subdirectory resolves to the repo root (even
+    //    with no visited file and no active perspective).
+    engine.set_snapshot(EditorSnapshot {
+        name: "*terminal*".into(),
+        major_mode: "term".into(),
+        directory: repo_sub.clone(),
+        ..Default::default()
+    });
+    let resolved = v("(magit-current-repo)");
+    let resolved_path = std::fs::canonicalize(resolved.trim_matches('"')).unwrap();
+    assert_eq!(
+        resolved_path,
+        std::path::PathBuf::from(&repo_root),
+        "local terminal inside a git subdirectory should resolve its repo root"
+    );
+
+    // 2. Local terminal outside any git repo resolves to #f even when an
+    //    earlier perspective pointed to another repo.
+    engine
+        .eval(&format!(
+            r#"(perspective-update "{repo_root}" "{repo_root}/Cargo.toml")"#
+        ))
+        .unwrap();
+    engine
+        .eval(&format!(r#"(perspective-open "{repo_root}")"#))
+        .unwrap();
+    engine.set_snapshot(EditorSnapshot {
+        name: "*terminal*".into(),
+        major_mode: "term".into(),
+        directory: non_repo_s.clone(),
+        ..Default::default()
+    });
+    assert_eq!(
+        v("(magit-current-repo)"),
+        "#false",
+        "terminal outside any git repo should not open an unrelated perspective's repo"
+    );
+
+    // 3. Regular text file inside a git repo continues to resolve as before.
+    engine.set_snapshot(EditorSnapshot {
+        name: "main.rs".into(),
+        major_mode: "rust".into(),
+        directory: repo_sub,
+        path: format!("{repo_root}/src/main.rs"),
+        ..Default::default()
+    });
+    let resolved_file = v("(magit-current-repo)");
+    assert_eq!(
+        std::fs::canonicalize(resolved_file.trim_matches('"')).unwrap(),
+        std::path::PathBuf::from(&repo_root)
+    );
+
+    // 4. Remote multiplexed terminal dispatches MultiplexerOpenMagit to that host.
+    let mut mux_snap = crate::script::MultiplexerUiSnapshot::default();
+    mux_snap
+        .remote_buffers
+        .push(crate::script::MultiplexerRemoteBufferSnap {
+            alias: "box".into(),
+            full_name: "box:*terminal*".into(),
+            remote_name: "*terminal*".into(),
+            kind: "term".into(),
+            modified: false,
+            read_only: false,
+            buf_id: 7,
+        });
+    engine.set_multiplexer_ui_snapshot(mux_snap);
+    engine.set_snapshot(EditorSnapshot {
+        name: "box:*terminal*".into(),
+        major_mode: "term".into(),
+        directory: non_repo_s,
+        ..Default::default()
+    });
+    let res = engine.eval("(magit-status)").unwrap();
+    assert!(
+        res.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::MultiplexerOpenMagit { alias, .. } if alias == "box"
+        )),
+        "expected MultiplexerOpenMagit for remote terminal, got {:?}",
+        res.commands
+    );
+
+    let _ = std::fs::remove_dir_all(&non_repo);
+}
+
 /// PRODUCTION-FAITHFUL repro of "first compile after a title-bar switch runs
 /// in the old project": every step goes through the editor's real dispatch
 /// (`call_action` = Task::Call, exactly what dropdown clicks, hooks, and

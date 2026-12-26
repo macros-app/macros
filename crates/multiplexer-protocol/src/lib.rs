@@ -221,17 +221,86 @@ pub struct WireLineImage {
     pub width: usize,
 }
 
+/// Serde helper for `HashMap<usize, V>` inside internally-tagged enums
+/// (`#[serde(tag = "type")]`), where `serde` buffers JSON object keys as
+/// strings before delegating to the variant's deserializer.
+mod usize_map {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Serialize, Serializer};
+    use std::collections::HashMap;
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum UsizeKey {
+        Int(usize),
+        Str(String),
+    }
+
+    impl UsizeKey {
+        fn into_usize<E: serde::de::Error>(self) -> Result<usize, E> {
+            match self {
+                Self::Int(n) => Ok(n),
+                Self::Str(s) => s.parse::<usize>().map_err(E::custom),
+            }
+        }
+    }
+
+    pub fn serialize<V, S>(map: &HashMap<usize, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        V: Serialize,
+        S: Serializer,
+    {
+        let mut ser = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            ser.serialize_entry(&k.to_string(), v)?;
+        }
+        ser.end()
+    }
+
+    pub fn deserialize<'de, V, D>(deserializer: D) -> Result<HashMap<usize, V>, D::Error>
+    where
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        struct UsizeMapVisitor<V>(PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for UsizeMapVisitor<V> {
+            type Value = HashMap<usize, V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map with usize (or stringified usize) keys")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut out = HashMap::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((k, v)) = access.next_entry::<UsizeKey, V>()? {
+                    out.insert(k.into_usize()?, v);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(UsizeMapVisitor(PhantomData))
+    }
+}
+
 /// Full overlay, special-buffer decoration, and diagnostic state for a buffer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DecorationState {
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub line_faces: HashMap<usize, String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub line_icons: HashMap<usize, Vec<(usize, String, Option<String>)>>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub gutter_dots: HashMap<usize, String>,
     /// Line index -> diff mark (`"added"` | `"modified"` | `"removed"`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub diff_marks: HashMap<usize, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line_images: Vec<WireLineImage>,
@@ -242,13 +311,13 @@ pub struct DecorationState {
     pub hidden_ranges: Vec<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folds: Vec<(usize, usize)>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub suffixes: HashMap<usize, (String, String)>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub indents: HashMap<usize, usize>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub scales: HashMap<usize, f32>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub fold_markers: HashMap<usize, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<WireDiagnostic>,
@@ -463,7 +532,7 @@ pub struct GridSheetMeta {
     pub cols: usize,
     pub frozen_rows: usize,
     pub frozen_cols: usize,
-    #[serde(default)]
+    #[serde(default, with = "usize_map", skip_serializing_if = "HashMap::is_empty")]
     pub col_widths: HashMap<usize, f64>,
 }
 
@@ -1018,6 +1087,12 @@ pub enum ClientMsg {
     OpenFile {
         path: String,
     },
+    /// Open (or refresh) Magit status on the host for the git repository
+    /// enclosing `directory` (without disturbing the host user's focus).
+    OpenMagit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+    },
     KillBuffer {
         buf_id: BufferId,
     },
@@ -1568,6 +1643,9 @@ mod tests {
                 name: None,
                 directory: Some("/work".into()),
             },
+            ClientMsg::OpenMagit {
+                directory: Some("/work/repo".into()),
+            },
         ];
         for m in client_msgs {
             let s = serde_json::to_string(&m).unwrap();
@@ -1616,6 +1694,46 @@ mod tests {
                     line: Some(42),
                     col: Some(3),
                 }),
+            },
+            ServerMsg::TextSnapshot {
+                buf_id: 10,
+                rev: 1,
+                text: "Head: main\n".into(),
+                meta: Box::new(TextMeta {
+                    name: "*magit*".into(),
+                    special_mode: Some("magit-status".into()),
+                    read_only: true,
+                    ..Default::default()
+                }),
+                decorations: Box::new(DecorationState {
+                    line_faces: HashMap::from([(0, "magit-section-heading".into())]),
+                    line_icons: HashMap::from([(1, vec![(0, "git-branch".into(), None)])]),
+                    gutter_dots: HashMap::from([(2, "error".into())]),
+                    diff_marks: HashMap::from([(3, "added".into())]),
+                    suffixes: HashMap::from([(4, ("tag".into(), "comment".into()))]),
+                    indents: HashMap::from([(5, 2)]),
+                    scales: HashMap::from([(6, 1.25)]),
+                    fold_markers: HashMap::from([(7, true)]),
+                    ..Default::default()
+                }),
+            },
+            ServerMsg::GridSnapshot {
+                buf_id: 11,
+                rev: 2,
+                meta: GridMeta {
+                    active_sheet: 0,
+                    sheets: vec![GridSheetMeta {
+                        name: "Sheet1".into(),
+                        rows: 10,
+                        cols: 4,
+                        frozen_rows: 1,
+                        frozen_cols: 0,
+                        col_widths: HashMap::from([(0, 120.0), (2, 85.5)]),
+                    }],
+                    modified: false,
+                    read_only: false,
+                },
+                window: GridViewportData::default(),
             },
         ];
         for m in server_msgs {

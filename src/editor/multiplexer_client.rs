@@ -483,6 +483,9 @@ pub(crate) struct MultiplexerClientManager {
     /// Count of requested `SpawnTerminal` calls per host so `BufferAdded`
     /// automatically opens and focuses the newly spawned remote terminal.
     pending_spawn_terminals: HashMap<String, usize>,
+    /// Hosts with an in-flight `OpenMagit` request so `BufferAdded` for
+    /// `*magit*` automatically opens/refreshes `host:*magit*`.
+    pending_open_magit: HashSet<String>,
     /// Pending `(line, col)` jump targets for remote files opened via Cmd+Click
     /// in a remote terminal, keyed by `(host_alias, remote_path)`.
     pending_remote_gotos: HashMap<(String, String), (usize, Option<usize>)>,
@@ -1518,6 +1521,98 @@ impl Editor {
         );
     }
 
+    /// Ask connected remote host `alias` to open Magit for the git repository
+    /// enclosing `directory` (or the active remote terminal's live OSC 7 CWD /
+    /// active remote file's parent directory / host CWD) and switch to
+    /// `alias:*magit*` once advertised.
+    pub(crate) fn multiplexer_open_remote_magit(
+        &mut self,
+        alias: &str,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_alias = if alias.trim().is_empty() {
+            if let Some(r) = self.active.remote.as_deref() {
+                r.host_alias.clone()
+            } else if let Some(f) = self.multiplexer_clients.focused_host.clone() {
+                f
+            } else if let Some(first) = self
+                .multiplexer_clients
+                .connections
+                .values()
+                .find(|c| c.connected)
+            {
+                first.alias.clone()
+            } else {
+                self.echo("multiplexer: no connected remote host", cx);
+                return;
+            }
+        } else {
+            alias.trim().to_string()
+        };
+        let Some(conn) = self.multiplexer_clients.connections.get(&target_alias) else {
+            self.echo(
+                format!("multiplexer: host '{target_alias}' is not connected"),
+                cx,
+            );
+            return;
+        };
+        if !conn.connected {
+            self.echo(
+                format!("multiplexer: host '{target_alias}' is not connected"),
+                cx,
+            );
+            return;
+        }
+        if let Some(s) = conn.session.as_ref() {
+            if !s.permissions.can_open_files {
+                self.echo(format!("multiplexer: '{target_alias}' is read-only"), cx);
+                return;
+            }
+            if !s.capabilities.is_empty() && !s.capabilities.iter().any(|c| c == "magit") {
+                self.echo(
+                    format!("multiplexer: host '{target_alias}' does not support remote magit"),
+                    cx,
+                );
+                return;
+            }
+        }
+        let dir = directory
+            .filter(|d| !d.trim().is_empty())
+            .or_else(|| {
+                self.multiplexer_clients
+                    .remote_term_for_buffer(&self.active.name)
+                    .filter(|rt| rt.host_alias == target_alias)
+                    .and_then(|rt| rt.snapshot.cwd.clone())
+            })
+            .or_else(|| {
+                let r = self.active.remote.as_deref()?;
+                if r.host_alias != target_alias {
+                    return None;
+                }
+                let path = conn
+                    .remote_buffers
+                    .iter()
+                    .find(|b| b.buf_id == r.remote_buf_id)
+                    .and_then(|b| b.path.as_deref())?;
+                std::path::Path::new(path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                conn.session
+                    .as_ref()
+                    .map(|s| s.cwd.clone())
+                    .filter(|s| !s.is_empty())
+            });
+        self.multiplexer_clients
+            .pending_open_magit
+            .insert(target_alias.clone());
+        conn.handle.send(ClientMsg::OpenMagit { directory: dir });
+        self.echo(format!("multiplexer: opening magit on {target_alias}…"), cx);
+    }
+
     /// Upload in-memory bytes (such as a pasted clipboard image) to a remote
     /// multiplexer host on a background thread and paste the staged host path
     /// into remote terminal `term_id`.
@@ -2057,6 +2152,28 @@ impl Editor {
                     *cnt -= 1;
                     open_name = Some(summary.name.clone());
                 }
+                let mut force_resubscribe_buf_id: Option<BufferId> = None;
+                if open_name.is_none()
+                    && summary.name == "*magit*"
+                    && self.multiplexer_clients.pending_open_magit.remove(alias)
+                {
+                    let full_name = remote_buffer_name(alias, &summary.name);
+                    let already_open = self.active.name == full_name
+                        || self.inactive.iter().any(|d| d.name == full_name);
+                    if already_open {
+                        for doc in self.docs_mut() {
+                            if doc.name == full_name
+                                && let Some(r) = doc.remote.as_deref_mut()
+                            {
+                                r.remote_buf_id = summary.buf_id;
+                                r.rev = summary.rev;
+                                r.disconnected = false;
+                            }
+                        }
+                        force_resubscribe_buf_id = Some(summary.buf_id);
+                    }
+                    open_name = Some(summary.name.clone());
+                }
                 if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.remote_buffers.retain(|b| b.buf_id != summary.buf_id);
                     conn.remote_buffers.push(summary);
@@ -2065,6 +2182,15 @@ impl Editor {
                 self.refresh_multiplexer_dashboard(cx);
                 if let Some(name) = open_name {
                     self.multiplexer_open_remote_buffer(alias, &name, cx);
+                }
+                if let Some(buf_id) = force_resubscribe_buf_id
+                    && let Some(conn) = self.multiplexer_clients.connections.get(alias)
+                {
+                    conn.handle.send(ClientMsg::Subscribe {
+                        buf_id,
+                        last_seen_rev: None,
+                        viewport: None,
+                    });
                 }
             }
             ServerMsg::BufferRemoved { buf_id } => {
@@ -2806,6 +2932,7 @@ impl Editor {
                 message,
                 client_op_id,
             } => {
+                self.multiplexer_clients.pending_open_magit.remove(alias);
                 if let Some(op_id) = client_op_id {
                     // Roll back rejected optimistic edit by clearing inflight/pending
                     // and requesting a clean snapshot from the host!

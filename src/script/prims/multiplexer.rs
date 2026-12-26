@@ -454,6 +454,20 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         }
     );
 
+    // (multiplexer-open-magit alias directory): ask remote host `alias` to open
+    // Magit status for the git repository enclosing `directory` (empty directory
+    // uses the active remote terminal's live OSC 7 cwd or remote file's parent dir)
+    // and switch to `alias:*magit*` once advertised.
+    register_cmd!(
+        reg,
+        queue,
+        "multiplexer-open-magit",
+        (alias: String, directory: String) => EditorCommand::MultiplexerOpenMagit {
+            alias,
+            directory,
+        }
+    );
+
     // (multiplexer-open-remote-buffer alias remote-name): open or switch to remote buffer
     // `alias:remote-name` on connected host `alias`.
     register_cmd!(
