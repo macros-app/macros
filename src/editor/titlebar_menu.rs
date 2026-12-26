@@ -33,10 +33,10 @@ pub(crate) const BUFFER_SWITCHER_HEADER_HEIGHT: f32 = 28.0;
 pub(crate) const BUFFER_SWITCHER_ROW_HEIGHT: f32 = 26.0;
 /// Trailing spacing (px) after each host section in the buffer switcher.
 pub(crate) const BUFFER_SWITCHER_GROUP_GAP: f32 = 4.0;
-/// Fixed height (px) of each pinned footer button row ("New Buffer", "Add Remote Host…").
+/// Fixed height (px) of the pinned footer button row ("Add Remote Host…").
 pub(crate) const BUFFER_SWITCHER_FOOTER_ROW_HEIGHT: f32 = 28.0;
-/// Total pinned footer chrome (1px hairline + 8px vertical padding + 2 rows).
-const BUFFER_SWITCHER_FOOTER_HEIGHT: f32 = 9.0 + 2.0 * BUFFER_SWITCHER_FOOTER_ROW_HEIGHT;
+/// Total pinned footer chrome (1px hairline + 8px vertical padding + 1 row).
+const BUFFER_SWITCHER_FOOTER_HEIGHT: f32 = 9.0 + BUFFER_SWITCHER_FOOTER_ROW_HEIGHT;
 /// Vertical chrome overhead (px) for the buffer switcher panel (borders + bottom margin).
 const BUFFER_SWITCHER_CHROME_PADDING: f32 = 20.0;
 

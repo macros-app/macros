@@ -179,8 +179,8 @@ impl Workspace {
 
     /// The unfolded buffer switcher popover: filter input at top, scrollable
     /// host groups ("This Mac" / "This Computer" + remote multiplexer servers
-    /// and their buffers), and pinned "New Buffer" / "Add Remote Host…" footer
-    /// actions at the bottom.
+    /// and their buffers), and a pinned "Add Remote Host…" footer button at
+    /// the bottom.
     pub(super) fn render_buffer_switcher_menu(
         &self,
         view: &BufferSwitcherView,
@@ -560,7 +560,7 @@ impl Workspace {
             }
         }
 
-        // Pinned footer: New Buffer + Add Remote Host…
+        // Pinned footer: Add Remote Host…
         let footer = div()
             .flex_none()
             .border_t_1()
@@ -568,40 +568,6 @@ impl Workspace {
             .py_1()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id("buffer-switcher-new-buffer")
-                    .h(px(BUFFER_SWITCHER_FOOTER_ROW_HEIGHT))
-                    .mx_1p5()
-                    .px_2()
-                    .rounded(px(6.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            this.editor
-                                .update(cx, |editor, cx| editor.buffer_switcher_new_buffer(cx));
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        gpui::svg()
-                            .path("icons/plus.svg")
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(colors.dim),
-                    )
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(SharedString::from("New Buffer")),
-                    ),
-            )
             .child(
                 div()
                     .id("buffer-switcher-add-remote-host")
