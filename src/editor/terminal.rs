@@ -436,6 +436,47 @@ impl Editor {
         true
     }
 
+    /// Paste `text` into terminal `id` (local or remote), wrapping in bracketed
+    /// paste markers when Mode 2004 is enabled on the PTY. Returns whether `id`
+    /// matched a known terminal.
+    pub(in crate::editor) fn terminal_paste_text(
+        &mut self,
+        id: u64,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .terminal_search
+            .as_ref()
+            .is_some_and(|s| s.term_id == id)
+        {
+            self.terminal_search = None;
+        }
+        if self
+            .terminal_hover
+            .as_ref()
+            .is_some_and(|h| h.term_id == id)
+        {
+            self.terminal_hover = None;
+        }
+        if text.is_empty() {
+            return self.terminals.contains_key(&id)
+                || self.multiplexer_clients.remote_terminals.contains_key(&id);
+        }
+        if let Some(t) = self.terminals.get(&id) {
+            t.selection_clear();
+            t.scroll_to_bottom();
+            t.paste(text);
+            cx.notify();
+            true
+        } else if self.multiplexer_client_send_term_paste(id, text.to_string()) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Paste the system clipboard into the active terminal. Returns whether a
     /// terminal was active.
     pub(super) fn terminal_paste(&mut self, cx: &mut Context<Self>) -> bool {
@@ -445,16 +486,55 @@ impl Editor {
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
             && !text.is_empty()
         {
-            if let Some(t) = self.terminals.get(&tid) {
-                t.selection_clear();
-                t.scroll_to_bottom();
-                t.paste(&text);
-                cx.notify();
-            } else if self.multiplexer_client_send_term_input(tid, text.into_bytes()) {
-                cx.notify();
-            }
+            self.terminal_paste_text(tid, &text, cx);
         }
         true
+    }
+
+    /// Handle OS files dragged onto a running terminal pane `tid`.
+    ///
+    /// - Local terminal: shell-escape and paste the local path(s) into the PTY
+    ///   (matching macOS Terminal.app / Ghostty / iTerm2).
+    /// - Remote multiplexed terminal: upload regular files to the host via
+    ///   `POST /v1/uploads` and paste the staged host-side path(s) into the
+    ///   remote PTY so server-side CLIs (like `agy`) can read them directly.
+    pub(in crate::editor) fn terminal_drop_files(
+        &mut self,
+        tid: u64,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        if self.terminals.get(&tid).is_some_and(|t| !t.exited) {
+            let formatted = format_terminal_drop_paths(
+                &paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+            );
+            self.terminal_paste_text(tid, &formatted, cx);
+            return true;
+        }
+        if self
+            .multiplexer_clients
+            .remote_terminals
+            .get(&tid)
+            .is_some_and(|rt| !rt.exited)
+        {
+            let (dirs, files): (Vec<_>, Vec<_>) = paths.iter().cloned().partition(|p| p.is_dir());
+            if files.is_empty() {
+                self.echo(
+                    "multiplexer: cannot drop folders into a remote terminal (drop files instead)",
+                    cx,
+                );
+                return true;
+            }
+            self.multiplexer_client_upload_and_paste_files(tid, files, dirs.len(), cx);
+            return true;
+        }
+        false
     }
 
     /// Re-fit terminal `id` to a measured cell grid (called by the element each
@@ -872,5 +952,111 @@ impl Editor {
     /// so non-terminal frames can still release their GPU atlas entries.
     pub fn drain_orphan_retired_terminal_images(&mut self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.retired_term_images)
+    }
+}
+
+/// Escape a filesystem path for insertion into a terminal command line or TUI.
+///
+/// Ordinary paths without whitespace or shell metacharacters pass through
+/// untouched; on Unix, special characters are backslash-escaped (matching
+/// Terminal.app, iTerm2, and Ghostty), falling back to single-quoting if the
+/// path contains CR/LF.
+pub(in crate::editor) fn shell_escape_terminal_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        if path.is_empty() {
+            return "\"\"".to_string();
+        }
+        if path.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"')
+        }) {
+            format!("\"{}\"", path.replace('"', "\\\""))
+        } else {
+            path.to_string()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if path.is_empty() {
+            return "''".to_string();
+        }
+        if path.contains(['\n', '\r']) {
+            return format!("'{}'", path.replace('\'', "'\\''"));
+        }
+        let mut out = String::with_capacity(path.len());
+        for ch in path.chars() {
+            if matches!(
+                ch,
+                ' ' | '\t'
+                    | '\\'
+                    | '\''
+                    | '"'
+                    | '`'
+                    | '$'
+                    | '&'
+                    | ';'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '!'
+                    | '~'
+                    | '='
+            ) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+}
+
+/// Format one or more dropped filesystem paths for pasting into a terminal.
+pub(in crate::editor) fn format_terminal_drop_paths(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| shell_escape_terminal_path(p))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod drop_path_tests {
+    use super::*;
+
+    #[test]
+    fn formats_ordinary_and_special_terminal_drop_paths() {
+        assert_eq!(
+            shell_escape_terminal_path("/Users/dev/Desktop/photo.png"),
+            "/Users/dev/Desktop/photo.png"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                shell_escape_terminal_path("/Users/dev/My Files/shot (1).png"),
+                r"/Users/dev/My\ Files/shot\ \(1\).png"
+            );
+            assert_eq!(
+                shell_escape_terminal_path("/tmp/it's $100.txt"),
+                r"/tmp/it\'s\ \$100.txt"
+            );
+            assert_eq!(shell_escape_terminal_path(""), "''");
+            assert_eq!(
+                shell_escape_terminal_path("/tmp/line1\nline2.txt"),
+                "'/tmp/line1\nline2.txt'"
+            );
+            assert_eq!(
+                format_terminal_drop_paths(&["/tmp/a.png".into(), "/tmp/my file.png".into(),]),
+                r"/tmp/a.png /tmp/my\ file.png"
+            );
+        }
     }
 }

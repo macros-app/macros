@@ -35,7 +35,7 @@ pub mod tokens;
 pub mod transport;
 
 pub use multiplexer_protocol::{
-    AccessLevel, BufferId, BufferKind, ClientId, HOST_CLIENT_ID, MAX_EDIT_BYTES,
+    AccessLevel, BufferId, BufferKind, ClientId, HOST_CLIENT_ID, MAX_EDIT_BYTES, MAX_UPLOAD_BYTES,
     PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, TerminalResizePolicy,
 };
 pub use tailnet::fs::{

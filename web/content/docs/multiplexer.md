@@ -13,7 +13,7 @@ All five Macros buffer kinds synchronize live:
 | --- | --- |
 | **Text** | Operational-transformed byte edits, local tree-sitter highlighting, diagnostics, remote peer cursors, selective per-client undo |
 | **Special** (`*magit*`, `*org*`, `*dired*`, `*Help*`) | Rendered text, overlays, faces, icons, gutter dots, inline images (via `/v1/blobs/{sha256}`), remote domain key actions, non-hijacking remote prompts, Magit-style transient popups, and remote Helm pickers |
-| **Terminal** | Throttled cell/run snapshots and dirty-row deltas (`TermOutput`), raw binary keystroke forwarding, configurable resize policy |
+| **Terminal** | Throttled cell/run snapshots and dirty-row deltas (`TermOutput`), raw binary keystroke forwarding, host-side Mode 2004 bracketed paste (`TermPaste`), drag-and-drop file upload staging (`POST /v1/uploads`), configurable resize policy |
 | **Grid** (`.csv`, `.xlsx`) | Viewport cell windows, live host-side formula recalculation (`=SUM(...)`, etc.), formatting, sorting, sheet mutations |
 | **Hex** | Byte-level edits (`Overwrite`, `Insert`, `Delete`) and ranged binary pagination via `/v1/buffers/{id}/bytes` |
 

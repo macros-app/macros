@@ -1282,6 +1282,27 @@ impl Editor {
                 Vec::new()
             }
 
+            ClientMsg::TermPaste { buf_id, text } => {
+                if !text.is_empty()
+                    && let Some(doc) = self.doc_by_id(buf_id)
+                    && self
+                        .multiplexer_host
+                        .as_ref()
+                        .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                {
+                    let name = doc.name.clone();
+                    if let Some(tid) = self
+                        .terminals
+                        .values()
+                        .find(|t| t.buffer_name == name && !t.exited)
+                        .map(|t| t.id)
+                    {
+                        self.terminal_paste_text(tid, &text, cx);
+                    }
+                }
+                Vec::new()
+            }
+
             ClientMsg::SpecialAction {
                 buf_id,
                 action,
@@ -3834,5 +3855,236 @@ mod tests {
             assert_eq!(e.helm_match_count(), 0);
             assert!(e.multiplexer_clients.active_remote_prompt.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn remote_terminal_drop_uploads_and_pastes_via_multiplexer(cx: &mut TestAppContext) {
+        use crate::multiplexer::protocol::UploadResponse;
+        use crate::multiplexer::random_hex;
+        use crate::multiplexer::server::{MultiplexerBackend, MultiplexerHub, stage_upload_in_dir};
+
+        struct TermUploadTestBackend {
+            uploads_dir: std::path::PathBuf,
+            pastes: Arc<Mutex<Vec<(BufferId, String)>>>,
+        }
+
+        impl MultiplexerBackend for TermUploadTestBackend {
+            fn session_id(&self) -> String {
+                "term-drop-sess".into()
+            }
+            fn host_name(&self) -> String {
+                "box".into()
+            }
+            fn cwd(&self) -> String {
+                "/work".into()
+            }
+            fn list_buffers(&self) -> Vec<BufferSummary> {
+                vec![BufferSummary {
+                    buf_id: 7,
+                    name: "*terminal*".into(),
+                    kind: BufferKind::Terminal,
+                    path: None,
+                    major_mode: "terminal".into(),
+                    modified: false,
+                    read_only: false,
+                    rev: 0,
+                    special_mode: None,
+                    size_hint: 0,
+                }]
+            }
+            fn subscribe(
+                &self,
+                _client_id: ClientId,
+                buf_id: BufferId,
+                _last_seen_rev: Option<u64>,
+                _viewport: Option<ViewportHint>,
+            ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
+                if buf_id != 7 {
+                    return Err((ErrorCode::BufferNotFound, "missing".into()));
+                }
+                Ok(vec![ServerMsg::TermSnapshot {
+                    buf_id: 7,
+                    rev: 0,
+                    snapshot: WireTermSnapshot {
+                        cols: 80,
+                        rows: 24,
+                        cursor_col: 0,
+                        cursor_row: 0,
+                        cursor_visible: true,
+                        title: "agy".into(),
+                        exited: false,
+                        lines: vec![],
+                    },
+                }])
+            }
+            fn read_buffer_bytes(
+                &self,
+                _buf_id: BufferId,
+                _offset: usize,
+                _len: usize,
+            ) -> Result<(Vec<u8>, usize), (ErrorCode, String)> {
+                Err((ErrorCode::BufferNotFound, "not binary".into()))
+            }
+            fn read_blob(&self, _sha256: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn stage_upload(
+                &self,
+                filename: &str,
+                bytes: &[u8],
+            ) -> Result<UploadResponse, (ErrorCode, String)> {
+                stage_upload_in_dir(&self.uploads_dir, filename, bytes)
+            }
+            fn handle_client_msg(
+                &self,
+                _client_id: ClientId,
+                _perms: &PeerPermissions,
+                msg: ClientMsg,
+            ) -> Vec<ServerMsg> {
+                if let ClientMsg::TermPaste { buf_id, text } = msg {
+                    self.pastes.lock().unwrap().push((buf_id, text));
+                }
+                vec![]
+            }
+            fn handle_term_input(
+                &self,
+                _client_id: ClientId,
+                _perms: &PeerPermissions,
+                _buf_id: BufferId,
+                _bytes: &[u8],
+            ) {
+            }
+            fn on_client_disconnected(&self, _client_id: ClientId) {}
+            fn log(&self, _line: String) {}
+        }
+
+        test_context(cx);
+        let tmp = std::env::temp_dir().join(format!(
+            "macros-e2e-term-drop-{}-{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let uploads_dir = tmp.join("server-uploads");
+        let local_dir = tmp.join("local-dir");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let local_file = tmp.join("my shot.png");
+        let file_bytes = b"\x89PNG\r\n\x1a\ndropped-from-client";
+        std::fs::write(&local_file, file_bytes).unwrap();
+
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+        let pastes = Arc::new(Mutex::new(Vec::new()));
+        let hub = Arc::new(MultiplexerHub::new());
+        let server = MultiplexerServer::start(
+            transport,
+            AuthPolicy::Token {
+                token: "drop-tok".into(),
+                level: AccessLevel::Owner,
+            },
+            Arc::new(TermUploadTestBackend {
+                uploads_dir: uploads_dir.clone(),
+                pastes: pastes.clone(),
+            }),
+            hub,
+        );
+
+        let editor = cx.new(Editor::new);
+        editor.update(cx, |e, cx| {
+            e.multiplexer_connect(
+                "box".into(),
+                format!("https://127.0.0.1:{}", addr.port()),
+                Some("drop-tok".into()),
+                Some(fp.clone()),
+                false,
+                cx,
+            );
+        });
+
+        // Wait until client connects and receives BufferList with `*terminal*`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            ready = editor.read_with(cx, |e, _| {
+                e.multiplexer_clients
+                    .connections
+                    .get("box")
+                    .is_some_and(|c| c.connected && !c.remote_buffers.is_empty())
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready, "client did not connect to test multiplexer server");
+
+        // Open the remote terminal buffer and wait for its TermSnapshot.
+        editor.update(cx, |e, cx| {
+            e.multiplexer_open_remote_buffer("box", "*terminal*", cx);
+        });
+        let mut remote_tid = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            remote_tid = editor.read_with(cx, |e, _| e.active_running_terminal_id());
+            if remote_tid.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let tid = remote_tid.expect("remote terminal should be active and running");
+
+        // 1. Dropping a folder into the remote terminal does NOT open local dired.
+        editor.update(cx, |e, cx| {
+            assert!(e.terminal_drop_files(tid, std::slice::from_ref(&local_dir), cx));
+            assert_eq!(e.active.name, "box:*terminal*");
+        });
+
+        // 2. Dropping a local file uploads it to the host and sends TermPaste with the host path.
+        editor.update(cx, |e, cx| {
+            assert!(e.terminal_drop_files(tid, std::slice::from_ref(&local_file), cx));
+            assert_eq!(e.active.name, "box:*terminal*");
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            received = pastes.lock().unwrap().clone();
+            if !received.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(received.len(), 1, "expected one TermPaste after upload");
+        assert_eq!(received[0].0, 7);
+
+        let pasted_text = &received[0].1;
+        #[cfg(not(windows))]
+        let unescaped = pasted_text.replace(r"\ ", " ");
+        #[cfg(windows)]
+        let unescaped = pasted_text.trim_matches('"').to_string();
+        let staged = std::path::PathBuf::from(&unescaped);
+        let canon_uploads = std::fs::canonicalize(&uploads_dir).unwrap();
+        assert!(
+            staged.starts_with(&canon_uploads),
+            "expected staged path under {}, got {pasted_text}",
+            canon_uploads.display()
+        );
+        assert_eq!(
+            staged.file_name().and_then(|n| n.to_str()),
+            Some("my shot.png")
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), file_bytes);
+
+        // Active buffer stayed on the remote terminal (did not open local file buffer).
+        editor.update(cx, |e, cx| {
+            assert_eq!(e.active.name, "box:*terminal*");
+            e.multiplexer_disconnect("box", cx);
+        });
+        server.stop("test done");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

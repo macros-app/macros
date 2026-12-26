@@ -31,7 +31,8 @@ use crate::multiplexer::protocol::{
     SessionInfo, SpecialInput, ViewportHint, WireGridCell, WireTermSnapshot,
 };
 use crate::multiplexer::{
-    BufferId, BufferKind, multiplexer_cache_dir, multiplexer_state_dir, write_bytes_atomic_private,
+    BufferId, BufferKind, MAX_UPLOAD_BYTES, multiplexer_cache_dir, multiplexer_state_dir,
+    write_bytes_atomic_private,
 };
 
 fn default_client_name() -> String {
@@ -196,6 +197,13 @@ pub(crate) enum MultiplexerClientUiEvent {
     },
     BlobFailed {
         sha256: String,
+    },
+    TermUploadComplete {
+        term_id: u64,
+        host_alias: String,
+        remote_paths: Vec<String>,
+        errors: Vec<String>,
+        skipped_dirs: usize,
     },
 }
 
@@ -801,6 +809,132 @@ impl Editor {
         false
     }
 
+    /// Forward pasted text to a remote terminal, using `ClientMsg::TermPaste`
+    /// when the host supports it so the host PTY wraps the text in bracketed
+    /// paste markers (Mode 2004) when active, and falling back to raw bytes on
+    /// older hosts.
+    pub(super) fn multiplexer_client_send_term_paste(&self, term_id: u64, text: String) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return false;
+        };
+        if let Some(conn) = self.multiplexer_clients.connections.get(&rt.host_alias) {
+            let supports_paste = conn
+                .session
+                .as_ref()
+                .is_some_and(|s| s.capabilities.iter().any(|c| c == "term_paste"));
+            if supports_paste {
+                conn.handle.send(ClientMsg::TermPaste {
+                    buf_id: rt.remote_buf_id,
+                    text,
+                });
+            } else {
+                conn.handle
+                    .send_term_input(rt.remote_buf_id, text.into_bytes());
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Upload locally dropped files to the remote multiplexer host on a
+    /// background thread, then paste the staged host-side path(s) into the
+    /// remote terminal `term_id`.
+    pub(super) fn multiplexer_client_upload_and_paste_files(
+        &mut self,
+        term_id: u64,
+        files: Vec<PathBuf>,
+        skipped_dirs: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return;
+        };
+        if rt.exited {
+            self.echo("multiplexer: remote terminal has exited", cx);
+            return;
+        }
+        let host_alias = rt.host_alias.clone();
+        let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) else {
+            self.echo(format!("multiplexer: not connected to '{host_alias}'"), cx);
+            return;
+        };
+        if !conn.connected {
+            self.echo(format!("multiplexer: not connected to '{host_alias}'"), cx);
+            return;
+        }
+        if let Some(session) = conn.session.as_ref() {
+            if !session.permissions.can_edit {
+                self.echo(format!("multiplexer: '{host_alias}' is read-only"), cx);
+                return;
+            }
+            if !session.capabilities.is_empty()
+                && !session.capabilities.iter().any(|c| c == "uploads")
+            {
+                self.echo(
+                    format!("multiplexer: host '{host_alias}' does not support file uploads"),
+                    cx,
+                );
+                return;
+            }
+        }
+        let handle = conn.handle.clone();
+        let tx = self.multiplexer_clients.ensure_drain(cx);
+        let status_msg = if files.len() == 1 {
+            let label = files[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| files[0].to_string_lossy().into_owned());
+            format!("Uploading {label} to {host_alias}...")
+        } else {
+            format!("Uploading {} files to {host_alias}...", files.len())
+        };
+        self.echo(status_msg, cx);
+
+        std::thread::spawn(move || {
+            let mut remote_paths = Vec::new();
+            let mut errors = Vec::new();
+            for path in files {
+                let filename = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "upload".into());
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.len() > MAX_UPLOAD_BYTES as u64 => {
+                        errors.push(format!(
+                            "'{filename}' exceeds {} MiB upload limit",
+                            MAX_UPLOAD_BYTES >> 20
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        errors.push(format!("cannot read '{filename}': {e}"));
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("cannot read '{filename}': {e}"));
+                        continue;
+                    }
+                };
+                match handle.upload_file(&filename, &bytes) {
+                    Ok(resp) => remote_paths.push(resp.path),
+                    Err(e) => errors.push(format!("'{filename}': {e}")),
+                }
+            }
+            let _ = tx.unbounded_send(MultiplexerClientUiEvent::TermUploadComplete {
+                term_id,
+                host_alias,
+                remote_paths,
+                errors,
+                skipped_dirs,
+            });
+        });
+    }
+
     /// Forward terminal viewport resize to a remote terminal (debounced by size).
     pub(super) fn multiplexer_client_send_term_resize(
         &mut self,
@@ -972,6 +1106,56 @@ impl Editor {
             }
             MultiplexerClientUiEvent::BlobFailed { sha256 } => {
                 self.multiplexer_clients.pending_blobs.remove(&sha256);
+            }
+            MultiplexerClientUiEvent::TermUploadComplete {
+                term_id,
+                host_alias,
+                remote_paths,
+                errors,
+                skipped_dirs,
+            } => {
+                if !remote_paths.is_empty() {
+                    let still_running = self
+                        .multiplexer_clients
+                        .remote_terminals
+                        .get(&term_id)
+                        .is_some_and(|rt| !rt.exited);
+                    if still_running {
+                        let formatted = format_terminal_drop_paths(&remote_paths);
+                        self.multiplexer_client_send_term_paste(term_id, formatted);
+                        let mut msg = if remote_paths.len() == 1 {
+                            let name = std::path::Path::new(&remote_paths[0])
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| remote_paths[0].clone());
+                            format!("Uploaded {name} to {host_alias}")
+                        } else {
+                            format!("Uploaded {} files to {host_alias}", remote_paths.len())
+                        };
+                        if skipped_dirs > 0 {
+                            msg.push_str(&format!(
+                                " (skipped {skipped_dirs} {})",
+                                if skipped_dirs == 1 {
+                                    "folder"
+                                } else {
+                                    "folders"
+                                }
+                            ));
+                        }
+                        if !errors.is_empty() {
+                            msg.push_str(&format!(" ({} failed: {})", errors.len(), errors[0]));
+                        }
+                        self.echo(msg, cx);
+                    } else {
+                        self.echo(
+                            format!("Uploaded to {host_alias}, but remote terminal exited"),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                } else if !errors.is_empty() {
+                    self.echo(format!("multiplexer upload failed: {}", errors[0]), cx);
+                }
             }
             MultiplexerClientUiEvent::Client { conn_id, event } => {
                 // Ignore stale events from a replaced/closed connection generation!

@@ -139,7 +139,7 @@ use panes::{Child, SplitAxis, WindowLayout, union_bounds};
 use process::ProcessHandle;
 use session::BoundedRing;
 pub use structural::StructuralOp;
-use terminal::keystroke_to_event;
+use terminal::{format_terminal_drop_paths, keystroke_to_event};
 use undo::{UndoGrouping, UndoRecord, UndoTree};
 
 // Keys that the OS treats specially are captured as GPUI actions (bound by

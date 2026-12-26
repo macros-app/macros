@@ -19,10 +19,10 @@ use super::http::{HttpResp, connect_tls, http1_request};
 pub use super::http::{default_alias_for_url, normalize_base_url, parse_endpoint};
 use super::protocol::{
     BIN_TAG_DEFLATE_JSON, BIN_TAG_TERM_INPUT, BufferSummary, ClientMsg, PairExchangeRequest,
-    PairExchangeResponse, ServerMsg, SessionInfo, decode_binary_frame, encode_binary_frame,
-    inflate_json_payload,
+    PairExchangeResponse, ServerMsg, SessionInfo, UploadResponse, decode_binary_frame,
+    encode_binary_frame, inflate_json_payload,
 };
-use super::{BufferId, MAX_EDIT_BYTES, MAX_HTTP_BODY};
+use super::{BufferId, MAX_EDIT_BYTES, MAX_HTTP_BODY, MAX_UPLOAD_BYTES};
 
 /// Connection parameters for a remote Macros multiplexer host.
 #[derive(Debug, Clone)]
@@ -143,6 +143,18 @@ impl MultiplexerClientHandle {
         )
     }
 
+    /// Upload a local file to the host via `POST /v1/uploads`, returning the
+    /// host-side staged path and integrity metadata.
+    pub fn upload_file(&self, filename: &str, bytes: &[u8]) -> Result<UploadResponse, String> {
+        upload_file(
+            &self.cfg.url,
+            self.cfg.token.as_deref(),
+            self.cfg.pinned_fingerprint.as_deref(),
+            filename,
+            bytes,
+        )
+    }
+
     /// Close the connection and stop reconnecting.
     pub fn close(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -159,6 +171,29 @@ fn http_request_tls(
     pinned_fingerprint: Option<&str>,
     content_type: Option<&str>,
     body: &[u8],
+) -> Result<HttpResp, String> {
+    http_request_tls_with_timeout(
+        url,
+        method,
+        path,
+        token,
+        pinned_fingerprint,
+        content_type,
+        body,
+        Duration::from_secs(10),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_request_tls_with_timeout(
+    url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    pinned_fingerprint: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+    timeout: Duration,
 ) -> Result<HttpResp, String> {
     let ep = parse_endpoint(url)?;
     if ep.is_plain {
@@ -182,7 +217,7 @@ fn http_request_tls(
         &header_refs,
         body,
         pinned_fingerprint,
-        Duration::from_secs(10),
+        timeout,
         MAX_HTTP_BODY,
     )
 }
@@ -318,6 +353,75 @@ pub fn fetch_blob(
         ));
     }
     Ok(resp.body)
+}
+
+/// Percent-encode a UTF-8 query parameter value per RFC 3986.
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Upload file bytes to `/v1/uploads` over HTTPS and verify the host's reported
+/// size and SHA-256 digest.
+pub fn upload_file(
+    url: &str,
+    token: Option<&str>,
+    pinned_fingerprint: Option<&str>,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<UploadResponse, String> {
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "file '{}' exceeds {} MiB upload limit",
+            filename,
+            MAX_UPLOAD_BYTES >> 20
+        ));
+    }
+    let encoded_name = percent_encode_query_value(filename);
+    let path = format!("/v1/uploads?filename={encoded_name}");
+    let resp = http_request_tls_with_timeout(
+        url,
+        "POST",
+        &path,
+        token,
+        pinned_fingerprint,
+        Some("application/octet-stream"),
+        bytes,
+        Duration::from_secs(60),
+    )?;
+    if resp.status == 404 {
+        return Err("host does not support file uploads (HTTP 404)".into());
+    }
+    if resp.status != 200 {
+        let detail = serde_json::from_slice::<serde_json::Value>(&resp.body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());
+        return Err(format!("upload failed (HTTP {}): {detail}", resp.status));
+    }
+    let parsed: UploadResponse = serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("invalid upload response JSON: {e}"))?;
+    use sha2::Digest as _;
+    let expected: String = sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if parsed.size != bytes.len() || parsed.sha256 != expected {
+        return Err(format!(
+            "upload integrity mismatch for '{filename}': expected {} bytes ({expected}), host reported {} bytes ({})",
+            bytes.len(),
+            parsed.size,
+            parsed.sha256
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Establish a WebSocket connection over TLS to `/v1/multiplexer`.

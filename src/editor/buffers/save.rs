@@ -12,11 +12,18 @@ use super::*;
 
 impl Editor {
     /// Open files dropped onto the window from the OS (Finder, a terminal, etc.).
-    /// Each dropped file is visited in its own buffer, in the pane it was
-    /// dropped on, as `find_file` would open it: CSV/TSV/xlsx as a grid,
-    /// binary files as hex, the rest as text. A dropped folder opens in
-    /// dired (the last one, when several are dropped). Files load in the
-    /// background, so whichever finishes last is shown.
+    ///
+    /// When dropped onto a running terminal pane, files are sent to the
+    /// terminal instead of replacing it with an editor buffer: local terminals
+    /// receive the shell-escaped local path(s), and multiplexed remote
+    /// terminals upload regular files to the host and paste the staged
+    /// host-side path(s).
+    ///
+    /// Otherwise each dropped file is visited in its own buffer, in the pane it
+    /// was dropped on, as `find_file` would open it: CSV/TSV/xlsx as a grid,
+    /// binary files as hex, the rest as text. A dropped folder opens in dired
+    /// (the last one, when several are dropped). Files load in the background,
+    /// so whichever finishes last is shown.
     pub(in crate::editor) fn on_drop_files(
         &mut self,
         paths: &ExternalPaths,
@@ -27,6 +34,11 @@ impl Editor {
             && pane != self.selected_pane
         {
             self.select_pane(pane, cx);
+        }
+        if let Some(tid) = self.active_running_terminal_id()
+            && self.terminal_drop_files(tid, paths.paths(), cx)
+        {
+            return;
         }
         let (dirs, files): (Vec<_>, Vec<_>) = paths.paths().iter().partition(|p| p.is_dir());
         for path in files {

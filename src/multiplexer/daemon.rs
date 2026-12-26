@@ -888,6 +888,8 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
         vec![
             "text".into(),
             "terminal".into(),
+            "term_paste".into(),
+            "uploads".into(),
             "grid".into(),
             "hex".into(),
             "deflate".into(),
@@ -1262,6 +1264,29 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 // `DidUpdate` synchronously to our observer, which locks `self.core`.
                 if let Some((session, target_c, target_r)) = resize_op {
                     session.resize(target_c, target_r, target_c * 8, target_r * 16);
+                }
+                vec![]
+            }
+            ClientMsg::TermPaste { buf_id, text } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: None,
+                    }];
+                }
+                if !text.is_empty() {
+                    let session = {
+                        let core = self.core.lock().unwrap();
+                        core.docs
+                            .get(&buf_id)
+                            .filter(|d| core.is_allowed(d))
+                            .and_then(|d| d.terminal.as_ref())
+                            .map(|t| t.session.clone())
+                    };
+                    if let Some(session) = session {
+                        session.send_paste(&text);
+                    }
                 }
                 vec![]
             }
@@ -2329,6 +2354,34 @@ mod tests {
                     ..
                 }
             ));
+
+            // TermPaste enforces read-only permissions and forwards bracketed-paste-aware text.
+            let ro = PeerPermissions::for_level(AccessLevel::ReadOnly);
+            let ro_paste = backend.handle_client_msg(
+                3,
+                &ro,
+                ClientMsg::TermPaste {
+                    buf_id: term_id,
+                    text: "/tmp/file.png".into(),
+                },
+            );
+            assert!(matches!(
+                ro_paste.as_slice(),
+                [ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }]
+            ));
+
+            let ok_paste = backend.handle_client_msg(
+                1,
+                &owner,
+                ClientMsg::TermPaste {
+                    buf_id: term_id,
+                    text: "/tmp/file.png".into(),
+                },
+            );
+            assert!(ok_paste.is_empty());
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

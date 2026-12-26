@@ -13,17 +13,19 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use net::ws::{self, Message, Role, WebSocket, WsConfig, WsError};
+use sha2::Digest as _;
 
 use super::config::format_pair_uri;
 use super::protocol::{
     BIN_TAG_TERM_INPUT, BufferSummary, ClientMsg, CursorState, ErrorCode, PairExchangeRequest,
-    PairExchangeResponse, ServerMsg, SessionInfo, SpecialInput, ViewportHint, WireTermDelta,
-    decode_binary_frame, encode_server_ws_message,
+    PairExchangeResponse, ServerMsg, SessionInfo, SpecialInput, UploadResponse, ViewportHint,
+    WireTermDelta, decode_binary_frame, encode_server_ws_message,
 };
 use super::tokens::PairedTokenStore;
 use super::transport::{
@@ -31,8 +33,8 @@ use super::transport::{
 };
 use super::{
     AccessLevel, BufferId, CLIENT_QUEUE_CAP, ClientId, MAX_CLIENTS, MAX_EDIT_BYTES, MAX_HTTP_HEAD,
-    PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, constant_time_eq, random_hex,
-    random_pair_code,
+    MAX_UPLOAD_BYTES, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, constant_time_eq,
+    multiplexer_cache_dir, random_hex, random_pair_code, write_bytes_atomic_private,
 };
 
 /// Default lifetime of a single-use pairing code generated in `*multiplexer*` (5 min).
@@ -166,6 +168,8 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "text".into(),
             "special".into(),
             "terminal".into(),
+            "term_paste".into(),
+            "uploads".into(),
             "grid".into(),
             "hex".into(),
             "lsp".into(),
@@ -191,6 +195,15 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
         len: usize,
     ) -> Result<(Vec<u8>, usize), (ErrorCode, String)>;
     fn read_blob(&self, sha256: &str) -> Option<Vec<u8>>;
+    /// Stage a file uploaded via `POST /v1/uploads` on the host filesystem.
+    fn stage_upload(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<UploadResponse, (ErrorCode, String)> {
+        let uploads_dir = multiplexer_cache_dir().join("uploads");
+        stage_upload_in_dir(&uploads_dir, filename, bytes)
+    }
     /// Handle an authenticated client message (edits, viewport updates, LSP,
     /// special actions, save, open, etc.). Direct replies to this client are
     /// returned; broadcasts to all subscribers are pushed via [`MultiplexerHub`].
@@ -923,6 +936,15 @@ fn read_body(
     head: &ParsedHead,
     max_body: usize,
 ) -> io::Result<Vec<u8>> {
+    read_body_with_timeout(stream, head, max_body, Duration::from_secs(15))
+}
+
+fn read_body_with_timeout(
+    stream: &mut dyn MultiplexerStream,
+    head: &ParsedHead,
+    max_body: usize,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
     let content_len: usize = match head.headers.get("content-length") {
         None => 0,
         Some(s) => s
@@ -932,7 +954,7 @@ fn read_body(
     if content_len > max_body {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
     let mut body = Vec::with_capacity(content_len.min(64 * 1024));
     let take_left = head.leftover.len().min(content_len);
     body.extend_from_slice(&head.leftover[..take_left]);
@@ -956,6 +978,132 @@ fn read_body(
         body.extend_from_slice(&tmp[..n]);
     }
     Ok(body)
+}
+
+/// Decode a percent-encoded UTF-8 query parameter value (leaving `+` literal).
+pub(crate) fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Sanitize a client-supplied filename so it can be safely created as a single
+/// path component inside a fresh staging directory on any OS.
+pub(crate) fn sanitize_upload_filename(raw: &str) -> String {
+    const MAX_LEN: usize = 120;
+    let base = raw
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("upload");
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "upload".into();
+    }
+    if trimmed.len() <= MAX_LEN {
+        return trimmed.to_string();
+    }
+    // Truncate on a UTF-8 char boundary while preserving a short file extension.
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 24
+    {
+        let budget = MAX_LEN.saturating_sub(ext.len() + 1);
+        let cut = truncate_utf8_boundary(stem, budget).trim_end_matches(['.', ' ']);
+        if !cut.is_empty() {
+            return format!("{cut}.{ext}");
+        }
+    }
+    let cut = truncate_utf8_boundary(trimmed, MAX_LEN).trim_end_matches(['.', ' ']);
+    if cut.is_empty() || cut == "." || cut == ".." {
+        "upload".into()
+    } else {
+        cut.to_string()
+    }
+}
+
+fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Stage uploaded file bytes under `uploads_root/<random_hex>/<sanitized_filename>`
+/// with restrictive `0700` directory and `0600` file permissions.
+pub fn stage_upload_in_dir(
+    uploads_root: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<UploadResponse, (ErrorCode, String)> {
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err((
+            ErrorCode::PayloadTooLarge,
+            format!("upload exceeds {} byte limit", MAX_UPLOAD_BYTES),
+        ));
+    }
+    std::fs::create_dir_all(uploads_root).map_err(|e| {
+        (
+            ErrorCode::Internal,
+            format!("create uploads dir {}: {e}", uploads_root.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(uploads_root, std::fs::Permissions::from_mode(0o700));
+    }
+    let nonce = random_hex(16).map_err(|e| (ErrorCode::Internal, e))?;
+    let safe_name = sanitize_upload_filename(filename);
+    let target = uploads_root.join(&nonce).join(&safe_name);
+    write_bytes_atomic_private(&target, bytes).map_err(|e| (ErrorCode::Internal, e))?;
+    let sha256: String = sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let final_path = std::fs::canonicalize(&target).unwrap_or(target);
+    Ok(UploadResponse {
+        path: final_path.to_string_lossy().into_owned(),
+        size: bytes.len(),
+        sha256,
+    })
 }
 
 fn write_http_response(
@@ -1307,6 +1455,113 @@ fn serve_connection(
         return;
     }
 
+    if head.method == "POST" && path == "/v1/uploads" {
+        if !perms.can_edit {
+            let _ = write_http_response(
+                stream.as_mut(),
+                "403 Forbidden",
+                "application/json",
+                &[],
+                br#"{"error":"read-only access"}"#,
+            );
+            return;
+        }
+        if let Some(cl_str) = head.headers.get("content-length") {
+            match cl_str.parse::<usize>() {
+                Ok(cl) if cl > MAX_UPLOAD_BYTES => {
+                    let body = serde_json::json!({
+                        "error": format!("upload exceeds {} byte limit", MAX_UPLOAD_BYTES)
+                    })
+                    .to_string();
+                    let _ = write_http_response(
+                        stream.as_mut(),
+                        "413 Payload Too Large",
+                        "application/json",
+                        &[],
+                        body.as_bytes(),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    let _ = write_http_response(
+                        stream.as_mut(),
+                        "400 Bad Request",
+                        "application/json",
+                        &[],
+                        br#"{"error":"malformed Content-Length"}"#,
+                    );
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
+        let body = match read_body_with_timeout(
+            stream.as_mut(),
+            &head,
+            MAX_UPLOAD_BYTES,
+            Duration::from_secs(60),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                let err_body = serde_json::json!({
+                    "error": format!("invalid upload body: {e}")
+                })
+                .to_string();
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    "400 Bad Request",
+                    "application/json",
+                    &[],
+                    err_body.as_bytes(),
+                );
+                return;
+            }
+        };
+        let raw_name = head
+            .target
+            .split_once('?')
+            .and_then(|(_, q)| {
+                q.split('&').find_map(|pair| {
+                    pair.split_once('=')
+                        .filter(|(k, _)| *k == "filename")
+                        .map(|(_, v)| percent_decode_utf8(v))
+                })
+            })
+            .or_else(|| head.headers.get("x-filename").cloned())
+            .unwrap_or_else(|| "upload".into());
+
+        match backend.stage_upload(&raw_name, &body) {
+            Ok(resp) => {
+                backend.log(format!(
+                    "staged upload ({} bytes) from {} -> {}",
+                    resp.size,
+                    peer.display_label(),
+                    resp.path
+                ));
+                let json = serde_json::to_vec(&resp).unwrap_or_default();
+                let _ =
+                    write_http_response(stream.as_mut(), "200 OK", "application/json", &[], &json);
+            }
+            Err((code, msg)) => {
+                let status = match code {
+                    ErrorCode::PayloadTooLarge => "413 Payload Too Large",
+                    ErrorCode::Forbidden => "403 Forbidden",
+                    ErrorCode::InvalidRequest => "400 Bad Request",
+                    _ => "500 Internal Server Error",
+                };
+                let err_body = serde_json::json!({ "error": msg }).to_string();
+                let _ = write_http_response(
+                    stream.as_mut(),
+                    status,
+                    "application/json",
+                    &[],
+                    err_body.as_bytes(),
+                );
+            }
+        }
+        return;
+    }
+
     let _ = write_http_response(
         stream.as_mut(),
         "404 Not Found",
@@ -1616,6 +1871,7 @@ fn dispatch_client_msg(
                 | ClientMsg::GridOp { .. }
                 | ClientMsg::HexEdit { .. }
                 | ClientMsg::TermResize { .. }
+                | ClientMsg::TermPaste { .. }
                 | ClientMsg::PromptResponse { .. }
                 | ClientMsg::TransientInvoke { .. }
                 | ClientMsg::TransientDismiss { .. }
@@ -1708,6 +1964,8 @@ mod tests {
         doc: Mutex<(String, RevisionLog)>,
         blobs: HashMap<String, Vec<u8>>,
         term_inputs: Mutex<Vec<(BufferId, Vec<u8>)>>,
+        term_pastes: Mutex<Vec<(BufferId, String)>>,
+        uploads_dir: Option<std::path::PathBuf>,
     }
 
     impl MultiplexerBackend for MockBackend {
@@ -1790,40 +2048,56 @@ mod tests {
         fn read_blob(&self, sha256: &str) -> Option<Vec<u8>> {
             self.blobs.get(sha256).cloned()
         }
+        fn stage_upload(
+            &self,
+            filename: &str,
+            bytes: &[u8],
+        ) -> Result<UploadResponse, (ErrorCode, String)> {
+            if let Some(dir) = &self.uploads_dir {
+                stage_upload_in_dir(dir, filename, bytes)
+            } else {
+                Err((ErrorCode::Internal, "no upload dir configured".into()))
+            }
+        }
         fn handle_client_msg(
             &self,
             client_id: ClientId,
             _perms: &PeerPermissions,
             msg: ClientMsg,
         ) -> Vec<ServerMsg> {
-            if let ClientMsg::TextEdit {
-                buf_id: 1,
-                base_rev,
-                client_op_id,
-                edits,
-            } = msg
-            {
-                let mut guard = self.doc.lock().unwrap();
-                let Some(rebased) = guard.1.rebase_edits(base_rev, &edits, client_id) else {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::ResyncRequired,
-                        message: "stale base_rev".into(),
-                        client_op_id: Some(client_op_id),
-                    }];
-                };
-                let (applied, inv) = apply_edits_to_string(&mut guard.0, &rebased);
-                let rev = guard.1.push(client_id, applied.clone(), inv);
-                drop(guard);
-                self.hub.broadcast_to_subscribers(
-                    1,
-                    ServerMsg::TextDelta {
-                        buf_id: 1,
-                        rev,
-                        origin_client: client_id,
-                        ack_client_op: Some(client_op_id),
-                        edits: applied,
-                    },
-                );
+            match msg {
+                ClientMsg::TermPaste { buf_id, text } => {
+                    self.term_pastes.lock().unwrap().push((buf_id, text));
+                }
+                ClientMsg::TextEdit {
+                    buf_id: 1,
+                    base_rev,
+                    client_op_id,
+                    edits,
+                } => {
+                    let mut guard = self.doc.lock().unwrap();
+                    let Some(rebased) = guard.1.rebase_edits(base_rev, &edits, client_id) else {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::ResyncRequired,
+                            message: "stale base_rev".into(),
+                            client_op_id: Some(client_op_id),
+                        }];
+                    };
+                    let (applied, inv) = apply_edits_to_string(&mut guard.0, &rebased);
+                    let rev = guard.1.push(client_id, applied.clone(), inv);
+                    drop(guard);
+                    self.hub.broadcast_to_subscribers(
+                        1,
+                        ServerMsg::TextDelta {
+                            buf_id: 1,
+                            rev,
+                            origin_client: client_id,
+                            ack_client_op: Some(client_op_id),
+                            edits: applied,
+                        },
+                    );
+                }
+                _ => {}
             }
             Vec::new()
         }
@@ -1871,6 +2145,8 @@ mod tests {
             doc: Mutex::new(("hello world".into(), RevisionLog::new(0))),
             blobs,
             term_inputs: Mutex::new(Vec::new()),
+            term_pastes: Mutex::new(Vec::new()),
+            uploads_dir: None,
         });
         let server = MultiplexerServer::start(
             transport,
@@ -2016,5 +2292,233 @@ mod tests {
 
         let _ = ws.close();
         server.stop("test done");
+    }
+
+    #[test]
+    fn upload_filename_sanitization_and_percent_decoding() {
+        assert_eq!(sanitize_upload_filename("photo.png"), "photo.png");
+        assert_eq!(
+            sanitize_upload_filename("Screenshot 2026-12-25.png"),
+            "Screenshot 2026-12-25.png"
+        );
+        assert_eq!(sanitize_upload_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_upload_filename(r"C:\Users\me\report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(sanitize_upload_filename(""), "upload");
+        assert_eq!(sanitize_upload_filename("."), "upload");
+        assert_eq!(sanitize_upload_filename(".."), "upload");
+        assert_eq!(sanitize_upload_filename("///"), "upload");
+        assert_eq!(sanitize_upload_filename("a\0b\nc:d?.txt"), "abc_d_.txt");
+
+        let long_name = format!("{}.png", "a".repeat(200));
+        let sanitized = sanitize_upload_filename(&long_name);
+        assert!(sanitized.len() <= 120);
+        assert!(sanitized.ends_with(".png"), "{sanitized}");
+
+        assert_eq!(
+            percent_decode_utf8("Screenshot%202026%20a+b%20r%C3%A9sum%C3%A9.png"),
+            "Screenshot 2026 a+b résumé.png"
+        );
+    }
+
+    #[test]
+    fn upload_endpoint_stages_files_and_enforces_permissions_and_limits() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macros-mux-upload-test-{}-{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let uploads_dir = tmp.join("uploads");
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+        let base_url = format!("https://127.0.0.1:{}", addr.port());
+
+        let hub = Arc::new(MultiplexerHub::new());
+        let backend = Arc::new(MockBackend {
+            hub: hub.clone(),
+            doc: Mutex::new(("hello".into(), RevisionLog::new(0))),
+            blobs: HashMap::new(),
+            term_inputs: Mutex::new(Vec::new()),
+            term_pastes: Mutex::new(Vec::new()),
+            uploads_dir: Some(uploads_dir.clone()),
+        });
+        let tokens = Arc::new(PairedTokenStore::load(None));
+        let (_, ro_token) = tokens.issue("ro-viewer", AccessLevel::ReadOnly).unwrap();
+        let server = MultiplexerServer::start_with_auth_and_tokens(
+            transport,
+            Arc::new(Mutex::new(AuthPolicy::Token {
+                token: "rw-secret".into(),
+                level: AccessLevel::Owner,
+            })),
+            tokens,
+            backend.clone(),
+            hub,
+        );
+
+        // 1. Authenticated owner upload succeeds, verifies SHA-256, and preserves filename.
+        let payload = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        let uploaded = crate::multiplexer::client::upload_file(
+            &base_url,
+            Some("rw-secret"),
+            Some(&fp),
+            "Screenshot 2026-12-25.png",
+            payload,
+        )
+        .expect("upload should succeed");
+        assert_eq!(uploaded.size, payload.len());
+        let staged_path = std::path::PathBuf::from(&uploaded.path);
+        assert!(staged_path.exists());
+        assert_eq!(std::fs::read(&staged_path).unwrap(), payload);
+        assert_eq!(
+            staged_path.file_name().and_then(|n| n.to_str()),
+            Some("Screenshot 2026-12-25.png")
+        );
+        let canon_root = std::fs::canonicalize(&uploads_dir).unwrap();
+        assert!(staged_path.starts_with(&canon_root));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&staged_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2. Path traversal filename is confined inside the staging directory.
+        let trav = crate::multiplexer::client::upload_file(
+            &base_url,
+            Some("rw-secret"),
+            Some(&fp),
+            "../../escape.txt",
+            b"safe",
+        )
+        .expect("sanitized upload should succeed");
+        let trav_path = std::path::PathBuf::from(&trav.path);
+        assert!(trav_path.starts_with(&canon_root));
+        assert_eq!(
+            trav_path.file_name().and_then(|n| n.to_str()),
+            Some("escape.txt")
+        );
+
+        // 3. Read-only peer is denied (403 Forbidden).
+        let ro_err = crate::multiplexer::client::upload_file(
+            &base_url,
+            Some(&ro_token),
+            Some(&fp),
+            "nope.txt",
+            b"blocked",
+        )
+        .unwrap_err();
+        assert!(ro_err.contains("403"), "{ro_err}");
+
+        // 4. Unauthenticated upload is denied (401 Unauthorized).
+        let unauth_resp = tls_request(
+            addr,
+            &fp,
+            "POST /v1/uploads?filename=a.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi",
+        );
+        assert!(unauth_resp.starts_with("HTTP/1.1 401"), "{unauth_resp}");
+
+        // 5. Browser Origin header is rejected (CSRF protection).
+        let origin_resp = tls_request(
+            addr,
+            &fp,
+            "POST /v1/uploads?filename=a.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer rw-secret\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\nhi",
+        );
+        assert!(origin_resp.starts_with("HTTP/1.1 403"), "{origin_resp}");
+
+        // 6. Oversized Content-Length gets 413 Payload Too Large.
+        let huge_len = MAX_UPLOAD_BYTES + 1;
+        let huge_resp = tls_request(
+            addr,
+            &fp,
+            &format!(
+                "POST /v1/uploads?filename=big.bin HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer rw-secret\r\nContent-Length: {huge_len}\r\n\r\n"
+            ),
+        );
+        assert!(huge_resp.starts_with("HTTP/1.1 413"), "{huge_resp}");
+
+        // 7. TermPaste enforces can_edit (denied for read-only, delivered for owner).
+        let cfg = client_tls_config(Some(&fp)).unwrap();
+        let connect_ws = |tok: &str| {
+            let sock = TcpStream::connect(addr).unwrap();
+            let conn = rustls::ClientConnection::new(
+                cfg.clone(),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let tls = StreamOwned::new(conn, sock);
+            let mut ws = ws::client_with_config(
+                &format!("wss://localhost:{}/v1/multiplexer", addr.port()),
+                &[("Authorization", &format!("Bearer {tok}"))],
+                tls,
+                None,
+            )
+            .unwrap();
+            let hello = serde_json::to_string(&ClientMsg::Hello {
+                protocol_min: 1,
+                protocol_max: 1,
+                client_name: "c".into(),
+                capabilities: vec![],
+            })
+            .unwrap();
+            ws.send(Message::Text(hello)).unwrap();
+            let _ = ws.read().unwrap(); // Welcome
+            ws
+        };
+
+        let mut ro_ws = connect_ws(&ro_token);
+        ro_ws
+            .send(Message::Text(
+                serde_json::to_string(&ClientMsg::TermPaste {
+                    buf_id: 9,
+                    text: "/tmp/file.png".into(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let ro_reply: ServerMsg =
+            serde_json::from_str(ro_ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert!(matches!(
+            ro_reply,
+            ServerMsg::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        let _ = ro_ws.close();
+
+        let mut rw_ws = connect_ws("rw-secret");
+        rw_ws
+            .send(Message::Text(
+                serde_json::to_string(&ClientMsg::TermPaste {
+                    buf_id: 9,
+                    text: uploaded.path.clone(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        rw_ws
+            .send(Message::Text(
+                serde_json::to_string(&ClientMsg::Ping { seq: 1 }).unwrap(),
+            ))
+            .unwrap();
+        let pong: ServerMsg =
+            serde_json::from_str(rw_ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(pong, ServerMsg::Pong { seq: 1 });
+        assert_eq!(
+            backend.term_pastes.lock().unwrap().as_slice(),
+            &[(9, uploaded.path)]
+        );
+
+        let _ = rw_ws.close();
+        server.stop("test done");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -31,6 +31,9 @@ pub const PROTOCOL_MIN_VERSION: u32 = 1;
 /// Maximum single text/hex edit payload accepted from a client (16 MiB).
 pub const MAX_EDIT_BYTES: usize = 16 << 20;
 
+/// Maximum single file upload payload accepted by `POST /v1/uploads` (16 MiB).
+pub const MAX_UPLOAD_BYTES: usize = MAX_EDIT_BYTES;
+
 /// Binary frame tag: client -> host raw PTY input bytes for `buf_id`.
 pub const BIN_TAG_TERM_INPUT: u8 = 0x01;
 /// Binary frame tag: host <-> client raw Hex page or delta bytes for `buf_id`.
@@ -698,6 +701,17 @@ pub struct PairExchangeResponse {
     pub permissions: PeerPermissions,
 }
 
+/// `POST /v1/uploads` response body describing a file staged on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResponse {
+    /// Absolute path where the uploaded file was staged on the host.
+    pub path: String,
+    /// Number of bytes written to disk.
+    pub size: usize,
+    /// Lowercase hex SHA-256 digest of the uploaded bytes.
+    pub sha256: String,
+}
+
 /// Messages sent from a client to the multiplexer host over `/v1/multiplexer`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -758,6 +772,12 @@ pub enum ClientMsg {
         buf_id: BufferId,
         cols: u16,
         rows: u16,
+    },
+    /// Paste text into a remote terminal respecting the host PTY's live
+    /// bracketed-paste mode (Mode 2004).
+    TermPaste {
+        buf_id: BufferId,
+        text: String,
     },
     GridOp {
         buf_id: BufferId,
@@ -1218,6 +1238,31 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ServerMsg>(choice_json).unwrap(),
             choice_msg
+        );
+
+        // TermPaste and UploadResponse wire contract.
+        let paste: ClientMsg =
+            serde_json::from_str(r#"{"type":"term_paste","buf_id":9,"text":"/tmp/uploaded.png"}"#)
+                .unwrap();
+        assert_eq!(
+            paste,
+            ClientMsg::TermPaste {
+                buf_id: 9,
+                text: "/tmp/uploaded.png".into(),
+            }
+        );
+
+        let upload = UploadResponse {
+            path: "/tmp/macros/uploads/abc/shot.png".into(),
+            size: 1234,
+            sha256: "0".repeat(64),
+        };
+        let upload_json = serde_json::to_value(&upload).unwrap();
+        assert_eq!(upload_json["path"], "/tmp/macros/uploads/abc/shot.png");
+        assert_eq!(upload_json["size"], 1234);
+        assert_eq!(
+            serde_json::from_value::<UploadResponse>(upload_json).unwrap(),
+            upload
         );
     }
 }
