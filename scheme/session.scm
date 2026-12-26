@@ -213,27 +213,62 @@
 ;;   # macros desktop v1
 ;;   perspective<TAB>root            (optional)
 ;;   buffer<TAB>point<TAB>path        (one per file buffer, ring order, active last)
-;;   split… / leaf…                   (the layout, preorder; optional)
-(define (desktop-serialize buffers layout perspective)
-  (join-lines
-    (append
-      (list "# macros desktop v1")
-      (if perspective (list (string-append "perspective\t" perspective)) '())
-      (map (lambda (b) (string-append "buffer\t" (number->string (cadr b)) "\t" (car b)))
-           buffers)
-      (if layout (desktop-layout->lines layout) '()))))
+;;   split… / leaf…                   (single-tab-group layout, preorder; optional)
+;;   tab-group<TAB>1|0                (multi-tab-group blocks, each followed by split…/leaf…)
+(define (desktop-serialize buffers layout perspective . rest)
+  (let ((tab-groups (if (null? rest) '() (car rest))))
+    (join-lines
+      (append
+        (list "# macros desktop v1")
+        (if perspective (list (string-append "perspective\t" perspective)) '())
+        (map (lambda (b) (string-append "buffer\t" (number->string (cadr b)) "\t" (car b)))
+             buffers)
+        (if (and (pair? tab-groups) (> (length tab-groups) 1))
+            (let loop ((gs tab-groups) (acc '()))
+              (if (null? gs)
+                  acc
+                  (let* ((g (car gs))
+                         (active? (car g))
+                         (tree (cadr g)))
+                    (loop (cdr gs)
+                          (append acc
+                                  (cons (string-append "tab-group\t" (if active? "1" "0"))
+                                        (desktop-layout->lines tree)))))))
+            (if layout (desktop-layout->lines layout) '()))))))
 
-;; ⇒ (buffers layout perspective): buffers as ((path point) …).
+;; Parse consecutive `tab-group<TAB>1|0` blocks from `lines` ⇒ ((active? tree) …).
+(define (desktop-parse-tab-groups lines)
+  (let loop ((rest lines) (acc '()))
+    (if (null? rest)
+        (reverse acc)
+        (let ((parts (split-many (car rest) "\t")))
+          (if (and (equal? (car parts) "tab-group") (>= (length parts) 2))
+              (let ((active? (equal? (nth parts 1) "1"))
+                    (parsed (desktop-parse-node (cdr rest))))
+                (if parsed
+                    (loop (cdr parsed) (cons (list active? (car parsed)) acc))
+                    (reverse acc)))
+              (loop (cdr rest) acc))))))
+
+;; ⇒ (buffers layout perspective tab-groups): buffers as ((path point) …),
+;; `layout` is the active/single layout, `tab-groups` is ((active? layout) …) or '().
 (define (desktop-parse text)
   (let loop ((lines (split-many text "\n")) (buffers '()) (persp #f))
     (if (null? lines)
-        (list (reverse buffers) #f persp)
+        (list (reverse buffers) #f persp '())
         (let* ((line (car lines))
                (parts (split-many line "\t"))
                (head (car parts)))
           (cond
+            ((equal? head "tab-group")
+             (let* ((groups (desktop-parse-tab-groups lines))
+                    (active (let find ((gs groups))
+                              (cond ((null? gs) (if (null? groups) #f (cadr (car groups))))
+                                    ((car (car gs)) (cadr (car gs)))
+                                    (else (find (cdr gs)))))))
+               (list (reverse buffers) active persp groups)))
             ((or (equal? head "split") (equal? head "leaf"))
-             (list (reverse buffers) (desktop-lines->layout lines) persp))
+             (list (reverse buffers) (desktop-lines->layout lines) persp '()))
             ((and (equal? head "buffer") (>= (length parts) 3))
              (loop (cdr lines)
                    (cons (list (nth parts 2) (or (string->number (nth parts 1)) 0)) buffers)
@@ -249,28 +284,41 @@
   (write-file (desktop-file)
               (desktop-serialize (session-file-buffers)
                                  (window-layout)
-                                 (perspective-current))))
+                                 (perspective-current)
+                                 (tab-group-layouts))))
 
 ;; Should the automatic paths (timer, quit) write the desktop?
 (define (desktop-auto-save?)
   (and *desktop-save-mode* *desktop-primary* (not *desktop-cleared*)))
 
-;; Restore a parsed desktop: files (missing ones skipped), then the pane tree
-;; pruned to leaves showing a restorable file, then the current perspective.
+;; Restore a parsed desktop: files (missing ones skipped), then the tab groups /
+;; pane tree pruned to leaves showing a restorable file, then the current perspective.
 (define (desktop-restore parsed)
   (let* ((buffers (filter (lambda (b) (file-exists? (car b))) (car parsed)))
-         (pruned (desktop-prune-layout
-                   (cadr parsed)
-                   (lambda (leaf)
-                     (let ((path (nth leaf 2)))
-                       (and (not (equal? path "")) (file-exists? path))))))
+         (keep? (lambda (leaf)
+                  (let ((path (nth leaf 2)))
+                    (and (not (equal? path "")) (file-exists? path)))))
+         (raw-groups (if (>= (length parsed) 4) (nth parsed 3) '()))
+         (pruned-groups
+           (let loop ((gs raw-groups) (acc '()))
+             (if (null? gs)
+                 (reverse acc)
+                 (let ((p (desktop-prune-layout (cadr (car gs)) keep?)))
+                   (loop (cdr gs)
+                         (if p (cons (list (car (car gs)) p) acc) acc))))))
+         (pruned (desktop-prune-layout (cadr parsed) keep?))
          ;; No restorable windows: still land on the last active file.
-         (layout (or pruned
-                     (and (not (null? buffers))
-                          (let ((b (last buffers)))
-                            (list 'leaf "" (car b) (cadr b) #t))))))
+         (fallback (and (not (null? buffers))
+                        (let ((b (last buffers)))
+                          (list 'leaf "" (car b) (cadr b) #t)))))
     (restore-file-buffers buffers)
-    (when layout (set-window-layout layout))
+    (cond
+      ((>= (length pruned-groups) 2)
+       (set-tab-group-layouts pruned-groups))
+      ((= (length pruned-groups) 1)
+       (set-window-layout (cadr (car pruned-groups))))
+      ((or pruned fallback)
+       (set-window-layout (or pruned fallback))))
     (perspective-restore-current! (nth parsed 2))
     (length buffers)))
 

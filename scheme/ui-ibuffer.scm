@@ -1,9 +1,10 @@
 ;; requires: core fundamental tabulated
 
-;; ibuffer — a tabulated buffer manager, the Macros port of Emacs `ibuffer`.
-;; Lists every open buffer with its type; RET switches to it, d/x kills it, g
-;; refreshes. Built entirely on tabulated-list (scheme/tabulated.scm) — no new
-;; Rust. Bound to C-x C-b (the traditional list-buffers key).
+;; ibuffer — a tabulated, tab-group-aware buffer manager (Macros port of Emacs
+;; `ibuffer`). Lists buffers grouped under their workspace tab group names with
+;; indented buffer names underneath; RET shifts to the buffer's tab group (or
+;; switches directly to a tab group when pressed on its header), d/x kills a
+;; buffer, s sorts within groups, g refreshes. Bound to C-x C-b.
 
 ;; Buffer names are (possibly uniquified `name<dir>`) basenames, so classify by
 ;; remote multiplexer host first, then the buffer's visited path; fileless buffers have "".
@@ -24,47 +25,144 @@
 ;; declined the buffer must come back on the next refresh.
 (define *ibuffer-killed* '())
 
+;; Within-group sort state: #f (natural pane/buffer order), or (col-idx . desc?).
+(define *ibuffer-sort* #f)
+
+(define (ibuffer-sort-group rows)
+  (if (not *ibuffer-sort*)
+      rows
+      (let* ((col (car *ibuffer-sort*))
+             (desc (cdr *ibuffer-sort*))
+             (sorted (sort-by (lambda (r) (trim (nth (row-cells r) col)))
+                              string<?
+                              rows)))
+        (if desc (reverse sorted) sorted))))
+
+(define (ibuffer-header-row id title kind)
+  (list id (list title kind) "tabulated-header"))
+
+(define (ibuffer-local-row ws-id name)
+  (let ((row-id (if ws-id
+                    (list 'tab-buf ws-id name)
+                    (list 'buf name))))
+    (list row-id (list (string-append "  " name) (ibuffer-type name)))))
+
+(define (ibuffer-group-remote-rows local-names)
+  (let* ((all-remote (multiplexer-remote-buffers))
+         (unopened (filter (lambda (r) (not (member (nth r 1) local-names))) all-remote))
+         (aliases
+           (let loop ((rs unopened) (acc '()))
+             (if (null? rs)
+                 (reverse acc)
+                 (let ((alias (nth (car rs) 0)))
+                   (loop (cdr rs)
+                         (if (member alias acc) acc (cons alias acc))))))))
+    (let loop ((as aliases) (acc '()))
+      (if (null? as)
+          acc
+          (let* ((alias (car as))
+                 (entries (filter (lambda (r) (equal? (nth r 0) alias)) unopened))
+                 (header (ibuffer-header-row (list 'section (string-append "Remote: " alias))
+                                             (string-append "Remote: " alias)
+                                             "remote host"))
+                 (rows (ibuffer-sort-group
+                         (map (lambda (r)
+                                (let ((full (nth r 1))
+                                      (rname (nth r 2)))
+                                  (list (list 'remote alias full rname)
+                                        (list (string-append "  " full)
+                                              (string-append "remote (" alias ")")))))
+                              entries))))
+            (loop (cdr as) (append acc (cons header rows))))))))
+
 (define (ibuffer-rows)
   (let ((focused (multiplexer-focused-host)))
     (if (not (equal? focused ""))
-        ;; Remote-focused mode: show only the focused host's buffers (clean view).
-        (let loop ((rs (multiplexer-remote-buffers)) (acc '()))
-          (if (null? rs)
-              (reverse acc)
-              (let* ((r (car rs))
-                     (alias (nth r 0))
-                     (full  (nth r 1))
-                     (kind  (nth r 3)))
-                (loop (cdr rs)
-                      (if (equal? alias focused)
-                          (cons (list full (list full (string-append "remote (" alias ", " kind ")")))
-                                acc)
-                          acc)))))
+        ;; Remote-focused mode: show only the focused host's buffers under its header.
+        (let* ((entries (filter (lambda (r) (equal? (nth r 0) focused))
+                                (multiplexer-remote-buffers)))
+               (header (ibuffer-header-row (list 'section (string-append "Remote: " focused))
+                                           (string-append "Remote: " focused)
+                                           "remote host (focused)"))
+               (rows (ibuffer-sort-group
+                       (map (lambda (r)
+                              (let ((alias (nth r 0))
+                                    (full  (nth r 1))
+                                    (rname (nth r 2))
+                                    (kind  (nth r 3)))
+                                (list (list 'remote alias full rname)
+                                      (list (string-append "  " full)
+                                            (string-append "remote (" alias ", " kind ")")))))
+                            entries))))
+          (if (null? rows) '() (cons header rows)))
         (let* ((local-names (filter (lambda (n) (not (member n *ibuffer-killed*))) (buffer-names)))
-               (local-rows (map (lambda (n) (list n (list n (ibuffer-type n)))) local-names))
-               (remote-rows
-                 (let loop ((rs (multiplexer-remote-buffers)) (acc '()))
-                   (if (null? rs)
-                       (reverse acc)
-                       (let* ((r (car rs))
-                              (alias (nth r 0))
-                              (full  (nth r 1)))
-                         (loop (cdr rs)
-                               (if (member full local-names)
-                                   acc
-                                   (cons (list full (list full (string-append "remote (" alias ")")))
-                                         acc))))))))
-          (append local-rows remote-rows)))))
+               (groups (tab-groups))
+               (local-section
+                 (if (null? groups)
+                     (if (null? local-names)
+                         '()
+                         (cons (ibuffer-header-row (list 'section "Default") "Default" "tab group")
+                               (ibuffer-sort-group
+                                 (map (lambda (n) (ibuffer-local-row #f n)) local-names))))
+                     (let* ((multi? (> (length groups) 1))
+                            (group-blocks
+                              (let loop ((gs groups) (acc '()))
+                                (if (null? gs)
+                                    acc
+                                    (let* ((g (car gs))
+                                           (ws-id (nth g 0))
+                                           (label (nth g 1))
+                                           (active? (nth g 2))
+                                           (bufs (filter (lambda (n) (member n local-names))
+                                                         (nth g 3)))
+                                           (kind (if (and multi? active?)
+                                                     "tab group (active)"
+                                                     "tab group"))
+                                           (header (ibuffer-header-row (list 'tab-group ws-id)
+                                                                       label
+                                                                       kind))
+                                           (rows (ibuffer-sort-group
+                                                   (map (lambda (n) (ibuffer-local-row ws-id n))
+                                                        bufs))))
+                                      (loop (cdr gs)
+                                            (if (null? rows)
+                                                acc
+                                                (append acc (cons header rows))))))))
+                            (grouped-names
+                              (let loop ((gs groups) (acc '()))
+                                (if (null? gs)
+                                    acc
+                                    (loop (cdr gs) (append acc (nth (car gs) 3))))))
+                            (others (filter (lambda (n) (not (member n grouped-names)))
+                                            local-names))
+                            (other-block
+                              (if (null? others)
+                                  '()
+                                  (cons (ibuffer-header-row (list 'section "Other Buffers")
+                                                            "Other Buffers"
+                                                            "other")
+                                        (ibuffer-sort-group
+                                          (map (lambda (n) (ibuffer-local-row #f n)) others))))))
+                       (append group-blocks other-block))))
+               (remote-section (ibuffer-group-remote-rows local-names)))
+          (append local-section remote-section)))))
 
 (define (ibuffer-open id)
-  (if (member id (buffer-names))
-      (switch-to-buffer id)
-      (let loop ((rs (multiplexer-remote-buffers)))
+  (if (pair? id)
+      (let ((tag (car id)))
         (cond
-          ((null? rs) (switch-to-buffer id))
-          ((equal? (nth (car rs) 1) id)
-           (multiplexer-open-remote-buffer (nth (car rs) 0) (nth (car rs) 2)))
-          (else (loop (cdr rs)))))))
+          ((eq? tag 'tab-group) (switch-tab-group (nth id 1)))
+          ((eq? tag 'tab-buf)   (switch-to-buffer-in-tab-group (nth id 1) (nth id 2)))
+          ((eq? tag 'buf)       (switch-to-buffer (nth id 1)))
+          ((eq? tag 'remote)
+           (let ((alias (nth id 1))
+                 (full  (nth id 2))
+                 (rname (nth id 3)))
+             (if (member full (buffer-names))
+                 (switch-to-buffer full)
+                 (multiplexer-open-remote-buffer alias rname))))
+          (else #f)))
+      (switch-to-buffer id)))
 
 ;; (Re)draw the *Ibuffer* list.
 (define (ibuffer-refresh)
@@ -79,17 +177,48 @@
   (set! *ibuffer-killed* '())
   (ibuffer-refresh))
 
+;; s : cycle within-group sort (Buffer asc/desc, Type asc/desc, natural) while
+;; keeping each tab group header pinned above its indented buffers.
+(define (ibuffer-sort)
+  (let ((next
+          (cond
+            ((not *ibuffer-sort*)           (cons 0 #f))
+            ((equal? *ibuffer-sort* (cons 0 #f)) (cons 0 #t))
+            ((equal? *ibuffer-sort* (cons 0 #t)) (cons 1 #f))
+            ((equal? *ibuffer-sort* (cons 1 #f)) (cons 1 #t))
+            (else #f))))
+    (set! *ibuffer-sort* next)
+    (ibuffer-refresh)
+    (message
+      (cond
+        ((not next)                 "Sorted by tab group order")
+        ((equal? next (cons 0 #f))  "Sorted by Buffer (asc)")
+        ((equal? next (cons 0 #t))  "Sorted by Buffer (desc)")
+        ((equal? next (cons 1 #f))  "Sorted by Type (asc)")
+        (else                       "Sorted by Type (desc)")))))
+
 ;; d / x : kill the open local/subscribed buffer on the current line, then refresh.
 (define (ibuffer-kill)
   (let ((row (tabulated-row-at-point)))
     (when row
-      (let ((id (row-id row)))
-        (if (member id (buffer-names))
-            (begin
-              (kill-buffer-named id)
-              (set! *ibuffer-killed* (cons id *ibuffer-killed*))
-              (ibuffer-refresh))
-            (message (string-append id " is not open locally (not killed on host)")))))))
+      (let* ((id (row-id row))
+             (target
+               (cond
+                 ((not (pair? id))         id)
+                 ((eq? (car id) 'tab-buf)  (nth id 2))
+                 ((eq? (car id) 'buf)      (nth id 1))
+                 ((eq? (car id) 'remote)   (nth id 2))
+                 (else #f))))
+        (cond
+          ((not target)
+           (message "Move point to a buffer row to kill"))
+          ((member target (buffer-names))
+           (begin
+             (kill-buffer-named target)
+             (set! *ibuffer-killed* (cons target *ibuffer-killed*))
+             (ibuffer-refresh)))
+          (else
+           (message (string-append target " is not open locally (not killed on host)"))))))))
 
 ;; Open the buffer manager (fresh — forget any prior kills).
 (define (ibuffer)
@@ -103,7 +232,16 @@
       (multiplexer-focus-host "")
       (let* ((hosts (multiplexer-connected-hosts))
              (row (tabulated-row-at-point))
-             (row-host (if row (multiplexer-remote-buffer-host (row-id row)) ""))
+             (row-host
+               (if (not row)
+                   ""
+                   (let ((id (row-id row)))
+                     (cond
+                       ((and (pair? id) (eq? (car id) 'remote))  (nth id 1))
+                       ((and (pair? id) (eq? (car id) 'tab-buf)) (multiplexer-remote-buffer-host (nth id 2)))
+                       ((and (pair? id) (eq? (car id) 'buf))     (multiplexer-remote-buffer-host (nth id 1)))
+                       ((string? id)                             (multiplexer-remote-buffer-host id))
+                       (else "")))))
              (row-host-live (and (not (equal? row-host ""))
                                  (any? (lambda (h) (equal? (nth h 0) row-host)) hosts))))
         (cond
@@ -112,6 +250,7 @@
           (else (multiplexer-focus-host (nth (car hosts) 0)))))))
 
 (tabulated-setup-keys "ibuffer-mode")
+(define-key "ibuffer-mode" "s" 'ibuffer-sort)
 (define-key "ibuffer-mode" "d" 'ibuffer-kill)
 (define-key "ibuffer-mode" "x" 'ibuffer-kill)
 (define-key "ibuffer-mode" "g" 'ibuffer-revert)

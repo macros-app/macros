@@ -545,6 +545,14 @@ impl Editor {
                 );
             }
             SwitchToBufferNamed(name) => self.switch_to_buffer(&name, cx),
+            SwitchToBufferInTabGroup { tab_group_id, name } => {
+                self.switch_to_buffer_in_tab_group(tab_group_id, &name, cx);
+            }
+            SwitchTabGroup(id) => self.switch_workspace_tab(id, cx),
+            NewTabGroup => self.new_workspace_tab(cx),
+            CloseTabGroup => self.close_active_workspace_tab(cx),
+            NextTabGroup => self.next_workspace_tab(cx),
+            PreviousTabGroup => self.previous_workspace_tab(cx),
             KillBufferNamed(name) => self.kill_buffer_named_confirming(&name, cx),
             RetargetFileBuffers(old, new) => self.retarget_file_buffers(&old, &new, cx),
             SetMajorMode(mode) => {

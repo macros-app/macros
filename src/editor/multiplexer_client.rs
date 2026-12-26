@@ -2835,6 +2835,7 @@ impl Editor {
                                 "multiplexer--prompt-answer".into(),
                             )]),
                             preview: None,
+                            tab_group_id: None,
                         };
                         self.helm_open(prompt, vec![source], String::new(), cx);
                     }

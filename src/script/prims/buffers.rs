@@ -10,6 +10,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         queue,
         buffers,
         buffer_paths,
+        tab_groups,
         mode_parents,
         snapshot,
         ..
@@ -41,6 +42,97 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         queue,
         "switch-to-buffer",
         EditorCommand::SwitchToBufferNamed,
+    );
+    {
+        // `(tab-groups)` → ordered list of workspace tab groups:
+        // `((id label active? (buf1 buf2 …)) …)`.
+        let shared = tab_groups.clone();
+        let to_steel = |g: &TabGroupSnap| -> SteelVal {
+            let bufs: Vec<SteelVal> = g
+                .buffers
+                .iter()
+                .map(|b| SteelVal::StringV(b.clone().into()))
+                .collect();
+            SteelVal::ListV(
+                vec![
+                    SteelVal::IntV(g.id as isize),
+                    SteelVal::StringV(g.label.clone().into()),
+                    SteelVal::BoolV(g.active),
+                    SteelVal::ListV(bufs.into()),
+                ]
+                .into(),
+            )
+        };
+        reg.register_fn("tab-groups", move || -> SteelVal {
+            let groups = shared.lock().unwrap();
+            let list: Vec<SteelVal> = groups.iter().map(to_steel).collect();
+            SteelVal::ListV(list.into())
+        });
+    }
+    {
+        // `(current-tab-group)` → `(id label active? (buf1 buf2 …))` for the
+        // currently focused tab group, or `#f` when none is published.
+        let shared = tab_groups.clone();
+        reg.register_fn("current-tab-group", move || -> SteelVal {
+            let groups = shared.lock().unwrap();
+            match groups.iter().find(|g| g.active).or_else(|| groups.first()) {
+                Some(g) => {
+                    let bufs: Vec<SteelVal> = g
+                        .buffers
+                        .iter()
+                        .map(|b| SteelVal::StringV(b.clone().into()))
+                        .collect();
+                    SteelVal::ListV(
+                        vec![
+                            SteelVal::IntV(g.id as isize),
+                            SteelVal::StringV(g.label.clone().into()),
+                            SteelVal::BoolV(g.active),
+                            SteelVal::ListV(bufs.into()),
+                        ]
+                        .into(),
+                    )
+                }
+                None => SteelVal::BoolV(false),
+            }
+        });
+    }
+    {
+        // `(buffer-tab-group name)` → workspace tab group id containing `name`
+        // (preferring the active tab group when shown in multiple), or `#f`.
+        let shared = tab_groups.clone();
+        reg.register_fn("buffer-tab-group", move |name: String| -> SteelVal {
+            let groups = shared.lock().unwrap();
+            let hit = groups
+                .iter()
+                .find(|g| g.active && g.buffers.iter().any(|b| b == &name))
+                .or_else(|| {
+                    groups
+                        .iter()
+                        .find(|g| g.buffers.iter().any(|b| b == &name))
+                });
+            match hit {
+                Some(g) => SteelVal::IntV(g.id as isize),
+                None => SteelVal::BoolV(false),
+            }
+        });
+    }
+    // `(switch-to-buffer-in-tab-group id name)` — shift to workspace tab group
+    // `id` (if different from the focused group) and focus/show `name` there.
+    register_cmd!(
+        reg,
+        queue,
+        "switch-to-buffer-in-tab-group",
+        (id: isize, name: String) => EditorCommand::SwitchToBufferInTabGroup {
+            tab_group_id: id.max(0) as u64,
+            name,
+        }
+    );
+    // `(switch-tab-group id)` — switch directly to workspace tab group `id`.
+    register_cmd!(
+        reg,
+        queue,
+        "switch-tab-group",
+        (id: isize) => EditorCommand::SwitchTabGroup(id.max(0) as u64)
     );
     // `(edit-file-text path callback)` — read-modify-write a file that a buffer
     // may be visiting. Calls Steel fn `callback` with `path` and the file's

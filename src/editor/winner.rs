@@ -148,6 +148,9 @@ impl Editor {
             self.winner.observe(spec);
         } else {
             self.winner.clear();
+            for ws in &mut self.workspace_tabs {
+                ws.winner.clear();
+            }
         }
     }
 

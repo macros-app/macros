@@ -291,6 +291,22 @@ pub enum EditorCommand {
     SwitchBuffer,
     /// Switch to an open buffer by name (a Helm action / programmatic switch).
     SwitchToBufferNamed(String),
+    /// Switch to an open buffer inside a specific workspace tab group (shifting
+    /// to that tab group and focusing the pane showing `name`).
+    SwitchToBufferInTabGroup {
+        tab_group_id: u64,
+        name: String,
+    },
+    /// Switch directly to workspace tab group `id`.
+    SwitchTabGroup(u64),
+    /// Create a fresh workspace tab group (same as the title-bar `+` button).
+    NewTabGroup,
+    /// Close the active workspace tab group.
+    CloseTabGroup,
+    /// Switch to the next workspace tab group (wrapping).
+    NextTabGroup,
+    /// Switch to the previous workspace tab group (wrapping).
+    PreviousTabGroup,
     /// Kill a buffer by name (active or inactive).
     KillBufferNamed(String),
     /// A file or directory moved on disk from `.0` to `.1` (a dired rename):
@@ -1266,6 +1282,8 @@ pub enum EditorCommand {
     RestoreFileBuffers(Vec<(String, usize)>),
     /// Rebuild the window split tree (see [`LayoutSpec`]).
     SetWindowLayout(LayoutSpec),
+    /// Rebuild all workspace tab groups as `(active?, layout)` (desktop restore).
+    SetTabGroupLayouts(Vec<(bool, LayoutSpec)>),
     // --- Buffer Multiplexer (scheme/multiplexer.scm) ------------------------------
     /// Start hosting this Macros session over `"local-https"` or `"tailscale"`.
     MultiplexerHostStart {
@@ -1355,6 +1373,12 @@ impl EditorCommand {
                 | OpenFile(_)
                 | SwitchBuffer
                 | SwitchToBufferNamed(_)
+                | SwitchToBufferInTabGroup { .. }
+                | SwitchTabGroup(_)
+                | NewTabGroup
+                | CloseTabGroup
+                | NextTabGroup
+                | PreviousTabGroup
                 | KillBufferNamed(_)
                 | MultiplexerOpenRemoteBuffer { .. }
                 | MultiplexerOpenRemoteFile { .. }
@@ -1388,6 +1412,7 @@ impl EditorCommand {
                 | LspGoto { .. }
                 | RestoreFileBuffers(_)
                 | SetWindowLayout(_)
+                | SetTabGroupLayouts(_)
                 | AppendToBuffer { .. }
                 | AnvilReplOpen
                 | MakeTerminal { .. }
@@ -1468,6 +1493,9 @@ pub struct HelmSourceSpec {
     /// Optional Scheme fn name; given the selected candidate it returns the
     /// preview as a list of lines, shown in a side pane. `None` = no preview.
     pub preview: Option<String>,
+    /// Optional workspace tab group id associated with this source (so
+    /// selecting a buffer candidate shifts to that exact tab group).
+    pub tab_group_id: Option<u64>,
 }
 
 /// A window split tree as data — what `(window-layout)` returns and

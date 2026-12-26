@@ -285,12 +285,18 @@
                             "*dired-sidebar*" "dired-sidebar-mode" "dired-sidebar"
                             *dired-sidebar-quiet*)))
 
-;; Is the sidebar already on screen? Its buffer must still exist and its pane must
-;; still be live (the user may have killed either).
+;; The pane id showing `*dired-sidebar*` in the CURRENT tab group, or #f.
+;; Checking `get-buffer-window` instead of a single global pane id avoids
+;; colliding with another tab group that reuses the same numeric pane id (e.g. 0).
+(define (dired-sidebar-window-here)
+  (let ((w (get-buffer-window "*dired-sidebar*")))
+    (if (>= w 0) w #f)))
+
+;; Is the sidebar already on screen in the current tab group? Its buffer must
+;; still exist and be displayed in a pane of this tab group.
 (define (dired-sidebar-live?)
   (and (buffer-live? "*dired-sidebar*")
-       *dired-sidebar-window*
-       (member *dired-sidebar-window* (window-list))))
+       (if (dired-sidebar-window-here) #t #f)))
 
 ;; Open the tree in a 20%-wide sidebar on the left, pushing the current buffer into
 ;; an 80% pane on the right. Re-invoking just refocuses the sidebar, preserving the
@@ -307,31 +313,34 @@
             (else (loop (cdr es)))))))
 
 (define (dired-sidebar)
-  (if (dired-sidebar-live?)
-      (begin (select-window *dired-sidebar-window*) (dired-sidebar-render))
-      ;; Read the visited file BEFORE the split — afterward the tree buffer is
-      ;; active and buffer-file-name no longer points at the file we came from.
-      (let ((file (buffer-file-name)))
-        (set! *dired-sidebar-root* (dired-subtree-default-root))
-        ;; Reveal the current file: open its ancestor dirs so it shows in the tree
-        ;; ('() when there's no file, or it's outside the root).
-        (set! *dired-sidebar-expanded*
-              (if (equal? file "")
-                  '()
-                  (dired-subtree-ancestors *dired-sidebar-root* file)))
-        (set! *dired-sidebar-marks* '())
-        ;; Pin the tree to the frame's left edge: split the first (leftmost)
-        ;; window, not whichever pane happens to be selected. The split keeps
-        ;; that pane selected, so it (now the left 20%) is where the tree
-        ;; renders; the right 80% keeps its buffer.
-        (let ((win (car (window-list))))
-          (select-window win)
-          (set! *dired-sidebar-window* win))
-        (split-window-right-ratio 0.2)
-        (dired-sidebar-render)
-        ;; Land point on the revealed file (no-op if it isn't under the root).
-        (when (not (equal? file ""))
-          (dired-sidebar-goto-path file)))))
+  (let ((existing (dired-sidebar-window-here)))
+    (if (and (buffer-live? "*dired-sidebar*") existing)
+        (begin (set! *dired-sidebar-window* existing)
+               (select-window existing)
+               (dired-sidebar-render))
+        ;; Read the visited file BEFORE the split — afterward the tree buffer is
+        ;; active and buffer-file-name no longer points at the file we came from.
+        (let ((file (buffer-file-name)))
+          (set! *dired-sidebar-root* (dired-subtree-default-root))
+          ;; Reveal the current file: open its ancestor dirs so it shows in the tree
+          ;; ('() when there's no file, or it's outside the root).
+          (set! *dired-sidebar-expanded*
+                (if (equal? file "")
+                    '()
+                    (dired-subtree-ancestors *dired-sidebar-root* file)))
+          (set! *dired-sidebar-marks* '())
+          ;; Pin the tree to the frame's left edge: split the first (leftmost)
+          ;; window, not whichever pane happens to be selected. The split keeps
+          ;; that pane selected, so it (now the left 20%) is where the tree
+          ;; renders; the right 80% keeps its buffer.
+          (let ((win (car (window-list))))
+            (select-window win)
+            (set! *dired-sidebar-window* win))
+          (split-window-right-ratio 0.2)
+          (dired-sidebar-render)
+          ;; Land point on the revealed file (no-op if it isn't under the root).
+          (when (not (equal? file ""))
+            (dired-sidebar-goto-path file))))))
 (define (dired-sidebar-refresh) (dired-sidebar-render))
 
 ;; directory-changed-hook handler: re-render only when the sidebar buffer is alive

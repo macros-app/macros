@@ -44,6 +44,8 @@
 
 (define (row-id r)    (nth r 0))
 (define (row-cells r) (nth r 1))
+;; Optional 3rd element: a face name applied to the whole display line.
+(define (row-face r)  (if (> (length r) 2) (nth r 2) #f))
 
 ;; --- column formatting ------------------------------------------------------
 ;; Pad/truncate `s` to `width` display columns; #f width leaves it untouched
@@ -86,13 +88,22 @@
                       (tabulated-sort-rows (tab-rows st) idx (tab-sort-desc st))
                       (tab-rows st)))
          (header (tabulated-format titles widths))
-         (body (map (lambda (r) (tabulated-format (row-cells r) widths)) display)))
+         (body (map (lambda (r) (tabulated-format (row-cells r) widths)) display))
+         (row-faces
+           (let loop ((rs display) (line 1) (acc (list (list 0 "tabulated-header"))))
+             (if (null? rs)
+                 (reverse acc)
+                 (let ((f (row-face (car rs))))
+                   (loop (cdr rs) (+ line 1)
+                         (if (and f (string? f))
+                             (cons (list line f) acc)
+                             acc)))))))
     (tabulated-set! buffer
                     (list mode columns (tab-rows st) (tab-action st)
                           idx (tab-sort-desc st) display))
     (render-buffer buffer mode
                    (join-lines (cons header body))
-                   (list (list 0 "tabulated-header")))))
+                   row-faces)))
 
 ;; Public entry: store a fresh table and render it.
 (define (tabulated-render buffer mode columns rows action)

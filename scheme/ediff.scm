@@ -1,4 +1,4 @@
-;; requires: core
+;; requires: core helm
 
 ;; ediff — file diffing built on the Rust `diff-strings` primitive (the `similar`
 ;; crate), the Macros take on Emacs `ediff` / `diff-mode`.
@@ -247,10 +247,10 @@
       (message "ediff: pick two buffers first")))
 
 (define-command (ediff-buffers)
-  (completing-read "ediff buffer A: " (buffer-names) 'ediff--pick-a))
+  (helm (helm-local-buffer-sources (list (list "Ediff buffer A" 'ediff--pick-a)))))
 (define (ediff--pick-a a)
   (set! *ediff-a* a)
-  (completing-read "ediff buffer B: " (buffer-names) 'ediff--pick-b))
+  (helm (helm-local-buffer-sources (list (list "Ediff buffer B" 'ediff--pick-b)))))
 (define (ediff--pick-b b)
   (set! *ediff-b* b)
   (ediff--refresh))

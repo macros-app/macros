@@ -38,6 +38,7 @@ pub(super) fn helm_sources_from_specs(
                 raw,
                 action: HelmAction::Scheme(s.actions),
                 preview: s.preview,
+                tab_group_id: s.tab_group_id,
             }
         })
         .collect()
@@ -164,6 +165,7 @@ pub(super) enum HelmAction {
     ActionMenu {
         targets: Vec<String>,
         actions: Vec<(String, String)>,
+        tab_group_id: Option<u64>,
     },
     /// Jump to one of a set of LSP locations. The vec is parallel to the
     /// source's `candidates`; the accepted candidate's index selects the target.
@@ -192,6 +194,10 @@ pub(super) struct HelmSource {
     /// Name of a Scheme fn that returns the preview (as lines) for a candidate;
     /// `None` = this source has no preview pane.
     pub(super) preview: Option<String>,
+    /// Optional workspace tab group id associated with this source (used by
+    /// `list-buffers` / `helm-buffers` so selecting a buffer shifts to that
+    /// exact tab group even when the same buffer is visible in multiple groups).
+    pub(super) tab_group_id: Option<u64>,
 }
 
 /// An active Helm selection session (a generic completing-read UI): a prompt, a
@@ -543,6 +549,7 @@ impl Editor {
             raw: false,
             action: HelmAction::ExecuteCommand,
             preview: None,
+            tab_group_id: None,
         };
         self.helm_open("M-x ".to_string(), vec![source], String::new(), cx);
     }
@@ -778,6 +785,7 @@ impl Editor {
             return;
         };
         let action = helm.sources[source_index].action.clone();
+        let source_tab_group = helm.sources[source_index].tab_group_id;
         // The accepted candidate's index within the (unfiltered) source — native
         // actions use it to pick from their parallel target vec, since Helm
         // filters and reorders the visible matches.
@@ -785,11 +793,11 @@ impl Editor {
         // Multi-select: act on every marked candidate (in mark order), each with
         // its own source's default action. With none marked, fall back to the
         // single candidate under the cursor.
-        let targets: Vec<(String, String)> = if helm.marked.is_empty() {
+        let targets: Vec<(String, String, Option<u64>)> = if helm.marked.is_empty() {
             match &action {
                 HelmAction::Scheme(actions) => actions
                     .first()
-                    .map(|(_, f)| (f.clone(), candidate.clone()))
+                    .map(|(_, f)| (f.clone(), candidate.clone(), source_tab_group))
                     .into_iter()
                     .collect(),
                 _ => Vec::new(),
@@ -797,9 +805,14 @@ impl Editor {
         } else {
             helm.marked
                 .iter()
-                .filter_map(|(source, c)| match &helm.sources.get(*source)?.action {
-                    HelmAction::Scheme(actions) => Some((actions.first()?.1.clone(), c.clone())),
-                    _ => None,
+                .filter_map(|(source, c)| {
+                    let src = helm.sources.get(*source)?;
+                    match &src.action {
+                        HelmAction::Scheme(actions) => {
+                            Some((actions.first()?.1.clone(), c.clone(), src.tab_group_id))
+                        }
+                        _ => None,
+                    }
                 })
                 .collect()
         };
@@ -808,7 +821,13 @@ impl Editor {
         // their commands arrive via `apply_script_outcome`.
         match action {
             HelmAction::Scheme(_) => {
-                for (function, target) in &targets {
+                for (function, target, tab_group_id) in &targets {
+                    if function == "switch-to-buffer"
+                        && let Some(ws_id) = *tab_group_id
+                    {
+                        self.switch_to_buffer_in_tab_group(ws_id, target, cx);
+                        continue;
+                    }
                     // helm M-x (help.scm): note the command for `C-x z`.
                     if function == "execute-command" {
                         self.emacs_note_mx(target);
@@ -828,9 +847,19 @@ impl Editor {
                 }
                 self.script.dispatch_action(&candidate, None);
             }
-            HelmAction::ActionMenu { targets, actions } => {
+            HelmAction::ActionMenu {
+                targets,
+                actions,
+                tab_group_id,
+            } => {
                 if let Some((_, function)) = actions.iter().find(|(label, _)| label == &candidate) {
                     for target in &targets {
+                        if function == "switch-to-buffer"
+                            && let Some(ws_id) = tab_group_id
+                        {
+                            self.switch_to_buffer_in_tab_group(ws_id, target, cx);
+                            continue;
+                        }
                         if function == "open-file" {
                             self.prepare_right_split_for_file(target, cx);
                         }
@@ -886,6 +915,11 @@ impl Editor {
         if targets.is_empty() {
             targets.push(candidate);
         }
+        let tab_group_id = self
+            .helm
+            .as_ref()
+            .and_then(|h| h.sources.get(source_index))
+            .and_then(|s| s.tab_group_id);
         self.helm_open(
             "Action: ".to_string(),
             vec![HelmSource {
@@ -894,8 +928,13 @@ impl Editor {
                 annotations: HashMap::new(),
                 dynamic: None,
                 raw: false,
-                action: HelmAction::ActionMenu { targets, actions },
+                action: HelmAction::ActionMenu {
+                    targets,
+                    actions,
+                    tab_group_id,
+                },
                 preview: None,
+                tab_group_id: None,
             }],
             String::new(),
             cx,
@@ -987,6 +1026,7 @@ mod tests {
                 raw: false,
                 action: HelmAction::ExecuteCommand,
                 preview: None,
+                tab_group_id: None,
             }]
         };
         let all = HelmSession::new(String::new(), String::new(), sources(), 0, true);
@@ -1018,6 +1058,7 @@ mod tests {
                 raw: false,
                 action: HelmAction::ExecuteCommand,
                 preview: None,
+                tab_group_id: None,
             }]
         };
 
@@ -1060,6 +1101,7 @@ mod tests {
             raw: true,
             action: HelmAction::ExecuteCommand,
             preview: None,
+            tab_group_id: None,
         }];
         let out = HelmSession::new(String::new(), "nomatch".into(), sources, 0, true);
         assert_eq!(
@@ -1081,6 +1123,7 @@ mod tests {
             raw: false,
             action: HelmAction::ExecuteCommand,
             preview: None,
+            tab_group_id: None,
         }];
 
         assert_eq!(
@@ -1112,6 +1155,7 @@ mod tests {
             raw: false,
             action: HelmAction::ExecuteCommand,
             preview: None,
+            tab_group_id: None,
         }];
         let home = |tail: &str| crate::util::expand_tilde(&format!("~/{tail}"));
 
@@ -1152,6 +1196,7 @@ mod tests {
             raw: false,
             action: HelmAction::ExecuteCommand,
             preview: None,
+            tab_group_id: None,
         }];
 
         assert_eq!(helm_file_shadow_pattern(&sources, "foo//bar"), None);
@@ -1168,6 +1213,7 @@ mod tests {
             raw: false,
             action: HelmAction::Scheme(vec![("open".into(), "open-file".into())]),
             preview: None,
+            tab_group_id: None,
         }];
 
         let Some((action, target)) = helm_file_accept_target(&sources, "/tmp/new-file.rs") else {
@@ -1188,6 +1234,7 @@ mod tests {
             raw: false,
             action: HelmAction::Scheme(vec![("open".into(), "open-file".into())]),
             preview: None,
+            tab_group_id: None,
         }];
 
         assert_eq!(

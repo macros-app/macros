@@ -182,19 +182,36 @@ impl Editor {
 
     /// The live window tree as a [`LayoutSpec`].
     pub(super) fn session_layout(&self, layout: &WindowLayout) -> LayoutSpec {
+        self.session_layout_for(layout, &self.panes, self.selected_pane, true)
+    }
+
+    /// Serialize any workspace tab's window tree as a [`LayoutSpec`].
+    fn session_layout_for(
+        &self,
+        layout: &WindowLayout,
+        panes: &[Pane],
+        selected_pane: usize,
+        is_active_ws: bool,
+    ) -> LayoutSpec {
         match layout {
             WindowLayout::Leaf(id) => {
-                let buffer = if *id == self.selected_pane {
-                    self.active.name.clone()
+                let (buffer, point) = if is_active_ws && *id == selected_pane {
+                    (self.active.name.clone(), self.pane_point(*id))
+                } else if let Some(p) = panes.iter().find(|p| p.id == *id) {
+                    let pt = if is_active_ws {
+                        self.pane_point(*id)
+                    } else {
+                        p.point
+                    };
+                    (p.buffer.clone(), pt)
                 } else {
-                    self.pane(*id)
-                        .map_or_else(|| self.active.name.clone(), |p| p.buffer.clone())
+                    (self.active.name.clone(), 0)
                 };
                 LayoutSpec::Leaf {
                     path: self.session_path_of(&buffer),
                     buffer,
-                    point: self.pane_point(*id),
-                    selected: *id == self.selected_pane,
+                    point,
+                    selected: *id == selected_pane,
                 }
             }
             WindowLayout::Split {
@@ -202,8 +219,8 @@ impl Editor {
             } => LayoutSpec::Split {
                 vertical: axis.is_vertical(),
                 ratio: *ratio,
-                a: Box::new(self.session_layout(a)),
-                b: Box::new(self.session_layout(b)),
+                a: Box::new(self.session_layout_for(a, panes, selected_pane, is_active_ws)),
+                b: Box::new(self.session_layout_for(b, panes, selected_pane, is_active_ws)),
             },
         }
     }
@@ -240,13 +257,30 @@ impl Editor {
                 .map_or_else(|| self.cursor_offset(), |h| h.view.cursor);
             file_buffers.push((self.session_abs(path), point));
         }
+        let active_layout = self.session_layout(&self.layout);
+        let tab_group_layouts: Vec<(bool, LayoutSpec)> = self
+            .workspace_tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, ws)| {
+                if idx == self.active_workspace_idx {
+                    (true, active_layout.clone())
+                } else {
+                    (
+                        false,
+                        self.session_layout_for(&ws.layout, &ws.panes, ws.selected_pane, false),
+                    )
+                }
+            })
+            .collect();
         self.script.set_session(SessionState {
             minibuffer_history: self.minibuffer_history.entries().to_vec(),
             kill_ring: self.kill_ring.clone(),
             search_ring: self.session.search_ring.to_vec(),
             command_history: self.session.command_history.to_vec(),
             file_buffers,
-            layout: Some(self.session_layout(&self.layout)),
+            layout: Some(active_layout),
+            tab_group_layouts,
         });
     }
 
@@ -266,6 +300,7 @@ impl Editor {
             SetSessionRing { ring, items } => self.set_session_ring(&ring, items),
             RestoreFileBuffers(entries) => self.restore_file_buffers(entries, cx),
             SetWindowLayout(spec) => self.set_window_layout(spec, cx),
+            SetTabGroupLayouts(groups) => self.set_tab_group_layouts(groups, cx),
             other => return Err(other),
         }
         Ok(())
@@ -377,11 +412,12 @@ impl Editor {
         cx.notify();
     }
 
-    /// Build the pane tree for `spec`, pushing a fresh [`Pane`] per leaf.
-    /// Returns the layout and the id of the leaf marked selected (if any).
-    fn build_layout(
-        &mut self,
+    /// Build the pane tree for `spec`, pushing a fresh [`Pane`] per leaf using
+    /// `next_pane_id`. Returns the layout and the id of the leaf marked selected.
+    fn build_layout_with_counter(
+        &self,
         spec: &LayoutSpec,
+        next_pane_id: &mut usize,
         panes: &mut Vec<Pane>,
         selected: &mut Option<usize>,
     ) -> WindowLayout {
@@ -392,8 +428,8 @@ impl Editor {
                 point,
                 selected: is_selected,
             } => {
-                let id = self.next_pane_id;
-                self.next_pane_id += 1;
+                let id = *next_pane_id;
+                *next_pane_id += 1;
                 let wanted = if path.is_empty() {
                     None
                 } else {
@@ -414,7 +450,10 @@ impl Editor {
                 let name = by_path
                     .or_else(|| self.has_buffer(buffer).then(|| buffer.clone()))
                     .unwrap_or_else(|| self.active.name.clone());
-                panes.push(Pane::new(id, name, *point, px(0.)));
+                let snapped_point = self
+                    .doc(&name)
+                    .map_or(0, |d| crate::script::snap_byte(d.buffer.rope(), *point));
+                panes.push(Pane::new(id, name, snapped_point, px(0.)));
                 if *is_selected && selected.is_none() {
                     *selected = Some(id);
                 }
@@ -426,8 +465,8 @@ impl Editor {
                 a,
                 b,
             } => {
-                let a = self.build_layout(a, panes, selected);
-                let b = self.build_layout(b, panes, selected);
+                let a = self.build_layout_with_counter(a, next_pane_id, panes, selected);
+                let b = self.build_layout_with_counter(b, next_pane_id, panes, selected);
                 WindowLayout::Split {
                     axis: SplitAxis::from_vertical(*vertical),
                     ratio: ratio.clamp(0.1, 0.9),
@@ -445,9 +484,11 @@ impl Editor {
     /// re-point the perspectives title bar on its own.
     pub(super) fn set_window_layout(&mut self, spec: LayoutSpec, cx: &mut Context<Self>) {
         self.save_selected_pane();
+        let mut next_id = self.next_pane_id;
         let mut panes = Vec::new();
         let mut selected = None;
-        let layout = self.build_layout(&spec, &mut panes, &mut selected);
+        let layout = self.build_layout_with_counter(&spec, &mut next_id, &mut panes, &mut selected);
+        self.next_pane_id = next_id;
         let Some(target) = selected.or_else(|| panes.first().map(|p| p.id)) else {
             return;
         };
@@ -456,20 +497,101 @@ impl Editor {
             .find(|p| p.id == target)
             .map(|p| (p.buffer.clone(), p.point))
             .unwrap_or_default();
-        // Snap every pane's point into its buffer (a file may have shrunk).
-        for pane in &mut panes {
-            let rope = self.doc(&pane.buffer).map(|d| d.buffer.rope());
-            pane.point = rope.map_or(0, |r| crate::script::snap_byte(r, pane.point));
-        }
         self.layout = layout;
         self.panes = panes;
         self.pane_bounds.clear();
+        self.pane_card_bounds.borrow_mut().clear();
         self.selected_pane = target;
         if target_buffer != self.active.name {
-            self.switch_to_buffer_ex(&target_buffer, false, cx);
+            self.switch_to_buffer_in_current_pane(&target_buffer, false, cx);
         }
         let p = crate::script::snap_byte(self.active.buffer.rope(), target_point);
         self.move_to(p, cx);
+        self.sync_tab_groups();
+        cx.notify();
+    }
+
+    /// Replace all workspace tab groups from a saved desktop restore.
+    pub(super) fn set_tab_group_layouts(
+        &mut self,
+        groups: Vec<(bool, LayoutSpec)>,
+        cx: &mut Context<Self>,
+    ) {
+        if groups.is_empty() {
+            return;
+        }
+        if groups.len() == 1 {
+            let (_, spec) = groups.into_iter().next().unwrap();
+            self.set_window_layout(spec, cx);
+            return;
+        }
+        self.save_selected_pane();
+        let active_idx = groups.iter().position(|(a, _)| *a).unwrap_or(0);
+        let mut new_tabs = Vec::with_capacity(groups.len());
+        let mut live: Option<(WindowLayout, Vec<Pane>, usize, usize)> = None;
+
+        for (idx, (_, spec)) in groups.into_iter().enumerate() {
+            let mut next_pane_id = 0usize;
+            let mut panes = Vec::new();
+            let mut selected = None;
+            let layout =
+                self.build_layout_with_counter(&spec, &mut next_pane_id, &mut panes, &mut selected);
+            let Some(target) = selected.or_else(|| panes.first().map(|p| p.id)) else {
+                continue;
+            };
+            let id = self.next_workspace_id;
+            self.next_workspace_id += 1;
+            if idx == active_idx {
+                live = Some((layout, panes, target, next_pane_id));
+                new_tabs.push(WorkspaceTab {
+                    id,
+                    panes: Vec::new(),
+                    layout: WindowLayout::Leaf(0),
+                    selected_pane: 0,
+                    last_pane: None,
+                    next_pane_id: 1,
+                    winner: winner::Winner::default(),
+                });
+            } else {
+                new_tabs.push(WorkspaceTab {
+                    id,
+                    panes,
+                    layout,
+                    selected_pane: target,
+                    last_pane: None,
+                    next_pane_id,
+                    winner: winner::Winner::default(),
+                });
+            }
+        }
+
+        let Some((layout, panes, target, next_pane_id)) = live else {
+            return;
+        };
+        let (target_buffer, target_point) = panes
+            .iter()
+            .find(|p| p.id == target)
+            .map(|p| (p.buffer.clone(), p.point))
+            .unwrap_or_default();
+
+        self.workspace_tabs = new_tabs;
+        self.active_workspace_idx = active_idx;
+        self.layout = layout;
+        self.panes = panes;
+        self.selected_pane = target;
+        self.last_pane = None;
+        self.next_pane_id = next_pane_id;
+        self.winner = winner::Winner::default();
+        self.pane_bounds.clear();
+        self.pane_card_bounds.borrow_mut().clear();
+        self.pane_drag = None;
+        self.hovered_pane_title = None;
+        if target_buffer != self.active.name {
+            self.switch_to_buffer_in_current_pane(&target_buffer, false, cx);
+        }
+        let p = crate::script::snap_byte(self.active.buffer.rope(), target_point);
+        self.move_to(p, cx);
+        self.sync_tab_groups();
         cx.notify();
     }
 

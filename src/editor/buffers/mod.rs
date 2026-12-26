@@ -144,7 +144,8 @@ impl Editor {
 
     /// Publish the buffer list to Scheme (for `(buffer-names)`), plus the
     /// name → absolute path map for file-visiting buffers (`buffer-file-name-of`),
-    /// and notify `buffer-list-update-hook` listeners.
+    /// workspace tab groups (`(tab-groups)`), and notify `buffer-list-update-hook`
+    /// listeners.
     pub(super) fn sync_buffers(&mut self) {
         self.script.set_buffer_names(self.buffer_names());
         let abs = |p: &Path| -> String {
@@ -164,7 +165,14 @@ impl Editor {
             .filter_map(|d| Some((d.name.clone(), abs(d.path.as_deref()?))))
             .collect();
         self.script.set_buffer_paths(paths);
+        self.sync_tab_groups();
         self.run_hook("buffer-list-update-hook");
+    }
+
+    /// Publish the current workspace tab groups to Scheme without firing
+    /// `buffer-list-update-hook`.
+    pub(super) fn sync_tab_groups(&self) {
+        self.script.set_tab_groups(self.tab_group_snapshots());
     }
 
     pub fn buffer_name(&self) -> &str {
@@ -329,24 +337,63 @@ impl Editor {
         }
     }
 
-    /// `C-x <right>`: cycle forward through the buffer ring (the active buffer
-    /// goes to the back, the front buffer becomes active).
+    /// `C-x <right>`: cycle forward through buffers in the current tab group
+    /// (avoiding pulling buffers that belong to another tab group into this
+    /// pane). If every other buffer belongs to another tab group, shift to the
+    /// next tab group instead.
     pub(super) fn next_buffer(&mut self, cx: &mut Context<Self>) {
         if self.inactive.is_empty() {
             self.echo("No other buffer", cx);
+            return;
+        }
+        if let Some(idx) = self
+            .inactive
+            .iter()
+            .position(|d| self.find_buffer_in_other_tab_group(&d.name).is_none())
+        {
+            let target = self.inactive.remove(idx);
+            self.cycle_to(target, true, cx);
+            return;
+        }
+        if self.workspace_tabs.len() > 1 {
+            let next_idx = (self.active_workspace_idx + 1) % self.workspace_tabs.len();
+            let id = self.workspace_tabs[next_idx].id;
+            self.switch_workspace_tab(id, cx);
+            let name = self.active.name.clone();
+            self.echo(name, cx);
             return;
         }
         let target = self.inactive.remove(0);
         self.cycle_to(target, true, cx);
     }
 
-    /// `C-x <left>`: cycle backward (the active buffer goes to the front, the
-    /// back buffer becomes active) — the exact inverse of `next-buffer`.
+    /// `C-x <left>`: cycle backward — the exact inverse of `next-buffer`,
+    /// staying within the current tab group unless only other tab groups have
+    /// buffers.
     pub(super) fn previous_buffer(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.inactive.pop() else {
+        if self.inactive.is_empty() {
             self.echo("No other buffer", cx);
             return;
-        };
+        }
+        if let Some(idx) = self
+            .inactive
+            .iter()
+            .rposition(|d| self.find_buffer_in_other_tab_group(&d.name).is_none())
+        {
+            let target = self.inactive.remove(idx);
+            self.cycle_to(target, false, cx);
+            return;
+        }
+        if self.workspace_tabs.len() > 1 {
+            let len = self.workspace_tabs.len();
+            let prev_idx = (self.active_workspace_idx + len - 1) % len;
+            let id = self.workspace_tabs[prev_idx].id;
+            self.switch_workspace_tab(id, cx);
+            let name = self.active.name.clone();
+            self.echo(name, cx);
+            return;
+        }
+        let target = self.inactive.pop().unwrap();
         self.cycle_to(target, false, cx);
     }
 
@@ -375,13 +422,24 @@ impl Editor {
     /// buffer, and a visit while the same file's read is still in flight is
     /// dropped rather than racing to create a second buffer.
     pub(super) fn find_file(&mut self, input: &str, cx: &mut Context<Self>) {
+        self.find_file_ex(input, true, cx);
+    }
+
+    /// Like [`Self::find_file`], but opens an already-visiting file in the
+    /// currently selected pane rather than shifting to another tab group
+    /// (used by `find-file-other-window`, `C-x 4 f`).
+    pub(super) fn find_file_in_current_pane(&mut self, input: &str, cx: &mut Context<Self>) {
+        self.find_file_ex(input, false, cx);
+    }
+
+    fn find_file_ex(&mut self, input: &str, shift_tab_group: bool, cx: &mut Context<Self>) {
         let path = PathBuf::from(expand_path(input.trim()));
         if path.as_os_str().is_empty() {
             return;
         }
         let path = crate::remote::canonical(&path).unwrap_or(path);
         let identity = file_identity(&path);
-        if self.switch_to_visiting(&identity, cx) {
+        if self.switch_to_visiting_ex(&identity, shift_tab_group, cx) {
             return;
         }
         if !self.pending_opens.insert(identity.clone()) {
@@ -501,8 +559,18 @@ impl Editor {
     }
 
     /// If some buffer already visits the file `identity` (a [`file_identity`]),
-    /// show it and return `true`.
+    /// show it (shifting to its tab group if open in another tab group) and
+    /// return `true`.
     pub(super) fn switch_to_visiting(&mut self, identity: &Path, cx: &mut Context<Self>) -> bool {
+        self.switch_to_visiting_ex(identity, true, cx)
+    }
+
+    fn switch_to_visiting_ex(
+        &mut self,
+        identity: &Path,
+        shift_tab_group: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let visits = |doc: &Document| visits_identity(doc, identity);
         if visits(&self.active) {
             self.clear_pane_ephemeral(self.selected_pane);
@@ -510,6 +578,11 @@ impl Editor {
             return true;
         }
         if let Some(index) = self.inactive.iter().position(visits) {
+            let name = self.inactive[index].name.clone();
+            if shift_tab_group && self.switch_to_other_tab_group_for_buffer(&name, true, cx) {
+                self.echo(format!("Switched to {}", self.active.name), cx);
+                return true;
+            }
             self.activate(index, true, cx);
             self.echo(format!("Switched to {}", self.active.name), cx);
             return true;

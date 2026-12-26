@@ -358,14 +358,16 @@
     (multiplexer-host-set-buffer-shared name #t)))
 
 (define-command (multiplexer-share-buffer)
-  (helm (list (list "Share buffer" (buffer-names) 'multiplexer--share-buffer-callback))))
+  (helm (helm-local-buffer-sources
+          (list (list "Share buffer" 'multiplexer--share-buffer-callback)))))
 
 (define (multiplexer--hide-buffer-callback name)
   (when (not (equal? name ""))
     (multiplexer-host-set-buffer-shared name #f)))
 
 (define-command (multiplexer-hide-buffer)
-  (helm (list (list "Hide buffer from multiplexer" (buffer-names) 'multiplexer--hide-buffer-callback))))
+  (helm (helm-local-buffer-sources
+          (list (list "Hide buffer from multiplexer" 'multiplexer--hide-buffer-callback)))))
 
 ;; Remote prompt callback used by Rust when a remote Special buffer opens a prompt.
 (define (multiplexer--prompt-answer val)

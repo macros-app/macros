@@ -158,19 +158,30 @@
   ;; The layout is published on demand; read it in the callback.
   (session-refresh 'reg--window-save))
 (define (reg--window-save)
-  (let ((layout (window-layout)) (r *reg-window-target*))
+  (let ((layout (window-layout))
+        (r *reg-window-target*)
+        (group (current-tab-group)))
     (when (and r layout)
-      (set-register r (cons "window" layout))
+      (set-register r (list "window" (and group (car group)) layout))
       (message (string-append "Saved window configuration to register " r)))))
 
 ;; C-x r j — jump to a position register (switching buffer, or re-visiting
-;; its file if the buffer is gone) or restore a window configuration.
+;; its file if the buffer is gone) or restore a window configuration (shifting
+;; back to its saved tab group first when that tab group still exists).
 (define-command (jump-to-register)
   (reg--prompt "Jump to register: " 'jump-to-register-finish))
 (define (jump-to-register-finish r)
   (let ((v (get-register r)))
     (cond ((not v) (message (string-append "Register " r " is empty")))
-          ((equal? (reg--kind v) "window") (set-window-layout (cdr v)))
+          ((equal? (reg--kind v) "window")
+           ;; Support both new `("window" tab-group-id layout)` and legacy `("window" . layout)`.
+           (if (and (list? v) (>= (length v) 3))
+               (let ((gid (list-ref v 1))
+                     (layout (list-ref v 2)))
+                 (when (and gid (any? (lambda (g) (equal? (car g) gid)) (tab-groups)))
+                   (switch-tab-group gid))
+                 (set-window-layout layout))
+               (set-window-layout (cdr v))))
           ((equal? (reg--kind v) "point")
            (let ((buf (list-ref v 1)) (path (list-ref v 2))
                  (pos (marker-position (list-ref v 3))))

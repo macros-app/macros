@@ -1390,7 +1390,9 @@ impl Editor {
                 self.split_window(axis, cx);
                 self.select_pane(new_id, cx);
                 match target {
-                    BufferSplitTarget::Local(name) => self.switch_to_buffer(&name, cx),
+                    BufferSplitTarget::Local(name) => {
+                        self.switch_to_buffer_in_current_pane(&name, true, cx);
+                    }
                     BufferSplitTarget::Remote { alias, remote_name } => {
                         self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
                     }

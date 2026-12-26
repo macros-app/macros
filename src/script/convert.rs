@@ -487,12 +487,15 @@ pub(crate) fn parse_helm_source(value: &SteelVal) -> Option<HelmSourceSpec> {
 
     // Optional 4th element: a preview fn name.
     let preview = items.get(3).and_then(steel_string);
+    // Optional 5th element: an associated workspace tab group id.
+    let tab_group_id = items.get(4).and_then(steel_index).map(|id| id as u64);
 
     Some(HelmSourceSpec {
         name,
         candidates,
         actions,
         preview,
+        tab_group_id,
     })
 }
 

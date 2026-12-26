@@ -2149,4 +2149,318 @@ mod startup_buffer {
             out.commands
         );
     }
+
+    #[test]
+    fn list_buffers_and_ibuffer_group_by_tab_group_with_indented_buffers() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::startup_scripts() {
+            engine.eval(src).expect("startup script failed");
+        }
+        engine.set_buffer_names(vec![
+            "main.rs".into(),
+            "panes.rs".into(),
+            "notes.md".into(),
+            "*scratch*".into(),
+        ]);
+        engine.set_tab_groups(vec![
+            TabGroupSnap {
+                id: 1,
+                label: "macros".into(),
+                active: false,
+                buffers: vec!["main.rs".into(), "panes.rs".into()],
+            },
+            TabGroupSnap {
+                id: 2,
+                label: "notes.md".into(),
+                active: true,
+                buffers: vec!["notes.md".into()],
+            },
+        ]);
+
+        // 1. `(tab-groups)`, `(current-tab-group)`, and `(buffer-tab-group)` expose live groups.
+        assert_eq!(
+            engine
+                .eval(r#"(buffer-tab-group "panes.rs")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            engine
+                .eval(r#"(buffer-tab-group "notes.md")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            engine
+                .eval(r#"(buffer-tab-group "*scratch*")"#)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#false")
+        );
+
+        // 2. `(list-buffers)` builds one Helm source per tab group (carrying its
+        //    tab_group_id) plus "Other Buffers" for unattached buffers.
+        let out = engine.eval("(list-buffers)").unwrap();
+        let specs = match out.commands.as_slice() {
+            [EditorCommand::Helm(specs)] => specs,
+            other => panic!("expected Helm command from list-buffers, got {other:?}"),
+        };
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].name, "macros");
+        assert_eq!(specs[0].tab_group_id, Some(1));
+        assert_eq!(specs[1].name, "notes.md (active)");
+        assert_eq!(specs[1].tab_group_id, Some(2));
+        assert_eq!(specs[2].name, "Other Buffers");
+        assert_eq!(specs[2].tab_group_id, None);
+
+        // 3. `(ibuffer)` renders tab group names unindented above 2-space-indented
+        //    buffer names, with header faces on group rows.
+        let ibuf = engine.eval("(ibuffer)").unwrap();
+        let (text, faces) = ibuf
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::RenderBuffer {
+                    name,
+                    text,
+                    line_faces,
+                    ..
+                } if name == "*Ibuffer*" => Some((text.clone(), line_faces.clone())),
+                _ => None,
+            })
+            .expect("ibuffer should render *Ibuffer*");
+        let lines: Vec<&str> = text.lines().collect();
+        // Line 0: table header; Line 1: macros; Line 2: "  main.rs"; Line 3: "  panes.rs";
+        // Line 4: notes.md; Line 5: "  notes.md"; Line 6: Other Buffers; Line 7: "  *scratch*".
+        assert!(lines[1].starts_with("macros"), "line 1: {}", lines[1]);
+        assert!(lines[2].starts_with("  main.rs"), "line 2: {}", lines[2]);
+        assert!(lines[3].starts_with("  panes.rs"), "line 3: {}", lines[3]);
+        assert!(lines[4].starts_with("notes.md"), "line 4: {}", lines[4]);
+        assert!(lines[5].starts_with("  notes.md"), "line 5: {}", lines[5]);
+        assert!(
+            lines[6].starts_with("Other Buffers"),
+            "line 6: {}",
+            lines[6]
+        );
+        assert!(lines[7].starts_with("  *scratch*"), "line 7: {}", lines[7]);
+        assert!(faces.contains(&(1, "tabulated-header".to_string())));
+        assert!(faces.contains(&(4, "tabulated-header".to_string())));
+        assert!(faces.contains(&(6, "tabulated-header".to_string())));
+
+        // 4. RET on an indented buffer row in another tab group emits SwitchToBufferInTabGroup.
+        engine.set_snapshot(EditorSnapshot {
+            name: "*Ibuffer*".into(),
+            line: 2, // "  main.rs" under tab group 1
+            ..EditorSnapshot::default()
+        });
+        let visit_buf = engine.eval("(tabulated-visit)").unwrap();
+        assert!(
+            matches!(
+                visit_buf.commands.as_slice(),
+                [EditorCommand::SwitchToBufferInTabGroup { tab_group_id: 1, name }]
+                if name == "main.rs"
+            ),
+            "expected SwitchToBufferInTabGroup(1, main.rs), got {:?}",
+            visit_buf.commands
+        );
+
+        // 5. RET on a tab group header row emits SwitchTabGroup.
+        engine.set_snapshot(EditorSnapshot {
+            name: "*Ibuffer*".into(),
+            line: 1, // "macros" header
+            ..EditorSnapshot::default()
+        });
+        let visit_group = engine.eval("(tabulated-visit)").unwrap();
+        assert!(
+            matches!(
+                visit_group.commands.as_slice(),
+                [EditorCommand::SwitchTabGroup(1)]
+            ),
+            "expected SwitchTabGroup(1), got {:?}",
+            visit_group.commands
+        );
+
+        // 6. `d` on an indented buffer row kills the real buffer name (unindented).
+        engine.set_snapshot(EditorSnapshot {
+            name: "*Ibuffer*".into(),
+            line: 3, // "  panes.rs"
+            ..EditorSnapshot::default()
+        });
+        let kill_out = engine.eval("(ibuffer-kill)").unwrap();
+        assert!(
+            kill_out
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::KillBufferNamed(n) if n == "panes.rs")),
+            "expected KillBufferNamed(panes.rs), got {:?}",
+            kill_out.commands
+        );
+    }
+
+    #[test]
+    fn tab_group_aware_sidebar_desktop_pickers_commands_and_registers() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::startup_scripts() {
+            engine.eval(src).expect("startup script failed");
+        }
+        engine.set_buffer_names(vec![
+            "main.rs".into(),
+            "notes.md".into(),
+            "*dired-sidebar*".into(),
+        ]);
+        engine.set_tab_groups(vec![
+            TabGroupSnap {
+                id: 1,
+                label: "macros".into(),
+                active: false,
+                buffers: vec!["main.rs".into(), "*dired-sidebar*".into()],
+            },
+            TabGroupSnap {
+                id: 2,
+                label: "notes.md".into(),
+                active: true,
+                buffers: vec!["notes.md".into()],
+            },
+        ]);
+
+        // 1. `dired-sidebar`: pane id 0 exists in Tab Group 2, but it shows `notes.md`,
+        //    NOT `*dired-sidebar*`. `dired-sidebar-live?` must be #false so invoking
+        //    `dired-sidebar` splits instead of overwriting `notes.md`.
+        engine.eval("(set! *dired-sidebar-window* 0)").unwrap();
+        engine.set_snapshot(EditorSnapshot {
+            name: "notes.md".into(),
+            windows: vec![0],
+            selected_window: 0,
+            window_buffers: vec![(0, "notes.md".into())],
+            ..Default::default()
+        });
+        assert_eq!(
+            engine
+                .eval("(dired-sidebar-live?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#false")
+        );
+
+        // 2. Interactive tab-group commands exist and `tab-group-switch` opens a Helm picker.
+        let sw = engine.eval("(tab-group-switch)").unwrap();
+        assert!(
+            matches!(sw.commands.as_slice(), [EditorCommand::Helm(s)] if s[0].name == "Tab Groups")
+        );
+        let jump_tg = engine
+            .eval(r#"(helm--switch-tab-group-by-label "macros")"#)
+            .unwrap();
+        assert!(matches!(
+            jump_tg.commands.as_slice(),
+            [EditorCommand::SwitchTabGroup(1)]
+        ));
+        for (cmd, expected) in [
+            ("(tab-group-new)", EditorCommand::NewTabGroup),
+            ("(tab-group-close)", EditorCommand::CloseTabGroup),
+            ("(tab-group-next)", EditorCommand::NextTabGroup),
+            ("(tab-group-previous)", EditorCommand::PreviousTabGroup),
+        ] {
+            let out = engine.eval(cmd).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&out.commands[0]),
+                std::mem::discriminant(&expected),
+                "command {cmd}: {:?}",
+                out.commands
+            );
+        }
+
+        // 3. Other buffer pickers (`C-x 4 b`, `C-x 4 C-o`, `ediff-buffers`,
+        //    `multiplexer-share-buffer`) group by tab group via Helm.
+        for call in [
+            "(switch-to-buffer-other-window)",
+            "(display-buffer)",
+            "(ediff-buffers)",
+            "(multiplexer-share-buffer)",
+            "(multiplexer-hide-buffer)",
+        ] {
+            let out = engine.eval(call).unwrap();
+            match out.commands.as_slice() {
+                [EditorCommand::Helm(specs)] => {
+                    assert_eq!(specs[0].name, "macros", "{call}");
+                    assert_eq!(specs[1].name, "notes.md (active)", "{call}");
+                }
+                other => panic!("{call} should open tab-grouped Helm, got {other:?}"),
+            }
+        }
+
+        // 4. Window configuration register records tab group id and switches back on jump.
+        let layout = LayoutSpec::Leaf {
+            buffer: "notes.md".into(),
+            path: "/tmp/notes.md".into(),
+            point: 5,
+            selected: true,
+        };
+        engine.set_session(SessionState {
+            layout: Some(layout.clone()),
+            ..Default::default()
+        });
+        engine
+            .eval(r#"(set! *reg-window-target* "w") (reg--window-save)"#)
+            .unwrap();
+        let jump = engine.eval(r#"(jump-to-register-finish "w")"#).unwrap();
+        assert!(
+            matches!(
+                jump.commands.as_slice(),
+                [
+                    EditorCommand::SwitchTabGroup(2),
+                    EditorCommand::SetWindowLayout(_)
+                ]
+            ),
+            "expected SwitchTabGroup(2) then SetWindowLayout, got {:?}",
+            jump.commands
+        );
+
+        // 5. Desktop serialize/parse/restore preserves multiple tab groups.
+        let dir = TempDir::new("desktop-tab-groups");
+        let f1 = dir.join("a.rs");
+        let f2 = dir.join("b.rs");
+        std::fs::write(&f1, "a\n").unwrap();
+        std::fs::write(&f2, "b\n").unwrap();
+        let f1_s = f1.to_string_lossy().into_owned();
+        let f2_s = f2.to_string_lossy().into_owned();
+        let l1 = LayoutSpec::Leaf {
+            buffer: "a.rs".into(),
+            path: f1_s.clone(),
+            point: 1,
+            selected: true,
+        };
+        let l2 = LayoutSpec::Leaf {
+            buffer: "b.rs".into(),
+            path: f2_s.clone(),
+            point: 2,
+            selected: true,
+        };
+        engine.set_session(SessionState {
+            file_buffers: vec![(f1_s, 1), (f2_s, 2)],
+            layout: Some(l2.clone()),
+            tab_group_layouts: vec![(false, l1.clone()), (true, l2.clone())],
+            ..Default::default()
+        });
+        let restored = engine
+            .eval(
+                "(desktop-restore (desktop-parse (desktop-serialize (session-file-buffers) \
+                 (window-layout) #f (tab-group-layouts))))",
+            )
+            .unwrap();
+        assert!(
+            restored.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::SetTabGroupLayouts(gs)
+                    if gs.len() == 2 && !gs[0].0 && gs[1].0 && gs[0].1 == l1 && gs[1].1 == l2
+            )),
+            "expected SetTabGroupLayouts with 2 groups, got {:?}",
+            restored.commands
+        );
+    }
 }

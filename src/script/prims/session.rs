@@ -208,6 +208,50 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         });
     }
     {
+        // (tab-group-layouts) → ((active? layout) …) for all workspace tab groups.
+        let shared = session.clone();
+        reg.register_fn("tab-group-layouts", move || -> SteelVal {
+            let state = shared.lock().unwrap();
+            SteelVal::ListV(
+                state
+                    .tab_group_layouts
+                    .iter()
+                    .map(|(active, spec)| {
+                        SteelVal::ListV(vec![SteelVal::BoolV(*active), layout_to_steel(spec)].into())
+                    })
+                    .collect(),
+            )
+        });
+    }
+    {
+        // (set-tab-group-layouts '((active? layout) …)) → #t if parsed and queued.
+        let q = queue.clone();
+        reg.register_fn("set-tab-group-layouts", move |groups: SteelVal| -> bool {
+            let Some(items) = steel_list(&groups) else {
+                return false;
+            };
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in &items {
+                let Some(parts) = steel_list(item) else {
+                    return false;
+                };
+                if parts.len() < 2 {
+                    return false;
+                }
+                let active = truthy(&parts[0]);
+                let Some(spec) = steel_to_layout(&parts[1]) else {
+                    return false;
+                };
+                parsed.push((active, spec));
+            }
+            if parsed.is_empty() {
+                return false;
+            }
+            q.push(EditorCommand::SetTabGroupLayouts(parsed));
+            true
+        });
+    }
+    {
         // (restore-file-buffers '((path point) …)): visit files in the
         // background without switching; missing files are skipped.
         register_cmd!(reg, queue, "restore-file-buffers", (entries: SteelVal) => {

@@ -419,7 +419,10 @@ impl Editor {
         }
     }
 
-    /// `C-x b`: switch to an already-open buffer by name.
+    /// `C-x b`: switch to an already-open buffer by name. If the buffer is
+    /// displayed in a different workspace tab group (and not in the currently
+    /// focused group), shifts to that tab group and focuses its pane instead of
+    /// pulling the buffer into the current pane.
     pub(in crate::editor) fn switch_to_buffer(&mut self, name: &str, cx: &mut Context<Self>) {
         self.switch_to_buffer_ex(name, true, cx);
     }
@@ -427,8 +430,28 @@ impl Editor {
     /// [`switch_to_buffer`](Self::switch_to_buffer) with explicit intent:
     /// `deliberate` is false when a pane-focus change (`select_pane`) surfaces a
     /// buffer, so the perspectives title bar doesn't follow that incidental
-    /// activation into another project.
+    /// activation into another project (and never shifts tab groups).
     pub(in crate::editor) fn switch_to_buffer_ex(
+        &mut self,
+        name: &str,
+        deliberate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.trim();
+        if name == self.active.name {
+            cx.notify();
+            return;
+        }
+        if deliberate && self.switch_to_other_tab_group_for_buffer(name, true, cx) {
+            return;
+        }
+        self.switch_to_buffer_in_current_pane(name, deliberate, cx);
+    }
+
+    /// Switch the currently selected pane to `name` without shifting workspace
+    /// tab groups (for explicit in-place operations like `new_workspace_tab`,
+    /// `switch_to_buffer_other_window`, and "Open in Split").
+    pub(in crate::editor) fn switch_to_buffer_in_current_pane(
         &mut self,
         name: &str,
         deliberate: bool,
@@ -1266,6 +1289,13 @@ impl Editor {
         let replacement_idx = self
             .pane_previous_buffer(selected_pane)
             .and_then(|name| self.inactive_index(&name))
+            .or_else(|| {
+                // Prefer an unattached buffer not displayed in any other pane
+                // (neither in this tab group nor in another tab group).
+                self.inactive
+                    .iter()
+                    .rposition(|doc| !self.buffer_in_any_other_pane(Some(selected_pane), &doc.name))
+            })
             .or_else(|| {
                 self.inactive.iter().rposition(|doc| {
                     !self

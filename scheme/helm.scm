@@ -63,11 +63,51 @@
 (define (helm-remote-buffers-for alias)
   (helm (list (helm-remote-source-for alias (multiplexer-remote-buffers)))))
 
+;; Build Helm sources for local buffers grouped by workspace tab group. Each
+;; tab group becomes a source header with its buffers indented underneath; any
+;; remaining live buffers not shown in a tab group pane appear under
+;; "Other Buffers". The 5th source element passes the tab group id so selecting
+;; a buffer shifts to that tab group instead of moving it into the current pane.
+(define (helm-local-buffer-sources actions)
+  (let ((all-names (buffer-names))
+        (groups (tab-groups)))
+    (if (null? groups)
+        (list (list "Default" (map helm-buffer-candidate all-names) actions))
+        (let* ((multi? (> (length groups) 1))
+               (group-sources
+                 (let loop ((gs groups) (acc '()))
+                   (if (null? gs)
+                       (reverse acc)
+                       (let* ((g (car gs))
+                              (id (nth g 0))
+                              (label (nth g 1))
+                              (active? (nth g 2))
+                              (bufs (filter (lambda (b) (member b all-names)) (nth g 3)))
+                              (title (if (and multi? active?)
+                                         (string-append label " (active)")
+                                         label)))
+                         (loop (cdr gs)
+                               (if (null? bufs)
+                                   acc
+                                   (cons (list title (map helm-buffer-candidate bufs) actions #f id)
+                                         acc)))))))
+               (grouped-names
+                 (let loop ((gs groups) (acc '()))
+                   (if (null? gs)
+                       acc
+                       (loop (cdr gs) (append acc (nth (car gs) 3))))))
+               (others (filter (lambda (b) (not (member b grouped-names))) all-names))
+               (other-sources
+                 (if (null? others)
+                     '()
+                     (list (list "Other Buffers" (map helm-buffer-candidate others) actions)))))
+          (append group-sources other-sources)))))
+
 (define (helm-buffers)
   (let* ((focused (multiplexer-focused-host))
-         (cands (map helm-buffer-candidate (buffer-names)))
          (actions (list (list "Switch to buffer" 'switch-to-buffer)
-                        (list "Kill buffer"      'kill-buffer-named))))
+                        (list "Kill buffer"      'kill-buffer-named)))
+         (local-srcs (helm-local-buffer-sources actions)))
     (if (not (equal? focused ""))
         (let* ((all-remote (multiplexer-remote-buffers))
                (focused-src (helm-remote-source-for focused all-remote))
@@ -76,15 +116,41 @@
                (other-srcs (map (lambda (h) (helm-remote-source-for (nth h 0) all-remote))
                                 other-hosts)))
           (helm (cons focused-src
-                      (append other-srcs
-                              (list (list "Local Buffers" cands actions))))))
-        (helm (cons (list "Buffers" cands actions)
-                    (helm-remote-buffer-sources))))))
+                      (append other-srcs local-srcs))))
+        (helm (append local-srcs (helm-remote-buffer-sources))))))
 
 ;; Familiar aliases (Emacs names) for the same picker.
 (define (helm-buffers-list) (helm-buffers))
 (define (helm-mini)         (helm-buffers))
 (define (list-buffers)      (helm-buffers))
+
+;; Interactive tab-group switcher: pick a workspace tab group by its label
+;; (with its buffers shown as dimmed marginalia) and switch directly to it.
+(define (helm--switch-tab-group-by-label label)
+  (let loop ((gs (tab-groups)))
+    (cond
+      ((null? gs) (message (string-append "No tab group named " label)))
+      ((equal? (nth (car gs) 1) label) (switch-tab-group (nth (car gs) 0)))
+      (else (loop (cdr gs))))))
+
+(define (tab-group-switch)
+  (let ((groups (tab-groups)))
+    (if (null? groups)
+        (message "No tab groups")
+        (let ((cands
+                (map (lambda (g)
+                       (let* ((label (nth g 1))
+                              (active? (nth g 2))
+                              (bufs (nth g 3))
+                              (summary (string-join bufs ", "))
+                              (ann (if active?
+                                       (if (equal? summary "")
+                                           "active"
+                                           (string-append "active · " summary))
+                                       summary)))
+                         (if (equal? ann "") label (list label ann))))
+                     groups)))
+          (helm (list (list "Tab Groups" cands 'helm--switch-tab-group-by-label)))))))
 
 ;; Make C-x b the Helm buffer picker (overrides the minibuffer switch-buffer).
 (define-key "fundamental" "ctrl-x b" 'helm-buffers)
@@ -236,6 +302,7 @@
 (register-command 'helm-buffers-list)
 (register-command 'helm-mini)
 (register-command 'list-buffers)
+(register-command 'tab-group-switch)
 (register-command 'helm-find-files)
 (register-command 'helm-find-file-prompt)
 (register-command 'helm-recentf)

@@ -1062,6 +1062,125 @@ impl Editor {
         }
     }
 
+    /// Publishable workspace tab-group snapshots for Scheme (`(tab-groups)`),
+    /// matching the title-bar tab group labels and pane ordering.
+    ///
+    /// - In single-workspace, single-pane mode, returns a single `"Default"`
+    ///   group containing all open local buffers (active buffer first).
+    /// - When multiple workspace tab groups or split panes exist, returns one
+    ///   entry per workspace tab group with its title-bar label (disambiguated
+    ///   with `" (2)"`, … on duplicates) and its panes' live buffers in pane
+    ///   creation order.
+    pub(in crate::editor) fn tab_group_snapshots(&self) -> Vec<crate::script::TabGroupSnap> {
+        if self.workspace_tabs.is_empty() {
+            return Vec::new();
+        }
+        let single_pane_single_ws = self.workspace_tabs.len() == 1 && self.panes.len() == 1;
+        if single_pane_single_ws {
+            let buffers: Vec<String> = self
+                .docs()
+                .filter(|d| d.remote.is_none())
+                .map(|d| d.name.clone())
+                .collect();
+            return vec![crate::script::TabGroupSnap {
+                id: self.workspace_tabs[0].id,
+                label: local_computer_label().to_string(),
+                active: true,
+                buffers,
+            }];
+        }
+
+        let mut raw_groups: Vec<(u64, String, bool, Vec<String>)> =
+            Vec::with_capacity(self.workspace_tabs.len());
+        let mut label_counts: HashMap<String, usize> = HashMap::new();
+
+        for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+            let is_active_ws = ws_idx == self.active_workspace_idx;
+            let panes_slice = if is_active_ws { &self.panes } else { &ws.panes };
+            if panes_slice.is_empty() {
+                continue;
+            }
+            let mut ordered_panes: Vec<(&Pane, &Document, BufferTabTier)> = panes_slice
+                .iter()
+                .filter_map(|p| {
+                    let doc = self.doc_by_name(&p.buffer)?;
+                    Some((p, doc, doc_tab_tier(doc)))
+                })
+                .collect();
+            if ordered_panes.is_empty() {
+                continue;
+            }
+            ordered_panes.sort_by_key(|(p, _, _)| p.id);
+
+            let has_non_placeholder = ordered_panes
+                .iter()
+                .any(|(_, _, tier)| *tier != BufferTabTier::Placeholder);
+            let visible_panes: Vec<(&Pane, &Document, BufferTabTier)> = if has_non_placeholder {
+                ordered_panes
+                    .into_iter()
+                    .filter(|(_, _, tier)| *tier != BufferTabTier::Placeholder)
+                    .collect()
+            } else {
+                ordered_panes
+            };
+
+            let mut buffers: Vec<String> = Vec::with_capacity(visible_panes.len());
+            for (_, doc, _) in &visible_panes {
+                if !buffers.contains(&doc.name) {
+                    buffers.push(doc.name.clone());
+                }
+            }
+
+            let mut prioritized = visible_panes.clone();
+            prioritized.sort_by_key(|(p, _, tier)| (*tier, p.id));
+            let first_dir = prioritized
+                .iter()
+                .find_map(|(_, doc, _)| self.doc_directory(doc));
+            let lead_doc = prioritized[0].1;
+            let label = if visible_panes.len() >= 2 {
+                if let Some(dir) = &first_dir {
+                    dir.file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| lead_doc.name.clone())
+                } else {
+                    lead_doc.name.clone()
+                }
+            } else {
+                lead_doc.name.clone()
+            };
+
+            *label_counts.entry(label.clone()).or_insert(0) += 1;
+            raw_groups.push((ws.id, label, is_active_ws, buffers));
+        }
+
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        raw_groups
+            .into_iter()
+            .map(|(id, base_label, active, buffers)| {
+                let count = label_counts.get(&base_label).copied().unwrap_or(1);
+                let label = if count > 1 {
+                    let n = seen.entry(base_label.clone()).or_insert(0);
+                    *n += 1;
+                    if *n == 1 {
+                        base_label
+                    } else {
+                        format!("{base_label} ({n})")
+                    }
+                } else {
+                    base_label
+                };
+                crate::script::TabGroupSnap {
+                    id,
+                    label,
+                    active,
+                    buffers,
+                }
+            })
+            .collect()
+    }
+
     /// Ordered workspace / buffer pill tabs for the currently active host:
     /// - When a local buffer is selected, each multi-panel workspace collapses
     ///   all of its panels into one workspace tab (with stacked tilted icons in

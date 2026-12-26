@@ -288,7 +288,7 @@ impl Editor {
         }
         let target = self.other_window_for_display(cx);
         self.select_pane(target, cx);
-        self.find_file(path, cx);
+        self.find_file_in_current_pane(path, cx);
     }
 
     /// `C-x 4 b`: show a buffer in another window, and select it.
@@ -300,7 +300,7 @@ impl Editor {
         }
         let target = self.other_window_for_display(cx);
         self.select_pane(target, cx);
-        self.switch_to_buffer(name, cx);
+        self.switch_to_buffer_in_current_pane(name, true, cx);
         self.clear_pane_ephemeral(target);
     }
 
@@ -322,6 +322,7 @@ impl Editor {
             pane.point = point;
             pane.scroll = px(0.0);
         }
+        self.sync_tab_groups();
         cx.notify();
     }
 

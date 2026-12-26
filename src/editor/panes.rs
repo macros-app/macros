@@ -583,17 +583,26 @@ impl Editor {
             return;
         }
         let identity = super::buffers::file_identity(&path);
-        let existing_pane = self
-            .docs()
-            .find(|d| {
-                d.path
-                    .as_deref()
-                    .is_some_and(|p| super::buffers::file_identity(p) == identity)
-            })
-            .and_then(|d| self.panes.iter().find(|p| p.buffer == d.name).map(|p| p.id));
-        if let Some(pane_id) = existing_pane {
-            self.select_pane(pane_id, cx);
-            return;
+        let existing_doc = self.docs().find(|d| {
+            d.path
+                .as_deref()
+                .is_some_and(|p| super::buffers::file_identity(p) == identity)
+        });
+        if let Some(doc) = existing_doc {
+            if let Some(pane_id) = self
+                .panes
+                .iter()
+                .find(|p| p.buffer == doc.name)
+                .map(|p| p.id)
+            {
+                self.select_pane(pane_id, cx);
+                return;
+            }
+            // Already open in another tab group: don't split the current group —
+            // let `find_file` -> `switch_to_visiting` shift to that tab group.
+            if self.find_buffer_in_other_tab_group(&doc.name).is_some() {
+                return;
+            }
         }
         self.split_right_for_minibuffer_open(cx);
     }
@@ -658,11 +667,13 @@ impl Editor {
         let saved_selected = self.selected_pane;
         let saved_last = self.last_pane;
         let saved_next = self.next_pane_id;
+        let saved_winner = std::mem::take(&mut self.winner);
         self.workspace_tabs[cur].panes = saved_panes;
         self.workspace_tabs[cur].layout = saved_layout;
         self.workspace_tabs[cur].selected_pane = saved_selected;
         self.workspace_tabs[cur].last_pane = saved_last;
         self.workspace_tabs[cur].next_pane_id = saved_next;
+        self.workspace_tabs[cur].winner = saved_winner;
 
         self.panes = std::mem::take(&mut self.workspace_tabs[target_idx].panes);
         self.layout = std::mem::replace(
@@ -672,6 +683,7 @@ impl Editor {
         self.selected_pane = self.workspace_tabs[target_idx].selected_pane;
         self.last_pane = self.workspace_tabs[target_idx].last_pane;
         self.next_pane_id = self.workspace_tabs[target_idx].next_pane_id;
+        self.winner = std::mem::take(&mut self.workspace_tabs[target_idx].winner);
         self.active_workspace_idx = target_idx;
         self.pane_bounds.clear();
         self.pane_card_bounds.borrow_mut().clear();
@@ -679,9 +691,139 @@ impl Editor {
         self.hovered_pane_title = None;
     }
 
+    /// Find the first pane displaying `name` in the currently active tab group,
+    /// preferring the selected pane if it already shows `name`.
+    pub(super) fn pane_showing_buffer(&self, name: &str) -> Option<usize> {
+        if self
+            .pane(self.selected_pane)
+            .is_some_and(|p| p.buffer == name)
+        {
+            return Some(self.selected_pane);
+        }
+        self.panes.iter().find(|p| p.buffer == name).map(|p| p.id)
+    }
+
+    /// If `name` is NOT displayed in the currently focused tab group, search
+    /// other workspace tab groups for a pane displaying `name`, returning
+    /// `(workspace_idx, pane_id)` (preferring that tab group's selected pane).
+    pub(super) fn find_buffer_in_other_tab_group(&self, name: &str) -> Option<(usize, usize)> {
+        if self.workspace_tabs.len() <= 1 || self.panes.iter().any(|p| p.buffer == name) {
+            return None;
+        }
+        for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+            if ws_idx == self.active_workspace_idx {
+                continue;
+            }
+            if ws
+                .panes
+                .iter()
+                .any(|p| p.id == ws.selected_pane && p.buffer == name)
+            {
+                return Some((ws_idx, ws.selected_pane));
+            }
+            if let Some(pane) = ws.panes.iter().find(|p| p.buffer == name) {
+                return Some((ws_idx, pane.id));
+            }
+        }
+        None
+    }
+
+    /// Whether `name` is displayed in any pane other than `exclude_pane_id` in
+    /// the active tab group, or in any pane of another workspace tab group.
+    pub(super) fn buffer_in_any_other_pane(
+        &self,
+        exclude_pane_id: Option<usize>,
+        name: &str,
+    ) -> bool {
+        if self
+            .panes
+            .iter()
+            .any(|p| Some(p.id) != exclude_pane_id && p.buffer == name)
+        {
+            return true;
+        }
+        self.workspace_tabs.iter().enumerate().any(|(idx, ws)| {
+            idx != self.active_workspace_idx && ws.panes.iter().any(|p| p.buffer == name)
+        })
+    }
+
+    /// If `name` is currently displayed in another workspace tab group (and not
+    /// in the focused tab group), shift to that tab group and focus the pane
+    /// showing `name`. Returns `true` when a tab-group shift occurred.
+    pub(super) fn switch_to_other_tab_group_for_buffer(
+        &mut self,
+        name: &str,
+        deliberate: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((ws_idx, pane_id)) = self.find_buffer_in_other_tab_group(name) else {
+            return false;
+        };
+        self.swap_workspace_tab_state(ws_idx);
+        self.selected_pane = pane_id;
+        self.sync_active_buffer_to_selected_pane_ex(deliberate, cx);
+        self.sync_tab_groups();
+        cx.notify();
+        true
+    }
+
+    /// Switch to workspace tab group `tab_group_id` (if different from the
+    /// currently focused group) and focus/activate buffer `name` within it.
+    pub(crate) fn switch_to_buffer_in_tab_group(
+        &mut self,
+        tab_group_id: u64,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let name = name.trim();
+        if !self.has_buffer(name) {
+            self.echo(format!("No buffer named {name}"), cx);
+            return;
+        }
+        let Some(target_idx) = self
+            .workspace_tabs
+            .iter()
+            .position(|w| w.id == tab_group_id)
+        else {
+            self.switch_to_buffer(name, cx);
+            return;
+        };
+        if target_idx != self.active_workspace_idx {
+            self.swap_workspace_tab_state(target_idx);
+            if let Some(pane_id) = self.pane_showing_buffer(name) {
+                self.selected_pane = pane_id;
+                self.sync_active_buffer_to_selected_pane_ex(true, cx);
+                self.sync_tab_groups();
+                cx.notify();
+                return;
+            }
+            self.sync_active_buffer_to_selected_pane_ex(false, cx);
+            self.switch_to_buffer_in_current_pane(name, true, cx);
+            return;
+        }
+        // Target tab group is already focused: if `name` is visible in another
+        // pane of this tab group, focus that pane instead of duplicating it.
+        if let Some(pane_id) = self.pane_showing_buffer(name) {
+            if pane_id != self.selected_pane {
+                self.save_selected_pane();
+                self.last_pane = Some(self.selected_pane);
+                self.selected_pane = pane_id;
+                self.sync_active_buffer_to_selected_pane_ex(true, cx);
+                self.sync_tab_groups();
+            }
+            cx.notify();
+            return;
+        }
+        self.switch_to_buffer_in_current_pane(name, true, cx);
+    }
+
     /// Restore `self.active` to match the currently selected pane's buffer,
     /// point, and scroll after switching workspace tabs.
     fn sync_active_buffer_to_selected_pane(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_buffer_to_selected_pane_ex(false, cx);
+    }
+
+    fn sync_active_buffer_to_selected_pane_ex(&mut self, deliberate: bool, cx: &mut Context<Self>) {
         let target_buffer = self
             .pane(self.selected_pane)
             .map(|p| p.buffer.clone())
@@ -689,7 +831,7 @@ impl Editor {
         let restore = self.pane(self.selected_pane).map(|p| (p.point, p.scroll));
         if !target_buffer.is_empty() && target_buffer != self.active.name {
             if self.has_buffer(&target_buffer) {
-                self.switch_to_buffer_ex(&target_buffer, false, cx);
+                self.switch_to_buffer_in_current_pane(&target_buffer, deliberate, cx);
             } else {
                 let fallback = self.active.name.clone();
                 let selected = self.selected_pane;
@@ -720,6 +862,7 @@ impl Editor {
         self.workspace_tabs[cur].selected_pane = self.selected_pane;
         self.workspace_tabs[cur].last_pane = self.last_pane;
         self.workspace_tabs[cur].next_pane_id = self.next_pane_id;
+        self.workspace_tabs[cur].winner = std::mem::take(&mut self.winner);
 
         let id = self.next_workspace_id;
         self.next_workspace_id += 1;
@@ -730,6 +873,7 @@ impl Editor {
             selected_pane: 0,
             last_pane: None,
             next_pane_id: 1,
+            winner: winner::Winner::default(),
         });
         self.active_workspace_idx = self.workspace_tabs.len() - 1;
         self.panes = vec![Pane::new(0, seed_buffer, 0, px(0.))];
@@ -754,7 +898,7 @@ impl Editor {
             }
             "scratch" => {
                 if self.has_buffer("*scratch*") {
-                    self.switch_to_buffer("*scratch*", cx);
+                    self.switch_to_buffer_in_current_pane("*scratch*", true, cx);
                 } else {
                     self.switch_to_doc(make_document("*scratch*".into(), None, ""));
                     self.after_activation(true, cx);
@@ -767,7 +911,7 @@ impl Editor {
                 // zero flicker and stays reusable), then dispatch `welcome` to
                 // render/refresh its content.
                 if self.has_buffer("*welcome*") {
-                    self.switch_to_buffer("*welcome*", cx);
+                    self.switch_to_buffer_in_current_pane("*welcome*", true, cx);
                 } else {
                     self.switch_to_doc(make_special_document(
                         "*welcome*".into(),
@@ -780,6 +924,7 @@ impl Editor {
                 self.script.dispatch_action("welcome", None);
             }
         }
+        self.sync_tab_groups();
         cx.notify();
     }
 
@@ -796,7 +941,39 @@ impl Editor {
         }
         self.swap_workspace_tab_state(target_idx);
         self.sync_active_buffer_to_selected_pane(cx);
+        self.sync_tab_groups();
         cx.notify();
+    }
+
+    /// Cycle to the next workspace tab group (wrapping).
+    pub fn next_workspace_tab(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_tabs.len() <= 1 {
+            self.echo("Only one tab group", cx);
+            return;
+        }
+        let next_idx = (self.active_workspace_idx + 1) % self.workspace_tabs.len();
+        let id = self.workspace_tabs[next_idx].id;
+        self.switch_workspace_tab(id, cx);
+    }
+
+    /// Cycle to the previous workspace tab group (wrapping).
+    pub fn previous_workspace_tab(&mut self, cx: &mut Context<Self>) {
+        let len = self.workspace_tabs.len();
+        if len <= 1 {
+            self.echo("Only one tab group", cx);
+            return;
+        }
+        let prev_idx = (self.active_workspace_idx + len - 1) % len;
+        let id = self.workspace_tabs[prev_idx].id;
+        self.switch_workspace_tab(id, cx);
+    }
+
+    /// Close the currently focused workspace tab group.
+    pub fn close_active_workspace_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace_tabs.get(self.active_workspace_idx) {
+            let id = ws.id;
+            self.close_workspace_tab(id, cx);
+        }
     }
 
     /// Switch to workspace tab `tab_id` (if not already active) and focus
@@ -884,6 +1061,7 @@ impl Editor {
                 self.kill_buffer_named(&name, cx);
             }
         }
+        self.sync_tab_groups();
         cx.notify();
     }
 
@@ -1140,6 +1318,7 @@ impl Editor {
         ));
         let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(self.selected_pane));
         self.layout = layout.split(self.selected_pane, axis, new_id, ratio);
+        self.sync_tab_groups();
         cx.notify();
     }
 
@@ -1390,6 +1569,7 @@ impl Editor {
         }
         self.pane_drag = None;
         self.layout = WindowLayout::Leaf(keep);
+        self.sync_tab_groups();
         cx.notify();
     }
 
@@ -1435,14 +1615,14 @@ impl Editor {
             "scratch" => {
                 if replace_welcome {
                     self.mark_pane_ephemeral(pane_id);
-                    self.switch_to_buffer("*scratch*", cx);
+                    self.switch_to_buffer_in_current_pane("*scratch*", true, cx);
                     self.clear_pane_ephemeral(pane_id);
                 } else {
                     let new_id = self.next_pane_id;
                     self.split_window(axis, cx);
                     self.mark_pane_ephemeral(new_id);
                     self.select_pane(new_id, cx);
-                    self.switch_to_buffer("*scratch*", cx);
+                    self.switch_to_buffer_in_current_pane("*scratch*", true, cx);
                     self.clear_pane_ephemeral(new_id);
                 }
             }
@@ -3039,6 +3219,263 @@ mod tests {
                 e.has_buffer("*Messages*"),
                 "closing a workspace tab should not kill *Messages*"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_to_buffer_in_other_tab_group_shifts_instead_of_moving(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document};
+        use crate::script::{HelmCandidates, HelmSourceSpec};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+
+        ed.update(cx, |e, cx| {
+            // Single-tab, single-pane mode reports one "Default" tab group.
+            e.switch_to_doc(make_document(
+                "alpha.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/proj/src/alpha.rs")),
+                "fn alpha() {}\n",
+            ));
+            let single = e.tab_group_snapshots();
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].label, "Default");
+            assert!(single[0].active);
+            assert!(single[0].buffers.contains(&"alpha.rs".to_string()));
+
+            // Split Tab Group 1 into `alpha.rs` (pane 0) + `beta.rs` (pane 1).
+            e.split_window(SplitAxis::Horizontal, cx);
+            let pane_beta = e.layout.leaves()[1];
+            e.select_pane(pane_beta, cx);
+            e.switch_to_doc(make_document(
+                "beta.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/proj/src/beta.rs")),
+                "fn beta() {}\n",
+            ));
+            let ws1_id = e.workspace_tabs[e.active_workspace_idx].id;
+
+            // Create Tab Group 2 showing `notes.md`.
+            e.new_workspace_tab(cx);
+            e.switch_to_doc(make_document(
+                "notes.md".into(),
+                Some(std::path::PathBuf::from("/tmp/docs/notes.md")),
+                "# Notes\n",
+            ));
+            let ws2_id = e.workspace_tabs[e.active_workspace_idx].id;
+            assert_ne!(ws1_id, ws2_id);
+
+            let groups = e.tab_group_snapshots();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].id, ws1_id);
+            assert_eq!(groups[0].label, "src");
+            assert!(!groups[0].active);
+            assert_eq!(groups[0].buffers, vec!["alpha.rs", "beta.rs"]);
+            assert_eq!(groups[1].id, ws2_id);
+            assert_eq!(groups[1].label, "notes.md");
+            assert!(groups[1].active);
+            assert_eq!(groups[1].buffers, vec!["notes.md"]);
+
+            // Selecting `alpha.rs` (in Tab Group 1) via `switch_to_buffer` shifts
+            // to Tab Group 1 and focuses `alpha.rs`'s pane — leaving Tab Group 2
+            // untouched with `notes.md`.
+            e.switch_to_buffer("alpha.rs", cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws1_id);
+            assert_eq!(e.active.name, "alpha.rs");
+            assert_eq!(e.layout.leaves().len(), 2);
+            let ws2 = e.workspace_tabs.iter().find(|w| w.id == ws2_id).unwrap();
+            assert_eq!(ws2.panes.len(), 1);
+            assert_eq!(ws2.panes[0].buffer, "notes.md");
+
+            // Selecting `notes.md` via Helm with `tab_group_id = Some(ws2_id)` shifts
+            // cleanly back to Tab Group 2 without modifying Tab Group 1.
+            let sources = crate::editor::helm::helm_sources_from_specs(vec![HelmSourceSpec {
+                name: "notes.md".into(),
+                candidates: HelmCandidates::Static(vec![("notes.md".into(), None)]),
+                actions: vec![("Switch to buffer".into(), "switch-to-buffer".into())],
+                preview: None,
+                tab_group_id: Some(ws2_id),
+            }]);
+            e.helm_open("Helm: ".into(), sources, String::new(), cx);
+            e.helm_accept(cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws2_id);
+            assert_eq!(e.active.name, "notes.md");
+            let ws1 = e.workspace_tabs.iter().find(|w| w.id == ws1_id).unwrap();
+            assert_eq!(ws1.panes.len(), 2);
+
+            // `switch_to_buffer_in_tab_group` on `beta.rs` inside Tab Group 1 shifts
+            // directly to Tab Group 1 and focuses pane 1 (`beta.rs`).
+            e.switch_to_buffer_in_tab_group(ws1_id, "beta.rs", cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws1_id);
+            assert_eq!(e.active.name, "beta.rs");
+            assert_eq!(e.selected_pane, pane_beta);
+
+            // `switch_to_buffer_other_window` (`C-x 4 b`) still displays a buffer
+            // in another window of the CURRENT tab group when explicitly requested.
+            e.switch_to_buffer_other_window("notes.md", cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws1_id);
+            assert_eq!(e.active.name, "notes.md");
+
+            // Restore pane 0 to `alpha.rs` and verify `next_buffer` does not steal
+            // `notes.md` from Tab Group 2 into Tab Group 1 when `ws1` has no
+            // unattached buffers: first drop unattached buffers so only ws2's buffer
+            // remains in `inactive`.
+            e.switch_to_buffer_in_current_pane("alpha.rs", false, cx);
+            e.inactive
+                .retain(|d| d.name == "beta.rs" || d.name == "notes.md");
+            e.select_pane(pane_beta, cx);
+            e.next_buffer(cx);
+            // `alpha.rs` is in ws1 (pane 0), so `next_buffer` rotates within ws1
+            // rather than pulling `notes.md` from ws2.
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws1_id);
+            assert_ne!(e.active.name, "notes.md");
+
+            // When switching to Tab Group 2 (`notes.md`) and calling `find_file` on
+            // `alpha.rs`'s path (already visiting in Tab Group 1), it shifts to
+            // Tab Group 1 without splitting Tab Group 2.
+            e.switch_workspace_tab(ws2_id, cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            e.prepare_right_split_for_file("/tmp/proj/src/alpha.rs", cx);
+            assert_eq!(
+                e.layout.leaves().len(),
+                1,
+                "should not split Tab Group 2 when file is already open in Tab Group 1"
+            );
+            e.find_file("/tmp/proj/src/alpha.rs", cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws1_id);
+            assert_eq!(e.active.name, "alpha.rs");
+        });
+    }
+
+    #[gpui::test]
+    fn winner_history_and_session_restore_are_isolated_per_tab_group(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+
+        ed.update(cx, |e, cx| {
+            // Tab Group 1: `a.rs` split with `b.rs`.
+            e.switch_to_doc(make_document(
+                "a.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/p/a.rs")),
+                "a\n",
+            ));
+            e.winner_observe(cx);
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right = e.layout.leaves()[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document(
+                "b.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/p/b.rs")),
+                "b\n",
+            ));
+            e.winner_observe(cx);
+            let ws1_id = e.workspace_tabs[e.active_workspace_idx].id;
+
+            // Tab Group 2: `c.rs` (single pane), then split vertically with `d.rs`.
+            e.new_workspace_tab(cx);
+            e.switch_to_doc(make_document(
+                "c.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/p/c.rs")),
+                "c\n",
+            ));
+            e.winner_observe(cx);
+            e.split_window(SplitAxis::Vertical, cx);
+            let bottom = e.layout.leaves()[1];
+            e.select_pane(bottom, cx);
+            e.switch_to_doc(make_document(
+                "d.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/p/d.rs")),
+                "d\n",
+            ));
+            e.winner_observe(cx);
+            let ws2_id = e.workspace_tabs[e.active_workspace_idx].id;
+
+            // Switch to Tab Group 1 and back to Tab Group 2; winner_observe must
+            // NOT pollute Tab Group 2's history with Tab Group 1's layout.
+            e.previous_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws1_id);
+            e.winner_observe(cx);
+            e.next_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws2_id);
+            e.winner_observe(cx);
+
+            // `winner_undo` in Tab Group 2 restores Tab Group 2's prior single-pane
+            // `c.rs` layout — NOT Tab Group 1's `a.rs`/`b.rs` split.
+            e.winner_undo(cx);
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws2_id);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "c.rs");
+
+            // `winner_redo` brings back Tab Group 2's vertical split (`c.rs` + `d.rs`).
+            e.winner_redo(cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+
+            // Session restore: snapshot all tab group layouts, collapse to 1 tab,
+            // then restore both tab groups cleanly.
+            let saved_groups: Vec<(bool, crate::script::LayoutSpec)> = e
+                .workspace_tabs
+                .iter()
+                .enumerate()
+                .map(|(i, ws)| {
+                    if i == e.active_workspace_idx {
+                        (true, e.session_layout(&e.layout))
+                    } else {
+                        // Switch briefly? No: publish_session already captures inactive tabs,
+                        // and `set_tab_group_layouts` restores any Vec<(bool, LayoutSpec)>.
+                        let _ = ws;
+                        (
+                            false,
+                            crate::script::LayoutSpec::Split {
+                                vertical: false,
+                                ratio: 0.5,
+                                a: Box::new(crate::script::LayoutSpec::Leaf {
+                                    buffer: "a.rs".into(),
+                                    path: "/tmp/p/a.rs".into(),
+                                    point: 0,
+                                    selected: false,
+                                }),
+                                b: Box::new(crate::script::LayoutSpec::Leaf {
+                                    buffer: "b.rs".into(),
+                                    path: "/tmp/p/b.rs".into(),
+                                    point: 0,
+                                    selected: true,
+                                }),
+                            },
+                        )
+                    }
+                })
+                .collect();
+            // `close_active_workspace_tab` kills buffers exclusive to Tab Group 2
+            // (`c.rs`, `d.rs`), so re-open them via `inactive` (as `restore_file_buffers`
+            // does on startup) before restoring both tab groups.
+            e.close_active_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            e.inactive.push(make_document(
+                "c.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/p/c.rs")),
+                "c\n",
+            ));
+            e.inactive.push(make_document(
+                "d.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/p/d.rs")),
+                "d\n",
+            ));
+
+            e.set_tab_group_layouts(saved_groups, cx);
+            assert_eq!(e.workspace_tabs.len(), 2);
+            assert_eq!(e.active_workspace_idx, 1);
+            assert_eq!(e.layout.leaves().len(), 2);
+            let restored = e.tab_group_snapshots();
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored[0].buffers, vec!["a.rs", "b.rs"]);
+            assert!(!restored[0].active);
+            assert_eq!(restored[1].buffers, vec!["c.rs", "d.rs"]);
+            assert!(restored[1].active);
         });
     }
 }

@@ -352,6 +352,12 @@ impl ScriptEngine {
         *self.shared.buffer_paths.lock().unwrap() = paths;
     }
 
+    /// Publish workspace tab groups Scheme reads via `(tab-groups)`,
+    /// `(current-tab-group)`, and `(buffer-tab-group name)`.
+    pub fn set_tab_groups(&self, groups: Vec<TabGroupSnap>) {
+        *self.shared.tab_groups.lock().unwrap() = groups;
+    }
+
     /// Publish the current editor options so Scheme can read them via
     /// `(get-option "name")`. Called after any option change.
     pub fn set_options(&self, options: HashMap<String, crate::settings::OptionValue>) {

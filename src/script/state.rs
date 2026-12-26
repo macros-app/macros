@@ -396,6 +396,8 @@ pub struct SessionState {
     pub file_buffers: Vec<(String, usize)>,
     /// The window split tree, or `None` before the first publish.
     pub layout: Option<super::LayoutSpec>,
+    /// All workspace tab groups as `(active?, layout)` in title-bar order.
+    pub tab_group_layouts: Vec<(bool, super::LayoutSpec)>,
 }
 
 /// The published [`SessionState`], shared with the engine thread.
@@ -497,6 +499,23 @@ pub struct MultiplexerUiSnapshot {
     pub config: MultiplexerConfigSnap,
 }
 
+/// One workspace tab group snapshot published to Scheme (`(tab-groups)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabGroupSnap {
+    /// Stable workspace tab id (`WorkspaceTab::id`).
+    pub id: u64,
+    /// Display name matching the title-bar tab group label (disambiguated when
+    /// multiple tab groups share a label).
+    pub label: String,
+    /// Whether this is the currently focused tab group.
+    pub active: bool,
+    /// Ordered, deduplicated buffer names belonging to this tab group.
+    pub buffers: Vec<String>,
+}
+
+/// The published workspace tab groups, shared with the engine thread.
+pub(crate) type SharedTabGroups = Arc<Mutex<Vec<TabGroupSnap>>>;
+
 /// The published [`MultiplexerUiSnapshot`], shared with the engine thread.
 pub(crate) type SharedMultiplexerUi = Arc<Mutex<MultiplexerUiSnapshot>>;
 
@@ -508,6 +527,7 @@ pub(crate) struct EngineShared {
     pub(crate) queue: Queue,
     pub(crate) buffers: BufferNames,
     pub(crate) buffer_paths: BufferPaths,
+    pub(crate) tab_groups: SharedTabGroups,
     pub(crate) mode_parents: ModeParents,
     pub(crate) snapshot: SharedSnapshot,
     pub(crate) markers: Markers,

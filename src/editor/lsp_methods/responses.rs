@@ -66,6 +66,7 @@ impl Editor {
             raw: false,
             action: HelmAction::GotoLocation(locations),
             preview: None,
+            tab_group_id: None,
         };
         self.helm_open(format!("{what}: "), vec![source], String::new(), cx);
     }
@@ -538,6 +539,7 @@ impl Editor {
             raw: false,
             action: HelmAction::ApplyCodeAction(actions),
             preview: None,
+            tab_group_id: None,
         };
         self.helm_open("Code action: ".into(), vec![source], String::new(), cx);
     }
