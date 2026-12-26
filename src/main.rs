@@ -44,6 +44,7 @@ mod settings_window;
 mod sexp;
 mod spell;
 mod terminal;
+mod terminal_name;
 mod textplot;
 mod theme;
 mod transport;

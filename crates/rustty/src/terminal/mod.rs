@@ -29,6 +29,7 @@ pub struct TerminalCallbacks {
     pub on_response_bytes: Option<BytesCallback>,
     pub on_title_change: Option<StringCallback>,
     pub on_working_directory_change: Option<StringCallback>,
+    pub on_command_change: Option<StringCallback>,
     pub on_bell: Option<UnitCallback>,
     pub on_prompt_event: Option<PromptCallback>,
     /// OSC 52 clipboard operation: `(selection, data: None = query, Some = set)`.
@@ -59,6 +60,7 @@ pub struct Terminal {
     pub title: String,
     pub icon_title: String,
     pub working_directory: Option<String>,
+    pub last_command: Option<String>,
     pub(crate) last_exit_code: Option<i32>,
     pub callbacks: TerminalCallbacks,
     pixel_width: usize,
@@ -103,6 +105,7 @@ impl Terminal {
             title: String::new(),
             icon_title: String::new(),
             working_directory: None,
+            last_command: None,
             last_exit_code: None,
             callbacks,
             pixel_width: 0,
@@ -210,6 +213,11 @@ impl Terminal {
     /// Returns the most recent exit code reported via `OSC 133;D;<code>`.
     pub fn last_exit_code(&self) -> Option<i32> {
         self.last_exit_code
+    }
+
+    /// Returns the most recent shell command line reported via `OSC 633;E` or `OSC 133;C;cmdline=...`.
+    pub fn last_command(&self) -> Option<&str> {
+        self.last_command.as_deref()
     }
 
     pub fn theme(&self) -> &TerminalTheme {

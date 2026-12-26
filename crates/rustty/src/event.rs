@@ -14,6 +14,8 @@ pub enum TerminalEvent {
     TitleChanged(String),
     /// Current working directory reported via OSC 7.
     WorkingDirectoryChanged(String),
+    /// Executed command line reported via shell integration (`OSC 633;E` or `OSC 133;C;cmdline=...`).
+    CommandChanged(String),
     /// Terminal bell (`BEL` / `0x07`) triggered.
     Bell,
     /// Semantic shell integration mark reported via OSC 133 (`A`/`B`/`C`/`D`).

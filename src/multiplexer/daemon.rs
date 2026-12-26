@@ -145,6 +145,16 @@ fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 pub struct HeadlessTerminal {
     pub session: Arc<rustty::TerminalSession>,
     pub _observation: rustty::TerminalObservation,
+    pub auto_rename: bool,
+    pub launched_executable: String,
+    pub launched_args: Vec<String>,
+    pub is_shell_launch: bool,
+    pub foreground_args: Vec<String>,
+    pub last_command: Option<String>,
+    pub last_command_from_shell: bool,
+    pub command_running: bool,
+    pub current_command_reported: bool,
+    pub last_fg_poll: Option<std::time::Instant>,
     pub title: String,
     pub cwd: Option<String>,
     pub exited: bool,
@@ -152,6 +162,50 @@ pub struct HeadlessTerminal {
     pub last_prompt_marks: Vec<(usize, WireTermPromptMark)>,
     pub last_images: Vec<WireTermImagePlacement>,
     pub client_sizes: HashMap<ClientId, (u16, u16)>,
+}
+
+impl HeadlessTerminal {
+    fn refresh_foreground_args(&mut self, force: bool) {
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+        if self.exited {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && self
+                .last_fg_poll
+                .is_some_and(|prev| now.duration_since(prev) < POLL_INTERVAL)
+        {
+            return;
+        }
+        self.last_fg_poll = Some(now);
+        self.foreground_args = self.session.foreground_process_args();
+        self.record_foreground_command();
+    }
+
+    fn record_foreground_command(&mut self) {
+        if self.last_command_from_shell {
+            return;
+        }
+        if let Some(cmd) = crate::terminal_name::format_foreground_command(&self.foreground_args) {
+            self.last_command = Some(cmd);
+            self.last_command_from_shell = false;
+        }
+    }
+
+    fn desired_name(&self) -> String {
+        let cwd = self.cwd.as_deref().map(Path::new);
+        crate::terminal_name::format_terminal_name(crate::terminal_name::TerminalNameInput {
+            launched_executable: &self.launched_executable,
+            launched_args: &self.launched_args,
+            is_shell_launch: self.is_shell_launch,
+            foreground_args: &self.foreground_args,
+            title: &self.title,
+            last_command: self.last_command.as_deref(),
+            command_running: self.command_running && self.current_command_reported,
+            cwd,
+        })
+    }
 }
 
 /// One sheet inside a headless spreadsheet buffer (`crates/sheets`).
@@ -633,9 +687,10 @@ impl SessionCore {
             let Some(core_strong) = core_weak.upgrade() else {
                 return;
             };
-            let broadcast = {
+            let (broadcast, renamed_summary) = {
                 let mut core = core_strong.lock().unwrap();
                 let mut new_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+                let mut check_rename = false;
                 let msg = {
                     let Some(doc) = core.docs.get_mut(&buf_id) else {
                         return;
@@ -646,10 +701,37 @@ impl SessionCore {
                     match ev {
                         rustty::TerminalEvent::TitleChanged(t) => {
                             term.title = t;
+                            term.refresh_foreground_args(true);
+                            check_rename = true;
                         }
                         rustty::TerminalEvent::WorkingDirectoryChanged(dir) => {
                             term.cwd = Some(dir);
+                            check_rename = true;
                         }
+                        rustty::TerminalEvent::CommandChanged(cmd) => {
+                            if !cmd.trim().is_empty() {
+                                term.last_command = Some(cmd);
+                                term.last_command_from_shell = true;
+                                term.command_running = true;
+                                term.current_command_reported = true;
+                                check_rename = true;
+                            }
+                        }
+                        rustty::TerminalEvent::PromptEvent { mark, .. } => match mark {
+                            rustty::PromptMark::CommandExecuted => {
+                                term.command_running = true;
+                                term.refresh_foreground_args(true);
+                                check_rename = true;
+                            }
+                            rustty::PromptMark::CommandFinished { .. }
+                            | rustty::PromptMark::PromptStart => {
+                                term.command_running = false;
+                                term.current_command_reported = false;
+                                term.refresh_foreground_args(true);
+                                check_rename = true;
+                            }
+                            rustty::PromptMark::CommandStart => {}
+                        },
                         rustty::TerminalEvent::ClipboardWrite { selection, text } => {
                             if text.len() <= 4 * 1024 * 1024 {
                                 drop(core);
@@ -667,7 +749,10 @@ impl SessionCore {
                         rustty::TerminalEvent::ProcessExited { .. } => {
                             term.exited = true;
                         }
-                        rustty::TerminalEvent::DidUpdate { .. } => {}
+                        rustty::TerminalEvent::DidUpdate { .. } => {
+                            term.refresh_foreground_args(false);
+                            check_rename = true;
+                        }
                         _ => return,
                     }
                     let snap = snapshot_headless_terminal(term, &mut new_blobs);
@@ -706,11 +791,46 @@ impl SessionCore {
                     }
                     core.blobs.extend(new_blobs);
                 }
-                msg
+                let renamed_summary = if check_rename {
+                    let rename_candidate = core.docs.get(&buf_id).and_then(|d| {
+                        let t = d.terminal.as_ref()?;
+                        t.auto_rename.then(|| (d.name.clone(), t.desired_name()))
+                    });
+                    if let Some((current, desired)) = rename_candidate {
+                        let target = crate::terminal_name::unique_terminal_name(
+                            &desired,
+                            Some(&current),
+                            |cand| {
+                                core.docs
+                                    .iter()
+                                    .any(|(&id, d)| id != buf_id && d.name == cand)
+                            },
+                        );
+                        if target != current {
+                            if let Some(doc) = core.docs.get_mut(&buf_id) {
+                                doc.name = target;
+                                Some(SessionCore::summary_of(doc))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (msg, renamed_summary)
             };
             hub_bg.broadcast_to_subscribers(buf_id, broadcast);
+            if let Some(summary) = renamed_summary {
+                hub_bg.broadcast_all(ServerMsg::BufferUpdated { summary });
+            }
         });
 
+        let auto_rename = name.trim().is_empty();
         let launch_cwd = cwd.clone();
         let cmd = command.unwrap_or_else(|| {
             let mut env = HashMap::new();
@@ -718,31 +838,60 @@ impl SessionCore {
             env.insert("COLORTERM".into(), "truecolor".into());
             rustty::ShellCommand::default_shell(true, Some(PathBuf::from(&cwd)), env, true)
         });
+        let launched_executable = cmd.executable.clone();
+        let is_shell_launch = crate::terminal_name::is_shell_executable(&launched_executable);
+        let launched_args = if is_shell_launch {
+            Vec::new()
+        } else {
+            cmd.arguments.clone()
+        };
         session
             .start(&cmd, 8, 16)
             .map_err(|e| format!("spawn terminal: {e}"))?;
 
+        let foreground_args = session.foreground_process_args();
+        let mut headless_term = HeadlessTerminal {
+            session,
+            _observation: obs,
+            auto_rename,
+            launched_executable,
+            launched_args,
+            is_shell_launch,
+            foreground_args,
+            last_command: None,
+            last_command_from_shell: false,
+            command_running: false,
+            current_command_reported: false,
+            last_fg_poll: Some(std::time::Instant::now()),
+            title: String::new(),
+            cwd: Some(launch_cwd),
+            exited: false,
+            last_rows: None,
+            last_prompt_marks: Vec::new(),
+            last_images: Vec::new(),
+            client_sizes: HashMap::new(),
+        };
+        headless_term.record_foreground_command();
+
         let summary = {
             let mut core = core_arc.lock().unwrap();
+            let resolved_name = if auto_rename {
+                let desired = headless_term.desired_name();
+                crate::terminal_name::unique_terminal_name(&desired, None, |cand| {
+                    core.docs.values().any(|d| d.name == cand)
+                })
+            } else {
+                name
+            };
             let doc = HeadlessDoc {
                 id: buf_id,
-                name,
+                name: resolved_name,
                 path: None,
                 kind: BufferKind::Terminal,
                 buffer: Buffer::new(""),
                 hex_bytes: None,
                 grid: None,
-                terminal: Some(HeadlessTerminal {
-                    session,
-                    _observation: obs,
-                    title: String::new(),
-                    cwd: Some(launch_cwd),
-                    exited: false,
-                    last_rows: None,
-                    last_prompt_marks: Vec::new(),
-                    last_images: Vec::new(),
-                    client_sizes: HashMap::new(),
-                }),
+                terminal: Some(headless_term),
                 major_mode: "term-mode".into(),
                 modified: false,
                 read_only: false,
@@ -1545,15 +1694,10 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }
                 let (term_name, target_dir) = {
                     let core = self.core.lock().unwrap();
-                    let chosen_name = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
-                        let mut candidate = "*terminal*".to_string();
-                        let mut n = 2usize;
-                        while core.docs.values().any(|d| d.name == candidate) {
-                            candidate = format!("*terminal-{n}*");
-                            n += 1;
-                        }
-                        candidate
-                    });
+                    let chosen_name = name
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_default();
                     let dir = directory
                         .filter(|d| !d.trim().is_empty())
                         .map(|d| resolve_canonical_path(&core.cwd, Path::new(&d)))
@@ -2052,6 +2196,9 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }
                 let summary = if let Some(doc) = core.docs.get_mut(&buf_id) {
                     doc.name = trimmed.to_string();
+                    if let Some(term) = doc.terminal.as_mut() {
+                        term.auto_rename = false;
+                    }
                     Some(SessionCore::summary_of(doc))
                 } else {
                     None

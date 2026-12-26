@@ -91,6 +91,7 @@ impl Terminal {
                 self.palette.cursor_color = self.theme().palette.cursor_color;
             }
             133 => self.handle_osc133_prompt_mark(body),
+            633 => self.handle_osc633_shell_integration(body),
             _ => {}
         }
     }
@@ -217,15 +218,36 @@ impl Terminal {
         let Some(kind) = parts.next() else {
             return;
         };
+        let mut osc133_cmdline: Option<String> = None;
         let mark = match kind {
             "A" => PromptMark::PromptStart,
             "B" => PromptMark::CommandStart,
-            "C" => PromptMark::CommandExecuted,
+            "C" => {
+                for param in parts {
+                    if let Some(val) = param.strip_prefix("cmdline=") {
+                        if let Some(clean) = sanitize_shell_command(val) {
+                            osc133_cmdline = Some(clean);
+                        }
+                    } else if let Some(val) = param.strip_prefix("cmdline_url=") {
+                        let decoded = percent_decode(val);
+                        if let Some(clean) = sanitize_shell_command(&decoded) {
+                            osc133_cmdline = Some(clean);
+                        }
+                    }
+                }
+                PromptMark::CommandExecuted
+            }
             "D" => PromptMark::CommandFinished {
                 exit_code: parts.next().and_then(|s| s.parse::<i32>().ok()),
             },
             _ => return,
         };
+        if let Some(cmd) = osc133_cmdline {
+            self.last_command = Some(cmd.clone());
+            if let Some(ref mut cb) = self.callbacks.on_command_change {
+                cb(cmd);
+            }
+        }
         if let PromptMark::CommandFinished { exit_code } = mark {
             self.last_exit_code = exit_code;
         }
@@ -275,6 +297,37 @@ impl Terminal {
         };
         if let Some(ref mut cb) = self.callbacks.on_prompt_event {
             cb(mark, abs_line);
+        }
+    }
+
+    fn handle_osc633_shell_integration(&mut self, body: &str) {
+        let Some(rest) = body.strip_prefix("E;") else {
+            return;
+        };
+        // VS Code `OSC 633;E;<cmd>[;<nonce>]` escapes literal `;` as `\x3b` and
+        // `\` as `\\`, optionally appending a `;nonce` suffix. Strip a trailing
+        // nonce token if present while preserving unescaped semicolons from
+        // simpler shells.
+        let raw_cmd = if let Some((head, tail)) = rest.rsplit_once(';') {
+            if !tail.is_empty()
+                && tail.len() >= 8
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                head
+            } else {
+                rest
+            }
+        } else {
+            rest
+        };
+        let unescaped = unescape_osc633_command(raw_cmd);
+        if let Some(cmd) = sanitize_shell_command(&unescaped) {
+            self.last_command = Some(cmd.clone());
+            if let Some(ref mut cb) = self.callbacks.on_command_change {
+                cb(cmd);
+            }
         }
     }
 
@@ -434,4 +487,59 @@ fn encode_hex_string(text: &str) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Unescape VS Code `OSC 633;E` command escapes (`\\`, `\x3b`, `\x0a`, `\x0d`).
+fn unescape_osc633_command(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                    continue;
+                }
+                b'x' if i + 3 < bytes.len() => {
+                    if let (Some(hi), Some(lo)) =
+                        (hex_nibble(bytes[i + 2]), hex_nibble(bytes[i + 3]))
+                    {
+                        out.push((hi << 4) | lo);
+                        i += 4;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Collapse control characters and runs of whitespace into single spaces,
+/// returning `None` if nothing remains.
+fn sanitize_shell_command(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }

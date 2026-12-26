@@ -24,12 +24,26 @@ fn is_special_buffer_name(name: &str) -> bool {
     bare.starts_with('*') && bare.ends_with('*') && bare.len() > 1
 }
 
+/// Returns `true` when `doc` is a local or remote terminal buffer (whose name
+/// may be auto-generated like `zsh · cargo test` rather than `*terminal*`).
+pub(in crate::editor) fn is_terminal_doc(doc: &Document) -> bool {
+    doc.special.as_deref() == Some("term")
+        || doc.modes.major() == "term"
+        || doc
+            .remote
+            .as_deref()
+            .is_some_and(|r| r.kind == crate::multiplexer::BufferKind::Terminal)
+}
+
 /// Does killing `doc` need a confirm? Emacs semantics: only a FILE-VISITING
 /// buffer guards unsaved changes — a scratch-like buffer (*scratch*, a
-/// package's query pane) has nowhere to save to, so killing it just discards.
-/// A modified grid counts even without a file (a workbook's sheet, an imported
-/// table): killing it loses the edits.
+/// package's query pane) or terminal has nowhere to save to, so killing it just
+/// discards. A modified grid counts even without a file (a workbook's sheet, an
+/// imported table): killing it loses the edits.
 fn doc_needs_kill_confirm(doc: &Document) -> bool {
+    if is_terminal_doc(doc) {
+        return false;
+    }
     doc.modified
         && (doc.path.is_some()
             || doc.grid.is_some()

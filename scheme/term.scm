@@ -9,20 +9,18 @@
 ;; and `alt-:` by default) stay with the editor so window, buffer, and command
 ;; shortcuts still work. The mouse wheel scrolls the terminal's scrollback.
 
-;; Distinct buffer names so multiple terminals can run at once. `make-terminal`
-;; reuses an existing terminal buffer if the name is already taken.
-(define *term-count* 0)
-
+;; Empty buffer name lets the backend auto-name each terminal after its active
+;; AI agent, shell + running/last command, or launched program (e.g. `zsh`,
+;; `zsh · cargo test`, `Claude · Fix terminal naming`), uniquifying duplicates
+;; with `<2>`, `<3>`, etc. Calling `(make-terminal "custom" ...)` with a
+;; non-empty name keeps the explicit name and reuses any existing buffer with
+;; that name.
 (define (term-open program) (term-open-args program (list)))
 (define (term-open-args program args)
-  (set! *term-count* (+ *term-count* 1))
-  (let ((name (if (= *term-count* 1)
-                  "*terminal*"
-                  (string-append "*terminal*<" (number->string *term-count*) ">"))))
-    ;; Launch in the SELECTED project (title-bar perspective), not whatever
-    ;; buffer is current, so switching projects repoints new terminals too.
-    (make-terminal name program args (project-directory))
-    (message (string-append "Terminal " name " — keys go to the shell; C-x, M-x, and M-: go to the editor"))))
+  ;; Launch in the SELECTED project (title-bar perspective), not whatever
+  ;; buffer is current, so switching projects repoints new terminals too.
+  (make-terminal "" program args (project-directory))
+  (message "Terminal opened — keys go to the shell; C-x, M-x, and M-: go to the editor"))
 
 ;; The login shell ("" = the backend picks $SHELL / the default shell).
 ;; When Remote-Focused Mode is active for a multiplexer host, spawns a new

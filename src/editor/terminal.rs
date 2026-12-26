@@ -124,8 +124,11 @@ impl Editor {
     // --- Embedded terminal ------------------------------------------------
 
     /// Spawn a terminal (`make-terminal`): start the PTY/shell and show it in a
-    /// read-only `term-mode` buffer named `name`. If a terminal buffer of that
-    /// name already exists, just switch to it (reuse the running shell).
+    /// read-only `term-mode` buffer. When `name` is empty, the buffer is
+    /// auto-named after the active AI agent / shell + running or last command
+    /// (uniquified with `<2>`, `<3>`, …) and updates dynamically. When `name` is
+    /// non-empty, an existing terminal buffer of that name is reused and its
+    /// explicit name is preserved.
     pub(super) fn make_terminal(
         &mut self,
         spec: crate::script::MakeTerminalArgs,
@@ -139,7 +142,8 @@ impl Editor {
             directory,
             env,
         } = spec;
-        if self.terminals.values().any(|t| t.buffer_name == name) {
+        let auto_named = name.trim().is_empty();
+        if !auto_named && self.terminals.values().any(|t| t.buffer_name == name) {
             self.switch_to_buffer(&name, cx);
             return;
         }
@@ -176,7 +180,11 @@ impl Editor {
 
         match Terminal::new(
             id,
-            name.clone(),
+            if auto_named {
+                String::new()
+            } else {
+                name.clone()
+            },
             cols,
             rows,
             cell_w,
@@ -187,13 +195,96 @@ impl Editor {
             launch,
             self.term_events_tx.clone(),
         ) {
-            Ok(terminal) => {
+            Ok(mut terminal) => {
+                let resolved_name = if auto_named {
+                    let desired = terminal.desired_name();
+                    let unique = self.unique_terminal_buffer_name(&desired, None);
+                    terminal.buffer_name = unique.clone();
+                    unique
+                } else {
+                    name
+                };
                 self.terminals.insert(id, terminal);
                 // A read-only special buffer drives input routing and the mode
                 // line; its rope text is unused (the grid is rendered directly).
-                self.render_buffer(name, "term".to_string(), String::new(), Vec::new(), cx);
+                self.render_buffer(
+                    resolved_name,
+                    "term".to_string(),
+                    String::new(),
+                    Vec::new(),
+                    cx,
+                );
             }
             Err(e) => self.echo(format!("make-terminal: {e}"), cx),
+        }
+    }
+
+    /// Pick a unique buffer name for an auto-named terminal without colliding
+    /// with any existing buffer or terminal.
+    pub(super) fn unique_terminal_buffer_name(
+        &self,
+        desired: &str,
+        current: Option<&str>,
+    ) -> String {
+        crate::terminal_name::unique_terminal_name(desired, current, |candidate| {
+            self.doc_by_name(candidate).is_some()
+                || self.terminals.values().any(|t| t.buffer_name == candidate)
+        })
+    }
+
+    /// Rename terminal `term_id`'s buffer (whether active or inactive), keeping
+    /// panes, processes, Scheme buffer snapshots, and multiplexer clients in sync.
+    pub(super) fn rename_terminal_buffer(&mut self, term_id: u64, new_name: String) -> bool {
+        let Some(old_name) = self.terminals.get(&term_id).map(|t| t.buffer_name.clone()) else {
+            return false;
+        };
+        if old_name == new_name {
+            return false;
+        }
+        let (buf_id, is_active) = if self.active.name == old_name {
+            self.active.name = new_name.clone();
+            (Some(self.active.id), true)
+        } else if let Some(doc) = self.inactive.iter_mut().find(|d| d.name == old_name) {
+            doc.name = new_name.clone();
+            (Some(doc.id), false)
+        } else {
+            (None, false)
+        };
+        if let Some(t) = self.terminals.get_mut(&term_id) {
+            t.buffer_name = new_name.clone();
+        }
+        for pane in self.panes.iter_mut().filter(|p| p.buffer == old_name) {
+            pane.buffer = new_name.clone();
+        }
+        self.rename_process_buffers(&old_name, &new_name);
+        if self.render_redirect.as_deref() == Some(old_name.as_str()) {
+            self.render_redirect = Some(new_name.clone());
+        }
+        if self.special_select.as_deref() == Some(old_name.as_str()) {
+            self.special_select = Some(new_name);
+        }
+        self.sync_buffers();
+        if is_active {
+            self.publish_point();
+        }
+        if let Some(id) = buf_id {
+            self.multiplexer_host_on_buffer_updated(id);
+        }
+        true
+    }
+
+    /// Recompute and apply the dynamic buffer name for terminal `id` when
+    /// `auto_rename` is enabled.
+    pub(super) fn maybe_auto_rename_terminal(&mut self, id: u64) {
+        let Some((current, desired)) = self.terminals.get(&id).and_then(|t| {
+            t.auto_rename
+                .then(|| (t.buffer_name.clone(), t.desired_name()))
+        }) else {
+            return;
+        };
+        let target = self.unique_terminal_buffer_name(&desired, Some(&current));
+        if target != current {
+            self.rename_terminal_buffer(id, target);
         }
     }
 
@@ -927,11 +1018,31 @@ impl Editor {
 
     /// Apply a terminal event from its background event loop.
     pub(super) fn on_terminal_event(&mut self, id: u64, event: TermEvent, cx: &mut Context<Self>) {
+        let mut check_rename = false;
         match event {
-            TermEvent::Wakeup => {}
+            TermEvent::Wakeup => {
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    t.refresh_foreground_args(false);
+                    check_rename = true;
+                }
+            }
             TermEvent::Title(title) => {
                 if let Some(t) = self.terminals.get_mut(&id) {
                     t.title = title;
+                    t.refresh_foreground_args(true);
+                    check_rename = true;
+                }
+            }
+            TermEvent::Command(cmd) => {
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    t.record_shell_command(cmd);
+                    check_rename = true;
+                }
+            }
+            TermEvent::Prompt(mark) => {
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    t.record_prompt_mark(mark);
+                    check_rename = true;
                 }
             }
             TermEvent::WorkingDirectory(dir) => {
@@ -940,6 +1051,7 @@ impl Editor {
                     && let Some(t) = self.terminals.get_mut(&id)
                 {
                     t.cwd = Some(p);
+                    check_rename = true;
                 }
                 if self.active_terminal_id() == Some(id) {
                     self.publish_point();
@@ -990,6 +1102,9 @@ impl Editor {
                     self.run_hook_arg("terminal-exit-hook", &name);
                 }
             }
+        }
+        if check_rename {
+            self.maybe_auto_rename_terminal(id);
         }
         self.multiplexer_host_on_terminal_wakeup(id, cx);
         cx.notify();

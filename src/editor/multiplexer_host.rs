@@ -2957,26 +2957,28 @@ impl Editor {
         directory: Option<String>,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let mut term_name = requested_name
+        let explicit_name = requested_name
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "*terminal*".to_string());
-        if self.doc_by_name(&term_name).is_some()
-            || self.terminals.values().any(|t| t.buffer_name == term_name)
-        {
-            let base = term_name.trim_matches('*').to_string();
-            let mut n = 2usize;
-            loop {
-                let candidate = format!("*{base}-{n}*");
-                if self.doc_by_name(&candidate).is_none()
-                    && !self.terminals.values().any(|t| t.buffer_name == candidate)
-                {
-                    term_name = candidate;
-                    break;
+            .filter(|s| !s.is_empty());
+        let explicit_unique = explicit_name.map(|mut term_name| {
+            if self.doc_by_name(&term_name).is_some()
+                || self.terminals.values().any(|t| t.buffer_name == term_name)
+            {
+                let base = term_name.trim_matches('*').to_string();
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("*{base}-{n}*");
+                    if self.doc_by_name(&candidate).is_none()
+                        && !self.terminals.values().any(|t| t.buffer_name == candidate)
+                    {
+                        term_name = candidate;
+                        break;
+                    }
+                    n += 1;
                 }
-                n += 1;
             }
-        }
+            term_name
+        });
 
         let cwd = directory
             .map(|d| d.trim().to_string())
@@ -3005,7 +3007,7 @@ impl Editor {
         let env = crate::process::EnvOverrides::default();
         match crate::terminal::Terminal::new(
             id,
-            term_name.clone(),
+            explicit_unique.clone().unwrap_or_default(),
             80,
             24,
             8,
@@ -3016,7 +3018,16 @@ impl Editor {
             launch,
             self.term_events_tx.clone(),
         ) {
-            Ok(terminal) => {
+            Ok(mut terminal) => {
+                let term_name = match explicit_unique {
+                    Some(name) => name,
+                    None => {
+                        let desired = terminal.desired_name();
+                        let unique = self.unique_terminal_buffer_name(&desired, None);
+                        terminal.buffer_name = unique.clone();
+                        unique
+                    }
+                };
                 self.terminals.insert(id, terminal);
                 let mut doc = make_document(term_name, None, "");
                 doc.special = Some("term".to_string());

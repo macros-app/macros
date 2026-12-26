@@ -580,6 +580,32 @@ fn osc133_exit_code_survives_immediate_next_prompt_and_extracts_output() {
 }
 
 #[test]
+fn osc633_and_osc133_report_executed_shell_command_lines() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let session = TerminalSession::with_size(80, 24, 100);
+    let _obs = session.add_observer(move |ev| {
+        if let TerminalEvent::CommandChanged(cmd) = ev {
+            seen_cb.lock().unwrap().push(cmd);
+        }
+    });
+
+    // OSC 633;E with escaped semicolon + VS Code nonce.
+    session.feed_str("\x1b]633;E;echo a\\x3b echo b;deadbeef1234\x07");
+    assert_eq!(session.last_command().as_deref(), Some("echo a; echo b"));
+
+    // OSC 133;C with cmdline_url parameter (Kitty/Ghostty spec).
+    session.feed_str("\x1b]133;C;cmdline_url=cargo%20test%20-p%20rustty\x07");
+    assert_eq!(
+        session.last_command().as_deref(),
+        Some("cargo test -p rustty")
+    );
+
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(events, vec!["echo a; echo b", "cargo test -p rustty"]);
+}
+
+#[test]
 fn scroll_to_absolute_line_centers_target_row() {
     let mut term = Terminal::new(40, 10, 200);
     for i in 0..50 {

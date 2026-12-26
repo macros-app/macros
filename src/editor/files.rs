@@ -190,6 +190,15 @@ impl Editor {
             return Err(msg);
         };
 
+        // A manual rename (`M-x rename-buffer` or buffer switcher context menu)
+        // locks a terminal buffer's name so automatic command/agent renaming
+        // doesn't overwrite the user's choice.
+        for terminal in self.terminals.values_mut() {
+            if terminal.buffer_name == new_name {
+                terminal.auto_rename = false;
+            }
+        }
+
         self.sync_buffers();
         self.multiplexer_host_on_buffer_updated(buf_id);
         cx.notify();

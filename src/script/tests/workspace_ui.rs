@@ -2083,13 +2083,13 @@ mod startup_buffer {
     fn startup_buffer_honors_option_and_skips_when_files_or_restored_buffer_present() {
         let (engine, _rx) = engine();
 
-        // Default ("terminal") opens a terminal in the project/buffer directory.
+        // Default ("terminal") opens an auto-named terminal in the project/buffer directory.
         let out = engine.eval("(startup-open-initial-buffer)").unwrap();
         assert!(
             out.commands
                 .iter()
-                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name == "*terminal*")),
-            "expected default startup-buffer to open *terminal*: {:?}",
+                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name.is_empty())),
+            "expected default startup-buffer to open an auto-named terminal: {:?}",
             out.commands
         );
 

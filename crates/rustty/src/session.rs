@@ -84,6 +84,7 @@ impl TerminalSession {
         let weak_resp = Arc::downgrade(&inner);
         let weak_title = Arc::downgrade(&inner);
         let weak_cwd = Arc::downgrade(&inner);
+        let weak_cmd = Arc::downgrade(&inner);
         let weak_bell = Arc::downgrade(&inner);
         let weak_prompt = Arc::downgrade(&inner);
         let weak_clip = Arc::downgrade(&inner);
@@ -106,6 +107,13 @@ impl TerminalSession {
                     && let Ok(mut q) = i.queued_events.lock()
                 {
                     q.push(TerminalEvent::WorkingDirectoryChanged(dir));
+                }
+            })),
+            on_command_change: Some(Box::new(move |cmd| {
+                if let Some(i) = weak_cmd.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::CommandChanged(cmd));
                 }
             })),
             on_bell: Some(Box::new(move || {
@@ -231,6 +239,12 @@ impl TerminalSession {
         self.inner.pty.child_pid()
     }
 
+    /// Leading argv tokens of the PTY's current foreground process, when
+    /// discoverable by the OS (macOS / Linux).
+    pub fn foreground_process_args(&self) -> Vec<String> {
+        self.inner.pty.foreground_process_args()
+    }
+
     pub fn send_signal(&self, signal: i32) -> bool {
         self.inner.pty.send_signal(signal)
     }
@@ -256,6 +270,10 @@ impl TerminalSession {
     pub fn working_directory(&self) -> Option<String> {
         self.inner
             .with_terminal_locked(|t| t.working_directory.clone())
+    }
+
+    pub fn last_command(&self) -> Option<String> {
+        self.inner.with_terminal_locked(|t| t.last_command.clone())
     }
 
     pub fn is_alternate_screen(&self) -> bool {

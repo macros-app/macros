@@ -174,6 +174,10 @@ pub enum TermEvent {
     Title(String),
     /// The shell reported its current working directory via `OSC 7`.
     WorkingDirectory(String),
+    /// The shell reported an executed command line (`OSC 633;E` or `OSC 133;C;cmdline=...`).
+    Command(String),
+    /// Semantic prompt lifecycle mark (`OSC 133;A/B/C/D`).
+    Prompt(PromptMark),
     /// The program requested writing `text` to the system clipboard via `OSC 52`.
     ClipboardWrite { selection: String, text: String },
     /// The program queried the system clipboard via `OSC 52;c;?` (only when `Allow`).
@@ -232,10 +236,37 @@ pub struct Terminal {
     pub id: u64,
     /// Name of the editor buffer this terminal is displayed in.
     pub buffer_name: String,
+    /// When `true`, the editor automatically updates `buffer_name` as the
+    /// active AI agent, shell command, or OSC title changes. Disabled when
+    /// created with an explicit name or manually renamed via `rename-buffer`.
+    pub auto_rename: bool,
     /// The latest window/shell title, shown in the mode line.
     pub title: String,
     /// Latest working directory reported by `OSC 7` (or initial launch directory).
     pub cwd: Option<PathBuf>,
+    /// Executable that spawned the PTY (shell or explicit program).
+    pub launched_executable: String,
+    /// Explicit arguments passed to a direct non-shell launch (`M-x term-run`).
+    pub launched_args: Vec<String>,
+    /// `true` when this terminal was spawned as an interactive shell.
+    pub is_shell_launch: bool,
+    /// Cached leading argv tokens of the PTY's foreground process (macOS/Linux).
+    pub foreground_args: Vec<String>,
+    /// Most recent command executed in the shell (from shell integration or fg poll).
+    pub last_command: Option<String>,
+    /// `true` when `last_command` came from shell integration (`OSC 633;E` / `133;C`),
+    /// preventing child subprocesses (like `rustc` under `cargo`) from clobbering it.
+    last_command_from_shell: bool,
+    /// `true` between `OSC 133;C` / `633;E` and `OSC 133;D` / `133;A`.
+    pub command_running: bool,
+    /// `true` when shell integration reported the command line for the
+    /// *currently* executing command (e.g. zsh/fish `preexec` `OSC 633;E`), so
+    /// child subprocesses don't override it; `false` when `OSC 133;C` fired
+    /// without a fresh `633;E` (e.g. bash `PS0`), allowing live foreground
+    /// `argv` to show the running command until `PROMPT_COMMAND` reports it.
+    current_command_reported: bool,
+    /// Timestamp of the last foreground process poll (throttled on wakeups).
+    last_fg_poll: Option<std::time::Instant>,
     /// Set once the child process has exited.
     pub exited: bool,
     session: TerminalSession,
@@ -275,8 +306,18 @@ impl Terminal {
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         extra_env.apply_to_map(&mut env);
 
+        let auto_rename = buffer_name.trim().is_empty();
         let initial_cwd = working_directory.clone();
+        let is_shell_launch = match &program {
+            None => true,
+            Some((prog, _)) => crate::terminal_name::is_shell_executable(prog),
+        };
+        let launched_args = match &program {
+            Some((_, args)) if !is_shell_launch => args.clone(),
+            _ => Vec::new(),
+        };
         let command = build_shell_command(program, &launch, working_directory, env);
+        let launched_executable = command.executable.clone();
 
         let theme = TerminalTheme {
             bold_is_bright: launch.bold_is_bright,
@@ -301,6 +342,8 @@ impl Terminal {
                 TerminalEvent::DidUpdate { .. } => TermEvent::Wakeup,
                 TerminalEvent::TitleChanged(t) => TermEvent::Title(t),
                 TerminalEvent::WorkingDirectoryChanged(dir) => TermEvent::WorkingDirectory(dir),
+                TerminalEvent::CommandChanged(cmd) => TermEvent::Command(cmd),
+                TerminalEvent::PromptEvent { mark, .. } => TermEvent::Prompt(mark),
                 TerminalEvent::ClipboardWrite { selection, text } => {
                     TermEvent::ClipboardWrite { selection, text }
                 }
@@ -317,11 +360,23 @@ impl Terminal {
             .start(&command, cell_width.max(1), cell_height.max(1))
             .map_err(std::io::Error::from)?;
 
-        Ok(Self {
+        let foreground_args = session.foreground_process_args();
+
+        let mut term = Self {
             id,
             buffer_name,
+            auto_rename,
             title: String::new(),
             cwd: initial_cwd,
+            launched_executable,
+            launched_args,
+            is_shell_launch,
+            foreground_args,
+            last_command: None,
+            last_command_from_shell: false,
+            command_running: false,
+            current_command_reported: false,
+            last_fg_poll: Some(std::time::Instant::now()),
             exited: false,
             session,
             _observation: observation,
@@ -331,6 +386,83 @@ impl Terminal {
             },
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
+        };
+        term.record_foreground_command();
+        Ok(term)
+    }
+
+    /// Refresh the cached foreground process argv from the PTY, throttled so
+    /// high-frequency terminal output never stalls on OS process queries.
+    pub fn refresh_foreground_args(&mut self, force: bool) {
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+        if self.exited {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !force
+            && self
+                .last_fg_poll
+                .is_some_and(|prev| now.duration_since(prev) < POLL_INTERVAL)
+        {
+            return;
+        }
+        self.last_fg_poll = Some(now);
+        self.foreground_args = self.session.foreground_process_args();
+        self.record_foreground_command();
+    }
+
+    /// Record a shell-reported command line (`OSC 633;E` or `OSC 133;C;cmdline`).
+    pub fn record_shell_command(&mut self, cmd: String) {
+        if !cmd.trim().is_empty() {
+            self.last_command = Some(cmd);
+            self.last_command_from_shell = true;
+            self.command_running = true;
+            self.current_command_reported = true;
+        }
+    }
+
+    /// Update command-running state from an `OSC 133` prompt mark and force a
+    /// fresh foreground process check.
+    pub fn record_prompt_mark(&mut self, mark: PromptMark) {
+        match mark {
+            PromptMark::CommandExecuted => {
+                self.command_running = true;
+                self.refresh_foreground_args(true);
+            }
+            PromptMark::CommandFinished { .. } | PromptMark::PromptStart => {
+                self.command_running = false;
+                self.current_command_reported = false;
+                self.refresh_foreground_args(true);
+            }
+            PromptMark::CommandStart => {}
+        }
+    }
+
+    /// When shell integration hasn't provided command lines for this terminal,
+    /// remember any observed non-shell foreground command as `last_command` so
+    /// it stays visible even after the command finishes.
+    pub fn record_foreground_command(&mut self) {
+        if self.last_command_from_shell {
+            return;
+        }
+        if let Some(cmd) = crate::terminal_name::format_foreground_command(&self.foreground_args) {
+            self.last_command = Some(cmd);
+            self.last_command_from_shell = false;
+        }
+    }
+
+    /// Derive the ideal (un-uniquified) auto-generated buffer name for this
+    /// terminal's current state.
+    pub fn desired_name(&self) -> String {
+        crate::terminal_name::format_terminal_name(crate::terminal_name::TerminalNameInput {
+            launched_executable: &self.launched_executable,
+            launched_args: &self.launched_args,
+            is_shell_launch: self.is_shell_launch,
+            foreground_args: &self.foreground_args,
+            title: &self.title,
+            last_command: self.last_command.as_deref(),
+            command_running: self.command_running && self.current_command_reported,
+            cwd: self.cwd.as_deref(),
         })
     }
 

@@ -209,6 +209,12 @@ if [[ -z "${_RUSTTY_ZSH_HOOKED:-}" ]]; then
 
   _rustty_preexec() {
     _rustty_cmd_running=1
+    local _rustty_cmd="${1//\\/\\\\}"
+    _rustty_cmd="${_rustty_cmd//;/\\x3b}"
+    _rustty_cmd="${_rustty_cmd//[$'\r\n\e\a']/ }"
+    if [[ -n "$_rustty_cmd" ]]; then
+      builtin printf '\e]633;E;%s\a' "$_rustty_cmd"
+    fi
     builtin printf '\e]133;C\a'
   }
 
@@ -229,14 +235,27 @@ fi
 if [[ -z "${_RUSTTY_BASH_HOOKED:-}" ]]; then
   _RUSTTY_BASH_HOOKED=1
   _rustty_initialized=0
+  _rustty_last_histcmd=""
 
   _rustty_prompt_command() {
     local exit_code=$?
     if [[ "$_rustty_initialized" == "1" ]]; then
       printf '\033]133;D;%d\007' "$exit_code"
+      if [[ -n "${HISTCMD:-}" && "$HISTCMD" != "$_rustty_last_histcmd" ]]; then
+        local _rustty_cmd
+        _rustty_cmd=$(fc -ln -1 2>/dev/null)
+        _rustty_cmd="${_rustty_cmd#"${_rustty_cmd%%[![:space:]]*}"}"
+        _rustty_cmd="${_rustty_cmd//\\/\\\\}"
+        _rustty_cmd="${_rustty_cmd//;/\\x3b}"
+        _rustty_cmd="${_rustty_cmd//[$'\r\n\e\a']/ }"
+        if [[ -n "$_rustty_cmd" ]]; then
+          printf '\033]633;E;%s\007' "$_rustty_cmd"
+        fi
+      fi
     else
       _rustty_initialized=1
     fi
+    _rustty_last_histcmd="${HISTCMD:-}"
     printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
     printf '\033]133;A\007'
   }
@@ -260,6 +279,12 @@ if status is-interactive; and not set -q _RUSTTY_FISH_HOOKED
   end
 
   function _rustty_preexec --on-event fish_preexec
+    set -l _rustty_cmd (string replace -a '\\' '\\\\' -- "$argv")
+    set _rustty_cmd (string replace -a ';' '\x3b' -- "$_rustty_cmd")
+    set _rustty_cmd (string replace -ra '[\r\n\e\a]+' ' ' -- "$_rustty_cmd")
+    if test -n "$_rustty_cmd"
+      printf '\e]633;E;%s\a' "$_rustty_cmd"
+    end
     printf '\e]133;C\a'
   end
 

@@ -316,6 +316,134 @@ fn terminal_exit_kills_its_buffer(cx: &mut TestAppContext) {
     });
 }
 
+/// Auto-named terminals get clean shell/agent/command names (`sh`, `sh<2>`,
+/// `sh · cargo test`, `Claude · Fix terminal naming`), preserve manual
+/// `rename-buffer` overrides, and clean up cleanly on exit.
+#[gpui::test]
+fn terminal_auto_naming_updates_on_commands_agents_and_respects_manual_rename(
+    cx: &mut TestAppContext,
+) {
+    let ed = setup(cx, "");
+    ed.update(cx, |e, cx| {
+        // Spawn two auto-named shell terminals via empty buffer name.
+        e.run_script_blocking(
+            r#"(make-terminal "" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+        e.run_script_blocking(
+            r#"(make-terminal "" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    let (id1, id2) = ed.read_with(cx, |e, _| {
+        let mut ids: Vec<(u64, String)> = e
+            .terminals
+            .values()
+            .map(|t| (t.id, t.buffer_name.clone()))
+            .collect();
+        ids.sort_by_key(|(id, _)| *id);
+        assert_eq!(ids.len(), 2);
+        // Neither terminal should be named `*terminal*`.
+        for (_, name) in &ids {
+            assert!(!name.contains("*terminal*"), "unexpected name: {name}");
+        }
+        assert_ne!(ids[0].1, ids[1].1);
+        (ids[0].0, ids[1].0)
+    });
+
+    // Simulate a shell command starting and finishing on terminal 1 (even while inactive).
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get_mut(&id1) {
+            t.foreground_args = vec!["cargo".into(), "test".into()];
+        }
+        e.on_terminal_event(id1, TermEvent::Command("cargo test".into()), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        let name = &e.terminals.get(&id1).unwrap().buffer_name;
+        assert_eq!(name, "sh · cargo test");
+        assert!(e.has_buffer("sh · cargo test"));
+    });
+
+    // Returning to the shell prompt retains the last ran command.
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get_mut(&id1) {
+            t.foreground_args = vec!["-sh".into()];
+        }
+        e.on_terminal_event(
+            id1,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            cx,
+        );
+        // Note: `on_terminal_event` forces a live foreground poll which on `/bin/sh -c sleep 30`
+        // may see `sleep 30`; override to simulate back-at-prompt cleanly and recompute.
+        if let Some(t) = e.terminals.get_mut(&id1) {
+            t.foreground_args = vec!["-sh".into()];
+            t.command_running = false;
+        }
+        e.maybe_auto_rename_terminal(id1);
+    });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.terminals.get(&id1).unwrap().buffer_name,
+            "sh · cargo test"
+        );
+    });
+
+    // Running Claude with an OSC task title switches to `Claude · <task>`.
+    ed.update(cx, |e, _| {
+        if let Some(t) = e.terminals.get_mut(&id1) {
+            t.foreground_args = vec!["node".into(), "/opt/homebrew/bin/claude".into()];
+            t.title = "✳ Fix terminal naming".into();
+            t.record_shell_command("claude".into());
+        }
+        e.maybe_auto_rename_terminal(id1);
+    });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.terminals.get(&id1).unwrap().buffer_name,
+            "Claude · Fix terminal naming"
+        );
+        assert!(e.has_buffer("Claude · Fix terminal naming"));
+    });
+
+    // Exiting Claude back to the shell drops the stale Claude title and shows `sh · claude`.
+    ed.update(cx, |e, _| {
+        if let Some(t) = e.terminals.get_mut(&id1) {
+            t.foreground_args = vec!["-sh".into()];
+            t.command_running = false;
+        }
+        e.maybe_auto_rename_terminal(id1);
+    });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.terminals.get(&id1).unwrap().buffer_name, "sh · claude");
+    });
+
+    // Manual `M-x rename-buffer` locks the terminal name so later commands don't overwrite it.
+    ed.update(cx, |e, cx| {
+        e.switch_to_buffer("sh · claude", cx);
+        e.rename_buffer("my-dev-shell", cx);
+        e.on_terminal_event(id1, TermEvent::Command("git status".into()), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.terminals.get(&id1).unwrap().buffer_name, "my-dev-shell");
+        assert!(!e.terminals.get(&id1).unwrap().auto_rename);
+        assert!(e.has_buffer("my-dev-shell"));
+    });
+
+    // Exiting both terminals removes both buffers via `terminal-exit-hook`.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id1, TermEvent::Exit, cx);
+        e.on_terminal_event(id2, TermEvent::Exit, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(!e.has_buffer("my-dev-shell"));
+        assert!(e.terminals.is_empty());
+    });
+}
+
 /// Lisp reindent leaves multi-line string content alone — including a docstring
 /// line that starts with `(`, which must not be taken for a top-level form.
 #[gpui::test]

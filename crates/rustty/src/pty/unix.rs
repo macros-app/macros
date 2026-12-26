@@ -50,6 +50,27 @@ impl PtyProcess {
         self.child_pid.load(Ordering::Acquire)
     }
 
+    /// Returns the executable path / leading argv tokens of the PTY's current
+    /// foreground process group (e.g. `["node", "/opt/homebrew/bin/claude"]`),
+    /// or an empty `Vec` if unavailable on this platform or when not running.
+    pub fn foreground_process_args(&self) -> Vec<String> {
+        let fg_pgid = {
+            let Ok(guard) = self.state.lock() else {
+                return Vec::new();
+            };
+            let Some(ref st) = *guard else {
+                return Vec::new();
+            };
+            // SAFETY: `st.master_fd` is a valid open PTY master file descriptor.
+            let pgid = unsafe { libc::tcgetpgrp(st.master_fd.as_raw_fd()) };
+            if pgid > 0 { pgid } else { st.pid }
+        };
+        if fg_pgid <= 0 {
+            return Vec::new();
+        }
+        process_args_for_pid(fg_pgid)
+    }
+
     /// Spawns the configured command attached to a fresh POSIX PTY.
     pub fn start(&self, config: &PtySpawnConfig, callbacks: PtyCallbacks) -> Result<(), PtyError> {
         let mut guard = self
@@ -527,4 +548,151 @@ fn resolve_executable(program: &str, path_env: Option<&String>) -> PathBuf {
         }
     }
     p.to_path_buf()
+}
+
+/// Maximum number of leading argv tokens extracted for CLI tool detection.
+const MAX_FG_ARGS: usize = 6;
+
+/// Parse a Darwin `KERN_PROCARGS2` buffer into leading argv tokens.
+///
+/// Buffer layout: `[argc: i32][exec_path\0][\0...][argv[0]\0][argv[1]\0]...`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_darwin_procargs2(buf: &[u8]) -> Vec<String> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 {
+        return Vec::new();
+    }
+    let mut i = 4;
+    // Skip `exec_path` up to its terminating NUL.
+    let exec_start = i;
+    while i < buf.len() && buf[i] != 0 {
+        i += 1;
+    }
+    let exec_path = std::str::from_utf8(&buf[exec_start..i])
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // Skip NUL padding between `exec_path` and `argv[0]`.
+    while i < buf.len() && buf[i] == 0 {
+        i += 1;
+    }
+    let mut args = Vec::with_capacity((argc as usize).min(MAX_FG_ARGS));
+    for _ in 0..(argc as usize).min(MAX_FG_ARGS) {
+        if i >= buf.len() {
+            break;
+        }
+        let start = i;
+        while i < buf.len() && buf[i] != 0 {
+            i += 1;
+        }
+        if let Ok(tok) = std::str::from_utf8(&buf[start..i])
+            && !tok.is_empty()
+        {
+            args.push(tok.to_string());
+        }
+        i += 1; // step past NUL terminator
+    }
+    if args.is_empty()
+        && let Some(exec) = exec_path
+    {
+        args.push(exec);
+    }
+    args
+}
+
+#[cfg(target_os = "macos")]
+fn process_args_for_pid(pid: libc::pid_t) -> Vec<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: Querying required buffer size with a null output pointer is standard `sysctl(3)`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < 4 {
+        return Vec::new();
+    }
+    let cap = size.min(65_536);
+    let mut buf = vec![0u8; cap];
+    let mut out_len = cap;
+    // SAFETY: `buf` has length `out_len` and `mib` is a valid 3-element sysctl MIB.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut out_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Vec::new();
+    }
+    buf.truncate(out_len);
+    parse_darwin_procargs2(&buf)
+}
+
+#[cfg(target_os = "linux")]
+fn process_args_for_pid(pid: libc::pid_t) -> Vec<String> {
+    if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let args: Vec<String> = bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .take(MAX_FG_ARGS)
+            .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_string))
+            .collect();
+        if !args.is_empty() {
+            return args;
+        }
+    }
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        let trimmed = comm.trim();
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_string()];
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_args_for_pid(_pid: libc::pid_t) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_darwin_procargs2_extracts_argv_tokens() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes());
+        buf.extend_from_slice(b"/opt/homebrew/bin/node\0\0\0");
+        buf.extend_from_slice(b"node\0");
+        buf.extend_from_slice(b"/opt/homebrew/bin/claude\0");
+        buf.extend_from_slice(b"--resume\0");
+        buf.extend_from_slice(b"HOME=/Users/test\0");
+
+        let args = parse_darwin_procargs2(&buf);
+        assert_eq!(args, vec!["node", "/opt/homebrew/bin/claude", "--resume"]);
+    }
+
+    #[test]
+    fn process_args_for_self_returns_executable() {
+        let args = process_args_for_pid(std::process::id() as libc::pid_t);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(!args.is_empty(), "expected non-empty argv for current pid");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = args;
+    }
 }

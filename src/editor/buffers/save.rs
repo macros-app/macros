@@ -970,7 +970,7 @@ impl Editor {
 
     pub fn any_modified(&self) -> bool {
         self.docs()
-            .any(|d| d.modified && !is_special_buffer_name(&d.name))
+            .any(|d| d.modified && !is_special_buffer_name(&d.name) && !is_terminal_doc(d))
     }
 
     pub fn is_modified(&self) -> bool {
@@ -1051,7 +1051,7 @@ impl Editor {
     /// unsaved, active first.
     pub(in crate::editor) fn modified_buffer_names(&self) -> Vec<String> {
         self.docs()
-            .filter(|d| d.modified && !is_special_buffer_name(&d.name))
+            .filter(|d| d.modified && !is_special_buffer_name(&d.name) && !is_terminal_doc(d))
             .map(|d| d.name.clone())
             .collect()
     }
