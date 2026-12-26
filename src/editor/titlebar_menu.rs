@@ -4,8 +4,6 @@ use gpui::{Context, SharedString};
 
 use super::*;
 
-/// Key of the built-in buffer-list title-bar dropdown (`scheme/buffer-menu.scm`).
-pub(crate) const BUFFER_DROPDOWN_KEY: &str = "Buffers";
 /// Maximum visible rows in a title-bar dropdown before it begins to scroll.
 pub(crate) const TITLEBAR_DROPDOWN_MAX_ROWS: usize = 10;
 /// Fixed height (px) of one item row in a title-bar dropdown.
@@ -44,7 +42,7 @@ pub(crate) fn titlebar_dropdown_max_scroll(item_count: usize, max_visible: usize
 }
 
 impl Editor {
-    // --- Title-bar dropdowns (buffer switcher + Scheme menus) ----------------
+    // --- Title-bar dropdowns (perspectives + Scheme menus) -------------------
 
     /// The rows surviving `filter` as `(original_index, label)` — the shared
     /// definition of "visible" for rendering, arrow keys, and Enter.
@@ -91,21 +89,13 @@ impl Editor {
     }
 
     /// Render snapshots of the visible (non-empty) title-bar menus, left to
-    /// right. When `show_buffer_dropdown` is false (`(set-option "buffer-dropdown" #f)`),
-    /// the built-in `"Buffers"` menu is omitted while user-defined menus remain.
-    /// `max_visible` caps visible rows (see [`titlebar_dropdown_max_rows`]).
-    pub fn titlebar_dropdown_views(
-        &self,
-        show_buffer_dropdown: bool,
-        max_visible: usize,
-    ) -> Vec<TitlebarDropdownView> {
+    /// right. `max_visible` caps visible rows (see [`titlebar_dropdown_max_rows`]).
+    pub fn titlebar_dropdown_views(&self, max_visible: usize) -> Vec<TitlebarDropdownView> {
         let max_visible = max_visible.max(1);
         self.titlebar_dropdown_max_visible.set(max_visible);
         self.titlebar_dropdowns
             .iter()
-            .filter(|d| {
-                !d.items.is_empty() && (show_buffer_dropdown || d.key != BUFFER_DROPDOWN_KEY)
-            })
+            .filter(|d| !d.items.is_empty())
             .map(|d| {
                 let items = Self::titlebar_dropdown_filtered(d);
                 let max_scroll = titlebar_dropdown_max_scroll(items.len(), max_visible);
@@ -186,24 +176,6 @@ impl Editor {
             Self::titlebar_dropdown_fold(d);
             cx.notify();
         }
-    }
-
-    /// Fold the menu named `key` if it is currently unfolded (e.g. when hidden
-    /// via `(set-option "buffer-dropdown" #f)`).
-    pub(super) fn titlebar_dropdown_close_key(&mut self, key: &str) {
-        if let Some(d) = self.titlebar_dropdowns.iter_mut().find(|d| d.key == key)
-            && d.open
-        {
-            Self::titlebar_dropdown_fold(d);
-        }
-    }
-
-    /// Whether the title-bar dropdown `key` is registered with zero rows (e.g.
-    /// hidden via `titlebar-menu-hide`).
-    pub(super) fn titlebar_dropdown_is_empty(&self, key: &str) -> bool {
-        self.titlebar_dropdowns
-            .iter()
-            .any(|d| d.key == key && d.items.is_empty())
     }
 
     /// A click on the row for item `index` (an index into the FULL item list,
@@ -379,7 +351,7 @@ mod tests {
             items: items.iter().map(|s| SharedString::from(*s)).collect(),
             commands: vec![String::new(); items.len()],
             active: SharedString::from(active),
-            callback: "switch-to-buffer".to_string(),
+            callback: "perspective-select".to_string(),
             trigger: SharedString::from(title),
             section: SharedString::from(title),
             placeholder: format!("Search {}…", title.to_lowercase()).into(),
@@ -388,162 +360,6 @@ mod tests {
             cursor: 0,
             selected: None,
             scroll_offset: 0.0,
-        });
-    }
-
-    #[gpui::test]
-    fn buffer_dropdown_option_and_toggle_control_visibility(cx: &mut TestAppContext) {
-        crate::editor::test_context(cx);
-        let ed = cx.new(Editor::new);
-        ed.update(cx, |e, cx| {
-            publish_menu(e, BUFFER_DROPDOWN_KEY, &["main.rs", "*scratch*"], "main.rs");
-            publish_menu(e, "Tools", &["Format"], "");
-
-            // Default: both Buffers and user menus are visible.
-            let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
-            assert!(show);
-            let views = e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS);
-            assert_eq!(views.len(), 2);
-            assert_eq!(views[0].key, BUFFER_DROPDOWN_KEY);
-            assert_eq!(views[0].trigger.as_ref(), "main.rs");
-
-            // Unfold Buffers, then disable via SetOption("buffer-dropdown", #f):
-            // it folds and disappears, while "Tools" stays visible.
-            e.titlebar_dropdown_toggle(BUFFER_DROPDOWN_KEY, cx);
-            assert!(e.titlebar_dropdown_open());
-            e.apply_command(
-                EditorCommand::SetOption(
-                    "buffer-dropdown".into(),
-                    crate::settings::OptionValue::Bool(false),
-                ),
-                cx,
-            );
-            assert!(!e.titlebar_dropdown_open());
-            let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
-            assert!(!show);
-            let views = e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS);
-            assert_eq!(views.len(), 1);
-            assert_eq!(views[0].key, "Tools");
-
-            // M-x buffer-dropdown-mode turns it back on.
-            e.apply_command(EditorCommand::ToggleBufferDropdown, cx);
-            let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
-            assert!(show);
-            assert_eq!(
-                e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS)
-                    .len(),
-                2
-            );
-
-            // Toggling again turns it off and folds if open.
-            e.titlebar_dropdown_toggle(BUFFER_DROPDOWN_KEY, cx);
-            assert!(e.titlebar_dropdown_open());
-            e.apply_command(EditorCommand::ToggleBufferDropdown, cx);
-            assert!(!e.titlebar_dropdown_open());
-            assert!(!cx.global::<crate::settings::Settings>().buffer_dropdown());
-        });
-    }
-
-    #[gpui::test]
-    fn buffer_list_update_hook_tracks_create_switch_rename_and_kill(cx: &mut TestAppContext) {
-        use crate::editor::test_harness::headless_settle;
-
-        crate::editor::test_context(cx);
-        let ed = cx.new(Editor::new);
-        ed.update(cx, |e, cx| {
-            e.run_script_blocking(include_str!("../../scheme/core.scm"), cx);
-            e.run_script_blocking(include_str!("../../scheme/titlebar-menu.scm"), cx);
-            e.run_script_blocking(include_str!("../../scheme/buffer-menu.scm"), cx);
-        });
-        headless_settle(&ed, cx, 4);
-
-        // Initial startup buffer (*scratch*) is already published.
-        ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
-            assert_eq!(views.len(), 1);
-            assert_eq!(views[0].key, BUFFER_DROPDOWN_KEY);
-            assert_eq!(views[0].trigger.as_ref(), "*scratch*");
-        });
-
-        // Create a new buffer: `buffer-list-update-hook` updates the dropdown automatically.
-        ed.update(cx, |e, _| {
-            e.switch_to_doc(make_document("alpha.rs".into(), None, "fn a() {}\n"));
-        });
-        headless_settle(&ed, cx, 4);
-        ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
-            let labels: Vec<&str> = views[0].items.iter().map(|(_, s)| s.as_ref()).collect();
-            assert_eq!(labels, ["alpha.rs", "*scratch*"]);
-            assert_eq!(views[0].active.as_ref(), "alpha.rs");
-            assert_eq!(views[0].trigger.as_ref(), "alpha.rs");
-        });
-
-        // Clicking "*scratch*" in the dropdown switches to it and updates the trigger.
-        ed.update(cx, |e, cx| {
-            e.titlebar_dropdown_click(BUFFER_DROPDOWN_KEY, 1, cx);
-        });
-        headless_settle(&ed, cx, 4);
-        ed.read_with(cx, |e, _| {
-            assert_eq!(e.buffer_name(), "*scratch*");
-            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
-            assert_eq!(views[0].trigger.as_ref(), "*scratch*");
-            assert_eq!(views[0].active.as_ref(), "*scratch*");
-        });
-
-        // Rename active buffer.
-        ed.update(cx, |e, cx| {
-            e.rename_buffer("notes.txt", cx);
-        });
-        headless_settle(&ed, cx, 4);
-        ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
-            let labels: Vec<&str> = views[0].items.iter().map(|(_, s)| s.as_ref()).collect();
-            assert_eq!(labels, ["notes.txt", "alpha.rs"]);
-            assert_eq!(views[0].trigger.as_ref(), "notes.txt");
-        });
-
-        // Kill inactive buffer (killing also echoes into `*Messages*`).
-        ed.update(cx, |e, cx| {
-            e.kill_buffer_named("alpha.rs", cx);
-        });
-        headless_settle(&ed, cx, 4);
-        ed.read_with(cx, |e, _| {
-            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
-            let labels: Vec<&str> = views[0].items.iter().map(|(_, s)| s.as_ref()).collect();
-            assert!(
-                !labels.contains(&"alpha.rs"),
-                "killed buffer stayed: {labels:?}"
-            );
-            assert!(
-                labels.contains(&"notes.txt"),
-                "active buffer missing: {labels:?}"
-            );
-            assert_eq!(views[0].trigger.as_ref(), "notes.txt");
-        });
-
-        // Hide via `(titlebar-menu-hide "Buffers")`, then re-show via `ToggleBufferDropdown`.
-        ed.update(cx, |e, cx| {
-            e.run_script_blocking(r#"(titlebar-menu-hide "Buffers")"#, cx);
-        });
-        headless_settle(&ed, cx, 4);
-        ed.read_with(cx, |e, cx| {
-            let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
-            assert!(!show);
-            assert!(
-                e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS)
-                    .is_empty()
-            );
-        });
-        ed.update(cx, |e, cx| {
-            e.apply_command(EditorCommand::ToggleBufferDropdown, cx);
-        });
-        headless_settle(&ed, cx, 4);
-        ed.read_with(cx, |e, cx| {
-            let show = cx.global::<crate::settings::Settings>().buffer_dropdown();
-            assert!(show);
-            let views = e.titlebar_dropdown_views(show, TITLEBAR_DROPDOWN_MAX_ROWS);
-            assert_eq!(views.len(), 1);
-            assert_eq!(views[0].trigger.as_ref(), "notes.txt");
         });
     }
 
@@ -576,32 +392,33 @@ mod tests {
     fn dropdown_scrolls_with_wheel_arrows_filter_and_resize(cx: &mut TestAppContext) {
         crate::editor::test_context(cx);
         let ed = cx.new(Editor::new);
-        let names: Vec<String> = (0..15).map(|i| format!("buf-{i:02}.rs")).collect();
+        let key = "Projects";
+        let names: Vec<String> = (0..15).map(|i| format!("proj-{i:02}")).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         ed.update(cx, |e, cx| {
-            publish_menu(e, BUFFER_DROPDOWN_KEY, &refs, "buf-00.rs");
-            e.titlebar_dropdown_toggle(BUFFER_DROPDOWN_KEY, cx);
+            publish_menu(e, key, &refs, "proj-00");
+            e.titlebar_dropdown_toggle(key, cx);
 
-            let views = e.titlebar_dropdown_views(true, TITLEBAR_DROPDOWN_MAX_ROWS);
+            let views = e.titlebar_dropdown_views(TITLEBAR_DROPDOWN_MAX_ROWS);
             assert_eq!(views[0].max_visible, 10);
             assert_eq!(views[0].scroll_offset, 0.0);
 
             // Wheel scroll down (negative delta_y) and clamp at bottom/top.
-            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -48.0, 10, cx);
-            assert_eq!(e.titlebar_dropdown_views(true, 10)[0].scroll_offset, 48.0);
-            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -1000.0, 10, cx);
+            e.titlebar_dropdown_scroll(key, -48.0, 10, cx);
+            assert_eq!(e.titlebar_dropdown_views(10)[0].scroll_offset, 48.0);
+            e.titlebar_dropdown_scroll(key, -1000.0, 10, cx);
             assert_eq!(
-                e.titlebar_dropdown_views(true, 10)[0].scroll_offset,
+                e.titlebar_dropdown_views(10)[0].scroll_offset,
                 5.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
             );
-            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, 1000.0, 10, cx);
-            assert_eq!(e.titlebar_dropdown_views(true, 10)[0].scroll_offset, 0.0);
+            e.titlebar_dropdown_scroll(key, 1000.0, 10, cx);
+            assert_eq!(e.titlebar_dropdown_views(10)[0].scroll_offset, 0.0);
 
             // Keyboard Down past row 9 scrolls to keep the selected row in view.
             for _ in 0..12 {
                 e.titlebar_dropdown_move(1, cx);
             }
-            let view = &e.titlebar_dropdown_views(true, 10)[0];
+            let view = &e.titlebar_dropdown_views(10)[0];
             assert_eq!(view.selected, Some(11));
             assert_eq!(view.scroll_offset, 2.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT);
 
@@ -609,35 +426,35 @@ mod tests {
             for _ in 0..11 {
                 e.titlebar_dropdown_move(-1, cx);
             }
-            let view = &e.titlebar_dropdown_views(true, 10)[0];
+            let view = &e.titlebar_dropdown_views(10)[0];
             assert_eq!(view.selected, Some(0));
             assert_eq!(view.scroll_offset, 0.0);
 
             // Filtering resets scroll_offset and disables scrolling when <= max_visible.
-            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -72.0, 10, cx);
-            e.titlebar_dropdown_input("1", cx); // matches buf-01, buf-10..buf-14 (6 items)
-            let view = &e.titlebar_dropdown_views(true, 10)[0];
+            e.titlebar_dropdown_scroll(key, -72.0, 10, cx);
+            e.titlebar_dropdown_input("1", cx); // matches proj-01, proj-10..proj-14 (6 items)
+            let view = &e.titlebar_dropdown_views(10)[0];
             assert_eq!(view.items.len(), 6);
             assert_eq!(view.scroll_offset, 0.0);
 
             // Clear filter, shrink screen cap to 5 rows, scroll to bottom, then expand back to 10.
             e.titlebar_dropdown_backspace(cx);
-            e.titlebar_dropdown_scroll(BUFFER_DROPDOWN_KEY, -1000.0, 5, cx);
+            e.titlebar_dropdown_scroll(key, -1000.0, 5, cx);
             assert_eq!(
-                e.titlebar_dropdown_views(true, 5)[0].scroll_offset,
+                e.titlebar_dropdown_views(5)[0].scroll_offset,
                 10.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
             );
             assert_eq!(
-                e.titlebar_dropdown_views(true, 10)[0].scroll_offset,
+                e.titlebar_dropdown_views(10)[0].scroll_offset,
                 5.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
             );
 
             // Re-opening a menu whose active item is past row 10 scrolls it into view.
-            publish_menu(e, BUFFER_DROPDOWN_KEY, &refs, "buf-13.rs");
+            publish_menu(e, key, &refs, "proj-13");
             e.titlebar_dropdown_close(cx);
-            e.titlebar_dropdown_toggle(BUFFER_DROPDOWN_KEY, cx);
+            e.titlebar_dropdown_toggle(key, cx);
             assert_eq!(
-                e.titlebar_dropdown_views(true, 10)[0].scroll_offset,
+                e.titlebar_dropdown_views(10)[0].scroll_offset,
                 4.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
             );
         });

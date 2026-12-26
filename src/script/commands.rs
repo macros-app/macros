@@ -363,8 +363,6 @@ pub enum EditorCommand {
     ToggleBufferHeader,
     /// Toggle rounded, double-beveled buffer cards (`buffer-bevel` option).
     ToggleBufferBevel,
-    /// Toggle the built-in "Buffers" title-bar dropdown (`buffer-dropdown` option).
-    ToggleBufferDropdown,
     /// Swap between per-buffer header mode lines (`buffer-header` on, bottom
     /// `mode-line` off) and the classic bottom mode line (`mode-line` on,
     /// `buffer-header` off).

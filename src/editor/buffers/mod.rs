@@ -130,8 +130,7 @@ impl Editor {
 
     /// Publish the buffer list to Scheme (for `(buffer-names)`), plus the
     /// name → absolute path map for file-visiting buffers (`buffer-file-name-of`),
-    /// and notify `buffer-list-update-hook` listeners (e.g. the title-bar
-    /// buffer dropdown).
+    /// and notify `buffer-list-update-hook` listeners.
     pub(super) fn sync_buffers(&mut self) {
         self.script.set_buffer_names(self.buffer_names());
         let abs = |p: &Path| -> String {

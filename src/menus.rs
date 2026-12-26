@@ -55,7 +55,6 @@ actions!(
         ToggleModeLineAction,
         ToggleLineNumbersAction,
         ToggleWordWrapAction,
-        ToggleBufferDropdownAction,
         ToggleFullScreen,
         SplitRightAction,
         SplitDownAction,
@@ -148,7 +147,6 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action("Toggle Mode Line", ToggleModeLineAction),
                 MenuItem::action("Toggle Line Numbers", ToggleLineNumbersAction),
                 MenuItem::action("Toggle Word Wrap", ToggleWordWrapAction),
-                MenuItem::action("Toggle Buffer Dropdown", ToggleBufferDropdownAction),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Full Screen", ToggleFullScreen),
             ],
@@ -429,9 +427,6 @@ pub fn register_menu_actions(
     cx.on_action::<ToggleWordWrapAction>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::ToggleWordWrap);
     });
-    cx.on_action::<ToggleBufferDropdownAction>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ToggleBufferDropdown);
-    });
     cx.on_action::<ToggleFullScreen>(|_, cx| {
         if let Some(window) = cx.active_window() {
             let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
@@ -521,7 +516,6 @@ mod tests {
         assert!(has_item("Edit", "Undo"));
         assert!(has_item("Edit", "Find…"));
         assert!(has_item("View", "Toggle Buffer Bevels"));
-        assert!(has_item("View", "Toggle Buffer Dropdown"));
         assert!(has_item("Window", "Buffer Multiplexer…"));
         assert!(has_item("Help", "Third-Party Licenses"));
     }

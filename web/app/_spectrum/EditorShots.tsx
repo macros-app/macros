@@ -140,7 +140,7 @@ function Window({
         </span>
         <span className={s.dropdowns}>
           <span className={`${s.trigger} ${pillActive ? s.triggerPill : ""}`}>
-            {title}
+            macros
             <ChevronIcon />
           </span>
         </span>

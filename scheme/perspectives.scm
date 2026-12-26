@@ -1,13 +1,14 @@
 ;; requires: core magit persistence titlebar-menu
 
-;; Perspectives — one workspace context per project. Visiting a file inside a
-;; project (find-file-hook) creates that project's perspective on first touch
-;; and records the file as its resume point; `perspective-switch` (`C-c p s`)
-;; reopens any tracked project at its last visited file, and project-scoped
-;; commands (magit, compile, term) follow the current perspective.
-;; The optional "Projects" title-bar dropdown is hidden by default (the title
-;; bar shows the "Buffers" switcher from buffer-menu.scm instead); re-enable it
-;; in init.scm with `(titlebar-menu-show "Projects")`.
+;; Perspectives — one workspace context per project, switched from the title
+;; bar. Visiting a file inside a project (find-file-hook) creates that
+;; project's perspective on first touch and records the file as its resume
+;; point; the title bar's "Projects" menu (a titlebar-menu.scm menu) lists
+;; every perspective and reopens the picked project at its last visited file,
+;; and project-scoped commands (magit, compile, term) follow the current
+;; perspective. It's on by default; turn it off with
+;; `(titlebar-menu-hide "Projects")` — perspectives keep tracking, and
+;; `perspective-switch` (`C-c p s`) still works.
 ;; The list survives restarts via ~/.config/macros/perspectives.
 ;;
 ;; All the logic lives here — titlebar-menu.scm publishes the menu and hands
@@ -61,12 +62,10 @@
 
 (define perspective-menu "Projects")
 
-;; Registered hidden by default — the title bar shows the "Buffers" switcher
-;; (`buffer-menu.scm`) instead. Opt in with `(titlebar-menu-show "Projects")`.
+;; Registered at load, before the user's init.scm, so it sits leftmost.
 (titlebar-menu-configure! perspective-menu
                           'section "Recent Projects"
-                          'on-select 'perspective-select
-                          'hidden #t)
+                          'on-select 'perspective-select)
 
 ;; Rows carry no command of their own: a click hands the label to the
 ;; 'on-select function, `perspective-select`.

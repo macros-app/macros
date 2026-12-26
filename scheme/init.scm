@@ -48,10 +48,6 @@
 ;; between them with M-x toggle-mode-line-position.
 (set-option "buffer-header" #t)
 (set-option "mode-line" #f)
-;; Built-in "Buffers" dropdown in the title bar. On by default; hide it with
-;; `(set-option "buffer-dropdown" #f)` or `(titlebar-menu-hide "Buffers")`, or
-;; toggle live with M-x buffer-dropdown-mode.
-(set-option "buffer-dropdown" #t)
 ;; What clicking a buffer header's split icon opens in the new pane. Per major
 ;; mode (`split-action:<mode>`): "same" (default: same buffer), "new" (empty
 ;; buffer), "scratch", "term" (default for terminal panes via term.scm), or any

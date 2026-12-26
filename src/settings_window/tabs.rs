@@ -296,7 +296,6 @@ impl SettingsWindow {
         let scroll_bar = settings.scroll_bar();
         let buffer_header = settings.buffer_header();
         let buffer_bevel = settings.buffer_bevel();
-        let buffer_dropdown = settings.buffer_dropdown();
         let mode_line = settings.mode_line();
         let hl_line = settings.hl_line_for(None);
         let magit_gutter = settings.magit_gutter();
@@ -529,14 +528,6 @@ impl SettingsWindow {
                 "Buffer Bevels",
                 "Frame buffer panes, Helm, and minibuffer panels as rounded, beveled cards over the window chrome",
                 buffer_bevel,
-                cx,
-            ),
-            self.bool_row(
-                p,
-                "buffer-dropdown",
-                "Title-Bar Buffers Dropdown",
-                "Show the open buffers switcher pill in the window title bar",
-                buffer_dropdown,
                 cx,
             ),
             self.bool_row(

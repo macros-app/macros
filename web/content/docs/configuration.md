@@ -91,7 +91,6 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "scroll-bar"          #t)
 (set-option "buffer-header"       #t)     ; per-buffer mode-line header + split/close buttons
 (set-option "mode-line"           #f)     ; classic bottom mode line (M-x toggle-mode-line-position)
-(set-option "buffer-dropdown"     #t)     ; "Buffers" dropdown in the title bar (M-x buffer-dropdown-mode)
 (set-option "buffer-bevel"        #t)     ; beveled/floating cards for buffers, Helm, and minibuffer panels (M-x buffer-bevel-mode)
 (set-option "liquid-glass"        #t)     ; macOS translucent glass chrome styling
 (set-option "split-action"        "same") ; header split action: "same", "new", "scratch", "term", or command

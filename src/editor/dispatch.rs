@@ -574,15 +574,6 @@ impl Editor {
             self.script
                 .dispatch_action("run-option-watchers", Some(key));
         }
-        if touched_key.is_none() || touched_key == Some("buffer-dropdown") {
-            if cx.global::<crate::settings::Settings>().buffer_dropdown() {
-                if self.titlebar_dropdown_is_empty(titlebar_menu::BUFFER_DROPDOWN_KEY) {
-                    self.script.dispatch_action("buffer-menu-show", None);
-                }
-            } else {
-                self.titlebar_dropdown_close_key(titlebar_menu::BUFFER_DROPDOWN_KEY);
-            }
-        }
         if touched_key.is_none() || touched_key == Some("auto-revert") {
             self.reconcile_watches(cx);
         }

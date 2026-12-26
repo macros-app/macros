@@ -230,7 +230,6 @@ const OPTIONS: &[OptionSpec] = &[
     flag("mode-line", false),
     flag("buffer-header", true),
     flag("buffer-bevel", true),
-    flag("buffer-dropdown", true),
     flag("liquid-glass", true),
     flag("diagnostics-gutter", true),
     flag("magit-gutter", true),
@@ -646,8 +645,6 @@ impl Settings {
         /// beveled cards over the window chrome. On by default (turn off for
         /// flat panes and panels with a 1px hairline divider).
         buffer_bevel: bool("buffer-bevel");
-        /// Show the built-in "Buffers" dropdown in the title bar. On by default.
-        buffer_dropdown: bool("buffer-dropdown");
         /// Cross-platform Liquid Glass styling: translucent window chrome,
         /// GPU backdrop-blurred floating overlays, and specular rim highlights.
         liquid_glass: bool("liquid-glass");
@@ -880,7 +877,6 @@ mod tests {
         assert!(!s.mode_line());
         assert!(s.buffer_header());
         assert!(s.buffer_bevel());
-        assert!(s.buffer_dropdown());
         assert!(s.word_wrap_for(None));
         assert!(s.diagnostics_gutter());
         assert!(s.magit_gutter());

@@ -109,7 +109,6 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand)> {
         ("mode-line-mode", ToggleModeLine),
         ("buffer-header-mode", ToggleBufferHeader),
         ("buffer-bevel-mode", ToggleBufferBevel),
-        ("buffer-dropdown-mode", ToggleBufferDropdown),
         ("toggle-mode-line-position", ToggleModeLinePosition),
         ("word-wrap-mode", ToggleWordWrap),
         ("magit-gutter-mode", ToggleGitGutter),

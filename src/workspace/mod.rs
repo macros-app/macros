@@ -320,7 +320,6 @@ impl Render for Workspace {
             Self::helm_max_lines(viewport_height, cx.global::<crate::settings::Settings>());
         let helm = self.editor.read(cx).helm_view(helm_lines);
         let minibuffer = self.editor.read(cx).minibuffer_view();
-        let show_buffer_dropdown = cx.global::<crate::settings::Settings>().buffer_dropdown();
         let dropdown_max_rows = crate::editor::titlebar_dropdown_max_rows(
             f32::from(window.viewport_size().height),
             f32::from(TITLE_BAR_HEIGHT) - 2.0,
@@ -328,7 +327,7 @@ impl Render for Workspace {
         let titlebar_dropdowns = self
             .editor
             .read(cx)
-            .titlebar_dropdown_views(show_buffer_dropdown, dropdown_max_rows);
+            .titlebar_dropdown_views(dropdown_max_rows);
 
         // The bottom region is, in priority order: a transient popup, the Helm
         // selection panel, the minibuffer, or the status / mode line (absent
@@ -445,7 +444,7 @@ impl Render for Workspace {
         }
         // Left title-bar strip: on Windows and Linux, the in-window menu bar
         // sits leftmost (from `cx.get_menus()`), followed by a hairline divider
-        // and the title-bar dropdown pills (`Buffers`, etc.). On macOS only the
+        // and the title-bar dropdown pills (`Projects`, etc.). On macOS only the
         // dropdown pills appear here, just past the traffic lights.
         if has_in_window_menubar || !titlebar_dropdowns.is_empty() {
             let mut row = div()
