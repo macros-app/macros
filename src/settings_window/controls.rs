@@ -1,13 +1,19 @@
 //! Theme-derived palette and reusable GPUI controls for the Settings window.
 
 use gpui::{
-    AnyElement, ColorExt, Context, Div, Hsla, IntoElement, ParentElement, SharedString, Styled,
-    deferred, div, prelude::*, px,
+    AnyElement, App, Bounds, ColorExt, ContentMask, Context, Div, Element, ElementId, Entity,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad, ParentElement,
+    Pixels, Point, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, Window, deferred,
+    div, point, prelude::*, px, relative, size,
 };
 
+use crate::element::LineX;
 use crate::theme::Theme;
 
-use super::{DropdownId, FieldId, SettingsWindow};
+use super::{
+    DropdownId, FieldId, SettingsWindow, TEXT_FIELD_CARET_W, TextFieldLayout,
+    compute_text_field_scroll_x,
+};
 
 /// Derived UI palette computed from the active Macros [`Theme`] so the Settings
 /// window adapts cleanly to dark, light, and custom user themes.
@@ -483,12 +489,14 @@ pub(super) fn dropdown(
                 .get(&FieldId::FontFilter)
                 .cloned()
                 .unwrap_or_default();
+            let filter_focused = this.active_field.as_ref() == Some(&FieldId::FontFilter);
             panel = panel.child(div().mb(px(4.)).child(render_text_box(
                 p,
                 FieldId::FontFilter,
                 &filter_state,
                 "Filter fonts…",
-                true,
+                filter_focused,
+                this.caret_visible,
                 None,
                 cx,
             )));
@@ -576,7 +584,17 @@ pub(super) fn text_input(
 ) -> AnyElement {
     let focused = this.active_field.as_ref() == Some(&id);
     let state = this.fields.get(&id).cloned().unwrap_or_default();
-    render_text_box_inner(p, id, &state, placeholder.into(), focused, false, width, cx)
+    render_text_box_inner(
+        p,
+        id,
+        &state,
+        placeholder.into(),
+        focused,
+        this.caret_visible,
+        false,
+        width,
+        cx,
+    )
 }
 
 /// Single-line masked password input box (renders bullets instead of plaintext).
@@ -590,19 +608,41 @@ pub(super) fn password_input(
 ) -> AnyElement {
     let focused = this.active_field.as_ref() == Some(&id);
     let state = this.fields.get(&id).cloned().unwrap_or_default();
-    render_text_box_inner(p, id, &state, placeholder.into(), focused, true, width, cx)
+    render_text_box_inner(
+        p,
+        id,
+        &state,
+        placeholder.into(),
+        focused,
+        this.caret_visible,
+        true,
+        width,
+        cx,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_text_box(
     p: &Palette,
     id: FieldId,
     state: &super::TextFieldState,
     placeholder: impl Into<SharedString>,
     focused: bool,
+    caret_visible: bool,
     width: Option<f32>,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    render_text_box_inner(p, id, state, placeholder, focused, false, width, cx)
+    render_text_box_inner(
+        p,
+        id,
+        state,
+        placeholder,
+        focused,
+        caret_visible,
+        false,
+        width,
+        cx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -612,17 +652,17 @@ fn render_text_box_inner(
     state: &super::TextFieldState,
     placeholder: impl Into<SharedString>,
     focused: bool,
+    caret_visible: bool,
     masked: bool,
     width: Option<f32>,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let border_col = if focused { p.accent } else { p.border };
-    let chars: Vec<char> = if masked {
-        vec!['•'; state.text.chars().count()]
+    let display_text: String = if masked {
+        "•".repeat(state.text.chars().count())
     } else {
-        state.text.chars().collect()
+        state.text.clone()
     };
-    let caret = || div().flex_none().w(px(1.5)).h(px(12.)).bg(p.accent);
     let field_el_id = SharedString::from(format!("settings-field-{}", id.id_key()));
     let focus_id = id.clone();
 
@@ -638,46 +678,286 @@ fn render_text_box_inner(
         .flex()
         .flex_row()
         .items_center()
-        .text_size(px(11.5))
-        .text_color(p.fg)
         .cursor(gpui::CursorStyle::IBeam)
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                 window.focus(&this.focus_handle, cx);
-                this.focus_field(focus_id.clone(), cx);
+                this.mouse_down_field(
+                    focus_id.clone(),
+                    ev.position.x,
+                    ev.click_count,
+                    ev.modifiers.shift,
+                    cx,
+                );
                 cx.stop_propagation();
             }),
-        );
+        )
+        .child(SettingsTextFieldElement {
+            settings: cx.entity().clone(),
+            id,
+            display_text,
+            placeholder: placeholder.into(),
+            cursor: state.cursor,
+            selection: state.selection_range(),
+            prev_scroll_x: state.scroll_x,
+            focused,
+            caret_visible: focused && caret_visible,
+            fg: p.fg,
+            fg_dim: p.fg_dim,
+            accent: p.accent,
+        });
 
     if let Some(w) = width {
         box_el = box_el.w(px(w));
     } else {
-        box_el = box_el.w_full();
-    }
-
-    if chars.is_empty() {
-        if focused {
-            box_el = box_el.child(caret());
-        }
-        box_el = box_el.child(div().text_color(p.fg_dim).child(placeholder.into()));
-    } else if !focused {
-        let display: String = chars.iter().collect();
-        box_el = box_el.child(SharedString::from(display));
-    } else {
-        let split = state.cursor.min(chars.len());
-        let left: String = chars[..split].iter().collect();
-        let right: String = chars[split..].iter().collect();
-        if !left.is_empty() {
-            box_el = box_el.child(SharedString::from(left));
-        }
-        box_el = box_el.child(caret());
-        if !right.is_empty() {
-            box_el = box_el.child(SharedString::from(right));
-        }
+        box_el = box_el.w_full().min_w_0();
     }
 
     box_el.into_any_element()
+}
+
+/// Custom single-line text field element that renders clipped horizontally
+/// scrolled text, optional selection highlight, and a blinking vertical caret,
+/// while reporting measured per-character X offsets back to [`SettingsWindow`]
+/// for click and drag hit-testing.
+struct SettingsTextFieldElement {
+    settings: Entity<SettingsWindow>,
+    id: FieldId,
+    display_text: String,
+    placeholder: SharedString,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    prev_scroll_x: f32,
+    focused: bool,
+    caret_visible: bool,
+    fg: Hsla,
+    fg_dim: Hsla,
+    accent: Hsla,
+}
+
+struct SettingsTextFieldPrepaint {
+    selection: Option<PaintQuad>,
+    text: Option<(ShapedLine, Point<Pixels>)>,
+    caret: Option<PaintQuad>,
+}
+
+impl IntoElement for SettingsTextFieldElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SettingsTextFieldElement {
+    type RequestLayoutState = ();
+    type PrepaintState = SettingsTextFieldPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let font = cx.global::<crate::settings::Settings>().font();
+        let font_size = px(11.5);
+        let inner_width = f32::from(bounds.size.width).max(0.0);
+
+        let (shaped, char_x_offsets, scroll_x, selection, caret) = if self.display_text.is_empty() {
+            let placeholder_line = (!self.placeholder.is_empty()).then(|| {
+                let run = TextRun {
+                    len: self.placeholder.len(),
+                    font,
+                    color: self.fg_dim,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                    letter_spacing: None,
+                };
+                window
+                    .text_system()
+                    .shape_line(self.placeholder.clone(), font_size, &[run])
+            });
+            let caret = self.caret_visible.then(|| {
+                let caret_h = px(13.5).min(bounds.size.height);
+                let caret_y = bounds.top() + (bounds.size.height - caret_h) * 0.5;
+                PaintQuad::new(Bounds::new(
+                    point(bounds.left(), caret_y),
+                    size(px(TEXT_FIELD_CARET_W), caret_h),
+                ))
+                .background(self.accent)
+            });
+            (
+                placeholder_line.map(|l| (l, point(bounds.left(), bounds.top()))),
+                vec![0.0],
+                0.0,
+                None,
+                caret,
+            )
+        } else {
+            let run = TextRun {
+                len: self.display_text.len(),
+                font,
+                color: self.fg,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+                letter_spacing: None,
+            };
+            let line = window.text_system().shape_line(
+                SharedString::from(self.display_text.clone()),
+                font_size,
+                &[run],
+            );
+            let mut offsets = Vec::with_capacity(self.display_text.chars().count() + 1);
+            for (byte_idx, _) in self.display_text.char_indices() {
+                offsets.push(f32::from(line.x_for_index(byte_idx)));
+            }
+            let text_w = f32::from(line.width);
+            offsets.push(text_w);
+
+            let max_char = offsets.len().saturating_sub(1);
+            let cursor = self.cursor.min(max_char);
+            let caret_x = offsets[cursor];
+            let scroll_x = if self.focused {
+                compute_text_field_scroll_x(
+                    self.prev_scroll_x,
+                    caret_x,
+                    text_w,
+                    inner_width,
+                    TEXT_FIELD_CARET_W,
+                )
+            } else {
+                0.0
+            };
+
+            let selection = if self.focused
+                && let Some((s, e)) = self.selection
+            {
+                let x0 = (offsets[s.min(max_char)] - scroll_x).clamp(0.0, inner_width);
+                let x1 = (offsets[e.min(max_char)] - scroll_x).clamp(0.0, inner_width);
+                if x1 > x0 {
+                    let sel_h = px(15.).min(bounds.size.height);
+                    let sel_y = bounds.top() + (bounds.size.height - sel_h) * 0.5;
+                    Some(
+                        PaintQuad::new(Bounds::new(
+                            point(bounds.left() + px(x0), sel_y),
+                            size(px(x1 - x0), sel_h),
+                        ))
+                        .background(self.accent.opacity(0.28)),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let caret = self.caret_visible.then(|| {
+                let caret_h = px(13.5).min(bounds.size.height);
+                let caret_y = bounds.top() + (bounds.size.height - caret_h) * 0.5;
+                let draw_x =
+                    (caret_x - scroll_x).clamp(0.0, (inner_width - TEXT_FIELD_CARET_W).max(0.0));
+                PaintQuad::new(Bounds::new(
+                    point(bounds.left() + px(draw_x), caret_y),
+                    size(px(TEXT_FIELD_CARET_W), caret_h),
+                ))
+                .background(self.accent)
+            });
+
+            (
+                Some((line, point(bounds.left() - px(scroll_x), bounds.top()))),
+                offsets,
+                scroll_x,
+                selection,
+                caret,
+            )
+        };
+
+        let id = self.id.clone();
+        let origin_x = f32::from(bounds.left());
+        self.settings.update(cx, |win, _| {
+            if let Some(f) = win.fields.get_mut(&id) {
+                f.scroll_x = scroll_x;
+            }
+            win.field_layouts.insert(
+                id,
+                TextFieldLayout {
+                    origin_x,
+                    inner_width,
+                    scroll_x,
+                    char_x_offsets,
+                },
+            );
+        });
+
+        SettingsTextFieldPrepaint {
+            selection,
+            text: shaped,
+            caret,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds,
+                ..Default::default()
+            }),
+            |window| {
+                if let Some(sel) = prepaint.selection.take() {
+                    window.paint_quad(sel);
+                }
+                if let Some((line, origin)) = prepaint.text.take() {
+                    line.paint(
+                        origin,
+                        bounds.size.height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+                }
+                if let Some(caret) = prepaint.caret.take() {
+                    window.paint_quad(caret);
+                }
+            },
+        );
+    }
 }
 
 #[derive(Clone, Copy)]

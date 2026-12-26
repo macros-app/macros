@@ -8,11 +8,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ColorExt, Context, Entity, FocusHandle, Global, KeyDownEvent, ScrollHandle,
-    SharedString, Subscription, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div,
-    prelude::*, px, size,
+    App, Bounds, ColorExt, Context, Entity, FocusHandle, Global, KeyDownEvent, Pixels,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::editor::Editor;
@@ -840,19 +841,105 @@ pub(super) struct PendingPluginInstall {
     pub source: PluginSource,
 }
 
-/// Minimal single-line text field buffer with char-indexed caret.
+/// Width (px) of the vertical blinking caret inside Settings text fields.
+pub(super) const TEXT_FIELD_CARET_W: f32 = 1.5;
+
+/// Minimal single-line text field buffer with char-indexed caret, optional
+/// selection anchor, and horizontal pixel scroll offset.
 #[derive(Debug, Clone, Default)]
 pub(super) struct TextFieldState {
     pub text: String,
     /// Caret position in Unicode scalar values (`0..=text.chars().count()`).
     pub cursor: usize,
+    /// Optional selection anchor in Unicode scalar values. When `Some(a)` and
+    /// `a != cursor`, the range `a.min(cursor)..a.max(cursor)` is selected.
+    pub selection_anchor: Option<usize>,
+    /// Horizontal viewport scroll offset in pixels (`>= 0.0`).
+    pub scroll_x: f32,
+}
+
+/// Measured geometry of a rendered Settings text field, captured during
+/// `prepaint` so mouse clicks and drags map accurately to character indices
+/// and scroll smoothly when dragging past the visible edges.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TextFieldLayout {
+    pub origin_x: f32,
+    pub inner_width: f32,
+    pub scroll_x: f32,
+    /// Caret X offset (in pixels from text origin) for each char index `0..=len`.
+    pub char_x_offsets: Vec<f32>,
+}
+
+/// Compute the horizontal scroll offset (`>= 0.0`) that keeps a caret at
+/// `caret_x` (with width `caret_width`) visible inside `viewport_width`,
+/// moving `prev_scroll` only as far as needed.
+pub(super) fn compute_text_field_scroll_x(
+    prev_scroll: f32,
+    caret_x: f32,
+    text_width: f32,
+    viewport_width: f32,
+    caret_width: f32,
+) -> f32 {
+    if viewport_width <= 0.0 {
+        return 0.0;
+    }
+    let max_scroll = (text_width + caret_width - viewport_width).max(0.0);
+    let mut scroll = prev_scroll.clamp(0.0, max_scroll);
+    if caret_x < scroll {
+        scroll = caret_x;
+    } else if caret_x + caret_width > scroll + viewport_width {
+        scroll = caret_x + caret_width - viewport_width;
+    }
+    scroll.clamp(0.0, max_scroll)
+}
+
+/// Find the char boundary index (`0..offsets.len()`) whose pixel X offset is
+/// closest to `target_x`.
+pub(super) fn closest_char_for_x(offsets: &[f32], target_x: f32) -> usize {
+    if offsets.len() <= 1 || target_x <= 0.0 {
+        return 0;
+    }
+    let last = offsets.len() - 1;
+    if target_x >= offsets[last] {
+        return last;
+    }
+    let mut best_idx = 0;
+    let mut best_dist = (offsets[0] - target_x).abs();
+    for (idx, &x) in offsets.iter().enumerate().skip(1) {
+        let dist = (x - target_x).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+/// Whether `id` is a masked password field (disables Cmd+C / Cmd+X copy/cut).
+fn is_masked_field(id: &FieldId) -> bool {
+    matches!(
+        id,
+        FieldId::SecretsPassphrase
+            | FieldId::SecretPassword
+            | FieldId::SecretsNewPassphrase
+            | FieldId::SecretsConfirmPassphrase
+    )
 }
 
 impl TextFieldState {
     pub fn new(text: impl Into<String>) -> Self {
         let text = text.into();
         let cursor = text.chars().count();
-        Self { text, cursor }
+        Self {
+            text,
+            cursor,
+            selection_anchor: None,
+            scroll_x: 0.0,
+        }
+    }
+
+    fn char_len(&self) -> usize {
+        self.text.chars().count()
     }
 
     fn byte_index(&self, char_idx: usize) -> usize {
@@ -863,17 +950,66 @@ impl TextFieldState {
             .unwrap_or(self.text.len())
     }
 
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        if anchor == self.cursor {
+            None
+        } else {
+            Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection_range()?;
+        let b0 = self.byte_index(start);
+        let b1 = self.byte_index(end);
+        Some(&self.text[b0..b1])
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            self.selection_anchor = None;
+            return false;
+        };
+        let b0 = self.byte_index(start);
+        let b1 = self.byte_index(end);
+        self.text.replace_range(b0..b1, "");
+        self.cursor = start;
+        self.selection_anchor = None;
+        true
+    }
+
+    pub fn set_cursor(&mut self, char_idx: usize, extend_selection: bool) {
+        let target = char_idx.min(self.char_len());
+        if extend_selection {
+            self.selection_anchor.get_or_insert(self.cursor);
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor = target;
+    }
+
+    pub fn select_all(&mut self) {
+        let len = self.char_len();
+        self.selection_anchor = (len > 0).then_some(0);
+        self.cursor = len;
+    }
+
     pub fn insert_str(&mut self, s: &str) {
         let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\r').collect();
         if clean.is_empty() {
             return;
         }
+        self.delete_selection();
         let idx = self.byte_index(self.cursor);
         self.text.insert_str(idx, &clean);
         self.cursor += clean.chars().count();
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -884,7 +1020,10 @@ impl TextFieldState {
     }
 
     pub fn delete(&mut self) {
-        let len = self.text.chars().count();
+        if self.delete_selection() {
+            return;
+        }
+        let len = self.char_len();
         if self.cursor >= len {
             return;
         }
@@ -893,28 +1032,41 @@ impl TextFieldState {
         self.text.replace_range(start..end, "");
     }
 
-    pub fn move_left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    pub fn move_right(&mut self) {
-        let len = self.text.chars().count();
-        if self.cursor < len {
-            self.cursor += 1;
+    pub fn move_left(&mut self, extend_selection: bool) {
+        if !extend_selection && let Some((start, _)) = self.selection_range() {
+            self.cursor = start;
+            self.selection_anchor = None;
+            return;
         }
+        let next = self.cursor.saturating_sub(1);
+        self.set_cursor(next, extend_selection);
     }
 
-    pub fn move_home(&mut self) {
-        self.cursor = 0;
+    pub fn move_right(&mut self, extend_selection: bool) {
+        if !extend_selection && let Some((_, end)) = self.selection_range() {
+            self.cursor = end;
+            self.selection_anchor = None;
+            return;
+        }
+        let len = self.char_len();
+        let next = (self.cursor + 1).min(len);
+        self.set_cursor(next, extend_selection);
     }
 
-    pub fn move_end(&mut self) {
-        self.cursor = self.text.chars().count();
+    pub fn move_home(&mut self, extend_selection: bool) {
+        self.set_cursor(0, extend_selection);
+    }
+
+    pub fn move_end(&mut self, extend_selection: bool) {
+        let len = self.char_len();
+        self.set_cursor(len, extend_selection);
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
+        self.scroll_x = 0.0;
     }
 }
 
@@ -944,6 +1096,12 @@ pub struct SettingsWindow {
     pub(super) open_dropdown: Option<DropdownId>,
     pub(super) active_field: Option<FieldId>,
     pub(super) fields: HashMap<FieldId, TextFieldState>,
+    pub(super) field_layouts: HashMap<FieldId, TextFieldLayout>,
+    pub(super) caret_visible: bool,
+    caret_blink_token: u64,
+    dragging_field: Option<FieldId>,
+    drag_last_x: f32,
+    drag_scroll_token: u64,
     pub(super) installed_fonts: Vec<String>,
     pub(super) lsp_detected_paths: HashMap<String, Option<PathBuf>>,
     pub(super) lsp_scanning: bool,
@@ -977,6 +1135,12 @@ impl SettingsWindow {
             open_dropdown: None,
             active_field: None,
             fields: HashMap::new(),
+            field_layouts: HashMap::new(),
+            caret_visible: true,
+            caret_blink_token: 0,
+            dragging_field: None,
+            drag_last_x: 0.0,
+            drag_scroll_token: 0,
             installed_fonts: fonts,
             lsp_detected_paths: HashMap::new(),
             lsp_scanning: false,
@@ -1139,22 +1303,204 @@ impl SettingsWindow {
         snap
     }
 
-    pub(super) fn focus_field(&mut self, id: FieldId, cx: &mut Context<Self>) {
+    /// Show the vertical caret immediately and restart the idle blink cycle.
+    pub(super) fn reset_caret_blink(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.caret_blink_token = self.caret_blink_token.wrapping_add(1);
+        self.schedule_caret_blink(cx);
+    }
+
+    fn stop_caret_blink(&mut self) {
+        self.caret_blink_token = self.caret_blink_token.wrapping_add(1);
+        self.caret_visible = true;
+    }
+
+    fn schedule_caret_blink(&mut self, cx: &mut Context<Self>) {
+        if self.active_field.is_none() {
+            return;
+        }
+        let settings = cx.global::<Settings>();
+        if !settings.cursor_blink() {
+            return;
+        }
+        let interval = Duration::from_millis(settings.cursor_blink_interval());
+        let token = self.caret_blink_token;
+        let timer = cx.background_executor().timer(interval);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |win, cx| {
+                if win.caret_blink_token != token || win.active_field.is_none() {
+                    return;
+                }
+                if !cx.global::<Settings>().cursor_blink() {
+                    if !win.caret_visible {
+                        win.caret_visible = true;
+                        cx.notify();
+                    }
+                    return;
+                }
+                win.caret_visible = !win.caret_visible;
+                cx.notify();
+                win.schedule_caret_blink(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Focus `id` on mouse-down, placing the caret at the clicked character
+    /// (or selecting all on double-click) and starting a drag selection.
+    pub(super) fn mouse_down_field(
+        &mut self,
+        id: FieldId,
+        mouse_x: Pixels,
+        click_count: usize,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let already_active = self.active_field.as_ref() == Some(&id);
         if let Some(prev) = self.active_field.clone()
             && prev != id
         {
+            if let Some(f) = self.fields.get_mut(&prev) {
+                f.selection_anchor = None;
+                f.scroll_x = 0.0;
+            }
             self.commit_field(prev, cx);
         }
         if id != FieldId::FontFilter {
             self.open_dropdown = None;
         }
         self.active_field = Some(id.clone());
-        self.fields.entry(id).or_default().move_end();
+
+        if click_count >= 2 {
+            self.fields.entry(id).or_default().select_all();
+            self.stop_field_drag();
+        } else {
+            let layout = self.field_layouts.get(&id).cloned();
+            let field = self.fields.entry(id.clone()).or_default();
+            if let Some(layout) = layout {
+                let rel_x = f32::from(mouse_x) - layout.origin_x;
+                let base_scroll = if already_active {
+                    field.scroll_x
+                } else {
+                    layout.scroll_x
+                };
+                let char_idx = closest_char_for_x(&layout.char_x_offsets, base_scroll + rel_x);
+                field.set_cursor(char_idx, shift && already_active);
+                let caret_x = layout
+                    .char_x_offsets
+                    .get(field.cursor)
+                    .copied()
+                    .unwrap_or(0.0);
+                let text_w = layout.char_x_offsets.last().copied().unwrap_or(0.0);
+                field.scroll_x = compute_text_field_scroll_x(
+                    base_scroll,
+                    caret_x,
+                    text_w,
+                    layout.inner_width,
+                    TEXT_FIELD_CARET_W,
+                );
+            } else {
+                field.move_end(false);
+            }
+            self.dragging_field = Some(id);
+            self.drag_last_x = f32::from(mouse_x);
+            self.drag_scroll_token = self.drag_scroll_token.wrapping_add(1);
+        }
+
+        self.reset_caret_blink(cx);
         cx.notify();
     }
 
+    fn stop_field_drag(&mut self) {
+        self.dragging_field = None;
+        self.drag_scroll_token = self.drag_scroll_token.wrapping_add(1);
+    }
+
+    /// Update caret + selection + horizontal scroll while dragging inside or
+    /// past the left/right edges of a text field.
+    pub(super) fn drag_field_to_x(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let Some(id) = self.dragging_field.clone() else {
+            return;
+        };
+        self.drag_last_x = mouse_x;
+        let Some(layout) = self.field_layouts.get(&id).cloned() else {
+            return;
+        };
+        let rel_x = mouse_x - layout.origin_x;
+        let text_w = layout.char_x_offsets.last().copied().unwrap_or(0.0);
+        let max_scroll = (text_w + TEXT_FIELD_CARET_W - layout.inner_width).max(0.0);
+        let field = self.fields.entry(id.clone()).or_default();
+
+        let (target_x, out_of_bounds) = if rel_x < 0.0 {
+            let step = ((-rel_x) * 0.5).clamp(6.0, 28.0);
+            field.scroll_x = (field.scroll_x - step).max(0.0);
+            (field.scroll_x, field.scroll_x > 0.0)
+        } else if rel_x > layout.inner_width {
+            let step = ((rel_x - layout.inner_width) * 0.5).clamp(6.0, 28.0);
+            field.scroll_x = (field.scroll_x + step).min(max_scroll);
+            (
+                field.scroll_x + layout.inner_width,
+                field.scroll_x < max_scroll,
+            )
+        } else {
+            (field.scroll_x + rel_x, false)
+        };
+
+        let char_idx = closest_char_for_x(&layout.char_x_offsets, target_x);
+        field.set_cursor(char_idx, true);
+        let caret_x = layout
+            .char_x_offsets
+            .get(field.cursor)
+            .copied()
+            .unwrap_or(0.0);
+        field.scroll_x = compute_text_field_scroll_x(
+            field.scroll_x,
+            caret_x,
+            text_w,
+            layout.inner_width,
+            TEXT_FIELD_CARET_W,
+        );
+        if let Some(cached) = self.field_layouts.get_mut(&id) {
+            cached.scroll_x = field.scroll_x;
+        }
+
+        if out_of_bounds {
+            self.schedule_drag_autoscroll(cx);
+        } else {
+            self.drag_scroll_token = self.drag_scroll_token.wrapping_add(1);
+        }
+        self.reset_caret_blink(cx);
+        cx.notify();
+    }
+
+    fn schedule_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.drag_scroll_token = self.drag_scroll_token.wrapping_add(1);
+        let token = self.drag_scroll_token;
+        let timer = cx.background_executor().timer(Duration::from_millis(45));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |win, cx| {
+                if win.drag_scroll_token != token || win.dragging_field.is_none() {
+                    return;
+                }
+                let x = win.drag_last_x;
+                win.drag_field_to_x(x, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn blur_active_field(&mut self, cx: &mut Context<Self>) {
+        self.stop_field_drag();
+        self.stop_caret_blink();
         if let Some(id) = self.active_field.take() {
+            if let Some(f) = self.fields.get_mut(&id) {
+                f.selection_anchor = None;
+                f.scroll_x = 0.0;
+            }
             self.commit_field(id, cx);
             cx.notify();
         }
@@ -1171,6 +1517,7 @@ impl SettingsWindow {
                 self.fields
                     .insert(FieldId::FontFilter, TextFieldState::default());
                 self.active_field = Some(FieldId::FontFilter);
+                self.reset_caret_blink(cx);
             }
         }
         cx.notify();
@@ -1180,6 +1527,8 @@ impl SettingsWindow {
         if self.open_dropdown.take().is_some() {
             if self.active_field == Some(FieldId::FontFilter) {
                 self.active_field = None;
+                self.stop_field_drag();
+                self.stop_caret_blink();
             }
             cx.notify();
         }
@@ -1376,17 +1725,43 @@ impl SettingsWindow {
                     .entry(field_id.clone())
                     .or_default()
                     .insert_str(&clip);
+                self.reset_caret_blink(cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("c") {
+            if !is_masked_field(&field_id)
+                && let Some(field) = self.fields.get(&field_id)
+            {
+                let text = field.selected_text().unwrap_or(&field.text).to_string();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("x") {
+            if !is_masked_field(&field_id)
+                && let Some(field) = self.fields.get_mut(&field_id)
+                && let Some(sel) = field.selected_text().map(str::to_string)
+            {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
+                field.delete_selection();
+                self.reset_caret_blink(cx);
                 cx.notify();
             }
             cx.stop_propagation();
             return;
         }
         if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("a") {
-            // Simple clear-on-select-all shortcut for single-line config fields,
-            // or move to end; Backspace after Cmd+A clears cleanly. Let's clear
-            // on Cmd+Backspace / Ctrl+U and keep Cmd+A non-destructive unless
-            // followed by typing — for minimal single-line fields, Ctrl+U clears.
-            self.fields.entry(field_id.clone()).or_default().move_end();
+            self.fields
+                .entry(field_id.clone())
+                .or_default()
+                .select_all();
+            self.reset_caret_blink(cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1395,42 +1770,63 @@ impl SettingsWindow {
             || (cmd_or_ctrl && ks.key == "backspace")
         {
             self.fields.entry(field_id.clone()).or_default().clear();
+            self.reset_caret_blink(cx);
             cx.notify();
             cx.stop_propagation();
             return;
         }
 
+        let shift = ks.modifiers.shift;
         match ks.key.as_str() {
             "backspace" => {
                 self.fields.entry(field_id.clone()).or_default().backspace();
+                self.reset_caret_blink(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
             "delete" => {
                 self.fields.entry(field_id.clone()).or_default().delete();
+                self.reset_caret_blink(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
             "left" => {
-                self.fields.entry(field_id.clone()).or_default().move_left();
+                let field = self.fields.entry(field_id.clone()).or_default();
+                if cfg!(target_os = "macos") && ks.modifiers.platform {
+                    field.move_home(shift);
+                } else {
+                    field.move_left(shift);
+                }
+                self.reset_caret_blink(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
             "right" => {
-                self.fields
-                    .entry(field_id.clone())
-                    .or_default()
-                    .move_right();
+                let field = self.fields.entry(field_id.clone()).or_default();
+                if cfg!(target_os = "macos") && ks.modifiers.platform {
+                    field.move_end(shift);
+                } else {
+                    field.move_right(shift);
+                }
+                self.reset_caret_blink(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
             "home" => {
-                self.fields.entry(field_id.clone()).or_default().move_home();
+                self.fields
+                    .entry(field_id.clone())
+                    .or_default()
+                    .move_home(shift);
+                self.reset_caret_blink(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
             "end" => {
-                self.fields.entry(field_id.clone()).or_default().move_end();
+                self.fields
+                    .entry(field_id.clone())
+                    .or_default()
+                    .move_end(shift);
+                self.reset_caret_blink(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1486,6 +1882,7 @@ impl SettingsWindow {
                         .entry(field_id.clone())
                         .or_default()
                         .insert_str(ch);
+                    self.reset_caret_blink(cx);
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -1840,6 +2237,22 @@ impl Render for SettingsWindow {
                     this.blur_active_field(cx);
                 }),
             )
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if this.dragging_field.is_none() {
+                    return;
+                }
+                if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                    this.stop_field_drag();
+                    return;
+                }
+                this.drag_field_to_x(f32::from(ev.position.x), cx);
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.stop_field_drag();
+                }),
+            )
             .relative()
             .size_full()
             .bg(p.bg)
@@ -1968,21 +2381,97 @@ mod tests {
     fn text_field_state_utf8_editing() {
         let mut f = TextFieldState::new("héllo");
         assert_eq!(f.cursor, 5);
-        f.move_left();
-        f.move_left();
+        f.move_left(false);
+        f.move_left(false);
         f.insert_str("★");
         assert_eq!(f.text, "hél★lo");
         f.backspace();
         assert_eq!(f.text, "héllo");
-        f.move_home();
+        f.move_home(false);
         f.delete();
         assert_eq!(f.text, "éllo");
-        f.move_end();
+        f.move_end(false);
         f.insert_str("!\nignored");
         assert_eq!(f.text, "éllo!ignored");
         f.clear();
         assert_eq!(f.text, "");
         assert_eq!(f.cursor, 0);
+    }
+
+    #[test]
+    fn text_field_selection_and_replacement() {
+        let mut f = TextFieldState::new("alpha beta");
+        f.move_home(false);
+        f.move_right(true);
+        f.move_right(true);
+        f.move_right(true);
+        f.move_right(true);
+        f.move_right(true);
+        assert_eq!(f.selection_range(), Some((0, 5)));
+        assert_eq!(f.selected_text(), Some("alpha"));
+
+        // Non-shift left collapses selection to its start.
+        f.move_left(false);
+        assert_eq!(f.cursor, 0);
+        assert_eq!(f.selection_range(), None);
+
+        // Select all and replace by typing.
+        f.select_all();
+        assert_eq!(f.selected_text(), Some("alpha beta"));
+        f.insert_str("gamma");
+        assert_eq!(f.text, "gamma");
+        assert_eq!(f.cursor, 5);
+        assert_eq!(f.selection_range(), None);
+
+        // Shift-left then backspace deletes selected suffix.
+        f.move_left(true);
+        f.move_left(true);
+        assert_eq!(f.selected_text(), Some("ma"));
+        f.backspace();
+        assert_eq!(f.text, "gam");
+        assert_eq!(f.cursor, 3);
+    }
+
+    #[test]
+    fn text_field_horizontal_scroll_follows_caret() {
+        // Text narrower than viewport: always 0.
+        assert_eq!(
+            compute_text_field_scroll_x(20.0, 50.0, 80.0, 100.0, 1.5),
+            0.0
+        );
+
+        // Text wider than viewport (300px in 100px viewport):
+        // Caret at end (300px) scrolls to reveal right edge + caret width.
+        let s = compute_text_field_scroll_x(0.0, 300.0, 300.0, 100.0, 1.5);
+        assert!((s - 201.5).abs() < 1e-4, "expected 201.5, got {s}");
+
+        // Moving caret slightly left within visible window [201.5, 301.5] keeps scroll steady.
+        let s2 = compute_text_field_scroll_x(s, 250.0, 300.0, 100.0, 1.5);
+        assert!((s2 - s).abs() < 1e-4);
+
+        // Moving caret past left edge (e.g. 180px) scrolls left to 180px.
+        let s3 = compute_text_field_scroll_x(s2, 180.0, 300.0, 100.0, 1.5);
+        assert!((s3 - 180.0).abs() < 1e-4);
+
+        // Moving caret to start (0px) returns scroll to 0.
+        let s4 = compute_text_field_scroll_x(s3, 0.0, 300.0, 100.0, 1.5);
+        assert_eq!(s4, 0.0);
+
+        // Shrinking text clamps scroll to new max_scroll.
+        let s5 = compute_text_field_scroll_x(200.0, 120.0, 120.0, 100.0, 1.5);
+        assert!((s5 - 21.5).abs() < 1e-4, "expected 21.5, got {s5}");
+    }
+
+    #[test]
+    fn closest_char_for_x_snaps_to_nearest_boundary() {
+        let offsets = [0.0, 10.0, 20.0, 30.0];
+        assert_eq!(closest_char_for_x(&offsets, -5.0), 0);
+        assert_eq!(closest_char_for_x(&offsets, 0.0), 0);
+        assert_eq!(closest_char_for_x(&offsets, 4.9), 0);
+        assert_eq!(closest_char_for_x(&offsets, 5.1), 1);
+        assert_eq!(closest_char_for_x(&offsets, 19.0), 2);
+        assert_eq!(closest_char_for_x(&offsets, 28.0), 3);
+        assert_eq!(closest_char_for_x(&offsets, 100.0), 3);
     }
 
     #[gpui::test]
