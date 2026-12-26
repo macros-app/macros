@@ -54,6 +54,7 @@ mod tests {
         assert!(registry.load("icons/folder.svg").is_some());
         assert!(registry.load("icons/split-right.svg").is_some());
         assert!(registry.load("icons/split-down.svg").is_some());
+        assert!(registry.load("icons/grid.svg").is_some());
         assert!(registry.load("icons/maximize-2.svg").is_some());
         assert!(registry.load("icons/x.svg").is_some());
         assert!(registry.load("icons/laptop.svg").is_some());

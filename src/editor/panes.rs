@@ -901,6 +901,17 @@ impl Editor {
         }
     }
 
+    /// Toggle `pane_id` between raw text view and `grid-mode` (invoked from the
+    /// pane header's grid icon button — same as `C-c C-t` / `grid-toggle-view`).
+    pub(super) fn pane_header_toggle_grid(&mut self, pane_id: usize, cx: &mut Context<Self>) {
+        self.select_pane(pane_id, cx);
+        if self.active.grid.is_some() {
+            self.grid_view_as_text(cx);
+        } else {
+            self.grid_mode_from_text(cx);
+        }
+    }
+
     /// Collapse all other panes, leaving only `pane_id` (invoked from its
     /// header button — same as `C-x 1` / `delete-other-windows`).
     fn pane_header_collapse(&mut self, pane_id: usize, cx: &mut Context<Self>) {
@@ -993,12 +1004,55 @@ impl Editor {
                     )
             };
 
-        let actions = div()
+        let pane_doc = self.pane_doc(pane_id);
+        let show_grid_toggle =
+            self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
+        let is_grid_active = pane_doc.grid.is_some();
+        let grid_active_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
+
+        let mut actions = div()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(2.))
+            .gap(px(2.));
+        if show_grid_toggle {
+            let group: SharedString = format!("pane-hdr-{pane_id}-pane-grid-toggle").into();
+            let fg = if is_grid_active {
+                icon_hover_fg
+            } else {
+                icon_fg
+            };
+            let mut btn = div()
+                .id(("pane-grid-toggle", pane_id))
+                .group(group.clone())
+                .size(px(22.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(icon_hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.pane_header_toggle_grid(pane_id, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    gpui::svg()
+                        .path("icons/grid.svg")
+                        .size(px(13.))
+                        .text_color(fg)
+                        .group_hover(group, move |s| s.text_color(icon_hover_fg)),
+                );
+            if is_grid_active {
+                btn = btn.bg(grid_active_bg);
+            }
+            actions = actions.child(btn);
+        }
+        let actions = actions
             .child(icon_btn(
                 "pane-split-right",
                 "icons/split-right.svg",

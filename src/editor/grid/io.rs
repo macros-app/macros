@@ -11,12 +11,53 @@ use super::*;
 use sheets::grid::model::Workbook;
 use sheets::grid::view::cell_name;
 
+/// Strip an Emacs uniquify suffix (`<2>`, `<dir>`) from a buffer name so
+/// extension checks work on uniquified/unsaved buffer names like `data.csv<2>`.
+fn strip_buffer_uniquify_suffix(name: &str) -> &str {
+    if name.ends_with('>')
+        && let Some(idx) = name.rfind('<')
+        && idx > 0
+    {
+        return &name[..idx];
+    }
+    name
+}
+
 impl Editor {
     // --- Opening ---------------------------------------------------------------
 
     /// Whether `path` should open as a grid (by `grid-extensions`).
     pub(in crate::editor) fn is_grid_path(&self, path: &Path) -> bool {
         ext_of(path).is_some_and(|e| self.grid_ui.extensions.contains(&e))
+    }
+
+    /// Whether `doc` is a delimited tabular file (CSV, TSV, TAB, PSV, DSV, SSV,
+    /// or any non-`xlsx` extension in `grid-extensions`) or a toggleable grid
+    /// buffer that can switch between raw text and `grid-mode` from the pane
+    /// header button.
+    pub(in crate::editor) fn doc_supports_grid_toggle(&self, doc: &Document) -> bool {
+        if doc.remote.is_some() || doc.hex.is_some() {
+            return false;
+        }
+        if let Some(g) = doc.grid.as_deref() {
+            return !g.is_xlsx();
+        }
+        if doc.special.is_some() {
+            return false;
+        }
+        if doc.grid_stash.is_some() {
+            return true;
+        }
+        let ext = doc
+            .path
+            .as_deref()
+            .and_then(ext_of)
+            .or_else(|| ext_of(Path::new(strip_buffer_uniquify_suffix(&doc.name))));
+        ext.is_some_and(|e| {
+            e != "xlsx"
+                && (matches!(e.as_str(), "csv" | "tsv" | "tab" | "psv" | "dsv" | "ssv")
+                    || self.grid_ui.extensions.iter().any(|x| x == &e))
+        })
     }
 
     /// Ask before opening a huge file as a grid (it all goes into memory).
@@ -291,7 +332,7 @@ impl Editor {
 
     /// `M-x grid-mode`: show the current text buffer as a grid (its current
     /// text, unsaved edits included).
-    pub(super) fn grid_mode_from_text(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::editor) fn grid_mode_from_text(&mut self, cx: &mut Context<Self>) {
         if self.active.grid.is_some() {
             self.echo(
                 "Already a grid — C-c C-t / grid-toggle-view switches to raw text",
@@ -300,7 +341,12 @@ impl Editor {
             return;
         }
         let text = self.active.buffer.full_text();
-        let ext = self.active.path.as_deref().and_then(ext_of);
+        let ext = self
+            .active
+            .path
+            .as_deref()
+            .and_then(ext_of)
+            .or_else(|| ext_of(Path::new(strip_buffer_uniquify_suffix(&self.active.name))));
         let modified = self.active.modified;
         match sheets::grid::parse::parse_now(text.into_bytes(), ext.as_deref()) {
             Ok(wb) => {

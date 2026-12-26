@@ -949,3 +949,106 @@ fn helix_select_matching_makes_cursors(cx: &mut TestAppContext) {
     assert_eq!(cell(&ed, cx, 4, 0), "x");
     assert_eq!(cell(&ed, cx, 1, 0), "apple");
 }
+
+#[gpui::test]
+fn pane_header_grid_toggle_shows_for_delimited_files_and_toggles_view(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "k,v\napple,1\npear,2\n", "emacs");
+
+    // Active CSV grid supports the pane-header grid toggle.
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.grid.is_some());
+        assert!(e.doc_supports_grid_toggle(&e.active));
+    });
+
+    // Clicking the pane-header grid icon on a CSV grid switches to raw text view.
+    let pane_id = ed.read_with(cx, |e, _| e.selected_pane);
+    ed.update(cx, |e, cx| e.pane_header_toggle_grid(pane_id, cx));
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.grid.is_none(), "expected raw text view");
+        assert!(e.active.buffer.full_text().contains("apple,1"));
+        assert!(
+            e.doc_supports_grid_toggle(&e.active),
+            "CSV in text view must keep showing the grid toggle icon"
+        );
+    });
+
+    // Clicking it again toggles right back into grid-mode.
+    ed.update(cx, |e, cx| e.pane_header_toggle_grid(pane_id, cx));
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.grid.is_some(), "expected grid-mode after toggle");
+    });
+    assert_eq!(cell(&ed, cx, 1, 0), "apple");
+    assert_eq!(cell(&ed, cx, 2, 1), "2");
+
+    // Check file-type filtering for the header button across delimited, text,
+    // custom, unsaved, and non-toggleable buffers.
+    ed.update(cx, |e, _| {
+        for name in [
+            "a.csv",
+            "b.tsv",
+            "c.tab",
+            "d.psv",
+            "e.dsv",
+            "f.ssv",
+            "UPPER.CSV",
+            "unsaved.tsv<2>",
+        ] {
+            let doc = make_document(name.into(), None, "a\tb\n1\t2\n");
+            assert!(
+                e.doc_supports_grid_toggle(&doc),
+                "{name} should show grid toggle icon"
+            );
+        }
+        for name in [
+            "main.rs",
+            "notes.org",
+            "README.md",
+            "*scratch*",
+            "book.xlsx",
+        ] {
+            let doc = make_document(name.into(), Some(std::path::PathBuf::from(name)), "");
+            assert!(
+                !e.doc_supports_grid_toggle(&doc),
+                "{name} must not show grid toggle icon"
+            );
+        }
+        // Custom non-xlsx `grid-extensions` entries also get the toggle button.
+        e.grid_ui.extensions.push("dat".into());
+        let custom = make_document(
+            "prices.dat".into(),
+            Some(std::path::PathBuf::from("prices.dat")),
+            "",
+        );
+        assert!(e.doc_supports_grid_toggle(&custom));
+    });
+
+    // Clicking the grid toggle icon on an UNSELECTED split pane focuses that
+    // pane and toggles its TSV buffer into grid-mode.
+    ed.update(cx, |e, cx| {
+        e.split_window(SplitAxis::Horizontal, cx);
+        let tsv_doc = make_document(
+            "metrics.tsv".into(),
+            Some(std::path::PathBuf::from("/tmp/metrics.tsv")),
+            "host\tcpu\nweb1\t42\n",
+        );
+        e.switch_to_doc(tsv_doc);
+        let tsv_pane = e.selected_pane;
+        // Focus the other pane so `tsv_pane` is unselected.
+        let other = e
+            .panes
+            .iter()
+            .find(|p| p.id != tsv_pane)
+            .map(|p| p.id)
+            .unwrap();
+        e.select_pane(other, cx);
+        assert_ne!(e.selected_pane, tsv_pane);
+        e.pane_header_toggle_grid(tsv_pane, cx);
+        assert_eq!(e.selected_pane, tsv_pane);
+        assert!(
+            e.active.grid.is_some(),
+            "clicking grid icon on unselected TSV pane must toggle it to grid-mode"
+        );
+    });
+    assert_eq!(cell(&ed, cx, 1, 0), "web1");
+    assert_eq!(cell(&ed, cx, 1, 1), "42");
+}

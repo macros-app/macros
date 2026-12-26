@@ -17,7 +17,7 @@ Open a `.csv`, `.tsv`, `.tab`, `.psv`, or `.xlsx` file — with <kbd>C-x C-f</kb
 
 ## Grid or text: one keystroke
 
-A CSV is text, and sometimes you want it as text. <kbd>C-c C-t</kbd> (evil: <kbd>g r</kbd>, or <kbd>M-x grid-toggle-view</kbd>) switches the *same buffer* between the grid and the raw file, keeping the file and any unsaved edits. Press it again to go back.
+A CSV is text, and sometimes you want it as text. <kbd>C-c C-t</kbd> (evil: <kbd>g r</kbd>, <kbd>M-x grid-toggle-view</kbd>, or clicking the grid icon in the top right of the buffer title bar) switches the *same buffer* between the grid and the raw file, keeping the file and any unsaved edits. Press or click it again to go back.
 
 ![The same orders.csv shown as raw comma-separated text in a normal text buffer.](/screenshots/grid-raw.png)
 
