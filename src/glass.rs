@@ -21,6 +21,9 @@ pub const OVERLAY_BLUR: Pixels = px(20.);
 /// Blur radius (logical px) for in-buffer canvas completion popups.
 pub const POPUP_BLUR: Pixels = px(16.);
 
+/// Blur radius (logical px) for pane drag-to-split drop-zone previews.
+pub const DROP_ZONE_BLUR: Pixels = px(8.);
+
 /// Apple continuous squircle corner smoothing (`0.6`, matching iOS/macOS).
 pub const SQUIRCLE: f32 = 0.6;
 

@@ -187,6 +187,25 @@ impl Theme {
         self.color("buffer-bevel-inner", fallback)
     }
 
+    /// Fill color for the pane split drop-zone preview shown while dragging a
+    /// buffer title onto another pane. Defaults to a neutral foreground tint
+    /// tuned for dark vs. light buffer surfaces so it harmonizes across themes;
+    /// themes can override it via the `pane-drop-bg` face.
+    pub fn pane_drop_bg(&self) -> Hsla {
+        let dark = self.background().lightness < 0.5;
+        let fallback = self.foreground().opacity(if dark { 0.12 } else { 0.08 });
+        self.color("pane-drop-bg", fallback)
+    }
+
+    /// Border color for the pane split drop-zone preview. Defaults to a crisp
+    /// foreground-derived edge tuned for dark vs. light buffer surfaces; themes
+    /// can override it via the `pane-drop-border` face.
+    pub fn pane_drop_border(&self) -> Hsla {
+        let dark = self.background().lightness < 0.5;
+        let fallback = self.foreground().opacity(if dark { 0.38 } else { 0.30 });
+        self.color("pane-drop-border", fallback)
+    }
+
     /// Set (or override) a face color — drives `set-face` from Steel.
     pub fn set(&mut self, name: impl Into<String>, color: Hsla) {
         self.face_mut(name).fg = Some(color);
@@ -324,5 +343,30 @@ mod tests {
         let mut pitch_black = Theme::default();
         pitch_black.set("title-bar-bg", rgb(0x000000));
         assert_eq!(pitch_black.title_bar_bg_for_active(true).lightness, 0.0);
+    }
+
+    #[test]
+    fn pane_drop_colors_adapt_to_dark_light_and_overrides() {
+        let mut dark = Theme::default();
+        let dark_fg = rgb(0xd8dee9);
+        dark.set("background", rgb(0x18181a));
+        dark.set("foreground", dark_fg);
+        assert_eq!(dark.pane_drop_bg(), dark_fg.opacity(0.12));
+        assert_eq!(dark.pane_drop_border(), dark_fg.opacity(0.38));
+
+        let mut light = Theme::default();
+        let light_fg = rgb(0x141414);
+        light.set("background", rgb(0xfcfcfc));
+        light.set("foreground", light_fg);
+        assert_eq!(light.pane_drop_bg(), light_fg.opacity(0.08));
+        assert_eq!(light.pane_drop_border(), light_fg.opacity(0.30));
+
+        // Explicit face overrides take precedence.
+        let custom_bg = rgba(0xebdbb222);
+        let custom_border = rgba(0xebdbb277);
+        dark.set("pane-drop-bg", custom_bg);
+        dark.set("pane-drop-border", custom_border);
+        assert_eq!(dark.pane_drop_bg(), custom_bg);
+        assert_eq!(dark.pane_drop_border(), custom_border);
     }
 }

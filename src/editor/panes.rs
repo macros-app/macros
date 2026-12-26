@@ -1812,6 +1812,8 @@ impl Editor {
         let bevel_outer = theme.buffer_bevel_outer();
         let bevel_inner = theme.buffer_bevel_inner();
         let divider_color = theme.color("window-divider", bevel_outer);
+        let drop_bg = theme.pane_drop_bg();
+        let drop_border = theme.pane_drop_border();
         let settings = cx.global::<crate::settings::Settings>();
         let show_header = settings.buffer_header();
         let buffer_bevel = settings.buffer_bevel();
@@ -1934,14 +1936,17 @@ impl Editor {
                     .child(bounds_tracker)
                     .child(card);
                 if let Some(zone) = drop_zone {
-                    let accent = crate::theme::rgb(0x3b82f6);
                     let mut highlight = div()
                         .absolute()
-                        .bg(accent.opacity(0.22))
+                        .bg(drop_bg)
                         .border_2()
-                        .border_color(accent.opacity(0.88))
-                        .rounded(px(8.))
-                        .rounded_smoothing_ios();
+                        .border_color(drop_border)
+                        .rounded(px(8.));
+                    if glass {
+                        highlight = highlight
+                            .backdrop_blur(crate::glass::DROP_ZONE_BLUR)
+                            .rounded_smoothing_ios();
+                    }
                     highlight = match zone {
                         DropZone::Left => highlight
                             .top(px(4.))
