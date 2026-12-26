@@ -24,10 +24,15 @@ use crate::multiplexer::ot::{RevisionLog, apply_edits_to_buffer};
 use crate::multiplexer::protocol::{
     BufferSummary, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta, GridMutation,
     GridSheetMeta, GridViewportData, ServerMsg, TextMeta, ViewportHint, WireCellStyle,
-    WireGridCell, WireTermDelta, WireTermRow, WireTermRun, WireTermSnapshot,
+    WireGridCell, WireTermDelta, WireTermImagePlacement, WireTermPromptMark, WireTermRow,
+    WireTermSearchMatch, WireTermSnapshot,
 };
 use crate::multiplexer::server::{
     MultiplexerBackend, MultiplexerHub, MultiplexerServer, new_session_id,
+};
+use crate::multiplexer::term_wire::{
+    build_wire_term_snapshot, diff_term_rows, snapshot_rows_and_marks, wire_link_from_term_target,
+    wire_mouse_to_rustty,
 };
 use crate::multiplexer::tokens::PairedTokenStore;
 use crate::multiplexer::transport::local_https::LocalHttpsTransport;
@@ -141,8 +146,11 @@ pub struct HeadlessTerminal {
     pub session: Arc<rustty::TerminalSession>,
     pub _observation: rustty::TerminalObservation,
     pub title: String,
+    pub cwd: Option<String>,
     pub exited: bool,
     pub last_rows: Option<Vec<WireTermRow>>,
+    pub last_prompt_marks: Vec<(usize, WireTermPromptMark)>,
+    pub last_images: Vec<WireTermImagePlacement>,
     pub client_sizes: HashMap<ClientId, (u16, u16)>,
 }
 
@@ -497,51 +505,24 @@ fn is_grid_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn snapshot_headless_terminal(term: &HeadlessTerminal) -> WireTermSnapshot {
+fn snapshot_headless_terminal(
+    term: &HeadlessTerminal,
+    blobs: &mut HashMap<String, Vec<u8>>,
+) -> WireTermSnapshot {
     let snap = term.session.snapshot();
-    let default_bg = snap.palette.default_background;
-    let mut lines = Vec::with_capacity(snap.rows);
-    for r in 0..snap.rows {
-        let runs_raw = snap.styled_runs_for_row(r, None, None);
-        let mut runs: Vec<WireTermRun> = Vec::with_capacity(runs_raw.len());
-        for run in runs_raw {
-            let fg = ((run.foreground.r as u32) << 16)
-                | ((run.foreground.g as u32) << 8)
-                | (run.foreground.b as u32);
-            let bg_hex = ((run.background.r as u32) << 16)
-                | ((run.background.g as u32) << 8)
-                | (run.background.b as u32);
-            let bg = (run.background != default_bg).then_some(bg_hex);
-            let flags = u8::from(run.flags.contains(rustty::StyleFlags::BOLD))
-                | (u8::from(run.flags.contains(rustty::StyleFlags::ITALIC)) << 1)
-                | (u8::from(run.underline_style != rustty::UnderlineStyle::None) << 2);
-            if let Some(last) = runs.last_mut()
-                && last.fg == Some(fg)
-                && last.bg == bg
-                && last.flags == flags
-            {
-                last.text.push_str(&run.text);
-            } else {
-                runs.push(WireTermRun {
-                    text: run.text,
-                    fg: Some(fg),
-                    bg,
-                    flags,
-                });
-            }
+    let mut register = |sha: String, png: Vec<u8>| {
+        if blobs.len() > 64 {
+            blobs.clear();
         }
-        lines.push(WireTermRow { row: r, runs });
-    }
-    WireTermSnapshot {
-        cols: snap.cols as u16,
-        rows: snap.rows as u16,
-        cursor_col: snap.cursor.col as u16,
-        cursor_row: snap.cursor.row as u16,
-        cursor_visible: snap.cursor.visible,
-        title: term.title.clone(),
-        exited: term.exited,
-        lines,
-    }
+        blobs.entry(sha).or_insert(png);
+    };
+    build_wire_term_snapshot(
+        &snap,
+        term.title.clone(),
+        term.exited,
+        term.cwd.clone(),
+        &mut register,
+    )
 }
 
 /// One headless buffer managed by [`SessionCore`].
@@ -568,6 +549,7 @@ pub struct SessionCore {
     pub exclude_patterns: Vec<String>,
     pub resize_policy: TerminalResizePolicy,
     pub docs: HashMap<BufferId, HeadlessDoc>,
+    pub blobs: HashMap<String, Vec<u8>>,
     next_id: BufferId,
 }
 
@@ -583,6 +565,7 @@ impl SessionCore {
                 .collect(),
             resize_policy: TerminalResizePolicy::Active,
             docs: HashMap::new(),
+            blobs: HashMap::new(),
             next_id: 1,
         };
         core.add_text_buffer("*scratch*".into(), None, String::new(), "fundamental");
@@ -652,53 +635,83 @@ impl SessionCore {
             };
             let broadcast = {
                 let mut core = core_strong.lock().unwrap();
-                let Some(doc) = core.docs.get_mut(&buf_id) else {
-                    return;
-                };
-                let Some(term) = doc.terminal.as_mut() else {
-                    return;
-                };
-                match ev {
-                    rustty::TerminalEvent::TitleChanged(t) => {
-                        term.title = t;
+                let mut new_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+                let msg = {
+                    let Some(doc) = core.docs.get_mut(&buf_id) else {
+                        return;
+                    };
+                    let Some(term) = doc.terminal.as_mut() else {
+                        return;
+                    };
+                    match ev {
+                        rustty::TerminalEvent::TitleChanged(t) => {
+                            term.title = t;
+                        }
+                        rustty::TerminalEvent::WorkingDirectoryChanged(dir) => {
+                            term.cwd = Some(dir);
+                        }
+                        rustty::TerminalEvent::ClipboardWrite { selection, text } => {
+                            if text.len() <= 4 * 1024 * 1024 {
+                                drop(core);
+                                hub_bg.broadcast_to_subscribers(
+                                    buf_id,
+                                    ServerMsg::TermClipboard {
+                                        buf_id,
+                                        selection,
+                                        text,
+                                    },
+                                );
+                            }
+                            return;
+                        }
+                        rustty::TerminalEvent::ProcessExited { .. } => {
+                            term.exited = true;
+                        }
+                        rustty::TerminalEvent::DidUpdate { .. } => {}
+                        _ => return,
                     }
-                    rustty::TerminalEvent::ProcessExited { .. } => {
-                        term.exited = true;
+                    let snap = snapshot_headless_terminal(term, &mut new_blobs);
+                    let dirty_rows = diff_term_rows(term.last_rows.as_deref(), &snap.lines);
+                    let prompt_marks = (snap.prompt_marks != term.last_prompt_marks)
+                        .then(|| snap.prompt_marks.clone());
+                    let images = (snap.images != term.last_images).then(|| snap.images.clone());
+                    term.last_rows = Some(snap.lines);
+                    term.last_prompt_marks = snap.prompt_marks;
+                    term.last_images = snap.images;
+                    let rev = doc.rev_log.push(0, vec![], vec![]);
+                    ServerMsg::TermOutput {
+                        buf_id,
+                        rev,
+                        title: Some(term.title.clone()),
+                        exited: term.exited,
+                        delta: WireTermDelta {
+                            cols: snap.cols,
+                            rows: snap.rows,
+                            cursor_col: snap.cursor_col,
+                            cursor_row: snap.cursor_row,
+                            cursor_visible: snap.cursor_visible,
+                            cursor_shape: snap.cursor_shape,
+                            dirty_rows,
+                            modes: snap.modes,
+                            cwd: snap.cwd,
+                            scrollback_count: snap.scrollback_count,
+                            prompt_marks,
+                            images,
+                        },
                     }
-                    rustty::TerminalEvent::DidUpdate { .. } => {}
-                    _ => return,
-                }
-                let snap = snapshot_headless_terminal(term);
-                let dirty_rows: Vec<WireTermRow> = match &term.last_rows {
-                    Some(prev) if prev.len() == snap.lines.len() => snap
-                        .lines
-                        .iter()
-                        .zip(prev.iter())
-                        .filter(|(a, b)| a != b)
-                        .map(|(a, _)| a.clone())
-                        .collect(),
-                    _ => snap.lines.clone(),
                 };
-                term.last_rows = Some(snap.lines);
-                let rev = doc.rev_log.push(0, vec![], vec![]);
-                ServerMsg::TermOutput {
-                    buf_id,
-                    rev,
-                    title: Some(term.title.clone()),
-                    exited: term.exited,
-                    delta: WireTermDelta {
-                        cols: snap.cols,
-                        rows: snap.rows,
-                        cursor_col: snap.cursor_col,
-                        cursor_row: snap.cursor_row,
-                        cursor_visible: snap.cursor_visible,
-                        dirty_rows,
-                    },
+                if !new_blobs.is_empty() {
+                    if core.blobs.len() + new_blobs.len() > 64 {
+                        core.blobs.clear();
+                    }
+                    core.blobs.extend(new_blobs);
                 }
+                msg
             };
             hub_bg.broadcast_to_subscribers(buf_id, broadcast);
         });
 
+        let launch_cwd = cwd.clone();
         let cmd = command.unwrap_or_else(|| {
             let mut env = HashMap::new();
             env.insert("TERM".into(), "xterm-256color".into());
@@ -723,8 +736,11 @@ impl SessionCore {
                     session,
                     _observation: obs,
                     title: String::new(),
+                    cwd: Some(launch_cwd),
                     exited: false,
                     last_rows: None,
+                    last_prompt_marks: Vec::new(),
+                    last_images: Vec::new(),
                     client_sizes: HashMap::new(),
                 }),
                 major_mode: "term-mode".into(),
@@ -889,6 +905,9 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
             "text".into(),
             "terminal".into(),
             "term_paste".into(),
+            "term_rich".into(),
+            "term_scrollback".into(),
+            "spawn_terminal".into(),
             "uploads".into(),
             "grid".into(),
             "hex".into(),
@@ -915,7 +934,7 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
         last_seen_rev: Option<u64>,
         viewport: Option<ViewportHint>,
     ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
-        let core = self.core.lock().unwrap();
+        let mut core = self.core.lock().unwrap();
         let doc = core.docs.get(&buf_id).ok_or((
             ErrorCode::BufferNotFound,
             format!("buffer {buf_id} not found"),
@@ -958,13 +977,26 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }])
             }
             BufferKind::Terminal => {
-                let Some(term) = doc.terminal.as_ref() else {
-                    return Err((ErrorCode::Internal, "missing terminal backend".into()));
+                let mut new_blobs = HashMap::new();
+                let (rev, snapshot) = {
+                    let Some(term) = doc.terminal.as_ref() else {
+                        return Err((ErrorCode::Internal, "missing terminal backend".into()));
+                    };
+                    (
+                        doc.rev_log.current_rev(),
+                        snapshot_headless_terminal(term, &mut new_blobs),
+                    )
                 };
+                if !new_blobs.is_empty() {
+                    if core.blobs.len() + new_blobs.len() > 64 {
+                        core.blobs.clear();
+                    }
+                    core.blobs.extend(new_blobs);
+                }
                 Ok(vec![ServerMsg::TermSnapshot {
                     buf_id,
-                    rev: doc.rev_log.current_rev(),
-                    snapshot: snapshot_headless_terminal(term),
+                    rev,
+                    snapshot,
                 }])
             }
             BufferKind::Grid => {
@@ -1035,8 +1067,8 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
         }
     }
 
-    fn read_blob(&self, _sha256: &str) -> Option<Vec<u8>> {
-        None
+    fn read_blob(&self, sha256: &str) -> Option<Vec<u8>> {
+        self.core.lock().unwrap().blobs.get(sha256).cloned()
     }
 
     fn handle_client_msg(
@@ -1289,6 +1321,265 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }
                 }
                 vec![]
+            }
+            ClientMsg::TermMouse {
+                buf_id,
+                button,
+                kind,
+                col,
+                row,
+                modifiers,
+            } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: None,
+                    }];
+                }
+                if let Some((btn, ev, mods)) = wire_mouse_to_rustty(button, kind, modifiers) {
+                    let session = {
+                        let core = self.core.lock().unwrap();
+                        core.docs
+                            .get(&buf_id)
+                            .filter(|d| core.is_allowed(d))
+                            .and_then(|d| d.terminal.as_ref())
+                            .map(|t| t.session.clone())
+                    };
+                    if let Some(session) = session {
+                        session.send_mouse(btn, ev, col, row, mods);
+                    }
+                }
+                vec![]
+            }
+            ClientMsg::TermFocus { buf_id, focused } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let session = {
+                    let core = self.core.lock().unwrap();
+                    core.docs
+                        .get(&buf_id)
+                        .filter(|d| core.is_allowed(d))
+                        .and_then(|d| d.terminal.as_ref())
+                        .map(|t| t.session.clone())
+                };
+                if let Some(session) = session {
+                    session.send_focus(focused);
+                }
+                vec![]
+            }
+            ClientMsg::TermScroll {
+                buf_id,
+                req_id,
+                display_offset,
+            } => {
+                let session = {
+                    let core = self.core.lock().unwrap();
+                    core.docs
+                        .get(&buf_id)
+                        .filter(|d| core.is_allowed(d))
+                        .and_then(|d| d.terminal.as_ref())
+                        .map(|t| t.session.clone())
+                };
+                let Some(session) = session else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("terminal buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                let snap = session.snapshot_at_offset(display_offset);
+                let (lines, prompt_marks) = snapshot_rows_and_marks(&snap);
+                vec![ServerMsg::TermScrollbackPage {
+                    buf_id,
+                    req_id,
+                    display_offset: snap.display_offset,
+                    scrollback_count: snap.scrollback_count,
+                    lines,
+                    prompt_marks,
+                }]
+            }
+            ClientMsg::TermSearch {
+                buf_id,
+                req_id,
+                query,
+                case_sensitive,
+            } => {
+                let session = {
+                    let core = self.core.lock().unwrap();
+                    core.docs
+                        .get(&buf_id)
+                        .filter(|d| core.is_allowed(d))
+                        .and_then(|d| d.terminal.as_ref())
+                        .map(|t| t.session.clone())
+                };
+                let Some(session) = session else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("terminal buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                let scrollback_count =
+                    session.with_terminal(|t, _| t.active_screen().scrollback.len());
+                let matches = if query.is_empty() {
+                    Vec::new()
+                } else {
+                    session
+                        .search_matches(&query, case_sensitive)
+                        .into_iter()
+                        .take(5000)
+                        .map(|m| WireTermSearchMatch {
+                            line: m.line,
+                            start_col: m.start_col,
+                            length: m.length,
+                        })
+                        .collect()
+                };
+                vec![ServerMsg::TermSearchResults {
+                    buf_id,
+                    req_id,
+                    scrollback_count,
+                    matches,
+                }]
+            }
+            ClientMsg::TermPromptNav {
+                buf_id,
+                req_id,
+                direction,
+                current_display_offset,
+            } => {
+                let session = {
+                    let core = self.core.lock().unwrap();
+                    core.docs
+                        .get(&buf_id)
+                        .filter(|d| core.is_allowed(d))
+                        .and_then(|d| d.terminal.as_ref())
+                        .map(|t| t.session.clone())
+                };
+                let Some(session) = session else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("terminal buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                let (display_offset, output, message) = crate::terminal::prompt_nav_for_session(
+                    &session,
+                    direction,
+                    current_display_offset,
+                );
+                vec![ServerMsg::TermPromptNavResult {
+                    buf_id,
+                    req_id,
+                    display_offset,
+                    output,
+                    message,
+                }]
+            }
+            ClientMsg::TermResolveLink {
+                buf_id,
+                req_id,
+                row,
+                col,
+                display_offset,
+            } => {
+                let info = {
+                    let core = self.core.lock().unwrap();
+                    core.docs
+                        .get(&buf_id)
+                        .filter(|d| core.is_allowed(d))
+                        .and_then(|d| d.terminal.as_ref())
+                        .map(|t| (t.session.clone(), t.cwd.clone(), core.cwd.clone()))
+                };
+                let Some((session, term_cwd, fallback_cwd)) = info else {
+                    return vec![ServerMsg::TermLinkResolved {
+                        buf_id,
+                        req_id,
+                        row,
+                        start_col: col,
+                        end_col: col,
+                        target: None,
+                    }];
+                };
+                let cwd_path = term_cwd.as_deref().map(Path::new);
+                let fallback = Path::new(&fallback_cwd);
+                match crate::terminal::resolve_link_for_session(
+                    &session,
+                    cwd_path,
+                    row,
+                    col,
+                    display_offset,
+                    fallback,
+                ) {
+                    Some((target, start_col, end_col)) => vec![ServerMsg::TermLinkResolved {
+                        buf_id,
+                        req_id,
+                        row,
+                        start_col,
+                        end_col,
+                        target: Some(wire_link_from_term_target(target)),
+                    }],
+                    None => vec![ServerMsg::TermLinkResolved {
+                        buf_id,
+                        req_id,
+                        row,
+                        start_col: col,
+                        end_col: col,
+                        target: None,
+                    }],
+                }
+            }
+            ClientMsg::SpawnTerminal { name, directory } => {
+                if !perms.can_edit {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let (term_name, target_dir) = {
+                    let core = self.core.lock().unwrap();
+                    let chosen_name = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+                        let mut candidate = "*terminal*".to_string();
+                        let mut n = 2usize;
+                        while core.docs.values().any(|d| d.name == candidate) {
+                            candidate = format!("*terminal-{n}*");
+                            n += 1;
+                        }
+                        candidate
+                    });
+                    let dir = directory
+                        .filter(|d| !d.trim().is_empty())
+                        .map(|d| resolve_canonical_path(&core.cwd, Path::new(&d)))
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_else(|| PathBuf::from(&core.cwd));
+                    (chosen_name, dir)
+                };
+                let mut env = HashMap::new();
+                env.insert("TERM".into(), "xterm-256color".into());
+                env.insert("COLORTERM".into(), "truecolor".into());
+                let cmd = rustty::ShellCommand::default_shell(true, Some(target_dir), env, true);
+                match SessionCore::spawn_terminal(
+                    &self.core,
+                    &self.hub,
+                    term_name,
+                    Some(cmd),
+                    80,
+                    24,
+                ) {
+                    Ok(_) => vec![],
+                    Err(e) => vec![ServerMsg::Error {
+                        code: ErrorCode::Internal,
+                        message: e,
+                        client_op_id: None,
+                    }],
+                }
             }
             ClientMsg::GridOp {
                 buf_id,
@@ -2382,6 +2673,90 @@ mod tests {
                 },
             );
             assert!(ok_paste.is_empty());
+
+            // TermScroll & TermSearch work read-only over the headless terminal.
+            let scroll_reply = backend.handle_client_msg(
+                3,
+                &ro,
+                ClientMsg::TermScroll {
+                    buf_id: term_id,
+                    req_id: 11,
+                    display_offset: 0,
+                },
+            );
+            assert!(matches!(
+                scroll_reply.as_slice(),
+                [ServerMsg::TermScrollbackPage { req_id: 11, .. }]
+            ));
+
+            let search_reply = backend.handle_client_msg(
+                3,
+                &ro,
+                ClientMsg::TermSearch {
+                    buf_id: term_id,
+                    req_id: 12,
+                    query: "HEADLESS_TERM_OK".into(),
+                    case_sensitive: true,
+                },
+            );
+            assert!(matches!(
+                search_reply.as_slice(),
+                [ServerMsg::TermSearchResults {
+                    req_id: 12,
+                    matches,
+                    ..
+                }] if !matches.is_empty()
+            ));
+
+            // TermMouse, TermFocus, and SpawnTerminal enforce can_edit.
+            assert!(matches!(
+                backend
+                    .handle_client_msg(
+                        3,
+                        &ro,
+                        ClientMsg::TermMouse {
+                            buf_id: term_id,
+                            button: 0,
+                            kind: 0,
+                            col: 1,
+                            row: 1,
+                            modifiers: 0,
+                        },
+                    )
+                    .as_slice(),
+                [ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }]
+            ));
+            assert!(matches!(
+                backend
+                    .handle_client_msg(
+                        3,
+                        &ro,
+                        ClientMsg::SpawnTerminal {
+                            name: None,
+                            directory: None,
+                        },
+                    )
+                    .as_slice(),
+                [ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    ..
+                }]
+            ));
+            assert!(
+                backend
+                    .handle_client_msg(
+                        1,
+                        &owner,
+                        ClientMsg::TermFocus {
+                            buf_id: term_id,
+                            focused: true,
+                        },
+                    )
+                    .is_empty()
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

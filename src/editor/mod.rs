@@ -1033,6 +1033,10 @@ pub struct Editor {
     terminal_geom: HashMap<u64, TermGeom>,
     /// The terminal id whose selection a drag is currently extending, if any.
     terminal_drag: Option<u64>,
+    /// Active mouse-tracked button press `(term_id, button)` for release/drag forwarding.
+    terminal_mouse_button: Option<(u64, rustty::MouseButton)>,
+    /// Last terminal that received a Mode 1004 focus-in notification (`CSI I`).
+    last_focused_terminal: Option<u64>,
     /// Editor-wide hex buffer state: pane geometry for mouse hits, the drag
     /// in progress, and wheel scrolling (see [`hexbuf::HexUi`]).
     hex_ui: hexbuf::HexUi,
@@ -1775,6 +1779,8 @@ impl Editor {
             retired_term_images: Vec::new(),
             terminal_geom: HashMap::new(),
             terminal_drag: None,
+            terminal_mouse_button: None,
+            last_focused_terminal: None,
             hex_ui: Default::default(),
             hex_forced: Default::default(),
             grid_ui: Default::default(),

@@ -448,6 +448,17 @@
        (multiplexer-remove-saved-host (nth act 2)))
       (else (message "Move point to a host line to forget")))))
 
+;; Open a new terminal on the remote host at point (in *multiplexer*), or on
+;; the focused / active remote host when invoked via M-x multiplexer-term.
+(define-command (multiplexer-term)
+  (let* ((act (if (equal? (current-buffer) "*multiplexer*")
+                  (multiplexer--action-at-line (buffer-line))
+                  #f))
+         (alias (if (and act (equal? (nth act 1) 'connected))
+                    (nth act 2)
+                    "")))
+    (multiplexer-spawn-terminal alias "")))
+
 ;; Magit-style transient dispatch menu (c or ?)
 (define-command (multiplexer-dispatch)
   (transient "Multiplexer"
@@ -462,7 +473,8 @@
             (list "y" "Copy pair URI"      'multiplexer-pair-copy)
             (list "r" "Revoke code"        'multiplexer-pair-revoke)
             (list "a" "Attach / Pair host" 'multiplexer-attach)
-            (list "f" "Toggle remote focus" 'multiplexer-toggle-focus))
+            (list "f" "Toggle remote focus" 'multiplexer-toggle-focus)
+            (list "shift-t" "New remote terminal" 'multiplexer-term))
       (list "Access"
             (list "shift-a" "Cycle policy" 'multiplexer-cycle-policy)
             (list "shift-l" "Allowlist"    'multiplexer-edit-allowlist)
@@ -496,6 +508,7 @@
 (define-key "multiplexer-mode" "d"       'multiplexer-disconnect-at-point)
 (define-key "multiplexer-mode" "shift-d" 'multiplexer-forget-at-point)
 (define-key "multiplexer-mode" "f"       'multiplexer-focus-at-point)
+(define-key "multiplexer-mode" "shift-t" 'multiplexer-term)
 (define-key "multiplexer-mode" "c"       'multiplexer-dispatch)
 (define-key "multiplexer-mode" "?"       'multiplexer-dispatch)
 (define-key "multiplexer-mode" "enter"   'multiplexer-ret)

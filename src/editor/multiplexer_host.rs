@@ -31,11 +31,16 @@ use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta,
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
     RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, ViewportHint, WireCellStyle,
-    WireDiagnostic, WireGridCell, WireLineImage, WireTermDelta, WireTermRow, WireTermRun,
-    WireTermSnapshot, WireTransientColumn, WireTransientRow, parse_transient_switch,
+    WireDiagnostic, WireGridCell, WireLineImage, WireTermDelta, WireTermImagePlacement,
+    WireTermPromptMark, WireTermRow, WireTermSearchMatch, WireTermSnapshot, WireTransientColumn,
+    WireTransientRow, parse_transient_switch,
 };
 use crate::multiplexer::server::{
     ActivePairing, ConnectedClientInfo, MultiplexerBackend, MultiplexerHub, MultiplexerServer,
+};
+use crate::multiplexer::term_wire::{
+    build_wire_term_snapshot, diff_term_rows, snapshot_rows_and_marks, wire_link_from_term_target,
+    wire_mouse_to_rustty,
 };
 use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport, TransportStatus};
 use crate::multiplexer::{
@@ -97,6 +102,8 @@ pub(crate) enum MultiplexerHostRequest {
 struct BufferSyncState {
     rev_log: RevisionLog,
     last_term_rows: Option<Vec<WireTermRow>>,
+    last_term_prompt_marks: Vec<(usize, WireTermPromptMark)>,
+    last_term_images: Vec<WireTermImagePlacement>,
     last_term_push: Option<Instant>,
     term_flush_pending: bool,
     /// Per-client requested terminal `(cols, rows)` for `Smallest`/`Active` resize.
@@ -863,11 +870,23 @@ impl Editor {
             return;
         }
         state.term_flush_pending = false;
-        let wire_snap = snapshot_terminal(term);
+        let mut new_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+        let wire_snap = snapshot_terminal(term, &mut new_blobs);
         let dirty_rows = diff_term_rows(state.last_term_rows.as_deref(), &wire_snap.lines);
+        let prompt_marks = (wire_snap.prompt_marks != state.last_term_prompt_marks)
+            .then(|| wire_snap.prompt_marks.clone());
+        let images = (wire_snap.images != state.last_term_images).then(|| wire_snap.images.clone());
         state.last_term_rows = Some(wire_snap.lines.clone());
+        state.last_term_prompt_marks = wire_snap.prompt_marks;
+        state.last_term_images = wire_snap.images;
         state.last_term_push = Some(now);
         let rev = state.rev_log.push(HOST_CLIENT_ID, vec![], vec![]);
+        if !new_blobs.is_empty() {
+            if sync.blobs.len() + new_blobs.len() > 128 {
+                sync.blobs.clear();
+            }
+            sync.blobs.extend(new_blobs);
+        }
         let title = if term.title.is_empty() {
             None
         } else {
@@ -888,8 +907,47 @@ impl Editor {
                     cursor_col: wire_snap.cursor_col,
                     cursor_row: wire_snap.cursor_row,
                     cursor_visible: wire_snap.cursor_visible,
+                    cursor_shape: wire_snap.cursor_shape,
                     dirty_rows,
+                    modes: wire_snap.modes,
+                    cwd: wire_snap.cwd,
+                    scrollback_count: wire_snap.scrollback_count,
+                    prompt_marks,
+                    images,
                 },
+            },
+        );
+    }
+
+    /// Forward an OSC 52 clipboard write emitted by local terminal `term_id` to
+    /// all subscribed remote multiplexer clients.
+    pub(super) fn multiplexer_host_on_terminal_clipboard(
+        &self,
+        term_id: u64,
+        selection: &str,
+        text: &str,
+    ) {
+        let Some(host) = &self.multiplexer_host else {
+            return;
+        };
+        let Some(term) = self.terminals.get(&term_id) else {
+            return;
+        };
+        let Some(doc) = self.doc_by_name(&term.buffer_name) else {
+            return;
+        };
+        let sync = host.sync.lock().unwrap();
+        if !sync.is_buffer_allowed(doc) {
+            return;
+        }
+        let buf_id = doc.id;
+        drop(sync);
+        host.hub.broadcast_to_subscribers(
+            buf_id,
+            ServerMsg::TermClipboard {
+                buf_id,
+                selection: selection.to_string(),
+                text: text.to_string(),
             },
         );
     }
@@ -1118,10 +1176,19 @@ impl Editor {
                     .values()
                     .find(|t| t.buffer_name == doc.name)
                     .ok_or((ErrorCode::BufferNotFound, "terminal disappeared".into()))?;
-                let snap = snapshot_terminal(term);
+                let mut new_blobs = HashMap::new();
+                let snap = snapshot_terminal(term, &mut new_blobs);
                 let state = sync.buf_state(buf_id);
                 state.last_term_rows = Some(snap.lines.clone());
+                state.last_term_prompt_marks = snap.prompt_marks.clone();
+                state.last_term_images = snap.images.clone();
                 let rev = state.rev_log.current_rev();
+                if !new_blobs.is_empty() {
+                    if sync.blobs.len() + new_blobs.len() > 128 {
+                        sync.blobs.clear();
+                    }
+                    sync.blobs.extend(new_blobs);
+                }
                 Ok(vec![ServerMsg::TermSnapshot {
                     buf_id,
                     rev,
@@ -1301,6 +1368,243 @@ impl Editor {
                     }
                 }
                 Vec::new()
+            }
+
+            ClientMsg::TermMouse {
+                buf_id,
+                button,
+                kind,
+                col,
+                row,
+                modifiers,
+            } => {
+                if let Some((btn, ev, mods)) = wire_mouse_to_rustty(button, kind, modifiers)
+                    && let Some(doc) = self.doc_by_id(buf_id)
+                    && self
+                        .multiplexer_host
+                        .as_ref()
+                        .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                {
+                    let name = doc.name.clone();
+                    if let Some(t) = self
+                        .terminals
+                        .values()
+                        .find(|t| t.buffer_name == name && !t.exited)
+                    {
+                        t.send_mouse(btn, ev, col, row, mods);
+                    }
+                }
+                Vec::new()
+            }
+
+            ClientMsg::TermFocus { buf_id, focused } => {
+                if let Some(doc) = self.doc_by_id(buf_id)
+                    && self
+                        .multiplexer_host
+                        .as_ref()
+                        .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                {
+                    let name = doc.name.clone();
+                    if let Some(t) = self
+                        .terminals
+                        .values()
+                        .find(|t| t.buffer_name == name && !t.exited)
+                    {
+                        t.send_focus(focused);
+                    }
+                }
+                Vec::new()
+            }
+
+            ClientMsg::TermScroll {
+                buf_id,
+                req_id,
+                display_offset,
+            } => {
+                let Some(doc) = self.doc_by_id(buf_id) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                if !self
+                    .multiplexer_host
+                    .as_ref()
+                    .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "buffer is private".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let name = doc.name.clone();
+                let Some(t) = self.terminals.values().find(|t| t.buffer_name == name) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: "terminal disappeared".into(),
+                        client_op_id: None,
+                    }];
+                };
+                let snap = t.session().snapshot_at_offset(display_offset);
+                let (lines, prompt_marks) = snapshot_rows_and_marks(&snap);
+                vec![ServerMsg::TermScrollbackPage {
+                    buf_id,
+                    req_id,
+                    display_offset: snap.display_offset,
+                    scrollback_count: snap.scrollback_count,
+                    lines,
+                    prompt_marks,
+                }]
+            }
+
+            ClientMsg::TermSearch {
+                buf_id,
+                req_id,
+                query,
+                case_sensitive,
+            } => {
+                let Some(doc) = self.doc_by_id(buf_id) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                if !self
+                    .multiplexer_host
+                    .as_ref()
+                    .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "buffer is private".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let name = doc.name.clone();
+                let Some(t) = self.terminals.values().find(|t| t.buffer_name == name) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: "terminal disappeared".into(),
+                        client_op_id: None,
+                    }];
+                };
+                let scrollback_count = t
+                    .session()
+                    .with_terminal(|term, _| term.active_screen().scrollback.len());
+                let matches = if query.is_empty() {
+                    Vec::new()
+                } else {
+                    t.search_matches(&query, case_sensitive)
+                        .into_iter()
+                        .take(5000)
+                        .map(|m| WireTermSearchMatch {
+                            line: m.line,
+                            start_col: m.start_col,
+                            length: m.length,
+                        })
+                        .collect()
+                };
+                vec![ServerMsg::TermSearchResults {
+                    buf_id,
+                    req_id,
+                    scrollback_count,
+                    matches,
+                }]
+            }
+
+            ClientMsg::TermPromptNav {
+                buf_id,
+                req_id,
+                direction,
+                current_display_offset,
+            } => {
+                let Some(doc) = self.doc_by_id(buf_id) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                if !self
+                    .multiplexer_host
+                    .as_ref()
+                    .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: "buffer is private".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let name = doc.name.clone();
+                let Some(t) = self.terminals.values().find(|t| t.buffer_name == name) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: "terminal disappeared".into(),
+                        client_op_id: None,
+                    }];
+                };
+                let (display_offset, output, message) = crate::terminal::prompt_nav_for_session(
+                    t.session(),
+                    direction,
+                    current_display_offset,
+                );
+                vec![ServerMsg::TermPromptNavResult {
+                    buf_id,
+                    req_id,
+                    display_offset,
+                    output,
+                    message,
+                }]
+            }
+
+            ClientMsg::TermResolveLink {
+                buf_id,
+                req_id,
+                row,
+                col,
+                display_offset,
+            } => {
+                let target_res = self
+                    .doc_by_id(buf_id)
+                    .filter(|doc| {
+                        self.multiplexer_host
+                            .as_ref()
+                            .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+                    })
+                    .and_then(|doc| {
+                        let name = doc.name.as_str();
+                        self.terminals.values().find(|t| t.buffer_name == name)
+                    })
+                    .and_then(|t| {
+                        let fallback = PathBuf::from(&self.process_cwd);
+                        t.link_at_viewport_offset(row, col, display_offset, &fallback)
+                    });
+                match target_res {
+                    Some((target, start_col, end_col)) => vec![ServerMsg::TermLinkResolved {
+                        buf_id,
+                        req_id,
+                        row,
+                        start_col,
+                        end_col,
+                        target: Some(wire_link_from_term_target(target)),
+                    }],
+                    None => vec![ServerMsg::TermLinkResolved {
+                        buf_id,
+                        req_id,
+                        row,
+                        start_col: col,
+                        end_col: col,
+                        target: None,
+                    }],
+                }
+            }
+
+            ClientMsg::SpawnTerminal { name, directory } => {
+                self.multiplexer_spawn_terminal_inactive(name, directory, cx)
             }
 
             ClientMsg::SpecialAction {
@@ -2620,6 +2924,92 @@ impl Editor {
         Vec::new()
     }
 
+    /// Spawn a new local terminal buffer on the host without switching the host
+    /// user's active buffer or pane focus, then broadcast `BufferAdded`.
+    fn multiplexer_spawn_terminal_inactive(
+        &mut self,
+        requested_name: Option<String>,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let mut term_name = requested_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "*terminal*".to_string());
+        if self.doc_by_name(&term_name).is_some()
+            || self.terminals.values().any(|t| t.buffer_name == term_name)
+        {
+            let base = term_name.trim_matches('*').to_string();
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("*{base}-{n}*");
+                if self.doc_by_name(&candidate).is_none()
+                    && !self.terminals.values().any(|t| t.buffer_name == candidate)
+                {
+                    term_name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+
+        let cwd = directory
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                let expanded = PathBuf::from(crate::util::expand_tilde(&d));
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    PathBuf::from(&self.process_cwd).join(expanded)
+                }
+            })
+            .filter(|p| p.is_dir())
+            .or_else(|| (!self.process_cwd.is_empty()).then(|| PathBuf::from(&self.process_cwd)));
+
+        // Allocate a non-colliding host terminal id above Scheme's small ids and
+        // well below `REMOTE_TERM_ID_BIT` (`1 << 62`).
+        let mut id = (1u64 << 60) | (self.terminals.len() as u64 + 1);
+        while self.terminals.contains_key(&id) {
+            id += 1;
+        }
+
+        let launch = crate::terminal::TerminalLaunchConfig::from_settings(
+            cx.global::<crate::settings::Settings>(),
+        );
+        let env = crate::process::EnvOverrides::default();
+        match crate::terminal::Terminal::new(
+            id,
+            term_name.clone(),
+            80,
+            24,
+            8,
+            16,
+            None,
+            cwd,
+            &env,
+            launch,
+            self.term_events_tx.clone(),
+        ) {
+            Ok(terminal) => {
+                self.terminals.insert(id, terminal);
+                let mut doc = make_document(term_name, None, "");
+                doc.special = Some("term".to_string());
+                doc.read_only = true;
+                let new_id = doc.id;
+                self.inactive.push(doc);
+                self.multiplexer_host_on_buffer_added(new_id);
+                cx.notify();
+                Vec::new()
+            }
+            Err(e) => vec![ServerMsg::Error {
+                code: ErrorCode::Internal,
+                message: format!("spawn terminal failed: {e}"),
+                client_op_id: None,
+            }],
+        }
+    }
+
     // ── Save any buffer by BufferId without stealing host focus ─────────────
 
     fn multiplexer_save_buffer_by_id(
@@ -2874,83 +3264,13 @@ fn build_text_meta(doc: &Document) -> TextMeta {
     }
 }
 
-fn snapshot_terminal(term: &Terminal) -> WireTermSnapshot {
-    let snap = term.snapshot(0xdddddd, 0x1e1e1e, &crate::terminal::DEFAULT_ANSI16, false);
-    let mut by_row: Vec<Vec<crate::terminal::TermCell>> =
-        (0..snap.rows).map(|_| Vec::new()).collect();
-    for cell in snap.cells {
-        if cell.row < by_row.len() {
-            by_row[cell.row].push(cell);
-        }
-    }
-    let mut lines = Vec::with_capacity(snap.rows);
-    for (r, mut cells) in by_row.into_iter().enumerate() {
-        cells.sort_by_key(|c| c.col);
-        let mut runs: Vec<WireTermRun> = Vec::new();
-        let mut col_cursor = 0usize;
-        for c in cells {
-            if c.col > col_cursor {
-                let pad = " ".repeat(c.col - col_cursor);
-                push_term_run(&mut runs, &pad, None, None, 0);
-            }
-            let flags = (u8::from(c.bold))
-                | (u8::from(c.italic) << 1)
-                | (u8::from(c.underline_style != crate::terminal::TermUnderline::None) << 2);
-            let mut s = String::new();
-            s.push(c.ch);
-            push_term_run(&mut runs, &s, Some(c.fg), c.bg, flags);
-            col_cursor = c.col + if c.wide { 2 } else { 1 };
-        }
-        lines.push(WireTermRow { row: r, runs });
-    }
-    let (cursor_col, cursor_row, cursor_visible) = match snap.cursor {
-        Some(c) => (c.col as u16, c.row as u16, true),
-        None => (0, 0, false),
+fn snapshot_terminal(term: &Terminal, blobs: &mut HashMap<String, Vec<u8>>) -> WireTermSnapshot {
+    let snap = term.session().snapshot();
+    let cwd = term.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let mut register = |sha: String, png: Vec<u8>| {
+        blobs.entry(sha).or_insert(png);
     };
-    WireTermSnapshot {
-        cols: snap.cols as u16,
-        rows: snap.rows as u16,
-        cursor_col,
-        cursor_row,
-        cursor_visible,
-        title: term.title.clone(),
-        exited: term.exited,
-        lines,
-    }
-}
-
-fn push_term_run(
-    runs: &mut Vec<WireTermRun>,
-    text: &str,
-    fg: Option<u32>,
-    bg: Option<u32>,
-    flags: u8,
-) {
-    if let Some(last) = runs.last_mut()
-        && last.fg == fg
-        && last.bg == bg
-        && last.flags == flags
-    {
-        last.text.push_str(text);
-        return;
-    }
-    runs.push(WireTermRun {
-        text: text.to_string(),
-        fg,
-        bg,
-        flags,
-    });
-}
-
-fn diff_term_rows(prev: Option<&[WireTermRow]>, next: &[WireTermRow]) -> Vec<WireTermRow> {
-    let Some(prev) = prev else {
-        return next.to_vec();
-    };
-    next.iter()
-        .enumerate()
-        .filter(|(i, row)| prev.get(*i) != Some(*row))
-        .map(|(_, row)| row.clone())
-        .collect()
+    build_wire_term_snapshot(&snap, term.title.clone(), term.exited, cwd, &mut register)
 }
 
 /// Shared formula-engine `Source` adapter for both `multiplexer_host` and `multiplexer_client`
@@ -3914,6 +4234,7 @@ mod tests {
                         title: "agy".into(),
                         exited: false,
                         lines: vec![],
+                        ..Default::default()
                     },
                 }])
             }
@@ -4084,6 +4405,563 @@ mod tests {
             assert_eq!(e.active.name, "box:*terminal*");
             e.multiplexer_disconnect("box", cx);
         });
+        server.stop("test done");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn remote_terminal_parity_features_end_to_end(cx: &mut TestAppContext) {
+        use crate::multiplexer::protocol::{
+            UploadResponse, WireTermLinkTarget, WireTermModes, WireTermPromptMark,
+            WireTermSearchMatch,
+        };
+        use crate::multiplexer::random_hex;
+        use crate::multiplexer::server::{MultiplexerBackend, MultiplexerHub, stage_upload_in_dir};
+
+        type RawInputsLog = Arc<Mutex<Vec<(BufferId, Vec<u8>)>>>;
+        type MouseEventsLog = Arc<Mutex<Vec<(BufferId, u8, u8, usize, usize, u8)>>>;
+
+        struct ParityBackend {
+            hub: Arc<MultiplexerHub>,
+            uploads_dir: std::path::PathBuf,
+            pastes: Arc<Mutex<Vec<(BufferId, String)>>>,
+            raw_inputs: RawInputsLog,
+            mice: MouseEventsLog,
+            focuses: Arc<Mutex<Vec<(BufferId, bool)>>>,
+            spawned: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl MultiplexerBackend for ParityBackend {
+            fn session_id(&self) -> String {
+                "parity-sess".into()
+            }
+            fn host_name(&self) -> String {
+                "box".into()
+            }
+            fn cwd(&self) -> String {
+                "/work".into()
+            }
+            fn list_buffers(&self) -> Vec<BufferSummary> {
+                vec![BufferSummary {
+                    buf_id: 7,
+                    name: "*terminal*".into(),
+                    kind: BufferKind::Terminal,
+                    path: None,
+                    major_mode: "term-mode".into(),
+                    modified: false,
+                    read_only: false,
+                    rev: 0,
+                    special_mode: None,
+                    size_hint: 0,
+                }]
+            }
+            fn subscribe(
+                &self,
+                _client_id: ClientId,
+                buf_id: BufferId,
+                _last_seen_rev: Option<u64>,
+                _viewport: Option<ViewportHint>,
+            ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
+                if buf_id == 7 {
+                    return Ok(vec![ServerMsg::TermSnapshot {
+                        buf_id: 7,
+                        rev: 0,
+                        snapshot: WireTermSnapshot {
+                            cols: 80,
+                            rows: 24,
+                            cursor_col: 5,
+                            cursor_row: 0,
+                            cursor_visible: true,
+                            cursor_shape: 2, // Bar
+                            title: "agy".into(),
+                            exited: false,
+                            lines: vec![WireTermRow {
+                                row: 0,
+                                runs: vec![crate::multiplexer::protocol::WireTermRun {
+                                    text: "hello world".into(),
+                                    fg_ansi: Some(1),
+                                    flags: 1 | 32,      // bold + strikethrough
+                                    underline_style: 3, // curly
+                                    has_hyperlink: true,
+                                    ..Default::default()
+                                }],
+                            }],
+                            modes: WireTermModes {
+                                application_cursor_keys: true,
+                                bracketed_paste: true,
+                                focus_events: true,
+                                mouse_tracking: 2, // Normal
+                                mouse_encoding: 1, // SGR
+                                kitty_keyboard_flags: rustty::KittyKeyboardFlags::DISAMBIGUATE
+                                    .bits(),
+                                ..Default::default()
+                            },
+                            cwd: Some("/work/sub".into()),
+                            scrollback_count: 25,
+                            prompt_marks: vec![(0, WireTermPromptMark::Success)],
+                            images: vec![],
+                        },
+                    }]);
+                }
+                if buf_id == 8 {
+                    return Ok(vec![ServerMsg::TermSnapshot {
+                        buf_id: 8,
+                        rev: 0,
+                        snapshot: WireTermSnapshot {
+                            cols: 80,
+                            rows: 24,
+                            cursor_visible: true,
+                            title: "shell-2".into(),
+                            ..Default::default()
+                        },
+                    }]);
+                }
+                Err((ErrorCode::BufferNotFound, "missing".into()))
+            }
+            fn read_buffer_bytes(
+                &self,
+                _buf_id: BufferId,
+                _offset: usize,
+                _len: usize,
+            ) -> Result<(Vec<u8>, usize), (ErrorCode, String)> {
+                Err((ErrorCode::BufferNotFound, "not binary".into()))
+            }
+            fn read_blob(&self, _sha256: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn stage_upload(
+                &self,
+                filename: &str,
+                bytes: &[u8],
+            ) -> Result<UploadResponse, (ErrorCode, String)> {
+                stage_upload_in_dir(&self.uploads_dir, filename, bytes)
+            }
+            fn handle_client_msg(
+                &self,
+                _client_id: ClientId,
+                _perms: &PeerPermissions,
+                msg: ClientMsg,
+            ) -> Vec<ServerMsg> {
+                match msg {
+                    ClientMsg::TermPaste { buf_id, text } => {
+                        self.pastes.lock().unwrap().push((buf_id, text));
+                        vec![]
+                    }
+                    ClientMsg::TermMouse {
+                        buf_id,
+                        button,
+                        kind,
+                        col,
+                        row,
+                        modifiers,
+                    } => {
+                        self.mice
+                            .lock()
+                            .unwrap()
+                            .push((buf_id, button, kind, col, row, modifiers));
+                        vec![]
+                    }
+                    ClientMsg::TermFocus { buf_id, focused } => {
+                        self.focuses.lock().unwrap().push((buf_id, focused));
+                        vec![]
+                    }
+                    ClientMsg::TermScroll {
+                        buf_id,
+                        req_id,
+                        display_offset,
+                    } => vec![ServerMsg::TermScrollbackPage {
+                        buf_id,
+                        req_id,
+                        display_offset,
+                        scrollback_count: 25,
+                        lines: vec![WireTermRow {
+                            row: 0,
+                            runs: vec![crate::multiplexer::protocol::WireTermRun {
+                                text: "OLDER SCROLLBACK LINE".into(),
+                                ..Default::default()
+                            }],
+                        }],
+                        prompt_marks: vec![(0, WireTermPromptMark::Prompt)],
+                    }],
+                    ClientMsg::TermSearch {
+                        buf_id,
+                        req_id,
+                        query,
+                        ..
+                    } => vec![ServerMsg::TermSearchResults {
+                        buf_id,
+                        req_id,
+                        scrollback_count: 25,
+                        matches: if query == "OLDER" {
+                            vec![WireTermSearchMatch {
+                                line: 10,
+                                start_col: 0,
+                                length: 5,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    }],
+                    ClientMsg::TermPromptNav {
+                        buf_id,
+                        req_id,
+                        direction,
+                        ..
+                    } => {
+                        if direction == 0 {
+                            vec![ServerMsg::TermPromptNavResult {
+                                buf_id,
+                                req_id,
+                                display_offset: None,
+                                output: Some("line1\nline2".into()),
+                                message: None,
+                            }]
+                        } else {
+                            vec![ServerMsg::TermPromptNavResult {
+                                buf_id,
+                                req_id,
+                                display_offset: Some(12),
+                                output: None,
+                                message: None,
+                            }]
+                        }
+                    }
+                    ClientMsg::TermResolveLink {
+                        buf_id,
+                        req_id,
+                        row,
+                        ..
+                    } => vec![ServerMsg::TermLinkResolved {
+                        buf_id,
+                        req_id,
+                        row,
+                        start_col: 0,
+                        end_col: 10,
+                        target: Some(WireTermLinkTarget::Url {
+                            url: "https://example.com".into(),
+                        }),
+                    }],
+                    ClientMsg::SpawnTerminal { directory, .. } => {
+                        self.spawned
+                            .lock()
+                            .unwrap()
+                            .push(directory.unwrap_or_default());
+                        let summary = BufferSummary {
+                            buf_id: 8,
+                            name: "*terminal-2*".into(),
+                            kind: BufferKind::Terminal,
+                            path: None,
+                            major_mode: "term-mode".into(),
+                            modified: false,
+                            read_only: false,
+                            rev: 0,
+                            special_mode: None,
+                            size_hint: 0,
+                        };
+                        self.hub.broadcast_all(ServerMsg::BufferAdded { summary });
+                        vec![]
+                    }
+                    _ => vec![],
+                }
+            }
+            fn handle_term_input(
+                &self,
+                _client_id: ClientId,
+                _perms: &PeerPermissions,
+                buf_id: BufferId,
+                bytes: &[u8],
+            ) {
+                self.raw_inputs
+                    .lock()
+                    .unwrap()
+                    .push((buf_id, bytes.to_vec()));
+            }
+            fn on_client_disconnected(&self, _client_id: ClientId) {}
+            fn log(&self, _line: String) {}
+        }
+
+        test_context(cx);
+        let tmp = std::env::temp_dir().join(format!(
+            "macros-e2e-term-parity-{}-{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let uploads_dir = tmp.join("uploads");
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+        let pastes = Arc::new(Mutex::new(Vec::new()));
+        let raw_inputs = Arc::new(Mutex::new(Vec::new()));
+        let mice = Arc::new(Mutex::new(Vec::new()));
+        let focuses = Arc::new(Mutex::new(Vec::new()));
+        let spawned = Arc::new(Mutex::new(Vec::new()));
+        let hub = Arc::new(MultiplexerHub::new());
+        let server = MultiplexerServer::start(
+            transport,
+            AuthPolicy::Token {
+                token: "parity-tok".into(),
+                level: AccessLevel::Owner,
+            },
+            Arc::new(ParityBackend {
+                hub: hub.clone(),
+                uploads_dir: uploads_dir.clone(),
+                pastes: pastes.clone(),
+                raw_inputs: raw_inputs.clone(),
+                mice: mice.clone(),
+                focuses: focuses.clone(),
+                spawned: spawned.clone(),
+            }),
+            hub.clone(),
+        );
+
+        let editor = cx.new(Editor::new);
+        editor.update(cx, |e, cx| {
+            e.blink.window_active = true;
+            e.multiplexer_connect(
+                "box".into(),
+                format!("https://127.0.0.1:{}", addr.port()),
+                Some("parity-tok".into()),
+                Some(fp.clone()),
+                false,
+                cx,
+            );
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if editor.read_with(cx, |e, _| {
+                e.multiplexer_clients
+                    .connections
+                    .get("box")
+                    .is_some_and(|c| c.connected && !c.remote_buffers.is_empty())
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        editor.update(cx, |e, cx| {
+            e.multiplexer_open_remote_buffer("box", "*terminal*", cx);
+        });
+        let mut tid = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            tid = editor.read_with(cx, |e, _| {
+                e.active_running_terminal_id().filter(|id| {
+                    e.multiplexer_clients
+                        .remote_terminals
+                        .get(id)
+                        .is_some_and(|rt| rt.snapshot.scrollback_count == 25)
+                })
+            });
+            if tid.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let tid = tid.expect("remote terminal snapshot should arrive");
+
+        // #8 Rich styling & client ANSI palette theming + cursor shape + #10 OSC 7 CWD.
+        editor.read_with(cx, |e, _| {
+            let mut ansi = [0u32; 16];
+            ansi[1] = 0xaa0000;
+            ansi[9] = 0xff1111;
+            let snap = e
+                .terminal_snapshot(tid, 0xeeeeee, 0x111111, &ansi, true)
+                .unwrap();
+            assert_eq!(
+                snap.cursor.unwrap().shape,
+                crate::terminal::TermCursorShape::Bar
+            );
+            assert_eq!(snap.scrollback_count, 25);
+            assert_eq!(
+                snap.prompt_marks[0],
+                Some(crate::terminal::TermPromptMark::Success)
+            );
+            assert_eq!(snap.cells[0].fg, 0xff1111); // bold_is_bright promoted ansi[1] -> ansi[9]
+            assert_eq!(
+                snap.cells[0].underline_style,
+                crate::terminal::TermUnderline::Curly
+            );
+            assert!(snap.cells[0].strikethrough);
+            assert!(snap.cells[0].has_hyperlink);
+            let rt = e.multiplexer_clients.remote_terminals.get(&tid).unwrap();
+            assert_eq!(rt.snapshot.cwd.as_deref(), Some("/work/sub"));
+        });
+
+        // #3 Remote terminal selection & copy.
+        editor.update(cx, |e, cx| {
+            let rt = e
+                .multiplexer_clients
+                .remote_terminals
+                .get_mut(&tid)
+                .unwrap();
+            rt.selection_start(0, 0, crate::terminal::Side::Left);
+            rt.selection_update(0, 4, crate::terminal::Side::Right);
+            assert!(e.terminal_copy(cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("hello")
+            );
+        });
+
+        // #2 Keyboard mode sync: DECCKM Up -> ESC O A, Kitty Shift+Enter -> CSI 13;2u.
+        editor.update(cx, |e, cx| {
+            e.terminal_send_key(
+                tid,
+                &rustty::KeyEvent::new(rustty::TerminalKey::Up, rustty::KeyModifiers::EMPTY),
+                cx,
+            );
+            e.terminal_send_key(
+                tid,
+                &rustty::KeyEvent::new(rustty::TerminalKey::Enter, rustty::KeyModifiers::SHIFT),
+                cx,
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if raw_inputs.lock().unwrap().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let got = raw_inputs.lock().unwrap();
+            assert_eq!(got[0].1, b"\x1bOA");
+            assert_eq!(got[1].1, b"\x1b[13;2u");
+        }
+
+        // #6 Mouse & focus forwarding.
+        editor.update(cx, |e, _| {
+            assert!(e.multiplexer_client_send_term_mouse(
+                tid,
+                rustty::MouseButton::Left,
+                rustty::MouseEventKind::Press,
+                3,
+                2,
+                rustty::KeyModifiers::EMPTY,
+            ));
+            e.last_focused_terminal = None;
+            e.sync_terminal_focus();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if !mice.lock().unwrap().is_empty() && !focuses.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mice.lock().unwrap()[0], (7, 0, 0, 3, 2, 0));
+        assert_eq!(focuses.lock().unwrap()[0], (7, true));
+
+        // #4 Remote scrollback & #10 OSC 133 copy output & #7 Remote link resolve.
+        editor.update(cx, |e, cx| {
+            e.terminal_scroll(tid, 5, cx);
+            e.terminal_copy_last_output(cx);
+            assert!(e.multiplexer_client_resolve_term_link(tid, 0, 2, false));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            let done = editor.read_with(cx, |e, _| {
+                let scrolled = e
+                    .multiplexer_clients
+                    .remote_terminals
+                    .get(&tid)
+                    .is_some_and(|rt| rt.scrolled_lines.is_some());
+                let hovered = e.terminal_hover.is_some();
+                scrolled && hovered
+            });
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        editor.read_with(cx, |e, cx| {
+            let rt = e.multiplexer_clients.remote_terminals.get(&tid).unwrap();
+            assert_eq!(rt.display_offset, 5);
+            assert_eq!(rt.active_lines()[0].runs[0].text, "OLDER SCROLLBACK LINE");
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                Some("line1\nline2")
+            );
+            assert!(matches!(
+                e.terminal_hover.as_ref().map(|h| &h.target),
+                Some(crate::terminal::TermLinkTarget::Url(u)) if u == "https://example.com"
+            ));
+        });
+
+        // #5 OSC 52 clipboard broadcast from host -> client clipboard.
+        hub.broadcast_to_subscribers(
+            7,
+            ServerMsg::TermClipboard {
+                buf_id: 7,
+                selection: "c".into(),
+                text: "osc52-from-server".into(),
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if cx.read_from_clipboard().and_then(|c| c.text()).as_deref()
+                == Some("osc52-from-server")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("osc52-from-server")
+        );
+
+        // #1 Clipboard image paste uploads PNG and pastes staged remote path.
+        editor.update(cx, |e, cx| {
+            e.terminal_paste_image(
+                tid,
+                gpui::ImageFormat::Png,
+                b"\x89PNG\r\n\x1a\nclip-shot".to_vec(),
+                cx,
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if !pastes.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pasted_img_path = pastes.lock().unwrap()[0].1.clone();
+        assert!(pasted_img_path.ends_with(".png"), "{pasted_img_path}");
+        assert_eq!(
+            std::fs::read(&pasted_img_path).unwrap(),
+            b"\x89PNG\r\n\x1a\nclip-shot"
+        );
+
+        // #9 SpawnTerminal from client opens the new remote terminal buffer.
+        editor.update(cx, |e, cx| {
+            e.multiplexer_spawn_remote_terminal("box", None, cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if editor.read_with(cx, |e, _| e.active.name == "box:*terminal-2*") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        editor.update(cx, |e, cx| {
+            assert_eq!(e.active.name, "box:*terminal-2*");
+            assert_eq!(spawned.lock().unwrap()[0], "/work/sub");
+            e.multiplexer_disconnect("box", cx);
+        });
+
         server.stop("test done");
         let _ = std::fs::remove_dir_all(&tmp);
     }

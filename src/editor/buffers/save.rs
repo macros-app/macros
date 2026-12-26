@@ -1311,6 +1311,12 @@ impl Editor {
             if self.terminal_drag == Some(id) {
                 self.terminal_drag = None;
             }
+            if self.terminal_mouse_button.is_some_and(|(tid, _)| tid == id) {
+                self.terminal_mouse_button = None;
+            }
+            if self.last_focused_terminal == Some(id) {
+                self.last_focused_terminal = None;
+            }
             if self
                 .terminal_search
                 .as_ref()

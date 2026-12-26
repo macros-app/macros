@@ -254,25 +254,133 @@ pub struct DecorationState {
     pub diagnostics: Vec<WireDiagnostic>,
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One styled run inside a serialized terminal row (RLE-friendly).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireTermRun {
     pub text: String,
-    /// Packed `0xRRGGBB` foreground (or `None` for default terminal fg).
+    /// Packed `0xRRGGBB` foreground (or `None` for default terminal fg or ANSI palette).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fg: Option<u32>,
-    /// Packed `0xRRGGBB` background (or `None` for default terminal bg).
+    /// Packed `0xRRGGBB` background (or `None` for default terminal bg or ANSI palette).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg: Option<u32>,
+    /// ANSI palette index `0..=15` for foreground so remote clients render with
+    /// their own theme's 16 ANSI colors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_ansi: Option<u8>,
+    /// ANSI palette index `0..=15` for background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_ansi: Option<u8>,
     /// Bitflags: 1=bold, 2=italic, 4=underline, 8=dim, 16=inverse, 32=strikeout.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub flags: u8,
+    /// Underline style: 0=none, 1=single, 2=double, 3=curly, 4=dotted, 5=dashed.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub underline_style: u8,
+    /// Packed `0xRRGGBB` explicit underline color (SGR 58).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline_color: Option<u32>,
+    /// Whether this run carries an OSC 8 hyperlink.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_hyperlink: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireTermRow {
     pub row: usize,
     pub runs: Vec<WireTermRun>,
+}
+
+/// Live terminal input/tracking modes synchronized from host PTY to clients.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTermModes {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub application_cursor_keys: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub application_keypad: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bracketed_paste: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focus_events: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alternate_screen: bool,
+    /// 0=None, 1=X10, 2=Normal, 3=ButtonEvent, 4=AnyEvent.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub mouse_tracking: u8,
+    /// 0=X10, 1=SGR (Mode 1006).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub mouse_encoding: u8,
+    /// Active Kitty Keyboard Protocol progressive enhancement bitflags.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub kitty_keyboard_flags: u8,
+}
+
+impl WireTermModes {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// OSC 133 semantic prompt mark on a terminal row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireTermPromptMark {
+    Prompt,
+    Success,
+    Failure { code: i32 },
+}
+
+/// Visible Kitty Graphics image placement inside a terminal viewport.
+/// Actual PNG bytes are fetched lazily via `GET /v1/blobs/{sha256}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTermImagePlacement {
+    pub sha256: String,
+    pub row: i32,
+    pub col: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<usize>,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub z_index: i32,
+}
+
+/// One scrollback search match returned by `ServerMsg::TermSearchResults`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTermSearchMatch {
+    /// Absolute line index (0 = oldest line in scrollback).
+    pub line: usize,
+    pub start_col: usize,
+    pub length: usize,
+}
+
+/// Resolved terminal link target returned by `ServerMsg::TermLinkResolved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireTermLinkTarget {
+    Url {
+        url: String,
+    },
+    File {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        col: Option<usize>,
+    },
 }
 
 /// Complete terminal grid snapshot sent on attach/resync.
@@ -283,9 +391,26 @@ pub struct WireTermSnapshot {
     pub cursor_col: u16,
     pub cursor_row: u16,
     pub cursor_visible: bool,
+    /// Cursor shape: 0=Block, 1=Underline, 2=Bar.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub cursor_shape: u8,
     pub title: String,
     pub exited: bool,
     pub lines: Vec<WireTermRow>,
+    #[serde(default, skip_serializing_if = "WireTermModes::is_default")]
+    pub modes: WireTermModes,
+    /// Live working directory tracked via OSC 7 (or initial launch directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Total scrollback lines available above the live viewport.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub scrollback_count: usize,
+    /// Sparse `(row, mark)` OSC 133 semantic prompt marks on visible rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_marks: Vec<(usize, WireTermPromptMark)>,
+    /// Visible Kitty Graphics image placements (bytes fetched via `/v1/blobs/{sha256}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<WireTermImagePlacement>,
 }
 
 /// Incremental terminal update (only dirty rows + cursor/title/exit changes).
@@ -296,7 +421,22 @@ pub struct WireTermDelta {
     pub cursor_col: u16,
     pub cursor_row: u16,
     pub cursor_visible: bool,
+    /// Cursor shape: 0=Block, 1=Underline, 2=Bar.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub cursor_shape: u8,
     pub dirty_rows: Vec<WireTermRow>,
+    #[serde(default, skip_serializing_if = "WireTermModes::is_default")]
+    pub modes: WireTermModes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub scrollback_count: usize,
+    /// Updated OSC 133 prompt marks when changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_marks: Option<Vec<(usize, WireTermPromptMark)>>,
+    /// Updated Kitty Graphics image placements when changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<WireTermImagePlacement>>,
 }
 
 /// Viewport hint sent by a client when subscribing/scrolling a Grid or Hex buffer.
@@ -779,6 +919,67 @@ pub enum ClientMsg {
         buf_id: BufferId,
         text: String,
     },
+    /// Forward a pointer press/release/move/wheel event into a remote terminal
+    /// when mouse tracking is active on the host PTY.
+    /// `button`: 0=Left, 1=Middle, 2=Right, 3=WheelUp, 4=WheelDown, 5=None.
+    /// `kind`: 0=Press, 1=Release, 2=Move.
+    /// `modifiers`: bitmask (1=Shift, 2=Alt, 4=Ctrl, 8=Super).
+    TermMouse {
+        buf_id: BufferId,
+        button: u8,
+        kind: u8,
+        col: usize,
+        row: usize,
+        #[serde(default)]
+        modifiers: u8,
+    },
+    /// Forward focus in/out (`CSI I` / `CSI O`) to a remote terminal when Mode
+    /// 1004 focus events are enabled on the host PTY.
+    TermFocus {
+        buf_id: BufferId,
+        focused: bool,
+    },
+    /// Request a per-client scrollback viewport at `display_offset` lines above
+    /// live bottom without disturbing the host's own scroll position.
+    TermScroll {
+        buf_id: BufferId,
+        req_id: u64,
+        display_offset: usize,
+    },
+    /// Search a remote terminal's full scrollback + live screen.
+    TermSearch {
+        buf_id: BufferId,
+        req_id: u64,
+        query: String,
+        #[serde(default)]
+        case_sensitive: bool,
+    },
+    /// OSC 133 semantic prompt navigation (`direction`: -1=prev, 1=next,
+    /// 0=copy last command output).
+    TermPromptNav {
+        buf_id: BufferId,
+        req_id: u64,
+        direction: i8,
+        #[serde(default)]
+        current_display_offset: usize,
+    },
+    /// Resolve an OSC 8 hyperlink, plain URL, or host-side `file[:line[:col]]`
+    /// path at viewport `(row, col)` and `display_offset`.
+    TermResolveLink {
+        buf_id: BufferId,
+        req_id: u64,
+        row: usize,
+        col: usize,
+        #[serde(default)]
+        display_offset: usize,
+    },
+    /// Spawn a new terminal buffer on the host (without hijacking host focus).
+    SpawnTerminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+    },
     GridOp {
         buf_id: BufferId,
         base_rev: u64,
@@ -904,6 +1105,51 @@ pub enum ServerMsg {
         title: Option<String>,
         exited: bool,
         delta: WireTermDelta,
+    },
+    /// Host PTY emitted an OSC 52 clipboard write; clients apply it according
+    /// to their local `terminal-clipboard-policy`.
+    TermClipboard {
+        buf_id: BufferId,
+        selection: String,
+        text: String,
+    },
+    /// Response to `ClientMsg::TermScroll` with rows at the requested offset.
+    TermScrollbackPage {
+        buf_id: BufferId,
+        req_id: u64,
+        display_offset: usize,
+        scrollback_count: usize,
+        lines: Vec<WireTermRow>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prompt_marks: Vec<(usize, WireTermPromptMark)>,
+    },
+    /// Response to `ClientMsg::TermSearch`.
+    TermSearchResults {
+        buf_id: BufferId,
+        req_id: u64,
+        scrollback_count: usize,
+        matches: Vec<WireTermSearchMatch>,
+    },
+    /// Response to `ClientMsg::TermPromptNav`.
+    TermPromptNavResult {
+        buf_id: BufferId,
+        req_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Response to `ClientMsg::TermResolveLink`.
+    TermLinkResolved {
+        buf_id: BufferId,
+        req_id: u64,
+        row: usize,
+        start_col: usize,
+        end_col: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<WireTermLinkTarget>,
     },
     GridDelta {
         buf_id: BufferId,
@@ -1264,5 +1510,113 @@ mod tests {
             serde_json::from_value::<UploadResponse>(upload_json).unwrap(),
             upload
         );
+
+        // Legacy WireTermSnapshot JSON (without new optional fields) still deserializes.
+        let legacy_term: WireTermSnapshot = serde_json::from_str(
+            r#"{"cols":80,"rows":24,"cursor_col":0,"cursor_row":0,"cursor_visible":true,"title":"sh","exited":false,"lines":[{"row":0,"runs":[{"text":"hi"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_term.cols, 80);
+        assert_eq!(legacy_term.cursor_shape, 0);
+        assert!(legacy_term.modes.is_default());
+        assert_eq!(legacy_term.scrollback_count, 0);
+        assert!(legacy_term.cwd.is_none());
+
+        // New terminal ClientMsg & ServerMsg round-trips.
+        let client_msgs = vec![
+            ClientMsg::TermMouse {
+                buf_id: 7,
+                button: 0,
+                kind: 0,
+                col: 12,
+                row: 4,
+                modifiers: 1,
+            },
+            ClientMsg::TermFocus {
+                buf_id: 7,
+                focused: true,
+            },
+            ClientMsg::TermScroll {
+                buf_id: 7,
+                req_id: 1,
+                display_offset: 42,
+            },
+            ClientMsg::TermSearch {
+                buf_id: 7,
+                req_id: 2,
+                query: "error".into(),
+                case_sensitive: false,
+            },
+            ClientMsg::TermPromptNav {
+                buf_id: 7,
+                req_id: 3,
+                direction: -1,
+                current_display_offset: 0,
+            },
+            ClientMsg::TermResolveLink {
+                buf_id: 7,
+                req_id: 4,
+                row: 3,
+                col: 10,
+                display_offset: 0,
+            },
+            ClientMsg::SpawnTerminal {
+                name: None,
+                directory: Some("/work".into()),
+            },
+        ];
+        for m in client_msgs {
+            let s = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), m);
+        }
+
+        let server_msgs = vec![
+            ServerMsg::TermClipboard {
+                buf_id: 7,
+                selection: "c".into(),
+                text: "copied".into(),
+            },
+            ServerMsg::TermScrollbackPage {
+                buf_id: 7,
+                req_id: 1,
+                display_offset: 10,
+                scrollback_count: 100,
+                lines: vec![],
+                prompt_marks: vec![(0, WireTermPromptMark::Success)],
+            },
+            ServerMsg::TermSearchResults {
+                buf_id: 7,
+                req_id: 2,
+                scrollback_count: 100,
+                matches: vec![WireTermSearchMatch {
+                    line: 5,
+                    start_col: 2,
+                    length: 5,
+                }],
+            },
+            ServerMsg::TermPromptNavResult {
+                buf_id: 7,
+                req_id: 3,
+                display_offset: Some(12),
+                output: None,
+                message: None,
+            },
+            ServerMsg::TermLinkResolved {
+                buf_id: 7,
+                req_id: 4,
+                row: 3,
+                start_col: 5,
+                end_col: 15,
+                target: Some(WireTermLinkTarget::File {
+                    path: "/work/main.rs".into(),
+                    line: Some(42),
+                    col: Some(3),
+                }),
+            },
+        ];
+        for m in server_msgs {
+            let s = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), m);
+        }
     }
 }

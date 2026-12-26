@@ -345,6 +345,36 @@ impl Terminal {
         self.session.encode_key(event)
     }
 
+    /// Current terminal input modes (`DECCKM`, mouse tracking, focus events,
+    /// bracketed paste) and active Kitty Keyboard Protocol flags.
+    pub fn input_modes(&self) -> (rustty::TerminalModes, rustty::KittyKeyboardFlags) {
+        self.session.input_modes()
+    }
+
+    /// Forward a pointer press/release/move/wheel event to the PTY when mouse
+    /// tracking (`9`/`1000`/`1002`/`1003`) is active.
+    pub fn send_mouse(
+        &self,
+        button: rustty::MouseButton,
+        kind: rustty::MouseEventKind,
+        col: usize,
+        row: usize,
+        modifiers: rustty::KeyModifiers,
+    ) {
+        self.session.send_mouse(button, kind, col, row, modifiers);
+    }
+
+    /// Forward focus-in / focus-out (`CSI I` / `CSI O`) when Mode 1004 is enabled.
+    pub fn send_focus(&self, focused: bool) {
+        self.session.send_focus(focused);
+    }
+
+    /// Underlying [`rustty::TerminalSession`] handle for read-only snapshotting
+    /// and multiplexer helpers.
+    pub fn session(&self) -> &TerminalSession {
+        &self.session
+    }
+
     /// Send pasted text to the PTY, wrapping in bracketed paste markers when
     /// Mode 2004 is enabled by the running program.
     pub fn paste(&self, text: &str) {
@@ -468,29 +498,33 @@ impl Terminal {
         col: usize,
         fallback_cwd: &Path,
     ) -> Option<(TermLinkTarget, usize, usize)> {
-        let abs_line = self.session.with_terminal(|t, _| {
-            let scr = t.active_screen();
-            let top = scr.scrollback.len().saturating_sub(t.display_offset());
-            let line = top + row;
-            (line < scr.total_lines()).then_some(line)
-        })?;
-        if let Some((url, start, end)) = self.session.url_at(GridPoint::new(abs_line, col)) {
-            if let Some(path) = parse_file_url(&url) {
-                return Some((
-                    TermLinkTarget::File {
-                        path,
-                        line: None,
-                        col: None,
-                    },
-                    start,
-                    end,
-                ));
-            }
-            return Some((TermLinkTarget::Url(url), start, end));
-        }
-        let (text, char_cols) = self.session.row_plain_text_with_cols(abs_line)?;
-        let base_dir = self.cwd.as_deref().unwrap_or(fallback_cwd);
-        detect_file_ref_at(&text, &char_cols, col, base_dir)
+        resolve_link_for_session(
+            &self.session,
+            self.cwd.as_deref(),
+            row,
+            col,
+            self.display_offset(),
+            fallback_cwd,
+        )
+    }
+
+    /// Resolve a link at `(row, col)` using an explicit `display_offset` without
+    /// mutating this terminal's scroll position.
+    pub fn link_at_viewport_offset(
+        &self,
+        row: usize,
+        col: usize,
+        display_offset: usize,
+        fallback_cwd: &Path,
+    ) -> Option<(TermLinkTarget, usize, usize)> {
+        resolve_link_for_session(
+            &self.session,
+            self.cwd.as_deref(),
+            row,
+            col,
+            display_offset,
+            fallback_cwd,
+        )
     }
 
     /// Drain evicted Kitty [`RenderImage`] handles so the painter can free their
@@ -772,6 +806,146 @@ impl Terminal {
     }
 }
 
+/// Resolve an OSC 8 hyperlink, plain-text URL, or existing `file[:line[:col]]`
+/// path on `session` at viewport coordinates `(row, col)` and an explicit
+/// `display_offset`, without mutating the session's scroll position.
+pub fn resolve_link_for_session(
+    session: &TerminalSession,
+    cwd: Option<&Path>,
+    row: usize,
+    col: usize,
+    display_offset: usize,
+    fallback_cwd: &Path,
+) -> Option<(TermLinkTarget, usize, usize)> {
+    let abs_line = session.with_terminal(|t, _| {
+        let scr = t.active_screen();
+        let off = display_offset.min(scr.scrollback.len());
+        let top = scr.scrollback.len().saturating_sub(off);
+        let line = top + row;
+        (line < scr.total_lines()).then_some(line)
+    })?;
+    if let Some((url, start, end)) = session.url_at(GridPoint::new(abs_line, col)) {
+        if let Some(path) = parse_file_url(&url) {
+            return Some((
+                TermLinkTarget::File {
+                    path,
+                    line: None,
+                    col: None,
+                },
+                start,
+                end,
+            ));
+        }
+        return Some((TermLinkTarget::Url(url), start, end));
+    }
+    let (text, char_cols) = session.row_plain_text_with_cols(abs_line)?;
+    let base_dir = cwd.unwrap_or(fallback_cwd);
+    detect_file_ref_at(&text, &char_cols, col, base_dir)
+}
+
+/// Compute a read-only OSC 133 prompt navigation result (`direction < 0` for
+/// previous prompt, `direction > 0` for next prompt, `0` for last command
+/// output) for `session` at `current_display_offset`, returning
+/// `(target_display_offset, copied_output, status_message)`.
+pub fn prompt_nav_for_session(
+    session: &TerminalSession,
+    direction: i8,
+    current_display_offset: usize,
+) -> (Option<usize>, Option<String>, Option<String>) {
+    if direction == 0 {
+        return match session.last_command_output() {
+            Some(text) if !text.is_empty() => (None, Some(text), None),
+            Some(_) => (None, None, Some("Last command produced no output".into())),
+            None => (
+                None,
+                None,
+                Some("No semantic prompt marks in terminal".into()),
+            ),
+        };
+    }
+    let (sb_len, rows, cursor_row) = session.with_terminal(|t, _| {
+        let s = t.active_screen();
+        (s.scrollback.len(), t.rows(), s.cursor.row)
+    });
+    let off = current_display_offset.min(sb_len);
+    let abs_top = sb_len.saturating_sub(off);
+    let prompts = session.prompt_line_indices();
+    if direction < 0 {
+        let target = if off == 0 {
+            let cur_row = sb_len + cursor_row;
+            prompts.into_iter().rfind(|&line| line < cur_row)
+        } else {
+            prompts.into_iter().rfind(|&line| line < abs_top)
+        };
+        if let Some(line) = target {
+            let new_off = sb_len.saturating_sub(line).min(sb_len);
+            (Some(new_off), None, None)
+        } else {
+            (None, None, Some("No earlier prompt".into()))
+        }
+    } else {
+        let anchor = abs_top + rows / 2;
+        if let Some(line) = prompts.into_iter().find(|&l| l > anchor) {
+            let new_off = sb_len.saturating_sub(line).min(sb_len);
+            (Some(new_off), None, None)
+        } else if off > 0 {
+            (Some(0), None, None)
+        } else {
+            (None, None, Some("No later prompt".into()))
+        }
+    }
+}
+
+/// Encode a [`KittyImage`] (`Png`, `Rgba32`, or `Rgb24`) as PNG bytes suitable
+/// for serving over `/v1/blobs/{sha256}`. Returns `(png_bytes, width, height)`.
+pub fn encode_kitty_image_png(img: &KittyImage) -> Option<(Vec<u8>, u32, u32)> {
+    match img.format {
+        KittyImageFormat::Png => {
+            let (w, h) = if img.pixel_width > 0 && img.pixel_height > 0 {
+                (img.pixel_width as u32, img.pixel_height as u32)
+            } else {
+                let decoded = image::load_from_memory(&img.data).ok()?;
+                (decoded.width(), decoded.height())
+            };
+            Some((img.data.to_vec(), w, h))
+        }
+        KittyImageFormat::Rgba32 => {
+            let w = u32::try_from(img.pixel_width).ok()?;
+            let h = u32::try_from(img.pixel_height).ok()?;
+            if w == 0 || h == 0 || img.data.len() < (w as usize) * (h as usize) * 4 {
+                return None;
+            }
+            let buf = image::RgbaImage::from_raw(
+                w,
+                h,
+                img.data[..(w as usize) * (h as usize) * 4].to_vec(),
+            )?;
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(buf)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .ok()?;
+            Some((out.into_inner(), w, h))
+        }
+        KittyImageFormat::Rgb24 => {
+            let w = u32::try_from(img.pixel_width).ok()?;
+            let h = u32::try_from(img.pixel_height).ok()?;
+            if w == 0 || h == 0 || img.data.len() < (w as usize) * (h as usize) * 3 {
+                return None;
+            }
+            let buf = image::RgbImage::from_raw(
+                w,
+                h,
+                img.data[..(w as usize) * (h as usize) * 3].to_vec(),
+            )?;
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(buf)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .ok()?;
+            Some((out.into_inner(), w, h))
+        }
+    }
+}
+
 /// Decode a [`KittyImage`] (`Png`, `Rgba32`, or `Rgb24`) into a BGRA8 GPUI [`RenderImage`].
 fn decode_kitty_image(img: &KittyImage) -> Option<CachedKittyImage> {
     let rgba: image::RgbaImage = match img.format {
@@ -972,6 +1146,7 @@ pub struct TermSnapshot {
 
 /// A selection region in viewport coordinates. Rows are `i32` because the
 /// selection may start above or end below the visible area when scrolled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TermSelection {
     pub start_row: i32,
     pub start_col: usize,

@@ -65,8 +65,20 @@ impl Render for Editor {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(Self::on_terminal_aux_mouse_down),
+            )
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(Self::on_terminal_aux_mouse_up),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(Self::on_terminal_aux_mouse_up),
+            )
             // `on_mouse_up` only fires when the release lands inside the editor's
             // hitbox (gpui gates it on `hitbox.is_hovered`). A drag that ends
             // past the text edge, over the mode line/another pane, or outside the
@@ -75,6 +87,14 @@ impl Render for Editor {
             // catches exactly those releases (macOS keeps delivering the up to
             // the capturing window even outside its bounds).
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(Self::on_terminal_aux_mouse_up),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(Self::on_terminal_aux_mouse_up),
+            )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             // Open files dragged onto the window from the OS. gpui turns an
             // external file drop into an `ExternalPaths` drag, so a plain

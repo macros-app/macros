@@ -13,7 +13,7 @@ All five Macros buffer kinds synchronize live:
 | --- | --- |
 | **Text** | Operational-transformed byte edits, local tree-sitter highlighting, diagnostics, remote peer cursors, selective per-client undo |
 | **Special** (`*magit*`, `*org*`, `*dired*`, `*Help*`) | Rendered text, overlays, faces, icons, gutter dots, inline images (via `/v1/blobs/{sha256}`), remote domain key actions, non-hijacking remote prompts, Magit-style transient popups, and remote Helm pickers |
-| **Terminal** | Throttled cell/run snapshots and dirty-row deltas (`TermOutput`), raw binary keystroke forwarding, host-side Mode 2004 bracketed paste (`TermPaste`), drag-and-drop file upload staging (`POST /v1/uploads`), configurable resize policy |
+| **Terminal** | Throttled cell/run snapshots and dirty-row deltas (`TermOutput`) with client-side ANSI theming, cursor shapes, Kitty Graphics images (via `/v1/blobs/{sha256}`), DECCKM + Kitty Keyboard mode sync, mouse & focus reporting, per-client scrollback & `Cmd+F` search, selection/copy, OSC 52 clipboard forwarding, OSC 7 CWD & OSC 133 prompt navigation, Cmd+Click remote links, Mode 2004 bracketed paste (`TermPaste`), drag-and-drop / clipboard-image uploads (`POST /v1/uploads`), and on-demand remote terminal spawning (`SpawnTerminal`) |
 | **Grid** (`.csv`, `.xlsx`) | Viewport cell windows, live host-side formula recalculation (`=SUM(...)`, etc.), formatting, sorting, sheet mutations |
 | **Hex** | Byte-level edits (`Overwrite`, `Insert`, `Delete`) and ranged binary pagination via `/v1/buffers/{id}/bytes` |
 
@@ -32,6 +32,7 @@ Open the interactive Magit-style dashboard with **`M-x multiplexer`**:
 - **`a`** — Attach or pair to a remote host (accepts `https://...` with optional bearer token, or `macros+pair://...`)
 - **`RET`** — On a connected host, browse its remote buffers; on a saved host, reconnect
 - **`f`** — Toggle **Remote-Focused Mode** for the host on the current line (or any connected host)
+- **`T`** — Spawn a new remote terminal on the connected host on the current line (or run `M-x multiplexer-term` / `M-x term` in Remote-Focused Mode)
 - **`d` / `D`** — Disconnect from / forget the remote host on the current line
 - **`A`** — Cycle access policy (`owner-only`, `tailnet-allowlist`, `token`)
 - **`L`** — Edit the Tailnet allowlist CSV (`alice@example.com,bob@example.com:ro`)

@@ -441,6 +441,19 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         (alias: String, path: String) => EditorCommand::MultiplexerOpenRemoteFile { alias, path }
     );
 
+    // (multiplexer-spawn-terminal alias directory): ask remote host `alias` to spawn
+    // a new terminal buffer (empty alias targets the focused/active remote host;
+    // empty directory uses the host/terminal cwd) and switch to it once advertised.
+    register_cmd!(
+        reg,
+        queue,
+        "multiplexer-spawn-terminal",
+        (alias: String, directory: String) => EditorCommand::MultiplexerSpawnTerminal {
+            alias,
+            directory,
+        }
+    );
+
     // (multiplexer-open-remote-buffer alias remote-name): open or switch to remote buffer
     // `alias:remote-name` on connected host `alias`.
     register_cmd!(

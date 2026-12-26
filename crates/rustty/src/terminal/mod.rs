@@ -294,9 +294,16 @@ impl Terminal {
     }
 
     pub(crate) fn build_live_snapshot(&self) -> TerminalSnapshot {
+        self.snapshot_at_offset(self.display_offset())
+    }
+
+    /// Produces an immutable [`TerminalSnapshot`] at an arbitrary scrollback
+    /// `display_offset` (0 = live bottom) without mutating this terminal's own
+    /// scroll position. Used by multiplexer hosts to serve per-client scrollback.
+    pub fn snapshot_at_offset(&self, display_offset: usize) -> TerminalSnapshot {
         let scr = self.active_screen();
-        let off = self.display_offset();
         let sb_len = scr.scrollback.len();
+        let off = display_offset.min(sb_len);
         let lines = if off == 0 {
             scr.lines.clone()
         } else {

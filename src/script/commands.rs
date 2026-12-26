@@ -1336,6 +1336,12 @@ pub enum EditorCommand {
         alias: String,
         path: String,
     },
+    /// Spawn a new terminal buffer on a connected remote host (`ClientMsg::SpawnTerminal`)
+    /// and switch to it once advertised.
+    MultiplexerSpawnTerminal {
+        alias: String,
+        directory: String,
+    },
     /// Enter or exit remote-focused mode (`""` exits back to hybrid mode).
     MultiplexerFocusHost(String),
     /// Reply to a remote Special-buffer prompt (`PromptRequest`).
@@ -1363,6 +1369,7 @@ impl EditorCommand {
                 | KillBufferNamed(_)
                 | MultiplexerOpenRemoteBuffer { .. }
                 | MultiplexerOpenRemoteFile { .. }
+                | MultiplexerSpawnTerminal { .. }
                 | NextBuffer
                 | PreviousBuffer
                 | SelectWindow(_)

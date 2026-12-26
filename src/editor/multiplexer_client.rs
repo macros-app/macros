@@ -28,7 +28,11 @@ use crate::multiplexer::ot::{transform_batch, transform_pos};
 use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, CursorState, DecorationState, ErrorCode, GridAppliedDelta,
     GridMeta, GridMutation, GridViewportData, HexMutation, PromptKind, RemotePeerCursor, ServerMsg,
-    SessionInfo, SpecialInput, ViewportHint, WireGridCell, WireTermSnapshot,
+    SessionInfo, SpecialInput, ViewportHint, WireGridCell, WireTermImagePlacement,
+    WireTermPromptMark, WireTermRow, WireTermSnapshot,
+};
+use crate::multiplexer::term_wire::{
+    rustty_mouse_to_wire, term_target_from_wire_link, u8_to_cursor_shape,
 };
 use crate::multiplexer::{
     BufferId, BufferKind, MAX_UPLOAD_BYTES, multiplexer_cache_dir, multiplexer_state_dir,
@@ -93,29 +97,243 @@ pub(crate) struct RemoteTerminalState {
     pub title: String,
     pub exited: bool,
     pub last_sent_size: Option<(u16, u16)>,
+    /// Per-client scrollback offset (0 = live bottom; >0 = lines above bottom).
+    pub display_offset: usize,
+    /// Cached viewport rows fetched via `ClientMsg::TermScroll` when scrolled up.
+    pub scrolled_lines: Option<Vec<WireTermRow>>,
+    /// Cached OSC 133 prompt marks for the scrolled viewport.
+    pub scrolled_prompt_marks: Vec<(usize, WireTermPromptMark)>,
+    /// Active mouse text selection inside the visible remote viewport.
+    pub selection: Option<crate::terminal::TermSelection>,
+    /// Selection drag anchor `(row, col, side)` for mouse drag-selection.
+    pub selection_anchor: Option<(usize, usize, crate::terminal::Side)>,
+}
+
+fn dim_rgb_u32(hex: u32) -> u32 {
+    let r = (((hex >> 16) & 0xff) * 2 / 3) & 0xff;
+    let g = (((hex >> 8) & 0xff) * 2 / 3) & 0xff;
+    let b = ((hex & 0xff) * 2 / 3) & 0xff;
+    (r << 16) | (g << 8) | b
 }
 
 impl RemoteTerminalState {
-    /// Convert the cached wire terminal grid into a GPUI-renderable [`crate::terminal::TermSnapshot`].
+    pub(crate) fn new(
+        term_id: u64,
+        buffer_name: String,
+        host_alias: String,
+        remote_buf_id: BufferId,
+        snapshot: WireTermSnapshot,
+    ) -> Self {
+        let title = snapshot.title.clone();
+        let exited = snapshot.exited;
+        Self {
+            term_id,
+            buffer_name,
+            host_alias,
+            remote_buf_id,
+            snapshot,
+            title,
+            exited,
+            last_sent_size: None,
+            display_offset: 0,
+            scrolled_lines: None,
+            scrolled_prompt_marks: Vec::new(),
+            selection: None,
+            selection_anchor: None,
+        }
+    }
+
+    pub(crate) fn active_lines(&self) -> &[WireTermRow] {
+        if self.display_offset > 0
+            && let Some(lines) = self.scrolled_lines.as_deref()
+        {
+            return lines;
+        }
+        &self.snapshot.lines
+    }
+
+    pub(crate) fn active_prompt_marks(&self) -> &[(usize, WireTermPromptMark)] {
+        if self.display_offset > 0 && self.scrolled_lines.is_some() {
+            return &self.scrolled_prompt_marks;
+        }
+        &self.snapshot.prompt_marks
+    }
+
+    pub(crate) fn selection_start(&mut self, row: usize, col: usize, side: crate::terminal::Side) {
+        self.selection_anchor = Some((row, col, side));
+        self.selection = None;
+    }
+
+    pub(crate) fn selection_update(&mut self, row: usize, col: usize, side: crate::terminal::Side) {
+        let Some((ar, ac, a_side)) = self.selection_anchor else {
+            return;
+        };
+        if ar == row && ac == col && a_side == side {
+            self.selection = None;
+            return;
+        }
+        let cols = (self.snapshot.cols as usize).max(1);
+        let (sr, sc, er, ec) = if (ar, ac) <= (row, col) {
+            let start_c = if a_side == crate::terminal::Side::Right && ac + 1 < cols {
+                ac + 1
+            } else {
+                ac
+            };
+            let end_c = if side == crate::terminal::Side::Left {
+                col.saturating_sub(1)
+            } else {
+                col
+            };
+            (ar, start_c, row, end_c)
+        } else {
+            let start_c = if side == crate::terminal::Side::Right && col + 1 < cols {
+                col + 1
+            } else {
+                col
+            };
+            let end_c = if a_side == crate::terminal::Side::Left {
+                ac.saturating_sub(1)
+            } else {
+                ac
+            };
+            (row, start_c, ar, end_c)
+        };
+        if sr == er && ec < sc {
+            self.selection = None;
+            return;
+        }
+        self.selection = Some(crate::terminal::TermSelection {
+            start_row: sr as i32,
+            start_col: sc,
+            end_row: er as i32,
+            end_col: ec,
+            is_block: false,
+        });
+    }
+
+    pub(crate) fn selection_clear(&mut self) {
+        self.selection = None;
+        self.selection_anchor = None;
+    }
+
+    pub(crate) fn selection_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let rows = (self.snapshot.rows as usize).max(1);
+        let cols = (self.snapshot.cols as usize).max(1);
+        if sel.end_row < 0 || sel.start_row >= rows as i32 {
+            return None;
+        }
+        let first = sel.start_row.max(0) as usize;
+        let last = (sel.end_row as usize).min(rows - 1);
+        let active = self.active_lines();
+        let mut grid: Vec<Vec<char>> = vec![vec![' '; cols]; rows];
+        for row_data in active {
+            if row_data.row >= rows {
+                continue;
+            }
+            let mut c = 0usize;
+            for run in &row_data.runs {
+                for ch in run.text.chars() {
+                    let w = ch.width().unwrap_or(1).max(1);
+                    if c < cols {
+                        grid[row_data.row][c] = ch;
+                    }
+                    c += w;
+                }
+            }
+        }
+        let mut out_lines = Vec::new();
+        for (r, row_chars) in grid.iter().enumerate().take(last + 1).skip(first) {
+            let c0 = if sel.start_row == r as i32 {
+                sel.start_col.min(cols)
+            } else {
+                0
+            };
+            let c1 = if sel.end_row == r as i32 {
+                (sel.end_col + 1).min(cols)
+            } else {
+                cols
+            };
+            if c0 >= c1 {
+                out_lines.push(String::new());
+            } else {
+                let s: String = row_chars[c0..c1].iter().collect();
+                out_lines.push(s.trim_end_matches(' ').to_string());
+            }
+        }
+        let text = out_lines.join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Convert the cached wire terminal grid into a GPUI-renderable [`crate::terminal::TermSnapshot`],
+    /// resolving ANSI 0..=15 palette indices against the client's local theme.
     pub(crate) fn to_term_snapshot(
         &self,
         default_fg: u32,
         default_bg: u32,
+        ansi: &[u32; 16],
+        bold_is_bright: bool,
+        image_cache: &HashMap<PathBuf, CachedImage>,
     ) -> crate::terminal::TermSnapshot {
+        let rows = (self.snapshot.rows as usize).max(1);
+        let cols = (self.snapshot.cols as usize).max(1);
         let mut cells = Vec::new();
-        for row in &self.snapshot.lines {
+        for row in self.active_lines() {
             let row_idx = row.row;
+            if row_idx >= rows {
+                continue;
+            }
             let mut col = 0usize;
             for run in &row.runs {
-                let fg = run.fg.unwrap_or(default_fg);
-                let bg = run.bg.filter(|&c| c != default_bg);
                 let bold = (run.flags & 1) != 0;
                 let italic = (run.flags & 2) != 0;
-                let underline = (run.flags & 4) != 0;
+                let legacy_underline = (run.flags & 4) != 0;
+                let dim = (run.flags & 8) != 0;
+                let inverse = (run.flags & 16) != 0;
+                let strikethrough = (run.flags & 32) != 0;
+
+                let mut fg = if let Some(idx) = run.fg_ansi {
+                    let eff = if bold_is_bright && bold && idx < 8 {
+                        (idx + 8) as usize
+                    } else {
+                        (idx as usize).min(15)
+                    };
+                    ansi[eff]
+                } else {
+                    run.fg.unwrap_or(default_fg)
+                };
+                let mut bg_val = if let Some(idx) = run.bg_ansi {
+                    ansi[(idx as usize).min(15)]
+                } else {
+                    run.bg.unwrap_or(default_bg)
+                };
+                let mut has_bg = run.bg_ansi.is_some() || run.bg.is_some();
+                if inverse {
+                    std::mem::swap(&mut fg, &mut bg_val);
+                    has_bg = bg_val != default_bg;
+                }
+                if dim {
+                    fg = dim_rgb_u32(fg);
+                }
+                let bg = has_bg.then_some(bg_val).filter(|&c| c != default_bg);
+                let underline_style = if run.underline_style != 0 {
+                    crate::terminal::TermUnderline::from_u8(run.underline_style)
+                        .unwrap_or(crate::terminal::TermUnderline::Single)
+                } else if legacy_underline {
+                    crate::terminal::TermUnderline::Single
+                } else {
+                    crate::terminal::TermUnderline::None
+                };
+
                 for ch in run.text.chars() {
                     let w = ch.width().unwrap_or(1);
                     let wide = w == 2;
-                    if ch != ' ' || bg.is_some() || underline {
+                    if ch != ' '
+                        || bg.is_some()
+                        || underline_style != crate::terminal::TermUnderline::None
+                        || strikethrough
+                        || run.has_hyperlink
+                    {
                         cells.push(crate::terminal::TermCell {
                             col,
                             row: row_idx,
@@ -124,14 +342,10 @@ impl RemoteTerminalState {
                             bg,
                             bold,
                             italic,
-                            underline_style: if underline {
-                                crate::terminal::TermUnderline::Single
-                            } else {
-                                crate::terminal::TermUnderline::None
-                            },
-                            underline_color: None,
-                            strikethrough: false,
-                            has_hyperlink: false,
+                            underline_style,
+                            underline_color: run.underline_color,
+                            strikethrough,
+                            has_hyperlink: run.has_hyperlink,
                             wide,
                         });
                     }
@@ -139,24 +353,69 @@ impl RemoteTerminalState {
                 }
             }
         }
-        let cursor = self
-            .snapshot
-            .cursor_visible
-            .then_some(crate::terminal::TermCursor {
+
+        let cursor = if self.display_offset == 0 && self.snapshot.cursor_visible {
+            Some(crate::terminal::TermCursor {
                 col: self.snapshot.cursor_col as usize,
                 row: self.snapshot.cursor_row as usize,
-                shape: crate::terminal::TermCursorShape::Block,
-            });
+                shape: u8_to_cursor_shape(self.snapshot.cursor_shape),
+            })
+        } else {
+            None
+        };
+
+        let mut prompt_marks = vec![None; rows];
+        for &(r, mark) in self.active_prompt_marks() {
+            if r < rows {
+                prompt_marks[r] = Some(match mark {
+                    WireTermPromptMark::Prompt => crate::terminal::TermPromptMark::Prompt,
+                    WireTermPromptMark::Success => crate::terminal::TermPromptMark::Success,
+                    WireTermPromptMark::Failure { code } => {
+                        crate::terminal::TermPromptMark::Failure(code)
+                    }
+                });
+            }
+        }
+
+        let mut images = Vec::new();
+        if self.display_offset == 0 && !self.snapshot.images.is_empty() {
+            let blob_dir = multiplexer_cache_dir().join("blobs");
+            for pl in &self.snapshot.images {
+                let sha = pl.sha256.to_ascii_lowercase();
+                let path = blob_dir.join(format!("{sha}.png"));
+                if let Some(cached) = image_cache.get(&path) {
+                    images.push(crate::terminal::TermImagePlacement {
+                        image: cached.data.clone(),
+                        row: pl.row,
+                        col: pl.col,
+                        columns: pl.columns,
+                        rows: pl.rows,
+                        pixel_width: if pl.pixel_width > 0 {
+                            pl.pixel_width
+                        } else {
+                            cached.width
+                        },
+                        pixel_height: if pl.pixel_height > 0 {
+                            pl.pixel_height
+                        } else {
+                            cached.height
+                        },
+                        z_index: pl.z_index,
+                    });
+                }
+            }
+        }
+
         crate::terminal::TermSnapshot {
-            cols: (self.snapshot.cols as usize).max(1),
-            rows: (self.snapshot.rows as usize).max(1),
+            cols,
+            rows,
             cells,
             cursor,
-            selection: None,
-            prompt_marks: Vec::new(),
-            images: Vec::new(),
-            display_offset: 0,
-            scrollback_count: 0,
+            selection: self.selection,
+            prompt_marks,
+            images,
+            display_offset: self.display_offset,
+            scrollback_count: self.snapshot.scrollback_count,
         }
     }
 }
@@ -221,11 +480,28 @@ pub(crate) struct MultiplexerClientManager {
     /// Pending `OpenFile` paths per host so `BufferAdded` automatically opens
     /// and switches to the newly opened remote file buffer.
     pending_open_files: HashMap<String, Vec<String>>,
+    /// Count of requested `SpawnTerminal` calls per host so `BufferAdded`
+    /// automatically opens and focuses the newly spawned remote terminal.
+    pending_spawn_terminals: HashMap<String, usize>,
+    /// Pending `(line, col)` jump targets for remote files opened via Cmd+Click
+    /// in a remote terminal, keyed by `(host_alias, remote_path)`.
+    pending_remote_gotos: HashMap<(String, String), (usize, Option<usize>)>,
     tx: Option<futures::channel::mpsc::UnboundedSender<MultiplexerClientUiEvent>>,
     _drain: Option<Task<()>>,
     next_conn_id: u64,
     next_op_id: u64,
+    next_term_req_id: u64,
     pending_blobs: HashSet<String>,
+    /// `req_id -> local term_id` for in-flight `TermScroll` requests.
+    pending_term_scrolls: HashMap<u64, u64>,
+    /// `req_id -> local term_id` for in-flight `TermSearch` requests.
+    pending_term_searches: HashMap<u64, u64>,
+    /// `req_id -> local term_id` for in-flight `TermPromptNav` requests.
+    pending_term_prompt_navs: HashMap<u64, u64>,
+    /// `req_id -> (local term_id, row, col, open_on_resolve)` for in-flight `TermResolveLink`.
+    pending_term_links: HashMap<u64, (u64, usize, usize, bool)>,
+    /// Last `(term_id, row, col, display_offset)` queried for hover link resolution.
+    pub last_hover_link_query: Option<(u64, usize, usize, usize)>,
     /// `(host_alias, prompt_id)` for an active remote prompt shown locally.
     pub active_remote_prompt: Option<(String, u64)>,
     /// `(host_alias, transient_id, remote_buf_id)` for an active remote transient shown locally.
@@ -236,6 +512,10 @@ impl MultiplexerClientManager {
     fn alloc_conn_id(&mut self) -> u64 {
         self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
         self.next_conn_id
+    }
+    fn alloc_term_req_id(&mut self) -> u64 {
+        self.next_term_req_id = self.next_term_req_id.wrapping_add(1).max(1);
+        self.next_term_req_id
     }
     fn ensure_drain(
         &mut self,
@@ -621,25 +901,19 @@ impl Editor {
             let term_id = REMOTE_TERM_ID_BIT | doc_id;
             self.multiplexer_clients.remote_terminals.insert(
                 term_id,
-                RemoteTerminalState {
+                RemoteTerminalState::new(
                     term_id,
-                    buffer_name: full_name.clone(),
-                    host_alias: alias.to_string(),
-                    remote_buf_id: summary.buf_id,
-                    snapshot: WireTermSnapshot {
+                    full_name.clone(),
+                    alias.to_string(),
+                    summary.buf_id,
+                    WireTermSnapshot {
                         cols: 80,
                         rows: 24,
-                        lines: Vec::new(),
-                        cursor_col: 0,
-                        cursor_row: 0,
                         cursor_visible: true,
                         title: summary.name.clone(),
-                        exited: false,
+                        ..Default::default()
                     },
-                    title: summary.name.clone(),
-                    exited: false,
-                    last_sent_size: None,
-                },
+                ),
             );
         }
 
@@ -797,13 +1071,24 @@ impl Editor {
         false
     }
 
-    /// Forward raw key bytes to a remote terminal (`BIN_TAG_TERM_INPUT`).
-    pub(super) fn multiplexer_client_send_term_input(&self, term_id: u64, bytes: Vec<u8>) -> bool {
-        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+    /// Forward raw key bytes to a remote terminal (`BIN_TAG_TERM_INPUT`),
+    /// clearing any local selection and snapping back from scrollback.
+    pub(super) fn multiplexer_client_send_term_input(
+        &mut self,
+        term_id: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) else {
             return false;
         };
-        if let Some(conn) = self.multiplexer_clients.connections.get(&rt.host_alias) {
-            conn.handle.send_term_input(rt.remote_buf_id, bytes);
+        rt.selection_clear();
+        rt.display_offset = 0;
+        rt.scrolled_lines = None;
+        rt.scrolled_prompt_marks.clear();
+        let host_alias = rt.host_alias.clone();
+        let remote_buf_id = rt.remote_buf_id;
+        if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
+            conn.handle.send_term_input(remote_buf_id, bytes);
             return true;
         }
         false
@@ -813,27 +1098,419 @@ impl Editor {
     /// when the host supports it so the host PTY wraps the text in bracketed
     /// paste markers (Mode 2004) when active, and falling back to raw bytes on
     /// older hosts.
-    pub(super) fn multiplexer_client_send_term_paste(&self, term_id: u64, text: String) -> bool {
-        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+    pub(super) fn multiplexer_client_send_term_paste(
+        &mut self,
+        term_id: u64,
+        text: String,
+    ) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) else {
             return false;
         };
-        if let Some(conn) = self.multiplexer_clients.connections.get(&rt.host_alias) {
+        rt.selection_clear();
+        rt.display_offset = 0;
+        rt.scrolled_lines = None;
+        rt.scrolled_prompt_marks.clear();
+        let host_alias = rt.host_alias.clone();
+        let remote_buf_id = rt.remote_buf_id;
+        if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
             let supports_paste = conn
                 .session
                 .as_ref()
                 .is_some_and(|s| s.capabilities.iter().any(|c| c == "term_paste"));
             if supports_paste {
                 conn.handle.send(ClientMsg::TermPaste {
-                    buf_id: rt.remote_buf_id,
+                    buf_id: remote_buf_id,
                     text,
                 });
             } else {
                 conn.handle
-                    .send_term_input(rt.remote_buf_id, text.into_bytes());
+                    .send_term_input(remote_buf_id, text.into_bytes());
             }
             return true;
         }
         false
+    }
+
+    /// Forward a pointer event into a remote terminal when mouse tracking is active.
+    pub(super) fn multiplexer_client_send_term_mouse(
+        &self,
+        term_id: u64,
+        button: rustty::MouseButton,
+        kind: rustty::MouseEventKind,
+        col: usize,
+        row: usize,
+        modifiers: rustty::KeyModifiers,
+    ) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return false;
+        };
+        if rt.exited || rt.snapshot.modes.mouse_tracking == 0 {
+            return false;
+        }
+        let Some(conn) = self.multiplexer_clients.connections.get(&rt.host_alias) else {
+            return false;
+        };
+        let (btn, ev, mods) = rustty_mouse_to_wire(button, kind, modifiers);
+        conn.handle.send(ClientMsg::TermMouse {
+            buf_id: rt.remote_buf_id,
+            button: btn,
+            kind: ev,
+            col,
+            row,
+            modifiers: mods,
+        });
+        true
+    }
+
+    /// Forward focus in/out (`CSI I` / `CSI O`) to a remote terminal when Mode 1004 is enabled.
+    pub(super) fn multiplexer_client_send_term_focus(&self, term_id: u64, focused: bool) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return false;
+        };
+        if rt.exited || !rt.snapshot.modes.focus_events {
+            return false;
+        }
+        let Some(conn) = self.multiplexer_clients.connections.get(&rt.host_alias) else {
+            return false;
+        };
+        conn.handle.send(ClientMsg::TermFocus {
+            buf_id: rt.remote_buf_id,
+            focused,
+        });
+        true
+    }
+
+    /// Scroll a remote terminal's per-client viewport by `delta` lines (positive = older).
+    pub(super) fn multiplexer_client_scroll_term(
+        &mut self,
+        term_id: u64,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return false;
+        };
+        let max_off = rt.snapshot.scrollback_count;
+        let next =
+            (rt.display_offset as isize + delta as isize).clamp(0, max_off as isize) as usize;
+        self.multiplexer_client_set_term_offset(term_id, next, cx);
+        true
+    }
+
+    /// Set a remote terminal's per-client `display_offset`, requesting rows from the host when > 0.
+    pub(super) fn multiplexer_client_set_term_offset(
+        &mut self,
+        term_id: u64,
+        offset: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) else {
+            return;
+        };
+        let clamped = offset.min(rt.snapshot.scrollback_count);
+        rt.display_offset = clamped;
+        if clamped == 0 {
+            rt.scrolled_lines = None;
+            rt.scrolled_prompt_marks.clear();
+            cx.notify();
+            return;
+        }
+        let host_alias = rt.host_alias.clone();
+        let remote_buf_id = rt.remote_buf_id;
+        let req_id = self.multiplexer_clients.alloc_term_req_id();
+        self.multiplexer_clients
+            .pending_term_scrolls
+            .insert(req_id, term_id);
+        if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
+            conn.handle.send(ClientMsg::TermScroll {
+                buf_id: remote_buf_id,
+                req_id,
+                display_offset: clamped,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Request a full scrollback search on a remote terminal.
+    pub(super) fn multiplexer_client_search_term(
+        &mut self,
+        term_id: u64,
+        query: String,
+        case_sensitive: bool,
+    ) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return false;
+        };
+        let host_alias = rt.host_alias.clone();
+        let remote_buf_id = rt.remote_buf_id;
+        let req_id = self.multiplexer_clients.alloc_term_req_id();
+        self.multiplexer_clients
+            .pending_term_searches
+            .insert(req_id, term_id);
+        if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
+            conn.handle.send(ClientMsg::TermSearch {
+                buf_id: remote_buf_id,
+                req_id,
+                query,
+                case_sensitive,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Request OSC 133 prompt navigation (`-1`=prev, `+1`=next, `0`=copy output) on a remote terminal.
+    pub(super) fn multiplexer_client_prompt_nav_term(
+        &mut self,
+        term_id: u64,
+        direction: i8,
+    ) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return false;
+        };
+        let host_alias = rt.host_alias.clone();
+        let remote_buf_id = rt.remote_buf_id;
+        let current_display_offset = rt.display_offset;
+        let req_id = self.multiplexer_clients.alloc_term_req_id();
+        self.multiplexer_clients
+            .pending_term_prompt_navs
+            .insert(req_id, term_id);
+        if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
+            conn.handle.send(ClientMsg::TermPromptNav {
+                buf_id: remote_buf_id,
+                req_id,
+                direction,
+                current_display_offset,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Resolve a link at `(row, col)` on a remote terminal (for hover underline or Cmd+Click).
+    pub(super) fn multiplexer_client_resolve_term_link(
+        &mut self,
+        term_id: u64,
+        row: usize,
+        col: usize,
+        open_on_resolve: bool,
+    ) -> bool {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return false;
+        };
+        let host_alias = rt.host_alias.clone();
+        let remote_buf_id = rt.remote_buf_id;
+        let display_offset = rt.display_offset;
+        if !open_on_resolve
+            && self.multiplexer_clients.last_hover_link_query
+                == Some((term_id, row, col, display_offset))
+        {
+            return true;
+        }
+        self.multiplexer_clients.last_hover_link_query = Some((term_id, row, col, display_offset));
+        let req_id = self.multiplexer_clients.alloc_term_req_id();
+        self.multiplexer_clients
+            .pending_term_links
+            .insert(req_id, (term_id, row, col, open_on_resolve));
+        if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
+            conn.handle.send(ClientMsg::TermResolveLink {
+                buf_id: remote_buf_id,
+                req_id,
+                row,
+                col,
+                display_offset,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Open a resolved `TermLinkTarget` from a remote terminal (URLs open locally;
+    /// `file:line:col` paths open on the remote host via `OpenFile` and jump to line/col).
+    pub(super) fn open_remote_term_link_target(
+        &mut self,
+        host_alias: &str,
+        target: crate::terminal::TermLinkTarget,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            crate::terminal::TermLinkTarget::Url(url) => {
+                if let Err(e) = crate::update::open_url(&url) {
+                    self.echo(format!("Failed to open URL: {e}"), cx);
+                } else {
+                    self.echo(format!("Opened {url}"), cx);
+                }
+            }
+            crate::terminal::TermLinkTarget::File { path, line, col } => {
+                let path_str = path.to_string_lossy().into_owned();
+                if let Some(l) = line {
+                    self.multiplexer_clients
+                        .pending_remote_gotos
+                        .insert((host_alias.to_string(), path_str.clone()), (l, col));
+                }
+                self.multiplexer_open_remote_file(host_alias, &path_str, cx);
+                // If already open locally, jump immediately.
+                if let Some(l) = line
+                    && let Some(r) = self.active.remote.as_deref()
+                    && r.host_alias == host_alias
+                    && self.active.buffer.len() > 0
+                {
+                    let matches_open = self
+                        .multiplexer_clients
+                        .connections
+                        .get(host_alias)
+                        .and_then(|c| {
+                            c.remote_buffers
+                                .iter()
+                                .find(|b| b.buf_id == r.remote_buf_id)
+                        })
+                        .is_some_and(|b| b.path.as_deref() == Some(path_str.as_str()));
+                    if matches_open {
+                        self.multiplexer_clients
+                            .pending_remote_gotos
+                            .remove(&(host_alias.to_string(), path_str));
+                        self.goto_line_column((l, col), cx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ask connected remote host `alias` to spawn a new terminal buffer and
+    /// automatically switch to it once `BufferAdded` arrives.
+    pub(crate) fn multiplexer_spawn_remote_terminal(
+        &mut self,
+        alias: &str,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_alias = if alias.trim().is_empty() {
+            if let Some(f) = self.multiplexer_clients.focused_host.clone() {
+                f
+            } else if let Some(r) = self.active.remote.as_deref() {
+                r.host_alias.clone()
+            } else if let Some(first) = self
+                .multiplexer_clients
+                .connections
+                .values()
+                .find(|c| c.connected)
+            {
+                first.alias.clone()
+            } else {
+                self.echo("multiplexer: no connected remote host", cx);
+                return;
+            }
+        } else {
+            alias.trim().to_string()
+        };
+        let Some(conn) = self.multiplexer_clients.connections.get(&target_alias) else {
+            self.echo(
+                format!("multiplexer: host '{target_alias}' is not connected"),
+                cx,
+            );
+            return;
+        };
+        if !conn.connected {
+            self.echo(
+                format!("multiplexer: host '{target_alias}' is not connected"),
+                cx,
+            );
+            return;
+        }
+        if let Some(s) = conn.session.as_ref()
+            && !s.permissions.can_edit
+        {
+            self.echo(format!("multiplexer: '{target_alias}' is read-only"), cx);
+            return;
+        }
+        let dir = directory.filter(|d| !d.trim().is_empty()).or_else(|| {
+            self.multiplexer_clients
+                .remote_term_for_buffer(&self.active.name)
+                .filter(|rt| rt.host_alias == target_alias)
+                .and_then(|rt| rt.snapshot.cwd.clone())
+        });
+        *self
+            .multiplexer_clients
+            .pending_spawn_terminals
+            .entry(target_alias.clone())
+            .or_insert(0) += 1;
+        conn.handle.send(ClientMsg::SpawnTerminal {
+            name: None,
+            directory: dir,
+        });
+        self.echo(
+            format!("multiplexer: opening terminal on {target_alias}…"),
+            cx,
+        );
+    }
+
+    /// Upload in-memory bytes (such as a pasted clipboard image) to a remote
+    /// multiplexer host on a background thread and paste the staged host path
+    /// into remote terminal `term_id`.
+    pub(super) fn multiplexer_client_upload_bytes_and_paste(
+        &mut self,
+        term_id: u64,
+        filename: String,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
+            return;
+        };
+        if rt.exited {
+            self.echo("multiplexer: remote terminal has exited", cx);
+            return;
+        }
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            self.echo(
+                format!(
+                    "multiplexer: clipboard image exceeds {} MiB upload limit",
+                    MAX_UPLOAD_BYTES >> 20
+                ),
+                cx,
+            );
+            return;
+        }
+        let host_alias = rt.host_alias.clone();
+        let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) else {
+            self.echo(format!("multiplexer: not connected to '{host_alias}'"), cx);
+            return;
+        };
+        if !conn.connected {
+            self.echo(format!("multiplexer: not connected to '{host_alias}'"), cx);
+            return;
+        }
+        if let Some(session) = conn.session.as_ref() {
+            if !session.permissions.can_edit {
+                self.echo(format!("multiplexer: '{host_alias}' is read-only"), cx);
+                return;
+            }
+            if !session.capabilities.is_empty()
+                && !session.capabilities.iter().any(|c| c == "uploads")
+            {
+                self.echo(
+                    format!("multiplexer: host '{host_alias}' does not support file uploads"),
+                    cx,
+                );
+                return;
+            }
+        }
+        let handle = conn.handle.clone();
+        let tx = self.multiplexer_clients.ensure_drain(cx);
+        self.echo(format!("Uploading {filename} to {host_alias}..."), cx);
+        std::thread::spawn(move || {
+            let (remote_paths, errors) = match handle.upload_file(&filename, &bytes) {
+                Ok(resp) => (vec![resp.path], Vec::new()),
+                Err(e) => (Vec::new(), vec![format!("'{filename}': {e}")]),
+            };
+            let _ = tx.unbounded_send(MultiplexerClientUiEvent::TermUploadComplete {
+                term_id,
+                host_alias,
+                remote_paths,
+                errors,
+                skipped_dirs: 0,
+            });
+        });
     }
 
     /// Upload locally dropped files to the remote multiplexer host on a
@@ -1274,7 +1951,7 @@ impl Editor {
                 }
             }
             ServerMsg::BufferAdded { summary } => {
-                let open_name = {
+                let mut open_name = {
                     let pending = self.multiplexer_clients.pending_open_files.get_mut(alias);
                     if let Some(list) = pending {
                         let matched_idx = list.iter().position(|want| {
@@ -1295,6 +1972,17 @@ impl Editor {
                         None
                     }
                 };
+                if open_name.is_none()
+                    && summary.kind == BufferKind::Terminal
+                    && let Some(cnt) = self
+                        .multiplexer_clients
+                        .pending_spawn_terminals
+                        .get_mut(alias)
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                    open_name = Some(summary.name.clone());
+                }
                 if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.remote_buffers.retain(|b| b.buf_id != summary.buf_id);
                     conn.remote_buffers.push(summary);
@@ -1394,6 +2082,14 @@ impl Editor {
                 self.apply_remote_decorations(alias, buf_id, *decorations, cx);
                 if is_active {
                     self.lines.clear();
+                    if let Some(path) = meta.path.as_deref()
+                        && let Some(goto) = self
+                            .multiplexer_clients
+                            .pending_remote_gotos
+                            .remove(&(alias.to_string(), path.to_string()))
+                    {
+                        self.goto_line_column(goto, cx);
+                    }
                 }
                 cx.notify();
             }
@@ -1555,6 +2251,7 @@ impl Editor {
                 rev,
                 snapshot,
             } => {
+                let images_to_fetch = snapshot.images.clone();
                 if let Some(doc) = self.remote_doc_mut(alias, buf_id) {
                     let doc_id = doc.id;
                     let name = doc.name.clone();
@@ -1563,22 +2260,19 @@ impl Editor {
                         r.disconnected = false;
                     }
                     let term_id = REMOTE_TERM_ID_BIT | doc_id;
-                    let title = snapshot.title.clone();
-                    let exited = snapshot.exited;
                     self.multiplexer_clients.remote_terminals.insert(
                         term_id,
-                        RemoteTerminalState {
+                        RemoteTerminalState::new(
                             term_id,
-                            buffer_name: name,
-                            host_alias: alias.to_string(),
-                            remote_buf_id: buf_id,
+                            name,
+                            alias.to_string(),
+                            buf_id,
                             snapshot,
-                            title,
-                            exited,
-                            last_sent_size: None,
-                        },
+                        ),
                     );
                 }
+                self.fetch_remote_term_images(alias, &images_to_fetch, cx);
+                self.publish_multiplexer_ui_snapshot();
                 cx.notify();
             }
             ServerMsg::TermOutput {
@@ -1594,6 +2288,8 @@ impl Editor {
                     }
                     doc.id
                 });
+                let mut images_to_fetch = Vec::new();
+                let mut cwd_changed = false;
                 if let Some(doc_id) = doc_id {
                     let term_id = REMOTE_TERM_ID_BIT | doc_id;
                     if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) {
@@ -1616,6 +2312,20 @@ impl Editor {
                         rt.snapshot.cursor_col = delta.cursor_col;
                         rt.snapshot.cursor_row = delta.cursor_row;
                         rt.snapshot.cursor_visible = delta.cursor_visible;
+                        rt.snapshot.cursor_shape = delta.cursor_shape;
+                        rt.snapshot.modes = delta.modes;
+                        rt.snapshot.scrollback_count = delta.scrollback_count;
+                        if delta.cwd.is_some() && delta.cwd != rt.snapshot.cwd {
+                            rt.snapshot.cwd = delta.cwd;
+                            cwd_changed = true;
+                        }
+                        if let Some(marks) = delta.prompt_marks {
+                            rt.snapshot.prompt_marks = marks;
+                        }
+                        if let Some(imgs) = delta.images {
+                            images_to_fetch = imgs.clone();
+                            rt.snapshot.images = imgs;
+                        }
                         if let Some(t) = title {
                             rt.title = t;
                         }
@@ -1624,7 +2334,181 @@ impl Editor {
                         }
                     }
                 }
+                if !images_to_fetch.is_empty() {
+                    self.fetch_remote_term_images(alias, &images_to_fetch, cx);
+                }
+                if cwd_changed {
+                    self.publish_multiplexer_ui_snapshot();
+                }
                 cx.notify();
+            }
+            ServerMsg::TermClipboard {
+                buf_id: _,
+                selection,
+                text,
+            } => {
+                let policy = crate::terminal::parse_clipboard_policy(
+                    cx.global::<crate::settings::Settings>()
+                        .terminal_clipboard_policy(),
+                );
+                if policy != rustty::ClipboardPolicy::Deny
+                    && (selection.is_empty() || selection.contains('c'))
+                    && text.len() <= 4 * 1024 * 1024
+                {
+                    self.set_clipboard(&text, cx);
+                }
+            }
+            ServerMsg::TermScrollbackPage {
+                buf_id: _,
+                req_id,
+                display_offset,
+                scrollback_count,
+                lines,
+                prompt_marks,
+            } => {
+                if let Some(term_id) = self
+                    .multiplexer_clients
+                    .pending_term_scrolls
+                    .remove(&req_id)
+                    && let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id)
+                {
+                    rt.snapshot.scrollback_count = scrollback_count;
+                    if rt.display_offset == display_offset {
+                        if display_offset == 0 {
+                            rt.scrolled_lines = None;
+                            rt.scrolled_prompt_marks.clear();
+                        } else {
+                            rt.scrolled_lines = Some(lines);
+                            rt.scrolled_prompt_marks = prompt_marks;
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            ServerMsg::TermSearchResults {
+                buf_id: _,
+                req_id,
+                scrollback_count,
+                matches,
+            } => {
+                if let Some(term_id) = self
+                    .multiplexer_clients
+                    .pending_term_searches
+                    .remove(&req_id)
+                {
+                    if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) {
+                        rt.snapshot.scrollback_count = scrollback_count;
+                    }
+                    if let Some(st) = self.terminal_search.as_mut()
+                        && st.term_id == term_id
+                    {
+                        st.matches = matches
+                            .into_iter()
+                            .map(|m| rustty::SearchMatch {
+                                line: m.line,
+                                start_col: m.start_col,
+                                length: m.length,
+                            })
+                            .collect();
+                        if st.matches.is_empty() {
+                            st.current = None;
+                            if let Some(mb) = self.minibuffer.as_mut() {
+                                mb.message = "[No matches]".into();
+                            }
+                        } else {
+                            let idx = st.matches.len() - 1;
+                            st.current = Some(idx);
+                            let target_line = st.matches[idx].line;
+                            let target_off = scrollback_count.saturating_sub(target_line);
+                            if let Some(mb) = self.minibuffer.as_mut() {
+                                mb.message = format!("[{}/{}]", idx + 1, st.matches.len());
+                            }
+                            self.multiplexer_client_set_term_offset(term_id, target_off, cx);
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            ServerMsg::TermPromptNavResult {
+                buf_id: _,
+                req_id,
+                display_offset,
+                output,
+                message,
+            } => {
+                if let Some(term_id) = self
+                    .multiplexer_clients
+                    .pending_term_prompt_navs
+                    .remove(&req_id)
+                {
+                    if let Some(off) = display_offset {
+                        self.multiplexer_client_set_term_offset(term_id, off, cx);
+                    } else if let Some(text) = output {
+                        let lines = text.lines().count();
+                        self.set_clipboard(&text, cx);
+                        self.echo(format!("Copied last command output ({lines} lines)"), cx);
+                    } else if let Some(msg) = message {
+                        self.echo(msg, cx);
+                    }
+                }
+            }
+            ServerMsg::TermLinkResolved {
+                buf_id: _,
+                req_id,
+                row,
+                start_col,
+                end_col,
+                target,
+            } => {
+                if let Some((term_id, _qrow, _qcol, open_on_resolve)) =
+                    self.multiplexer_clients.pending_term_links.remove(&req_id)
+                {
+                    match target {
+                        Some(wire_target) => {
+                            let term_target = term_target_from_wire_link(wire_target);
+                            if open_on_resolve {
+                                self.open_remote_term_link_target(alias, term_target, cx);
+                            } else {
+                                let label = match &term_target {
+                                    crate::terminal::TermLinkTarget::Url(u) => {
+                                        format!("Open URL: {u}")
+                                    }
+                                    crate::terminal::TermLinkTarget::File { path, line, col } => {
+                                        match (line, col) {
+                                            (Some(l), Some(c)) => {
+                                                format!("Open {alias}:{}:{l}:{c}", path.display())
+                                            }
+                                            (Some(l), None) => {
+                                                format!("Open {alias}:{}:{l}", path.display())
+                                            }
+                                            _ => format!("Open {alias}:{}", path.display()),
+                                        }
+                                    }
+                                };
+                                self.terminal_hover = Some(terminal::TerminalHoverLink {
+                                    term_id,
+                                    row,
+                                    start_col,
+                                    end_col,
+                                    target: term_target,
+                                });
+                                self.echo(label, cx);
+                                cx.notify();
+                            }
+                        }
+                        None => {
+                            if !open_on_resolve
+                                && self
+                                    .terminal_hover
+                                    .as_ref()
+                                    .is_some_and(|h| h.term_id == term_id)
+                            {
+                                self.terminal_hover = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
             }
             ServerMsg::GridSnapshot {
                 buf_id,
@@ -2026,6 +2910,69 @@ impl Editor {
             .ok();
         })
         .detach();
+    }
+
+    /// Fetch and decode any Kitty Graphics images referenced by a remote
+    /// terminal snapshot via `GET /v1/blobs/{sha256}`.
+    fn fetch_remote_term_images(
+        &mut self,
+        alias: &str,
+        images: &[WireTermImagePlacement],
+        cx: &mut Context<Self>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
+        let blob_dir = multiplexer_cache_dir().join("blobs");
+        let mut to_fetch = Vec::new();
+        let mut to_decode = Vec::new();
+        for img in images {
+            if img.sha256.len() != 64 || !img.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let sha = img.sha256.to_ascii_lowercase();
+            let cached = blob_dir.join(format!("{sha}.png"));
+            if cached.exists() {
+                to_decode.push(cached);
+            } else {
+                to_fetch.push(sha);
+            }
+        }
+        for path in to_decode {
+            self.ensure_remote_image_decoded(path, cx);
+        }
+        if !to_fetch.is_empty()
+            && let Some(conn) = self.multiplexer_clients.connections.get(alias)
+        {
+            let handle = conn.handle.clone();
+            let tx = self.multiplexer_clients.ensure_drain(cx);
+            for sha in to_fetch {
+                if !self.multiplexer_clients.pending_blobs.insert(sha.clone()) {
+                    continue;
+                }
+                let h = handle.clone();
+                let tx_c = tx.clone();
+                let target = blob_dir.join(format!("{sha}.png"));
+                std::thread::spawn(move || {
+                    match h
+                        .fetch_blob(&sha)
+                        .and_then(|bytes| write_bytes_atomic_private(&target, &bytes))
+                    {
+                        Ok(()) => {
+                            let _ = tx_c.unbounded_send(MultiplexerClientUiEvent::BlobReady {
+                                sha256: sha,
+                                path: target,
+                            });
+                        }
+                        Err(_) => {
+                            let _ = tx_c.unbounded_send(MultiplexerClientUiEvent::BlobFailed {
+                                sha256: sha,
+                            });
+                        }
+                    }
+                });
+            }
+        }
     }
 
     fn apply_remote_grid_snapshot(
@@ -2529,10 +3476,12 @@ impl Editor {
                         .as_ref()
                         .map(|s| s.host.clone())
                         .unwrap_or_else(|| conn.alias.clone()),
-                    cwd: conn
-                        .session
-                        .as_ref()
-                        .map(|s| s.cwd.clone())
+                    cwd: self
+                        .multiplexer_clients
+                        .remote_term_for_buffer(&self.active.name)
+                        .filter(|rt| rt.host_alias == conn.alias)
+                        .and_then(|rt| rt.snapshot.cwd.clone())
+                        .or_else(|| conn.session.as_ref().map(|s| s.cwd.clone()))
                         .unwrap_or_default(),
                     buffer_count: conn.remote_buffers.len(),
                     last_error: conn.last_error.clone().unwrap_or_default(),

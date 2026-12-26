@@ -169,6 +169,9 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "special".into(),
             "terminal".into(),
             "term_paste".into(),
+            "term_rich".into(),
+            "term_scrollback".into(),
+            "spawn_terminal".into(),
             "uploads".into(),
             "grid".into(),
             "hex".into(),
@@ -247,6 +250,18 @@ fn merge_term_deltas(older: &mut WireTermDelta, newer: WireTermDelta) {
     older.cursor_col = newer.cursor_col;
     older.cursor_row = newer.cursor_row;
     older.cursor_visible = newer.cursor_visible;
+    older.cursor_shape = newer.cursor_shape;
+    older.modes = newer.modes;
+    if newer.cwd.is_some() {
+        older.cwd = newer.cwd;
+    }
+    older.scrollback_count = newer.scrollback_count;
+    if newer.prompt_marks.is_some() {
+        older.prompt_marks = newer.prompt_marks;
+    }
+    if newer.images.is_some() {
+        older.images = newer.images;
+    }
 }
 
 /// Bounded per-client outbound queue with coalescing for transient frames.
@@ -1872,6 +1887,9 @@ fn dispatch_client_msg(
                 | ClientMsg::HexEdit { .. }
                 | ClientMsg::TermResize { .. }
                 | ClientMsg::TermPaste { .. }
+                | ClientMsg::TermMouse { .. }
+                | ClientMsg::TermFocus { .. }
+                | ClientMsg::SpawnTerminal { .. }
                 | ClientMsg::PromptResponse { .. }
                 | ClientMsg::TransientInvoke { .. }
                 | ClientMsg::TransientDismiss { .. }

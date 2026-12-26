@@ -318,6 +318,21 @@ impl TerminalSession {
         self.inner.with_terminal_locked(|t| t.snapshot(true))
     }
 
+    pub fn snapshot_at_offset(&self, display_offset: usize) -> TerminalSnapshot {
+        self.inner
+            .with_terminal_locked(|t| t.snapshot_at_offset(display_offset))
+    }
+
+    pub fn input_modes(
+        &self,
+    ) -> (
+        crate::modes::TerminalModes,
+        crate::input::KittyKeyboardFlags,
+    ) {
+        self.inner
+            .with_terminal_locked(|t| (t.modes, t.active_kitty_keyboard()))
+    }
+
     /// Runs a read-only closure directly against the locked [`Terminal`] and current selection.
     pub fn with_terminal<R>(
         &self,

@@ -269,6 +269,7 @@ impl Editor {
         self.push_init_minors();
         self.run_mode_hooks_once(cx);
         self.switch_hooks(deliberate);
+        self.sync_terminal_focus();
         cx.notify();
     }
 

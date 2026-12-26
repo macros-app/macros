@@ -31,6 +31,7 @@ pub mod protocol;
 pub mod qr;
 mod qr_encode;
 pub mod server;
+pub mod term_wire;
 pub mod tokens;
 pub mod transport;
 

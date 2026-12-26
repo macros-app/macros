@@ -25,8 +25,14 @@
     (message (string-append "Terminal " name " — keys go to the shell; C-x, M-x, and M-: go to the editor"))))
 
 ;; The login shell ("" = the backend picks $SHELL / the default shell).
-(define (term) (term-open ""))
-(define (ansi-term) (term-open ""))
+;; When Remote-Focused Mode is active for a multiplexer host, spawns a new
+;; terminal on that remote host instead.
+(define (term)
+  (let ((focused (multiplexer-focused-host)))
+    (if (not (equal? focused ""))
+        (multiplexer-spawn-terminal focused "")
+        (term-open ""))))
+(define (ansi-term) (term))
 
 ;; Open a terminal running a specific program (M-x term-run). The input is a
 ;; command line: its first word is the program, the rest its arguments

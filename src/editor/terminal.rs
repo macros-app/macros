@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use gpui::{Context, Pixels, Point, RenderImage};
 
+use crate::multiplexer::term_wire::rustty_modes_from_wire;
 use crate::terminal::{
     Side, TermEvent, TermLinkTarget, Terminal, TerminalLaunchConfig, parse_clipboard_policy,
 };
 use rustty::{
-    ClipboardPolicy, InputEncoder, KeyEvent, KeyModifiers, KittyKeyboardFlags, SearchMatch,
-    TerminalKey, TerminalModes,
+    ClipboardPolicy, InputEncoder, KeyEvent, KeyModifiers, KittyKeyboardFlags,
+    MouseButton as TermMouseButton, MouseEventKind as TermMouseEventKind, MouseTrackingMode,
+    SearchMatch, TerminalKey, TerminalModes,
 };
 
 use super::*;
@@ -299,6 +301,9 @@ impl Editor {
     pub(super) fn terminal_send_key(&mut self, id: u64, event: &KeyEvent, cx: &mut Context<Self>) {
         let bytes = if let Some(t) = self.terminals.get(&id) {
             t.encode_key(event)
+        } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get(&id) {
+            let (modes, kitty) = rustty_modes_from_wire(rt.snapshot.modes);
+            InputEncoder::encode_key(event, &modes, kitty)
         } else {
             InputEncoder::encode_key(event, &TerminalModes::default(), KittyKeyboardFlags::EMPTY)
         };
@@ -329,7 +334,249 @@ impl Editor {
         if let Some(t) = self.terminals.get(&id) {
             t.scroll(delta);
             cx.notify();
+        } else if self.multiplexer_client_scroll_term(id, delta, cx) {
+            cx.notify();
         }
+    }
+
+    /// Active mouse tracking mode for terminal `id` (local or remote).
+    pub(super) fn terminal_mouse_tracking_mode(&self, id: u64) -> MouseTrackingMode {
+        if let Some(t) = self.terminals.get(&id) {
+            if t.exited {
+                return MouseTrackingMode::None;
+            }
+            t.input_modes().0.mouse_tracking
+        } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get(&id) {
+            if rt.exited {
+                return MouseTrackingMode::None;
+            }
+            rustty_modes_from_wire(rt.snapshot.modes).0.mouse_tracking
+        } else {
+            MouseTrackingMode::None
+        }
+    }
+
+    fn gpui_mods_to_term(mods: &gpui::Modifiers) -> KeyModifiers {
+        let mut out = KeyModifiers::EMPTY;
+        if mods.shift {
+            out |= KeyModifiers::SHIFT;
+        }
+        if mods.alt {
+            out |= KeyModifiers::ALT;
+        }
+        if mods.control {
+            out |= KeyModifiers::CONTROL;
+        }
+        if mods.platform {
+            out |= KeyModifiers::SUPER;
+        }
+        out
+    }
+
+    fn gpui_button_to_term(btn: gpui::MouseButton) -> Option<TermMouseButton> {
+        match btn {
+            gpui::MouseButton::Left => Some(TermMouseButton::Left),
+            gpui::MouseButton::Middle => Some(TermMouseButton::Middle),
+            gpui::MouseButton::Right => Some(TermMouseButton::Right),
+            _ => None,
+        }
+    }
+
+    fn terminal_send_mouse_event(
+        &self,
+        id: u64,
+        button: TermMouseButton,
+        kind: TermMouseEventKind,
+        col: usize,
+        row: usize,
+        modifiers: KeyModifiers,
+    ) {
+        if let Some(t) = self.terminals.get(&id) {
+            if !t.exited {
+                t.send_mouse(button, kind, col, row, modifiers);
+            }
+        } else {
+            self.multiplexer_client_send_term_mouse(id, button, kind, col, row, modifiers);
+        }
+    }
+
+    /// Forward a pointer press to a terminal with mouse tracking enabled (unless
+    /// Shift is held to force host text selection). Returns `true` if handled.
+    pub(super) fn terminal_mouse_down(
+        &mut self,
+        pos: Point<Pixels>,
+        button: gpui::MouseButton,
+        mods: &gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if mods.shift {
+            return false;
+        }
+        let Some(pane) = self.pane_at_position(pos) else {
+            return false;
+        };
+        let Some(tid) = self.pane_terminal_id(pane) else {
+            return false;
+        };
+        if self.terminal_mouse_tracking_mode(tid) == MouseTrackingMode::None {
+            return false;
+        }
+        if pane != self.selected_pane {
+            self.select_pane(pane, cx);
+        }
+        let Some(btn) = Self::gpui_button_to_term(button) else {
+            return true;
+        };
+        if let Some((row, col, _)) = self.terminal_cell_at(tid, pos) {
+            self.terminal_send_mouse_event(
+                tid,
+                btn,
+                TermMouseEventKind::Press,
+                col,
+                row,
+                Self::gpui_mods_to_term(mods),
+            );
+            self.terminal_mouse_button = Some((tid, btn));
+        }
+        true
+    }
+
+    /// Forward pointer motion to a terminal with `ButtonEvent` (1002) or
+    /// `AnyEvent` (1003) mouse tracking active. Returns `true` if forwarded.
+    pub(super) fn terminal_mouse_move_tracking(
+        &mut self,
+        pos: Point<Pixels>,
+        mods: &gpui::Modifiers,
+    ) -> bool {
+        if mods.shift {
+            return false;
+        }
+        if let Some((tid, btn)) = self.terminal_mouse_button {
+            let mode = self.terminal_mouse_tracking_mode(tid);
+            if matches!(
+                mode,
+                MouseTrackingMode::ButtonEvent | MouseTrackingMode::AnyEvent
+            ) && let Some((row, col, _)) = self.terminal_cell_at(tid, pos)
+            {
+                self.terminal_send_mouse_event(
+                    tid,
+                    btn,
+                    TermMouseEventKind::Move,
+                    col,
+                    row,
+                    Self::gpui_mods_to_term(mods),
+                );
+            }
+            return true;
+        }
+        let Some(pane) = self.pane_at_position(pos) else {
+            return false;
+        };
+        let Some(tid) = self.pane_terminal_id(pane) else {
+            return false;
+        };
+        if self.terminal_mouse_tracking_mode(tid) == MouseTrackingMode::AnyEvent
+            && let Some((row, col, _)) = self.terminal_cell_at(tid, pos)
+        {
+            self.terminal_send_mouse_event(
+                tid,
+                TermMouseButton::Release,
+                TermMouseEventKind::Move,
+                col,
+                row,
+                Self::gpui_mods_to_term(mods),
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Forward pointer release to a terminal whose mouse press was tracked.
+    pub(super) fn terminal_mouse_up(&mut self, pos: Point<Pixels>, mods: &gpui::Modifiers) -> bool {
+        let Some((tid, btn)) = self.terminal_mouse_button.take() else {
+            return false;
+        };
+        if let Some((row, col, _)) = self.terminal_cell_at(tid, pos) {
+            self.terminal_send_mouse_event(
+                tid,
+                btn,
+                TermMouseEventKind::Release,
+                col,
+                row,
+                Self::gpui_mods_to_term(mods),
+            );
+        }
+        true
+    }
+
+    /// Forward wheel scrolling to a terminal with mouse tracking active (unless
+    /// Shift is held to scroll the local scrollback buffer instead).
+    pub(super) fn terminal_mouse_wheel(
+        &self,
+        tid: u64,
+        pos: Point<Pixels>,
+        lines: i32,
+        mods: &gpui::Modifiers,
+    ) -> bool {
+        if mods.shift || lines == 0 {
+            return false;
+        }
+        if self.terminal_mouse_tracking_mode(tid) == MouseTrackingMode::None {
+            return false;
+        }
+        let Some((row, col, _)) = self.terminal_cell_at(tid, pos) else {
+            return true;
+        };
+        let btn = if lines > 0 {
+            TermMouseButton::WheelUp
+        } else {
+            TermMouseButton::WheelDown
+        };
+        let term_mods = Self::gpui_mods_to_term(mods);
+        let steps = lines.unsigned_abs().clamp(1, 5);
+        for _ in 0..steps {
+            self.terminal_send_mouse_event(
+                tid,
+                btn,
+                TermMouseEventKind::Press,
+                col,
+                row,
+                term_mods,
+            );
+        }
+        true
+    }
+
+    /// Synchronize Mode 1004 focus reporting (`CSI I` / `CSI O`) whenever the
+    /// active buffer, pane, or OS window focus changes.
+    pub(super) fn sync_terminal_focus(&mut self) {
+        let now_focused = if self.blink.window_active {
+            self.active_running_terminal_id()
+        } else {
+            None
+        };
+        if self.last_focused_terminal == now_focused {
+            return;
+        }
+        if let Some(prev) = self.last_focused_terminal {
+            if let Some(t) = self.terminals.get(&prev) {
+                if !t.exited {
+                    t.send_focus(false);
+                }
+            } else {
+                self.multiplexer_client_send_term_focus(prev, false);
+            }
+        }
+        if let Some(next) = now_focused {
+            if let Some(t) = self.terminals.get(&next) {
+                if !t.exited {
+                    t.send_focus(true);
+                }
+            } else {
+                self.multiplexer_client_send_term_focus(next, true);
+            }
+        }
+        self.last_focused_terminal = now_focused;
     }
 
     /// Record a terminal pane's painted geometry (called by its element each
@@ -393,12 +640,16 @@ impl Editor {
         if pane != self.selected_pane {
             self.select_pane(pane, cx);
         }
-        if let Some((row, col, side)) = self.terminal_cell_at(tid, pos)
-            && let Some(t) = self.terminals.get(&tid)
-        {
-            t.selection_start(row, col, side);
-            self.terminal_drag = Some(tid);
-            cx.notify();
+        if let Some((row, col, side)) = self.terminal_cell_at(tid, pos) {
+            if let Some(t) = self.terminals.get(&tid) {
+                t.selection_start(row, col, side);
+                self.terminal_drag = Some(tid);
+                cx.notify();
+            } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&tid) {
+                rt.selection_start(row, col, side);
+                self.terminal_drag = Some(tid);
+                cx.notify();
+            }
         }
         true
     }
@@ -408,11 +659,14 @@ impl Editor {
         let Some(tid) = self.terminal_drag else {
             return;
         };
-        if let Some((row, col, side)) = self.terminal_cell_at(tid, pos)
-            && let Some(t) = self.terminals.get(&tid)
-        {
-            t.selection_update(row, col, side);
-            cx.notify();
+        if let Some((row, col, side)) = self.terminal_cell_at(tid, pos) {
+            if let Some(t) = self.terminals.get(&tid) {
+                t.selection_update(row, col, side);
+                cx.notify();
+            } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&tid) {
+                rt.selection_update(row, col, side);
+                cx.notify();
+            }
         }
     }
 
@@ -422,11 +676,23 @@ impl Editor {
         let Some(tid) = self.active_terminal_id() else {
             return false;
         };
-        match self.terminals.get(&tid).and_then(|t| t.selection_text()) {
+        let selected = self
+            .terminals
+            .get(&tid)
+            .and_then(|t| t.selection_text())
+            .or_else(|| {
+                self.multiplexer_clients
+                    .remote_terminals
+                    .get(&tid)
+                    .and_then(|rt| rt.selection_text())
+            });
+        match selected {
             Some(text) => {
                 self.set_clipboard(&text, cx);
                 if let Some(t) = self.terminals.get(&tid) {
                     t.selection_clear();
+                } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&tid) {
+                    rt.selection_clear();
                 }
                 self.echo("Copied", cx);
                 cx.notify();
@@ -477,18 +743,94 @@ impl Editor {
         }
     }
 
-    /// Paste the system clipboard into the active terminal. Returns whether a
-    /// terminal was active.
+    /// Paste the system clipboard into the active terminal. Handles text,
+    /// Finder-copied file paths (`ClipboardEntry::ExternalPaths`), and
+    /// clipboard screenshots/images (`ClipboardEntry::Image`) for both local
+    /// and multiplexed remote terminals. Returns whether a terminal was active.
     pub(super) fn terminal_paste(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(tid) = self.active_running_terminal_id() else {
             return false;
         };
-        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text())
-            && !text.is_empty()
-        {
+        let Some(item) = cx.read_from_clipboard() else {
+            return true;
+        };
+
+        // 1. Plain text entries first.
+        let mut text = String::new();
+        let mut ext_paths: Vec<PathBuf> = Vec::new();
+        let mut pasted_image: Option<(gpui::ImageFormat, Vec<u8>)> = None;
+        for entry in item.entries {
+            match entry {
+                gpui::ClipboardEntry::String(s) => text.push_str(&s.text),
+                gpui::ClipboardEntry::ExternalPaths(p) => {
+                    ext_paths.extend(p.paths().iter().cloned())
+                }
+                gpui::ClipboardEntry::Image(img)
+                    if pasted_image.is_none() && !img.bytes.is_empty() =>
+                {
+                    pasted_image = Some((img.format, img.bytes));
+                }
+                _ => {}
+            }
+        }
+        if !text.is_empty() {
             self.terminal_paste_text(tid, &text, cx);
+            return true;
+        }
+        if !ext_paths.is_empty() {
+            self.terminal_drop_files(tid, &ext_paths, cx);
+            return true;
+        }
+        if let Some((fmt, bytes)) = pasted_image {
+            self.terminal_paste_image(tid, fmt, bytes, cx);
         }
         true
+    }
+
+    /// Stage a clipboard image (e.g., screenshot) and paste its path into
+    /// terminal `tid` — locally via private cache file, or remotely via
+    /// `POST /v1/uploads`.
+    pub(in crate::editor) fn terminal_paste_image(
+        &mut self,
+        tid: u64,
+        format: gpui::ImageFormat,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = match format {
+            gpui::ImageFormat::Png => "png",
+            gpui::ImageFormat::Jpeg => "jpg",
+            gpui::ImageFormat::Webp => "webp",
+            gpui::ImageFormat::Gif => "gif",
+            gpui::ImageFormat::Svg => "svg",
+            gpui::ImageFormat::Bmp => "bmp",
+            gpui::ImageFormat::Tiff => "tiff",
+            gpui::ImageFormat::Ico => "ico",
+            gpui::ImageFormat::Pnm => "pnm",
+        };
+        let nonce =
+            crate::multiplexer::random_hex(8).unwrap_or_else(|_| format!("{}", std::process::id()));
+        let filename = format!("clipboard-{nonce}.{ext}");
+
+        if self.terminals.get(&tid).is_some_and(|t| !t.exited) {
+            let dir = crate::multiplexer::multiplexer_cache_dir().join("clipboard");
+            let target = dir.join(&filename);
+            match crate::multiplexer::write_bytes_atomic_private(&target, &bytes) {
+                Ok(()) => {
+                    let final_path = std::fs::canonicalize(&target).unwrap_or(target);
+                    let formatted = shell_escape_terminal_path(&final_path.to_string_lossy());
+                    self.terminal_paste_text(tid, &formatted, cx);
+                }
+                Err(e) => self.echo(format!("Failed to stage clipboard image: {e}"), cx),
+            }
+        } else if self
+            .multiplexer_clients
+            .remote_terminals
+            .get(&tid)
+            .is_some_and(|rt| !rt.exited)
+        {
+            self.multiplexer_client_upload_bytes_and_paste(tid, filename, bytes, cx);
+        }
     }
 
     /// Handle OS files dragged onto a running terminal pane `tid`.
@@ -571,7 +913,15 @@ impl Editor {
                 self.multiplexer_clients
                     .remote_terminals
                     .get(&id)
-                    .map(|rt| rt.to_term_snapshot(default_fg, default_bg))
+                    .map(|rt| {
+                        rt.to_term_snapshot(
+                            default_fg,
+                            default_bg,
+                            ansi,
+                            bold_is_bright,
+                            &self.image_cache,
+                        )
+                    })
             })
     }
 
@@ -597,6 +947,9 @@ impl Editor {
                 }
             }
             TermEvent::ClipboardWrite { selection, text } => {
+                if text.len() <= MAX_OSC52_BYTES {
+                    self.multiplexer_host_on_terminal_clipboard(id, &selection, &text);
+                }
                 let policy = parse_clipboard_policy(
                     cx.global::<crate::settings::Settings>()
                         .terminal_clipboard_policy(),
@@ -649,13 +1002,14 @@ impl Editor {
             self.echo("No active terminal", cx);
             return;
         };
-        let Some(t) = self.terminals.get(&tid) else {
-            return;
-        };
-        if t.jump_prev_prompt() {
-            cx.notify();
+        if let Some(t) = self.terminals.get(&tid) {
+            if t.jump_prev_prompt() {
+                cx.notify();
+            } else {
+                self.echo("No earlier prompt", cx);
+            }
         } else {
-            self.echo("No earlier prompt", cx);
+            self.multiplexer_client_prompt_nav_term(tid, -1);
         }
     }
 
@@ -664,13 +1018,14 @@ impl Editor {
             self.echo("No active terminal", cx);
             return;
         };
-        let Some(t) = self.terminals.get(&tid) else {
-            return;
-        };
-        if t.jump_next_prompt() {
-            cx.notify();
+        if let Some(t) = self.terminals.get(&tid) {
+            if t.jump_next_prompt() {
+                cx.notify();
+            } else {
+                self.echo("No later prompt", cx);
+            }
         } else {
-            self.echo("No later prompt", cx);
+            self.multiplexer_client_prompt_nav_term(tid, 1);
         }
     }
 
@@ -679,18 +1034,18 @@ impl Editor {
             self.echo("No active terminal", cx);
             return;
         };
-        let output = self
-            .terminals
-            .get(&tid)
-            .and_then(Terminal::last_command_output);
-        match output {
-            Some(text) if !text.is_empty() => {
-                let lines = text.lines().count();
-                self.set_clipboard(&text, cx);
-                self.echo(format!("Copied last command output ({lines} lines)"), cx);
+        if let Some(t) = self.terminals.get(&tid) {
+            match t.last_command_output() {
+                Some(text) if !text.is_empty() => {
+                    let lines = text.lines().count();
+                    self.set_clipboard(&text, cx);
+                    self.echo(format!("Copied last command output ({lines} lines)"), cx);
+                }
+                Some(_) => self.echo("Last command produced no output", cx),
+                None => self.echo("No semantic prompt marks in terminal", cx),
             }
-            Some(_) => self.echo("Last command produced no output", cx),
-            None => self.echo("No semantic prompt marks in terminal", cx),
+        } else {
+            self.multiplexer_client_prompt_nav_term(tid, 0);
         }
     }
 
@@ -701,10 +1056,13 @@ impl Editor {
             self.echo("No active terminal", cx);
             return;
         };
-        let Some(t) = self.terminals.get(&tid) else {
+        let saved_display_offset = if let Some(t) = self.terminals.get(&tid) {
+            t.display_offset()
+        } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get(&tid) {
+            rt.display_offset
+        } else {
             return;
         };
-        let saved_display_offset = t.display_offset();
         self.terminal_search = Some(TerminalSearchState {
             term_id: tid,
             query: String::new(),
@@ -726,40 +1084,53 @@ impl Editor {
             return;
         };
         let tid = st.term_id;
+        let saved_off = st.saved_display_offset;
         st.query = query.clone();
         // Smart-case: uppercase letters in the query switch to case-sensitive matching.
-        st.case_sensitive = query.chars().any(char::is_uppercase);
-        let Some(t) = self.terminals.get(&tid) else {
-            return;
-        };
-        if query.is_empty() {
-            st.matches.clear();
-            st.current = None;
-            t.set_display_offset(st.saved_display_offset);
-            if let Some(mb) = self.minibuffer.as_mut() {
-                mb.message = String::new();
+        let case_sensitive = query.chars().any(char::is_uppercase);
+        st.case_sensitive = case_sensitive;
+        if let Some(t) = self.terminals.get(&tid) {
+            if query.is_empty() {
+                st.matches.clear();
+                st.current = None;
+                t.set_display_offset(saved_off);
+                if let Some(mb) = self.minibuffer.as_mut() {
+                    mb.message = String::new();
+                }
+                cx.notify();
+                return;
+            }
+            let matches = t.search_matches(&query, case_sensitive);
+            st.matches = matches;
+            if st.matches.is_empty() {
+                st.current = None;
+                if let Some(mb) = self.minibuffer.as_mut() {
+                    mb.message = "[No matches]".into();
+                }
+            } else {
+                // Start from the most recent (bottom-most) match in the terminal.
+                let idx = st.matches.len() - 1;
+                st.current = Some(idx);
+                let target_line = st.matches[idx].line;
+                t.scroll_to_absolute_line(target_line);
+                if let Some(mb) = self.minibuffer.as_mut() {
+                    mb.message = format!("[{}/{}]", idx + 1, st.matches.len());
+                }
             }
             cx.notify();
-            return;
-        }
-        let matches = t.search_matches(&query, st.case_sensitive);
-        st.matches = matches;
-        if st.matches.is_empty() {
-            st.current = None;
-            if let Some(mb) = self.minibuffer.as_mut() {
-                mb.message = "[No matches]".into();
+        } else if self.multiplexer_clients.remote_terminals.contains_key(&tid) {
+            if query.is_empty() {
+                st.matches.clear();
+                st.current = None;
+                if let Some(mb) = self.minibuffer.as_mut() {
+                    mb.message = String::new();
+                }
+                self.multiplexer_client_set_term_offset(tid, saved_off, cx);
+                return;
             }
-        } else {
-            // Start from the most recent (bottom-most) match in the terminal.
-            let idx = st.matches.len() - 1;
-            st.current = Some(idx);
-            let target_line = st.matches[idx].line;
-            t.scroll_to_absolute_line(target_line);
-            if let Some(mb) = self.minibuffer.as_mut() {
-                mb.message = format!("[{}/{}]", idx + 1, st.matches.len());
-            }
+            self.multiplexer_client_search_term(tid, query, case_sensitive);
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(super) fn terminal_search_step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -775,11 +1146,20 @@ impl Editor {
         st.current = Some(next);
         let target_line = st.matches[next].line;
         let tid = st.term_id;
+        let total = st.matches.len();
+        if let Some(mb) = self.minibuffer.as_mut() {
+            mb.message = format!("[{}/{}]", next + 1, total);
+        }
         if let Some(t) = self.terminals.get(&tid) {
             t.scroll_to_absolute_line(target_line);
-        }
-        if let Some(mb) = self.minibuffer.as_mut() {
-            mb.message = format!("[{}/{}]", next + 1, st.matches.len());
+        } else if let Some(sb) = self
+            .multiplexer_clients
+            .remote_terminals
+            .get(&tid)
+            .map(|rt| rt.snapshot.scrollback_count)
+        {
+            let target_off = sb.saturating_sub(target_line);
+            self.multiplexer_client_set_term_offset(tid, target_off, cx);
         }
         cx.notify();
     }
@@ -790,10 +1170,16 @@ impl Editor {
     }
 
     pub(super) fn terminal_search_abort(&mut self, cx: &mut Context<Self>) {
-        if let Some(st) = self.terminal_search.take()
-            && let Some(t) = self.terminals.get(&st.term_id)
-        {
-            t.set_display_offset(st.saved_display_offset);
+        if let Some(st) = self.terminal_search.take() {
+            if let Some(t) = self.terminals.get(&st.term_id) {
+                t.set_display_offset(st.saved_display_offset);
+            } else if self
+                .multiplexer_clients
+                .remote_terminals
+                .contains_key(&st.term_id)
+            {
+                self.multiplexer_client_set_term_offset(st.term_id, st.saved_display_offset, cx);
+            }
         }
         cx.notify();
     }
@@ -812,58 +1198,67 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(pane) = self.pane_at_position(pos) else {
+            self.multiplexer_clients.last_hover_link_query = None;
             if self.terminal_hover.take().is_some() {
                 cx.notify();
             }
             return false;
         };
         let Some(tid) = self.pane_terminal_id(pane) else {
+            self.multiplexer_clients.last_hover_link_query = None;
             if self.terminal_hover.take().is_some() {
                 cx.notify();
             }
             return false;
         };
-        let next = if link_mod
-            && let Some((row, col, _)) = self.terminal_cell_at(tid, pos)
-            && let Some(t) = self.terminals.get(&tid)
-        {
-            let fallback = PathBuf::from(&self.process_cwd);
-            t.link_at_viewport(row, col, &fallback)
-                .map(|(target, start_col, end_col)| TerminalHoverLink {
-                    term_id: tid,
-                    row,
-                    start_col,
-                    end_col,
-                    target,
-                })
-        } else {
-            None
-        };
-        let changed = match (&self.terminal_hover, &next) {
-            (None, None) => false,
-            (Some(a), Some(b)) => {
-                a.term_id != b.term_id
-                    || a.row != b.row
-                    || a.start_col != b.start_col
-                    || a.end_col != b.end_col
-                    || a.target != b.target
+        if !link_mod {
+            self.multiplexer_clients.last_hover_link_query = None;
+            if self.terminal_hover.take().is_some() {
+                cx.notify();
             }
-            _ => true,
-        };
-        if changed {
-            if let Some(h) = &next {
-                let label = match &h.target {
-                    TermLinkTarget::Url(u) => format!("Open URL: {u}"),
-                    TermLinkTarget::File { path, line, col } => match (line, col) {
-                        (Some(l), Some(c)) => format!("Open {}:{l}:{c}", path.display()),
-                        (Some(l), None) => format!("Open {}:{l}", path.display()),
-                        _ => format!("Open {}", path.display()),
-                    },
+            return true;
+        }
+        if let Some((row, col, _)) = self.terminal_cell_at(tid, pos) {
+            if let Some(t) = self.terminals.get(&tid) {
+                let fallback = PathBuf::from(&self.process_cwd);
+                let next =
+                    t.link_at_viewport(row, col, &fallback)
+                        .map(|(target, start_col, end_col)| TerminalHoverLink {
+                            term_id: tid,
+                            row,
+                            start_col,
+                            end_col,
+                            target,
+                        });
+                let changed = match (&self.terminal_hover, &next) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => {
+                        a.term_id != b.term_id
+                            || a.row != b.row
+                            || a.start_col != b.start_col
+                            || a.end_col != b.end_col
+                            || a.target != b.target
+                    }
+                    _ => true,
                 };
-                self.echo(label, cx);
+                if changed {
+                    if let Some(h) = &next {
+                        let label = match &h.target {
+                            TermLinkTarget::Url(u) => format!("Open URL: {u}"),
+                            TermLinkTarget::File { path, line, col } => match (line, col) {
+                                (Some(l), Some(c)) => format!("Open {}:{l}:{c}", path.display()),
+                                (Some(l), None) => format!("Open {}:{l}", path.display()),
+                                _ => format!("Open {}", path.display()),
+                            },
+                        };
+                        self.echo(label, cx);
+                    }
+                    self.terminal_hover = next;
+                    cx.notify();
+                }
+            } else if self.multiplexer_clients.remote_terminals.contains_key(&tid) {
+                self.multiplexer_client_resolve_term_link(tid, row, col, false);
             }
-            self.terminal_hover = next;
-            cx.notify();
         }
         true
     }
@@ -882,27 +1277,44 @@ impl Editor {
         let Some((row, col, _)) = self.terminal_cell_at(tid, pos) else {
             return false;
         };
-        let fallback = PathBuf::from(&self.process_cwd);
-        let Some((target, _, _)) = self
-            .terminals
-            .get(&tid)
-            .and_then(|t| t.link_at_viewport(row, col, &fallback))
-        else {
-            return false;
-        };
-        match target {
-            TermLinkTarget::Url(url) => {
-                if let Err(e) = crate::update::open_url(&url) {
-                    self.echo(format!("Failed to open URL: {e}"), cx);
-                } else {
-                    self.echo(format!("Opened {url}"), cx);
+        if let Some(t) = self.terminals.get(&tid) {
+            let fallback = PathBuf::from(&self.process_cwd);
+            let Some((target, _, _)) = t.link_at_viewport(row, col, &fallback) else {
+                return false;
+            };
+            match target {
+                TermLinkTarget::Url(url) => {
+                    if let Err(e) = crate::update::open_url(&url) {
+                        self.echo(format!("Failed to open URL: {e}"), cx);
+                    } else {
+                        self.echo(format!("Opened {url}"), cx);
+                    }
+                }
+                TermLinkTarget::File { path, line, col } => {
+                    self.open_file_at(path, line, col, cx);
                 }
             }
-            TermLinkTarget::File { path, line, col } => {
-                self.open_file_at(path, line, col, cx);
-            }
+            return true;
         }
-        true
+        if let Some(host_alias) = self
+            .multiplexer_clients
+            .remote_terminals
+            .get(&tid)
+            .map(|rt| rt.host_alias.clone())
+        {
+            if let Some(h) = self.terminal_hover.as_ref()
+                && h.term_id == tid
+                && h.row == row
+                && col >= h.start_col
+                && col <= h.end_col
+            {
+                let target = h.target.clone();
+                self.open_remote_term_link_target(&host_alias, target, cx);
+                return true;
+            }
+            return self.multiplexer_client_resolve_term_link(tid, row, col, true);
+        }
+        false
     }
 
     /// Open `path` in the editor and jump to 1-based `(line, col)` once loaded.

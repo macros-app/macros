@@ -59,13 +59,18 @@ impl Editor {
             return;
         }
         // A click in a terminal pane: Cmd/Ctrl-click opens hyperlinks/URLs/files;
-        // plain click starts a grid text selection (and focuses it).
+        // when the running app enabled mouse tracking (and Shift isn't held to
+        // force selection), forward the pointer event to the PTY; otherwise
+        // start a grid text selection (and focus it).
         let link_mod = if cfg!(target_os = "macos") {
             event.modifiers.platform
         } else {
             event.modifiers.control
         };
         if link_mod && self.terminal_link_click(event.position, cx) {
+            return;
+        }
+        if self.terminal_mouse_down(event.position, event.button, &event.modifiers, cx) {
             return;
         }
         if self.terminal_selection_begin(event.position, cx) {
@@ -182,6 +187,10 @@ impl Editor {
         self.completion_popup_hit = None;
         self.titlebar_dropdown_close(cx);
         self.context_menu = None;
+
+        if self.terminal_mouse_down(event.position, event.button, &event.modifiers, cx) {
+            return;
+        }
 
         if let Some(pane) = self.pane_at_position(event.position) {
             if self.pane_grid(pane).is_some() || self.pane_hex(pane).is_some() {
@@ -347,6 +356,9 @@ impl Editor {
         } else {
             event.modifiers.control
         };
+        if !link_mod && self.terminal_mouse_move_tracking(event.position, &event.modifiers) {
+            return;
+        }
         if self.terminal_mouse_move(event.position, link_mod, cx) {
             return;
         }
@@ -432,8 +444,30 @@ impl Editor {
         // The autoscroll timer chain checks `is_selecting` and stops itself.
         self.autoscroll.dy = 0.0;
         self.resizing = None;
-        // End any terminal drag; the selection stays so it can be copied.
+        // End any terminal drag or mouse-tracked button press.
         self.terminal_drag = None;
+        self.terminal_mouse_up(event.position, &event.modifiers);
+    }
+
+    /// Forward Right/Middle mouse presses to running terminals with mouse
+    /// tracking enabled (no-op over non-terminal panes).
+    pub(in crate::editor) fn on_terminal_aux_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_mouse_down(event.position, event.button, &event.modifiers, cx);
+    }
+
+    /// Forward Right/Middle mouse releases for tracked terminal presses.
+    pub(in crate::editor) fn on_terminal_aux_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.terminal_mouse_up(event.position, &event.modifiers);
     }
 
     /// Per-tick vertical autoscroll velocity (signed pixels) for a drag-select,
@@ -535,12 +569,15 @@ impl Editor {
         if self.hex_scroll(event.position, f32::from(pixel_delta.y), cx) {
             return;
         }
-        // Over a terminal pane, the wheel scrolls the terminal's scrollback.
+        // Over a terminal pane, forward wheel events when mouse tracking is
+        // active (unless Shift is held); otherwise scroll the scrollback.
         if let Some(pane) = self.pane_at_position(event.position)
             && let Some(tid) = self.pane_terminal_id(pane)
         {
             let lines = (f32::from(pixel_delta.y) / f32::from(line_height)).round() as i32;
-            if lines != 0 {
+            if lines != 0
+                && !self.terminal_mouse_wheel(tid, event.position, lines, &event.modifiers)
+            {
                 self.terminal_scroll(tid, lines, cx);
             }
             return;

@@ -605,6 +605,7 @@ impl Editor {
             return;
         }
         self.blink.window_active = active;
+        self.sync_terminal_focus();
         if active {
             self.reset_blink(cx); // shown + restart the blink chain
         } else {
