@@ -1175,7 +1175,7 @@ impl Editor {
                     bevel_outer,
                     bevel_inner,
                     dark,
-                    selected,
+                    selected && self.blink.window_active,
                     glass,
                 )
                 .size_full()

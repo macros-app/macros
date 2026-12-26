@@ -89,6 +89,9 @@ pub struct Workspace {
     /// Last `liquid-glass` setting applied to this window's OS backdrop, so
     /// toggling it in Settings updates `set_background_appearance` live.
     last_glass: Option<bool>,
+    /// Window focus observer installed on first render so the title bar and
+    /// outer border around the buffers repaint immediately on focus changes.
+    window_activation_observer: Option<gpui::Subscription>,
 }
 
 impl Workspace {
@@ -103,6 +106,7 @@ impl Workspace {
             open_app_menu: None,
             title_drag_pending: Default::default(),
             last_glass: None,
+            window_activation_observer: None,
         }
     }
 
@@ -294,6 +298,15 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_activation_observer.is_none() {
+            self.window_activation_observer = Some(cx.observe_window_activation(
+                window,
+                |_workspace, _window, cx| {
+                    cx.notify();
+                },
+            ));
+        }
+        let window_active = window.is_window_active();
         let settings = cx.global::<crate::settings::Settings>();
         let font = settings.font();
         let glass = settings.liquid_glass();
@@ -304,9 +317,17 @@ impl Render for Workspace {
         }
         let theme = cx.global::<Theme>();
         let background = theme.background();
+        let unfocused_title_bar_bg = theme.title_bar_bg();
+        let active_title_bar_bg = theme.title_bar_bg_for_active(window_active);
+        let raw_mode_line_bg = theme.color("mode-line-bg", background);
+        let mode_line_bg = if raw_mode_line_bg == unfocused_title_bar_bg {
+            active_title_bar_bg
+        } else {
+            raw_mode_line_bg
+        };
         let colors = Colors {
             background,
-            mode_line_bg: theme.color("mode-line-bg", theme.background()),
+            mode_line_bg,
             mode_line_fg: theme.color("mode-line-fg", theme.foreground()),
             prompt_color: theme.color("minibuffer-prompt", theme.foreground()),
             cursor_color: theme.color("cursor", theme.foreground()),
@@ -343,9 +364,9 @@ impl Render for Workspace {
         // selection panel, the minibuffer, or the status / mode line (absent
         // when `mode-line` is off and nothing is in the echo area).
         let bottom = if let Some(transient) = transient {
-            Some(self.render_transient(transient, colors, cx))
+            Some(self.render_transient(transient, colors, window_active, cx))
         } else if let Some(helm) = helm {
-            Some(self.render_helm(helm, viewport_height, colors, cx))
+            Some(self.render_helm(helm, viewport_height, colors, window_active, cx))
         } else if let Some(mb) = minibuffer {
             Some(self.render_minibuffer(mb, colors, cx))
         } else {
@@ -370,7 +391,7 @@ impl Render for Workspace {
         // drag area so clicks never start a window drag. Under a Linux system
         // title bar the strip carries only the pills and is dropped when empty.
         let theme = cx.global::<Theme>();
-        let title_bar_bg = theme.title_bar_bg();
+        let title_bar_bg = theme.title_bar_bg_for_active(window_active);
         let frame_fill = crate::glass::frame_fill(title_bar_bg, glass);
         let title_bar_fg = theme.title_bar_fg();
         let update_pill = self.render_update_pill(cx);

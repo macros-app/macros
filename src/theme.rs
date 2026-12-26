@@ -104,11 +104,33 @@ impl Theme {
         self.color("foreground", rgb(0xd4d4d4))
     }
 
-    /// Title-bar background. Defaults to the window background so the custom
-    /// title-bar strip blends into the frame; set the `title-bar-bg` face in a
-    /// theme to give it its own color.
+    /// Title-bar background (unfocused window chrome). Defaults to the window
+    /// background so the custom title-bar strip blends into the frame; set the
+    /// `title-bar-bg` face in a theme to give it its own color.
     pub fn title_bar_bg(&self) -> Hsla {
         self.color("title-bar-bg", self.background())
+    }
+
+    /// Title-bar and outer chrome background for the window's active (focused)
+    /// vs. inactive (unfocused) state.
+    ///
+    /// `title-bar-bg` is the unfocused color; when the window is focused, the
+    /// chrome darkens slightly (or uses an explicit `title-bar-active-bg` face
+    /// if defined) so window focus reads across both the title bar and the
+    /// outer border framing the buffers.
+    pub fn title_bar_bg_for_active(&self, active: bool) -> Hsla {
+        let unfocused = self.title_bar_bg();
+        if !active {
+            return unfocused;
+        }
+        let mut focused = unfocused;
+        let delta = if unfocused.lightness < 0.5 {
+            0.032
+        } else {
+            0.040
+        };
+        focused.lightness = (focused.lightness - delta).max(0.0);
+        self.color("title-bar-active-bg", focused)
     }
 
     /// Title-bar text color. Defaults to the dimmed foreground.
@@ -272,5 +294,35 @@ mod tests {
         // Wavy alone still underlines.
         theme.set_wavy("w", true);
         assert_eq!(theme.underline("w"), Some(Underline::Wavy));
+    }
+
+    #[test]
+    fn title_bar_bg_darkens_when_focused_and_preserves_unfocused_color() {
+        let mut dark = Theme::default();
+        let dark_unfocused = rgb(0x242426);
+        dark.set("title-bar-bg", dark_unfocused);
+        assert_eq!(dark.title_bar_bg_for_active(false), dark_unfocused);
+        let dark_focused = dark.title_bar_bg_for_active(true);
+        assert!(dark_focused.lightness < dark_unfocused.lightness);
+        assert!((dark_unfocused.lightness - dark_focused.lightness - 0.032).abs() < 1e-5);
+
+        let mut light = Theme::default();
+        let light_unfocused = rgb(0xececee);
+        light.set("title-bar-bg", light_unfocused);
+        assert_eq!(light.title_bar_bg_for_active(false), light_unfocused);
+        let light_focused = light.title_bar_bg_for_active(true);
+        assert!(light_focused.lightness < light_unfocused.lightness);
+        assert!((light_unfocused.lightness - light_focused.lightness - 0.040).abs() < 1e-5);
+
+        // Explicit `title-bar-active-bg` overrides focused color while keeping unfocused intact.
+        let custom_active = rgb(0x111113);
+        dark.set("title-bar-active-bg", custom_active);
+        assert_eq!(dark.title_bar_bg_for_active(false), dark_unfocused);
+        assert_eq!(dark.title_bar_bg_for_active(true), custom_active);
+
+        // Black chrome clamps cleanly at 0.0 lightness.
+        let mut pitch_black = Theme::default();
+        pitch_black.set("title-bar-bg", rgb(0x000000));
+        assert_eq!(pitch_black.title_bar_bg_for_active(true).lightness, 0.0);
     }
 }

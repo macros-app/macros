@@ -81,6 +81,7 @@ enum AboutUpdateState {
 pub struct AboutWindow {
     focus_handle: FocusHandle,
     update_state: AboutUpdateState,
+    window_activation_observer: Option<gpui::Subscription>,
 }
 
 impl AboutWindow {
@@ -88,6 +89,7 @@ impl AboutWindow {
         Self {
             focus_handle: cx.focus_handle(),
             update_state: AboutUpdateState::Idle,
+            window_activation_observer: None,
         }
     }
 
@@ -157,13 +159,17 @@ impl AboutWindow {
 
 impl Render for AboutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_activation_observer.is_none() {
+            self.window_activation_observer =
+                Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        }
         let theme = cx.global::<Theme>();
-        let bg = theme.title_bar_bg();
+        let bg = theme.title_bar_bg_for_active(window.is_window_active());
         let card_bg = theme.background();
         let fg = theme.foreground();
         let dim = theme.color("dim", fg.opacity(0.65));
         let accent = theme.color("minibuffer-prompt", fg);
-        let dark = bg.lightness < 0.5;
+        let dark = theme.title_bar_bg().lightness < 0.5;
         let border = if dark {
             gpui::white().opacity(0.10)
         } else {

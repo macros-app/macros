@@ -14,6 +14,7 @@ impl Workspace {
         &self,
         transient: crate::editor::TransientView,
         colors: Colors,
+        window_active: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.global::<Theme>();
@@ -87,7 +88,7 @@ impl Workspace {
                 bevel_outer,
                 bevel_inner,
                 dark,
-                true,
+                window_active,
                 glass,
             )
             .mx(px(6.))
@@ -133,6 +134,7 @@ impl Workspace {
         helm: crate::editor::HelmView,
         window_height: f32,
         colors: Colors,
+        window_active: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.global::<Theme>();
@@ -288,12 +290,20 @@ impl Workspace {
                 .flex_row()
                 .child(content)
                 .children(preview_pane);
-            crate::glass::beveled_card(body, card_bg, bevel_outer, bevel_inner, dark, true, glass)
-                .h(px(card_h))
-                .mx(px(6.))
-                .mt(px(3.))
-                .mb(px(6.))
-                .into_any_element()
+            crate::glass::beveled_card(
+                body,
+                card_bg,
+                bevel_outer,
+                bevel_inner,
+                dark,
+                window_active,
+                glass,
+            )
+            .h(px(card_h))
+            .mx(px(6.))
+            .mt(px(3.))
+            .mb(px(6.))
+            .into_any_element()
         } else {
             let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
             div()

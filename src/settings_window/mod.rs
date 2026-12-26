@@ -1140,11 +1140,13 @@ pub struct SettingsWindow {
     pub(super) scroll_handle: ScrollHandle,
     pub(super) status_note: Option<StatusNote>,
     last_glass: Option<bool>,
+    _window_activation_sub: Subscription,
     _editor_subs: Vec<Subscription>,
 }
 
 impl SettingsWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let window_activation_sub = cx.observe_window_activation(window, |_, _, cx| cx.notify());
         // Collect installed system fonts once, pinning the bundled Lilex font
         // at the top so first-time users can always find the default easily.
         let mut fonts = window.text_system().all_font_names();
@@ -1180,6 +1182,7 @@ impl SettingsWindow {
             scroll_handle: ScrollHandle::new(),
             status_note: None,
             last_glass: None,
+            _window_activation_sub: window_activation_sub,
             _editor_subs: Vec::new(),
         };
         this.sync_from_disk_and_editors(cx);
@@ -1960,7 +1963,10 @@ impl Render for SettingsWindow {
             self.last_glass = Some(glass);
         }
         let theme = cx.global::<Theme>();
-        let title_bar_bg = crate::glass::frame_bg(theme.title_bar_bg(), glass);
+        let title_bar_bg = crate::glass::frame_bg(
+            theme.title_bar_bg_for_active(window.is_window_active()),
+            glass,
+        );
         let title_bar_fg = theme.title_bar_fg();
         let p = Palette::from_theme(theme, glass);
 

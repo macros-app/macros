@@ -608,6 +608,7 @@ impl Editor {
         self.sync_terminal_focus();
         if active {
             self.reset_blink(cx); // shown + restart the blink chain
+            cx.notify();
         } else {
             // Kill the in-flight chain and leave the cursor steady.
             self.blink.token = self.blink.token.wrapping_add(1);
