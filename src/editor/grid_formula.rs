@@ -606,11 +606,7 @@ impl Editor {
         self.active.name = new_name.clone();
         self.active.path = Some(target.clone());
         self.active.modified = false;
-        for pane in &mut self.panes {
-            if pane.buffer == old_name {
-                pane.buffer = new_name.clone();
-            }
-        }
+        self.rename_pane_buffers(&old_name, &new_name);
         self.reconcile_watches(cx);
         self.echo(
             format!("Wrote {new_name} — this buffer now visits it ({old_name} is unchanged)"),

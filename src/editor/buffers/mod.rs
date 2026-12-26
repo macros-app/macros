@@ -239,7 +239,7 @@ impl Editor {
         let active = self.active.name.clone();
         let selected = self.selected_pane;
         if let Some(pane) = self.panes.iter_mut().find(|p| p.id == selected) {
-            pane.buffer = active;
+            pane.show_buffer(active);
         }
         // Invalidate the layout cache; it's recomputed on the next paint.
         self.lines.clear();
@@ -505,6 +505,7 @@ impl Editor {
     pub(super) fn switch_to_visiting(&mut self, identity: &Path, cx: &mut Context<Self>) -> bool {
         let visits = |doc: &Document| visits_identity(doc, identity);
         if visits(&self.active) {
+            self.clear_pane_ephemeral(self.selected_pane);
             self.echo(format!("Already in {}", self.active.name), cx);
             return true;
         }

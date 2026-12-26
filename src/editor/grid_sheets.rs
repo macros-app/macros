@@ -1113,11 +1113,7 @@ impl Editor {
         } else {
             return;
         }
-        for pane in &mut self.panes {
-            if pane.buffer == old {
-                pane.buffer = new.to_string();
-            }
-        }
+        self.rename_pane_buffers(old, new);
     }
 }
 

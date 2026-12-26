@@ -253,9 +253,7 @@ impl Editor {
         if let Some(t) = self.terminals.get_mut(&term_id) {
             t.buffer_name = new_name.clone();
         }
-        for pane in self.panes.iter_mut().filter(|p| p.buffer == old_name) {
-            pane.buffer = new_name.clone();
-        }
+        self.rename_pane_buffers(&old_name, &new_name);
         self.rename_process_buffers(&old_name, &new_name);
         if self.render_redirect.as_deref() == Some(old_name.as_str()) {
             self.render_redirect = Some(new_name.clone());

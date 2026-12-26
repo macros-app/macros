@@ -414,12 +414,7 @@ impl Editor {
                 let name = by_path
                     .or_else(|| self.has_buffer(buffer).then(|| buffer.clone()))
                     .unwrap_or_else(|| self.active.name.clone());
-                panes.push(Pane {
-                    id,
-                    buffer: name,
-                    point: *point,
-                    scroll: px(0.),
-                });
+                panes.push(Pane::new(id, name, *point, px(0.)));
                 if *is_selected && selected.is_none() {
                     *selected = Some(id);
                 }
