@@ -30,6 +30,7 @@
 
 /// One issue returned by the native OS checker (UTF-8 byte offsets into the
 /// checked text).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpellIssue {
     Spelling {
