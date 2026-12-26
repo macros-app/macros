@@ -206,6 +206,45 @@ impl Editor {
         )
     }
 
+    /// Request code actions for byte range `start..end`, passing any
+    /// overlapping diagnostics as context. Returns whether the request went out
+    /// (does not echo on failure — callers decide).
+    pub(in crate::editor) fn lsp_code_action_for_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        kind: PendingRequest,
+    ) -> bool {
+        let start_pos = self.active.buffer.byte_to_position(start);
+        let end_pos = self.active.buffer.byte_to_position(end);
+        // The overlapping diagnostics exactly as the server published them —
+        // servers match quick fixes on `code`/`source`/`data`, which a
+        // re-serialized range+message would drop.
+        let buffer = &self.active.buffer;
+        let uri = self.active_uri();
+        let context_diags: Vec<Value> = self
+            .diagnostics
+            .get(&uri)
+            .into_iter()
+            .flatten()
+            .filter(|d| {
+                let s = buffer.position_to_byte(d.start.line, d.start.character);
+                let e = buffer.position_to_byte(d.end.line, d.end.character).max(s);
+                s < end && e > start || s == start
+            })
+            .map(|d| d.raw.clone())
+            .collect();
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": start_pos.0, "character": start_pos.1 },
+                "end": { "line": end_pos.0, "character": end_pos.1 }
+            },
+            "context": { "diagnostics": context_diags }
+        });
+        self.lsp_dispatch("textDocument/codeAction", params, kind)
+    }
+
     /// Request code actions for the selection (or the point's line), passing any
     /// diagnostics in range as context.
     pub(in crate::editor) fn lsp_code_action(&mut self, cx: &mut Context<Self>) {
@@ -218,38 +257,8 @@ impl Editor {
             let line = self.active.buffer.line_range_at(self.point());
             (line.start, line.end)
         };
-        let start_pos = self.active.buffer.byte_to_position(start);
-        let end_pos = self.active.buffer.byte_to_position(end);
-        // The overlapping diagnostics exactly as the server published them —
-        // servers match quick fixes on `code`/`source`/`data`, which a
-        // re-serialized range+message would drop.
-        let buffer = &self.active.buffer;
-        let context_diags: Vec<Value> = self
-            .diagnostics
-            .get(&self.active_uri())
-            .into_iter()
-            .flatten()
-            .filter(|d| {
-                let s = buffer.position_to_byte(d.start.line, d.start.character);
-                let e = buffer.position_to_byte(d.end.line, d.end.character).max(s);
-                s < end && e > start || s == start
-            })
-            .map(|d| d.raw.clone())
-            .collect();
-        self.lsp_send(
-            "textDocument/codeAction",
-            PendingRequest::CodeAction,
-            move |uri, _, _| {
-                json!({
-                    "textDocument": { "uri": uri },
-                    "range": {
-                        "start": { "line": start_pos.0, "character": start_pos.1 },
-                        "end": { "line": end_pos.0, "character": end_pos.1 }
-                    },
-                    "context": { "diagnostics": context_diags }
-                })
-            },
-            cx,
-        );
+        if !self.lsp_code_action_for_range(start, end, PendingRequest::CodeAction) {
+            self.echo(NO_LSP_FOR_BUFFER, cx);
+        }
     }
 }

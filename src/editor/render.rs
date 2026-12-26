@@ -65,6 +65,7 @@ impl Render for Editor {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             // `on_mouse_up` only fires when the release lands inside the editor's
             // hitbox (gpui gates it on `hitbox.is_hovered`). A drag that ends
@@ -92,6 +93,10 @@ impl Editor {
         new_text: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.context_menu_open() {
+            self.context_menu_close(cx);
+            return;
+        }
         if self.titlebar_dropdown_open() {
             self.titlebar_dropdown_input(new_text, cx);
             return;
@@ -267,6 +272,10 @@ impl EntityInputHandler for Editor {
         // buffer underneath the popup. IME composition isn't tracked in any of
         // these single-line fields; treat it as a direct insert of the text so
         // far, matching the minibuffer's long-standing behavior.
+        if self.context_menu_open() {
+            self.context_menu_close(cx);
+            return;
+        }
         if self.titlebar_dropdown_open() {
             self.titlebar_dropdown_input(new_text, cx);
             return;

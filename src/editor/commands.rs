@@ -1681,12 +1681,9 @@ impl Editor {
             // threads so a misbehaving XPC can never stall the UI.
             SpellCheck { text, callback } => {
                 let handle = self.script.action_handle();
-                crate::spell::request_check(text, move |errors| {
-                    let rows: Vec<String> = errors
-                        .into_iter()
-                        .map(|(s, e, w)| format!("{s}\t{e}\t{w}"))
-                        .collect();
-                    handle.dispatch_action(&callback, Some(&rows.join("\n")));
+                crate::spell::request_check(text, move |issues| {
+                    let formatted = crate::spell::format_issues(&issues);
+                    handle.dispatch_action(&callback, Some(&formatted));
                 });
             }
             SpellSuggest { word, callback } => {
@@ -1696,6 +1693,7 @@ impl Editor {
                 });
             }
             SpellLearnWord(word) => crate::spell::learn_async(word),
+            ContextMenuSetProse(args) => self.context_menu_set_prose(*args, cx),
             LoadTheme(name) => match crate::runtime::theme_script(&name) {
                 Some(source) => {
                     if self.evaluating_user_config

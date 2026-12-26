@@ -716,6 +716,14 @@ impl Editor {
                 let actions = lsp::parse_code_actions(result);
                 self.show_code_actions(actions, cx);
             }
+            ContextMenuCodeAction { seq } => {
+                if self.target_tick(&target) == Some(target.tick) {
+                    let actions = lsp::parse_code_actions(result);
+                    self.context_menu_set_code_actions(seq, actions, cx);
+                } else {
+                    self.context_menu_set_code_actions(seq, Vec::new(), cx);
+                }
+            }
             ResolveCodeAction(original) => {
                 // Resolved once: never round-trip it again. A null/error result
                 // (nothing to add) applies the original as it stood.

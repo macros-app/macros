@@ -32,6 +32,7 @@ mod anvil_repl;
 mod buffers;
 mod commands;
 mod completion;
+mod context_menu;
 mod dap;
 mod dispatch;
 #[cfg(test)]
@@ -945,6 +946,11 @@ pub struct Editor {
     image_cache: HashMap<PathBuf, CachedImage>,
     /// The open transient popup, if any (the magit / `transient.el` pattern).
     transient: Option<TransientState>,
+    /// The open right-click context menu, if any.
+    context_menu: Option<context_menu::ContextMenuState>,
+    /// Monotonic token pairing async spell/grammar & LSP quick-fix replies with
+    /// the context menu instance that requested them.
+    context_menu_seq: u64,
     /// The title-bar menus (`set-titlebar-menu`, scheme/titlebar-menu.scm),
     /// left to right in first-publish order — the buffer switcher registers
     /// first. Empty ones are kept (hidden) so they hold their place.
@@ -1156,6 +1162,7 @@ pub struct TitlebarDropdownView {
     pub max_visible: usize,
 }
 
+pub use context_menu::{ContextMenuDot, ContextMenuRow, ContextMenuView};
 pub(crate) use titlebar_menu::{
     TITLEBAR_DROPDOWN_ROW_HEIGHT, TITLEBAR_DROPDOWN_SEARCH_HEIGHT,
     TITLEBAR_DROPDOWN_SECTION_HEIGHT, titlebar_dropdown_max_rows,
@@ -1540,6 +1547,9 @@ enum PendingRequest {
     Format { save: Option<u64> },
     /// Code actions → the `*lsp-actions*` buffer.
     CodeAction,
+    /// Code actions requested for the open right-click context menu (`seq`
+    /// matches `ContextMenuState::seq`).
+    ContextMenuCodeAction { seq: u64 },
     /// `codeAction/resolve` result → apply the now-complete action (or, if the
     /// server returns nothing usable, the original one as-is).
     ResolveCodeAction(Box<lsp::CodeAction>),
@@ -1728,6 +1738,8 @@ impl Editor {
             recenter_point: usize::MAX,
             image_cache: HashMap::new(),
             transient: None,
+            context_menu: None,
+            context_menu_seq: 0,
             titlebar_dropdowns: Vec::new(),
             titlebar_dropdown_max_visible: std::cell::Cell::new(
                 titlebar_menu::TITLEBAR_DROPDOWN_MAX_ROWS,

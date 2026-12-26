@@ -140,6 +140,18 @@ pub struct TitlebarMenuArgs {
     pub callback: String,
 }
 
+/// Payload for [`EditorCommand::ContextMenuSetProse`] (boxed: keeps the enum small).
+#[derive(Debug, Clone)]
+pub struct ContextMenuProseArgs {
+    pub seq: u64,
+    pub kind: String,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    pub description: String,
+    pub suggestions: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum EditorCommand {
     /// A grid-buffer command (scheme/grid.scm), with the count or `C-u`
@@ -936,6 +948,9 @@ pub enum EditorCommand {
     /// (if non-empty) is checkmarked and shown on the trigger; `section` heads
     /// the rows. An empty `items` hides the menu but keeps its position.
     SetTitlebarMenu(Box<TitlebarMenuArgs>),
+    /// Populate the open right-click context menu's spelling or grammar section
+    /// (sent by `scheme/spell.scm` in answer to `spell--context-menu-query`).
+    ContextMenuSetProse(Box<ContextMenuProseArgs>),
     // Transient popup (the magit / `transient.el` pattern).
     /// Open a transient popup: a title plus `(key, label, command)` rows. When
     /// `sticky`, selecting a row keeps the popup open (the row command re-opens

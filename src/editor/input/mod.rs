@@ -161,6 +161,7 @@ impl Editor {
         let layers = [
             Self::key_config_pending,
             Self::key_sub_confirm,
+            Self::key_context_menu,
             Self::key_titlebar_dropdown,
             Self::key_transient,
             Self::key_helm,
@@ -205,6 +206,26 @@ impl Editor {
             return Handled::Yes;
         }
         Handled::No
+    }
+
+    /// Right-click context menu: Escape / C-g dismiss, C-n / C-p step through
+    /// enabled rows, and any other key dismisses without leaking into the buffer.
+    fn key_context_menu(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> Handled {
+        if !self.context_menu_open() {
+            return Handled::No;
+        }
+        let ctrl = ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
+        if ks.key == "escape" || (ctrl && ks.key == "g") {
+            self.context_menu_close(cx);
+        } else if ctrl && ks.key == "p" {
+            self.context_menu_move(-1, cx);
+        } else if ctrl && ks.key == "n" {
+            self.context_menu_move(1, cx);
+        } else {
+            self.context_menu_close(cx);
+        }
+        cx.stop_propagation();
+        Handled::Yes
     }
 
     /// The title-bar perspectives menu is modal while unfolded: Escape / C-g
@@ -954,6 +975,15 @@ impl Editor {
     /// handled (or deliberately swallowed) it; false means "run the fallback".
     pub(super) fn route_action_key(&mut self, k: &ActionKey, cx: &mut Context<Self>) -> bool {
         if self.read_key_action(k.name, cx) {
+            return true;
+        }
+        if self.context_menu_open() {
+            match k.name {
+                "up" => self.context_menu_move(-1, cx),
+                "down" => self.context_menu_move(1, cx),
+                "enter" => self.context_menu_select_current(cx),
+                _ => self.context_menu_close(cx),
+            }
             return true;
         }
         if self.titlebar_dropdown_open() {

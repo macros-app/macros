@@ -31,6 +31,7 @@ impl Editor {
         }
         self.completion_popup = None;
         self.completion_popup_hit = None;
+        self.context_menu = None;
         // A click on a gutter fold chevron toggles that line's fold. Policy lives
         // in Scheme: we just route the line to `fold-toggle-at-line`. Checked
         // before cursor positioning so the click doesn't also move point.
@@ -166,6 +167,59 @@ impl Editor {
             self.move_to(offset, cx);
             self.evil_clamp_cursor();
         }
+    }
+
+    /// Right-click: open the floating context menu at the pointer position,
+    /// offering spelling/grammar suggestions, LSP quick fixes, navigation, and
+    /// standard edit actions.
+    pub fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion_popup = None;
+        self.completion_popup_hit = None;
+        self.titlebar_dropdown_close(cx);
+        self.context_menu = None;
+
+        if let Some(pane) = self.pane_at_position(event.position) {
+            if self.pane_grid(pane).is_some() || self.pane_hex(pane).is_some() {
+                return;
+            }
+            if pane != self.selected_pane {
+                self.select_pane(pane, cx);
+                self.open_context_menu(event.position, None, cx);
+                return;
+            }
+        }
+        if self.pane_terminal_id(self.selected_pane).is_some() {
+            self.open_context_menu(event.position, None, cx);
+            return;
+        }
+        let offset = if self.lines.is_empty() {
+            None
+        } else {
+            Some(self.offset_for_position(event.position))
+        };
+        if let Some(off) = offset {
+            let inside_selection = self.region().is_some_and(|r| r.contains(&off));
+            if !inside_selection {
+                if matches!(
+                    self.evil,
+                    EvilState::Visual | EvilState::VisualLine | EvilState::VisualBlock
+                ) {
+                    self.evil = EvilState::Normal;
+                }
+                self.active.mark_active = false;
+                if self.modal_helix && self.has_extra_cursors() {
+                    self.mc_clear(cx);
+                }
+                self.move_to(off, cx);
+                self.evil_clamp_cursor();
+            }
+        }
+        self.open_context_menu(event.position, offset, cx);
     }
 
     /// Double-click (`line` false) / triple-click (`line` true) selection. In
@@ -463,6 +517,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu = None;
         let line_height = window.line_height();
         let pixel_delta = event.delta.pixel_delta(line_height);
         // Over a grid pane, the wheel scrolls the grid (Cmd/Ctrl zooms).

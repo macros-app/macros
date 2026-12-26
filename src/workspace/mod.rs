@@ -69,6 +69,7 @@ struct Colors {
 /// The top-level frame: an editor filling the window above a status line. This
 /// is the root view GPUI renders, analogous to an Emacs frame containing one
 /// window and the mode line.
+mod context_menu;
 mod menubar;
 mod panels;
 mod titlebar;
@@ -328,6 +329,7 @@ impl Render for Workspace {
             .editor
             .read(cx)
             .titlebar_dropdown_views(dropdown_max_rows);
+        let context_menu = self.editor.read(cx).context_menu_view();
 
         // The bottom region is, in priority order: a transient popup, the Helm
         // selection panel, the minibuffer, or the status / mode line (absent
@@ -527,9 +529,14 @@ impl Render for Workspace {
             .when_some(bottom, |root, bottom| {
                 root.child(div().w_full().font(font).child(bottom))
             });
-        // Behind an unfolded title-bar menu or in-window app menu (itself
-        // deferred above everything), a backdrop folds it on a stray click.
-        if self.open_app_menu.is_some() {
+        // Behind an unfolded title-bar menu, in-window app menu, or right-click
+        // context menu (each deferred above everything), a backdrop folds it on
+        // a stray click.
+        if let Some(menu) = &context_menu {
+            root = root
+                .child(self.render_context_menu_backdrop(cx))
+                .child(self.render_context_menu(menu, window.viewport_size(), colors, cx));
+        } else if self.open_app_menu.is_some() {
             root = root.child(self.render_app_menubar_backdrop(cx));
         } else if titlebar_dropdowns.iter().any(|d| d.open) {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));

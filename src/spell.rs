@@ -1,9 +1,9 @@
-//! Native OS spell checking — the engine behind `scheme/spell.scm`'s
+//! Native OS spell & grammar checking — the engine behind `scheme/spell.scm`'s
 //! `'native` backend.
 //!
 //! On macOS this wraps AppKit's `NSSpellChecker`: the system dictionaries,
-//! the user's learned words, and automatic language identification, with no
-//! external tools to install.
+//! grammar checker, user's learned words, and automatic language identification,
+//! with no external tools to install.
 //!
 //! The synchronous `NSSpellChecker` calls wedge permanently inside a running
 //! `NSApplication` — their XPC wait spins in a dispatch_semaphore_timedwait
@@ -11,12 +11,14 @@
 //! `sample`; the same calls work fine in this binary before the app starts,
 //! and the async candidates API never invokes its completion handler
 //! either). So:
-//! * checking uses the asynchronous `requestCheckingOfString` API, which
-//!   does complete in-app;
-//! * suggestions and learn re-exec this binary in a helper mode
+//! * checking uses the asynchronous `requestCheckingOfString` API (requesting
+//!   both `Spelling` and `Grammar`), which does complete in-app;
+//! * spelling suggestions and learn re-exec this binary in a helper mode
 //!   (`--spell-suggest` / `--spell-learn`, see `main`), where the
 //!   synchronous calls work — on a worker thread, results delivered via a
 //!   callback;
+//! * grammar descriptions and suggestions arrive inline in the async
+//!   `NSTextCheckingResult::grammarDetails` payload;
 //! * session "ignore" is implemented in Scheme (an ignore-list filter in
 //!   spell.scm), not via the OS.
 //!
@@ -25,6 +27,71 @@
 //!
 //! `NSSpellChecker` speaks UTF-16 ranges; the public API here speaks UTF-8
 //! byte offsets (the editor's native unit), converting at the boundary.
+
+/// One issue returned by the native OS checker (UTF-8 byte offsets into the
+/// checked text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpellIssue {
+    Spelling {
+        start: usize,
+        end: usize,
+        word: String,
+    },
+    Grammar {
+        start: usize,
+        end: usize,
+        text: String,
+        description: String,
+        suggestions: Vec<String>,
+    },
+}
+
+/// Sanitize a single TSV field so embedded tabs or line breaks cannot corrupt
+/// the wire format delivered to Scheme.
+fn sanitize_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Format issues for `spell--native-apply`:
+/// - Spelling: `start\tend\tword` (3 columns — backwards compatible)
+/// - Grammar:  `start\tend\ttext\tgrammar\tdescription[\tsug1\tsug2...]`
+pub fn format_issues(issues: &[SpellIssue]) -> String {
+    let rows: Vec<String> = issues
+        .iter()
+        .map(|issue| match issue {
+            SpellIssue::Spelling { start, end, word } => {
+                format!("{start}\t{end}\t{}", sanitize_field(word))
+            }
+            SpellIssue::Grammar {
+                start,
+                end,
+                text,
+                description,
+                suggestions,
+            } => {
+                let mut row = format!(
+                    "{start}\t{end}\t{}\tgrammar\t{}",
+                    sanitize_field(text),
+                    sanitize_field(description),
+                );
+                for sug in suggestions {
+                    let clean = sanitize_field(sug);
+                    if !clean.is_empty() {
+                        row.push('\t');
+                        row.push_str(&clean);
+                    }
+                }
+                row
+            }
+        })
+        .collect();
+    rows.join("\n")
+}
 
 /// Whether the native backend exists on this platform.
 pub fn available() -> bool {
@@ -65,8 +132,10 @@ mod native {
     use objc2_app_kit::NSSpellChecker;
     use objc2_foundation::{
         NSArray, NSInteger, NSOrthography, NSRange, NSString, NSTextCheckingResult,
-        NSTextCheckingType,
+        NSTextCheckingType, NSValue,
     };
+
+    use super::SpellIssue;
 
     /// Session-wide spell-document tag: scopes `ignoreWord` entries so they
     /// last for this run of the editor without touching the learned-word list.
@@ -76,12 +145,12 @@ mod native {
         *TAG.get_or_init(NSSpellChecker::uniqueSpellDocumentTag)
     }
 
-    /// Spell-check `text` asynchronously: `deliver` is called once — from an
-    /// arbitrary thread — with every misspelled word as `(start, end, word)`
+    /// Spell- and grammar-check `text` asynchronously: `deliver` is called once
+    /// — from an arbitrary thread — with every spelling and grammar issue as
     /// UTF-8 byte ranges. Non-blocking; safe to call from the main thread.
     pub fn request_check<F>(text: String, deliver: F)
     where
-        F: Fn(Vec<(usize, usize, String)>) + Send + Sync + 'static,
+        F: Fn(Vec<SpellIssue>) + Send + Sync + 'static,
     {
         let checker = NSSpellChecker::sharedSpellChecker();
         let ns = NSString::from_str(&text);
@@ -92,15 +161,91 @@ mod native {
                   _orthography: NonNull<NSOrthography>,
                   _word_count: NSInteger| {
                 let mut out = Vec::new();
+                let key_range = NSString::from_str("NSGrammarRange");
+                let key_desc = NSString::from_str("NSGrammarUserDescription");
+                let key_corr = NSString::from_str("NSGrammarCorrections");
                 // SAFETY: AppKit hands the completion handler a valid, non-null
                 // NSArray that it keeps alive for the duration of the call.
                 for result in unsafe { results.as_ref() } {
-                    if !result.resultType().contains(NSTextCheckingType::Spelling) {
-                        continue;
+                    let rtype = result.resultType();
+                    if rtype.contains(NSTextCheckingType::Spelling) {
+                        let r = result.range();
+                        if let Some((s, e)) =
+                            super::utf16_range_to_bytes(&text, r.location, r.length)
+                            && e > s
+                        {
+                            out.push(SpellIssue::Spelling {
+                                start: s,
+                                end: e,
+                                word: text[s..e].to_string(),
+                            });
+                        }
                     }
-                    let r = result.range();
-                    if let Some((s, e)) = super::utf16_range_to_bytes(&text, r.location, r.length) {
-                        out.push((s, e, text[s..e].to_string()));
+                    if rtype.contains(NSTextCheckingType::Grammar) {
+                        let base = result.range();
+                        let mut emitted_detail = false;
+                        if let Some(details) = result.grammarDetails() {
+                            for detail in details.iter() {
+                                // `NSGrammarRange` is relative to `result.range()`.
+                                let (loc, len) = detail
+                                    .objectForKey(&key_range)
+                                    .and_then(|v| {
+                                        v.downcast_ref::<NSValue>().map(|nv| {
+                                            // SAFETY: AppKit defines `NSGrammarRange`
+                                            // values as `NSValue` wrapping an `NSRange`.
+                                            unsafe { nv.rangeValue() }
+                                        })
+                                    })
+                                    .map(|dr| {
+                                        (base.location.saturating_add(dr.location), dr.length)
+                                    })
+                                    .unwrap_or((base.location, base.length));
+                                let description = detail
+                                    .objectForKey(&key_desc)
+                                    .and_then(|v| {
+                                        v.downcast_ref::<NSString>().map(|s| s.to_string())
+                                    })
+                                    .unwrap_or_default();
+                                let suggestions = detail
+                                    .objectForKey(&key_corr)
+                                    .and_then(|v| {
+                                        v.downcast_ref::<NSArray>().map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|elem| {
+                                                    elem.downcast_ref::<NSString>()
+                                                        .map(|s| s.to_string())
+                                                })
+                                                .collect::<Vec<String>>()
+                                        })
+                                    })
+                                    .unwrap_or_default();
+                                if let Some((s, e)) = super::utf16_range_to_bytes(&text, loc, len)
+                                    && e > s
+                                {
+                                    out.push(SpellIssue::Grammar {
+                                        start: s,
+                                        end: e,
+                                        text: text[s..e].to_string(),
+                                        description,
+                                        suggestions,
+                                    });
+                                    emitted_detail = true;
+                                }
+                            }
+                        }
+                        if !emitted_detail
+                            && let Some((s, e)) =
+                                super::utf16_range_to_bytes(&text, base.location, base.length)
+                            && e > s
+                        {
+                            out.push(SpellIssue::Grammar {
+                                start: s,
+                                end: e,
+                                text: text[s..e].to_string(),
+                                description: String::new(),
+                                suggestions: Vec::new(),
+                            });
+                        }
                     }
                 }
                 deliver(out);
@@ -112,7 +257,7 @@ mod native {
             checker.requestCheckingOfString_range_types_options_inSpellDocumentWithTag_completionHandler(
                 &ns,
                 range,
-                NSTextCheckingType::Spelling.0,
+                NSTextCheckingType::Spelling.0 | NSTextCheckingType::Grammar.0,
                 None,
                 document_tag(),
                 Some(&block),
@@ -150,9 +295,11 @@ pub use native::{guesses, learn, request_check};
 
 #[cfg(not(target_os = "macos"))]
 mod stub {
+    use super::SpellIssue;
+
     pub fn request_check<F>(_text: String, deliver: F)
     where
-        F: Fn(Vec<(usize, usize, String)>) + Send + Sync + 'static,
+        F: Fn(Vec<SpellIssue>) + Send + Sync + 'static,
     {
         deliver(Vec::new());
     }
@@ -207,7 +354,7 @@ pub fn learn_async(word: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::utf16_range_to_bytes;
+    use super::{SpellIssue, format_issues, utf16_range_to_bytes};
 
     #[test]
     fn utf16_offsets_map_to_bytes_across_multibyte_chars() {
@@ -221,6 +368,28 @@ mod tests {
         assert_eq!(utf16_range_to_bytes(astral, 2, 1), Some((4, 5)));
         // Range ending at end-of-string.
         assert_eq!(utf16_range_to_bytes("ab", 1, 1), Some((1, 2)));
+    }
+
+    #[test]
+    fn format_issues_encodes_spelling_and_grammar_rows() {
+        let out = format_issues(&[
+            SpellIssue::Spelling {
+                start: 0,
+                end: 6,
+                word: "helllo".into(),
+            },
+            SpellIssue::Grammar {
+                start: 10,
+                end: 17,
+                text: "a apple".into(),
+                description: "Use 'an'\tbefore\nvowels".into(),
+                suggestions: vec!["an apple".into(), "the apple".into()],
+            },
+        ]);
+        assert_eq!(
+            out,
+            "0\t6\thelllo\n10\t17\ta apple\tgrammar\tUse 'an' before vowels\tan apple\tthe apple"
+        );
     }
 
     #[cfg(target_os = "macos")]

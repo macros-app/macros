@@ -28,31 +28,41 @@
 ;; bundled themes re-declare both (load-theme wipes all face attributes).
 (define (spell--register-faces)
   (set-face "spell-error" "#f14c4c")
-  (set-face-wavy "spell-error" #t))
+  (set-face-wavy "spell-error" #t)
+  (set-face "grammar-error" "#3794ff")
+  (set-face-wavy "grammar-error" #t))
 (spell--register-faces)
 
 ;; --- state ----------------------------------------------------------------------
-(define *spell-backend* #f)           ; 'native | 'pipe, resolved on first enable
-(define *spell-delay* 400)            ; recheck debounce (ms)
-(define *spell-errors* '())           ; ((start end word) ...) absolute bytes, ascending
-(define *spell-errors-buffer* "")     ; buffer the ranges belong to
-(define *spell-suggest-cache* (hash)) ; word -> suggestions, from the last pipe pass
-(define *spell-auto-exts* '())        ; find-file auto-enable extensions
-(define *spell-ignored* '())          ; words accepted for this session (both backends)
+(define *spell-backend* #f)             ; 'native | 'pipe, resolved on first enable
+(define *spell-delay* 400)              ; recheck debounce (ms)
+(define *spell-errors* '())             ; ((start end word) ...) absolute bytes, ascending
+(define *spell-grammar-errors* '())     ; ((start end text description suggestions) ...)
+(define *spell-errors-buffer* "")       ; buffer the ranges belong to
+(define *spell-suggest-cache* (hash))   ; word -> suggestions, from the last pipe pass
+(define *spell-auto-exts* '())          ; find-file auto-enable extensions
+(define *spell-ignored* '())            ; words accepted for this session (both backends)
+(define *spell-ignored-grammar* '())    ; grammar phrases ignored for this session
 
 ;; On/off is the buffer's mode stack (spell-mode is a real stack entry). Reads
 ;; the PRE-command snapshot — see the caveat in minor-mode.scm — so code that
 ;; runs in the same command as the toggle must not gate on it.
 (define (spell--on?) (minor-mode-active? 'spell-mode))
 
-;; The cached error list, valid only for the buffer it was computed in.
+;; The cached error lists, valid only for the buffer they were computed in.
 (define (spell--errors)
   (if (equal? *spell-errors-buffer* (current-buffer)) *spell-errors* '()))
+(define (spell--grammar-errors)
+  (if (equal? *spell-errors-buffer* (current-buffer)) *spell-grammar-errors* '()))
 ;; Store a fresh error list, dropping session-ignored words — the single
 ;; choke point through which every backend's results flow.
 (define (spell--set-errors errors)
   (set! *spell-errors*
         (filter (lambda (e) (not (member (nth e 2) *spell-ignored*))) errors))
+  (set! *spell-errors-buffer* (current-buffer)))
+(define (spell--set-grammar-errors errors)
+  (set! *spell-grammar-errors*
+        (filter (lambda (e) (not (member (nth e 2) *spell-ignored-grammar*))) errors))
   (set! *spell-errors-buffer* (current-buffer)))
 
 ;; --- configuration ----------------------------------------------------------------
@@ -83,10 +93,15 @@
 ;; --- painting ---------------------------------------------------------------------
 (define (spell--repaint)
   (clear-overlay-faces-matching "spell-error")
+  (clear-overlay-faces-matching "grammar-error")
   ;; One batched overlay-set-faces call — a prose buffer can carry hundreds of
   ;; squiggles, and per-span overlay-set-face calls dominated the repaint.
+  ;; Paint grammar first so a misspelling inside a grammar clause keeps its red
+  ;; squiggle on top.
   (overlay-set-faces
-    (map (lambda (e) (list (nth e 0) (nth e 1) "spell-error")) (spell--errors))))
+    (append
+      (map (lambda (e) (list (nth e 0) (nth e 1) "grammar-error")) (spell--grammar-errors))
+      (map (lambda (e) (list (nth e 0) (nth e 1) "spell-error")) (spell--errors)))))
 
 ;; Cache and paint a backend's finished result set, whose byte offsets were
 ;; computed against `buffer` at edit tick `tick` — both captured when the text
@@ -97,11 +112,12 @@
 ;; guard-buffer-tick covers the last gap — an edit between this eval and the
 ;; moment its overlay commands apply makes Rust drop the paint whole and
 ;; dispatch `spell--schedule` to reschedule.
-(define (spell--apply-results errors tick buffer)
+(define (spell--apply-results errors grammar-errors tick buffer)
   (if (and (equal? buffer (current-buffer)) (= tick (buffer-tick)))
       (begin
         (guard-buffer-tick buffer tick "spell--schedule")
         (spell--set-errors errors)
+        (spell--set-grammar-errors grammar-errors)
         (spell--repaint))
       (spell--schedule)))
 
@@ -123,20 +139,38 @@
                 (list (list start (buffer-tick) (current-buffer)))))
   (spell-check-text text "spell--native-apply"))
 
-;; Callback: "start\tend\tword" rows, byte offsets relative to the checked text.
+;; Drop the first `n` elements of `lst` (safe if `lst` is shorter than `n`).
+(define (spell--drop lst n)
+  (if (or (<= n 0) (null? lst))
+      lst
+      (spell--drop (cdr lst) (- n 1))))
+
+;; Callback:
+;;   - Spelling row: "start\tend\tword"
+;;   - Grammar row:  "start\tend\ttext\tgrammar\tdescription[\tsug1\tsug2...]"
+;; Byte offsets are relative to the checked text.
 (define (spell--native-apply rows)
   (unless (null? *spell-native-fifo*)
     (let* ((entry (car *spell-native-fifo*))
            (base (nth entry 0)))
       (set! *spell-native-fifo* (cdr *spell-native-fifo*))
-      (spell--apply-results
-       (map (lambda (row)
-              (let ((p (split-many row "\t")))
-                (list (+ base (string->number (nth p 0)))
-                      (+ base (string->number (nth p 1)))
-                      (nth p 2))))
-            (non-empty-lines rows))
-       (nth entry 1) (nth entry 2)))))
+      (let loop ((lines (non-empty-lines rows)) (spell '()) (grammar '()))
+        (if (null? lines)
+            (spell--apply-results (reverse spell) (reverse grammar)
+                                  (nth entry 1) (nth entry 2))
+            (let* ((p (split-many (car lines) "\t"))
+                   (s (+ base (string->number (nth p 0))))
+                   (e (+ base (string->number (nth p 1))))
+                   (text (nth p 2)))
+              (if (and (>= (length p) 4) (equal? (nth p 3) "grammar"))
+                  (let ((desc (if (>= (length p) 5) (nth p 4) ""))
+                        (sugs (filter (lambda (x) (not (equal? x "")))
+                                      (spell--drop p 5))))
+                    (loop (cdr lines) spell
+                          (cons (list s e text desc sugs) grammar)))
+                  (loop (cdr lines)
+                        (cons (list s e text) spell)
+                        grammar))))))))
 
 ;; --- pipe backend (aspell/hunspell/enchant -a) --------------------------------------
 ;; One persistent process; each buffer line is sent `^`-escaped, and the
@@ -220,7 +254,7 @@
          (when (nth entry 2)
            (let ((acc (reverse *spell-pipe-acc*)))
              (set! *spell-pipe-acc* '())
-             (spell--apply-results acc (nth entry 3) (nth entry 4)))))))
+             (spell--apply-results acc '() (nth entry 3) (nth entry 4)))))))
     (else #f)))
 
 ;; Parse one ispell record against the line context `(line-start line-text _)`:
@@ -318,7 +352,9 @@
       (begin
         (disable-minor-mode "spell-mode")
         (spell--set-errors '())
+        (spell--set-grammar-errors '())
         (clear-overlay-faces-matching "spell-error")
+        (clear-overlay-faces-matching "grammar-error")
         (message "spell-mode off"))
       (begin
         (unless *spell-backend* (set! *spell-backend* (spell--resolve-backend)))
@@ -358,8 +394,12 @@
   (let loop ((lines (non-empty-lines rows)))
     (if (null? lines)
         (message "No more spelling errors")
-        (let ((p (split-many (car lines) "\t")))
-          (if (member (nth p 2) *spell-ignored*)
+        (let* ((p (split-many (car lines) "\t"))
+               (is-grammar (and (>= (length p) 4) (equal? (nth p 3) "grammar")))
+               (ignored (if is-grammar
+                            (member (nth p 2) *spell-ignored-grammar*)
+                            (member (nth p 2) *spell-ignored*))))
+          (if ignored
               (loop (cdr lines))
               (goto-char (+ *spell-next-base* (string->number (nth p 0)))))))))
 
@@ -382,6 +422,12 @@
 ;; --- corrections ----------------------------------------------------------------
 (define (spell--error-at pos)
   (let loop ((es (spell--errors)))
+    (cond ((null? es) #f)
+          ((and (<= (car (car es)) pos) (< pos (nth (car es) 1))) (car es))
+          (else (loop (cdr es))))))
+
+(define (spell--grammar-error-at pos)
+  (let loop ((es (spell--grammar-errors)))
     (cond ((null? es) #f)
           ((and (<= (car (car es)) pos) (< pos (nth (car es) 1))) (car es))
           (else (loop (cdr es))))))
@@ -412,6 +458,14 @@
   (spell--repaint)
   (message (string-append "Ignoring: " word)))
 
+;; Accept a grammar phrase for this session only.
+(define (spell--ignore-grammar text)
+  (unless (member text *spell-ignored-grammar*)
+    (set! *spell-ignored-grammar* (cons text *spell-ignored-grammar*)))
+  (spell--set-grammar-errors (spell--grammar-errors))
+  (spell--repaint)
+  (message "Ignored grammar suggestion"))
+
 ;; Corrections as a Helm session: RET replaces the word with the selected
 ;; suggestion; M-a offers "add to dictionary" / "ignore" for the ORIGINAL
 ;; word (so a suggestion doesn't have to be picked to accept the spelling).
@@ -430,6 +484,23 @@
                               (list (string-append "Ignore \"" word "\" this session")
                                     (callback->name (lambda (_) (spell--ignore word))))))))))
 
+(define (spell--offer-grammar-corrections text start end desc suggestions)
+  (let ((heading (if (equal? desc "")
+                     (string-append "Grammar: " text)
+                     (string-append "Grammar: " desc))))
+    (if (null? suggestions)
+        (message heading)
+        (helm (list (list heading
+                          suggestions
+                          (list (list "Replace"
+                                      (callback->name
+                                       (lambda (choice)
+                                         (replace-region start end choice)
+                                         (spell--schedule))))
+                                (list "Ignore this session"
+                                      (callback->name
+                                       (lambda (_) (spell--ignore-grammar text)))))))))))
+
 ;; Stash for the native suggestion round-trip (one interactive query at a time).
 (define *spell-offer* #f)
 (define (spell--suggest-apply rows)
@@ -438,22 +509,79 @@
       (set! *spell-offer* #f)
       (offer (non-empty-lines rows)))))
 
+;; Find a cached grammar error matching `pos`, or falling back to matching `text`
+;; (covers edits that shifted the Rust overlay before the debounced recheck ran).
+(define (spell--grammar-error-near pos text)
+  (or (spell--grammar-error-at pos)
+      (let loop ((es (spell--grammar-errors)))
+        (cond ((null? es) #f)
+              ((equal? (nth (car es) 2) text) (car es))
+              (else (loop (cdr es)))))))
+
+;; Context-menu query invoked by Rust on right-click over a spell or grammar
+;; squiggle. Receives Rust's live (edit-adjusted) span `(start end text)` so
+;; right-clicking right after an edit still resolves before the recheck timer
+;; fires. Delivers results via `context-menu-set-prose`.
+(define *spell-ctx-offer* #f)
+(define (spell--ctx-suggest-apply rows)
+  (when *spell-ctx-offer*
+    (let ((offer *spell-ctx-offer*))
+      (set! *spell-ctx-offer* #f)
+      (offer (non-empty-lines rows)))))
+
+(define (spell--context-menu-query seq is-grammar start end text)
+  (if is-grammar
+      (let ((ge (spell--grammar-error-near start text)))
+        (if ge
+            (context-menu-set-prose seq "grammar" start end text
+                                    (nth ge 3) (nth ge 4))
+            (context-menu-set-prose seq "grammar" start end text "" '())))
+      (if (eq? *spell-backend* 'native)
+          (begin
+            (set! *spell-ctx-offer*
+                  (lambda (sugs)
+                    (context-menu-set-prose seq "spell" start end text "" sugs)))
+            (spell-suggest text "spell--ctx-suggest-apply"))
+          (let ((cached (hash-try-get *spell-suggest-cache* text)))
+            (context-menu-set-prose seq "spell" start end text ""
+                                    (if cached cached '()))))))
+
 (define-command (spell-correct-word)
-  (let ((r (spell--word-range)))
-    (if (not r)
-        (message "No word at point")
-        (let* ((start (car r))
-               (end (cdr r))
-               (word (buffer-substring start end)))
-          (if (eq? *spell-backend* 'native)
-              (begin
-                (set! *spell-offer*
-                      (lambda (suggestions)
-                        (spell--offer-corrections word start end suggestions)))
-                (spell-suggest word "spell--suggest-apply"))
-              (let ((cached (hash-try-get *spell-suggest-cache* word)))
-                (spell--offer-corrections word start end
-                                          (if cached cached '()))))))))
+  (let ((se (spell--error-at (point)))
+        (ge (spell--grammar-error-at (point))))
+    (cond
+      (se
+       (let ((start (nth se 0))
+             (end (nth se 1))
+             (word (nth se 2)))
+         (if (eq? *spell-backend* 'native)
+             (begin
+               (set! *spell-offer*
+                     (lambda (suggestions)
+                       (spell--offer-corrections word start end suggestions)))
+               (spell-suggest word "spell--suggest-apply"))
+             (let ((cached (hash-try-get *spell-suggest-cache* word)))
+               (spell--offer-corrections word start end
+                                         (if cached cached '()))))))
+      (ge
+       (spell--offer-grammar-corrections
+        (nth ge 2) (nth ge 0) (nth ge 1) (nth ge 3) (nth ge 4)))
+      (else
+       (let ((r (evil-word-at-point)))
+         (if (not r)
+             (message "No word at point")
+             (let* ((start (car r))
+                    (end (cdr r))
+                    (word (buffer-substring start end)))
+               (if (eq? *spell-backend* 'native)
+                   (begin
+                     (set! *spell-offer*
+                           (lambda (suggestions)
+                             (spell--offer-corrections word start end suggestions)))
+                     (spell-suggest word "spell--suggest-apply"))
+                   (let ((cached (hash-try-get *spell-suggest-cache* word)))
+                     (spell--offer-corrections word start end
+                                               (if cached cached '())))))))))))
 
 ;; Run `action` on the word at point, or complain if there isn't one.
 (define (spell--with-word-at-point action)

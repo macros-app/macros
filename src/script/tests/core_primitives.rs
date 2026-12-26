@@ -722,6 +722,93 @@ fn spell_result_batches_are_guarded() {
 }
 
 #[test]
+fn spell_grammar_rows_paint_squiggles_and_answer_context_menu_queries() {
+    let (engine, _rx) = ScriptEngine::new();
+    for src in crate::runtime::startup_scripts() {
+        engine.eval(src).expect("a startup script failed to load");
+    }
+    engine.set_snapshot(EditorSnapshot {
+        name: "draft.md".into(),
+        tick: 3,
+        text: Rope::from_str("helllo a apple\n"),
+        visible_lines: (0, 0),
+        minor_modes: "".into(),
+        ..Default::default()
+    });
+    let _ = engine.eval("(set! *spell-backend* 'native)").unwrap();
+    engine.eval("(spell-mode)").unwrap();
+    engine.set_snapshot(EditorSnapshot {
+        name: "draft.md".into(),
+        tick: 3,
+        text: Rope::from_str("helllo a apple\n"),
+        visible_lines: (0, 0),
+        minor_modes: "spell-mode".into(),
+        ..Default::default()
+    });
+
+    // Feed both a spelling row and a grammar row.
+    let cmds = engine
+        .eval(
+            r#"(spell--native-apply "0\t6\thelllo\n7\t14\ta apple\tgrammar\tUse 'an'\tan apple\tthe apple")"#,
+        )
+        .unwrap()
+        .commands;
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::OverlayFace { start: 0, end: 6, face } if face == "spell-error"
+        )),
+        "expected spell-error overlay: {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::OverlayFace { start: 7, end: 14, face } if face == "grammar-error"
+        )),
+        "expected grammar-error overlay: {cmds:?}"
+    );
+
+    // Querying the context menu on the grammar squiggle emits ContextMenuSetProse directly.
+    let cmds = engine
+        .eval(r#"(spell--context-menu-query 42 #t 7 14 "a apple")"#)
+        .unwrap()
+        .commands;
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::ContextMenuSetProse(args)
+                if args.seq == 42
+                    && args.kind == "grammar"
+                    && args.start == 7
+                    && args.end == 14
+                    && args.description == "Use 'an'"
+                    && args.suggestions == vec!["an apple".to_string(), "the apple".to_string()]
+        )),
+        "expected grammar context menu payload: {cmds:?}"
+    );
+
+    // Ignoring the grammar phrase removes it and clears its overlay on repaint.
+    let cmds = engine
+        .eval(r#"(spell--ignore-grammar "a apple")"#)
+        .unwrap()
+        .commands;
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::ClearOverlayFacesMatching(f) if f == "grammar-error"
+        )),
+        "expected grammar-error clear: {cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::OverlayFace { face, .. } if face == "grammar-error"
+        )),
+        "ignored grammar phrase must not repaint: {cmds:?}"
+    );
+}
+
+#[test]
 fn spell_corrections_open_a_helm_session_with_actions() {
     let (engine, _rx) = ScriptEngine::new();
     for src in crate::runtime::startup_scripts() {

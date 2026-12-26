@@ -164,10 +164,12 @@
 (set-face "tabulated-header" "#66d9ef")
 (set-face "projectile-modeline" "#66d9ef")
 
-;; spell.scm — misspelled-word squiggle (wavy is an attribute, so it is
-;; re-declared here: load-theme wipes attributes along with colors).
+;; spell.scm — misspelled-word and grammar squiggles (wavy is an attribute, so it
+;; is re-declared here: load-theme wipes attributes along with colors).
 (set-face "spell-error" "#f14c4c")
 (set-face-wavy "spell-error" #t)
+(set-face "grammar-error" "#3794ff")
+(set-face-wavy "grammar-error" #t)
 
 ;; dap.scm / ui-dap.scm — debugger faces (breakpoint gutter dots, the stopped
 ;; line, inline locals, the *dap* panel).

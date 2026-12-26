@@ -61,6 +61,33 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
     }
+    // `(context-menu-set-prose seq kind start end text description suggestions)` —
+    // populate the open right-click context menu's spelling or grammar section.
+    {
+        let q = queue.clone();
+        reg.register_fn(
+            "context-menu-set-prose",
+            move |seq: isize,
+                  kind: String,
+                  start: isize,
+                  end: isize,
+                  text: String,
+                  description: String,
+                  StringList(suggestions): StringList| {
+                q.push(EditorCommand::ContextMenuSetProse(Box::new(
+                    crate::script::ContextMenuProseArgs {
+                        seq: seq.max(0) as u64,
+                        kind,
+                        start: start.max(0) as usize,
+                        end: end.max(0) as usize,
+                        text,
+                        description,
+                        suggestions,
+                    },
+                )));
+            },
+        );
+    }
     // `(open-settings)` — open (or focus) the native Settings GUI window.
     register_nullary(reg, queue, "open-settings", EditorCommand::OpenSettings);
 }
