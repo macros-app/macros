@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use gpui::{App, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{App, Bounds, Context, Entity, Pixels, SharedString, Window, div, prelude::*, px};
 
 use crate::editor::Editor;
 use crate::theme::Theme;
@@ -100,6 +102,19 @@ pub struct Workspace {
     /// Last active tab identity `(is_remote, host_label, tab_label)` used to
     /// auto-scroll the active buffer pill tab into view when switching buffers.
     last_active_tab: Option<(bool, SharedString, SharedString)>,
+    /// Last painted window bounds of each title-bar tab pill (by index) so the
+    /// tab hover popover anchors directly beneath the hovered tab even when the
+    /// strip is horizontally scrolled.
+    tab_pill_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Index of the title-bar tab whose hover popover is currently shown.
+    hovered_tab_popover: Option<usize>,
+    /// Whether the pointer is currently over the hovered tab pill itself.
+    tab_pill_hovered: Option<usize>,
+    /// Whether the pointer is currently over the tab hover popover card.
+    tab_popover_hovered: bool,
+    /// Monotonic token cancelling pending hover-dismiss timers when the pointer
+    /// moves smoothly between a tab pill and its popover.
+    tab_popover_seq: u64,
 }
 
 impl Workspace {
@@ -118,6 +133,11 @@ impl Workspace {
             window_appearance_observer: None,
             tabs_scroll_handle: gpui::ScrollHandle::new(),
             last_active_tab: None,
+            tab_pill_bounds: Rc::new(RefCell::new(HashMap::new())),
+            hovered_tab_popover: None,
+            tab_pill_hovered: None,
+            tab_popover_hovered: false,
+            tab_popover_seq: 0,
         }
     }
 
@@ -564,10 +584,13 @@ impl Render for Workspace {
             }
             // Non-occluding spacer: reserves a draggable handle on the right
             // even when many buffer tabs are open, and pushes the update pill
-            // flush to the right edge.
+            // and "+" new-workspace button flush to the right edge.
             row = row.child(div().flex_1().min_w(px(24.)).h_full());
             if let Some(pill) = update_pill {
                 row = row.child(pill);
+            }
+            if !buffer_switcher.trigger_remote {
+                row = row.child(self.render_new_workspace_tab_button(colors, cx));
             }
             title_bar = title_bar.child(row);
         }
@@ -626,6 +649,8 @@ impl Render for Workspace {
             root = root.child(self.render_app_menubar_backdrop(cx));
         } else if buffer_switcher.open {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));
+        } else if let Some(popover) = self.render_tab_hover_popover(&titlebar_tabs, colors, cx) {
+            root = root.child(popover);
         }
         match client_tiling {
             Some(tiling) => client_frame(root, tiling, colors.dim.opacity(0.4), window),

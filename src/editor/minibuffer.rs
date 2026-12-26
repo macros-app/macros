@@ -612,6 +612,9 @@ impl Editor {
                     self.echo("", cx);
                 } else if self.script.command_names().iter().any(|c| c == &input) {
                     self.note_command(&input);
+                    if Self::is_new_term_command(&input) {
+                        self.split_right_for_minibuffer_open(cx);
+                    }
                     self.run_script(&format!("({input})"), cx);
                 } else {
                     self.echo(format!("[No match: {input}]"), cx);
@@ -619,6 +622,7 @@ impl Editor {
             }
             MinibufferPurpose::FindFile => {
                 if !input.is_empty() {
+                    self.prepare_right_split_for_file(&input, cx);
                     self.find_file(&input, cx);
                 }
             }
@@ -733,14 +737,25 @@ impl Editor {
             MinibufferPurpose::SchemeCallback(callback)
             | MinibufferPurpose::SchemeCompleting(callback)
             | MinibufferPurpose::SchemeCompletingDynamic(callback) => {
+                if !input.is_empty()
+                    && matches!(
+                        callback.as_str(),
+                        "term-run-command" | "helm--open-remote-file-cb"
+                    )
+                {
+                    self.split_right_for_minibuffer_open(cx);
+                }
                 // Pass the entered text to the Scheme callback.
                 self.publish_point();
                 self.script.dispatch_action(&callback, Some(&input));
             }
             MinibufferPurpose::SchemeReadFile(callback) => {
+                let expanded = expand_path(&input);
+                if !input.is_empty() && callback == "hex-find-file" {
+                    self.prepare_right_split_for_file(&expanded, cx);
+                }
                 self.publish_point();
-                self.script
-                    .dispatch_action(&callback, Some(&expand_path(&input)));
+                self.script.dispatch_action(&callback, Some(&expanded));
             }
             MinibufferPurpose::SchemeYesNo(callback) => {
                 let answer = if is_yes(&input) { "yes" } else { "no" };

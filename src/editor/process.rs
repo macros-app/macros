@@ -97,6 +97,13 @@ impl Editor {
         }
     }
 
+    /// Whether any live subprocess is currently bound to buffer `name`.
+    pub(super) fn has_running_process_for_buffer(&self, name: &str) -> bool {
+        self.processes
+            .values()
+            .any(|h| h.buffer.as_deref() == Some(name) && !h.exited())
+    }
+
     /// Terminate every process bound to buffer `name` (it's being killed). The
     /// exit callbacks still fire as each one is reaped.
     pub(super) fn kill_processes_for_buffer(&mut self, name: &str) {

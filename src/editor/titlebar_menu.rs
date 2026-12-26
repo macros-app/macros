@@ -181,9 +181,31 @@ pub struct BufferSwitcherView {
     pub scroll_offset: f32,
 }
 
-/// Target buffer represented by a title-bar buffer pill tab.
+/// Shorten a filesystem path by replacing the user's home directory prefix with `~`.
+fn shorten_home_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_str = home.to_string_lossy();
+        let home_trimmed = home_str.trim_end_matches(['/', '\\']);
+        if !home_trimmed.is_empty() && raw.starts_with(home_trimmed) {
+            let rest = &raw[home_trimmed.len()..];
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            if rest.starts_with('/') || rest.starts_with('\\') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    raw.into_owned()
+}
+
+/// Target buffer or workspace represented by a title-bar pill tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TitlebarTabTarget {
+    Workspace {
+        id: u64,
+    },
     Local {
         name: String,
     },
@@ -198,11 +220,27 @@ pub enum TitlebarTabTarget {
     },
 }
 
-/// One buffer pill tab rendered to the right of the main workspace switcher.
+/// One buffer/panel entry displayed in a title-bar tab's hover popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitlebarTabBufferItem {
+    pub title: SharedString,
+    pub icon: TabIcon,
+    pub active: bool,
+    pub running: bool,
+    pub pane_id: Option<usize>,
+}
+
+/// One pill tab rendered to the right of the main workspace switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitlebarTab {
     pub label: SharedString,
+    pub subtitle: Option<SharedString>,
     pub icon: TabIcon,
+    /// Ordered panel icons (first buffer opened first). When `icons.len() >= 2`,
+    /// rendered as a collapsed tilted stack.
+    pub icons: Vec<TabIcon>,
+    /// Buffers/panels inside this tab, shown in the hover popover.
+    pub buffers: Vec<TitlebarTabBufferItem>,
     pub active: bool,
     pub modified: bool,
     pub dimmed: bool,
@@ -702,9 +740,70 @@ impl Editor {
         }
     }
 
-    /// Ordered buffer pill tabs for the currently active host/workspace:
-    /// - When a local buffer is selected, returns all local buffers (stably
-    ///   ordered by document creation id).
+    /// Directory associated with `doc` (terminal CWD or file's parent directory).
+    fn doc_directory(&self, doc: &Document) -> Option<std::path::PathBuf> {
+        if buffers::is_terminal_doc(doc)
+            && doc.remote.is_none()
+            && let Some(cwd) = self
+                .terminals
+                .values()
+                .find(|t| t.buffer_name == doc.name)
+                .and_then(|t| t.cwd.clone())
+        {
+            return Some(cwd);
+        }
+        doc.path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+    }
+
+    /// Whether `doc` currently has an active running command or subprocess.
+    fn doc_is_running(&self, doc: &Document) -> bool {
+        if buffers::is_terminal_doc(doc) && doc.remote.is_none() {
+            return self
+                .terminals
+                .values()
+                .find(|t| t.buffer_name == doc.name)
+                .is_some_and(|t| {
+                    !t.exited
+                        && (t.command_running
+                            || !t.is_shell_launch
+                            || crate::terminal_name::format_foreground_command(&t.foreground_args)
+                                .is_some())
+                });
+        }
+        self.has_running_process_for_buffer(&doc.name)
+    }
+
+    /// Build a hover-popover entry for `doc`.
+    fn tab_buffer_item_for_doc(
+        &self,
+        doc: &Document,
+        active: bool,
+        pane_id: Option<usize>,
+    ) -> TitlebarTabBufferItem {
+        let icon = self.tab_icon_for_doc(doc);
+        let display_name = doc
+            .remote
+            .as_deref()
+            .map_or(doc.name.as_str(), |r| r.remote_name.as_str());
+        TitlebarTabBufferItem {
+            title: SharedString::from(display_name.to_string()),
+            icon,
+            active,
+            running: self.doc_is_running(doc),
+            pane_id,
+        }
+    }
+
+    /// Ordered workspace / buffer pill tabs for the currently active host:
+    /// - When a local buffer is selected, each multi-panel workspace collapses
+    ///   all of its panels into one workspace tab (with stacked tilted icons in
+    ///   pane-creation order and a hover popover listing every panel). Single-pane
+    ///   workspaces and any unattached non-special local buffers appear stably
+    ///   alongside them.
     /// - When a remote host buffer is selected, returns only that remote host's
     ///   buffers (connected host's shared buffers ordered by `buf_id`, plus any
     ///   locally-open proxy buffers for that host not already listed).
@@ -730,9 +829,19 @@ impl Editor {
                     let icon = self.tab_icon_for_remote_summary(&summary);
                     let is_active = active_remote.remote_buf_id == summary.buf_id
                         || active_remote.remote_name == summary.name;
+                    let item = TitlebarTabBufferItem {
+                        title: SharedString::from(summary.name.clone()),
+                        icon,
+                        active: is_active,
+                        running: false,
+                        pane_id: None,
+                    };
                     tabs.push(TitlebarTab {
                         label: summary.name.clone().into(),
+                        subtitle: None,
                         icon,
+                        icons: vec![icon],
+                        buffers: vec![item],
                         active: is_active,
                         modified: summary.modified,
                         dimmed: false,
@@ -759,10 +868,16 @@ impl Editor {
                 let Some(remote) = doc.remote.as_deref() else {
                     continue;
                 };
+                let icon = self.tab_icon_for_doc(doc);
+                let is_active = doc.id == self.active.id;
+                let item = self.tab_buffer_item_for_doc(doc, is_active, None);
                 tabs.push(TitlebarTab {
                     label: remote.remote_name.clone().into(),
-                    icon: self.tab_icon_for_doc(doc),
-                    active: doc.id == self.active.id,
+                    subtitle: None,
+                    icon,
+                    icons: vec![icon],
+                    buffers: vec![item],
+                    active: is_active,
                     modified: doc.modified,
                     dimmed: remote.disconnected || !connected,
                     target: TitlebarTabTarget::LocalProxy {
@@ -774,32 +889,146 @@ impl Editor {
 
             tabs
         } else {
-            let mut local_docs: Vec<&Document> = self
-                .docs()
-                .filter(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
-                .collect();
-            local_docs.sort_by_key(|d| d.id);
-            local_docs
-                .into_iter()
-                .map(|doc| TitlebarTab {
-                    label: doc.name.clone().into(),
-                    icon: self.tab_icon_for_doc(doc),
-                    active: doc.id == self.active.id,
-                    modified: doc.modified,
+            // Simple single-workspace, single-pane mode: preserve stable
+            // document-id ordering across open local buffers so switching
+            // buffers without splits never reorders tabs.
+            let single_pane_single_ws = self.workspace_tabs.len() == 1 && self.panes.len() == 1;
+            if single_pane_single_ws {
+                let mut local_docs: Vec<&Document> = self
+                    .docs()
+                    .filter(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
+                    .collect();
+                local_docs.sort_by_key(|d| d.id);
+                return local_docs
+                    .into_iter()
+                    .map(|doc| {
+                        let icon = self.tab_icon_for_doc(doc);
+                        let is_active = doc.id == self.active.id;
+                        let item = self.tab_buffer_item_for_doc(doc, is_active, None);
+                        TitlebarTab {
+                            label: doc.name.clone().into(),
+                            subtitle: None,
+                            icon,
+                            icons: vec![icon],
+                            buffers: vec![item],
+                            active: is_active,
+                            modified: doc.modified,
+                            dimmed: false,
+                            target: TitlebarTabTarget::Local {
+                                name: doc.name.clone(),
+                            },
+                        }
+                    })
+                    .collect();
+            }
+
+            // Multi-panel workspace or multi-workspace mode: each workspace tab
+            // represents all panels in its view (collapsed stacked tilted icons
+            // in pane-open order + hover popover listing every panel).
+            let mut tabs = Vec::new();
+
+            for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+                let is_active_ws = ws_idx == self.active_workspace_idx;
+                let (panes_slice, selected_pane) = if is_active_ws {
+                    (&self.panes, self.selected_pane)
+                } else {
+                    (&ws.panes, ws.selected_pane)
+                };
+                if panes_slice.is_empty() {
+                    continue;
+                }
+                let mut ordered_panes: Vec<&Pane> = panes_slice.iter().collect();
+                ordered_panes.sort_by_key(|p| p.id);
+
+                let mut icons = Vec::with_capacity(ordered_panes.len());
+                let mut items = Vec::with_capacity(ordered_panes.len());
+                let mut any_modified = false;
+                let mut any_non_special = false;
+                let mut first_dir: Option<std::path::PathBuf> = None;
+
+                for pane in &ordered_panes {
+                    let doc = self.doc_by_name(&pane.buffer).unwrap_or(&self.active);
+                    if !is_special_doc(doc) {
+                        any_non_special = true;
+                    }
+                    if doc.modified {
+                        any_modified = true;
+                    }
+                    if first_dir.is_none() {
+                        first_dir = self.doc_directory(doc);
+                    }
+                    let icon = self.tab_icon_for_doc(doc);
+                    icons.push(icon);
+                    items.push(self.tab_buffer_item_for_doc(
+                        doc,
+                        pane.id == selected_pane,
+                        Some(pane.id),
+                    ));
+                }
+
+                if self.workspace_tabs.len() == 1
+                    && ordered_panes.len() == 1
+                    && !show_special
+                    && !any_non_special
+                {
+                    continue;
+                }
+
+                let primary_icon = icons.first().copied().unwrap_or(TabIcon::File);
+                let first_doc = self
+                    .doc_by_name(&ordered_panes[0].buffer)
+                    .unwrap_or(&self.active);
+                let (label, subtitle) = if ordered_panes.len() >= 2 {
+                    if let Some(dir) = &first_dir {
+                        let folder = dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| first_doc.name.clone());
+                        (
+                            SharedString::from(folder),
+                            Some(SharedString::from(shorten_home_path(dir))),
+                        )
+                    } else {
+                        (
+                            SharedString::from(first_doc.name.clone()),
+                            Some(SharedString::from(format!(
+                                "{} panels",
+                                ordered_panes.len()
+                            ))),
+                        )
+                    }
+                } else {
+                    (SharedString::from(first_doc.name.clone()), None)
+                };
+
+                tabs.push(TitlebarTab {
+                    label,
+                    subtitle,
+                    icon: primary_icon,
+                    icons,
+                    buffers: items,
+                    active: is_active_ws,
+                    modified: any_modified,
                     dimmed: false,
-                    target: TitlebarTabTarget::Local {
-                        name: doc.name.clone(),
-                    },
-                })
-                .collect()
+                    target: TitlebarTabTarget::Workspace { id: ws.id },
+                });
+            }
+
+            tabs
         }
     }
 
-    /// Activate (switch to / open) the buffer represented by a title-bar pill tab.
+    /// Activate (switch to / open) the workspace or buffer represented by a
+    /// title-bar pill tab.
     pub fn titlebar_tab_activate(&mut self, target: &TitlebarTabTarget, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold();
         match target {
+            TitlebarTabTarget::Workspace { id } => {
+                self.switch_workspace_tab(*id, cx);
+            }
             TitlebarTabTarget::Local { name }
             | TitlebarTabTarget::LocalProxy {
                 full_name: name, ..
@@ -815,12 +1044,16 @@ impl Editor {
     }
 
     /// Close a title-bar pill tab (via its hover close button or middle-click).
-    /// Local buffers, offline proxy views, and connected remote host buffers
-    /// prompt for confirmation when modified before closing.
+    /// Workspace tabs close the workspace; local buffers, offline proxy views,
+    /// and connected remote host buffers prompt for confirmation when modified
+    /// before closing.
     pub fn titlebar_tab_close(&mut self, target: &TitlebarTabTarget, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold();
         match target {
+            TitlebarTabTarget::Workspace { id } => {
+                self.close_workspace_tab(*id, cx);
+            }
             TitlebarTabTarget::Local { name }
             | TitlebarTabTarget::LocalProxy {
                 full_name: name, ..
@@ -872,6 +1105,26 @@ impl Editor {
     ) {
         self.buffer_switcher_fold();
         let ctx_target = match target {
+            TitlebarTabTarget::Workspace { id } => {
+                let buf_name = self
+                    .workspace_tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, w)| w.id == *id)
+                    .and_then(|(idx, w)| {
+                        let (panes, sel) = if idx == self.active_workspace_idx {
+                            (&self.panes, self.selected_pane)
+                        } else {
+                            (&w.panes, w.selected_pane)
+                        };
+                        panes
+                            .iter()
+                            .find(|p| p.id == sel)
+                            .or_else(|| panes.first())
+                            .map(|p| p.buffer.clone())
+                    });
+                buf_name.and_then(|n| self.local_buffer_context_target(&n))
+            }
             TitlebarTabTarget::Local { name } => self.local_buffer_context_target(name),
             TitlebarTabTarget::Remote {
                 alias, remote_name, ..
@@ -1917,6 +2170,74 @@ mod tests {
             assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Rust);
             e.switch_to_buffer("*scratch*", cx);
             assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Macros);
+        });
+    }
+
+    #[gpui::test]
+    fn multi_panel_workspace_collapses_into_one_tab_and_plus_creates_new_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Workspace 1: open two panels side-by-side (zsh first, then Antigravity).
+            let mut zsh = make_document("zsh · macros".into(), None, "");
+            zsh.special = Some("term".into());
+            e.switch_to_doc(zsh);
+
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right_pane = e.layout.leaves()[1];
+            e.select_pane(right_pane, cx);
+            let mut agy = make_document("Antigravity · Add icons to tabs".into(), None, "");
+            agy.special = Some("term".into());
+            e.switch_to_doc(agy);
+
+            // Both panels collapse into ONE workspace tab with stacked icons
+            // ordered by panel creation (first opened on top: Terminal, then Antigravity).
+            let tabs = e.titlebar_tabs();
+            assert_eq!(tabs.len(), 1);
+            assert!(tabs[0].active);
+            assert_eq!(tabs[0].icons, vec![TabIcon::Terminal, TabIcon::Antigravity]);
+            assert_eq!(tabs[0].buffers.len(), 2);
+            assert_eq!(tabs[0].buffers[0].title.as_ref(), "zsh · macros");
+            assert_eq!(
+                tabs[0].buffers[1].title.as_ref(),
+                "Antigravity · Add icons to tabs"
+            );
+            let ws1_target = tabs[0].target.clone();
+            let ws1_id = match ws1_target {
+                TitlebarTabTarget::Workspace { id } => id,
+                other => panic!("expected Workspace tab target, got {other:?}"),
+            };
+
+            // Clicking "+" adds a second independent workspace tab with 1 fresh panel.
+            e.new_workspace_tab(cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+
+            let two_tabs = e.titlebar_tabs();
+            assert_eq!(two_tabs.len(), 2);
+            assert!(!two_tabs[0].active);
+            assert_eq!(
+                two_tabs[0].icons,
+                vec![TabIcon::Terminal, TabIcon::Antigravity]
+            );
+            assert!(two_tabs[1].active);
+            assert_eq!(two_tabs[1].label.as_ref(), "main.rs");
+            assert_eq!(two_tabs[1].icons, vec![TabIcon::Rust]);
+
+            // Clicking the first buffer inside Workspace 1's hover popover restores
+            // Workspace 1's 2-panel layout AND focuses pane 0 (`zsh · macros`).
+            let first_pane_id = two_tabs[0].buffers[0].pane_id.unwrap();
+            e.activate_workspace_pane(ws1_id, first_pane_id, cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+            assert_eq!(e.selected_pane, first_pane_id);
+            assert_eq!(e.active.name, "zsh · macros");
+
+            // Closing Workspace 1 switches cleanly to Workspace 2 (`main.rs`).
+            e.close_workspace_tab(ws1_id, cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "main.rs");
         });
     }
 }

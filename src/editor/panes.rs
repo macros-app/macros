@@ -527,18 +527,339 @@ impl Editor {
         }
     }
 
-    /// Update every pane's current buffer and history after a buffer rename.
+    /// Whether `name` is an interactive command that creates a new terminal.
+    pub(super) fn is_new_term_command(name: &str) -> bool {
+        matches!(name.trim(), "term" | "ansi-term" | "multiplexer-term")
+    }
+
+    /// Whether the selected pane currently holds a disposable empty placeholder
+    /// buffer (such as the blank `[No Name]` created by a fresh workspace tab,
+    /// or the `*welcome*` splash when it is the sole window) that should be
+    /// reused in place rather than kept beside a new right-hand split.
+    fn is_reusable_empty_pane(&self) -> bool {
+        let doc = &self.active;
+        if self.panes.len() == 1 && doc.name == "*welcome*" {
+            return true;
+        }
+        doc.path.is_none()
+            && doc.special.is_none()
+            && doc.remote.is_none()
+            && !doc.modified
+            && doc.buffer.len() == 0
+            && (doc.name == "[No Name]" || doc.name.starts_with("[No Name]<"))
+    }
+
+    /// Split the selected pane horizontally (new panel to the right), mark its
+    /// cloned buffer ephemeral so it doesn't pollute history, and focus the new
+    /// right-hand pane — unless the current pane is a reusable empty placeholder.
+    pub(super) fn split_right_for_minibuffer_open(&mut self, cx: &mut Context<Self>) {
+        if self.is_reusable_empty_pane() {
+            return;
+        }
+        let new_id = self.next_pane_id;
+        self.split_window(SplitAxis::Horizontal, cx);
+        self.mark_pane_ephemeral(new_id);
+        self.select_pane(new_id, cx);
+    }
+
+    /// Prepare the target pane before opening or creating a file from the
+    /// minibuffer or Helm:
+    /// - If a pane in the current workspace already displays that file, focus
+    ///   that pane rather than duplicating it.
+    /// - If `input` resolves to a directory, leave panes unchanged.
+    /// - Otherwise split to the right (reusing an empty placeholder pane if
+    ///   active) so the file opens in a new panel on the right by default.
+    pub(super) fn prepare_right_split_for_file(&mut self, input: &str, cx: &mut Context<Self>) {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = std::path::PathBuf::from(expand_path(trimmed));
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let path = crate::remote::canonical(&path).unwrap_or(path);
+        if path.is_dir() {
+            return;
+        }
+        let identity = super::buffers::file_identity(&path);
+        let existing_pane = self
+            .docs()
+            .find(|d| {
+                d.path
+                    .as_deref()
+                    .is_some_and(|p| super::buffers::file_identity(p) == identity)
+            })
+            .and_then(|d| self.panes.iter().find(|p| p.buffer == d.name).map(|p| p.id));
+        if let Some(pane_id) = existing_pane {
+            self.select_pane(pane_id, cx);
+            return;
+        }
+        self.split_right_for_minibuffer_open(cx);
+    }
+
+    /// Update every pane's current buffer and history after a buffer rename
+    /// (across both the active workspace and all inactive workspace tabs).
     pub(super) fn rename_pane_buffers(&mut self, old: &str, new: &str) {
         for pane in &mut self.panes {
             pane.rename_buffer(old, new);
         }
+        for (idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
+            if idx != self.active_workspace_idx {
+                for pane in &mut ws.panes {
+                    pane.rename_buffer(old, new);
+                }
+            }
+        }
     }
 
-    /// Remove a killed buffer from every pane's recent-buffer history.
+    /// Remove a killed buffer from every pane's recent-buffer history (and
+    /// repair any inactive workspace pane that was displaying the killed buffer).
     pub(super) fn forget_pane_history(&mut self, name: &str) {
         for pane in &mut self.panes {
             pane.forget_history(name);
         }
+        let fallback = if self.active.name != name {
+            self.active.name.clone()
+        } else {
+            "*scratch*".to_string()
+        };
+        for (idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
+            if idx != self.active_workspace_idx {
+                for pane in &mut ws.panes {
+                    pane.forget_history(name);
+                    if pane.buffer == name {
+                        let replacement = pane
+                            .history
+                            .iter()
+                            .rev()
+                            .find(|h| h.as_str() != name)
+                            .cloned()
+                            .unwrap_or_else(|| fallback.clone());
+                        pane.buffer = replacement;
+                        pane.point = 0;
+                        pane.scroll = px(0.);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Snapshot live pane/layout state into the active workspace tab slot and
+    /// load `target_idx`'s layout as the live view.
+    fn swap_workspace_tab_state(&mut self, target_idx: usize) {
+        if target_idx == self.active_workspace_idx || target_idx >= self.workspace_tabs.len() {
+            return;
+        }
+        self.save_selected_pane();
+        let cur = self.active_workspace_idx;
+        let saved_panes = std::mem::take(&mut self.panes);
+        let saved_layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
+        let saved_selected = self.selected_pane;
+        let saved_last = self.last_pane;
+        let saved_next = self.next_pane_id;
+        self.workspace_tabs[cur].panes = saved_panes;
+        self.workspace_tabs[cur].layout = saved_layout;
+        self.workspace_tabs[cur].selected_pane = saved_selected;
+        self.workspace_tabs[cur].last_pane = saved_last;
+        self.workspace_tabs[cur].next_pane_id = saved_next;
+
+        self.panes = std::mem::take(&mut self.workspace_tabs[target_idx].panes);
+        self.layout = std::mem::replace(
+            &mut self.workspace_tabs[target_idx].layout,
+            WindowLayout::Leaf(0),
+        );
+        self.selected_pane = self.workspace_tabs[target_idx].selected_pane;
+        self.last_pane = self.workspace_tabs[target_idx].last_pane;
+        self.next_pane_id = self.workspace_tabs[target_idx].next_pane_id;
+        self.active_workspace_idx = target_idx;
+        self.pane_bounds.clear();
+        self.pane_card_bounds.borrow_mut().clear();
+        self.pane_drag = None;
+        self.hovered_pane_title = None;
+    }
+
+    /// Restore `self.active` to match the currently selected pane's buffer,
+    /// point, and scroll after switching workspace tabs.
+    fn sync_active_buffer_to_selected_pane(&mut self, cx: &mut Context<Self>) {
+        let target_buffer = self
+            .pane(self.selected_pane)
+            .map(|p| p.buffer.clone())
+            .unwrap_or_default();
+        let restore = self.pane(self.selected_pane).map(|p| (p.point, p.scroll));
+        if !target_buffer.is_empty() && target_buffer != self.active.name {
+            if self.has_buffer(&target_buffer) {
+                self.switch_to_buffer_ex(&target_buffer, false, cx);
+            } else {
+                let fallback = self.active.name.clone();
+                let selected = self.selected_pane;
+                if let Some(pane) = self.panes.iter_mut().find(|p| p.id == selected) {
+                    pane.buffer = fallback;
+                }
+            }
+        }
+        if let Some((point, scroll)) = restore {
+            let point = crate::script::snap_byte(self.active.buffer.rope(), point);
+            self.move_to(point, cx);
+            self.active.scroll_offset = scroll;
+        }
+    }
+
+    /// Create a fresh title-bar workspace tab (`+` button on the top right of
+    /// the title bar) with a new empty buffer so the user can start a separate
+    /// workspace layout.
+    pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold_menu();
+        self.save_selected_pane();
+        let cur = self.active_workspace_idx;
+        self.workspace_tabs[cur].panes = std::mem::take(&mut self.panes);
+        self.workspace_tabs[cur].layout =
+            std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
+        self.workspace_tabs[cur].selected_pane = self.selected_pane;
+        self.workspace_tabs[cur].last_pane = self.last_pane;
+        self.workspace_tabs[cur].next_pane_id = self.next_pane_id;
+
+        let mut n = 1;
+        let name = loop {
+            let candidate = if n == 1 {
+                "[No Name]".to_string()
+            } else {
+                format!("[No Name]<{n}>")
+            };
+            if !self.has_buffer(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+
+        let id = self.next_workspace_id;
+        self.next_workspace_id += 1;
+        self.workspace_tabs.push(WorkspaceTab {
+            id,
+            panes: Vec::new(),
+            layout: WindowLayout::Leaf(0),
+            selected_pane: 0,
+            last_pane: None,
+            next_pane_id: 1,
+        });
+        self.active_workspace_idx = self.workspace_tabs.len() - 1;
+        self.panes = vec![Pane::new(0, name.clone(), 0, px(0.))];
+        self.mark_pane_ephemeral(0);
+        self.layout = WindowLayout::Leaf(0);
+        self.selected_pane = 0;
+        self.last_pane = None;
+        self.next_pane_id = 1;
+        self.pane_bounds.clear();
+        self.pane_card_bounds.borrow_mut().clear();
+        self.pane_drag = None;
+        self.hovered_pane_title = None;
+        self.switch_to_doc(make_document(name, None, ""));
+        cx.notify();
+    }
+
+    /// Switch to the workspace tab with id `tab_id`, restoring its entire
+    /// split-pane layout and focused buffer.
+    pub fn switch_workspace_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold_menu();
+        let Some(target_idx) = self.workspace_tabs.iter().position(|w| w.id == tab_id) else {
+            return;
+        };
+        if target_idx == self.active_workspace_idx {
+            return;
+        }
+        self.swap_workspace_tab_state(target_idx);
+        self.sync_active_buffer_to_selected_pane(cx);
+        cx.notify();
+    }
+
+    /// Switch to workspace tab `tab_id` (if not already active) and focus
+    /// `pane_id` inside it (invoked when clicking a buffer row in a tab's hover
+    /// popover).
+    pub fn activate_workspace_pane(&mut self, tab_id: u64, pane_id: usize, cx: &mut Context<Self>) {
+        self.switch_workspace_tab(tab_id, cx);
+        if self.pane(pane_id).is_some() {
+            self.select_pane(pane_id, cx);
+        }
+    }
+
+    /// Close workspace tab `tab_id`, killing the buffers exclusive to it. When
+    /// multiple workspace tabs exist, removes that workspace tab and switches to
+    /// an adjacent one; when only one workspace tab remains, closes its active
+    /// buffer cleanly.
+    pub fn close_workspace_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold_menu();
+        let Some(idx) = self.workspace_tabs.iter().position(|w| w.id == tab_id) else {
+            return;
+        };
+        if self.workspace_tabs.len() <= 1 {
+            let name = self.active.name.clone();
+            self.kill_buffer_named_confirming(&name, cx);
+            return;
+        }
+        // Gather buffers displayed in the closing workspace that are not shown
+        // in any other workspace tab.
+        let closing_buffers: Vec<String> = {
+            let panes = if idx == self.active_workspace_idx {
+                &self.panes
+            } else {
+                &self.workspace_tabs[idx].panes
+            };
+            let mut names = Vec::new();
+            for p in panes {
+                if !names.contains(&p.buffer) {
+                    names.push(p.buffer.clone());
+                }
+            }
+            names
+        };
+        let other_buffers: std::collections::HashSet<String> = self
+            .workspace_tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .flat_map(|(i, ws)| {
+                let panes = if i == self.active_workspace_idx {
+                    &self.panes
+                } else {
+                    &ws.panes
+                };
+                panes.iter().map(|p| p.buffer.clone())
+            })
+            .collect();
+        let exclusive: Vec<String> = closing_buffers
+            .into_iter()
+            .filter(|b| !other_buffers.contains(b))
+            .collect();
+
+        // Guard any unsaved file/grid buffer before dropping the workspace tab.
+        for name in &exclusive {
+            if self.doc(name).is_some_and(|d| {
+                !buffers::is_terminal_doc(d) && d.modified && (d.path.is_some() || d.grid.is_some())
+            }) {
+                self.switch_workspace_tab(tab_id, cx);
+                self.kill_buffer_named_confirming(name, cx);
+                return;
+            }
+        }
+
+        if idx == self.active_workspace_idx {
+            let neighbor = if idx > 0 { idx - 1 } else { 1 };
+            self.swap_workspace_tab_state(neighbor);
+            self.sync_active_buffer_to_selected_pane(cx);
+        }
+        self.workspace_tabs.remove(idx);
+        if idx < self.active_workspace_idx {
+            self.active_workspace_idx -= 1;
+        }
+        for name in exclusive {
+            if name != "*scratch*" && self.has_buffer(&name) {
+                self.kill_buffer_named(&name, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Most recent live buffer previously displayed in `pane_id` that is not
@@ -1112,37 +1433,22 @@ impl Editor {
         self.delete_other_windows(cx);
     }
 
-    /// Close `pane_id`'s current buffer:
+    /// Close `pane_id`'s current buffer (always killing the buffer, never just
+    /// hiding it):
     /// - When it is the sole window, kill the buffer (falling back to this
     ///   pane's previous buffer, global MRU, or `*scratch*`).
     /// - When other panes remain and this pane has another live, recently-used
-    ///   buffer not already shown in another pane, return this pane to that
-    ///   buffer and keep the split open (killing the closed buffer only if no
-    ///   other pane displays it).
-    /// - Otherwise (no other recently-used buffer in this pane), collapse the
-    ///   split (also killing the buffer if no other pane displays it).
+    ///   buffer not already shown in another pane, kill the buffer and return
+    ///   this pane to that previous buffer (keeping the split open).
+    /// - Otherwise, kill the buffer and collapse the split pane.
     fn pane_header_close(&mut self, pane_id: usize, cx: &mut Context<Self>) {
         self.select_pane(pane_id, cx);
         if self.layout.leaves().len() < 2 {
             self.kill_buffer(cx);
             return;
         }
-        let current = self.active.name.clone();
-        let shown_in_other_pane = self
-            .panes
-            .iter()
-            .any(|p| p.id != pane_id && p.buffer == current);
-        if let Some(prev) = self.pane_previous_buffer(pane_id) {
-            if shown_in_other_pane {
-                self.switch_to_buffer(&prev, cx);
-                if let Some(pane) = self.panes.iter_mut().find(|p| p.id == pane_id) {
-                    pane.forget_history(&current);
-                }
-            } else {
-                self.kill_buffer(cx);
-            }
-        } else if shown_in_other_pane {
-            self.delete_window(cx);
+        if self.pane_previous_buffer(pane_id).is_some() {
+            self.kill_buffer(cx);
         } else {
             self.kill_buffer_and_window(cx);
         }
@@ -1333,9 +1639,9 @@ impl Editor {
             .flex_initial()
             .min_w_0()
             .max_w_full()
-            .h(px(26.))
-            .pl(px(4.))
-            .pr(px(11.))
+            .h(px(24.))
+            .pl(px(2.))
+            .pr(px(8.))
             .rounded_full()
             .border_1()
             .border_color(if show_move_pill {
@@ -1346,7 +1652,7 @@ impl Editor {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(7.))
+            .gap(px(5.))
             .cursor(if is_active_drag_this {
                 CursorStyle::ClosedHand
             } else {
@@ -1400,7 +1706,7 @@ impl Editor {
             .h(px(34.))
             .w_full()
             .flex_none()
-            .pl(px(5.))
+            .pl(px(6.))
             .pr(px(10.))
             .flex()
             .flex_row()
@@ -2087,19 +2393,17 @@ mod tests {
         vcx.update(|window, _| window.refresh());
         let gap_mid = ed.read_with(vcx, |e, _| {
             let leaves = e.layout.leaves();
-            let mut sorted: Vec<_> = e
-                .pane_bounds
+            let cards = e.pane_card_bounds.borrow();
+            let mut sorted: Vec<_> = leaves
                 .iter()
-                .copied()
-                .filter(|(id, _)| leaves.contains(id))
+                .filter_map(|id| cards.get(id).copied().map(|b| (*id, b)))
                 .collect();
             sorted.sort_by(|a, b| a.1.top().partial_cmp(&b.1.top()).unwrap());
             let top = sorted[0].1;
-            // Below `top`'s text bounds: 8px cell bottom padding + 2px double
-            // bevel border, then the 6px horizontal divider gap (+3px center).
+            let bottom = sorted[1].1;
             point(
                 px((f32::from(top.left()) + f32::from(top.right())) * 0.5),
-                top.bottom() + px(13.),
+                px((f32::from(top.bottom()) + f32::from(bottom.top())) * 0.5),
             )
         });
         double_click(vcx, gap_mid);
@@ -2183,9 +2487,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn pane_header_close_preserves_shared_buffers_and_collapses_clones(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn pane_header_close_kills_buffer_even_when_shown_in_other_pane(cx: &mut gpui::TestAppContext) {
         use crate::editor::{Editor, make_document};
 
         crate::editor::test_context(cx);
@@ -2195,26 +2497,36 @@ mod tests {
             e.split_window(SplitAxis::Horizontal, cx);
             let right = e.layout.leaves()[1];
 
-            // Closing a freshly cloned pane collapses the split without killing `main.rs`.
+            // Closing a cloned pane via the header "x" kills `main.rs` rather than
+            // just hiding it, and collapses the split cleanly.
             e.pane_header_close(right, cx);
             assert_eq!(e.layout.leaves().len(), 1);
-            assert_eq!(e.active.name, "main.rs");
-            assert!(e.doc("main.rs").is_some());
+            assert!(
+                e.doc("main.rs").is_none(),
+                "buffer must be closed, not hidden"
+            );
 
-            // Split again, put `zsh` in the right pane, then switch the right pane to
-            // `main.rs` (also shown in the left pane). Closing the right pane should pop back
-            // to `zsh` without killing `main.rs`.
+            // Split with `other.rs` and `zsh`, then switch the right pane to `other.rs`
+            // (so both panes display it). Hitting "x" closes `other.rs` completely and
+            // returns the right pane to `zsh`.
+            e.switch_to_doc(make_document("other.rs".into(), None, "other\n"));
             e.split_window(SplitAxis::Horizontal, cx);
             let right = e.layout.leaves()[1];
             e.select_pane(right, cx);
             e.switch_to_doc(make_document("zsh".into(), None, ""));
-            e.switch_to_buffer("main.rs", cx);
+            e.switch_to_buffer("other.rs", cx);
 
             e.pane_header_close(right, cx);
-            assert_eq!(e.layout.leaves().len(), 2, "split stays open");
+            assert_eq!(
+                e.layout.leaves().len(),
+                2,
+                "split stays open with previous buffer"
+            );
             assert_eq!(e.pane(right).unwrap().buffer, "zsh");
-            assert!(e.doc("main.rs").is_some(), "shared buffer stays alive");
-            assert_eq!(e.pane(e.layout.leaves()[0]).unwrap().buffer, "main.rs");
+            assert!(
+                e.doc("other.rs").is_none(),
+                "buffer must be closed, not hidden"
+            );
         });
     }
 
@@ -2484,5 +2796,71 @@ mod tests {
             assert!(e.pane_drag.is_none());
             assert_eq!(e.layout.leaves(), vec![left, right]);
         });
+    }
+
+    #[gpui::test]
+    fn minibuffer_new_file_and_term_open_in_right_panel(cx: &mut gpui::TestAppContext) {
+        crate::editor::test_context(cx);
+        let dir = std::env::temp_dir().join(format!(
+            "macros-pane-right-split-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path_a = dir.join("alpha.rs");
+        let path_b = dir.join("beta.rs");
+        std::fs::write(&path_a, "fn a() {}\n").unwrap();
+
+        let ed = cx.new(crate::editor::Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(crate::editor::make_document(
+                "alpha.rs".into(),
+                Some(path_a.clone()),
+                "fn a() {}\n",
+            ));
+            let left = e.selected_pane;
+
+            // Opening/creating a new file via the FindFile minibuffer splits horizontally
+            // and focuses the new right-hand pane.
+            e.open_minibuffer(
+                "Find file: ",
+                crate::editor::MinibufferPurpose::FindFile,
+                &path_b.to_string_lossy(),
+                cx,
+            );
+            e.mb_submit(cx);
+            let leaves = e.layout.leaves();
+            assert_eq!(leaves.len(), 2);
+            assert_eq!(leaves[0], left);
+            let right = leaves[1];
+            assert_eq!(e.selected_pane, right);
+            assert!(matches!(
+                &e.layout,
+                WindowLayout::Split {
+                    axis: SplitAxis::Horizontal,
+                    ..
+                }
+            ));
+
+            // Re-opening a file already visible in the left pane focuses it instead of
+            // creating a duplicate third split.
+            e.prepare_right_split_for_file(&path_a.to_string_lossy(), cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+            assert_eq!(e.selected_pane, left);
+
+            // Creating a new terminal from minibuffer splits to the right of the active pane.
+            assert!(crate::editor::Editor::is_new_term_command("term"));
+            assert!(crate::editor::Editor::is_new_term_command("ansi-term"));
+            e.split_right_for_minibuffer_open(cx);
+            assert_eq!(e.layout.leaves().len(), 3);
+            assert_eq!(e.layout.leaves()[1], e.selected_pane);
+
+            // In a brand-new workspace tab with an empty `[No Name]` placeholder,
+            // opening the first term/file reuses the placeholder pane without splitting.
+            e.new_workspace_tab(cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            e.split_right_for_minibuffer_open(cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

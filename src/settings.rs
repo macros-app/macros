@@ -229,7 +229,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("scroll-bar", true),
     flag("mode-line", false),
     flag("buffer-header", true),
-    flag("buffer-bevel", true),
+    flag("buffer-bevel", false),
     flag("liquid-glass", true),
     flag("diagnostics-gutter", true),
     flag("magit-gutter", true),
@@ -642,8 +642,8 @@ impl Settings {
         /// and split/collapse/close action icons). On by default.
         buffer_header: bool("buffer-header");
         /// Frame buffer panes, Helm, and minibuffer panels as rounded,
-        /// beveled cards over the window chrome. On by default (turn off for
-        /// flat panes and panels with a 1px hairline divider).
+        /// beveled cards over the window chrome. Off by default (flat panes
+        /// and panels with a 1px hairline divider).
         buffer_bevel: bool("buffer-bevel");
         /// Cross-platform Liquid Glass styling: translucent window chrome,
         /// GPU backdrop-blurred floating overlays, and specular rim highlights.
@@ -876,7 +876,7 @@ mod tests {
         assert!(s.scroll_bar());
         assert!(!s.mode_line());
         assert!(s.buffer_header());
-        assert!(s.buffer_bevel());
+        assert!(!s.buffer_bevel());
         assert!(s.word_wrap_for(None));
         assert!(s.diagnostics_gutter());
         assert!(s.magit_gutter());

@@ -1,14 +1,17 @@
 //! Workspace title-bar workspace switcher dropdown, per-host buffer pill tabs,
 //! backdrop, and menu rendering.
 
+use std::time::Duration;
+
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
+    Animation, AnimationExt, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, div, point, px,
 };
 
 use crate::editor::{
     BUFFER_SWITCHER_FOOTER_ROW_HEIGHT, BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT,
     BUFFER_SWITCHER_ROW_HEIGHT, BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus,
-    BufferSwitcherView, TitlebarTab,
+    BufferSwitcherView, TitlebarTab, TitlebarTabTarget,
 };
 
 use super::*;
@@ -155,6 +158,7 @@ impl Workspace {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
                     this.open_app_menu = None;
+                    this.dismiss_tab_hover_popover();
                     this.editor
                         .update(cx, |editor, cx| editor.buffer_switcher_toggle(cx));
                     cx.stop_propagation();
@@ -218,11 +222,89 @@ impl Workspace {
         strip
     }
 
-    /// One buffer pill tab in the title bar. Active buffer gets the elevated
-    /// glass capsule style; inactive buffers render as softer recessed pills
-    /// that brighten on hover. Left-click activates, right-click opens the
-    /// buffer context menu, middle-click or the hover close "×" button closes
-    /// the buffer.
+    /// Dismiss the title-bar tab hover popover immediately.
+    pub(super) fn dismiss_tab_hover_popover(&mut self) {
+        self.tab_popover_seq = self.tab_popover_seq.wrapping_add(1);
+        self.hovered_tab_popover = None;
+        self.tab_pill_hovered = None;
+        self.tab_popover_hovered = false;
+    }
+
+    /// Schedule hiding the tab hover popover after a short grace period so the
+    /// pointer can move smoothly from the tab pill down into the popover card.
+    fn schedule_tab_hover_popover_close(&mut self, cx: &mut Context<Self>) {
+        self.tab_popover_seq = self.tab_popover_seq.wrapping_add(1);
+        let seq = self.tab_popover_seq;
+        let timer = cx.background_executor().timer(Duration::from_millis(120));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.tab_popover_seq == seq
+                    && ws.tab_pill_hovered.is_none()
+                    && !ws.tab_popover_hovered
+                    && ws.hovered_tab_popover.take().is_some()
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Top-right "+" button in the title bar: adds a new workspace tab so the
+    /// user can start a fresh workspace layout.
+    pub(super) fn render_new_workspace_tab_button(
+        &self,
+        _colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
+        let icon_color = foreground.opacity(0.75);
+        div()
+            .id("titlebar-new-workspace-tab")
+            .occlude()
+            .flex_none()
+            .size(px(30.))
+            .rounded_full()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(gpui::CursorStyle::PointingHand)
+            .hover(move |style| {
+                style
+                    .bg(pill_fill)
+                    .border_color(pill_border)
+                    .shadow(shadows.clone())
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.open_app_menu = None;
+                    this.dismiss_tab_hover_popover();
+                    this.editor
+                        .update(cx, |editor, cx| editor.new_workspace_tab(cx));
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                gpui::svg()
+                    .path("icons/plus.svg")
+                    .size(px(15.))
+                    .text_color(icon_color),
+            )
+    }
+
+    /// One workspace / buffer pill tab in the title bar. Active tab gets the
+    /// elevated glass capsule style; inactive tabs render as softer recessed
+    /// pills that brighten on hover. Multi-panel workspaces display collapsed
+    /// stacked tilted icons (first opened on top), and hovering any tab reveals
+    /// a popover listing all buffers inside it. Left-click activates,
+    /// right-click opens the context menu, and middle-click or the hover close
+    /// "×" button closes the tab.
     fn render_titlebar_buffer_tab(
         &self,
         index: usize,
@@ -252,6 +334,52 @@ impl Workspace {
         let target_right = tab.target.clone();
         let target_mid = tab.target.clone();
         let target_close = tab.target.clone();
+        let bounds_map = self.tab_pill_bounds.clone();
+        let bounds_tracker = gpui::canvas(
+            move |bounds, _window, _cx| {
+                bounds_map.borrow_mut().insert(index, bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let icon_el = crate::tab_icons::render_stacked_tab_icons(&tab.icons, 22., tab.dimmed);
+        let label_el = if let Some(subtitle) = &tab.subtitle {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(tab.label.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(colors.dim)
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .child(subtitle.clone()),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(tab.label.clone())
+        };
 
         let close_button = div()
             .id(("titlebar-buffer-tab-close", index))
@@ -270,6 +398,7 @@ impl Workspace {
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
                     this.open_app_menu = None;
+                    this.dismiss_tab_hover_popover();
                     this.editor.update(cx, |editor, cx| {
                         editor.titlebar_tab_close(&target_close, cx)
                     });
@@ -313,6 +442,7 @@ impl Workspace {
         let mut pill = div()
             .id(("titlebar-buffer-tab", index))
             .group(tab_group)
+            .relative()
             .flex_none()
             .w(px(TITLEBAR_TAB_WIDTH))
             .h(px(32.))
@@ -326,10 +456,23 @@ impl Workspace {
             .gap(px(6.))
             .text_size(px(12.5))
             .cursor(gpui::CursorStyle::PointingHand)
+            .on_hover(cx.listener(move |this, &hovered, _window, cx| {
+                if hovered {
+                    this.tab_popover_seq = this.tab_popover_seq.wrapping_add(1);
+                    this.tab_pill_hovered = Some(index);
+                    this.hovered_tab_popover = Some(index);
+                    cx.notify();
+                } else if this.tab_pill_hovered == Some(index) {
+                    this.tab_pill_hovered = None;
+                    this.schedule_tab_hover_popover_close(cx);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
                     this.open_app_menu = None;
+                    this.dismiss_tab_hover_popover();
                     this.editor.update(cx, |editor, cx| {
                         editor.titlebar_tab_activate(&target_left, cx)
                     });
@@ -340,6 +483,7 @@ impl Workspace {
                 gpui::MouseButton::Right,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
                     this.open_app_menu = None;
+                    this.dismiss_tab_hover_popover();
                     let pos = ev.position;
                     this.editor.update(cx, |editor, cx| {
                         editor.titlebar_tab_open_context_menu(&target_right, pos, cx)
@@ -351,21 +495,15 @@ impl Workspace {
                 gpui::MouseButton::Middle,
                 cx.listener(move |this, _ev, _window, cx| {
                     this.open_app_menu = None;
+                    this.dismiss_tab_hover_popover();
                     this.editor
                         .update(cx, |editor, cx| editor.titlebar_tab_close(&target_mid, cx));
                     cx.stop_propagation();
                 }),
             )
-            .child(crate::tab_icons::render_tab_icon(tab.icon, 22., tab.dimmed))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(tab.label.clone()),
-            )
+            .child(bounds_tracker)
+            .child(icon_el)
+            .child(label_el)
             .child(trailing_slot);
 
         if tab.active {
@@ -391,6 +529,207 @@ impl Workspace {
                 });
         }
         pill
+    }
+
+    /// Subtle three-dot wave animation shown to the right of a running buffer
+    /// in the tab hover popover.
+    fn render_running_dots(id_key: usize, color: gpui::Hsla) -> impl IntoElement {
+        div()
+            .flex_none()
+            .h(px(12.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.))
+            .with_animation(
+                ("tab-popover-running-dots", id_key),
+                Animation::new(Duration::from_millis(1100)).repeat(),
+                move |mut container, delta| {
+                    for dot in 0..3usize {
+                        let phase = (delta - dot as f32 * 0.18).rem_euclid(1.0);
+                        let pulse = if phase < 0.55 {
+                            0.5 - 0.5 * (phase / 0.55 * std::f32::consts::TAU).cos()
+                        } else {
+                            0.0
+                        };
+                        let alpha = 0.28 + 0.67 * pulse;
+                        let lift = -1.6 * pulse;
+                        container = container.child(
+                            div()
+                                .size(px(3.5))
+                                .rounded_full()
+                                .relative()
+                                .top(px(lift))
+                                .bg(color.opacity(alpha)),
+                        );
+                    }
+                    container
+                },
+            )
+    }
+
+    /// Floating hover popover anchored directly beneath the hovered title-bar
+    /// tab, listing each buffer/panel inside that tab by icon and name.
+    /// Clicking any row jumps straight to that workspace and focuses that panel.
+    pub(super) fn render_tab_hover_popover(
+        &self,
+        tabs: &[TitlebarTab],
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let index = self.hovered_tab_popover?;
+        let tab = tabs.get(index)?;
+        if tab.buffers.is_empty() {
+            return None;
+        }
+        let anchor_bounds = *self.tab_pill_bounds.borrow().get(&index)?;
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        let dark = crate::glass::is_dark(colors.mode_line_bg);
+        let mut hairline = colors.dim;
+        hairline.alpha *= 0.35;
+        let mut hover_bg = colors.dim;
+        hover_bg.alpha = 0.16;
+
+        let header = div()
+            .w_full()
+            .px(px(6.))
+            .pb(px(4.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(foreground)
+                    .child(tab.label.clone()),
+            )
+            .when_some(tab.subtitle.clone(), |d, sub| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(colors.dim)
+                        .child(sub),
+                )
+            });
+
+        let mut rows = div().w_full().flex().flex_col().gap(px(2.));
+        for (row_idx, item) in tab.buffers.iter().enumerate() {
+            let target = tab.target.clone();
+            let pane_id = item.pane_id;
+            let row = div()
+                .id(("tab-hover-popover-row", row_idx))
+                .w_full()
+                .px(px(6.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .cursor(gpui::CursorStyle::PointingHand)
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.open_app_menu = None;
+                        this.dismiss_tab_hover_popover();
+                        this.editor
+                            .update(cx, |editor, cx| match (&target, pane_id) {
+                                (TitlebarTabTarget::Workspace { id }, Some(pid)) => {
+                                    editor.activate_workspace_pane(*id, pid, cx);
+                                }
+                                _ => editor.titlebar_tab_activate(&target, cx),
+                            });
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(div().flex_none().child(crate::tab_icons::render_tab_icon(
+                    item.icon, 18., tab.dimmed,
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(foreground)
+                        .child(item.title.clone()),
+                )
+                .when(item.running, |d| {
+                    d.child(Self::render_running_dots(row_idx, foreground))
+                });
+            rows = rows.child(row);
+        }
+
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let mut card = div()
+            .min_w(px(200.))
+            .max_w(px(300.))
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .text_color(foreground)
+            .child(header)
+            .child(rows);
+        if glass {
+            card = card
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
+                .border_1()
+                .border_color(crate::glass::floating_border(dark, hairline, true))
+                .rounded(px(12.))
+                .rounded_smoothing_ios()
+                .shadow(crate::glass::floating_shadows(dark));
+        } else {
+            card = card
+                .bg(colors.mode_line_bg)
+                .border_1()
+                .border_color(hairline)
+                .rounded_lg()
+                .shadow_md();
+        }
+
+        // Invisible 6px top hover bridge connects the bottom of the tab pill to
+        // the popover card so moving downward never flickers hover off.
+        let popover_shell = div()
+            .id("titlebar-tab-hover-popover")
+            .occlude()
+            .pt(px(6.))
+            .on_hover(cx.listener(|this, &hovered, _window, cx| {
+                this.tab_popover_hovered = hovered;
+                if hovered {
+                    this.tab_popover_seq = this.tab_popover_seq.wrapping_add(1);
+                } else {
+                    this.schedule_tab_hover_popover_close(cx);
+                }
+            }))
+            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
+            .child(card);
+
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(point(anchor_bounds.left(), anchor_bounds.bottom()))
+                    .snap_to_window()
+                    .child(popover_shell),
+            )
+            .priority(4)
+            .into_any_element(),
+        )
     }
 
     /// The unfolded workspace/buffer switcher popover: filter input at top,

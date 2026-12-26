@@ -176,6 +176,265 @@ impl TabIcon {
 }
 
 type ScaledIconCache = HashMap<(TabIcon, u32), Arc<RenderImage>>;
+type StackedIconCache = HashMap<([Option<TabIcon>; 3], u32), Arc<RenderImage>>;
+
+/// Load a bundled 256×256 PNG icon as premultiplied RGBA8 scaled to `px_size`.
+fn load_premultiplied_rgba(icon: TabIcon, px_size: u32) -> Option<image::RgbaImage> {
+    let bytes = crate::assets::Assets
+        .load(icon.asset_path())
+        .ok()
+        .flatten()?;
+    let mut rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    for p in rgba.pixels_mut() {
+        let a = p[3] as u32;
+        p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+        p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+        p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+    }
+    if rgba.width() != px_size || rgba.height() != px_size {
+        rgba = image::imageops::resize(
+            &rgba,
+            px_size,
+            px_size,
+            image::imageops::FilterType::CatmullRom,
+        );
+    }
+    Some(rgba)
+}
+
+/// Convert premultiplied RGBA8 into straight BGRA8 in place for GPUI's `RenderImage`.
+fn premul_rgba_to_straight_bgra(rgba: &mut image::RgbaImage) {
+    for p in rgba.pixels_mut() {
+        let a = p[3] as u32;
+        let unpremul = |c: u8| {
+            (c as u32 * 255 + a / 2)
+                .checked_div(a)
+                .map_or(0, |v| v.min(255) as u8)
+        };
+        let (r, g, b) = (unpremul(p[0]), unpremul(p[1]), unpremul(p[2]));
+        p[0] = b;
+        p[1] = g;
+        p[2] = r;
+    }
+}
+
+/// Bilinear sample of premultiplied RGBA8 at floating-point `(x, y)`.
+fn sample_premul_bilinear(img: &image::RgbaImage, x: f32, y: f32) -> [f32; 4] {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let fetch = |ix: i32, iy: i32| -> [f32; 4] {
+        if ix < 0 || iy < 0 || ix >= w || iy >= h {
+            [0.0; 4]
+        } else {
+            let p = img.get_pixel(ix as u32, iy as u32);
+            [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]
+        }
+    };
+    let p00 = fetch(x0, y0);
+    let p10 = fetch(x0 + 1, y0);
+    let p01 = fetch(x0, y0 + 1);
+    let p11 = fetch(x0 + 1, y0 + 1);
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    [
+        p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+        p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+        p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+        p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+    ]
+}
+
+struct LayerPlacement {
+    cx: f32,
+    cy: f32,
+    target_size: f32,
+    angle_deg: f32,
+    cast_shadow: bool,
+}
+
+/// Composite `src` rotated by `placement.angle_deg` (counter-clockwise when
+/// negative) centered at `(placement.cx, placement.cy)` onto premultiplied
+/// `dst`, with an optional soft drop shadow behind it to separate stacked icons.
+fn composite_rotated_layer(
+    dst: &mut [[f32; 4]],
+    dst_size: (u32, u32),
+    src: &image::RgbaImage,
+    placement: LayerPlacement,
+) {
+    let (dst_w, dst_h) = dst_size;
+    let LayerPlacement {
+        cx,
+        cy,
+        target_size,
+        angle_deg,
+        cast_shadow,
+    } = placement;
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let src_size = src.width() as f32;
+    let inv_scale = src_size / target_size.max(1.0);
+    let half_src = (src_size - 1.0) * 0.5;
+
+    // 2×2 supersampling inside each output pixel eliminates diagonal edge jaggies.
+    let sample_at = |px: f32, py: f32| -> [f32; 4] {
+        let mut acc = [0.0f32; 4];
+        for oy in [-0.25f32, 0.25] {
+            for ox in [-0.25f32, 0.25] {
+                let dx = (px + ox) - cx;
+                let dy = (py + oy) - cy;
+                let rx = (dx * cos_a + dy * sin_a) * inv_scale + half_src;
+                let ry = (-dx * sin_a + dy * cos_a) * inv_scale + half_src;
+                let s = sample_premul_bilinear(src, rx, ry);
+                acc[0] += s[0];
+                acc[1] += s[1];
+                acc[2] += s[2];
+                acc[3] += s[3];
+            }
+        }
+        [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25, acc[3] * 0.25]
+    };
+
+    let mut layer = vec![[0.0f32; 4]; (dst_w * dst_h) as usize];
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            layer[(y * dst_w + x) as usize] = sample_at(x as f32 + 0.5, y as f32 + 0.5);
+        }
+    }
+
+    if cast_shadow {
+        let sx_off = (target_size * 0.065).round() as i32;
+        let sy_off = (target_size * 0.03).round() as i32;
+        for y in 0..dst_h as i32 {
+            for x in 0..dst_w as i32 {
+                // Soft 3×3 blur of the shifted layer alpha for a subtle card separation shadow.
+                let mut alpha_sum = 0.0f32;
+                for ky in -1..=1 {
+                    for kx in -1..=1 {
+                        let sx = x - sx_off + kx;
+                        let sy = y - sy_off + ky;
+                        if sx >= 0 && sy >= 0 && sx < dst_w as i32 && sy < dst_h as i32 {
+                            alpha_sum += layer[(sy as u32 * dst_w + sx as u32) as usize][3];
+                        }
+                    }
+                }
+                let sa = (alpha_sum / 9.0) * 0.36 / 255.0;
+                if sa > 0.001 {
+                    let idx = (y as u32 * dst_w + x as u32) as usize;
+                    let d = dst[idx];
+                    let inv = 1.0 - sa;
+                    dst[idx] = [
+                        d[0] * inv,
+                        d[1] * inv,
+                        d[2] * inv,
+                        (sa * 255.0 + d[3] * inv).min(255.0),
+                    ];
+                }
+            }
+        }
+    }
+
+    // Porter-Duff SrcOver in premultiplied RGBA.
+    for (d, s) in dst.iter_mut().zip(layer.iter()) {
+        let sa = s[3] / 255.0;
+        if sa > 0.001 {
+            let inv = 1.0 - sa;
+            d[0] = (s[0] + d[0] * inv).min(255.0);
+            d[1] = (s[1] + d[1] * inv).min(255.0);
+            d[2] = (s[2] + d[2] * inv).min(255.0);
+            d[3] = (s[3] + d[3] * inv).min(255.0);
+        }
+    }
+}
+
+/// Composite up to 3 stacked workspace tab icons into one exact 1:1 device-pixel
+/// `RenderImage`: the top icon (first buffer opened) is tilted `-9°`, the second
+/// icon behind it is slightly less tilted (`-3°`), and any 3rd+ icon sits flat
+/// (`0°`) stacked behind.
+fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<RenderImage>> {
+    let device_px = device_px.clamp(8, 256);
+    let key_icons: [Option<TabIcon>; 3] = [
+        icons.first().copied(),
+        icons.get(1).copied(),
+        icons.get(2).copied(),
+    ];
+    static STACK_CACHE: OnceLock<Mutex<StackedIconCache>> = OnceLock::new();
+    let cache = STACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&(key_icons, device_px))
+    {
+        return Some(hit.clone());
+    }
+
+    let count = icons.len().min(3);
+    if count == 0 {
+        return None;
+    }
+    if count == 1 {
+        return load_scaled_tab_icon(icons[0], device_px);
+    }
+
+    let icon_f = device_px as f32;
+    let step_x = icon_f * 0.25;
+    let canvas_h = (icon_f * 1.18).ceil() as u32;
+    let canvas_w = (icon_f * 1.18 + step_x * (count - 1) as f32).ceil() as u32;
+    let base_cx = icon_f * 0.59;
+    let base_cy = canvas_h as f32 * 0.5;
+    // Supersample source PNGs at 2× device_px (clamped to 256) for crisp rotation.
+    let src_px = (device_px * 2).min(256);
+
+    let mut dst = vec![[0.0f32; 4]; (canvas_w * canvas_h) as usize];
+
+    // Paint back-to-front so `icons[0]` (first buffer opened) sits on top.
+    for layer_idx in (0..count).rev() {
+        let src = load_premultiplied_rgba(icons[layer_idx], src_px)?;
+        let (angle, scale, y_shift) = match (count, layer_idx) {
+            (2, 0) => (-9.0f32, 0.96f32, 0.0f32),
+            (2, _) => (-3.0f32, 0.92f32, icon_f * 0.02),
+            (_, 0) => (-9.0f32, 0.95f32, 0.0f32),
+            (_, 1) => (-3.5f32, 0.91f32, icon_f * 0.015),
+            _ => (0.0f32, 0.87f32, icon_f * 0.03),
+        };
+        let cx = base_cx + step_x * layer_idx as f32;
+        let cy = base_cy + y_shift;
+        let cast_shadow = layer_idx + 1 < count;
+        composite_rotated_layer(
+            &mut dst,
+            (canvas_w, canvas_h),
+            &src,
+            LayerPlacement {
+                cx,
+                cy,
+                target_size: icon_f * scale,
+                angle_deg: angle,
+                cast_shadow,
+            },
+        );
+    }
+
+    let mut out = image::RgbaImage::new(canvas_w, canvas_h);
+    for (p, src_px) in out.pixels_mut().zip(dst.iter()) {
+        p[0] = src_px[0].round().clamp(0.0, 255.0) as u8;
+        p[1] = src_px[1].round().clamp(0.0, 255.0) as u8;
+        p[2] = src_px[2].round().clamp(0.0, 255.0) as u8;
+        p[3] = src_px[3].round().clamp(0.0, 255.0) as u8;
+    }
+    premul_rgba_to_straight_bgra(&mut out);
+
+    let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(out)]));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((key_icons, device_px), render_img.clone());
+    }
+    Some(render_img)
+}
 
 /// Decode a bundled 256×256 PNG tab icon and high-quality downsample it in
 /// premultiplied alpha to exact `device_px × device_px` device pixels, cached
@@ -196,47 +455,8 @@ fn load_scaled_tab_icon(icon: TabIcon, device_px: u32) -> Option<Arc<RenderImage
         return Some(hit.clone());
     }
 
-    let bytes = crate::assets::Assets
-        .load(icon.asset_path())
-        .ok()
-        .flatten()?;
-    let mut rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-
-    if rgba.width() != device_px || rgba.height() != device_px {
-        // Premultiply RGB by alpha so transparent squircle corners never bleed
-        // dark fringes during resampling.
-        for p in rgba.pixels_mut() {
-            let a = p[3] as u32;
-            p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
-            p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
-            p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
-        }
-        rgba = image::imageops::resize(
-            &rgba,
-            device_px,
-            device_px,
-            image::imageops::FilterType::CatmullRom,
-        );
-        for p in rgba.pixels_mut() {
-            let a = p[3] as u32;
-            let unpremul = |c: u8| {
-                (c as u32 * 255 + a / 2)
-                    .checked_div(a)
-                    .map_or(0, |v| v.min(255) as u8)
-            };
-            let (r, g, b) = (unpremul(p[0]), unpremul(p[1]), unpremul(p[2]));
-            // Convert straight RGBA -> straight BGRA8 for GPUI's RenderImage.
-            p[0] = b;
-            p[1] = g;
-            p[2] = r;
-        }
-    } else {
-        for p in rgba.pixels_mut() {
-            p.0.swap(0, 2);
-        }
-    }
+    let mut rgba = load_premultiplied_rgba(icon, device_px)?;
+    premul_rgba_to_straight_bgra(&mut rgba);
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
     if let Ok(mut guard) = cache.lock() {
@@ -254,6 +474,36 @@ pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement 
     }));
     let mut el = gpui::img(source)
         .size(px(size_px))
+        .flex_none()
+        .object_fit(ObjectFit::Contain);
+    if dimmed {
+        el = el.opacity(0.55);
+    }
+    el.into_any_element()
+}
+
+/// Render a single squircle icon (when `icons.len() <= 1`) or a collapsed
+/// tilted stack (when a workspace tab has 2+ panels: top icon tilted most,
+/// second icon slightly less tilted, and 3rd+ stacked flat behind).
+pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -> AnyElement {
+    if icons.len() <= 1 {
+        return render_tab_icon(
+            icons.first().copied().unwrap_or(TabIcon::File),
+            size_px,
+            dimmed,
+        );
+    }
+    let stack: Vec<TabIcon> = icons.iter().copied().take(3).collect();
+    let count = stack.len();
+    let logical_h = (size_px * 1.18).ceil();
+    let logical_w = (size_px * 1.18 + size_px * 0.25 * (count - 1) as f32).ceil();
+    let source = ImageSource::Custom(Arc::new(move |window, _cx| {
+        let device_px = (size_px * window.scale_factor()).round().max(8.0) as u32;
+        load_stacked_tab_icons(&stack, device_px).map(Ok)
+    }));
+    let mut el = gpui::img(source)
+        .w(px(logical_w))
+        .h(px(logical_h))
         .flex_none()
         .object_fit(ObjectFit::Contain);
     if dimmed {
@@ -576,6 +826,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("failed to prescale {path} to 44px"));
             assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
         }
+
+        // Verify stacked tilted icon compositing for 2-panel and 3-panel workspaces.
+        let two = load_stacked_tab_icons(&[TabIcon::Terminal, TabIcon::Antigravity], 44).unwrap();
+        assert!(two.size(0).width.0 > 44 && two.size(0).height.0 > 44);
+        let three = load_stacked_tab_icons(
+            &[TabIcon::Terminal, TabIcon::Antigravity, TabIcon::Rust],
+            44,
+        )
+        .unwrap();
+        assert!(three.size(0).width.0 > two.size(0).width.0);
     }
 
     #[test]

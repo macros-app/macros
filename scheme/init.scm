@@ -81,7 +81,7 @@
 ;; (set-option "show-paren" #t)          ; highlight the matching bracket at point (off in prose modes)
 ;; (set-option "word-wrap" #t)           ; soft-wrap long lines; #f → truncate + horizontal scroll
 ;; (set-option "hl-line" #f)             ; highlight the cursor's line (off by default)
-;; (set-option "buffer-bevel" #t)        ; rounded, beveled buffer & minibuffer cards (on by default)
+;; (set-option "buffer-bevel" #f)        ; rounded, beveled buffer & minibuffer cards (off by default)
 ;; (set-option "liquid-glass" #t)        ; translucent glass chrome & frosted floating overlays
 ;; (set-option "diagnostics-gutter" #t)  ; colored dot in the gutter on lines with LSP diagnostics
 ;; (set-option "cursor-blink" #t)        ; #f → steady (non-blinking) cursor, no idle redraw

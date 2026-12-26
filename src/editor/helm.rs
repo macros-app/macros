@@ -751,10 +751,18 @@ impl Editor {
                 match action {
                     HelmAction::Scheme(actions) => {
                         if let Some((_, function)) = actions.first() {
+                            if function == "open-file" {
+                                self.prepare_right_split_for_file(&target, cx);
+                            }
                             self.script.dispatch_action(function, Some(&target));
                         }
                     }
-                    HelmAction::ExecuteCommand => self.script.dispatch_action(&target, None),
+                    HelmAction::ExecuteCommand => {
+                        if Self::is_new_term_command(&target) {
+                            self.split_right_for_minibuffer_open(cx);
+                        }
+                        self.script.dispatch_action(&target, None);
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -804,17 +812,28 @@ impl Editor {
                     // helm M-x (help.scm): note the command for `C-x z`.
                     if function == "execute-command" {
                         self.emacs_note_mx(target);
+                        if Self::is_new_term_command(target) {
+                            self.split_right_for_minibuffer_open(cx);
+                        }
+                    } else if function == "open-file" {
+                        self.prepare_right_split_for_file(target, cx);
                     }
                     self.script.dispatch_action(function, Some(target));
                 }
             }
             HelmAction::ExecuteCommand => {
                 self.note_command(&candidate);
+                if Self::is_new_term_command(&candidate) {
+                    self.split_right_for_minibuffer_open(cx);
+                }
                 self.script.dispatch_action(&candidate, None);
             }
             HelmAction::ActionMenu { targets, actions } => {
                 if let Some((_, function)) = actions.iter().find(|(label, _)| label == &candidate) {
                     for target in &targets {
+                        if function == "open-file" {
+                            self.prepare_right_split_for_file(target, cx);
+                        }
                         self.script.dispatch_action(function, Some(target));
                     }
                 }

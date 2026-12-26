@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn helm_max_lines_ignores_bevel_and_glass_margins_when_bevel_is_off() {
         let mut s = crate::settings::Settings::default();
-        s.set("buffer-bevel".to_string(), OptionValue::Bool(false));
+        assert!(!s.buffer_bevel());
         let expected =
             ((800.0 * 0.5 - 1.0 - HELM_PROMPT_HEIGHT) / HELM_ROW_HEIGHT).floor() as usize;
 
@@ -508,6 +508,7 @@ mod tests {
     #[test]
     fn helm_max_lines_applies_beveled_card_overhead_when_bevel_is_on() {
         let mut s = crate::settings::Settings::default();
+        s.set("buffer-bevel".to_string(), OptionValue::Bool(true));
         assert!(s.buffer_bevel());
         let expected =
             ((800.0 * 0.5 - 17.0 - HELM_PROMPT_HEIGHT) / HELM_ROW_HEIGHT).floor() as usize;
