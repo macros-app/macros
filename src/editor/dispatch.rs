@@ -574,6 +574,24 @@ impl Editor {
             self.script
                 .dispatch_action("run-option-watchers", Some(key));
         }
+        if touched_key.is_none() || touched_key == Some("terminal-clipboard-policy") {
+            let policy = crate::terminal::parse_clipboard_policy(
+                cx.global::<crate::settings::Settings>()
+                    .terminal_clipboard_policy(),
+            );
+            for term in self.terminals.values() {
+                term.set_clipboard_policy(policy);
+            }
+        }
+        if touched_key.is_none() || touched_key == Some("terminal-cursor-style") {
+            let shape = crate::terminal::parse_cursor_shape(
+                cx.global::<crate::settings::Settings>()
+                    .terminal_cursor_style(),
+            );
+            for term in self.terminals.values() {
+                term.set_cursor_shape(shape);
+            }
+        }
         if touched_key.is_none() || touched_key == Some("auto-revert") {
             self.reconcile_watches(cx);
         }

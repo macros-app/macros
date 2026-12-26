@@ -21,12 +21,12 @@ impl SettingsWindow {
             .is_some_and(|s| s.is_option_overridden(key))
     }
 
-    fn is_modified(&self, key: &str, cx: &Context<Self>) -> bool {
+    pub(super) fn is_modified(&self, key: &str, cx: &Context<Self>) -> bool {
         cx.try_global::<GuiSettingsState>()
             .is_some_and(|s| s.is_option_modified(key))
     }
 
-    fn opt_reset_btn(
+    pub(super) fn opt_reset_btn(
         &self,
         p: &Palette,
         key: &'static str,
@@ -43,7 +43,7 @@ impl SettingsWindow {
         ))
     }
 
-    fn bool_row(
+    pub(super) fn bool_row(
         &self,
         p: &Palette,
         key: &'static str,

@@ -35,6 +35,7 @@ mod multiplexer_tab;
 mod plugins_tab;
 mod secrets_tab;
 mod tabs;
+mod terminal_tab;
 
 use controls::Palette;
 
@@ -694,6 +695,7 @@ pub(crate) enum SettingsTab {
     General,
     Appearance,
     Editing,
+    Terminal,
     Languages,
     Plugins,
     Secrets,
@@ -705,6 +707,7 @@ impl SettingsTab {
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Editing,
+        SettingsTab::Terminal,
         SettingsTab::Languages,
         SettingsTab::Plugins,
         SettingsTab::Secrets,
@@ -716,6 +719,7 @@ impl SettingsTab {
             SettingsTab::General => "General",
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Editing => "Editing",
+            SettingsTab::Terminal => "Terminal",
             SettingsTab::Languages => "Languages & LSP",
             SettingsTab::Plugins => "Plugins",
             SettingsTab::Secrets => "Secrets",
@@ -728,6 +732,9 @@ impl SettingsTab {
             SettingsTab::General => "Editing paradigm, startup behavior, and background services",
             SettingsTab::Appearance => "Theme, typography, cursor style, and window chrome",
             SettingsTab::Editing => "Indentation, wrapping, completion, and file handling",
+            SettingsTab::Terminal => {
+                "Shell program, scrollback, cursor, shell integration, and terminal behavior"
+            }
             SettingsTab::Languages => {
                 "Language servers, PATH detection, formatting, and live code intelligence"
             }
@@ -754,6 +761,10 @@ pub(super) enum DropdownId {
     FontFamily,
     CursorStyle,
     CompletionStyle,
+    TerminalShell,
+    TerminalCursorStyle,
+    TerminalClipboardPolicy,
+    TerminalSplitAction,
     MultiplexerTransport,
     MultiplexerAuthPolicy,
     MultiplexerResizePolicy,
@@ -771,6 +782,10 @@ impl DropdownId {
             Self::FontFamily => "font-family".into(),
             Self::CursorStyle => "cursor-style".into(),
             Self::CompletionStyle => "completion-style".into(),
+            Self::TerminalShell => "terminal-shell".into(),
+            Self::TerminalCursorStyle => "terminal-cursor-style".into(),
+            Self::TerminalClipboardPolicy => "terminal-clipboard-policy".into(),
+            Self::TerminalSplitAction => "terminal-split-action".into(),
             Self::MultiplexerTransport => "multiplexer-transport".into(),
             Self::MultiplexerAuthPolicy => "multiplexer-auth-policy".into(),
             Self::MultiplexerResizePolicy => "multiplexer-resize-policy".into(),
@@ -784,6 +799,10 @@ impl DropdownId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum FieldId {
     FontFilter,
+    TerminalShell,
+    TerminalTerm,
+    TerminalScrollback,
+    TerminalPassthroughKeys,
     LspFilter,
     LspCommand,
     PluginUrl,
@@ -810,6 +829,10 @@ impl FieldId {
     pub(super) fn id_key(&self) -> String {
         match self {
             Self::FontFilter => "font-filter".into(),
+            Self::TerminalShell => "terminal-shell".into(),
+            Self::TerminalTerm => "terminal-term".into(),
+            Self::TerminalScrollback => "terminal-scrollback".into(),
+            Self::TerminalPassthroughKeys => "terminal-passthrough-keys".into(),
             Self::LspFilter => "lsp-filter".into(),
             Self::LspCommand => "lsp-command".into(),
             Self::PluginUrl => "plugin-url".into(),
@@ -1103,6 +1126,7 @@ pub struct SettingsWindow {
     drag_last_x: f32,
     drag_scroll_token: u64,
     pub(super) installed_fonts: Vec<String>,
+    pub(super) installed_shells: Vec<String>,
     pub(super) lsp_detected_paths: HashMap<String, Option<PathBuf>>,
     pub(super) lsp_scanning: bool,
     pub(super) expanded_lsp: Option<String>,
@@ -1142,6 +1166,7 @@ impl SettingsWindow {
             drag_last_x: 0.0,
             drag_scroll_token: 0,
             installed_fonts: fonts,
+            installed_shells: terminal_tab::detect_installed_shells(),
             lsp_detected_paths: HashMap::new(),
             lsp_scanning: false,
             expanded_lsp: None,
@@ -1171,6 +1196,7 @@ impl SettingsWindow {
             self._editor_subs.push(sub);
         }
         self.load_multiplexer_field_buffers(cx);
+        self.load_terminal_field_buffers(cx);
     }
 
     pub(super) fn load_multiplexer_field_buffers(&mut self, cx: &Context<Self>) {
@@ -1553,6 +1579,39 @@ impl SettingsWindow {
             | FieldId::SecretPassword
             | FieldId::SecretsNewPassphrase
             | FieldId::SecretsConfirmPassphrase => {}
+            FieldId::TerminalShell => {
+                apply_option_all_windows("terminal-shell", OptionValue::Str(value), cx);
+            }
+            FieldId::TerminalTerm => {
+                let term = if value.is_empty() {
+                    "xterm-256color".to_string()
+                } else {
+                    value
+                };
+                apply_option_all_windows("terminal-term", OptionValue::Str(term.clone()), cx);
+                self.fields
+                    .insert(FieldId::TerminalTerm, TextFieldState::new(term));
+            }
+            FieldId::TerminalScrollback => {
+                if let Ok(lines) = value.parse::<i64>()
+                    && (0..=1_000_000).contains(&lines)
+                {
+                    apply_option_all_windows("terminal-scrollback", OptionValue::Int(lines), cx);
+                    self.status_note = None;
+                } else {
+                    self.status_note = Some(StatusNote::Info(
+                        "Scrollback lines must be a number between 0 and 1,000,000".into(),
+                    ));
+                    let cur = cx.global::<Settings>().terminal_scrollback();
+                    self.fields.insert(
+                        FieldId::TerminalScrollback,
+                        TextFieldState::new(cur.to_string()),
+                    );
+                }
+            }
+            FieldId::TerminalPassthroughKeys => {
+                apply_option_all_windows("terminal-passthrough-keys", OptionValue::Str(value), cx);
+            }
             FieldId::LspCommand => {
                 if let Some(lang) = self.expanded_lsp.clone() {
                     let mut next = self.effective_lsp_config(&lang, None, cx);
@@ -2022,6 +2081,8 @@ impl Render for SettingsWindow {
                     this.status_note = None;
                     if tab == SettingsTab::Multiplexer {
                         this.load_multiplexer_field_buffers(cx);
+                    } else if tab == SettingsTab::Terminal {
+                        this.load_terminal_field_buffers(cx);
                     } else if tab == SettingsTab::Languages {
                         this.trigger_lsp_path_scan(cx);
                     } else if tab == SettingsTab::Secrets {
@@ -2092,6 +2153,8 @@ impl Render for SettingsWindow {
                             this.blur_active_field(cx);
                             this.close_dropdown(cx);
                             reset_all_gui_settings(cx);
+                            this.load_multiplexer_field_buffers(cx);
+                            this.load_terminal_field_buffers(cx);
                             this.status_note =
                                 Some(StatusNote::Info("GUI settings reset to defaults".into()));
                             cx.notify();
@@ -2136,6 +2199,7 @@ impl Render for SettingsWindow {
             SettingsTab::General => self.render_general_tab(&p, cx),
             SettingsTab::Appearance => self.render_appearance_tab(&p, cx),
             SettingsTab::Editing => self.render_editing_tab(&p, cx),
+            SettingsTab::Terminal => self.render_terminal_tab(&p, cx),
             SettingsTab::Languages => self.render_languages_tab(&p, cx),
             SettingsTab::Plugins => self.render_plugins_tab(&p, cx),
             SettingsTab::Secrets => self.render_secrets_tab(&p, cx),
