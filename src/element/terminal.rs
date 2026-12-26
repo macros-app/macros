@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use gpui::{
-    ColorExt, Corners, CursorStyle, Hitbox, HitboxBehavior, RenderImage, StrikethroughStyle,
+    ColorExt, Corners, CursorStyle, Hitbox, HitboxBehavior, Path, RenderImage, StrikethroughStyle,
 };
 
 use crate::terminal::{TermCursorShape, TermPromptMark, TermUnderline};
 
+use super::terminal_glyphs::{CellGrid, emit_procedural_glyph};
 use super::*;
 
 /// Width of the narrow left gutter painted for OSC 133 semantic prompt marks.
@@ -78,6 +79,10 @@ pub struct TerminalPrepaint {
     search_highlights: Vec<PaintQuad>,
     /// Selection highlight quads, painted over cell backgrounds, under glyphs.
     selection: Vec<PaintQuad>,
+    /// Procedurally rendered block elements and orthogonal box-drawing quads.
+    glyph_quads: Vec<PaintQuad>,
+    /// Procedurally rendered box-drawing arcs and diagonals.
+    glyph_paths: Vec<(Path<Pixels>, Hsla)>,
     rows: Vec<(ShapedLine, Point<Pixels>)>,
     /// Custom underline quads (`Double`, `Dotted`, `Dashed`) not covered by GPUI's `UnderlineStyle`.
     decorations: Vec<PaintQuad>,
@@ -249,10 +254,13 @@ impl Element for TerminalElement {
         let mut images_above = Vec::new();
         let mut search_highlights = Vec::new();
         let mut selection: Vec<PaintQuad> = Vec::new();
+        let mut glyph_quads = Vec::new();
+        let mut glyph_paths = Vec::new();
         let mut shaped_rows = Vec::new();
         let mut decorations = Vec::new();
         let mut cursor = None;
         let mut hover_hitbox = None;
+        let scale = window.scale_factor().max(1.0);
 
         if let Some(snapshot) = snapshot {
             // Reassemble the sparse cell list into dense rows so column positions
@@ -283,7 +291,6 @@ impl Element for TerminalElement {
 
             // Kitty Graphics placements sorted by z-index.
             if !snapshot.images.is_empty() {
-                let scale = window.scale_factor().max(1.0);
                 let mut sorted: Vec<_> = snapshot.images.iter().collect();
                 sorted.sort_by_key(|p| p.z_index);
                 for pl in sorted {
@@ -383,19 +390,24 @@ impl Element for TerminalElement {
             }
 
             if rows > 0 && cols > 0 {
+                let cell_grid = CellGrid {
+                    origin: point(origin_x, bounds.top()),
+                    em,
+                    line_height,
+                    scale,
+                };
                 for (r, row_cells) in grid.chunks(cols).enumerate() {
                     let y = bounds.top() + line_height * r as f32;
-                    // Background fills first.
+                    // Background fills first, snapped to physical pixels so adjacent
+                    // cells and procedural block/box elements share exact edges.
                     for (c, cell) in row_cells.iter().enumerate() {
                         if let Some(cell) = cell
                             && let Some(bg) = cell.bg
                         {
-                            let x = origin_x + em * c as f32;
-                            let w = if cell.wide { em * 2. } else { em };
-                            cell_backgrounds.push(
-                                PaintQuad::new(Bounds::new(point(x, y), size(w, line_height)))
-                                    .background(Hsla::from(rgb(bg))),
-                            );
+                            let span = if cell.wide { 2 } else { 1 };
+                            let cell_bounds = cell_grid.cell_bounds(r, c, span);
+                            cell_backgrounds
+                                .push(PaintQuad::new(cell_bounds).background(Hsla::from(rgb(bg))));
                         }
                     }
                     // Build the row as grid-anchored segments of styled runs.
@@ -515,7 +527,21 @@ impl Element for TerminalElement {
                                 None
                             }
                         };
-                        text.push(ch);
+                        let span = if wide { 2 } else { 1 };
+                        let cell_bounds = cell_grid.cell_bounds(r, c, span);
+                        let display_ch = if emit_procedural_glyph(
+                            ch,
+                            cell_bounds,
+                            color,
+                            font_size,
+                            scale,
+                            &mut glyph_quads,
+                            &mut glyph_paths,
+                        ) {
+                            ' '
+                        } else {
+                            ch
+                        };
                         let mut f = term_font.clone();
                         if bold {
                             f.weight = FontWeight::BOLD;
@@ -523,8 +549,8 @@ impl Element for TerminalElement {
                         if italic {
                             f.style = FontStyle::Italic;
                         }
-                        runs.push(TextRun {
-                            len: ch.len_utf8(),
+                        let run = TextRun {
+                            len: display_ch.len_utf8(),
                             font: f,
                             color,
                             background_color: None,
@@ -534,15 +560,36 @@ impl Element for TerminalElement {
                                 color: Some(color),
                             }),
                             letter_spacing: None,
-                        });
-                        if wide {
+                        };
+                        if wide || !display_ch.is_ascii() {
+                            // Flush any preceding ASCII segment, then anchor this
+                            // non-ASCII / wide glyph to its exact grid column so
+                            // fallback fonts with non-`em` advances never drift
+                            // subsequent columns off the monospace grid.
+                            if !text.is_empty() {
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(std::mem::take(&mut text)),
+                                    font_size,
+                                    &std::mem::take(&mut runs),
+                                );
+                                shaped_rows
+                                    .push((shaped, point(origin_x + em * seg_col as f32, y)));
+                            }
                             let shaped = window.text_system().shape_line(
-                                SharedString::from(std::mem::take(&mut text)),
+                                SharedString::from(display_ch.to_string()),
                                 font_size,
-                                &std::mem::take(&mut runs),
+                                &[run],
                             );
-                            shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
-                            skip_spacer = true;
+                            shaped_rows.push((shaped, point(origin_x + em * c as f32, y)));
+                            if wide {
+                                skip_spacer = true;
+                                seg_col = c + 2;
+                            } else {
+                                seg_col = c + 1;
+                            }
+                        } else {
+                            text.push(display_ch);
+                            runs.push(run);
                         }
                     }
                     if !text.is_empty() {
@@ -618,6 +665,8 @@ impl Element for TerminalElement {
             images_below,
             search_highlights,
             selection,
+            glyph_quads,
+            glyph_paths,
             rows: shaped_rows,
             decorations,
             images_above,
@@ -697,6 +746,12 @@ impl Element for TerminalElement {
                     && let Some(cursor) = prepaint.cursor.take()
                 {
                     window.paint_quad(cursor);
+                }
+                for quad in prepaint.glyph_quads.drain(..) {
+                    window.paint_quad(quad);
+                }
+                for (path, color) in prepaint.glyph_paths.drain(..) {
+                    window.paint_path(path, color);
                 }
                 for (line, origin) in prepaint.rows.drain(..) {
                     line.paint(origin, line_height, TextAlign::Left, None, window, cx)

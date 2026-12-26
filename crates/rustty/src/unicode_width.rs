@@ -46,7 +46,8 @@ pub fn is_zero_width(v: u32) -> bool {
     )
 }
 
-/// Returns `true` if `v` is an East Asian Wide/Fullwidth or standard double-width emoji codepoint.
+/// Returns `true` if `v` is an East Asian Wide/Fullwidth or default-emoji-presentation
+/// (`Emoji_Presentation=Yes`) double-width codepoint.
 #[inline(always)]
 pub fn is_wide(v: u32) -> bool {
     if v < 0x1100 {
@@ -55,11 +56,40 @@ pub fn is_wide(v: u32) -> bool {
     matches!(
         v,
         0x1100..=0x115F       // Hangul Jamo init
-            | 0x2329..=0x232A
-            | 0x231A..=0x231B // Watch / Hourglass
-            | 0x23E9..=0x23F3 // Media / timers
-            | 0x25FD..=0x25FE
-            | 0x2600..=0x27BF // Misc symbols & Dingbats emoji
+            | 0x231A..=0x231B // ⌚⌛ Watch, Hourglass
+            | 0x2329..=0x232A // 〈〉 Angle brackets
+            | 0x23E9..=0x23EC // ⏩..⏬ Media double triangles
+            | 0x23F0          // ⏰ Alarm clock
+            | 0x23F3          // ⏳ Hourglass not done
+            | 0x25FD..=0x25FE // ◽◾ Medium small squares
+            | 0x2614..=0x2615 // ☔☕ Umbrella, Hot beverage
+            | 0x2648..=0x2653 // ♈..♓ Zodiac
+            | 0x267F          // ♿ Wheelchair
+            | 0x2693          // ⚓ Anchor
+            | 0x26A1          // ⚡ High voltage
+            | 0x26AA..=0x26AB // ⚪⚫ Medium circles
+            | 0x26BD..=0x26BE // ⚽⚾ Sports balls
+            | 0x26C4..=0x26C5 // ⛄⛅ Snowman, Sun behind cloud
+            | 0x26CE          // ⛎ Ophiuchus
+            | 0x26D4          // ⛔ No entry
+            | 0x26EA          // ⛪ Church
+            | 0x26F2..=0x26F3 // ⛲⛳ Fountain, Flag in hole
+            | 0x26F5          // ⛵ Sailboat
+            | 0x26FA          // ⛺ Tent
+            | 0x26FD          // ⛽ Fuel pump
+            | 0x2705          // ✅ Check mark button
+            | 0x270A..=0x270B // ✊✋ Raised fist/hand
+            | 0x2728          // ✨ Sparkles
+            | 0x274C          // ❌ Cross mark
+            | 0x274E          // ❎ Cross mark button
+            | 0x2753..=0x2755 // ❓..❕ Question/exclamation ornaments
+            | 0x2757          // ❗ Exclamation mark
+            | 0x2795..=0x2797 // ➕..➗ Heavy math operators
+            | 0x27B0          // ➰ Curly loop
+            | 0x27BF          // ➿ Double curly loop
+            | 0x2B1B..=0x2B1C // ⬛⬜ Large squares
+            | 0x2B50          // ⭐ Star
+            | 0x2B55          // ⭕ Hollow red circle
             | 0x2E80..=0x303E // CJK Radicals..Punctuation
             | 0x3041..=0x33FF // Hiragana, Katakana, Bopomofo, CJK Compat
             | 0x3400..=0x4DBF // CJK Unified Extension A
@@ -148,5 +178,41 @@ impl Utf8StreamDecoder {
             return Some(char::from_u32(cp).unwrap_or('\u{FFFD}'));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_presentation_symbols_are_single_width() {
+        // Common CLI checklist / tree / spinner symbols in U+2300..=U+28FF must be
+        // width 1 so TUIs that compute cursor offsets via wcwidth stay aligned.
+        for ch in [
+            '✓', '✔', '✕', '✖', '✗', '✘', '☐', '☑', '☒', '★', '☆', '●', '○', '❯', '➜', '⎿', '⣿',
+            '⚠', 'ℹ', '☀', '♠', '♥', '♪',
+        ] {
+            assert_eq!(
+                cell_width(ch),
+                1,
+                "U+{:04X} ({ch}) should be single-width",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_and_cjk_remain_double_width() {
+        for ch in [
+            '✅', '❌', '⚡', '✨', '⭐', '⭕', '⌚', '☕', '🚀', '日', '한', 'Ａ',
+        ] {
+            assert_eq!(
+                cell_width(ch),
+                2,
+                "U+{:04X} ({ch}) should be double-width",
+                ch as u32
+            );
+        }
     }
 }

@@ -18,6 +18,7 @@ mod line_map;
 mod popup;
 mod runs;
 mod terminal;
+mod terminal_glyphs;
 #[cfg(test)]
 mod tests;
 mod wrapped;
