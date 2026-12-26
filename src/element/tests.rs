@@ -31,6 +31,22 @@ fn scrollbar_thumb_shows_when_wrapping_alone_overflows() {
 }
 
 #[test]
+fn scrollbar_quads_have_rounded_ends() {
+    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(400.), px(200.)));
+    let [track, thumb] = scrollbar_quads(
+        bounds,
+        200.0,
+        40.0,
+        50.0,
+        rgba(0x88888822),
+        rgba(0x888888aa),
+    );
+    let expected = Corners::all(SCROLLBAR_WIDTH / 2.0);
+    assert_eq!(track.corner_radii, expected);
+    assert_eq!(thumb.corner_radii, expected);
+}
+
+#[test]
 fn overlay_face_overrides_subrange() {
     let mut theme = Theme::default();
     let red: Hsla = rgb(0xff0000);

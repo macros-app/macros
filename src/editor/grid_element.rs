@@ -12,10 +12,10 @@ use crate::element::LineX;
 use std::collections::HashMap;
 
 use gpui::{
-    App, Bounds, ContentMask, CursorStyle, Element, ElementId, ElementInputHandler, Entity, Font,
-    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
-    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, point,
-    prelude::*, px, relative,
+    App, Bounds, ContentMask, Corners, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    Window, point, prelude::*, px, relative,
 };
 
 use crate::theme::{rgb, rgba};
@@ -1478,21 +1478,19 @@ impl<'a> Frame<'a> {
                 Some(false) => self.pal.bar_hover,
                 None => self.pal.bar_thumb,
             };
-            let along = |start: f32, len: f32| {
-                if vertical {
-                    rect(right - w, start, w, len)
-                } else {
-                    rect(start, bottom - w, len, w)
-                }
-            };
-            if hot.is_some() {
-                p.over.push(
-                    PaintQuad::new(along(b.track_start, b.track_len))
-                        .background(self.pal.bar_track),
-                );
+            let edge = if vertical { right } else { bottom };
+            let (track_quad, thumb_quad) = grid_scrollbar_quads(
+                b,
+                vertical,
+                edge,
+                w,
+                hot.is_some().then_some(self.pal.bar_track),
+                thumb,
+            );
+            if let Some(q) = track_quad {
+                p.over.push(q);
             }
-            p.over
-                .push(PaintQuad::new(along(b.thumb_start(), b.thumb_len())).background(thumb));
+            p.over.push(thumb_quad);
         }
     }
 
@@ -1746,6 +1744,35 @@ fn coloured_runs(text: &str, spans: &[RefSpan], font: &Font, default: Hsla) -> V
     runs
 }
 
+/// Track (when hovered/dragged) and thumb quads for one grid scrollbar,
+/// with pill-rounded ends (`radius = width / 2`).
+fn grid_scrollbar_quads(
+    bar: ScrollBar,
+    vertical: bool,
+    edge: f32,
+    width: f32,
+    track_color: Option<Hsla>,
+    thumb_color: Hsla,
+) -> (Option<PaintQuad>, PaintQuad) {
+    let along = |start: f32, len: f32| {
+        if vertical {
+            rect(edge - width, start, width, len)
+        } else {
+            rect(start, edge - width, len, width)
+        }
+    };
+    let radius = Corners::all(px(width / 2.0));
+    let track = track_color.map(|color| {
+        PaintQuad::new(along(bar.track_start, bar.track_len))
+            .background(color)
+            .corner_radii(radius)
+    });
+    let thumb = PaintQuad::new(along(bar.thumb_start(), bar.thumb_len()))
+        .background(thumb_color)
+        .corner_radii(radius);
+    (track, thumb)
+}
+
 fn paint_text(t: Text, window: &mut Window, cx: &mut App) {
     window.with_content_mask(
         Some(ContentMask {
@@ -1762,7 +1789,34 @@ fn paint_text(t: Text, window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_number;
+    use super::{Corners, ScrollBar, fit_number, grid_scrollbar_quads, px, rgba, scrollbar};
+
+    #[test]
+    fn grid_scrollbar_ends_are_rounded() {
+        let bar = ScrollBar::new(20.0, 200.0, 1000.0, 200.0, 100.0);
+        let track_color = rgba(0x88888822);
+        let thumb_color = rgba(0x888888aa);
+
+        // Idle vertical scrollbar: no track, pill-rounded thumb.
+        let (track, thumb) =
+            grid_scrollbar_quads(bar, true, 400.0, scrollbar::WIDTH, None, thumb_color);
+        assert!(track.is_none());
+        assert_eq!(thumb.corner_radii, Corners::all(px(scrollbar::WIDTH / 2.0)));
+
+        // Hovered horizontal scrollbar: both track and thumb have pill-rounded ends.
+        let (track, thumb) = grid_scrollbar_quads(
+            bar,
+            false,
+            300.0,
+            scrollbar::HOT_WIDTH,
+            Some(track_color),
+            thumb_color,
+        );
+        let track = track.expect("hovered bar paints its track");
+        let expected = Corners::all(px(scrollbar::HOT_WIDTH / 2.0));
+        assert_eq!(track.corner_radii, expected);
+        assert_eq!(thumb.corner_radii, expected);
+    }
 
     #[test]
     fn numbers_lose_decimals_before_hashes() {

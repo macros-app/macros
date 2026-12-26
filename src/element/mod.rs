@@ -53,6 +53,36 @@ const ICON_SCALE: f32 = 0.68;
 /// Diameter of a diagnostic gutter dot.
 const DIAG_DOT: f32 = 7.0;
 
+/// Track + thumb quads for the overlay scroll bar on a pane's right edge,
+/// with pill-rounded ends (`radius = width / 2`).
+fn scrollbar_quads(
+    bounds: Bounds<Pixels>,
+    viewport_h: f32,
+    thumb_y: f32,
+    thumb_h: f32,
+    track_color: Hsla,
+    thumb_color: Hsla,
+) -> [PaintQuad; 2] {
+    let sb_w = SCROLLBAR_WIDTH;
+    let radius = Corners::all(sb_w / 2.0);
+    let x1 = bounds.right();
+    let x0 = x1 - sb_w;
+    let track = PaintQuad::new(Bounds::from_corners(
+        point(x0, bounds.top()),
+        point(x1, bounds.top() + px(viewport_h)),
+    ))
+    .background(track_color)
+    .corner_radii(radius);
+    let thumb_top = bounds.top() + px(thumb_y);
+    let thumb = PaintQuad::new(Bounds::from_corners(
+        point(x0, thumb_top),
+        point(x1, thumb_top + px(thumb_h)),
+    ))
+    .background(thumb_color)
+    .corner_radii(radius);
+    [track, thumb]
+}
+
 /// The custom GPUI element that draws the buffer. GPUI ships no multi-line text
 /// widget, so we shape and paint each visible line ourselves, register the
 /// editor as the platform input handler, and clip to the viewport.
@@ -1151,26 +1181,16 @@ impl Element for EditorElement {
             if let Some((thumb_y, thumb_h)) =
                 scrollbar_thumb(effective_scroll, lh, viewport_h, visual_rows)
             {
-                let sb_w = SCROLLBAR_WIDTH;
-                let x1 = bounds.right();
-                let x0 = x1 - sb_w;
                 let track_color = theme.color("scroll-bar-track", rgba(0x88888822));
-                scrollbar.push(
-                    PaintQuad::new(Bounds::from_corners(
-                        point(x0, bounds.top()),
-                        point(x1, bounds.top() + px(viewport_h)),
-                    ))
-                    .background(track_color),
-                );
-                let thumb_top = bounds.top() + px(thumb_y);
                 let thumb_color = theme.color("scroll-bar", rgba(0x888888aa));
-                scrollbar.push(
-                    PaintQuad::new(Bounds::from_corners(
-                        point(x0, thumb_top),
-                        point(x1, thumb_top + px(thumb_h)),
-                    ))
-                    .background(thumb_color),
-                );
+                scrollbar.extend(scrollbar_quads(
+                    bounds,
+                    viewport_h,
+                    thumb_y,
+                    thumb_h,
+                    track_color,
+                    thumb_color,
+                ));
             }
         }
 
