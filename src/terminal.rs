@@ -476,6 +476,11 @@ impl Terminal {
         self.agent_prompt.sync_agent(agent);
     }
 
+    /// The AI coding agent currently active in this terminal, if any.
+    pub fn active_agent(&self) -> Option<crate::terminal_name::AiAgent> {
+        self.agent_prompt.active_agent()
+    }
+
     /// Observe raw PTY input bytes to capture the last command/prompt sent to
     /// an active AI coding agent. Returns `true` when the agent's recorded
     /// command changed and the buffer should be auto-renamed.

@@ -589,8 +589,10 @@ impl Editor {
         let vh = f32::from(self.viewport_height);
         let max = self.max_scroll_offset(vh);
         // A downward wheel delta is negative, which scrolls content up.
-        let scroll =
-            (f32::from(self.active.scroll_offset) - f32::from(pixel_delta.y)).clamp(0.0, max);
+        let dy = f32::from(pixel_delta.y);
+        let raw = f32::from(self.active.scroll_offset) - dy;
+        self.scroll_pinned_bottom = dy < 0.0 && max > 0.0 && raw >= max;
+        let scroll = raw.clamp(0.0, max);
         self.active.scroll_offset = px(scroll);
         // Horizontal scrolling only when word-wrap is off (otherwise lines never
         // extend past the right edge). The clamp upper bound is generous — the

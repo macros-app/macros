@@ -576,6 +576,53 @@ pub fn detect_active_agent(input: &TerminalNameInput<'_>) -> Option<AiAgent> {
     fg_agent.or(launched_agent).or(title_agent)
 }
 
+/// Identify an AI coding agent from a terminal buffer's auto-generated name
+/// (e.g. `"Claude · fix tests"`, `"devbox:Antigravity · add icons<2>"`,
+/// `"Cursor"`). Used for remote multiplexed terminals and icon resolution when
+/// only the buffer name is available.
+pub fn detect_agent_from_buffer_name(name: &str) -> Option<AiAgent> {
+    let trimmed = name.trim();
+    let bare = trimmed
+        .split_once(':')
+        .filter(|(host, rest)| {
+            !host.is_empty()
+                && !rest.is_empty()
+                && !host.contains('/')
+                && !host.contains('\\')
+                && !host.starts_with('*')
+                && !host.contains(char::is_whitespace)
+        })
+        .map_or(trimmed, |(_, rest)| rest);
+    let no_uniq = bare
+        .rsplit_once('<')
+        .filter(|(_, suffix)| {
+            suffix.ends_with('>')
+                && suffix.len() > 1
+                && suffix[..suffix.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+        })
+        .map_or(bare, |(prefix, _)| prefix);
+    let primary = no_uniq.split(NAME_SEP).next().unwrap_or(no_uniq).trim();
+    if primary.is_empty() {
+        return None;
+    }
+    let lower = primary.to_ascii_lowercase();
+    match lower.as_str() {
+        "claude" | "claude code" | "claude-code" => Some(AiAgent::Claude),
+        "antigravity" | "antigravity cli" | "antigravity-cli" | "agy" => Some(AiAgent::Antigravity),
+        "cursor" | "cursor agent" | "cursor-agent" | "cursor cli" | "cursor-cli" => {
+            Some(AiAgent::Cursor)
+        }
+        "codex" | "openai codex" | "codex cli" | "codex-cli" => Some(AiAgent::Codex),
+        "gemini" | "gemini cli" | "gemini-cli" => Some(AiAgent::Gemini),
+        "copilot" | "github copilot" | "github-copilot-cli" => Some(AiAgent::Copilot),
+        "aider" | "aider chat" | "aider-chat" => Some(AiAgent::Aider),
+        "opencode" | "open-code" => Some(AiAgent::OpenCode),
+        _ => agent_from_token(primary),
+    }
+}
+
 /// Derive the ideal (un-uniquified) buffer name for a terminal from its live
 /// state.
 pub fn format_terminal_name(input: TerminalNameInput<'_>) -> String {

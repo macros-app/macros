@@ -371,34 +371,38 @@ impl Editor {
                 }
             }
             SetLineIndent { line, cols } => {
-                let indents = &mut self.redirect_target().overlays.indents;
+                let overlays = &mut self.redirect_target().overlays;
                 if cols == 0 {
-                    indents.remove(&line);
+                    overlays.indents.remove(&line);
                 } else {
-                    indents.insert(line, cols);
+                    overlays.indents.insert(line, cols);
                 }
+                overlays.wrap_rev = overlays.wrap_rev.wrapping_add(1);
                 cx.notify();
             }
             ClearLineIndents => {
-                let indents = &mut self.redirect_target().overlays.indents;
-                if !indents.is_empty() {
-                    indents.clear();
+                let overlays = &mut self.redirect_target().overlays;
+                if !overlays.indents.is_empty() {
+                    overlays.indents.clear();
+                    overlays.wrap_rev = overlays.wrap_rev.wrapping_add(1);
                     cx.notify();
                 }
             }
             SetLineScale { line, scale } => {
-                let scales = &mut self.redirect_target().overlays.scales;
+                let overlays = &mut self.redirect_target().overlays;
                 if scale <= 1.0 {
-                    scales.remove(&line);
+                    overlays.scales.remove(&line);
                 } else {
-                    scales.insert(line, scale);
+                    overlays.scales.insert(line, scale);
                 }
+                overlays.wrap_rev = overlays.wrap_rev.wrapping_add(1);
                 cx.notify();
             }
             ClearLineScales => {
-                let scales = &mut self.redirect_target().overlays.scales;
-                if !scales.is_empty() {
-                    scales.clear();
+                let overlays = &mut self.redirect_target().overlays;
+                if !overlays.scales.is_empty() {
+                    overlays.scales.clear();
+                    overlays.wrap_rev = overlays.wrap_rev.wrapping_add(1);
                     cx.notify();
                 }
             }
@@ -1188,6 +1192,7 @@ impl Editor {
                 let (start, end) = (start.min(len), end.min(len));
                 if start < end {
                     t.overlays.hidden.push(start..end);
+                    t.overlays.wrap_rev = t.overlays.wrap_rev.wrapping_add(1);
                     cx.notify();
                 }
             }
@@ -1200,7 +1205,12 @@ impl Editor {
             ClearFoldMarkers => self.overlay_clear_fold_markers(cx),
             ClearOverlays => {
                 let redirected = self.redirect_index().is_some();
-                self.redirect_target().overlays = Overlays::default();
+                let overlays = &mut self.redirect_target().overlays;
+                let rev = overlays.wrap_rev.wrapping_add(1);
+                *overlays = Overlays {
+                    wrap_rev: rev,
+                    ..Overlays::default()
+                };
                 // Only the active buffer's folds/rows moved under the cursor.
                 if !redirected {
                     self.ensure_cursor_visible();
@@ -1224,7 +1234,9 @@ impl Editor {
                 cx.notify();
             }
             ClearOverlayHides => {
-                self.redirect_target().overlays.hidden.clear();
+                let overlays = &mut self.redirect_target().overlays;
+                overlays.hidden.clear();
+                overlays.wrap_rev = overlays.wrap_rev.wrapping_add(1);
                 cx.notify();
             }
             ClearLineSuffixes => {

@@ -3033,6 +3033,7 @@ impl Editor {
             doc.overlays.indents = dec.indents;
             doc.overlays.scales = dec.scales;
             doc.overlays.fold_markers = dec.fold_markers;
+            doc.overlays.wrap_rev = doc.overlays.wrap_rev.wrapping_add(1);
             doc.line_images.clear();
             for img in dec.line_images {
                 if img.sha256.len() != 64 || !img.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {

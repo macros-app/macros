@@ -1083,6 +1083,8 @@ impl Editor {
             };
 
         let pane_doc = self.pane_doc(pane_id);
+        let pane_icon = self.pane_tab_icon(pane_id);
+        let pane_dimmed = pane_doc.remote.as_deref().is_some_and(|r| r.disconnected);
         let show_grid_toggle =
             self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
         let is_grid_active = pane_doc.grid.is_some();
@@ -1156,11 +1158,26 @@ impl Editor {
                 Self::pane_header_close,
             ));
 
+        let left_group = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(crate::tab_icons::render_tab_icon(
+                pane_icon,
+                22.,
+                pane_dimmed,
+            ))
+            .child(title_row);
+
         div()
-            .h(px(30.))
+            .h(px(34.))
             .w_full()
             .flex_none()
-            .px(px(10.))
+            .pl(px(7.))
+            .pr(px(10.))
             .flex()
             .flex_row()
             .items_center()
@@ -1174,7 +1191,7 @@ impl Editor {
                     cx.stop_propagation();
                 }),
             )
-            .child(title_row)
+            .child(left_group)
             .child(actions)
             .into_any_element()
     }

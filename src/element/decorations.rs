@@ -270,41 +270,26 @@ pub(super) fn push_range_quads(
 /// Scroll-bar thumb `(top offset, height)` in pixels within a track of
 /// `viewport_h`, or `None` when everything fits.
 ///
-/// `scroll` is in display-row units × `lh` and `display_count` is the total
-/// display rows. `painted` holds each laid-out line's `(top, height, extra)`:
-/// `extra` is the pixel height its soft-wrap rows add beyond the one display
-/// row the scroll model counts. The visible span is measured in display rows
-/// by discounting that wrap excess for the part of each line on screen, so a
-/// pane of long wrapped lines doesn't report (nearly) the whole buffer visible.
+/// `scroll` is in visual-row pixels (`1 visual row == lh`) and `visual_rows`
+/// is the total visual rows (including soft-wrapped lines, scaled headings,
+/// inline images, and ghost tails, with folds collapsed).
 pub(super) fn scrollbar_thumb(
     scroll: f32,
     lh: f32,
     viewport_h: f32,
-    display_count: usize,
-    painted: &[(f32, f32, f32)],
+    visual_rows: usize,
 ) -> Option<(f32, f32)> {
     if lh <= 0.0 || viewport_h <= 0.0 {
         return None;
     }
-    let wrap_px: f32 = painted
-        .iter()
-        .filter(|&&(_, h, extra)| h > 0.0 && extra > 0.0)
-        .map(|&(top, h, extra)| {
-            let overlap = (top + h).min(viewport_h) - top.max(0.0);
-            overlap.max(0.0) * extra.min(h) / h
-        })
-        .sum();
-    let visible_rows = ((viewport_h - wrap_px) / lh).max(1.0);
-    let top_row = (scroll / lh).max(0.0);
-    // Under wrapping the scroll may legitimately run past `display_count`
-    // rows (see `reconcile_cursor_scroll`); grow the total to cover it.
-    let total_rows = (display_count as f32).max(top_row + visible_rows);
-    if total_rows <= visible_rows + 1.0 / lh.max(1.0) {
+    let content_h = visual_rows as f32 * lh;
+    if content_h <= viewport_h + 1.0 {
         return None;
     }
-    let thumb_h = (visible_rows / total_rows * viewport_h)
+    let thumb_h = (viewport_h / content_h * viewport_h)
         .max(SCROLLBAR_MIN_THUMB)
         .min(viewport_h);
-    let t = (top_row / (total_rows - visible_rows)).clamp(0.0, 1.0);
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let t = (scroll / max_scroll).clamp(0.0, 1.0);
     Some((t * (viewport_h - thumb_h), thumb_h))
 }

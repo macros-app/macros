@@ -60,8 +60,8 @@ pub(crate) fn caption_buttons(window: &Window, fg: gpui::Hsla) -> impl IntoEleme
 }
 
 /// Height of the custom title bar strip (gives room for centered macOS traffic
-/// lights and pill-shaped dropdown triggers).
-pub(super) const TITLE_BAR_HEIGHT: gpui::Pixels = px(40.);
+/// lights and pill-shaped workspace switcher + buffer tabs).
+pub(super) const TITLE_BAR_HEIGHT: gpui::Pixels = px(46.);
 
 /// Room on the title bar's left for the macOS traffic lights; a plain margin
 /// on platforms whose window buttons sit at the right.
