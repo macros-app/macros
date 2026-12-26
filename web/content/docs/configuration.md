@@ -93,8 +93,7 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "mode-line"           #f)     ; classic bottom mode line (M-x toggle-mode-line-position)
 (set-option "buffer-bevel"        #t)     ; beveled/floating cards for buffers, Helm, and minibuffer panels (M-x buffer-bevel-mode)
 (set-option "liquid-glass"        #t)     ; macOS translucent glass chrome styling
-(set-option "split-action"        "same") ; header split action: "same", "new", "scratch", "term", or command
-                                          ; (defaults to "term" in term mode via "split-action:term")
+(set-option "split-action"        "term") ; header split action: "term", "same", "new", "scratch", or command
 (set-option "divider-width"       1)      ; minimum width (px) of the draggable gap between splits
 (set-option "winner-mode"         #t)     ; record window layout history (C-c left / C-c right)
 (set-option "startup-buffer"      "welcome") ; empty-launch buffer: "welcome", "terminal", or "scratch"

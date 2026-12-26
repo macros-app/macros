@@ -162,10 +162,10 @@ impl SettingsWindow {
         );
 
         let split_label = match split_action.as_str() {
+            "same" | "clone" => "Same Buffer",
             "new" | "empty" => "New Empty Buffer",
             "scratch" => "Scratch Buffer",
-            "term" => "Terminal",
-            _ => "Same Buffer",
+            _ => "Terminal",
         };
         let split_row = setting_row(
             p,
@@ -180,6 +180,10 @@ impl SettingsWindow {
                 split_label.to_string(),
                 vec![
                     DropdownItem {
+                        value: "term".into(),
+                        label: "Terminal".into(),
+                    },
+                    DropdownItem {
                         value: "same".into(),
                         label: "Same Buffer".into(),
                     },
@@ -190,10 +194,6 @@ impl SettingsWindow {
                     DropdownItem {
                         value: "scratch".into(),
                         label: "Scratch Buffer".into(),
-                    },
-                    DropdownItem {
-                        value: "term".into(),
-                        label: "Terminal".into(),
                     },
                 ],
                 false,

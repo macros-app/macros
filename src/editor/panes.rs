@@ -1378,11 +1378,11 @@ impl Editor {
 
     /// Split a specific pane along `axis` (invoked from its header button),
     /// honoring the `split-action[:<mode>]` option:
-    /// - `"same"` / `"clone"` (default for regular buffers): mirror the buffer
+    /// - `"term"` (default) or any other command name: focus the new split
+    ///   pane and dispatch that command
+    /// - `"same"` / `"clone"`: mirror the buffer
     /// - `"new"` / `"empty"`: open a fresh empty `[No Name]` buffer
     /// - `"scratch"`: switch the new pane to `*scratch*`
-    /// - `"term"` (default for terminal panes) or any other command name:
-    ///   focus the new split pane and dispatch that command.
     fn pane_header_split(&mut self, pane_id: usize, axis: SplitAxis, cx: &mut Context<Self>) {
         self.select_pane(pane_id, cx);
         let major = if self.pane_terminal_id(pane_id).is_some() {
@@ -1394,7 +1394,7 @@ impl Editor {
             .global::<crate::settings::Settings>()
             .split_action_for(major.as_deref());
         match action.trim() {
-            "" | "same" | "clone" => self.split_window(axis, cx),
+            "same" | "clone" => self.split_window(axis, cx),
             "new" | "empty" => self.new_window_buffer(axis, cx),
             "scratch" => {
                 let new_id = self.next_pane_id;
@@ -1405,7 +1405,10 @@ impl Editor {
                 self.clear_pane_ephemeral(new_id);
             }
             cmd => {
-                let cmd = if cmd == "new-terminal" { "term" } else { cmd };
+                let cmd = match cmd {
+                    "" | "new-terminal" => "term",
+                    other => other,
+                };
                 let new_id = self.next_pane_id;
                 self.split_window(axis, cx);
                 self.mark_pane_ephemeral(new_id);
@@ -2862,5 +2865,48 @@ mod tests {
             assert_eq!(e.layout.leaves().len(), 1);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn pane_header_split_defaults_to_terminal_for_both_axes(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, make_document};
+        use crate::settings::{OptionValue, Settings};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+
+        for axis in [SplitAxis::Vertical, SplitAxis::Horizontal] {
+            ed.update(cx, |e, cx| {
+                e.delete_other_windows(cx);
+                e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+                let orig = e.selected_pane;
+
+                // Default `split-action` ("term") splits, focuses the new pane, and marks it
+                // ephemeral while dispatching `term` to replace the transient seed buffer.
+                e.pane_header_split(orig, axis, cx);
+                assert_eq!(e.layout.leaves().len(), 2);
+                let new_id = e.layout.leaves()[1];
+                assert_eq!(e.selected_pane, new_id, "new split pane is focused");
+                assert!(
+                    e.pane(new_id).unwrap().ephemeral_initial,
+                    "new split pane is marked ephemeral for the dispatched terminal"
+                );
+            });
+        }
+
+        // Overriding `split-action` back to `"same"` restores cloning the current buffer.
+        cx.update(|cx| {
+            cx.global_mut::<Settings>()
+                .set("split-action".into(), OptionValue::Str("same".into()));
+        });
+        ed.update(cx, |e, cx| {
+            e.delete_other_windows(cx);
+            let orig = e.selected_pane;
+            e.pane_header_split(orig, SplitAxis::Vertical, cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+            let new_id = e.layout.leaves()[1];
+            assert_eq!(e.selected_pane, orig);
+            assert!(!e.pane(new_id).unwrap().ephemeral_initial);
+        });
     }
 }

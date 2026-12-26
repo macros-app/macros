@@ -49,10 +49,10 @@
 (set-option "buffer-header" #t)
 (set-option "mode-line" #f)
 ;; What clicking a buffer header's split icon opens in the new pane. Per major
-;; mode (`split-action:<mode>`): "same" (default: same buffer), "new" (empty
-;; buffer), "scratch", "term" (default for terminal panes via term.scm), or any
-;; command name (e.g. "find-file", "switch-buffer").
-(set-option "split-action" "same")
+;; mode (`split-action:<mode>`): "term" (default: new terminal), "same" (same
+;; buffer), "new" (empty buffer), "scratch", or any command name (e.g.
+;; "find-file", "switch-buffer").
+(set-option "split-action" "term")
 ;; Initial buffer opened when Macros launches with no files and no restored
 ;; session: "welcome" (default), "terminal", or "scratch".
 (set-option "startup-buffer" "welcome")

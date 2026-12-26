@@ -220,7 +220,7 @@ const OPTIONS: &[OptionSpec] = &[
     text("font-family", "Lilex"),
     text("terminal-passthrough-keys", "alt-x alt-:"),
     text("startup-buffer", "welcome"),
-    text("split-action", "same"),
+    text("split-action", "term"),
     flag("completion-auto", true),
     flag("completion-show-detail", true),
     flag("completion-show-kind", true),
@@ -758,15 +758,16 @@ impl Settings {
     }
 
     /// What clicking a buffer header's split icon does (`split-action[:<mode>]`).
-    /// Defaults to `"same"` for regular buffers and `"term"` for terminal panes
-    /// (`term` major mode) unless overridden per mode or globally.
+    /// Defaults to `"term"` (a fresh terminal) for all panes unless overridden
+    /// per mode or globally.
     ///
     /// Recognized values:
-    /// - `"same"` / `"clone"`: split showing the same buffer (default)
+    /// - `"term"` (default, or any registered command name): split, focus the
+    ///   new pane, and dispatch that command (e.g. `"term"`, `"find-file"`,
+    ///   `"switch-buffer"`).
+    /// - `"same"` / `"clone"`: split showing the same buffer
     /// - `"new"` / `"empty"`: split and open a new empty buffer
     /// - `"scratch"`: split and switch the new pane to `*scratch*`
-    /// - `"term"` (or any registered command name): split, focus the new pane,
-    ///   and dispatch that command (e.g. `"term"`, `"find-file"`, `"switch-buffer"`).
     pub fn split_action_for(&self, mode: Option<&str>) -> String {
         const SPLIT_ACTION: &OptionSpec = spec("split-action");
         if let Some(m) = mode
@@ -778,11 +779,7 @@ impl Settings {
         if let Some(OptionValue::Str(s)) = self.values.get(SPLIT_ACTION.name) {
             return s.clone();
         }
-        if mode == Some("term") {
-            "term".to_string()
-        } else {
-            self.str_of(SPLIT_ACTION).to_string()
-        }
+        self.str_of(SPLIT_ACTION).to_string()
     }
 
     /// How completion candidates are presented: `"popup"` (default) or `"minibuffer"`.
@@ -1067,15 +1064,17 @@ mod tests {
     }
 
     #[test]
-    fn split_action_defaults_for_term_and_allows_overrides() {
+    fn split_action_defaults_to_term_and_allows_overrides() {
         let mut s = Settings::default();
-        assert_eq!(s.split_action_for(None), "same");
-        assert_eq!(s.split_action_for(Some("rust-mode")), "same");
+        assert_eq!(s.split_action_for(None), "term");
+        assert_eq!(s.split_action_for(Some("rust-mode")), "term");
         assert_eq!(s.split_action_for(Some("term")), "term");
 
-        // Global override applies to non-term modes.
-        s.set("split-action".into(), OptionValue::Str("new".into()));
-        assert_eq!(s.split_action_for(Some("rust-mode")), "new");
+        // Global override applies when no per-mode override is set.
+        s.set("split-action".into(), OptionValue::Str("same".into()));
+        assert_eq!(s.split_action_for(None), "same");
+        assert_eq!(s.split_action_for(Some("rust-mode")), "same");
+        assert_eq!(s.split_action_for(Some("term")), "same");
 
         // Per-mode override wins over the global value.
         s.set("split-action:term".into(), OptionValue::Str("term".into()));

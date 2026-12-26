@@ -61,7 +61,7 @@ The display chrome is controlled with options (see [Configuration](/docs/configu
 (set-option "liquid-glass"       #t)     ; macOS translucent glass chrome styling
 (set-option "hl-line"            #f)     ; highlight the current line (per major mode)
 (set-option "word-wrap"          #t)     ; soft-wrap long lines (per major mode)
-(set-option "split-action"       "same") ; per-mode header split action ("same" | "new" | "scratch" | "term" | command)
+(set-option "split-action"       "term") ; per-mode header split action ("term" | "same" | "new" | "scratch" | command)
 (set-option "cursor-style"       "auto") ; "auto" | "bar" | "block"
 (set-option "cursor-blink"       #t)     ; blink cursor while idle ("cursor-blink-interval" in ms)
 ```
