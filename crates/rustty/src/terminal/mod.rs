@@ -5,6 +5,7 @@ mod osc;
 
 use crate::cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::{ClipboardPolicy, TerminalConfiguration, TerminalTheme};
+use crate::event::ProgressState;
 use crate::grid::{GridRow, PromptMark, SavedCursor, ScreenBuffer};
 use crate::input::{InputEncoder, KittyKeyboardFlags, KittyKeyboardStack};
 use crate::kitty_graphics::KittyGraphicsStore;
@@ -21,6 +22,7 @@ type StringCallback = Box<dyn FnMut(String) + Send>;
 type UnitCallback = Box<dyn FnMut() + Send>;
 type PromptCallback = Box<dyn FnMut(PromptMark, usize) + Send>;
 type ClipboardCallback = Box<dyn FnMut(String, Option<String>) + Send>;
+type ProgressCallback = Box<dyn FnMut(ProgressState) + Send>;
 
 /// Event callbacks emitted by [`Terminal`] during VT stream processing.
 #[derive(Default)]
@@ -30,6 +32,7 @@ pub struct TerminalCallbacks {
     pub on_title_change: Option<StringCallback>,
     pub on_working_directory_change: Option<StringCallback>,
     pub on_command_change: Option<StringCallback>,
+    pub on_progress_change: Option<ProgressCallback>,
     pub on_bell: Option<UnitCallback>,
     pub on_prompt_event: Option<PromptCallback>,
     /// OSC 52 clipboard operation: `(selection, data: None = query, Some = set)`.
@@ -61,6 +64,7 @@ pub struct Terminal {
     pub icon_title: String,
     pub working_directory: Option<String>,
     pub last_command: Option<String>,
+    pub progress: ProgressState,
     pub(crate) last_exit_code: Option<i32>,
     pub callbacks: TerminalCallbacks,
     pixel_width: usize,
@@ -71,6 +75,7 @@ pub struct Terminal {
     pub(crate) last_printed_char: Option<char>,
     parser: Option<VtParser>,
     generation: u64,
+    output_generation: u64,
 
     /// Cached snapshot captured when Mode 2026 (Synchronized Output) begins.
     frozen_sync_snapshot: Option<TerminalSnapshot>,
@@ -106,6 +111,7 @@ impl Terminal {
             icon_title: String::new(),
             working_directory: None,
             last_command: None,
+            progress: ProgressState::Hidden,
             last_exit_code: None,
             callbacks,
             pixel_width: 0,
@@ -115,6 +121,7 @@ impl Terminal {
             last_printed_char: None,
             parser: Some(VtParser::new()),
             generation: 0,
+            output_generation: 0,
             frozen_sync_snapshot: None,
         }
     }
@@ -155,6 +162,71 @@ impl Terminal {
     #[inline(always)]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Monotonic counter incremented only when bytes are fed via [`Self::feed`]
+    /// (PTY output), never by local UI operations like scrolling, resizing, or
+    /// theme updates.
+    #[inline(always)]
+    pub fn output_generation(&self) -> u64 {
+        self.output_generation
+    }
+
+    /// Fast 64-bit FNV-1a fingerprint of the active screen's visible cell text
+    /// and scrollback line count, intentionally ignoring styles, colors, and
+    /// cursor state so style-only cursor blinks or identical screen redraws
+    /// produce an unchanged hash.
+    pub fn visible_text_hash(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x00000100000001b3;
+        #[inline(always)]
+        fn mix_u64(mut h: u64, v: u64) -> u64 {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        }
+        #[inline(always)]
+        fn mix_u32(mut h: u64, v: u32) -> u64 {
+            for b in v.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        }
+
+        let scr = self.active_screen();
+        let mut h = FNV_OFFSET;
+        h ^= u64::from(self.modes.alternate_screen);
+        h = h.wrapping_mul(FNV_PRIME);
+        let total_scrollback = scr
+            .scrollback
+            .total_evicted()
+            .saturating_add(scr.scrollback.len());
+        h = mix_u64(h, total_scrollback as u64);
+        h = mix_u64(h, scr.rows() as u64);
+        h = mix_u64(h, scr.cols() as u64);
+        for row in &scr.lines {
+            for cell in &row.cells {
+                if cell.is_wide_spacer() {
+                    continue;
+                }
+                if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                    h ^= 0xff;
+                    h = h.wrapping_mul(FNV_PRIME);
+                    for &b in self.graphemes.get(cell.codepoint).as_bytes() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(FNV_PRIME);
+                    }
+                    h ^= 0xfe;
+                    h = h.wrapping_mul(FNV_PRIME);
+                } else {
+                    h = mix_u32(h, cell.codepoint);
+                }
+            }
+        }
+        h
     }
 
     #[inline(always)]
@@ -281,6 +353,7 @@ impl Terminal {
             }
         }
         self.generation = self.generation.wrapping_add(1);
+        self.output_generation = self.output_generation.wrapping_add(1);
     }
 
     pub fn feed_str(&mut self, s: &str) {
@@ -416,6 +489,7 @@ impl Terminal {
         self.frozen_sync_snapshot = None;
         self.display_offset = 0;
         self.last_exit_code = None;
+        self.progress = ProgressState::Hidden;
         if let Some(ref mut p) = self.parser {
             p.reset();
         }

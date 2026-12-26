@@ -383,6 +383,7 @@ impl Editor {
             if agent_cmd_changed {
                 self.maybe_auto_rename_terminal(id);
             }
+            self.sync_terminal_activity_timer(id, cx);
             cx.notify();
         } else if self.multiplexer_client_send_term_input(id, bytes) {
             cx.notify();
@@ -476,7 +477,7 @@ impl Editor {
     }
 
     fn terminal_send_mouse_event(
-        &self,
+        &mut self,
         id: u64,
         button: TermMouseButton,
         kind: TermMouseEventKind,
@@ -484,8 +485,9 @@ impl Editor {
         row: usize,
         modifiers: KeyModifiers,
     ) {
-        if let Some(t) = self.terminals.get(&id) {
+        if let Some(t) = self.terminals.get_mut(&id) {
             if !t.exited {
+                t.record_local_interaction();
                 t.send_mouse(button, kind, col, row, modifiers);
             }
         } else {
@@ -605,7 +607,7 @@ impl Editor {
     /// Forward wheel scrolling to a terminal with mouse tracking active (unless
     /// Shift is held to scroll the local scrollback buffer instead).
     pub(super) fn terminal_mouse_wheel(
-        &self,
+        &mut self,
         tid: u64,
         pos: Point<Pixels>,
         lines: i32,
@@ -652,8 +654,9 @@ impl Editor {
             return;
         }
         if let Some(prev) = self.last_focused_terminal {
-            if let Some(t) = self.terminals.get(&prev) {
+            if let Some(t) = self.terminals.get_mut(&prev) {
                 if !t.exited {
+                    t.record_local_interaction();
                     t.send_focus(false);
                 }
             } else {
@@ -661,8 +664,9 @@ impl Editor {
             }
         }
         if let Some(next) = now_focused {
-            if let Some(t) = self.terminals.get(&next) {
+            if let Some(t) = self.terminals.get_mut(&next) {
                 if !t.exited {
+                    t.record_local_interaction();
                     t.send_focus(true);
                 }
             } else {
@@ -1019,6 +1023,35 @@ impl Editor {
             })
     }
 
+    /// Keep a single debounced timer armed for terminal `id` whenever its AI
+    /// agent activity is backed by an idle-expiry deadline so the titlebar
+    /// running dots automatically disappear once the agent goes quiet.
+    pub(super) fn sync_terminal_activity_timer(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(delay) = self
+            .terminals
+            .get(&id)
+            .and_then(|t| t.next_activity_timeout(std::time::Instant::now()))
+        else {
+            self.terminal_activity_timers.remove(&id);
+            return;
+        };
+        if self.terminal_activity_timers.contains_key(&id) {
+            return;
+        }
+        let timer = cx
+            .background_executor()
+            .timer(delay + std::time::Duration::from_millis(25));
+        let task = cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |ed, cx| {
+                ed.terminal_activity_timers.remove(&id);
+                ed.sync_terminal_activity_timer(id, cx);
+                cx.notify();
+            });
+        });
+        self.terminal_activity_timers.insert(id, task);
+    }
+
     /// Apply a terminal event from its background event loop.
     pub(super) fn on_terminal_event(&mut self, id: u64, event: TermEvent, cx: &mut Context<Self>) {
         let mut check_rename = false;
@@ -1026,13 +1059,13 @@ impl Editor {
             TermEvent::Wakeup => {
                 if let Some(t) = self.terminals.get_mut(&id) {
                     t.refresh_foreground_args(false);
+                    t.record_wakeup();
                     check_rename = true;
                 }
             }
             TermEvent::Title(title) => {
                 if let Some(t) = self.terminals.get_mut(&id) {
-                    t.title = title;
-                    t.refresh_foreground_args(true);
+                    t.record_title(title);
                     check_rename = true;
                 }
             }
@@ -1046,6 +1079,16 @@ impl Editor {
                 if let Some(t) = self.terminals.get_mut(&id) {
                     t.record_prompt_mark(mark);
                     check_rename = true;
+                }
+            }
+            TermEvent::Progress(state) => {
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    t.record_progress(state);
+                }
+            }
+            TermEvent::Bell => {
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    t.record_bell();
                 }
             }
             TermEvent::WorkingDirectory(dir) => {
@@ -1094,10 +1137,12 @@ impl Editor {
             TermEvent::Exit => {
                 // Guard against duplicate exit notifications so
                 // `terminal-exit-hook` only runs once per terminal.
+                self.terminal_activity_timers.remove(&id);
                 if let Some(t) = self.terminals.get_mut(&id)
                     && !t.exited
                 {
                     t.exited = true;
+                    t.clear_agent_activity();
                     let name = t.buffer_name.clone();
                     self.echo(format!("Terminal {name} exited"), cx);
                     // Let Scheme react (close the pane, restart, …) — called
@@ -1109,6 +1154,7 @@ impl Editor {
         if check_rename {
             self.maybe_auto_rename_terminal(id);
         }
+        self.sync_terminal_activity_timer(id, cx);
         self.multiplexer_host_on_terminal_wakeup(id, cx);
         cx.notify();
     }

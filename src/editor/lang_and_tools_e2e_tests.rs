@@ -444,6 +444,155 @@ fn terminal_auto_naming_updates_on_commands_agents_and_respects_manual_rename(
     });
 }
 
+/// Interactive AI chatbot terminals (such as Antigravity / Claude) stay alive
+/// as long-lived OS processes until the user exits, so the titlebar's animated
+/// running dots must stay off while idle and animate only while processing a
+/// chat request (whereas regular shell commands animate for their lifetime).
+#[gpui::test]
+fn titlebar_running_dots_reflect_agent_chat_processing_only(cx: &mut TestAppContext) {
+    let ed = setup(cx, "");
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"(make-terminal "" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    let id = ed.read_with(cx, |e, _| {
+        e.terminals
+            .values()
+            .next()
+            .map(|t| t.id)
+            .expect("terminal spawned")
+    });
+
+    let term_running = |e: &Editor| -> bool {
+        let name = e.terminals.get(&id).unwrap().buffer_name.as_str();
+        e.titlebar_tabs()
+            .into_iter()
+            .flat_map(|tab| tab.buffers)
+            .find(|item| item.title.as_ref() == name)
+            .map(|item| item.running)
+            .expect("terminal present in titlebar tabs")
+    };
+
+    // 1. Ordinary shell command running -> dots animate; idle shell -> dots off.
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get_mut(&id) {
+            t.foreground_args = vec!["cargo".into(), "test".into()];
+        }
+        e.on_terminal_event(id, TermEvent::Command("cargo test".into()), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(term_running(e), "regular shell command should animate dots");
+    });
+
+    ed.update(cx, |e, _| {
+        if let Some(t) = e.terminals.get_mut(&id) {
+            t.foreground_args = vec!["-sh".into()];
+            t.command_running = false;
+            t.sync_active_agent();
+        }
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(!term_running(e), "idle shell prompt must not animate dots");
+    });
+
+    // 2. Launch Antigravity: process never exits and `command_running` is true,
+    //    yet sitting idle at the composer must NOT animate the running dots.
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get_mut(&id) {
+            t.foreground_args = vec![
+                "node".into(),
+                "/Users/dev/.local/antigravity-cli/index.js".into(),
+            ];
+        }
+        e.on_terminal_event(id, TermEvent::Command("agy".into()), cx);
+        e.on_terminal_event(id, TermEvent::Title("Antigravity — macros".into()), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.terminals.get(&id).unwrap().active_agent(),
+            Some(crate::terminal_name::AiAgent::Antigravity)
+        );
+        assert!(
+            !term_running(e),
+            "idle Antigravity chatbot must not animate dots continuously"
+        );
+    });
+
+    // 3. Typing in the composer without pressing Enter stays idle.
+    ed.update(cx, |e, cx| {
+        e.terminal_input(id, b"fix the running dots".to_vec(), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(!term_running(e), "typing a draft must not animate dots");
+    });
+
+    // 4. Submitting the chat request activates the running dots immediately.
+    ed.update(cx, |e, cx| {
+        e.terminal_input(id, b"\r".to_vec(), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(
+            term_running(e),
+            "submitting a chat request should animate dots"
+        );
+    });
+
+    // 5. Explicit completion via BEL stops the dots immediately.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Bell, cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(!term_running(e), "BEL completion should stop dots");
+    });
+
+    // 6. OSC 9;4 progress protocol starts and stops the dots accurately.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(
+            id,
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
+            cx,
+        );
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(
+            term_running(e),
+            "OSC 9;4;3 indeterminate should animate dots"
+        );
+    });
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(
+            id,
+            TermEvent::Progress(rustty::ProgressState::Paused(None)),
+            cx,
+        );
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(!term_running(e), "OSC 9;4;4 paused should stop dots");
+    });
+
+    // 7. OSC title spinner starts dots; returning to idle title stops them.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Title("⠋ Antigravity — macros".into()), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(term_running(e), "title spinner should animate dots");
+    });
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Title("Antigravity — macros".into()), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(!term_running(e), "idle title should stop dots");
+    });
+
+    // Clean up terminal.
+    ed.update(cx, |e, cx| e.on_terminal_event(id, TermEvent::Exit, cx));
+    settle(&ed, cx);
+}
+
 /// Lisp reindent leaves multi-line string content alone — including a docstring
 /// line that starts with `(`, which must not be taken for a top-level form.
 #[gpui::test]

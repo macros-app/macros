@@ -7,6 +7,7 @@
 //! launched CLI program (`nvim · src/terminal.rs`, `htop`).
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Visual separator between the primary program/agent name and its command or
 /// session title. Avoids `:` so local names never clash with multiplexer
@@ -133,6 +134,42 @@ pub fn is_shell_executable(token: &str) -> bool {
     )
 }
 
+/// Returns `true` when `args` looks like an interactive shell itself (e.g.
+/// `["-zsh"]`, `["/bin/bash", "--login"]`) rather than a shell executing a `-c`
+/// command or wrapper script (e.g. `["/bin/sh", "/usr/local/bin/agy"]`).
+fn is_interactive_shell_args(args: &[String]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    if !is_shell_executable(first) {
+        return false;
+    }
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "-c" | "-lc" | "-ic" | "-Command" | "-command") {
+            return false;
+        }
+        if matches!(arg.as_str(), "-o" | "+o" | "--rcfile" | "--init-file") {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') || arg.starts_with('+') {
+            // Combined short flags like `-lc` containing `c` execute a command.
+            if !arg.starts_with("--") && arg[1..].contains('c') {
+                return false;
+            }
+            continue;
+        }
+        // A positional argument to a shell is a script file being executed.
+        return false;
+    }
+    true
+}
+
 fn is_session_wrapper(token: &str) -> bool {
     matches!(
         normalize_executable_stem(token).as_str(),
@@ -218,8 +255,19 @@ fn agent_from_args(args: &[String]) -> Option<(AiAgent, usize)> {
         return Some((agent, 0));
     }
 
-    if is_runtime_launcher(&stem) {
+    if is_runtime_launcher(&stem) || is_shell_executable(first) {
+        let mut skip_next = false;
         for (idx, arg) in args.iter().enumerate().skip(1) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if is_shell_executable(first)
+                && matches!(arg.as_str(), "-c" | "-lc" | "-ic" | "-o" | "+o")
+            {
+                skip_next = true;
+                continue;
+            }
             if arg.starts_with('-') || arg.contains('=') {
                 continue;
             }
@@ -537,11 +585,44 @@ fn agent_args_from_last_command(agent: AiAgent, last_command: Option<&str>) -> O
         return None;
     }
     let tokens: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
-    let (found, idx) = agent_from_args(&tokens)?;
+    let (found, idx) = agent_from_command_tokens(&tokens)?;
     if found != agent {
         return None;
     }
     agent_trailing_args(&tokens, idx)
+}
+
+/// Detect an AI coding agent from shell command tokens, skipping leading
+/// `KEY=VAL` environment assignments, `env`, and `exec`.
+fn agent_from_command_tokens(tokens: &[String]) -> Option<(AiAgent, usize)> {
+    let mut start = 0usize;
+    while start < tokens.len() {
+        let tok = &tokens[start];
+        let stem = normalize_executable_stem(tok);
+        if stem == "env" {
+            start += 1;
+            while start < tokens.len()
+                && (tokens[start].starts_with('-') || tokens[start].contains('='))
+            {
+                start += 1;
+            }
+        } else if stem == "exec" || (tok.contains('=') && !tok.starts_with('=')) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    let (agent, rel_idx) = agent_from_args(tokens.get(start..)?)?;
+    Some((agent, start + rel_idx))
+}
+
+fn agent_from_last_command(last_command: Option<&str>) -> Option<AiAgent> {
+    let cmd = last_command?.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    let tokens: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+    agent_from_command_tokens(&tokens).map(|(a, _)| a)
 }
 
 fn cwd_basename(cwd: Option<&Path>) -> Option<String> {
@@ -556,10 +637,7 @@ fn cwd_basename(cwd: Option<&Path>) -> Option<String> {
 /// Identify the currently active AI coding agent (if any) from live terminal
 /// metadata. Uses the exact same detection rules as [`format_terminal_name`].
 pub fn detect_active_agent(input: &TerminalNameInput<'_>) -> Option<AiAgent> {
-    let fg_is_shell = input
-        .foreground_args
-        .first()
-        .is_some_and(|a| is_shell_executable(a));
+    let fg_is_shell = is_interactive_shell_args(input.foreground_args);
     let fg_is_wrapper = input
         .foreground_args
         .first()
@@ -569,11 +647,14 @@ pub fn detect_active_agent(input: &TerminalNameInput<'_>) -> Option<AiAgent> {
     let launched_agent = (!input.is_shell_launch)
         .then(|| agent_from_token(input.launched_executable))
         .flatten();
+    let cmd_agent = (input.command_running && !fg_is_shell)
+        .then(|| agent_from_last_command(input.last_command))
+        .flatten();
     let title_agent = (!fg_is_shell && (input.foreground_args.is_empty() || fg_is_wrapper))
         .then(|| agent_from_title(input.title))
         .flatten();
 
-    fg_agent.or(launched_agent).or(title_agent)
+    fg_agent.or(launched_agent).or(cmd_agent).or(title_agent)
 }
 
 /// Identify an AI coding agent from a terminal buffer's auto-generated name
@@ -626,10 +707,7 @@ pub fn detect_agent_from_buffer_name(name: &str) -> Option<AiAgent> {
 /// Derive the ideal (un-uniquified) buffer name for a terminal from its live
 /// state.
 pub fn format_terminal_name(input: TerminalNameInput<'_>) -> String {
-    let fg_is_shell = input
-        .foreground_args
-        .first()
-        .is_some_and(|a| is_shell_executable(a));
+    let fg_is_shell = is_interactive_shell_args(input.foreground_args);
     let fg_is_wrapper = input
         .foreground_args
         .first()
@@ -643,11 +721,19 @@ pub fn format_terminal_name(input: TerminalNameInput<'_>) -> String {
     let launched_agent = (!input.is_shell_launch)
         .then(|| agent_from_token(input.launched_executable))
         .flatten();
+    let cmd_agent = (input.command_running && !fg_is_shell)
+        .then(|| agent_from_last_command(input.last_command))
+        .flatten();
     let title_agent = (!fg_is_shell && (input.foreground_args.is_empty() || fg_is_wrapper))
         .then(|| agent_from_title(input.title))
         .flatten();
 
-    if let Some(agent) = fg_agent.map(|(a, _)| a).or(launched_agent).or(title_agent) {
+    if let Some(agent) = fg_agent
+        .map(|(a, _)| a)
+        .or(launched_agent)
+        .or(cmd_agent)
+        .or(title_agent)
+    {
         let detail = input
             .last_agent_command
             .map(collapse_whitespace)
@@ -748,6 +834,29 @@ enum EscParseState {
     },
 }
 
+/// Outcome of feeding raw PTY input bytes to [`AgentPromptTracker`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentInputOutcome {
+    /// `true` when `last_command` changed and the buffer should be auto-renamed.
+    pub command_changed: bool,
+    /// `true` when the user submitted a non-trivial prompt/command via Enter.
+    pub prompt_submitted: bool,
+    /// `true` when the user pressed Enter on an empty draft or short confirmation
+    /// (`y`, `n`, `1`, …).
+    pub empty_or_short_submit: bool,
+    /// `true` when any non-submit interactive key input was sent to the agent.
+    pub had_non_submit_input: bool,
+}
+
+impl AgentInputOutcome {
+    fn merge(&mut self, other: Self) {
+        self.command_changed |= other.command_changed;
+        self.prompt_submitted |= other.prompt_submitted;
+        self.empty_or_short_submit |= other.empty_or_short_submit;
+        self.had_non_submit_input |= other.had_non_submit_input;
+    }
+}
+
 /// Lightweight input observer that tracks the last prompt/command submitted to
 /// an active AI coding agent (`agy`, `claude`, `codex`, `cursor`, `gemini`,
 /// `aider`, `opencode`, `copilot`).
@@ -810,19 +919,23 @@ impl AgentPromptTracker {
     /// Feed raw PTY input bytes while an AI agent is active. Returns `true`
     /// when a new command was submitted and `last_command` changed.
     pub fn record_input_bytes(&mut self, bytes: &[u8]) -> bool {
-        if self.active_agent.is_none() || bytes.is_empty() {
-            return false;
-        }
-        let mut updated = false;
-        for &b in bytes {
-            if self.feed_byte(b) {
-                updated = true;
-            }
-        }
-        updated
+        self.record_input_bytes_detailed(bytes).command_changed
     }
 
-    fn feed_byte(&mut self, b: u8) -> bool {
+    /// Feed raw PTY input bytes while an AI agent is active, returning both
+    /// rename and submission metadata for request-activity tracking.
+    pub fn record_input_bytes_detailed(&mut self, bytes: &[u8]) -> AgentInputOutcome {
+        let mut outcome = AgentInputOutcome::default();
+        if self.active_agent.is_none() || bytes.is_empty() {
+            return outcome;
+        }
+        for &b in bytes {
+            outcome.merge(self.feed_byte(b));
+        }
+        outcome
+    }
+
+    fn feed_byte(&mut self, b: u8) -> AgentInputOutcome {
         let state = std::mem::take(&mut self.esc_state);
         match state {
             EscParseState::Normal => self.feed_normal(b),
@@ -832,12 +945,29 @@ impl AgentPromptTracker {
                     b'O' => self.esc_state = EscParseState::Ss3,
                     b']' => self.esc_state = EscParseState::Osc { saw_esc: false },
                     // Alt+Enter inserts a newline in multiline agent composers.
-                    b'\r' | b'\n' => self.insert_char(' '),
+                    b'\r' | b'\n' => {
+                        self.insert_char(' ');
+                        return AgentInputOutcome {
+                            had_non_submit_input: true,
+                            ..Default::default()
+                        };
+                    }
                     // Alt+Backspace deletes previous word.
-                    0x7f | 0x08 => self.delete_prev_word(),
-                    _ => {}
+                    0x7f | 0x08 => {
+                        self.delete_prev_word();
+                        return AgentInputOutcome {
+                            had_non_submit_input: true,
+                            ..Default::default()
+                        };
+                    }
+                    _ => {
+                        return AgentInputOutcome {
+                            had_non_submit_input: true,
+                            ..Default::default()
+                        };
+                    }
                 }
-                false
+                AgentInputOutcome::default()
             }
             EscParseState::Ss3 => {
                 match b {
@@ -847,7 +977,10 @@ impl AgentPromptTracker {
                     b'F' => self.cursor = self.draft.len(),
                     _ => {}
                 }
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             EscParseState::Osc { saw_esc } => {
                 if b == 0x07 || (saw_esc && b == b'\\') {
@@ -855,7 +988,7 @@ impl AgentPromptTracker {
                 } else {
                     self.esc_state = EscParseState::Osc { saw_esc: b == 0x1b };
                 }
-                false
+                AgentInputOutcome::default()
             }
             EscParseState::Csi(mut buf) => {
                 if (0x40..=0x7e).contains(&b) {
@@ -865,17 +998,17 @@ impl AgentPromptTracker {
                         buf.push(b);
                     }
                     self.esc_state = EscParseState::Csi(buf);
-                    false
+                    AgentInputOutcome::default()
                 }
             }
         }
     }
 
-    fn feed_normal(&mut self, b: u8) -> bool {
+    fn feed_normal(&mut self, b: u8) -> AgentInputOutcome {
         if b == 0x1b {
             self.utf8_pending.clear();
             self.esc_state = EscParseState::Esc;
-            return false;
+            return AgentInputOutcome::default();
         }
         if b >= 0x80 {
             self.utf8_pending.push(b);
@@ -888,13 +1021,17 @@ impl AgentPromptTracker {
                             self.insert_char(ch);
                         }
                     }
+                    return AgentInputOutcome {
+                        had_non_submit_input: true,
+                        ..Default::default()
+                    };
                 }
                 Err(e) if e.error_len().is_some() || self.utf8_pending.len() >= 4 => {
                     self.utf8_pending.clear();
                 }
                 Err(_) => {}
             }
-            return false;
+            return AgentInputOutcome::default();
         }
         self.utf8_pending.clear();
 
@@ -904,7 +1041,10 @@ impl AgentPromptTracker {
                 0x20..=0x7e => self.insert_char(b as char),
                 _ => {}
             }
-            return false;
+            return AgentInputOutcome {
+                had_non_submit_input: true,
+                ..Default::default()
+            };
         }
 
         match b {
@@ -912,52 +1052,85 @@ impl AgentPromptTracker {
             // Ctrl+J / LF inserts a newline in multiline composers rather than submitting.
             b'\n' => {
                 self.insert_char(' ');
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             0x7f | 0x08 => {
                 self.backspace();
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             // Ctrl+W: delete previous word.
             0x17 => {
                 self.delete_prev_word();
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             // Ctrl+U / Ctrl+C / Ctrl+D: discard pending prompt draft.
             0x15 | 0x03 | 0x04 => {
                 self.clear_draft();
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             // Ctrl+A / Ctrl+E / Ctrl+B / Ctrl+F / Ctrl+K: Readline line editing.
             0x01 => {
                 self.cursor = 0;
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             0x05 => {
                 self.cursor = self.draft.len();
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             0x02 => {
                 self.cursor = self.cursor.saturating_sub(1);
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             0x06 => {
                 self.cursor = (self.cursor + 1).min(self.draft.len());
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             0x0b => {
                 self.draft.truncate(self.cursor);
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             0x20..=0x7e => {
                 self.insert_char(b as char);
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
-            _ => false,
+            _ => AgentInputOutcome {
+                had_non_submit_input: true,
+                ..Default::default()
+            },
         }
     }
 
-    fn handle_csi(&mut self, params: &[u8], final_byte: u8) -> bool {
+    fn handle_csi(&mut self, params: &[u8], final_byte: u8) -> AgentInputOutcome {
         let param_str = std::str::from_utf8(params).unwrap_or("");
         match final_byte {
             b'u' => self.handle_kitty_csi_u(param_str),
@@ -972,30 +1145,48 @@ impl AgentPromptTracker {
                     "4" | "8" => self.cursor = self.draft.len(),
                     _ => {}
                 }
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             b'D' if !param_str.starts_with('<') => {
                 self.cursor = self.cursor.saturating_sub(1);
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             b'C' if !param_str.starts_with('<') => {
                 self.cursor = (self.cursor + 1).min(self.draft.len());
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             b'H' if !param_str.starts_with('<') => {
                 self.cursor = 0;
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
             b'F' if !param_str.starts_with('<') => {
                 self.cursor = self.draft.len();
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
-            _ => false,
+            _ => AgentInputOutcome {
+                had_non_submit_input: true,
+                ..Default::default()
+            },
         }
     }
 
     /// Parse Kitty Keyboard Protocol `CSI key[:shifted][;mods[:event_type][;text_cps]]u`.
-    fn handle_kitty_csi_u(&mut self, param_str: &str) -> bool {
+    fn handle_kitty_csi_u(&mut self, param_str: &str) -> AgentInputOutcome {
         let mut sections = param_str.split(';');
         let key_part = sections.next().unwrap_or("");
         let mod_part = sections.next().unwrap_or("");
@@ -1006,7 +1197,7 @@ impl AgentPromptTracker {
         let mods_code: u32 = mod_fields.next().and_then(|s| s.parse().ok()).unwrap_or(1);
         let event_type: u32 = mod_fields.next().and_then(|s| s.parse().ok()).unwrap_or(1);
         if event_type == 3 {
-            return false;
+            return AgentInputOutcome::default();
         }
 
         let mod_bits = mods_code.saturating_sub(1);
@@ -1018,7 +1209,7 @@ impl AgentPromptTracker {
         let mut key_fields = key_part.split(':');
         let codepoint: u32 = match key_fields.next().and_then(|s| s.parse().ok()) {
             Some(cp) => cp,
-            None => return false,
+            None => return AgentInputOutcome::default(),
         };
         let shifted_cp: Option<u32> = key_fields.next().and_then(|s| s.parse().ok());
 
@@ -1034,7 +1225,10 @@ impl AgentPromptTracker {
                 107 => self.draft.truncate(self.cursor), // Ctrl+K
                 _ => {}
             }
-            return false;
+            return AgentInputOutcome {
+                had_non_submit_input: true,
+                ..Default::default()
+            };
         }
 
         if alt || super_key {
@@ -1043,23 +1237,35 @@ impl AgentPromptTracker {
                 127 | 8 if alt && !super_key => self.delete_prev_word(),
                 _ => {}
             }
-            return false;
+            return AgentInputOutcome {
+                had_non_submit_input: true,
+                ..Default::default()
+            };
         }
 
         match codepoint {
             13 => {
                 if shift {
                     self.insert_char(' ');
-                    false
+                    AgentInputOutcome {
+                        had_non_submit_input: true,
+                        ..Default::default()
+                    }
                 } else {
                     self.submit()
                 }
             }
             127 | 8 => {
                 self.backspace();
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
-            9 | 27 => false,
+            9 | 27 => AgentInputOutcome {
+                had_non_submit_input: true,
+                ..Default::default()
+            },
             _ => {
                 if let Some(txt) = text_part
                     && !txt.is_empty()
@@ -1072,7 +1278,10 @@ impl AgentPromptTracker {
                             self.insert_char(ch);
                         }
                     }
-                    return false;
+                    return AgentInputOutcome {
+                        had_non_submit_input: true,
+                        ..Default::default()
+                    };
                 }
                 let effective = if shift {
                     shifted_cp.unwrap_or(codepoint)
@@ -1089,7 +1298,10 @@ impl AgentPromptTracker {
                     };
                     self.insert_char(ch);
                 }
-                false
+                AgentInputOutcome {
+                    had_non_submit_input: true,
+                    ..Default::default()
+                }
             }
         }
     }
@@ -1137,18 +1349,288 @@ impl AgentPromptTracker {
         self.cursor = 0;
     }
 
-    fn submit(&mut self) -> bool {
+    fn submit(&mut self) -> AgentInputOutcome {
         let raw: String = self.draft.iter().collect();
         self.clear_draft();
         let cleaned = collapse_whitespace(&raw);
         if !is_meaningful_agent_command(&cleaned) {
-            return false;
+            return AgentInputOutcome {
+                empty_or_short_submit: true,
+                ..Default::default()
+            };
         }
-        if self.last_command.as_deref() == Some(cleaned.as_str()) {
-            return false;
+        let command_changed = self.last_command.as_deref() != Some(cleaned.as_str());
+        if command_changed {
+            self.last_command = Some(cleaned);
         }
-        self.last_command = Some(cleaned);
-        true
+        AgentInputOutcome {
+            command_changed,
+            prompt_submitted: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Duration after interactive user input / paste / mouse / focus / resize
+/// during which PTY output is treated as UI echo rather than autonomous agent
+/// request processing.
+pub const AGENT_USER_ECHO_WINDOW: Duration = Duration::from_millis(350);
+
+/// Duration of quiet after the last observed processing activity before an AI
+/// agent is considered idle (when no explicit `OSC 9;4;0`, `BEL`, or idle title
+/// cleared it first).
+pub const AGENT_IDLE_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// Short suppression window after an explicit completion signal (`OSC 9;4;0`,
+/// `BEL`, or spinner-to-idle title transition) so trailing prompt redraws do
+/// not immediately re-trigger heuristic activity.
+pub const AGENT_COMPLETION_QUIET_WINDOW: Duration = Duration::from_millis(500);
+
+/// Grace period right after an interactive AI agent launches during which
+/// welcome/banner rendering is not mistaken for an active chat request.
+pub const AGENT_STARTUP_GRACE: Duration = Duration::from_millis(1_500);
+
+/// Sustained autonomous-output confirmation window: two distinct visible-text
+/// updates at least [`AGENT_BURST_MIN_SPACING`] apart within [`AGENT_BURST_WINDOW`]
+/// infer active processing even without a locally observed prompt submission
+/// (e.g. after approving a tool call, launching with CLI prompt args, or over SSH).
+pub const AGENT_BURST_WINDOW: Duration = Duration::from_millis(1_500);
+pub const AGENT_BURST_MIN_SPACING: Duration = Duration::from_millis(120);
+
+/// Returns `true` when an AI agent's OSC window title starts with an active
+/// spinner glyph (e.g. Braille spinner `⠋`..`⠏`, `⠂`, `⠐`, rotating arcs, or
+/// Gemini CLI's `✦` working star).
+pub fn title_has_active_spinner(agent: Option<AiAgent>, title: &str) -> bool {
+    let Some(first) = title.trim_start().chars().next() else {
+        return false;
+    };
+    if matches!(first, '\u{2801}'..='\u{28FF}') {
+        return true;
+    }
+    if matches!(
+        first,
+        '◐' | '◓'
+            | '◑'
+            | '◒'
+            | '◴'
+            | '◷'
+            | '◶'
+            | '◵'
+            | '◜'
+            | '◠'
+            | '◝'
+            | '◞'
+            | '◡'
+            | '◟'
+            | '▖'
+            | '▘'
+            | '▝'
+            | '▗'
+            | '⏳'
+            | '⌛'
+            | '🔄'
+    ) {
+        return true;
+    }
+    agent == Some(AiAgent::Gemini) && first == '✦'
+}
+
+/// Returns `true` when an AI agent's OSC window title starts with an explicit
+/// idle / ready / waiting-for-user marker (e.g. Claude Code's `✳`, Gemini CLI's
+/// `◇` or `✋`, or a completion checkmark).
+pub fn title_has_idle_marker(title: &str) -> bool {
+    let Some(first) = title.trim_start().chars().next() else {
+        return false;
+    };
+    matches!(first, '✳' | '◇' | '✋' | '✓' | '✔' | '✅')
+}
+
+/// Tracks whether an interactive AI coding agent / chatbot terminal (whose OS
+/// process stays running until the user quits) is currently processing a chat
+/// request versus sitting idle at its input prompt.
+///
+/// Combines explicit terminal protocols (`OSC 9;4` progress, OSC 0/2 title
+/// spinners and idle glyphs, `BEL` completion notifications) with prompt
+/// submission tracking and unsolicited visible-text PTY output detection so
+/// animated running indicators stay off while idle and animate only while the
+/// agent is actively processing requests.
+#[derive(Debug, Default)]
+pub struct AgentActivityTracker {
+    active_agent: Option<AiAgent>,
+    osc_progress_active: bool,
+    title_spinner_active: bool,
+    active_until: Option<Instant>,
+    suppress_output_until: Option<Instant>,
+    startup_grace_until: Option<Instant>,
+    burst_first_at: Option<Instant>,
+}
+
+impl AgentActivityTracker {
+    /// Synchronize the currently active AI agent. Transitions reset all
+    /// activity state and enter a brief startup grace window so welcome banner
+    /// rendering is not mistaken for an active chat request.
+    pub fn sync_agent(&mut self, agent: Option<AiAgent>, now: Instant) {
+        if agent != self.active_agent {
+            self.active_agent = agent;
+            self.osc_progress_active = false;
+            self.title_spinner_active = false;
+            self.active_until = None;
+            self.suppress_output_until = None;
+            self.burst_first_at = None;
+            self.startup_grace_until = agent.map(|_| now + AGENT_STARTUP_GRACE);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.osc_progress_active = false;
+        self.title_spinner_active = false;
+        self.active_until = None;
+        self.suppress_output_until = None;
+        self.startup_grace_until = None;
+        self.burst_first_at = None;
+    }
+
+    /// Record an `OSC 9;4` terminal progress state change.
+    pub fn on_osc_progress(&mut self, state: rustty::ProgressState, now: Instant) {
+        if self.active_agent.is_none() {
+            return;
+        }
+        if state.is_active() {
+            self.osc_progress_active = true;
+            self.suppress_output_until = None;
+            self.startup_grace_until = None;
+            self.burst_first_at = None;
+        } else {
+            self.osc_progress_active = false;
+            self.title_spinner_active = false;
+            self.active_until = None;
+            self.burst_first_at = None;
+            self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
+        }
+    }
+
+    /// Record an `OSC 0` / `OSC 2` window title update from the agent.
+    pub fn on_title_changed(&mut self, title: &str, now: Instant) {
+        if self.active_agent.is_none() {
+            return;
+        }
+        if title_has_active_spinner(self.active_agent, title) {
+            self.title_spinner_active = true;
+            self.suppress_output_until = None;
+            self.startup_grace_until = None;
+            self.burst_first_at = None;
+        } else {
+            let was_spinning = std::mem::replace(&mut self.title_spinner_active, false);
+            if was_spinning || title_has_idle_marker(title) {
+                self.active_until = None;
+                self.burst_first_at = None;
+                self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
+            }
+        }
+    }
+
+    /// Record a terminal bell (`BEL` / `0x07`), commonly emitted by CLI agents
+    /// when a response completes or user approval is required.
+    pub fn on_bell(&mut self, now: Instant) {
+        if self.active_agent.is_none() || self.osc_progress_active {
+            return;
+        }
+        self.title_spinner_active = false;
+        self.active_until = None;
+        self.burst_first_at = None;
+        self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
+    }
+
+    /// Record user keyboard input processed by [`AgentPromptTracker`].
+    pub fn on_user_input(&mut self, outcome: AgentInputOutcome, now: Instant) {
+        if self.active_agent.is_none() {
+            return;
+        }
+        if outcome.prompt_submitted {
+            self.suppress_output_until = None;
+            self.startup_grace_until = None;
+            self.burst_first_at = None;
+            self.active_until = Some(now + AGENT_IDLE_TIMEOUT);
+        } else if outcome.empty_or_short_submit {
+            // Do not immediately flash dots on a blank Enter or `n` rejection,
+            // but lift echo suppression so subsequent agent streaming after a
+            // tool-approval Enter / `y` is picked up promptly.
+            self.suppress_output_until = None;
+            self.startup_grace_until = None;
+            self.burst_first_at = None;
+        } else if outcome.had_non_submit_input {
+            self.suppress_output_until = Some(now + AGENT_USER_ECHO_WINDOW);
+            self.burst_first_at = None;
+        }
+    }
+
+    /// Record a paste into the agent composer (echo only; does not submit).
+    pub fn on_user_paste(&mut self, now: Instant) {
+        if self.active_agent.is_none() {
+            return;
+        }
+        self.suppress_output_until = Some(now + AGENT_USER_ECHO_WINDOW);
+        self.burst_first_at = None;
+    }
+
+    /// Record a local UI interaction forwarded to the PTY (mouse, focus, or
+    /// resize) whose immediate redraw must not be treated as chat processing.
+    pub fn on_local_interaction(&mut self, now: Instant) {
+        if self.active_agent.is_none() {
+            return;
+        }
+        self.suppress_output_until = Some(now + AGENT_USER_ECHO_WINDOW);
+        self.burst_first_at = None;
+    }
+
+    /// Record a real visible-text mutation received from the PTY.
+    pub fn on_output(&mut self, now: Instant) {
+        if self.active_agent.is_none() {
+            return;
+        }
+        if self.suppress_output_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if self.osc_progress_active || self.title_spinner_active {
+            return;
+        }
+        if self.active_until.is_some_and(|until| now < until) {
+            self.active_until = Some(now + AGENT_IDLE_TIMEOUT);
+            return;
+        }
+        if self.startup_grace_until.is_some_and(|until| now < until) {
+            return;
+        }
+        match self.burst_first_at {
+            Some(first) if now.saturating_duration_since(first) <= AGENT_BURST_WINDOW => {
+                if now.saturating_duration_since(first) >= AGENT_BURST_MIN_SPACING {
+                    self.burst_first_at = None;
+                    self.active_until = Some(now + AGENT_IDLE_TIMEOUT);
+                }
+            }
+            _ => {
+                self.burst_first_at = Some(now);
+            }
+        }
+    }
+
+    /// Whether the active AI agent is currently processing a chat request.
+    pub fn is_processing(&self, now: Instant) -> bool {
+        self.active_agent.is_some()
+            && (self.osc_progress_active
+                || self.title_spinner_active
+                || self.active_until.is_some_and(|until| now < until))
+    }
+
+    /// Remaining duration until timeout-driven activity expires, when a UI
+    /// wakeup timer is needed to clear the running indicator automatically.
+    pub fn idle_timeout_remaining(&self, now: Instant) -> Option<Duration> {
+        if self.active_agent.is_none() || self.osc_progress_active || self.title_spinner_active {
+            return None;
+        }
+        self.active_until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
     }
 }
 
@@ -1656,5 +2138,187 @@ mod tests {
         // Exiting the agent back to shell clears tracked command.
         tracker.sync_agent(None);
         assert_eq!(tracker.last_command(), None);
+    }
+
+    #[test]
+    fn detects_agent_from_running_shell_command_even_when_fg_argv_is_generic() {
+        let input = TerminalNameInput {
+            launched_executable: "/bin/zsh",
+            is_shell_launch: true,
+            foreground_args: &vecs(&["node", "/opt/internal/dist/main.js"]),
+            last_command: Some("FOO=1 agy --model pro"),
+            command_running: true,
+            ..Default::default()
+        };
+        assert_eq!(detect_active_agent(&input), Some(AiAgent::Antigravity));
+        assert_eq!(format_terminal_name(input), "Antigravity · --model pro");
+
+        // Shell-script wrapper (`#!/bin/sh` invoking `agy`) is detected as Antigravity,
+        // NOT mistaken for an idle interactive shell.
+        let wrapper = TerminalNameInput {
+            launched_executable: "/bin/zsh",
+            is_shell_launch: true,
+            foreground_args: &vecs(&["/bin/sh", "/Users/dev/.local/bin/agy", "--resume"]),
+            command_running: true,
+            ..Default::default()
+        };
+        assert_eq!(detect_active_agent(&wrapper), Some(AiAgent::Antigravity));
+        assert_eq!(format_terminal_name(wrapper), "Antigravity · --resume");
+
+        // Once back at the shell prompt, `last_command` must NOT keep it as an agent.
+        let idle = TerminalNameInput {
+            launched_executable: "/bin/zsh",
+            is_shell_launch: true,
+            foreground_args: &vecs(&["-zsh"]),
+            last_command: Some("agy"),
+            command_running: false,
+            ..Default::default()
+        };
+        assert_eq!(detect_active_agent(&idle), None);
+    }
+
+    #[test]
+    fn agent_activity_tracker_stays_idle_at_rest_and_animates_only_while_processing() {
+        let t0 = Instant::now();
+        let mut prompt = AgentPromptTracker::default();
+        let mut activity = AgentActivityTracker::default();
+
+        // 1. Agent starts up: welcome banner output during startup grace stays idle.
+        prompt.sync_agent(Some(AiAgent::Antigravity));
+        activity.sync_agent(Some(AiAgent::Antigravity), t0);
+        assert!(!activity.is_processing(t0));
+        activity.on_output(t0 + Duration::from_millis(100));
+        activity.on_output(t0 + Duration::from_millis(400));
+        assert!(!activity.is_processing(t0 + Duration::from_millis(400)));
+
+        // 2. Idle after startup grace; typing, pasting, mouse, focus, resize echo stay idle.
+        let t_idle = t0 + Duration::from_secs(3);
+        assert!(!activity.is_processing(t_idle));
+        let typing = prompt.record_input_bytes_detailed(b"explain titlebar");
+        assert!(!typing.prompt_submitted);
+        assert!(typing.had_non_submit_input);
+        activity.on_user_input(typing, t_idle);
+        activity.on_output(t_idle + Duration::from_millis(40));
+        activity.on_output(t_idle + Duration::from_millis(200));
+        assert!(!activity.is_processing(t_idle + Duration::from_millis(200)));
+
+        activity.on_user_paste(t_idle + Duration::from_secs(1));
+        activity.on_output(t_idle + Duration::from_millis(1_100));
+        assert!(!activity.is_processing(t_idle + Duration::from_millis(1_100)));
+
+        activity.on_local_interaction(t_idle + Duration::from_secs(2));
+        activity.on_output(t_idle + Duration::from_millis(2_150));
+        assert!(!activity.is_processing(t_idle + Duration::from_millis(2_150)));
+
+        // A single stray redraw while idle (e.g. clock tick) does NOT trigger processing.
+        activity.on_output(t_idle + Duration::from_secs(5));
+        assert!(!activity.is_processing(t_idle + Duration::from_secs(5)));
+
+        // 3. Submitting a prompt starts processing immediately, streaming extends it,
+        //    and quiet timeout clears it cleanly once finished.
+        let t_sub = t_idle + Duration::from_secs(10);
+        let submit = prompt.record_input_bytes_detailed(b"\r");
+        assert!(submit.prompt_submitted);
+        assert!(submit.command_changed);
+        activity.on_user_input(submit, t_sub);
+        assert!(activity.is_processing(t_sub));
+        assert!(activity.idle_timeout_remaining(t_sub).is_some());
+
+        // Continuous spinner / streaming output keeps processing alive beyond 2s.
+        activity.on_output(t_sub + Duration::from_millis(800));
+        activity.on_output(t_sub + Duration::from_millis(1_600));
+        activity.on_output(t_sub + Duration::from_millis(2_400));
+        assert!(activity.is_processing(t_sub + Duration::from_millis(3_500)));
+
+        // Once output stops for AGENT_IDLE_TIMEOUT, activity clears.
+        let t_done = t_sub + Duration::from_millis(2_400) + AGENT_IDLE_TIMEOUT;
+        assert!(!activity.is_processing(t_done));
+        assert!(activity.idle_timeout_remaining(t_done).is_none());
+
+        // 4. Re-submitting the exact same prompt still triggers processing.
+        let t_repeat = t_done + Duration::from_secs(1);
+        let repeat_type = prompt.record_input_bytes_detailed(b"explain titlebar");
+        activity.on_user_input(repeat_type, t_repeat);
+        let repeat_sub = prompt.record_input_bytes_detailed(b"\r");
+        assert!(!repeat_sub.command_changed);
+        assert!(repeat_sub.prompt_submitted);
+        activity.on_user_input(repeat_sub, t_repeat + Duration::from_millis(50));
+        assert!(activity.is_processing(t_repeat + Duration::from_millis(50)));
+
+        // 5. BEL clears inferred processing immediately and ignores trailing redraw.
+        let t_bell = t_repeat + Duration::from_millis(300);
+        activity.on_bell(t_bell);
+        assert!(!activity.is_processing(t_bell));
+        activity.on_output(t_bell + Duration::from_millis(100));
+        activity.on_output(t_bell + Duration::from_millis(300));
+        assert!(!activity.is_processing(t_bell + Duration::from_millis(300)));
+
+        // 6. Empty Enter does not flash dots, but allows immediate burst detection
+        //    if the agent resumes streaming (e.g. approving a tool prompt).
+        let t_approve = t_bell + Duration::from_secs(2);
+        let empty = prompt.record_input_bytes_detailed(b"\r");
+        assert!(empty.empty_or_short_submit);
+        activity.on_user_input(empty, t_approve);
+        assert!(!activity.is_processing(t_approve));
+        activity.on_output(t_approve + Duration::from_millis(50));
+        assert!(!activity.is_processing(t_approve + Duration::from_millis(50)));
+        activity.on_output(t_approve + Duration::from_millis(250));
+        assert!(activity.is_processing(t_approve + Duration::from_millis(250)));
+
+        // 7. Explicit OSC 9;4 progress protocol overrides immediately and clears cleanly.
+        let t_osc = t_approve + Duration::from_secs(5);
+        activity.on_osc_progress(rustty::ProgressState::Indeterminate, t_osc);
+        assert!(activity.is_processing(t_osc));
+        assert!(activity.is_processing(t_osc + Duration::from_secs(60)));
+        assert!(activity.idle_timeout_remaining(t_osc).is_none());
+
+        activity.on_osc_progress(
+            rustty::ProgressState::Hidden,
+            t_osc + Duration::from_secs(61),
+        );
+        assert!(!activity.is_processing(t_osc + Duration::from_secs(61)));
+        // Trailing prompt redraw right after OSC 9;4;0 does not re-arm activity.
+        activity.on_output(t_osc + Duration::from_secs(61) + Duration::from_millis(50));
+        activity.on_output(t_osc + Duration::from_secs(61) + Duration::from_millis(250));
+        assert!(
+            !activity.is_processing(t_osc + Duration::from_secs(61) + Duration::from_millis(250))
+        );
+
+        // Paused (OSC 9;4;4) and Error (OSC 9;4;2) also clear processing.
+        activity.on_osc_progress(
+            rustty::ProgressState::Normal(40),
+            t_osc + Duration::from_secs(70),
+        );
+        assert!(activity.is_processing(t_osc + Duration::from_secs(70)));
+        activity.on_osc_progress(
+            rustty::ProgressState::Paused(Some(40)),
+            t_osc + Duration::from_secs(71),
+        );
+        assert!(!activity.is_processing(t_osc + Duration::from_secs(71)));
+
+        // 8. OSC 0/2 title spinner activates and transition to idle glyph clears immediately.
+        let t_title = t_osc + Duration::from_secs(80);
+        activity.on_title_changed("⠂ Antigravity — macros", t_title);
+        assert!(activity.is_processing(t_title));
+        activity.on_title_changed("Antigravity — macros", t_title + Duration::from_secs(1));
+        assert!(!activity.is_processing(t_title + Duration::from_secs(1)));
+
+        // Claude Code idle marker `✳` clears inferred activity immediately.
+        activity.sync_agent(Some(AiAgent::Claude), t_title + Duration::from_secs(5));
+        activity.on_title_changed("⠋ Fix tests", t_title + Duration::from_secs(6));
+        assert!(activity.is_processing(t_title + Duration::from_secs(6)));
+        activity.on_title_changed("✳ Fix tests", t_title + Duration::from_secs(7));
+        assert!(!activity.is_processing(t_title + Duration::from_secs(7)));
+
+        // Gemini CLI `✦` working star vs `◇` ready diamond.
+        activity.sync_agent(Some(AiAgent::Gemini), t_title + Duration::from_secs(10));
+        activity.on_title_changed("✦ Working (macros)", t_title + Duration::from_secs(11));
+        assert!(activity.is_processing(t_title + Duration::from_secs(11)));
+        activity.on_title_changed("◇ Ready (macros)", t_title + Duration::from_secs(12));
+        assert!(!activity.is_processing(t_title + Duration::from_secs(12)));
+
+        // Exiting back to shell clears everything.
+        activity.sync_agent(None, t_title + Duration::from_secs(15));
+        assert!(!activity.is_processing(t_title + Duration::from_secs(15)));
     }
 }

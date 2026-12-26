@@ -178,6 +178,10 @@ pub enum TermEvent {
     Command(String),
     /// Semantic prompt lifecycle mark (`OSC 133;A/B/C/D`).
     Prompt(PromptMark),
+    /// Terminal progress indicator state (`OSC 9;4;<state>[;<progress>]`).
+    Progress(rustty::ProgressState),
+    /// Terminal bell (`BEL` / `0x07`).
+    Bell,
     /// The program requested writing `text` to the system clipboard via `OSC 52`.
     ClipboardWrite { selection: String, text: String },
     /// The program queried the system clipboard via `OSC 52;c;?` (only when `Allow`).
@@ -268,6 +272,13 @@ pub struct Terminal {
     /// Tracks the last prompt/command sent interactively to an active AI coding
     /// agent (`agy`, `claude`, `codex`, `cursor`, …).
     agent_prompt: crate::terminal_name::AgentPromptTracker,
+    /// Tracks whether an active AI coding agent / chatbot is currently
+    /// processing a chat request versus sitting idle at its input prompt.
+    agent_activity: crate::terminal_name::AgentActivityTracker,
+    /// Last observed `rustty::Terminal::output_generation` while an AI agent is active.
+    last_agent_output_gen: u64,
+    /// Last observed `rustty::Terminal::visible_text_hash` while an AI agent is active.
+    last_agent_text_hash: u64,
     /// Timestamp of the last foreground process poll (throttled on wakeups).
     last_fg_poll: Option<std::time::Instant>,
     /// Set once the child process has exited.
@@ -347,6 +358,8 @@ impl Terminal {
                 TerminalEvent::WorkingDirectoryChanged(dir) => TermEvent::WorkingDirectory(dir),
                 TerminalEvent::CommandChanged(cmd) => TermEvent::Command(cmd),
                 TerminalEvent::PromptEvent { mark, .. } => TermEvent::Prompt(mark),
+                TerminalEvent::ProgressChanged(state) => TermEvent::Progress(state),
+                TerminalEvent::Bell => TermEvent::Bell,
                 TerminalEvent::ClipboardWrite { selection, text } => {
                     TermEvent::ClipboardWrite { selection, text }
                 }
@@ -380,6 +393,9 @@ impl Terminal {
             command_running: false,
             current_command_reported: false,
             agent_prompt: crate::terminal_name::AgentPromptTracker::default(),
+            agent_activity: crate::terminal_name::AgentActivityTracker::default(),
+            last_agent_output_gen: 0,
+            last_agent_text_hash: 0,
             last_fg_poll: Some(std::time::Instant::now()),
             exited: false,
             session,
@@ -424,6 +440,7 @@ impl Terminal {
             self.last_command_from_shell = true;
             self.command_running = true;
             self.current_command_reported = true;
+            self.sync_active_agent();
         }
     }
 
@@ -471,14 +488,118 @@ impl Terminal {
         }
     }
 
-    fn sync_active_agent(&mut self) {
+    pub(crate) fn sync_active_agent(&mut self) {
+        let prev = self.agent_prompt.active_agent();
         let agent = crate::terminal_name::detect_active_agent(&self.name_input());
         self.agent_prompt.sync_agent(agent);
+        self.agent_activity
+            .sync_agent(agent, std::time::Instant::now());
+        if agent != prev && agent.is_some() {
+            let (out_gen, text_hash) = self.session.output_fingerprint();
+            self.last_agent_output_gen = out_gen;
+            self.last_agent_text_hash = text_hash;
+        }
     }
 
     /// The AI coding agent currently active in this terminal, if any.
     pub fn active_agent(&self) -> Option<crate::terminal_name::AiAgent> {
         self.agent_prompt.active_agent()
+    }
+
+    /// Observe a PTY wakeup event, recording visible-text mutations when an
+    /// AI coding agent is active (ignoring local scroll/resize/theme wakeups
+    /// and style-only cursor blinks).
+    pub fn record_wakeup(&mut self) {
+        if self.exited || self.active_agent().is_none() {
+            return;
+        }
+        let (out_gen, text_hash) = self.session.output_fingerprint();
+        if out_gen != self.last_agent_output_gen {
+            self.last_agent_output_gen = out_gen;
+            if text_hash != self.last_agent_text_hash {
+                self.last_agent_text_hash = text_hash;
+                self.agent_activity.on_output(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Update the terminal window title (`OSC 0` / `OSC 2`), refresh foreground
+    /// process detection, and feed title-spinner/idle signals to agent activity.
+    pub fn record_title(&mut self, title: String) {
+        self.title = title;
+        self.refresh_foreground_args(true);
+        if !self.exited && self.active_agent().is_some() {
+            self.agent_activity
+                .on_title_changed(&self.title, std::time::Instant::now());
+        }
+    }
+
+    /// Record an `OSC 9;4` terminal progress state change.
+    pub fn record_progress(&mut self, state: rustty::ProgressState) {
+        if self.exited {
+            return;
+        }
+        if self.active_agent().is_none() {
+            self.refresh_foreground_args(true);
+        }
+        if self.active_agent().is_some() {
+            self.agent_activity
+                .on_osc_progress(state, std::time::Instant::now());
+        }
+    }
+
+    /// Record a terminal bell (`BEL` / `0x07`).
+    pub fn record_bell(&mut self) {
+        if !self.exited && self.active_agent().is_some() {
+            self.agent_activity.on_bell(std::time::Instant::now());
+        }
+    }
+
+    /// Record a local UI interaction forwarded to the PTY (mouse, focus, or
+    /// resize) so its immediate repaint is not mistaken for agent processing.
+    pub fn record_local_interaction(&mut self) {
+        if !self.exited && self.active_agent().is_some() {
+            self.agent_activity
+                .on_local_interaction(std::time::Instant::now());
+        }
+    }
+
+    /// Clear tracked agent request activity (called on process exit).
+    pub fn clear_agent_activity(&mut self) {
+        self.agent_activity.clear();
+    }
+
+    /// Whether this terminal should display an active running indicator (such
+    /// as the animated three-dot wave in the titlebar tab hover popover).
+    ///
+    /// For interactive AI coding agents / chatbots whose OS process never exits
+    /// until the user quits, this returns `true` only while the agent is
+    /// actively processing a chat request. For regular shell and non-agent
+    /// terminals, it reflects whether a command or non-shell foreground process
+    /// is running.
+    pub fn is_running_activity(&self) -> bool {
+        self.is_running_activity_at(std::time::Instant::now())
+    }
+
+    pub fn is_running_activity_at(&self, now: std::time::Instant) -> bool {
+        if self.exited {
+            return false;
+        }
+        if self.active_agent().is_some() {
+            return self.agent_activity.is_processing(now);
+        }
+        self.command_running
+            || !self.is_shell_launch
+            || crate::terminal_name::format_foreground_command(&self.foreground_args).is_some()
+    }
+
+    /// Remaining duration before an active AI agent's quiet-idle deadline
+    /// expires, when the editor should schedule a UI refresh to clear the dots.
+    pub fn next_activity_timeout(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if self.exited || self.active_agent().is_none() {
+            return None;
+        }
+        self.agent_activity.idle_timeout_remaining(now)
     }
 
     /// Observe raw PTY input bytes to capture the last command/prompt sent to
@@ -488,7 +609,10 @@ impl Terminal {
         if self.agent_prompt.active_agent().is_none() {
             self.refresh_foreground_args(false);
         }
-        self.agent_prompt.record_input_bytes(bytes)
+        let outcome = self.agent_prompt.record_input_bytes_detailed(bytes);
+        self.agent_activity
+            .on_user_input(outcome, std::time::Instant::now());
+        outcome.command_changed
     }
 
     /// Observe pasted text so multi-word or multiline pastes sent into an AI
@@ -498,6 +622,7 @@ impl Terminal {
             self.refresh_foreground_args(false);
         }
         self.agent_prompt.record_paste(text);
+        self.agent_activity.on_user_paste(std::time::Instant::now());
     }
 
     /// Derive the ideal (un-uniquified) auto-generated buffer name for this
@@ -729,6 +854,7 @@ impl Terminal {
         if columns == self.size.columns && screen_lines == self.size.screen_lines {
             return;
         }
+        self.record_local_interaction();
         self.size = TermSize {
             columns,
             screen_lines,

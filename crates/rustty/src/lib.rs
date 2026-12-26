@@ -37,7 +37,7 @@ pub mod url_detector;
 
 pub use cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
 pub use config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
-pub use event::{TerminalEvent, TerminalObservation};
+pub use event::{ProgressState, TerminalEvent, TerminalObservation};
 pub use grid::{
     CursorShape, CursorState, GridRow, PromptMark, SavedCursor, ScreenBuffer, ScrollbackRing,
 };

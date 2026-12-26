@@ -4,6 +4,31 @@ use std::sync::Mutex;
 
 use crate::grid::PromptMark;
 
+/// Terminal progress indicator state reported via `OSC 9;4;<state>[;<progress>]`
+/// (ConEmu / Windows Terminal / Ghostty / iTerm2 / Kitty protocol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressState {
+    /// `OSC 9;4;0` — clear / hide progress indicator.
+    #[default]
+    Hidden,
+    /// `OSC 9;4;1;<pct>` — normal determinate progress (`0..=100`).
+    Normal(u8),
+    /// `OSC 9;4;2[;<pct>]` — error state.
+    Error(Option<u8>),
+    /// `OSC 9;4;3` — indeterminate / pulsing progress.
+    Indeterminate,
+    /// `OSC 9;4;4[;<pct>]` — paused / warning state.
+    Paused(Option<u8>),
+}
+
+impl ProgressState {
+    /// Returns `true` when progress represents active in-flight work
+    /// (`Normal` or `Indeterminate`).
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Normal(_) | Self::Indeterminate)
+    }
+}
+
 /// High-level events emitted by [`TerminalSession`](crate::TerminalSession) to all registered
 /// observers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +41,8 @@ pub enum TerminalEvent {
     WorkingDirectoryChanged(String),
     /// Executed command line reported via shell integration (`OSC 633;E` or `OSC 133;C;cmdline=...`).
     CommandChanged(String),
+    /// Progress indicator state changed via `OSC 9;4;<state>[;<progress>]`.
+    ProgressChanged(ProgressState),
     /// Terminal bell (`BEL` / `0x07`) triggered.
     Bell,
     /// Semantic shell integration mark reported via OSC 133 (`A`/`B`/`C`/`D`).

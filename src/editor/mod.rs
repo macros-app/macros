@@ -1064,6 +1064,9 @@ pub struct Editor {
     /// Last painted geometry of each terminal pane, for mapping mouse positions
     /// to grid cells (set by `TerminalElement` each frame).
     terminal_geom: HashMap<u64, TermGeom>,
+    /// One-shot idle-expiry timers per active AI agent terminal so the titlebar
+    /// running dots clear automatically once PTY output goes quiet.
+    terminal_activity_timers: HashMap<u64, gpui::Task<()>>,
     /// The terminal id whose selection a drag is currently extending, if any.
     terminal_drag: Option<u64>,
     /// Active mouse-tracked button press `(term_id, button)` for release/drag forwarding.
@@ -1861,6 +1864,7 @@ impl Editor {
             terminal_hover: None,
             retired_term_images: Vec::new(),
             terminal_geom: HashMap::new(),
+            terminal_activity_timers: HashMap::new(),
             terminal_drag: None,
             terminal_mouse_button: None,
             last_focused_terminal: None,

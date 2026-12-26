@@ -14,6 +14,7 @@
 use crate::base64;
 use crate::cell::Hyperlink;
 use crate::config::ClipboardPolicy;
+use crate::event::ProgressState;
 use crate::grid::{CursorShape, PromptMark};
 use crate::kitty_graphics::KittyGraphicsCommand;
 use crate::parser::CsiParams;
@@ -61,6 +62,7 @@ impl Terminal {
                 }
             }
             8 => self.handle_osc8_hyperlink(body),
+            9 => self.handle_osc9(body),
             10 => self.handle_osc_dynamic_color(10, body),
             11 => self.handle_osc_dynamic_color(11, body),
             12 => self.handle_osc_dynamic_color(12, body),
@@ -188,6 +190,41 @@ impl Terminal {
         }
         let id = self.hyperlinks.intern(Hyperlink::new(link_id, uri));
         self.active_screen_mut().cursor.hyperlink_id = id;
+    }
+
+    /// Handle ConEmu / Windows Terminal / Ghostty `OSC 9;4;<state>[;<progress>]`
+    /// progress sequences, ignoring unrelated `OSC 9;<notification>` messages.
+    fn handle_osc9(&mut self, body: &str) {
+        let rest = if body == "4" {
+            ""
+        } else if let Some(after) = body.strip_prefix("4;") {
+            after
+        } else {
+            return;
+        };
+
+        let mut parts = rest.split(';');
+        let state_code = parts.next().unwrap_or("").trim();
+        let pct = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u16>().ok())
+            .map(|v| v.min(100) as u8);
+
+        let next = match state_code {
+            "" | "0" => ProgressState::Hidden,
+            "1" => ProgressState::Normal(pct.unwrap_or(0)),
+            "2" => ProgressState::Error(pct),
+            "3" => ProgressState::Indeterminate,
+            "4" => ProgressState::Paused(pct),
+            _ => return,
+        };
+
+        self.progress = next;
+        if let Some(ref mut cb) = self.callbacks.on_progress_change {
+            cb(next);
+        }
     }
 
     fn handle_osc52_clipboard(&mut self, body: &str) {
@@ -541,5 +578,86 @@ fn sanitize_shell_command(raw: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TerminalSession;
+    use crate::event::TerminalEvent;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn osc9_4_parses_progress_states_and_ignores_notifications() {
+        let session = TerminalSession::with_size(80, 24, 100);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let _obs = session.add_observer(move |ev| {
+            if let TerminalEvent::ProgressChanged(state) = ev {
+                seen_cb.lock().unwrap().push(state);
+            }
+        });
+
+        session.feed_str("\x1b]9;4;3\x07");
+        assert_eq!(session.progress(), ProgressState::Indeterminate);
+        session.feed_str("\x1b]9;4;1;42\x1b\\");
+        assert_eq!(session.progress(), ProgressState::Normal(42));
+        session.feed_str("\x1b]9;4;1;150\x07");
+        assert_eq!(session.progress(), ProgressState::Normal(100));
+        session.feed_str("\x1b]9;4;4;60\x07");
+        assert_eq!(session.progress(), ProgressState::Paused(Some(60)));
+        session.feed_str("\x1b]9;4;2\x07");
+        assert_eq!(session.progress(), ProgressState::Error(None));
+        session.feed_str("\x1b]9;4;0\x07");
+        assert_eq!(session.progress(), ProgressState::Hidden);
+
+        // Plain iTerm2 notification (`OSC 9;message`) must not emit progress.
+        session.feed_str("\x1b]9;Task complete\x07");
+        assert_eq!(session.progress(), ProgressState::Hidden);
+
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ProgressState::Indeterminate,
+                ProgressState::Normal(42),
+                ProgressState::Normal(100),
+                ProgressState::Paused(Some(60)),
+                ProgressState::Error(None),
+                ProgressState::Hidden,
+            ]
+        );
+    }
+
+    #[test]
+    fn output_fingerprint_ignores_style_only_redraws_and_local_scroll() {
+        let session = TerminalSession::with_size(40, 10, 100);
+        session.feed_str("hello world");
+        let (gen1, hash1) = session.output_fingerprint();
+
+        // Identical text redrawn with different SGR colors (e.g. software cursor blink).
+        session.feed_str("\x1b[1;1H\x1b[7mhello world\x1b[0m");
+        let (gen2, hash2) = session.output_fingerprint();
+        assert!(gen2 > gen1);
+        assert_eq!(hash1, hash2);
+
+        // Pure OSC title change does not change visible text hash.
+        session.feed_str("\x1b]0;Antigravity — macros\x07");
+        let (gen3, hash3) = session.output_fingerprint();
+        assert!(gen3 > gen2);
+        assert_eq!(hash1, hash3);
+
+        // Local scroll does not advance output_generation.
+        session.scroll(1);
+        let (gen4, hash4) = session.output_fingerprint();
+        assert_eq!(gen4, gen3);
+        assert_eq!(hash4, hash3);
+
+        // Actual text change (e.g. spinner tick or streamed token) changes hash.
+        session.feed_str("\x1b[2;1H\u{280b} Thinking...");
+        let (gen5, hash5) = session.output_fingerprint();
+        assert!(gen5 > gen4);
+        assert_ne!(hash5, hash1);
     }
 }

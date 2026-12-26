@@ -1030,13 +1030,7 @@ impl Editor {
                 .terminals
                 .values()
                 .find(|t| t.buffer_name == doc.name)
-                .is_some_and(|t| {
-                    !t.exited
-                        && (t.command_running
-                            || !t.is_shell_launch
-                            || crate::terminal_name::format_foreground_command(&t.foreground_args)
-                                .is_some())
-                });
+                .is_some_and(crate::terminal::Terminal::is_running_activity);
         }
         self.has_running_process_for_buffer(&doc.name)
     }

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::base64;
 use crate::cell::Hyperlink;
 use crate::config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
-use crate::event::{TerminalEvent, TerminalObservation};
+use crate::event::{ProgressState, TerminalEvent, TerminalObservation};
 use crate::grid::GridRow;
 use crate::input::{InputEncoder, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use crate::pty::{PtyCallbacks, PtyError, PtyProcess, PtySize, PtySpawnConfig};
@@ -85,6 +85,7 @@ impl TerminalSession {
         let weak_title = Arc::downgrade(&inner);
         let weak_cwd = Arc::downgrade(&inner);
         let weak_cmd = Arc::downgrade(&inner);
+        let weak_progress = Arc::downgrade(&inner);
         let weak_bell = Arc::downgrade(&inner);
         let weak_prompt = Arc::downgrade(&inner);
         let weak_clip = Arc::downgrade(&inner);
@@ -114,6 +115,13 @@ impl TerminalSession {
                     && let Ok(mut q) = i.queued_events.lock()
                 {
                     q.push(TerminalEvent::CommandChanged(cmd));
+                }
+            })),
+            on_progress_change: Some(Box::new(move |state| {
+                if let Some(i) = weak_progress.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::ProgressChanged(state));
                 }
             })),
             on_bell: Some(Box::new(move || {
@@ -274,6 +282,17 @@ impl TerminalSession {
 
     pub fn last_command(&self) -> Option<String> {
         self.inner.with_terminal_locked(|t| t.last_command.clone())
+    }
+
+    pub fn progress(&self) -> ProgressState {
+        self.inner.with_terminal_locked(|t| t.progress)
+    }
+
+    /// Returns `(output_generation, visible_text_hash)` under a single lock so
+    /// callers can tell whether PTY output actually mutated visible text.
+    pub fn output_fingerprint(&self) -> (u64, u64) {
+        self.inner
+            .with_terminal_locked(|t| (t.output_generation(), t.visible_text_hash()))
     }
 
     pub fn is_alternate_screen(&self) -> bool {
