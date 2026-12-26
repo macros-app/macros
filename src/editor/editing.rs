@@ -139,18 +139,21 @@ impl Editor {
 
     pub(super) fn ensure_cursor_visible(&mut self) {
         // Point moved (or a command asked to reveal it): let the post-paint
-        // `reconcile_cursor_scroll` correct the wrapped-geometry estimate this frame.
+        // `reconcile_cursor_scroll` fine-tune against the exact shaped caret
+        // position if the platform shaper differs from the wrap estimate.
         self.cursor_follow_pending = true;
+        self.scroll_pinned_bottom = false;
         let lh = f32::from(self.line_height);
         let vh = f32::from(self.viewport_height);
         if lh <= 0.0 || vh <= 0.0 {
             return;
         }
-        // Position in display rows (folds collapsed) so scrolling stays correct
-        // when lines are hidden.
-        let buffer_line = self.active.buffer.line_index_at_byte(self.point());
-        let line = self.display_row_of_line(buffer_line) as f32;
-        let top = line * lh;
+        // Position in visual rows (folds collapsed, soft-wrapped rows counted).
+        let point = self.point();
+        let buffer_line = self.active.buffer.line_index_at_byte(point);
+        let row =
+            self.display_row_of_line(buffer_line) + self.cursor_wrap_sub_row(buffer_line, point);
+        let top = row as f32 * lh;
         // A multi-line ghost suggestion reserves rows below point's line;
         // include them so showing one near the viewport bottom scrolls the
         // whole suggestion into view, not just its first line.
@@ -165,29 +168,17 @@ impl Editor {
         } else if bottom > scroll + vh {
             scroll = bottom - vh;
         }
-        // The cursor's row in display-row units (1 line == 1 line-height). Under
-        // word-wrap a line can occupy several visual rows, so this *underestimates*
-        // the cursor's true pixel position — `reconcile_cursor_scroll` corrects the
-        // remainder after paint, using the real wrapped geometry. The clamp upper
-        // bound therefore must not pull `scroll` back below a value that a prior
-        // post-paint correction set (the buffer-line content height is itself an
-        // underestimate when lines wrap), or the cursor would jump off-screen for a
-        // frame on every edit.
-        let max = self
-            .max_scroll_offset(vh)
-            .max(f32::from(self.active.scroll_offset));
+        let max = self.max_scroll_offset(vh);
         self.active.scroll_offset = px(scroll.clamp(0.0, max));
         self.ensure_cursor_visible_horizontal();
     }
 
     /// Correct the vertical scroll against the cursor's *real* painted position.
     ///
-    /// [`ensure_cursor_visible`] works in buffer-line units, which underestimates
-    /// the cursor's pixel position whenever lines above it (or its own line)
-    /// soft-wrap into multiple visual rows. The renderer knows the exact geometry,
-    /// so after each paint it reports the cursor's top, relative to the viewport,
-    /// and we nudge the scroll by just enough to bring it fully into view. This is
-    /// the authoritative scroll-follow; converges in one extra frame.
+    /// [`ensure_cursor_visible`] works from the visual-row wrap cache, which
+    /// closely matches `shape_text`; after each paint `record_pane_wrap_measurements`
+    /// has updated the cache with exact shaped row counts, and this nudges the
+    /// scroll by any residual difference so the cursor always lands in view.
     pub fn reconcile_cursor_scroll(&mut self, cursor_top: Option<Pixels>, cx: &mut Context<Self>) {
         // Only follow the cursor on the frame after it moved. On a passive repaint
         // (mouse-wheel scroll, fontify, resize) the flag is clear, so a scroll away
@@ -206,9 +197,6 @@ impl Editor {
         let top = f32::from(cursor_top);
         let bottom = top + lh;
         let scroll = f32::from(self.active.scroll_offset);
-        // Only nudge when the cursor falls outside the viewport. Going past the
-        // buffer-line content height is fine here (it's an underestimate under
-        // wrapping) — the lower clamp of 0 is the only hard bound.
         let target = if bottom > vh {
             scroll + (bottom - vh)
         } else if top < 0.0 {
@@ -216,7 +204,8 @@ impl Editor {
         } else {
             scroll
         };
-        let target = target.max(0.0);
+        let max = self.max_scroll_offset(vh);
+        let target = target.clamp(0.0, max);
         if (target - scroll).abs() > 0.5 {
             self.active.scroll_offset = px(target);
             cx.notify();
@@ -303,8 +292,8 @@ impl Editor {
             .map(|(_, b)| b.top())?;
         let rel = f32::from(y - top) + f32::from(self.active.scroll_offset);
         let row = (rel.max(0.0) / f32::from(line_height).max(1.0)) as usize;
-        let last = self.active.buffer.line_count().saturating_sub(1);
-        Some(self.active.buffer.line_range(row.min(last)).start)
+        let line = self.buffer_line_at_visual_row(row);
+        Some(self.active.buffer.line_range(line).start)
     }
 
     /// Index of the cached visible line containing `offset`, if it's on screen.
@@ -920,10 +909,12 @@ impl Editor {
         }
         self.recenter_point = point;
 
-        // Scroll space is display rows (folds collapsed, image/scaled rows
-        // counted), as in `ensure_cursor_visible` — not buffer line indices.
-        let line = self.display_row_of_line(self.active.buffer.line_index_at_byte(point)) as f32;
-        let top = line * lh; // point's line flush with the window top
+        // Scroll space is visual rows (folds collapsed, image/scaled/wrapped
+        // rows counted), as in `ensure_cursor_visible`.
+        let buffer_line = self.active.buffer.line_index_at_byte(point);
+        let row =
+            self.display_row_of_line(buffer_line) + self.cursor_wrap_sub_row(buffer_line, point);
+        let top = row as f32 * lh; // point's visual row flush with the window top
         let desired = match self.recenter_cycle {
             0 => top - vh / 2.0 + lh / 2.0, // middle
             1 => top,                       // top

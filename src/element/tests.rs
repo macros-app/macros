@@ -3,37 +3,31 @@ use gpui::font;
 
 #[test]
 fn scrollbar_thumb_unwrapped_matches_row_fraction() {
-    // 100 rows, 20 fit, scrolled to row 40 of a max 80: halfway.
-    let painted: Vec<_> = (0..20).map(|k| (k as f32 * 10.0, 10.0, 0.0)).collect();
-    let (y, h) = scrollbar_thumb(400.0, 10.0, 200.0, 100, &painted).unwrap();
+    // 100 visual rows, 20 fit, scrolled to row 40 of a max 80: halfway.
+    let (y, h) = scrollbar_thumb(400.0, 10.0, 200.0, 100).unwrap();
     assert!((h - 40.0).abs() < 0.01, "thumb is 20% of track, got {h}");
     assert!((y - 80.0).abs() < 0.01, "thumb is halfway, got {y}");
 }
 
 #[test]
 fn scrollbar_thumb_fits_hides_bar() {
-    let painted: Vec<_> = (0..5).map(|k| (k as f32 * 10.0, 10.0, 0.0)).collect();
-    assert!(scrollbar_thumb(0.0, 10.0, 200.0, 5, &painted).is_none());
+    assert!(scrollbar_thumb(0.0, 10.0, 200.0, 5).is_none());
 }
 
 #[test]
 fn scrollbar_thumb_counts_wrapped_rows_as_hidden_content() {
-    // 30 rows tall viewport, 40 logical lines, every line wraps to 3 visual
-    // rows — only 10 lines fit. Scrolled 2 rows down. The old row-only
-    // model called this 75% visible and the thumb 2/10 of the way down
-    // (near the bottom); really 25% is visible and it's near the top.
-    let painted: Vec<_> = (0..11).map(|k| (k as f32 * 30.0, 30.0, 20.0)).collect();
-    let (y, h) = scrollbar_thumb(20.0, 10.0, 300.0, 40, &painted).unwrap();
+    // 30 rows tall viewport, 40 logical lines wrapped to 3 rows each = 120
+    // visual rows (25% visible). Scrolled 2 visual rows down: near the top.
+    let (y, h) = scrollbar_thumb(20.0, 10.0, 300.0, 120).unwrap();
     assert!((h - 75.0).abs() < 0.01, "thumb is 25% of track, got {h}");
     assert!(y < 0.1 * 300.0, "thumb sits near the top, got {y}");
 }
 
 #[test]
 fn scrollbar_thumb_shows_when_wrapping_alone_overflows() {
-    // 10 lines would fit as rows, but each wraps to 3 — the buffer
-    // overflows and must get a scroll bar.
-    let painted: Vec<_> = (0..10).map(|k| (k as f32 * 30.0, 30.0, 20.0)).collect();
-    assert!(scrollbar_thumb(0.0, 10.0, 200.0, 10, &painted).is_some());
+    // 10 logical lines wrapped to 3 rows each = 30 visual rows in a 20-row
+    // viewport: overflows and gets a scroll bar.
+    assert!(scrollbar_thumb(0.0, 10.0, 200.0, 30).is_some());
 }
 
 #[test]

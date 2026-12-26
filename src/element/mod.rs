@@ -116,6 +116,9 @@ pub struct PrepaintState {
     /// cursor against the real painted geometry. `None` when the cursor isn't laid
     /// out (e.g. scrolled fully off, or this isn't the selected pane).
     cursor_rel_y: Option<Pixels>,
+    /// Exact `(buffer_line, extra_wrap_rows)` measured by `shape_text` for each
+    /// soft-wrapped line laid out this frame, fed back into the pane's wrap cache.
+    measured_wraps: Vec<(usize, u16)>,
 }
 
 /// Per-line geometry shared by the prepaint helpers: which buffer line it is,
@@ -721,9 +724,107 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let editor = self.editor.read(cx);
         let pane = self.pane;
-        let selected = editor.pane_is_selected(pane);
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let text_color = style.color;
+        let lh = f32::from(line_height);
+        let viewport_h = f32::from(bounds.size.height);
+
+        // Compute font/gutter/wrap geometry first so we can sync this pane's
+        // soft-wrap visual-row cache before reading visible rows.
+        let (
+            selected,
+            total_lines,
+            editor_font,
+            em,
+            line_numbers,
+            hl_line,
+            fold_markers_ui,
+            chevron_sz,
+            fold_col,
+            gutter_width,
+            text_left,
+            word_wrap,
+            text_area_w,
+            wrap_width,
+            tab,
+        ) = {
+            let editor = self.editor.read(cx);
+            let settings = cx.global::<crate::settings::Settings>();
+            let selected = editor.pane_is_selected(pane);
+            let total_lines = editor.pane_buffer(pane).line_count();
+            let editor_font = {
+                let mut f = settings.font();
+                if editor.is_org() {
+                    f.features = gpui::FontFeatures::disable_ligatures();
+                }
+                f
+            };
+            let mk_run = |len: usize, color: Hsla| plain_run(len, editor_font.clone(), color);
+            let em = window
+                .text_system()
+                .shape_line(SharedString::from("0"), font_size, &[mk_run(1, text_color)])
+                .x_for_index(1);
+            let major = editor.pane_major_mode(pane);
+            let line_numbers = settings.line_numbers_for(major);
+            let hl_line = selected && settings.hl_line_for(major);
+            let gutter_digits = total_lines.max(1).to_string().len().max(3);
+            let fold_markers_ui = selected && line_numbers && editor.has_fold_markers();
+            let chevron_sz = px((lh * 0.7).min(14.0));
+            let fold_col = if fold_markers_ui {
+                chevron_sz + px(6.)
+            } else {
+                px(0.)
+            };
+            let gutter_width = if line_numbers {
+                fold_col + em * gutter_digits as f32 + GUTTER_PAD * 2.0
+            } else {
+                px(0.)
+            };
+            let text_left = bounds.left() + gutter_width;
+            let word_wrap = settings.word_wrap_for(major);
+            let text_area_w = (f32::from(bounds.size.width) - f32::from(gutter_width)).max(1.0);
+            let wrap_width = if word_wrap {
+                Some(px(text_area_w))
+            } else {
+                None
+            };
+            let tab = settings.tab_width();
+            (
+                selected,
+                total_lines,
+                editor_font,
+                em,
+                line_numbers,
+                hl_line,
+                fold_markers_ui,
+                chevron_sz,
+                fold_col,
+                gutter_width,
+                text_left,
+                word_wrap,
+                text_area_w,
+                wrap_width,
+                tab,
+            )
+        };
+
+        // Keep this pane's visual-row wrap cache in sync with its width, font,
+        // buffer tick, and overlays before computing visible rows and scroll.
+        self.editor.update(cx, |editor, _| {
+            editor.sync_pane_wrap(
+                pane,
+                word_wrap,
+                text_area_w,
+                f32::from(em),
+                f32::from(font_size),
+                tab,
+            );
+        });
+
+        let editor = self.editor.read(cx);
         let buffer = editor.pane_buffer(pane);
         // Narrowed (`C-x n n`): only the accessible lines are drawn, the
         // boundary ones clipped (`layout_line`). Any pane showing the buffer.
@@ -752,66 +853,11 @@ impl Element for EditorElement {
         // outright (`cursor-visible:<mode>`).
         let cursor_shown = settings.cursor_visible_for(editor.pane_major_mode(pane))
             && (!settings.cursor_blink() || editor.cursor_blink_visible());
-
-        let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line_height = window.line_height();
-        let text_color = style.color;
         let colors = FrameColors::resolve(theme, text_color);
-        // The custom element doesn't inherit the div's font_family, so resolve the
-        // configured `font-family` ourselves (defaults to the bundled "Lilex"). A
-        // family GPUI can't resolve falls back to the platform default at shape
-        // time. In Org buffers drop ligatures so prose markup like `**`/`***`
-        // renders as plain asterisks instead of ligating into one vertically-
-        // shifted glyph.
-        let editor_font = {
-            let mut f = settings.font();
-            if editor.is_org() {
-                f.features = gpui::FontFeatures::disable_ligatures();
-            }
-            f
-        };
-
-        // One monospace character's advance (block-cursor width past EOL, and the
-        // line-number gutter's column width).
-        let mk_run = |len: usize, color: Hsla| plain_run(len, editor_font.clone(), color);
-        let em = window
-            .text_system()
-            .shape_line(SharedString::from("0"), font_size, &[mk_run(1, text_color)])
-            .x_for_index(1);
         let char_advance = if block_cursor { em } else { px(0.) };
-
-        let lh = f32::from(line_height);
-        let scroll = f32::from(editor.pane_scroll(pane));
-        let total_lines = buffer.line_count();
-        let viewport_h = f32::from(bounds.size.height);
-
-        // Line-number gutter (Emacs display-line-numbers-mode). Per major mode:
-        // on by default for every pane's buffer, off for modes that opt out
-        // (e.g. the dired-sidebar tree). Resolved against this pane's own major
-        // mode so a code pane shows numbers while the tree next to it doesn't.
-        let line_numbers = settings.line_numbers_for(editor.pane_major_mode(pane));
-        // hl-line: a background band on the cursor's row, selected pane only.
-        let hl_line = selected && settings.hl_line_for(editor.pane_major_mode(pane));
-        let gutter_digits = total_lines.max(1).to_string().len().max(3);
         let gutter_pad = GUTTER_PAD;
-        // Gutter fold chevrons: selected pane only, and only when the gutter
-        // exists (line numbers on) so they have somewhere to live. When shown they
-        // claim a dedicated column on the left of the gutter so they never overlap
-        // the line numbers; `chevron_sz` is the glyph size, `fold_col` its column.
-        let fold_markers_ui = selected && line_numbers && editor.has_fold_markers();
-        let chevron_sz = px((lh * 0.7).min(14.0));
-        let fold_col = if fold_markers_ui {
-            chevron_sz + px(6.)
-        } else {
-            px(0.)
-        };
-        let gutter_width = if line_numbers {
-            fold_col + em * gutter_digits as f32 + gutter_pad * 2.0
-        } else {
-            px(0.)
-        };
-        let text_left = bounds.left() + gutter_width;
+        let scroll = f32::from(editor.pane_scroll(pane));
+        let _ = total_lines;
         // Diagnostic gutter dots ride alongside the line numbers, so they need the
         // gutter to exist; gate on both the option and line numbers being shown.
         let diag_gutter = line_numbers && settings.diagnostics_gutter();
@@ -854,59 +900,35 @@ impl Element for EditorElement {
             None
         };
 
-        // Folds collapse lines into fewer rows; inline images expand a line into
-        // extra rows below it. Either way `rows[k]` is the buffer line drawn
-        // starting at a known screen row. Without either, this is the identity
-        // (the fast path).
+        // Folds collapse lines into fewer rows; inline images, scaled headings,
+        // ghost tails, and soft-wrapped lines expand a line into extra visual
+        // rows. `display_count` is the total visual rows in this pane; `scroll`
+        // is clamped to the scrollable visual range so resizing or unwrapping
+        // never leaves the viewport stranded past EOF.
         let folds = selected && editor.has_folds();
         let images = selected && editor.has_line_images();
         let scales = selected && editor.has_line_scales();
-        let dynamic = folds || images || scales || ghost_rows.is_some() || narrow.is_some();
-        let display_count = match narrow_lines {
-            _ if dynamic && selected => editor.display_line_count(),
-            Some((first, last)) => last - first + 1,
-            None => total_lines,
-        };
-        let first_row = (scroll / lh).floor().max(0.0) as usize;
+        let display_count = editor.pane_display_row_count(pane);
+        let max_scroll = (display_count as f32 * lh - viewport_h).max(0.0);
+        let effective_scroll = scroll.clamp(0.0, max_scroll);
+        let first_row = (effective_scroll / lh).floor().max(0.0) as usize;
         let visible = (viewport_h / lh).ceil() as usize + 1;
-        let last_row = (first_row + visible).min(display_count);
+        // Fetch a small slack of extra visual rows so even if an unmeasured
+        // wrapped line shapes shorter than estimated, the loop still fills the
+        // viewport down to `viewport_bottom`.
+        let slack = if word_wrap { 8 } else { 0 };
+        let last_row = (first_row + visible + slack).min(display_count);
 
-        // Cumulative display row of the first painted line — the base for `y`
-        // when folds/images make display rows differ from buffer-line indices.
-        let mut first_top_row = first_row;
-        let rows: Vec<usize> = if dynamic {
-            let mut v = Vec::new();
-            let mut r = 0usize;
-            let (lo, hi) = narrow_lines.unwrap_or((0, total_lines.saturating_sub(1)));
-            for i in lo..(hi + 1).min(total_lines) {
-                if folds && editor.is_line_invisible(i) {
-                    continue;
-                }
-                // 1 row for the line's text + N reserved rows for its image, +
-                // any extra rows a scaled (larger) line or a multi-line ghost
-                // suggestion claims.
-                let line_rows = 1
-                    + if images { editor.image_rows_at(i) } else { 0 }
-                    + if scales { editor.scale_rows_at(i) } else { 0 }
-                    + match ghost_rows {
-                        Some((g, rows)) if g == i => rows,
-                        _ => 0,
-                    };
-                if r < last_row && r + line_rows > first_row {
-                    if v.is_empty() {
-                        first_top_row = r;
-                    }
-                    v.push(i);
-                }
-                r += line_rows;
-                if r >= last_row {
-                    break;
-                }
-            }
-            v
-        } else {
-            (first_row..last_row).collect()
-        };
+        let (first_top_row, rows) = editor.pane_visible_lines(
+            pane,
+            first_row,
+            last_row,
+            folds,
+            images,
+            scales,
+            ghost_rows,
+            narrow_lines,
+        );
 
         // Highlight only the visible byte range, queried on demand.
         let highlights = match (rows.first(), rows.last()) {
@@ -932,7 +954,6 @@ impl Element for EditorElement {
         // rectangle highlighted per line as a column strip rather than the
         // contiguous `selection` range. Rectangle corners resolve to display
         // columns here, with the tab width the text is laid out with.
-        let tab = settings.tab_width();
         let block_sel = editor.pane_visual_block(pane).map(|b| match b {
             BlockSel::Chars {
                 top,
@@ -979,16 +1000,6 @@ impl Element for EditorElement {
             Vec::new()
         };
 
-        // Word-wrap (Emacs visual-line-mode): when on, soft-wrap each line at the
-        // text-area width; when off, leave lines unwrapped and shift them left by
-        // the pane's horizontal scroll so off-screen text is reachable.
-        let word_wrap = settings.word_wrap_for(editor.pane_major_mode(pane));
-        let text_area_w = (f32::from(bounds.size.width) - f32::from(gutter_width)).max(1.0);
-        let wrap_width = if word_wrap {
-            Some(px(text_area_w))
-        } else {
-            None
-        };
         let h_scroll = if selected && !word_wrap {
             editor.h_scroll()
         } else {
@@ -1079,17 +1090,15 @@ impl Element for EditorElement {
         // Lines have variable height under wrapping (and under inline images), so
         // accumulate pixel offsets rather than multiplying a row index. Start at
         // the top of the first visible line (which may be partially scrolled off
-        // the top); `first_top_row` is its cumulative display row.
-        let mut y = px(first_top_row as f32 * lh - scroll);
+        // the top); `first_top_row` is its cumulative visual row.
+        let mut y = px(first_top_row as f32 * lh - effective_scroll);
         let viewport_bottom = px(viewport_h);
+        let mut measured_wraps = Vec::new();
+        let mut measured_delta = 0isize;
         for &i in &rows {
             // Stop laying out once below the viewport — but keep going until the
             // cursor's own line has been laid out, so `reconcile_cursor_scroll`
-            // learns its real (wrapped) pixel position and can follow it. Under
-            // word-wrap the lines above the cursor can fill the viewport before
-            // the loop reaches the cursor's line (e.g. jumping to end-of-buffer),
-            // so breaking at the first off-screen line would leave `cursor_px`
-            // unset and the scroll a few rows short of revealing the cursor. Once
+            // learns its real (wrapped) pixel position and can follow it. Once
             // the cursor has been located — or in a non-selected pane, which has
             // no cursor to follow — the early-out stands. Off-screen lines laid
             // out in the interim are clipped to `bounds` anyway.
@@ -1097,6 +1106,19 @@ impl Element for EditorElement {
                 break;
             }
             frame.layout_line(i, &mut y, &mut acc, window);
+            if word_wrap
+                && !(scales && editor.line_scale(i) > 1.0)
+                && let Some(last) = acc.lines.last()
+            {
+                let actual_extra = last
+                    .wrapped
+                    .row_count()
+                    .saturating_sub(1)
+                    .min(u16::MAX as usize) as u16;
+                let cached = editor.pane_wrap_extra(pane, i);
+                measured_delta += actual_extra as isize - cached as isize;
+                measured_wraps.push((i, actual_extra));
+            }
         }
 
         // The completion popup, anchored just below the cursor.
@@ -1121,24 +1143,13 @@ impl Element for EditorElement {
             });
 
         // Scroll bar (Emacs scroll-bar-mode): a thumb on the pane's right edge,
-        // sized/positioned by the visible fraction. Overlay — doesn't reserve
-        // gutter space. Only when content overflows the viewport.
+        // sized/positioned by the visible fraction of total visual rows. Overlay
+        // — doesn't reserve gutter space. Only when content overflows the viewport.
         let mut scrollbar = Vec::new();
         if settings.scroll_bar() {
-            // Scroll offsets are in display-row units (one row == `lh`), but a
-            // soft-wrapped line paints taller than one row. Measure how many
-            // display rows actually fit on screen from the laid-out geometry so
-            // the thumb reflects what's visible, not `viewport_h / lh`.
-            let painted: Vec<(f32, f32, f32)> = acc
-                .lines
-                .iter()
-                .map(|l| {
-                    let extra = (l.wrapped.row_count() - 1) as f32 * lh;
-                    (f32::from(l.top), f32::from(l.height), extra)
-                })
-                .collect();
+            let visual_rows = (display_count as isize + measured_delta).max(0) as usize;
             if let Some((thumb_y, thumb_h)) =
-                scrollbar_thumb(scroll, lh, viewport_h, display_count, &painted)
+                scrollbar_thumb(effective_scroll, lh, viewport_h, visual_rows)
             {
                 let sb_w = SCROLLBAR_WIDTH;
                 let x1 = bounds.right();
@@ -1187,6 +1198,7 @@ impl Element for EditorElement {
             avy: acc.avy,
             extra_cursors: acc.extra_cursors,
             cursor_rel_y: acc.cursor_px.map(|p| p.y - bounds.top()),
+            measured_wraps,
         }
     }
 
@@ -1391,14 +1403,20 @@ impl Element for EditorElement {
         };
         let cursor_rel_y = prepaint.cursor_rel_y;
         let fold_hitboxes = std::mem::take(&mut prepaint.fold_hitboxes);
+        let measured_wraps = std::mem::take(&mut prepaint.measured_wraps);
+        let lh = f32::from(line_height);
+        let viewport_h = f32::from(bounds.size.height);
         self.editor.update(cx, |editor, cx| {
             editor.report_pane_bounds(pane, bounds);
             if selected {
                 editor.set_layout(lines, text_bounds, line_height, char_width, word_wrap);
                 editor.report_completion_popup(popup_hit);
                 editor.report_fold_hitboxes(fold_hitboxes);
+            }
+            editor.record_pane_wrap_measurements(pane, &measured_wraps, lh, viewport_h, cx);
+            if selected {
                 // Follow the cursor against the real (wrapped) geometry; corrects
-                // the buffer-line estimate `ensure_cursor_visible` works from.
+                // any residual difference between the wrap cache and `shape_text`.
                 editor.reconcile_cursor_scroll(cursor_rel_y, cx);
             }
         });

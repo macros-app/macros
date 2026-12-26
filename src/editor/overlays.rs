@@ -40,6 +40,9 @@ pub(super) struct Overlays {
     /// glyph state (open = expanded). A click on the chevron is hit-tested and
     /// routed to Scheme's `fold-toggle-at-line`, which mutates `folds` to match.
     pub(super) fold_markers: HashMap<usize, bool>,
+    /// Monotonic counter bumped whenever wrap-affecting overlays (`hidden`,
+    /// `indents`, `scales`) change, so pane wrap caches know when to rebuild.
+    pub(super) wrap_rev: u64,
 }
 
 impl Overlays {
@@ -111,11 +114,14 @@ impl Overlays {
             // next fold cycle.
             shift_fold_ranges(&mut self.folds, start_line, line_delta);
         }
+        if delta != 0 || line_delta != 0 {
+            self.wrap_rev = self.wrap_rev.wrapping_add(1);
+        }
     }
 
     /// Hidden ranges intersecting the line spanning bytes `line`, as
     /// `(start, end)` offsets relative to the line start, sorted and merged.
-    fn holes_in_line(&self, line: Range<usize>) -> Vec<(usize, usize)> {
+    pub(super) fn holes_in_line(&self, line: Range<usize>) -> Vec<(usize, usize)> {
         let mut holes: Vec<(usize, usize)> = self
             .hidden
             .iter()
@@ -145,12 +151,12 @@ impl Overlays {
     }
 
     /// Virtual left indentation (in columns) for `line`, 0 if none.
-    fn indent(&self, line: usize) -> usize {
+    pub(super) fn indent(&self, line: usize) -> usize {
         self.indents.get(&line).copied().unwrap_or(0)
     }
 
     /// The font-size multiplier for `line` (1.0 = unscaled).
-    fn scale(&self, line: usize) -> f32 {
+    pub(super) fn scale(&self, line: usize) -> f32 {
         self.scales.get(&line).copied().unwrap_or(1.0)
     }
 }
@@ -279,22 +285,27 @@ impl Editor {
         self.active.overlays.fold_markers.get(&line).copied()
     }
 
-    /// Number of visible (non-folded) lines — the element's screen-row count.
+    /// Number of visible visual rows — the element's screen-row count (folds
+    /// collapsed, inline-image/scale/ghost/soft-wrap rows included).
     pub fn display_line_count(&self) -> usize {
         let text = self.visible_lines_before(None);
         let ghost = self.ghost_rows().map_or(0, |(_, rows)| rows);
-        text + self.image_rows_total() + self.scale_rows_total() + ghost
+        text + self.image_rows_total() + self.scale_rows_total() + ghost + self.wrap_extra_total()
     }
 
-    /// Screen row a buffer line maps to once folds are collapsed and inline
-    /// images on earlier lines have reserved their rows.
+    /// Screen visual row a buffer line maps to once folds are collapsed and
+    /// inline images, scaled headings, ghost tails, and soft-wrapped lines on
+    /// earlier lines have reserved their rows.
     pub fn display_row_of_line(&self, line: usize) -> usize {
         let text = self.visible_lines_before(Some(line));
         let ghost = match self.ghost_rows() {
             Some((g, rows)) if g < line => rows,
             _ => 0,
         };
-        text + self.image_rows_before(line) + self.scale_rows_before(line) + ghost
+        text + self.image_rows_before(line)
+            + self.scale_rows_before(line)
+            + ghost
+            + self.wrap_extra_before(line)
     }
 
     // --- Ghost text (copilot-style inline suggestion) ----------------------

@@ -123,6 +123,7 @@ mod undo;
 use render::clamp_range;
 mod vim;
 mod winner;
+mod wrap;
 
 pub use emacs_input::{EMACS_INPUT_COMMANDS, EmacsInputCmd};
 pub use helm::HelmView;
@@ -786,6 +787,11 @@ pub struct Editor {
     /// NOT fight a passive repaint, so a mouse-wheel scroll away from the cursor sticks
     /// instead of being yanked back to the (unmoved) cursor.
     cursor_follow_pending: bool,
+    /// Set when a downward wheel scroll hits the current `max_scroll_offset`
+    /// clamp, so if `record_pane_wrap_measurements` subsequently discovers that
+    /// newly painted bottom lines wrap taller than estimated, scroll follows
+    /// them to the true bottom instead of stopping a row short.
+    scroll_pinned_bottom: bool,
     /// Horizontal scroll of the selected pane, in pixels. Always 0 when word-wrap
     /// is on; otherwise it shifts long lines left so off-screen text is reachable.
     h_scroll_offset: Pixels,
@@ -1188,6 +1194,8 @@ struct Pane {
     /// Saved point/scroll, used while this pane isn't the selected one.
     point: usize,
     scroll: Pixels,
+    /// Per-pane soft-wrap visual-row cache (depends on this pane's width).
+    wrap: wrap::WrapCache,
     /// Buffers previously displayed in this pane (most recent at the back).
     history: Vec<String>,
     /// When `true`, this pane was just created by a split-and-open command
@@ -1204,6 +1212,7 @@ impl Pane {
             buffer,
             point,
             scroll,
+            wrap: wrap::WrapCache::default(),
             history: Vec::new(),
             ephemeral_initial: false,
         }
@@ -1692,6 +1701,7 @@ impl Editor {
                 pos: point(px(0.), px(0.)),
             },
             cursor_follow_pending: false,
+            scroll_pinned_bottom: false,
             h_scroll_offset: px(0.),
             viewport_width: px(0.),
             char_width: px(8.),
@@ -2553,14 +2563,21 @@ impl Editor {
         cx.notify();
     }
 
-    /// Approximate first/last buffer line currently on screen, from the scroll
-    /// offset and viewport height. An approximation under word-wrap/folds, but
-    /// fine for scoping avy's jump hints to the visible region.
+    /// First/last buffer line currently on screen (exclusive end), for scoping
+    /// avy's jump hints to the visible region. Uses the painted layout when
+    /// available so wrapped/folded buffers resolve to the exact visible lines.
     fn visible_line_range(&self) -> (usize, usize) {
+        if let (Some(first), Some(last)) = (self.lines.first(), self.lines.last()) {
+            let f = self.active.buffer.line_index_at_byte(first.range.start);
+            let l = self.active.buffer.line_index_at_byte(last.range.start) + 1;
+            return (f, l.min(self.active.buffer.line_count()));
+        }
         let lh = f32::from(self.line_height).max(1.0);
-        let first = (f32::from(self.active.scroll_offset) / lh).floor().max(0.0) as usize;
+        let first_row = (f32::from(self.active.scroll_offset) / lh).floor().max(0.0) as usize;
         let rows = (f32::from(self.viewport_height) / lh).ceil() as usize + 1;
-        let last = (first + rows).min(self.active.buffer.line_count());
+        let first = self.buffer_line_at_visual_row(first_row);
+        let last = (self.buffer_line_at_visual_row(first_row + rows) + 1)
+            .min(self.active.buffer.line_count());
         (first, last)
     }
 
