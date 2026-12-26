@@ -998,6 +998,14 @@ pub struct Editor {
     next_pane_id: usize,
     /// Each pane's last painted screen bounds, for click-to-focus routing.
     pane_bounds: Vec<(usize, Bounds<Pixels>)>,
+    /// Each pane card's full painted screen bounds (including header and
+    /// borders), updated during paint for pane drag-and-drop hit testing.
+    pane_card_bounds: std::rc::Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Pane whose buffer-title pill is currently hovered (swaps the tab icon
+    /// to the 4-way move arrows icon and reveals the hover pill).
+    hovered_pane_title: Option<usize>,
+    /// Active (or pending) buffer-title drag to move and split onto another pane.
+    pane_drag: Option<PaneDrag>,
     /// The completion popup's last painted geometry (selected pane only), for
     /// mapping a click to a candidate row. `None` when no popup is showing.
     completion_popup_hit: Option<PopupHit>,
@@ -1184,6 +1192,27 @@ fn coalesce_inserts(commands: Vec<EditorCommand>) -> Vec<EditorCommand> {
 struct ResizeDrag {
     path: Vec<Child>,
     axis: SplitAxis,
+}
+
+/// Which edge of a target pane card a dragged buffer will split onto on drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// State of an in-progress drag initiated from a pane's buffer-title pill.
+#[derive(Clone, Debug)]
+pub(super) struct PaneDrag {
+    pub(super) source_pane: usize,
+    pub(super) origin: Point<Pixels>,
+    pub(super) cursor: Point<Pixels>,
+    /// Becomes `true` once the pointer moves past click slop.
+    pub(super) active: bool,
+    /// Target pane card and edge currently under the cursor, if any.
+    pub(super) target: Option<(usize, DropZone)>,
 }
 
 /// One window pane: a view onto a buffer with its own point, scroll, and
@@ -1783,6 +1812,9 @@ impl Editor {
             last_pane: None,
             next_pane_id: 1,
             pane_bounds: Vec::new(),
+            pane_card_bounds: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            hovered_pane_title: None,
+            pane_drag: None,
             completion_popup_hit: None,
             fold_hitboxes: Vec::new(),
             resizing: None,

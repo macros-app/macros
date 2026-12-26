@@ -315,6 +315,19 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Dragging a pane's buffer title pill to move/split onto another pane.
+        if let Some(mut drag) = self.pane_drag.clone() {
+            drag.cursor = event.position;
+            if !drag.active && past_click_slop(drag.origin, event.position) {
+                drag.active = true;
+            }
+            if drag.active {
+                drag.target = self.pane_drag_target_at(drag.source_pane, event.position);
+            }
+            self.pane_drag = Some(drag);
+            cx.notify();
+            return;
+        }
         // Dragging a split divider: set the split's ratio from the pointer's
         // position within the split's bounds (union of the panes under it).
         if let Some(drag) = self.resizing.clone() {
@@ -430,6 +443,15 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(drag) = self.pane_drag.take() {
+            if drag.active
+                && let Some((target_pane, zone)) = drag.target
+            {
+                self.move_pane_to_split(drag.source_pane, target_pane, zone, cx);
+            } else {
+                cx.notify();
+            }
+        }
         self.grid_mouse_up(cx);
         self.hex_mouse_up();
         self.is_selecting = false;

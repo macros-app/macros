@@ -55,6 +55,33 @@ pub(super) enum WindowLayout {
     },
 }
 
+/// Determine which edge (`Left`, `Right`, `Top`, or `Bottom`) of `bounds` is
+/// closest to `pos` in normalized `[0, 1] × [0, 1]` coordinates so tall narrow
+/// and wide short panes split evenly across all four directions.
+pub(super) fn drop_zone_for_point(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> DropZone {
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let nx = ((f32::from(pos.x) - f32::from(bounds.left())) / w).clamp(0.0, 1.0);
+    let ny = ((f32::from(pos.y) - f32::from(bounds.top())) / h).clamp(0.0, 1.0);
+    let d_left = nx;
+    let d_right = 1.0 - nx;
+    let d_top = ny;
+    let d_bottom = 1.0 - ny;
+    let min_x = d_left.min(d_right);
+    let min_y = d_top.min(d_bottom);
+    if min_x <= min_y {
+        if d_left <= d_right {
+            DropZone::Left
+        } else {
+            DropZone::Right
+        }
+    } else if d_top <= d_bottom {
+        DropZone::Top
+    } else {
+        DropZone::Bottom
+    }
+}
+
 /// Bounding box of a set of rects, or `None` if empty.
 pub(super) fn union_bounds(rects: &[Bounds<Pixels>]) -> Option<Bounds<Pixels>> {
     let first = *rects.first()?;
@@ -213,15 +240,42 @@ impl WindowLayout {
         new_id: usize,
         split_ratio: f32,
     ) -> WindowLayout {
+        self.split_with_side(target, axis, new_id, false, split_ratio)
+    }
+
+    /// Replace the leaf for `target` with a split of `target` and `new_id`,
+    /// placing `new_id` in child `a` (left/top) when `new_first` is `true`, or
+    /// child `b` (right/bottom) when `false`.
+    pub(super) fn split_with_side(
+        self,
+        target: usize,
+        axis: SplitAxis,
+        new_id: usize,
+        new_first: bool,
+        split_ratio: f32,
+    ) -> WindowLayout {
         let default_ratio = ((split_ratio - 0.5).abs() > 1e-4).then_some(split_ratio);
         match self {
-            WindowLayout::Leaf(id) if id == target => WindowLayout::Split {
-                axis,
-                ratio: split_ratio,
-                default_ratio,
-                a: Box::new(WindowLayout::Leaf(id)),
-                b: Box::new(WindowLayout::Leaf(new_id)),
-            },
+            WindowLayout::Leaf(id) if id == target => {
+                let (a, b) = if new_first {
+                    (
+                        Box::new(WindowLayout::Leaf(new_id)),
+                        Box::new(WindowLayout::Leaf(id)),
+                    )
+                } else {
+                    (
+                        Box::new(WindowLayout::Leaf(id)),
+                        Box::new(WindowLayout::Leaf(new_id)),
+                    )
+                };
+                WindowLayout::Split {
+                    axis,
+                    ratio: split_ratio,
+                    default_ratio,
+                    a,
+                    b,
+                }
+            }
             WindowLayout::Leaf(id) => WindowLayout::Leaf(id),
             WindowLayout::Split {
                 axis: own,
@@ -233,10 +287,34 @@ impl WindowLayout {
                 axis: own,
                 ratio,
                 default_ratio,
-                a: Box::new(a.split(target, axis, new_id, split_ratio)),
-                b: Box::new(b.split(target, axis, new_id, split_ratio)),
+                a: Box::new(a.split_with_side(target, axis, new_id, new_first, split_ratio)),
+                b: Box::new(b.split_with_side(target, axis, new_id, new_first, split_ratio)),
             },
         }
+    }
+
+    /// Move existing leaf `source` out of its current split and insert it as a
+    /// 50/50 split on the `zone` edge of `target`. No-op if `source == target`
+    /// or either leaf is missing.
+    pub(super) fn move_to_split(
+        self,
+        source: usize,
+        target: usize,
+        zone: DropZone,
+    ) -> WindowLayout {
+        if source == target || !self.contains(source) || !self.contains(target) {
+            return self;
+        }
+        let Some(without_source) = self.remove(source) else {
+            return WindowLayout::Leaf(source);
+        };
+        let (axis, new_first) = match zone {
+            DropZone::Left => (SplitAxis::Horizontal, true),
+            DropZone::Right => (SplitAxis::Horizontal, false),
+            DropZone::Top => (SplitAxis::Vertical, true),
+            DropZone::Bottom => (SplitAxis::Vertical, false),
+        };
+        without_source.split_with_side(target, axis, source, new_first, 0.5)
     }
 
     /// Remove the leaf `id`, collapsing its parent split to the sibling. `None`
@@ -628,6 +706,50 @@ impl Editor {
             .map(|(id, _)| *id)
     }
 
+    /// Hit-test a dragged buffer at window coordinate `pos` against all other
+    /// live pane cards, returning the target pane id and split edge.
+    pub(super) fn pane_drag_target_at(
+        &self,
+        source_pane: usize,
+        pos: Point<Pixels>,
+    ) -> Option<(usize, DropZone)> {
+        let card_bounds = self.pane_card_bounds.borrow();
+        if let Some((&id, &bounds)) = card_bounds.iter().find(|&(&id, b)| {
+            id != source_pane && b.contains(&pos) && self.panes.iter().any(|p| p.id == id)
+        }) {
+            return Some((id, drop_zone_for_point(bounds, pos)));
+        }
+        drop(card_bounds);
+        // Fallback for headless tests that populate `pane_bounds` directly.
+        self.pane_bounds
+            .iter()
+            .find(|(id, b)| {
+                *id != source_pane && b.contains(&pos) && self.panes.iter().any(|p| p.id == *id)
+            })
+            .map(|&(id, bounds)| (id, drop_zone_for_point(bounds, pos)))
+    }
+
+    /// Move `source_pane` to split `target_pane` along `zone` (left/right/top/bottom)
+    /// and keep focus on `source_pane`.
+    pub(super) fn move_pane_to_split(
+        &mut self,
+        source_pane: usize,
+        target_pane: usize,
+        zone: DropZone,
+        cx: &mut Context<Self>,
+    ) {
+        if source_pane == target_pane
+            || self.pane(source_pane).is_none()
+            || self.pane(target_pane).is_none()
+        {
+            return;
+        }
+        let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(source_pane));
+        self.layout = layout.move_to_split(source_pane, target_pane, zone);
+        self.select_pane(source_pane, cx);
+        cx.notify();
+    }
+
     /// Save the live point/scroll into the selected pane before leaving it.
     pub(super) fn save_selected_pane(&mut self) {
         let (point, scroll) = (self.cursor_offset(), self.active.scroll_offset);
@@ -895,6 +1017,17 @@ impl Editor {
         }
         self.panes.retain(|p| p.id != removed);
         self.pane_bounds.retain(|(id, _)| *id != removed);
+        self.pane_card_bounds.borrow_mut().remove(&removed);
+        if self.hovered_pane_title == Some(removed) {
+            self.hovered_pane_title = None;
+        }
+        if self
+            .pane_drag
+            .as_ref()
+            .is_some_and(|d| d.source_pane == removed)
+        {
+            self.pane_drag = None;
+        }
         self.select_pane(neighbor, cx);
     }
 
@@ -903,6 +1036,13 @@ impl Editor {
         self.save_selected_pane();
         let keep = self.selected_pane;
         self.panes.retain(|p| p.id == keep);
+        self.pane_card_bounds
+            .borrow_mut()
+            .retain(|&id, _| id == keep);
+        if self.hovered_pane_title != Some(keep) {
+            self.hovered_pane_title = None;
+        }
+        self.pane_drag = None;
         self.layout = WindowLayout::Leaf(keep);
         cx.notify();
     }
@@ -1033,7 +1173,7 @@ impl Editor {
 
         let segments = self.pane_mode_line_segments(pane_id);
         let mut title_row = div()
-            .flex_1()
+            .flex_initial()
             .min_w_0()
             .flex()
             .flex_row()
@@ -1158,32 +1298,120 @@ impl Editor {
                 Self::pane_header_close,
             ));
 
+        let is_dragging_this = self
+            .pane_drag
+            .as_ref()
+            .is_some_and(|d| d.source_pane == pane_id);
+        let is_active_drag_this = self
+            .pane_drag
+            .as_ref()
+            .is_some_and(|d| d.active && d.source_pane == pane_id);
+        let show_move_pill = is_dragging_this
+            || (self.pane_drag.is_none() && self.hovered_pane_title == Some(pane_id));
+        let pill_bg = foreground.opacity(if dark { 0.13 } else { 0.08 });
+        let pill_border = foreground.opacity(if dark { 0.09 } else { 0.10 });
+        let move_icon_fg = foreground.opacity(0.88);
+
+        let icon_slot = div()
+            .size(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if show_move_pill {
+                gpui::svg()
+                    .path("icons/move.svg")
+                    .size(px(15.))
+                    .text_color(move_icon_fg)
+                    .into_any_element()
+            } else {
+                crate::tab_icons::render_tab_icon(pane_icon, 22., pane_dimmed)
+            });
+
+        let mut title_pill = div()
+            .id(("pane-title-drag", pane_id))
+            .flex_initial()
+            .min_w_0()
+            .max_w_full()
+            .h(px(26.))
+            .pl(px(4.))
+            .pr(px(11.))
+            .rounded_full()
+            .border_1()
+            .border_color(if show_move_pill {
+                pill_border
+            } else {
+                gpui::transparent_black()
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .cursor(if is_active_drag_this {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .on_hover(cx.listener(move |this, &hovered, _window, cx| {
+                let next = if hovered {
+                    Some(pane_id)
+                } else if this.hovered_pane_title == Some(pane_id) {
+                    None
+                } else {
+                    return;
+                };
+                if this.hovered_pane_title != next {
+                    this.hovered_pane_title = next;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    this.select_pane(pane_id, cx);
+                    this.pane_drag = Some(PaneDrag {
+                        source_pane: pane_id,
+                        origin: ev.position,
+                        cursor: ev.position,
+                        active: false,
+                        target: None,
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(icon_slot)
+            .child(title_row);
+        if show_move_pill {
+            title_pill = title_pill.bg(pill_bg);
+        }
+
         let left_group = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .child(crate::tab_icons::render_tab_icon(
-                pane_icon,
-                22.,
-                pane_dimmed,
-            ))
-            .child(title_row);
+            .child(title_pill);
+
+        let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
 
         div()
             .h(px(34.))
             .w_full()
             .flex_none()
-            .pl(px(7.))
+            .pl(px(5.))
             .pr(px(10.))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(8.))
-            .cursor(CursorStyle::Arrow)
+            .cursor(if is_any_dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::Arrow
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
@@ -1194,6 +1422,68 @@ impl Editor {
             .child(left_group)
             .child(actions)
             .into_any_element()
+    }
+
+    /// Floating ghost pill following the cursor while dragging a buffer title
+    /// to move/split it onto another pane.
+    pub(super) fn render_pane_drag_ghost(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let drag = self.pane_drag.as_ref().filter(|d| d.active)?;
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        let pill_bg = theme.title_bar_pill_bg();
+        let pill_border = theme.title_bar_pill_border();
+        let dark = pill_bg.lightness < 0.5;
+        let doc = self.pane_doc(drag.source_pane);
+        let icon = self.pane_tab_icon(drag.source_pane);
+        let label: SharedString = doc.name.clone().into();
+        let shadow = gpui::BoxShadow::new(
+            px(0.),
+            px(6.),
+            gpui::black().opacity(if dark { 0.45 } else { 0.22 }),
+        )
+        .blur_radius(px(16.));
+
+        let ghost = div()
+            .h(px(30.))
+            .pl(px(5.))
+            .pr(px(12.))
+            .max_w(px(220.))
+            .rounded_full()
+            .bg(pill_bg.opacity(0.95))
+            .border_1()
+            .border_color(pill_border)
+            .shadow(vec![shadow])
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(foreground)
+            .child(crate::tab_icons::render_tab_icon(icon, 20., false))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            );
+
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(drag.cursor)
+                    .offset(point(px(14.), px(10.)))
+                    .snap_to_window()
+                    .child(ghost),
+            )
+            .priority(10)
+            .into_any_element(),
+        )
     }
 
     /// Recursively render the split layout into nested flex containers. `path`
@@ -1254,6 +1544,7 @@ impl Editor {
                     }
                     .into_any_element()
                 };
+                let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
                 // `C-x C-+` scales this pane's buffer text (Emacs text-scale).
                 let cell = div()
                     .flex_1()
@@ -1262,43 +1553,111 @@ impl Editor {
                     .px(px(8.))
                     .pt(px(if show_header { 6. } else { 8. }))
                     .pb(px(8.))
-                    .cursor(CursorStyle::IBeam);
+                    .cursor(if is_any_dragging {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::IBeam
+                    });
                 let cell = match self.buffer_text_style(&self.pane_doc(*id).name, cx) {
                     Some((size, height)) => cell.text_size(px(size)).line_height(px(height)),
                     None => cell,
                 };
                 let selected = self.pane_is_selected(*id);
                 let dark = title_bar_bg.lightness < 0.5;
-                // Dim unfocused split panes slightly so focus reads at a glance.
+                let is_drag_source = self
+                    .pane_drag
+                    .as_ref()
+                    .is_some_and(|d| d.active && d.source_pane == *id);
+                let drop_zone = self.pane_drag.as_ref().and_then(|d| {
+                    if d.active {
+                        d.target.filter(|&(t, _)| t == *id).map(|(_, z)| z)
+                    } else {
+                        None
+                    }
+                });
+                // Dim unfocused split panes slightly so focus reads at a glance,
+                // and dim the dragged source pane further while it is picked up.
                 let mut body = div().flex_1().min_h_0().flex().flex_col();
                 if show_header {
                     body = body.child(self.render_pane_header(*id, pane_count, cx));
                 }
                 body = body.child(cell.child(content));
-                if pane_count > 1 && !selected {
+                if is_drag_source {
+                    body = body.opacity(0.42);
+                } else if pane_count > 1 && !selected {
                     body = body.opacity(0.68);
                 }
-                if !buffer_bevel {
-                    return div()
+                let card = if !buffer_bevel {
+                    div()
                         .size_full()
                         .flex()
                         .flex_col()
                         .bg(card_bg)
                         .overflow_hidden()
                         .child(body)
-                        .into_any_element();
-                }
-                crate::glass::beveled_card(
-                    body,
-                    card_bg,
-                    bevel_outer,
-                    bevel_inner,
-                    dark,
-                    selected && self.blink.window_active,
-                    glass,
+                } else {
+                    crate::glass::beveled_card(
+                        body,
+                        card_bg,
+                        bevel_outer,
+                        bevel_inner,
+                        dark,
+                        selected && self.blink.window_active,
+                        glass,
+                    )
+                    .size_full()
+                };
+                // Record the full card bounds (including header) during paint
+                // so dragging a buffer over any part of this card finds it.
+                let bounds_map = self.pane_card_bounds.clone();
+                let pane_id = *id;
+                let bounds_tracker = gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        bounds_map.borrow_mut().insert(pane_id, bounds);
+                    },
+                    |_, _, _, _| {},
                 )
-                .size_full()
-                .into_any_element()
+                .absolute()
+                .inset_0();
+                let mut wrapper = div()
+                    .relative()
+                    .size_full()
+                    .child(bounds_tracker)
+                    .child(card);
+                if let Some(zone) = drop_zone {
+                    let accent = crate::theme::rgb(0x3b82f6);
+                    let mut highlight = div()
+                        .absolute()
+                        .bg(accent.opacity(0.22))
+                        .border_2()
+                        .border_color(accent.opacity(0.88))
+                        .rounded(px(8.))
+                        .rounded_smoothing_ios();
+                    highlight = match zone {
+                        DropZone::Left => highlight
+                            .top(px(4.))
+                            .bottom(px(4.))
+                            .left(px(4.))
+                            .right(gpui::relative(0.5)),
+                        DropZone::Right => highlight
+                            .top(px(4.))
+                            .bottom(px(4.))
+                            .left(gpui::relative(0.5))
+                            .right(px(4.)),
+                        DropZone::Top => highlight
+                            .top(px(4.))
+                            .bottom(gpui::relative(0.5))
+                            .left(px(4.))
+                            .right(px(4.)),
+                        DropZone::Bottom => highlight
+                            .top(gpui::relative(0.5))
+                            .bottom(px(4.))
+                            .left(px(4.))
+                            .right(px(4.)),
+                    };
+                    wrapper = wrapper.child(highlight);
+                }
+                wrapper.into_any_element()
             }
             WindowLayout::Split {
                 axis, ratio, a, b, ..
@@ -1967,6 +2326,163 @@ mod tests {
             e.pane_header_close(right, cx);
             assert_eq!(e.layout.leaves().len(), 1, "split should collapse");
             assert_eq!(e.active.name, "other.rs");
+        });
+    }
+
+    #[test]
+    fn drop_zone_for_point_detects_all_four_edges() {
+        use super::{DropZone, drop_zone_for_point};
+
+        // Wide rectangle: normalized edge distances keep top/bottom accessible.
+        let rect = Bounds::from_corners(point(px(100.), px(50.)), point(px(500.), px(250.)));
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(120.), px(150.))),
+            DropZone::Left
+        );
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(480.), px(150.))),
+            DropZone::Right
+        );
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(300.), px(65.))),
+            DropZone::Top
+        );
+        assert_eq!(
+            drop_zone_for_point(rect, point(px(300.), px(235.))),
+            DropZone::Bottom
+        );
+    }
+
+    #[test]
+    fn window_layout_move_to_split_rearranges_two_and_three_panes() {
+        use super::DropZone;
+
+        // Start with horizontal split [0 | 1].
+        let l = WindowLayout::Leaf(0).split(0, SplitAxis::Horizontal, 1, 0.5);
+
+        // Move 0 onto Top of 1 -> vertical split [0 / 1].
+        let l = l.move_to_split(0, 1, DropZone::Top);
+        assert!(matches!(
+            &l,
+            WindowLayout::Split {
+                axis: SplitAxis::Vertical,
+                a,
+                b,
+                ..
+            } if matches!(a.as_ref(), WindowLayout::Leaf(0))
+                && matches!(b.as_ref(), WindowLayout::Leaf(1))
+        ));
+
+        // Move 0 onto Bottom of 1 -> vertical split [1 / 0].
+        let l = l.move_to_split(0, 1, DropZone::Bottom);
+        assert!(matches!(
+            &l,
+            WindowLayout::Split {
+                axis: SplitAxis::Vertical,
+                a,
+                b,
+                ..
+            } if matches!(a.as_ref(), WindowLayout::Leaf(1))
+                && matches!(b.as_ref(), WindowLayout::Leaf(0))
+        ));
+
+        // Move 0 onto Left of 1 -> horizontal split [0 | 1].
+        let l = l.move_to_split(0, 1, DropZone::Left);
+        assert!(matches!(
+            &l,
+            WindowLayout::Split {
+                axis: SplitAxis::Horizontal,
+                a,
+                b,
+                ..
+            } if matches!(a.as_ref(), WindowLayout::Leaf(0))
+                && matches!(b.as_ref(), WindowLayout::Leaf(1))
+        ));
+
+        // 3 panes: [0 | [1 / 2]] -> move 2 onto Left of 0 -> [[2 | 0] | 1].
+        let three = l.split(1, SplitAxis::Vertical, 2, 0.5);
+        let moved = three.move_to_split(2, 0, DropZone::Left);
+        assert_eq!(moved.leaves(), vec![2, 0, 1]);
+        assert!(matches!(
+            &moved,
+            WindowLayout::Split {
+                axis: SplitAxis::Horizontal,
+                a,
+                b,
+                ..
+            } if matches!(b.as_ref(), WindowLayout::Leaf(1))
+                && matches!(a.as_ref(), WindowLayout::Split { axis: SplitAxis::Horizontal, .. })
+        ));
+
+        // Dropping onto self is a no-op.
+        let unchanged = moved.move_to_split(2, 2, DropZone::Right);
+        assert_eq!(unchanged.leaves(), vec![2, 0, 1]);
+    }
+
+    #[gpui::test]
+    fn dragging_buffer_title_onto_another_pane_splits_on_release(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{DropZone, Editor, PaneDrag, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("left.rs".into(), None, "left\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let left = e.layout.leaves()[0];
+            let right = e.layout.leaves()[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("right.rs".into(), None, "right\n"));
+
+            // Populate painted card bounds for left [0..400, 0..400] and right [400..800, 0..400].
+            {
+                let mut map = e.pane_card_bounds.borrow_mut();
+                map.insert(
+                    left,
+                    Bounds::from_corners(point(px(0.), px(0.)), point(px(400.), px(400.))),
+                );
+                map.insert(
+                    right,
+                    Bounds::from_corners(point(px(400.), px(0.)), point(px(800.), px(400.))),
+                );
+            }
+
+            // Drag `right` onto the Bottom half of `left`.
+            let target = e.pane_drag_target_at(right, point(px(200.), px(360.)));
+            assert_eq!(target, Some((left, DropZone::Bottom)));
+
+            // Self-drop yields None.
+            assert_eq!(
+                e.pane_drag_target_at(right, point(px(600.), px(200.))),
+                None
+            );
+
+            // Commit the drop: `left` on top, `right` on bottom, focus stays on `right`.
+            e.move_pane_to_split(right, left, DropZone::Bottom, cx);
+            assert_eq!(e.selected_pane, right);
+            assert_eq!(e.active.name, "right.rs");
+            assert!(matches!(
+                &e.layout,
+                WindowLayout::Split {
+                    axis: SplitAxis::Vertical,
+                    a,
+                    b,
+                    ..
+                } if matches!(a.as_ref(), WindowLayout::Leaf(id) if *id == left)
+                    && matches!(b.as_ref(), WindowLayout::Leaf(id) if *id == right)
+            ));
+
+            // Escape cancels an active drag without touching layout.
+            e.pane_drag = Some(PaneDrag {
+                source_pane: right,
+                origin: point(px(200.), px(220.)),
+                cursor: point(px(200.), px(50.)),
+                active: true,
+                target: Some((left, DropZone::Top)),
+            });
+            let esc = gpui::Keystroke::parse("escape").unwrap();
+            e.dispatch_keystroke(&esc, cx);
+            assert!(e.pane_drag.is_none());
+            assert_eq!(e.layout.leaves(), vec![left, right]);
         });
     }
 }

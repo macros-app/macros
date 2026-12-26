@@ -141,6 +141,12 @@ impl Editor {
     /// Route one keystroke through the modal layers (see [`Self::on_key_down`]);
     /// also how `:normal` feeds its keys.
     pub(super) fn dispatch_keystroke(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        // Escape cancels an in-progress pane title drag without modifying layout.
+        if self.pane_drag.is_some() && ks.key == "escape" {
+            self.pane_drag = None;
+            cx.notify();
+            return;
+        }
         // Platform key aliases before any layer sees the keystroke:
         // - PC clipboard chords (C-Insert, S-Insert, S-Delete, and C-S-c /
         //   C-S-v off macOS) become cmd-c/x/v.

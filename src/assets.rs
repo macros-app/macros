@@ -62,6 +62,7 @@ mod tests {
         assert!(registry.load("icons/search.svg").is_some());
         assert!(registry.load("icons/plus.svg").is_some());
         assert!(registry.load("icons/zap-off.svg").is_some());
+        assert!(registry.load("icons/move.svg").is_some());
         assert!(registry.load("icons/tabs/antigravity.png").is_some());
         assert!(registry.load("icons/tabs/claude.png").is_some());
         assert!(registry.load("icons/tabs/cursor.png").is_some());

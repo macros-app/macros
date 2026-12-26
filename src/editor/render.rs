@@ -100,7 +100,11 @@ impl Render for Editor {
             // external file drop into an `ExternalPaths` drag, so a plain
             // `on_drop` of that type fires once the user releases over us.
             .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_files))
+            .when(self.pane_drag.as_ref().is_some_and(|d| d.active), |d| {
+                d.cursor(CursorStyle::ClosedHand)
+            })
             .child(self.render_layout(&self.layout, &[], cx))
+            .when_some(self.render_pane_drag_ghost(cx), |d, ghost| d.child(ghost))
     }
 }
 
