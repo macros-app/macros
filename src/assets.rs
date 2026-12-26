@@ -56,5 +56,10 @@ mod tests {
         assert!(registry.load("icons/split-down.svg").is_some());
         assert!(registry.load("icons/maximize-2.svg").is_some());
         assert!(registry.load("icons/x.svg").is_some());
+        assert!(registry.load("icons/laptop.svg").is_some());
+        assert!(registry.load("icons/globe.svg").is_some());
+        assert!(registry.load("icons/search.svg").is_some());
+        assert!(registry.load("icons/plus.svg").is_some());
+        assert!(registry.load("icons/zap-off.svg").is_some());
     }
 }

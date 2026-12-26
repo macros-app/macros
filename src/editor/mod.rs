@@ -952,13 +952,19 @@ pub struct Editor {
     /// the context menu instance that requested them.
     context_menu_seq: u64,
     /// The title-bar menus (`set-titlebar-menu`, scheme/titlebar-menu.scm),
-    /// left to right in first-publish order — the buffer switcher registers
-    /// first. Empty ones are kept (hidden) so they hold their place.
+    /// left to right in first-publish order. Empty ones are kept (hidden) so
+    /// they hold their place.
     titlebar_dropdowns: Vec<TitlebarDropdownState>,
     /// Most recently computed visible-row cap for title-bar dropdowns (from
     /// the window's viewport height, capped at [`TITLEBAR_DROPDOWN_MAX_ROWS`]),
     /// used by keyboard navigation to scroll the selected row into view.
     titlebar_dropdown_max_visible: std::cell::Cell<usize>,
+    /// The built-in default title-bar buffer switcher pill and its grouped
+    /// local + remote multiplexer buffer popover.
+    buffer_switcher: BufferSwitcherState,
+    /// Most recently computed viewport height cap (px) for the buffer switcher
+    /// scrollable list, used by keyboard navigation and open-scroll-to-active.
+    buffer_switcher_max_viewport_height: std::cell::Cell<f32>,
     /// Named mode-line registers written from Scheme (`set-mode-line-slot`),
     /// e.g. "project" → "macros", "git" → "main". A `Slot` segment in
     /// `mode_line_format` looks up its value here; absent/empty = renders nothing.
@@ -1164,9 +1170,13 @@ pub struct TitlebarDropdownView {
 
 pub use context_menu::{ContextMenuDot, ContextMenuRow, ContextMenuView};
 pub(crate) use titlebar_menu::{
+    BUFFER_SWITCHER_FOOTER_ROW_HEIGHT, BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT,
+    BUFFER_SWITCHER_ROW_HEIGHT, BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState,
     TITLEBAR_DROPDOWN_ROW_HEIGHT, TITLEBAR_DROPDOWN_SEARCH_HEIGHT,
-    TITLEBAR_DROPDOWN_SECTION_HEIGHT, titlebar_dropdown_max_rows,
+    TITLEBAR_DROPDOWN_SECTION_HEIGHT, buffer_switcher_max_viewport_height,
+    titlebar_dropdown_max_rows,
 };
+pub use titlebar_menu::{BufferSwitcherHostStatus, BufferSwitcherView};
 
 /// A message from an async worker (HTTP stream, socket, …): one output line,
 /// or the stream closing.
@@ -1743,6 +1753,10 @@ impl Editor {
             titlebar_dropdowns: Vec::new(),
             titlebar_dropdown_max_visible: std::cell::Cell::new(
                 titlebar_menu::TITLEBAR_DROPDOWN_MAX_ROWS,
+            ),
+            buffer_switcher: BufferSwitcherState::default(),
+            buffer_switcher_max_viewport_height: std::cell::Cell::new(
+                titlebar_menu::BUFFER_SWITCHER_MAX_HEIGHT,
             ),
             mode_line_slots: HashMap::new(),
             mode_line_format: default_mode_line_format(),

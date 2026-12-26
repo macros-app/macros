@@ -102,6 +102,24 @@ impl MultiplexerClientHandle {
         Self { cfg, tx, shutdown }
     }
 
+    /// Create an already-closed dummy client handle without spawning a worker
+    /// thread (for unit tests inspecting client connection UI state).
+    #[cfg(test)]
+    pub(crate) fn closed_for_test() -> Self {
+        let (tx, _rx) = mpsc::sync_channel::<OutboundItem>(1);
+        Self {
+            cfg: MultiplexerClientConfig {
+                alias: String::new(),
+                url: String::new(),
+                token: None,
+                pinned_fingerprint: None,
+                client_name: "test".into(),
+            },
+            tx,
+            shutdown: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     pub fn config(&self) -> &MultiplexerClientConfig {
         &self.cfg
     }

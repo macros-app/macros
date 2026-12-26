@@ -322,9 +322,17 @@ impl Render for Workspace {
         let helm = self.editor.read(cx).helm_view(helm_lines);
         let minibuffer = self.editor.read(cx).minibuffer_view();
         let dropdown_max_rows = crate::editor::titlebar_dropdown_max_rows(
-            f32::from(window.viewport_size().height),
+            viewport_height,
             f32::from(TITLE_BAR_HEIGHT) - 2.0,
         );
+        let buffer_switcher_max_h = crate::editor::buffer_switcher_max_viewport_height(
+            viewport_height,
+            f32::from(TITLE_BAR_HEIGHT) - 2.0,
+        );
+        let buffer_switcher = self
+            .editor
+            .read(cx)
+            .buffer_switcher_view(buffer_switcher_max_h);
         let titlebar_dropdowns = self
             .editor
             .read(cx)
@@ -436,8 +444,8 @@ impl Render for Workspace {
             Vec::new()
         };
         let has_in_window_menubar = !app_menus.is_empty();
-        let title_bar_has_content =
-            update_pill.is_some() || !titlebar_dropdowns.is_empty() || has_in_window_menubar;
+        // The default buffer switcher pill always lives in the title bar.
+        let title_bar_has_content = true;
         if let Some(pill) = update_pill {
             title_bar = title_bar.child(pill);
         }
@@ -445,10 +453,11 @@ impl Render for Workspace {
             title_bar = title_bar.child(buttons);
         }
         // Left title-bar strip: on Windows and Linux, the in-window menu bar
-        // sits leftmost (from `cx.get_menus()`), followed by a hairline divider
-        // and any user-defined title-bar dropdown pills. On macOS only the
-        // dropdown pills appear here, just past the traffic lights.
-        if has_in_window_menubar || !titlebar_dropdowns.is_empty() {
+        // sits leftmost (from `cx.get_menus()`), followed by a hairline divider,
+        // the default buffer switcher pill, and any user-defined title-bar
+        // dropdown pills. On macOS the buffer switcher sits first past the
+        // traffic lights.
+        {
             let mut row = div()
                 .occlude()
                 .absolute()
@@ -461,16 +470,28 @@ impl Render for Workspace {
                 .gap(px(4.));
             if has_in_window_menubar {
                 row = row.child(self.render_app_menubar(&app_menus, colors, cx));
-                if !titlebar_dropdowns.is_empty() {
-                    row = row.child(
-                        div()
-                            .w(px(1.))
-                            .h(px(16.))
-                            .mx(px(4.))
-                            .bg(colors.dim.opacity(0.35)),
-                    );
-                }
+                row = row.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .mx(px(4.))
+                        .bg(colors.dim.opacity(0.35)),
+                );
             }
+            let mut switcher_slot = div()
+                .relative()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(self.render_buffer_switcher_trigger(&buffer_switcher, colors, cx));
+            if buffer_switcher.open {
+                switcher_slot = switcher_slot.child(self.render_buffer_switcher_menu(
+                    &buffer_switcher,
+                    colors,
+                    cx,
+                ));
+            }
+            row = row.child(switcher_slot);
             for (index, dropdown) in titlebar_dropdowns.iter().enumerate() {
                 let mut slot = div()
                     .relative()
@@ -538,7 +559,7 @@ impl Render for Workspace {
                 .child(self.render_context_menu(menu, window.viewport_size(), colors, cx));
         } else if self.open_app_menu.is_some() {
             root = root.child(self.render_app_menubar_backdrop(cx));
-        } else if titlebar_dropdowns.iter().any(|d| d.open) {
+        } else if buffer_switcher.open || titlebar_dropdowns.iter().any(|d| d.open) {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));
         }
         match client_tiling {

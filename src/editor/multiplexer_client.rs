@@ -2207,6 +2207,7 @@ impl Editor {
     pub(crate) fn multiplexer_ui_changed(&mut self, cx: &mut Context<Self>) {
         let eff_cfg = self.effective_multiplexer_config(cx);
         self.publish_multiplexer_ui_snapshot_with_config(Some(eff_cfg));
+        self.buffer_switcher_refresh_saved_hosts();
         self.refresh_multiplexer_dashboard(cx);
         cx.notify();
     }
