@@ -733,10 +733,9 @@ impl Editor {
         }
     }
 
-    /// Middle-click close on a title-bar pill tab. Local buffers and offline
-    /// proxy views close with the standard save confirmation; connected remote
-    /// host buffers are left untouched to avoid accidentally killing buffers on
-    /// the remote server (use the right-click context menu for explicit actions).
+    /// Close a title-bar pill tab (via its hover close button or middle-click).
+    /// Local buffers, offline proxy views, and connected remote host buffers
+    /// prompt for confirmation when modified before closing.
     pub fn titlebar_tab_close(&mut self, target: &TitlebarTabTarget, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold();
@@ -747,7 +746,38 @@ impl Editor {
             } => {
                 self.kill_buffer_named_confirming(name, cx);
             }
-            TitlebarTabTarget::Remote { .. } => {}
+            TitlebarTabTarget::Remote {
+                alias,
+                buf_id,
+                remote_name,
+            } => {
+                let full_name =
+                    crate::editor::multiplexer_client::remote_buffer_name(alias, remote_name);
+                let remote_modified = self
+                    .multiplexer_clients
+                    .connections
+                    .get(alias)
+                    .and_then(|c| c.remote_buffers.iter().find(|b| b.buf_id == *buf_id))
+                    .is_some_and(|b| {
+                        b.modified && b.kind != crate::multiplexer::BufferKind::Terminal
+                    });
+                let local_needs_confirm = self
+                    .doc(&full_name)
+                    .is_some_and(buffers::doc_needs_kill_confirm);
+                if remote_modified || local_needs_confirm {
+                    self.open_confirm(
+                        &format!("Buffer {full_name} modified; kill on host anyway?"),
+                        PendingAction::KillRemoteBuffer {
+                            alias: alias.clone(),
+                            buf_id: *buf_id,
+                            full_name,
+                        },
+                        cx,
+                    );
+                } else {
+                    self.multiplexer_kill_remote_buffer(alias, *buf_id, &full_name, cx);
+                }
+            }
         }
     }
 
@@ -1571,8 +1601,9 @@ mod tests {
             e.titlebar_tab_open_context_menu(&back_local[0].target, point(px(200.), px(20.)), cx);
             assert!(e.context_menu_view().is_some());
 
-            // 6. Middle-click close removes a clean local buffer tab; `*Messages*`
-            //    created by the echo remains hidden while special buffers are off.
+            // 6. Close button / middle-click removes a clean local buffer tab;
+            //    `*Messages*` created by the echo remains hidden while special
+            //    buffers are off.
             e.titlebar_tab_close(&back_local[1].target, cx);
             let after_close: Vec<String> = e
                 .titlebar_tabs()
@@ -1580,6 +1611,42 @@ mod tests {
                 .map(|t| t.label.to_string())
                 .collect();
             assert_eq!(after_close, vec!["main.rs"]);
+
+            // 7. Closing a modified connected remote tab prompts for confirmation;
+            //    closing a clean connected remote tab kills it immediately.
+            e.switch_to_buffer("mac-mini:macros", cx);
+            let mini_tabs = e.titlebar_tabs();
+            let clean_remote = mini_tabs
+                .iter()
+                .find(|t| t.label == "onebee")
+                .unwrap()
+                .target
+                .clone();
+            let modified_remote = mini_tabs
+                .iter()
+                .find(|t| t.label == "macros")
+                .unwrap()
+                .target
+                .clone();
+
+            e.titlebar_tab_close(&modified_remote, cx);
+            assert!(matches!(
+                e.minibuffer.as_ref().map(|m| &m.purpose),
+                Some(MinibufferPurpose::Confirm(PendingAction::KillRemoteBuffer {
+                    alias,
+                    buf_id,
+                    full_name,
+                })) if alias == "mac-mini" && *buf_id == 20 && full_name == "mac-mini:macros"
+            ));
+            e.mb_abort(cx);
+            assert!(e.has_buffer("mac-mini:macros"));
+
+            e.titlebar_tab_close(&clean_remote, cx);
+            assert!(e.minibuffer.is_none());
+            assert_eq!(
+                e.status.as_ref(),
+                "multiplexer: killed mac-mini:onebee on host"
+            );
         });
     }
 

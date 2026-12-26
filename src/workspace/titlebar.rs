@@ -13,6 +13,15 @@ use crate::editor::{
 
 use super::*;
 
+/// Uniform width (px) for each title-bar buffer pill tab so every tab is the
+/// same size and closing a tab slides the next tab's close button directly
+/// under the cursor.
+const TITLEBAR_TAB_WIDTH: f32 = 144.0;
+/// Horizontal gap (px) between adjacent title-bar buffer pill tabs.
+const TITLEBAR_TAB_GAP: f32 = 4.0;
+/// Horizontal padding (px) at the edges of the title-bar buffer tab strip.
+const TITLEBAR_TAB_STRIP_PAD_X: f32 = 2.0;
+
 impl Workspace {
     /// Shared glass capsule gradient and shadows for title-bar pill controls.
     fn titlebar_pill_style(theme: &Theme) -> (gpui::Background, gpui::Hsla, Vec<gpui::BoxShadow>) {
@@ -199,13 +208,13 @@ impl Workspace {
             .flex_shrink(1.)
             .min_w_0()
             .h_full()
-            .px(px(2.))
+            .px(px(TITLEBAR_TAB_STRIP_PAD_X))
             .overflow_x_scroll()
             .track_scroll(&self.tabs_scroll_handle)
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.));
+            .gap(px(TITLEBAR_TAB_GAP));
         for (index, tab) in tabs.iter().enumerate() {
             strip = strip.child(self.render_titlebar_buffer_tab(index, tab, colors, cx));
         }
@@ -215,7 +224,8 @@ impl Workspace {
     /// One buffer pill tab in the title bar. Active buffer gets the elevated
     /// glass capsule style; inactive buffers render as softer recessed pills
     /// that brighten on hover. Left-click activates, right-click opens the
-    /// buffer context menu, middle-click closes local buffers.
+    /// buffer context menu, middle-click or the hover close "×" button closes
+    /// the buffer.
     fn render_titlebar_buffer_tab(
         &self,
         index: usize,
@@ -227,28 +237,97 @@ impl Workspace {
         let foreground = theme.foreground();
         let pill_bg = theme.title_bar_pill_bg();
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
+        let dark = pill_bg.lightness < 0.5;
 
         let inactive_fg = if tab.dimmed {
             colors.dim
         } else {
             foreground.opacity(0.74)
         };
+        let close_fg = foreground.opacity(0.58);
+        let close_hover_fg = foreground.opacity(0.95);
+        let close_hover_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
+
+        let tab_group: SharedString = format!("titlebar-buffer-tab-{index}").into();
+        let close_group: SharedString = format!("titlebar-buffer-tab-close-{index}").into();
+
         let target_left = tab.target.clone();
         let target_right = tab.target.clone();
         let target_mid = tab.target.clone();
+        let target_close = tab.target.clone();
+
+        let close_button = div()
+            .id(("titlebar-buffer-tab-close", index))
+            .group(close_group.clone())
+            .absolute()
+            .inset_0()
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(gpui::CursorStyle::PointingHand)
+            .opacity(0.)
+            .group_hover(tab_group.clone(), |style| style.opacity(1.))
+            .hover(move |style| style.bg(close_hover_bg))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.open_app_menu = None;
+                    this.editor.update(cx, |editor, cx| {
+                        editor.titlebar_tab_close(&target_close, cx)
+                    });
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                gpui::svg()
+                    .path("icons/x.svg")
+                    .size(px(10.))
+                    .text_color(close_fg)
+                    .group_hover(close_group, move |style| style.text_color(close_hover_fg)),
+            );
+
+        // Fixed-width trailing slot shared by the modified dot (shown at rest)
+        // and the close "×" button (revealed on tab hover) so hovering never
+        // shifts adjacent tabs.
+        let trailing_slot = div()
+            .relative()
+            .flex_none()
+            .size(px(16.))
+            .when(tab.modified, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .group_hover(tab_group.clone(), |style| style.opacity(0.))
+                        .child(
+                            div()
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(colors.prompt_color.opacity(0.85)),
+                        ),
+                )
+            })
+            .child(close_button);
 
         let mut pill = div()
             .id(("titlebar-buffer-tab", index))
+            .group(tab_group)
             .flex_none()
+            .w(px(TITLEBAR_TAB_WIDTH))
             .h(px(28.))
-            .px(px(10.))
+            .pl(px(10.))
+            .pr(px(5.))
             .rounded(px(8.))
             .rounded_smoothing_ios()
             .border_1()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .text_size(px(12.))
             .cursor(gpui::CursorStyle::PointingHand)
             .on_mouse_down(
@@ -283,22 +362,14 @@ impl Workspace {
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .max_w(px(160.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(tab.label.clone()),
             )
-            .when(tab.modified, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(colors.prompt_color.opacity(0.85)),
-                )
-            });
+            .child(trailing_slot);
 
         if tab.active {
             pill = pill
@@ -878,7 +949,10 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, point, px};
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollDelta, ScrollWheelEvent,
+        TestAppContext, TouchPhase, point, px,
+    };
 
     use super::*;
 
@@ -961,5 +1035,170 @@ mod tests {
         vcx.run_until_parked();
         let back_left = ws.read_with(vcx, |w, _| w.tabs_scroll_handle.offset().x);
         assert_eq!(back_left, px(0.));
+    }
+
+    #[gpui::test]
+    fn titlebar_buffer_tabs_uniform_width_and_hover_close_button(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        // Open 3 buffers with very different name lengths so uniform sizing is
+        // exercised alongside the hover close button.
+        let tmp =
+            std::env::temp_dir().join(format!("macros-tab-close-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let p1 = tmp.join("a.rs");
+        let p2 = tmp.join("very_long_buffer_filename_for_uniform_tab_width.rs");
+        let p3 = tmp.join("dirty.rs");
+        std::fs::write(&p1, "").unwrap();
+        std::fs::write(&p2, "").unwrap();
+        std::fs::write(&p3, "initial\n").unwrap();
+
+        for path in [&p1, &p2, &p3] {
+            let p = path.clone();
+            ws.update(vcx, |w, cx| {
+                w.editor.update(cx, |e, cx| e.visit_files(&[p], cx));
+            });
+            vcx.run_until_parked();
+        }
+
+        ws.update(vcx, |w, cx| {
+            w.editor.update(cx, |e, cx| {
+                // Switch to `dirty.rs` and mark it modified via a real edit.
+                let dirty_target = e
+                    .titlebar_tabs()
+                    .into_iter()
+                    .find(|t| t.label == "dirty.rs")
+                    .expect("dirty.rs tab opened")
+                    .target;
+                e.titlebar_tab_activate(&dirty_target, cx);
+                e.run_script_blocking("(insert \"unsaved \")", cx);
+                assert!(e.is_modified());
+                // Switch back to `a.rs` so tab 0 is active.
+                let first = e
+                    .titlebar_tabs()
+                    .into_iter()
+                    .find(|t| t.label == "a.rs")
+                    .expect("a.rs tab opened")
+                    .target;
+                e.titlebar_tab_activate(&first, cx);
+            });
+        });
+
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let bounds = ws.read_with(vcx, |w, _| w.tabs_scroll_handle.bounds());
+        let expected_strip_w =
+            3.0 * TITLEBAR_TAB_WIDTH + 2.0 * TITLEBAR_TAB_GAP + 2.0 * TITLEBAR_TAB_STRIP_PAD_X;
+        assert!(
+            (f32::from(bounds.size.width) - expected_strip_w).abs() < 2.0,
+            "expected 3 uniform-width tabs (~{expected_strip_w}px), got {:?}",
+            bounds.size.width
+        );
+
+        let mid_y = bounds.origin.y + bounds.size.height / 2.;
+        let tab_left_x = |idx: usize| {
+            bounds.origin.x
+                + px(TITLEBAR_TAB_STRIP_PAD_X + idx as f32 * (TITLEBAR_TAB_WIDTH + TITLEBAR_TAB_GAP))
+        };
+        // Close button occupies the right 16px slot inset 5px from the right border.
+        let tab_close_pos =
+            |idx: usize| point(tab_left_x(idx) + px(TITLEBAR_TAB_WIDTH - 14.), mid_y);
+        let tab_label_pos = |idx: usize| point(tab_left_x(idx) + px(30.), mid_y);
+
+        // 1. Hover and click the close "×" on inactive tab 1: closes that buffer
+        //    WITHOUT activating it (tab 0 `a.rs` remains active).
+        let close_1 = tab_close_pos(1);
+        vcx.simulate_event(MouseMoveEvent {
+            position: close_1,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        vcx.run_until_parked();
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: close_1,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let (active_name, labels): (String, Vec<String>) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.buffer_name().to_string(),
+                e.titlebar_tabs()
+                    .into_iter()
+                    .map(|t| t.label.to_string())
+                    .collect(),
+            )
+        });
+        assert_eq!(active_name, "a.rs");
+        assert_eq!(labels, vec!["a.rs", "dirty.rs"]);
+        let bounds_after_close = ws.read_with(vcx, |w, _| w.tabs_scroll_handle.bounds());
+        let expected_two_tabs_w =
+            2.0 * TITLEBAR_TAB_WIDTH + TITLEBAR_TAB_GAP + 2.0 * TITLEBAR_TAB_STRIP_PAD_X;
+        assert!(
+            (f32::from(bounds_after_close.size.width) - expected_two_tabs_w).abs() < 2.0,
+            "expected 2 uniform-width tabs (~{expected_two_tabs_w}px), got {:?}",
+            bounds_after_close.size.width
+        );
+
+        // 2. Clicking the label area of tab 1 (`dirty.rs`) activates it rather
+        //    than closing it.
+        let label_1 = tab_label_pos(1);
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: label_1,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let active_name = ws.read_with(vcx, |w, cx| w.editor.read(cx).buffer_name().to_string());
+        assert_eq!(active_name, "dirty.rs");
+
+        // 3. Hovering and clicking the close "×" on modified `dirty.rs` opens the
+        //    confirmation minibuffer instead of silently discarding edits.
+        let close_dirty = tab_close_pos(1);
+        vcx.simulate_event(MouseMoveEvent {
+            position: close_dirty,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        vcx.run_until_parked();
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: close_dirty,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+
+        let (has_confirm, still_open) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.minibuffer_view().is_some(),
+                e.titlebar_tabs().iter().any(|t| t.label == "dirty.rs"),
+            )
+        });
+        assert!(has_confirm, "closing modified tab should prompt to confirm");
+        assert!(
+            still_open,
+            "modified tab should remain open until confirmed"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

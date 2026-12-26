@@ -40,7 +40,7 @@ pub(in crate::editor) fn is_terminal_doc(doc: &Document) -> bool {
 /// package's query pane) or terminal has nowhere to save to, so killing it just
 /// discards. A modified grid counts even without a file (a workbook's sheet, an
 /// imported table): killing it loses the edits.
-fn doc_needs_kill_confirm(doc: &Document) -> bool {
+pub(in crate::editor) fn doc_needs_kill_confirm(doc: &Document) -> bool {
     if is_terminal_doc(doc) {
         return false;
     }

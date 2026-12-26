@@ -777,6 +777,13 @@ impl Editor {
                     self.delete_window(cx);
                 }
             }
+            PendingAction::KillRemoteBuffer {
+                alias,
+                buf_id,
+                full_name,
+            } => {
+                self.multiplexer_kill_remote_buffer(&alias, buf_id, &full_name, cx);
+            }
             PendingAction::OpenLargeGrid(path) => {
                 let path = std::path::PathBuf::from(path);
                 let identity = super::buffers::file_identity(&path);

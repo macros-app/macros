@@ -192,6 +192,12 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
 enum PendingAction {
     KillBuffer(String),
     KillBufferAndWindow(String),
+    /// Kill a modified remote multiplexer buffer on its host after confirmation.
+    KillRemoteBuffer {
+        alias: String,
+        buf_id: crate::multiplexer::BufferId,
+        full_name: String,
+    },
     /// Open this (very large) file as a grid anyway.
     OpenLargeGrid(String),
     /// Save this buffer although its file changed on disk since it was read.
