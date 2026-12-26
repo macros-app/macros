@@ -72,7 +72,7 @@ impl Workspace {
     }
 
     /// The main title-bar workspace/host switcher pill: laptop or globe icon,
-    /// active host name ("This Mac" / remote host alias + optional host
+    /// active tab group / host name ("Default" / remote host alias + optional host
     /// subtitle), and a chevron. Clicking unfolds
     /// [`Self::render_buffer_switcher_menu`].
     pub(super) fn render_buffer_switcher_trigger(
@@ -92,7 +92,7 @@ impl Workspace {
         let icon_path = if view.trigger_remote {
             "icons/globe.svg"
         } else {
-            "icons/laptop.svg"
+            "icons/layers.svg"
         };
         let has_subtitle = view.trigger_subtitle.is_some();
         let label_block = if let Some(subtitle) = &view.trigger_subtitle {
@@ -736,8 +736,8 @@ impl Workspace {
     }
 
     /// The unfolded workspace/buffer switcher popover: filter input at top,
-    /// scrollable host groups ("This Mac" / "This Computer" + remote
-    /// multiplexer servers and their buffers), and a pinned "Add Remote Host…"
+    /// scrollable host groups ("Default" + remote
+    /// multiplexer servers and their buffers), and a pinned footer toggle.
     /// footer button at the bottom.
     pub(super) fn render_buffer_switcher_menu(
         &self,
@@ -901,7 +901,7 @@ impl Workspace {
             }
             for (group_index, group) in view.groups.iter().enumerate() {
                 let header_icon = match group.status {
-                    BufferSwitcherHostStatus::Local => "icons/laptop.svg",
+                    BufferSwitcherHostStatus::Local => "icons/layers.svg",
                     _ => "icons/globe.svg",
                 };
                 let host_alias = group.host_alias.clone();
@@ -1146,7 +1146,7 @@ impl Workspace {
             }
         }
 
-        // Pinned footer: Show Special Buffers toggle + Add Remote Host…
+        // Pinned footer: Show Special Buffers toggle.
         let show_special = view.show_special_buffers;
         let toggle_track_bg = if show_special {
             colors.prompt_color
@@ -1214,41 +1214,6 @@ impl Workspace {
                             .when(show_special, |d| d.justify_end())
                             .when(!show_special, |d| d.justify_start())
                             .child(div().size(px(10.)).rounded_full().bg(toggle_knob_bg)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("buffer-switcher-add-remote-host")
-                    .h(px(BUFFER_SWITCHER_FOOTER_ROW_HEIGHT))
-                    .mx_1p5()
-                    .px_2()
-                    .rounded(px(6.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            this.editor.update(cx, |editor, cx| {
-                                editor.buffer_switcher_add_remote_host(cx)
-                            });
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        gpui::svg()
-                            .path("icons/globe.svg")
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(colors.dim),
-                    )
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(SharedString::from("Add Remote Host…")),
                     ),
             );
         panel = panel.child(footer);

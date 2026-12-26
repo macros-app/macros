@@ -16,34 +16,22 @@ use super::*;
 pub(crate) const BUFFER_SWITCHER_MAX_HEIGHT: f32 = 312.0;
 /// Fixed height (px) of the search bar at the top of the buffer switcher.
 pub(crate) const BUFFER_SWITCHER_SEARCH_HEIGHT: f32 = 38.0;
-/// Fixed height (px) of each host section header ("This Mac", remote hosts).
+/// Fixed height (px) of each host section header ("Default", remote hosts).
 pub(crate) const BUFFER_SWITCHER_HEADER_HEIGHT: f32 = 28.0;
 /// Fixed height (px) of each buffer / status row in the buffer switcher.
 pub(crate) const BUFFER_SWITCHER_ROW_HEIGHT: f32 = 26.0;
 /// Trailing spacing (px) after each host section in the buffer switcher.
 pub(crate) const BUFFER_SWITCHER_GROUP_GAP: f32 = 4.0;
-/// Fixed height (px) of each pinned footer row ("Show Special Buffers",
-/// "Add Remote Host…").
+/// Fixed height (px) of the pinned footer row ("Show Special Buffers").
 pub(crate) const BUFFER_SWITCHER_FOOTER_ROW_HEIGHT: f32 = 28.0;
-/// Total pinned footer chrome (1px hairline + 8px vertical padding + 2 rows).
-const BUFFER_SWITCHER_FOOTER_HEIGHT: f32 = 9.0 + 2.0 * BUFFER_SWITCHER_FOOTER_ROW_HEIGHT;
+/// Total pinned footer chrome (1px hairline + 8px vertical padding + 1 row).
+const BUFFER_SWITCHER_FOOTER_HEIGHT: f32 = 9.0 + BUFFER_SWITCHER_FOOTER_ROW_HEIGHT;
 /// Vertical chrome overhead (px) for the buffer switcher panel (borders + bottom margin).
 const BUFFER_SWITCHER_CHROME_PADDING: f32 = 20.0;
 
-/// Platform-appropriate label for the local computer section in the switcher.
+/// Label for the default (local) tab group in the title-bar switcher.
 pub(crate) fn local_computer_label() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "This Mac"
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "This PC"
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        "This Computer"
-    }
+    "Default"
 }
 
 /// Extract a concise host authority from a multiplexer URL for pill subtitles
@@ -153,7 +141,7 @@ pub struct BufferSwitcherRow {
     pub action: Option<BufferSwitcherRowAction>,
 }
 
-/// One host section ("This Mac" or a remote multiplexer host) in the buffer switcher.
+/// One host section ("Default" or a remote multiplexer host) in the buffer switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferSwitcherGroup {
     /// `None` for the local computer, `Some(alias)` for a remote multiplexer host.
@@ -404,7 +392,7 @@ impl Editor {
                 || host_sub.is_some_and(|s| s.to_lowercase().contains(&needle))
         };
 
-        // 1. Local computer ("This Mac" / "This PC" / "This Computer").
+        // 1. Default (local) tab group.
         let local_label = local_computer_label();
         let mut local_docs: Vec<&Document> = self
             .docs()
@@ -660,8 +648,8 @@ impl Editor {
 
     /// Render snapshot of the title-bar workspace/buffer switcher pill + popover.
     ///
-    /// The trigger pill displays the active host/workspace ("This Mac" / "This PC"
-    /// / "This Computer" when a local buffer is active, or the remote host alias
+    /// The trigger pill displays the active tab group/host ("Default" when a
+    /// local buffer is active, or the remote host alias
     /// plus optional host subtitle when a remote host buffer is active). Individual
     /// buffers for that host appear as pill tabs to the right (see [`Self::titlebar_tabs`]).
     pub fn buffer_switcher_view(&self, max_viewport_height: f32) -> BufferSwitcherView {
@@ -1429,15 +1417,6 @@ impl Editor {
         cx.notify();
     }
 
-    /// Trigger the "Add Remote Host…" flow from the buffer switcher footer to
-    /// add or pair a new remote multiplexer server.
-    pub fn buffer_switcher_add_remote_host(&mut self, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        self.buffer_switcher_fold();
-        cx.notify();
-        self.script.dispatch_action("multiplexer-attach", None);
-    }
-
     /// Byte offset of char index `cursor` in `filter` (caret ops are
     /// char-indexed; `String` mutation wants bytes).
     fn filter_byte_at(filter: &str, cursor: usize) -> usize {
@@ -1707,6 +1686,7 @@ mod tests {
             // Closed view carries the active local host label on the workspace trigger.
             let closed = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
             assert!(!closed.open);
+            assert_eq!(closed.trigger_label.as_ref(), "Default");
             assert_eq!(closed.trigger_label.as_ref(), local_computer_label());
             assert!(!closed.trigger_remote);
             assert!(closed.trigger_subtitle.is_none());
@@ -1850,10 +1830,6 @@ mod tests {
             let top = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
             assert_eq!(top.selected, Some(0));
             assert_eq!(top.scroll_offset, 0.0);
-
-            // Add Remote Host folds the switcher cleanly.
-            e.buffer_switcher_add_remote_host(cx);
-            assert!(!e.titlebar_dropdown_open());
         });
     }
 
