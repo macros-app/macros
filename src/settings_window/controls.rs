@@ -369,10 +369,67 @@ pub(super) fn number_stepper(
         .into_any_element()
 }
 
-/// Option for [`dropdown`].
+/// Option for [`dropdown`] and [`segmented_control`].
 pub(super) struct DropdownItem {
     pub value: String,
     pub label: String,
+}
+
+/// Horizontal multi-option segmented control (e.g. `System | Light | Dark`).
+pub(super) fn segmented_control(
+    p: &Palette,
+    id_prefix: &str,
+    selected_value: &str,
+    items: Vec<DropdownItem>,
+    on_select: impl Fn(&mut SettingsWindow, String, &mut Context<SettingsWindow>) + Clone + 'static,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let mut row = div()
+        .h(px(24.))
+        .rounded(px(5.))
+        .bg(p.control_bg)
+        .border_1()
+        .border_color(p.border)
+        .p(px(2.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.));
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let selected = item.value == selected_value;
+        let val = item.value;
+        let cb = on_select.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-seg-{idx}")))
+                .h_full()
+                .px(px(9.))
+                .rounded(px(3.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .cursor(gpui::CursorStyle::PointingHand)
+                .when(selected, |d| {
+                    d.bg(p.accent)
+                        .text_color(p.accent_fg)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                })
+                .when(!selected, |d| {
+                    d.text_color(p.fg_muted)
+                        .hover(|s| s.bg(p.hover_bg).text_color(p.fg))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.blur_active_field(cx);
+                    this.close_dropdown(cx);
+                    cb(this, val.clone(), cx);
+                }))
+                .child(item.label),
+        );
+    }
+
+    row.into_any_element()
 }
 
 /// Dropdown trigger + deferred floating menu (with optional live search filter

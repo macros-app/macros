@@ -2,17 +2,18 @@
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div};
 
-use crate::gui_settings::{EditingMode, GuiSettingsState};
+use crate::gui_settings::{EditingMode, GuiSettingsState, ThemeMode};
 use crate::settings::{CompletionStyle, CursorStyle, OptionValue, Settings};
 
 use super::controls::{
-    DropdownItem, Palette, dropdown, number_stepper, reset_button, section_card, setting_row,
-    toggle_switch,
+    DropdownItem, Palette, dropdown, number_stepper, reset_button, section_card, segmented_control,
+    setting_row, toggle_switch,
 };
 use super::{
-    DropdownId, SettingsWindow, apply_editing_mode_all_windows, apply_option_all_windows,
-    apply_theme_all_windows, reset_editing_mode_all_windows, reset_option_all_windows,
-    reset_theme_all_windows,
+    DropdownId, SettingsWindow, apply_dark_theme_all_windows, apply_editing_mode_all_windows,
+    apply_light_theme_all_windows, apply_option_all_windows, apply_theme_mode_all_windows,
+    reset_dark_theme_all_windows, reset_editing_mode_all_windows, reset_light_theme_all_windows,
+    reset_option_all_windows, reset_theme_mode_all_windows,
 };
 
 impl SettingsWindow {
@@ -301,40 +302,197 @@ impl SettingsWindow {
         let magit_gutter = settings.magit_gutter();
         let diagnostics_gutter = settings.diagnostics_gutter();
 
-        let theme_name = self.current_theme_name(cx);
+        let theme_mode = self.current_theme_mode(cx);
+        let dark_theme_name = self.current_dark_theme_name(cx);
+        let light_theme_name = self.current_light_theme_name(cx);
         let theme_overridden = cx
             .try_global::<GuiSettingsState>()
             .is_some_and(|s| s.is_theme_overridden());
-        let theme_modified = cx
+        let theme_mode_modified = cx
             .try_global::<GuiSettingsState>()
-            .is_some_and(|s| s.saved.theme.is_some());
-        let theme_reset = theme_modified
-            .then(|| reset_button(p, "reset-theme", |_, cx| reset_theme_all_windows(cx), cx));
+            .is_some_and(|s| s.saved.theme_mode.is_some());
+        let dark_theme_modified = cx.try_global::<GuiSettingsState>().is_some_and(|s| {
+            s.saved.dark_theme.is_some()
+                || s.saved
+                    .theme
+                    .as_deref()
+                    .is_some_and(|t| !crate::runtime::theme_is_light(t))
+        });
+        let light_theme_modified = cx.try_global::<GuiSettingsState>().is_some_and(|s| {
+            s.saved.light_theme.is_some()
+                || s.saved
+                    .theme
+                    .as_deref()
+                    .is_some_and(crate::runtime::theme_is_light)
+        });
 
-        let theme_row = setting_row(
-            p,
-            "Color Theme",
-            "Bundled color palette applied across all windows",
-            theme_overridden,
-            theme_reset,
-            dropdown(
-                self,
+        let theme_mode_reset = theme_mode_modified.then(|| {
+            reset_button(
                 p,
-                DropdownId::Theme,
-                theme_name,
-                crate::runtime::theme_names()
-                    .into_iter()
-                    .map(|n| DropdownItem {
-                        value: n.clone(),
-                        label: n,
+                "reset-theme-mode",
+                |this, cx| reset_theme_mode_all_windows(this.window_appearance, cx),
+                cx,
+            )
+        });
+
+        let appearance_mode_row = setting_row(
+            p,
+            "Appearance Mode",
+            "Follow your OS light/dark setting or lock to Light or Dark mode",
+            theme_overridden,
+            theme_mode_reset,
+            segmented_control(
+                p,
+                "appearance-mode",
+                theme_mode.as_str(),
+                ThemeMode::ALL
+                    .iter()
+                    .map(|m| DropdownItem {
+                        value: m.as_str().to_string(),
+                        label: m.label().to_string(),
                     })
                     .collect(),
-                false,
-                180.,
-                |_, val, cx| apply_theme_all_windows(val, cx),
+                |this, val, cx| {
+                    if let Some(mode) = ThemeMode::parse(&val) {
+                        apply_theme_mode_all_windows(mode, this.window_appearance, cx);
+                    }
+                },
                 cx,
             ),
         );
+
+        let all_theme_items = || -> Vec<DropdownItem> {
+            crate::runtime::theme_names()
+                .into_iter()
+                .map(|n| DropdownItem {
+                    value: n.clone(),
+                    label: n,
+                })
+                .collect()
+        };
+
+        let mut theme_and_font_rows = vec![appearance_mode_row];
+
+        match theme_mode {
+            ThemeMode::System => {
+                let dark_reset = dark_theme_modified.then(|| {
+                    reset_button(
+                        p,
+                        "reset-dark-theme",
+                        |this, cx| reset_dark_theme_all_windows(this.window_appearance, cx),
+                        cx,
+                    )
+                });
+                let light_reset = light_theme_modified.then(|| {
+                    reset_button(
+                        p,
+                        "reset-light-theme",
+                        |this, cx| reset_light_theme_all_windows(this.window_appearance, cx),
+                        cx,
+                    )
+                });
+                theme_and_font_rows.push(setting_row(
+                    p,
+                    "Dark Theme",
+                    "Color theme used when your OS is in Dark mode",
+                    theme_overridden,
+                    dark_reset,
+                    dropdown(
+                        self,
+                        p,
+                        DropdownId::DarkTheme,
+                        dark_theme_name,
+                        all_theme_items(),
+                        false,
+                        180.,
+                        |this, val, cx| {
+                            apply_dark_theme_all_windows(val, this.window_appearance, cx)
+                        },
+                        cx,
+                    ),
+                ));
+                theme_and_font_rows.push(setting_row(
+                    p,
+                    "Light Theme",
+                    "Color theme used when your OS is in Light mode",
+                    theme_overridden,
+                    light_reset,
+                    dropdown(
+                        self,
+                        p,
+                        DropdownId::LightTheme,
+                        light_theme_name,
+                        all_theme_items(),
+                        false,
+                        180.,
+                        |this, val, cx| {
+                            apply_light_theme_all_windows(val, this.window_appearance, cx)
+                        },
+                        cx,
+                    ),
+                ));
+            }
+            ThemeMode::Dark => {
+                let dark_reset = dark_theme_modified.then(|| {
+                    reset_button(
+                        p,
+                        "reset-dark-theme",
+                        |this, cx| reset_dark_theme_all_windows(this.window_appearance, cx),
+                        cx,
+                    )
+                });
+                theme_and_font_rows.push(setting_row(
+                    p,
+                    "Color Theme",
+                    "Bundled color palette used in Dark mode",
+                    theme_overridden,
+                    dark_reset,
+                    dropdown(
+                        self,
+                        p,
+                        DropdownId::DarkTheme,
+                        dark_theme_name,
+                        all_theme_items(),
+                        false,
+                        180.,
+                        |this, val, cx| {
+                            apply_dark_theme_all_windows(val, this.window_appearance, cx)
+                        },
+                        cx,
+                    ),
+                ));
+            }
+            ThemeMode::Light => {
+                let light_reset = light_theme_modified.then(|| {
+                    reset_button(
+                        p,
+                        "reset-light-theme",
+                        |this, cx| reset_light_theme_all_windows(this.window_appearance, cx),
+                        cx,
+                    )
+                });
+                theme_and_font_rows.push(setting_row(
+                    p,
+                    "Color Theme",
+                    "Bundled color palette used in Light mode",
+                    theme_overridden,
+                    light_reset,
+                    dropdown(
+                        self,
+                        p,
+                        DropdownId::LightTheme,
+                        light_theme_name,
+                        all_theme_items(),
+                        false,
+                        180.,
+                        |this, val, cx| {
+                            apply_light_theme_all_windows(val, this.window_appearance, cx)
+                        },
+                        cx,
+                    ),
+                ));
+            }
+        }
 
         let font_family_row = setting_row(
             p,
@@ -573,20 +731,17 @@ impl SettingsWindow {
             cx,
         );
 
+        theme_and_font_rows.extend([
+            liquid_glass_row,
+            font_family_row,
+            font_size_row,
+            line_height_row,
+        ]);
+
         div()
             .flex()
             .flex_col()
-            .child(section_card(
-                p,
-                "THEME & FONT",
-                vec![
-                    theme_row,
-                    liquid_glass_row,
-                    font_family_row,
-                    font_size_row,
-                    line_height_row,
-                ],
-            ))
+            .child(section_card(p, "THEME & FONT", theme_and_font_rows))
             .child(section_card(p, "CURSOR", cursor_rows))
             .child(section_card(p, "WINDOW CHROME & GUTTERS", chrome_rows))
             .into_any_element()

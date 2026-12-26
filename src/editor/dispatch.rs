@@ -364,9 +364,14 @@ impl Editor {
     pub(crate) fn apply_gui_settings(
         &mut self,
         gui: &crate::gui_settings::GuiSettings,
+        system_is_dark: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(theme) = &gui.theme {
+        let builtin_theme = cx
+            .try_global::<crate::gui_settings::GuiSettingsState>()
+            .map(|s| s.builtin_theme_name().to_string())
+            .unwrap_or_else(|| crate::gui_settings::DEFAULT_DARK_THEME.to_string());
+        if let Some(theme) = gui.resolve_startup_theme(system_is_dark, &builtin_theme) {
             self.load_theme_blocking(theme, cx);
         }
         for (key, value) in gui.option_entries() {

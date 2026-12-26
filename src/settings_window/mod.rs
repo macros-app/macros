@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ColorExt, Context, Entity, FocusHandle, Global, KeyDownEvent, Pixels,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowOptions, div, prelude::*, px, size,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window, WindowAppearance, WindowBounds,
+    WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::editor::Editor;
-use crate::gui_settings::{EditingMode, GuiSettings, GuiSettingsState, SavedLspConfig};
+use crate::gui_settings::{
+    EditingMode, GuiSettings, GuiSettingsState, SavedLspConfig, ThemeMode, is_dark_appearance,
+};
 use crate::multiplexer::config::{
     AuthPolicyKind, SavedMultiplexerConfig, TransportMode, load_config as load_multiplexer_config,
     save_config as save_multiplexer_config,
@@ -252,15 +254,34 @@ pub(crate) fn reset_option_all_windows(key: &str, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Switch the color theme across all open windows and persist it to
-/// `settings.json`.
-pub(crate) fn apply_theme_all_windows(name: String, cx: &mut App) {
+fn load_theme_across_editors(name: &str, cx: &mut App) {
     let editors = live_editors(cx);
     if let Some(first) = editors.first() {
         first.update(cx, |ed, cx| {
-            ed.load_theme_blocking(&name, cx);
+            ed.load_theme_blocking(name, cx);
         });
     }
+    for ed in &editors {
+        ed.update(cx, |_, cx| cx.notify());
+    }
+    cx.refresh_windows();
+}
+
+fn migrate_legacy_theme(saved: &mut GuiSettings) {
+    if let Some(legacy) = saved.theme.take() {
+        if crate::runtime::theme_is_light(&legacy) {
+            saved.light_theme.get_or_insert(legacy);
+        } else {
+            saved.dark_theme.get_or_insert(legacy);
+        }
+    }
+}
+
+/// Switch the color theme across all open windows and persist it to
+/// `settings.json`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_theme_all_windows(name: String, cx: &mut App) {
+    load_theme_across_editors(&name, cx);
     if cx.has_global::<GuiSettingsState>() {
         let mut to_save = None;
         cx.update_global::<GuiSettingsState, _>(|state, _| {
@@ -271,38 +292,245 @@ pub(crate) fn apply_theme_all_windows(name: String, cx: &mut App) {
             let _ = crate::gui_settings::save(&saved);
         }
     }
-    for ed in &editors {
-        ed.update(cx, |_, cx| cx.notify());
-    }
-    cx.refresh_windows();
 }
 
-/// Reset theme back to the built-in default and clear it from `settings.json`.
-pub(crate) fn reset_theme_all_windows(cx: &mut App) {
-    let builtin = cx
-        .try_global::<GuiSettingsState>()
-        .map(|s| s.builtin_theme_name().to_string())
-        .unwrap_or_else(|| "macros-dark".to_string());
-    let editors = live_editors(cx);
-    if let Some(first) = editors.first() {
-        first.update(cx, |ed, cx| {
-            ed.load_theme_blocking(&builtin, cx);
-        });
-    }
+/// Switch the appearance mode (`System` / `Light` / `Dark`), persist it to
+/// `settings.json`, and apply the resolved theme across all open windows.
+pub(crate) fn apply_theme_mode_all_windows(
+    mode: ThemeMode,
+    appearance: WindowAppearance,
+    cx: &mut App,
+) {
+    let system_is_dark = is_dark_appearance(appearance);
+    let mut target_theme = if system_is_dark {
+        crate::gui_settings::DEFAULT_DARK_THEME.to_string()
+    } else {
+        crate::gui_settings::DEFAULT_LIGHT_THEME.to_string()
+    };
     if cx.has_global::<GuiSettingsState>() {
         let mut to_save = None;
         cx.update_global::<GuiSettingsState, _>(|state, _| {
-            state.saved.theme = None;
+            migrate_legacy_theme(&mut state.saved);
+            state.saved.theme_mode = Some(mode);
+            target_theme = state.resolve_theme(system_is_dark).to_string();
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    } else {
+        target_theme = match mode {
+            ThemeMode::Light => crate::gui_settings::DEFAULT_LIGHT_THEME.to_string(),
+            ThemeMode::Dark => crate::gui_settings::DEFAULT_DARK_THEME.to_string(),
+            ThemeMode::System => target_theme,
+        };
+    }
+    load_theme_across_editors(&target_theme, cx);
+}
+
+/// Reset appearance mode back to the built-in default and apply the resolved theme.
+pub(crate) fn reset_theme_mode_all_windows(appearance: WindowAppearance, cx: &mut App) {
+    let system_is_dark = is_dark_appearance(appearance);
+    let mut target_theme = crate::gui_settings::DEFAULT_DARK_THEME.to_string();
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            state.saved.theme_mode = None;
+            target_theme = state.resolve_theme(system_is_dark).to_string();
             to_save = Some(state.saved.clone());
         });
         if let Some(saved) = to_save {
             let _ = crate::gui_settings::save(&saved);
         }
     }
-    for ed in &editors {
-        ed.update(cx, |_, cx| cx.notify());
+    load_theme_across_editors(&target_theme, cx);
+}
+
+/// Set the Dark-mode theme in `settings.json` and load it live if Dark mode is
+/// currently active (locked to Dark or System mode while OS is Dark).
+pub(crate) fn apply_dark_theme_all_windows(
+    name: String,
+    appearance: WindowAppearance,
+    cx: &mut App,
+) {
+    let system_is_dark = is_dark_appearance(appearance);
+    let mut should_load = true;
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            if state
+                .saved
+                .theme
+                .as_deref()
+                .is_some_and(|t| !crate::runtime::theme_is_light(t))
+            {
+                state.saved.theme = None;
+            }
+            state.saved.dark_theme = Some(name.clone());
+            should_load = match state.saved.theme_mode {
+                Some(ThemeMode::System) => system_is_dark,
+                Some(ThemeMode::Light) => false,
+                Some(ThemeMode::Dark) => true,
+                None => {
+                    if state.effective_theme_mode() != ThemeMode::Dark {
+                        state.saved.theme_mode = Some(ThemeMode::Dark);
+                    }
+                    true
+                }
+            };
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
     }
-    cx.refresh_windows();
+    if should_load {
+        load_theme_across_editors(&name, cx);
+    } else {
+        cx.refresh_windows();
+    }
+}
+
+/// Reset the Dark-mode theme to its built-in default.
+pub(crate) fn reset_dark_theme_all_windows(appearance: WindowAppearance, cx: &mut App) {
+    let system_is_dark = is_dark_appearance(appearance);
+    let mut target_theme: Option<String> = None;
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            let had_legacy_dark = state
+                .saved
+                .theme
+                .as_deref()
+                .is_some_and(|t| !crate::runtime::theme_is_light(t));
+            state.saved.dark_theme = None;
+            if had_legacy_dark {
+                state.saved.theme = None;
+            }
+            let active_uses_dark = match state.effective_theme_mode() {
+                ThemeMode::Dark => true,
+                ThemeMode::System => system_is_dark,
+                ThemeMode::Light => false,
+            };
+            if had_legacy_dark || active_uses_dark {
+                target_theme = Some(state.resolve_theme(system_is_dark).to_string());
+            }
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    if let Some(name) = target_theme {
+        load_theme_across_editors(&name, cx);
+    } else {
+        cx.refresh_windows();
+    }
+}
+
+/// Set the Light-mode theme in `settings.json` and load it live if Light mode is
+/// currently active (locked to Light or System mode while OS is Light).
+pub(crate) fn apply_light_theme_all_windows(
+    name: String,
+    appearance: WindowAppearance,
+    cx: &mut App,
+) {
+    let system_is_dark = is_dark_appearance(appearance);
+    let mut should_load = true;
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            if state
+                .saved
+                .theme
+                .as_deref()
+                .is_some_and(crate::runtime::theme_is_light)
+            {
+                state.saved.theme = None;
+            }
+            state.saved.light_theme = Some(name.clone());
+            should_load = match state.saved.theme_mode {
+                Some(ThemeMode::System) => !system_is_dark,
+                Some(ThemeMode::Dark) => false,
+                Some(ThemeMode::Light) => true,
+                None => {
+                    if state.effective_theme_mode() != ThemeMode::Light {
+                        state.saved.theme_mode = Some(ThemeMode::Light);
+                    }
+                    true
+                }
+            };
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    if should_load {
+        load_theme_across_editors(&name, cx);
+    } else {
+        cx.refresh_windows();
+    }
+}
+
+/// Reset the Light-mode theme to its built-in default.
+pub(crate) fn reset_light_theme_all_windows(appearance: WindowAppearance, cx: &mut App) {
+    let system_is_dark = is_dark_appearance(appearance);
+    let mut target_theme: Option<String> = None;
+    if cx.has_global::<GuiSettingsState>() {
+        let mut to_save = None;
+        cx.update_global::<GuiSettingsState, _>(|state, _| {
+            let had_legacy_light = state
+                .saved
+                .theme
+                .as_deref()
+                .is_some_and(crate::runtime::theme_is_light);
+            state.saved.light_theme = None;
+            if had_legacy_light {
+                state.saved.theme = None;
+            }
+            let active_uses_light = match state.effective_theme_mode() {
+                ThemeMode::Light => true,
+                ThemeMode::System => !system_is_dark,
+                ThemeMode::Dark => false,
+            };
+            if had_legacy_light || active_uses_light {
+                target_theme = Some(state.resolve_theme(system_is_dark).to_string());
+            }
+            to_save = Some(state.saved.clone());
+        });
+        if let Some(saved) = to_save {
+            let _ = crate::gui_settings::save(&saved);
+        }
+    }
+    if let Some(name) = target_theme {
+        load_theme_across_editors(&name, cx);
+    } else {
+        cx.refresh_windows();
+    }
+}
+
+/// Respond to an OS light/dark appearance change: when `Appearance Mode` is
+/// [`ThemeMode::System`] (and `init.scm` hasn't overridden the theme), switch
+/// all open windows to the configured dark or light theme.
+pub(crate) fn sync_system_theme_all_windows(appearance: WindowAppearance, cx: &mut App) {
+    let Some(state) = cx.try_global::<GuiSettingsState>() else {
+        return;
+    };
+    if state.is_theme_overridden() || state.effective_theme_mode() != ThemeMode::System {
+        return;
+    }
+    let target = state
+        .resolve_theme(is_dark_appearance(appearance))
+        .to_string();
+    if cx
+        .try_global::<Theme>()
+        .and_then(|t| t.active_name())
+        .is_some_and(|active| active == target)
+    {
+        return;
+    }
+    load_theme_across_editors(&target, cx);
 }
 
 /// Switch editing mode (Emacs / Evil / Helix) across every open [`Workspace`]
@@ -757,7 +985,8 @@ pub(super) enum DropdownId {
     EditingMode,
     StartupBuffer,
     SplitAction,
-    Theme,
+    DarkTheme,
+    LightTheme,
     FontFamily,
     CursorStyle,
     CompletionStyle,
@@ -778,7 +1007,8 @@ impl DropdownId {
             Self::EditingMode => "editing-mode".into(),
             Self::StartupBuffer => "startup-buffer".into(),
             Self::SplitAction => "split-action".into(),
-            Self::Theme => "theme".into(),
+            Self::DarkTheme => "dark-theme".into(),
+            Self::LightTheme => "light-theme".into(),
             Self::FontFamily => "font-family".into(),
             Self::CursorStyle => "cursor-style".into(),
             Self::CompletionStyle => "completion-style".into(),
@@ -1139,14 +1369,21 @@ pub struct SettingsWindow {
     pub(super) revealed_secret: Option<(String, String, String)>,
     pub(super) scroll_handle: ScrollHandle,
     pub(super) status_note: Option<StatusNote>,
+    pub(super) window_appearance: WindowAppearance,
     last_glass: Option<bool>,
     _window_activation_sub: Subscription,
+    _window_appearance_sub: Subscription,
     _editor_subs: Vec<Subscription>,
 }
 
 impl SettingsWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let window_activation_sub = cx.observe_window_activation(window, |_, _, cx| cx.notify());
+        let window_appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            this.window_appearance = window.appearance();
+            sync_system_theme_all_windows(this.window_appearance, cx);
+            cx.notify();
+        });
         // Collect installed system fonts once, pinning the bundled Lilex font
         // at the top so first-time users can always find the default easily.
         let mut fonts = window.text_system().all_font_names();
@@ -1181,8 +1418,10 @@ impl SettingsWindow {
             revealed_secret: None,
             scroll_handle: ScrollHandle::new(),
             status_note: None,
+            window_appearance: window.appearance(),
             last_glass: None,
             _window_activation_sub: window_activation_sub,
+            _window_appearance_sub: window_appearance_sub,
             _editor_subs: Vec::new(),
         };
         this.sync_from_disk_and_editors(cx);
@@ -1263,13 +1502,64 @@ impl SettingsWindow {
             .unwrap_or(EditingMode::Emacs)
     }
 
-    pub(super) fn current_theme_name(&self, cx: &Context<Self>) -> String {
-        if let Some(name) = cx.global::<Theme>().active_name() {
-            return name.to_string();
+    pub(super) fn current_theme_mode(&self, cx: &Context<Self>) -> ThemeMode {
+        if let Some(state) = cx.try_global::<GuiSettingsState>()
+            && state.saved.has_theme_settings()
+        {
+            return state.effective_theme_mode();
+        }
+        if let Some(active) = cx.global::<Theme>().active_name() {
+            return if crate::runtime::theme_is_light(active) {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
         }
         cx.try_global::<GuiSettingsState>()
-            .and_then(|s| s.saved.theme.clone())
-            .unwrap_or_else(|| "macros-dark".to_string())
+            .map(GuiSettingsState::effective_theme_mode)
+            .unwrap_or(ThemeMode::Dark)
+    }
+
+    pub(super) fn current_dark_theme_name(&self, cx: &Context<Self>) -> String {
+        if let Some(state) = cx.try_global::<GuiSettingsState>()
+            && (state.saved.dark_theme.is_some()
+                || state
+                    .saved
+                    .theme
+                    .as_deref()
+                    .is_some_and(|t| !crate::runtime::theme_is_light(t)))
+        {
+            return state.effective_dark_theme().to_string();
+        }
+        if let Some(active) = cx.global::<Theme>().active_name()
+            && !crate::runtime::theme_is_light(active)
+        {
+            return active.to_string();
+        }
+        cx.try_global::<GuiSettingsState>()
+            .map(|s| s.effective_dark_theme().to_string())
+            .unwrap_or_else(|| crate::gui_settings::DEFAULT_DARK_THEME.to_string())
+    }
+
+    pub(super) fn current_light_theme_name(&self, cx: &Context<Self>) -> String {
+        if let Some(state) = cx.try_global::<GuiSettingsState>()
+            && (state.saved.light_theme.is_some()
+                || state
+                    .saved
+                    .theme
+                    .as_deref()
+                    .is_some_and(crate::runtime::theme_is_light))
+        {
+            return state.effective_light_theme().to_string();
+        }
+        if let Some(active) = cx.global::<Theme>().active_name()
+            && crate::runtime::theme_is_light(active)
+        {
+            return active.to_string();
+        }
+        cx.try_global::<GuiSettingsState>()
+            .map(|s| s.effective_light_theme().to_string())
+            .unwrap_or_else(|| crate::gui_settings::DEFAULT_LIGHT_THEME.to_string())
     }
 
     pub(super) fn current_multiplexer_config(&self, cx: &Context<Self>) -> SavedMultiplexerConfig {
@@ -1955,6 +2245,7 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_appearance = window.appearance();
         let settings = cx.global::<Settings>();
         let ui_font = settings.font();
         let glass = settings.liquid_glass();
@@ -2589,7 +2880,7 @@ mod tests {
         };
         gui.set_option("font-size", &OptionValue::Float(17.0));
         gui.set_option("tab-width", &OptionValue::Int(2));
-        ws.update(cx, |w, _, cx| w.apply_gui_settings(&gui, cx))
+        ws.update(cx, |w, _, cx| w.apply_gui_settings(&gui, true, cx))
             .unwrap();
 
         // Verify GUI settings took effect before init.scm.
@@ -2772,5 +3063,121 @@ mod tests {
 
         // Calling it a second time should focus the existing singleton window.
         cx.update(open_settings_window);
+    }
+
+    #[gpui::test]
+    fn appearance_mode_and_system_theme_switching(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let _ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        // Switch to Light mode -> loads macros-light immediately.
+        cx.update(|cx| {
+            apply_theme_mode_all_windows(ThemeMode::Light, WindowAppearance::Dark, cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-light"));
+            assert_eq!(
+                cx.global::<GuiSettingsState>().saved.theme_mode,
+                Some(ThemeMode::Light)
+            );
+        });
+
+        // While locked to Light mode, OS appearance flips do NOT override the theme.
+        cx.update(|cx| sync_system_theme_all_windows(WindowAppearance::Dark, cx));
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-light"));
+        });
+
+        // Switch to System mode while OS is Dark -> loads dark_theme (macros-dark).
+        cx.update(|cx| {
+            apply_theme_mode_all_windows(ThemeMode::System, WindowAppearance::Dark, cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-dark"));
+        });
+
+        // Changing light_theme while OS is Dark persists it without clobbering active dark theme.
+        cx.update(|cx| {
+            apply_light_theme_all_windows("macros-light".into(), WindowAppearance::Dark, cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-dark"));
+            assert_eq!(
+                cx.global::<GuiSettingsState>().saved.light_theme.as_deref(),
+                Some("macros-light")
+            );
+        });
+
+        // OS switches to Light -> System mode automatically activates light_theme.
+        cx.update(|cx| sync_system_theme_all_windows(WindowAppearance::Light, cx));
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-light"));
+        });
+
+        // OS switches back to Dark -> System mode activates dark_theme again.
+        cx.update(|cx| sync_system_theme_all_windows(WindowAppearance::VibrantDark, cx));
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-dark"));
+        });
+
+        // If init.scm overrode the theme, OS appearance changes do not clobber it.
+        cx.update(|cx| {
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.user_overrides.theme = true;
+            });
+            sync_system_theme_all_windows(WindowAppearance::Light, cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-dark"));
+        });
+
+        // Resetting appearance mode clears theme_mode and restores builtin default.
+        cx.update(|cx| {
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.user_overrides.theme = false;
+            });
+            reset_theme_mode_all_windows(WindowAppearance::Light, cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(cx.global::<GuiSettingsState>().saved.theme_mode, None);
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-dark"));
+        });
+
+        // Resetting a legacy light `theme` clears it and falls back to builtin dark.
+        cx.update(|cx| {
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.saved = GuiSettings {
+                    theme: Some("macros-light".into()),
+                    ..Default::default()
+                };
+            });
+            load_theme_across_editors("macros-light", cx);
+            reset_light_theme_all_windows(WindowAppearance::Dark, cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(cx.global::<GuiSettingsState>().saved.theme, None);
+            assert_eq!(cx.global::<Theme>().active_name(), Some("macros-dark"));
+        });
+
+        // Opening the Settings window on the Appearance tab in System mode does not panic.
+        cx.update(|cx| {
+            apply_theme_mode_all_windows(ThemeMode::System, WindowAppearance::Light, cx);
+            open_settings_window_tab(SettingsTab::Appearance, cx);
+        });
+        cx.run_until_parked();
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
     }
 }

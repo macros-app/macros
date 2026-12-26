@@ -211,12 +211,19 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
                 // GUI settings (`settings.json`): runs after built-in defaults
                 // and before the user's `init.scm`, so `init.scm` can override
                 // anything set in the Settings window.
-                let gui_saved = cx
-                    .update(|_, cx| cx.global::<gui_settings::GuiSettingsState>().saved.clone())
-                    .unwrap_or_default();
+                let (gui_saved, system_is_dark) = cx
+                    .update(|window, cx| {
+                        (
+                            cx.global::<gui_settings::GuiSettingsState>().saved.clone(),
+                            gui_settings::is_dark_appearance(window.appearance()),
+                        )
+                    })
+                    .unwrap_or((gui_settings::GuiSettings::default(), true));
                 if !gui_saved.is_empty() {
                     workspace
-                        .update(cx, |w, cx| w.apply_gui_settings(&gui_saved, cx))
+                        .update(cx, |w, cx| {
+                            w.apply_gui_settings(&gui_saved, system_is_dark, cx)
+                        })
                         .ok();
                     cx.background_executor()
                         .timer(Duration::from_millis(1))

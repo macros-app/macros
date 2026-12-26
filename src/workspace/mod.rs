@@ -92,6 +92,9 @@ pub struct Workspace {
     /// Window focus observer installed on first render so the title bar and
     /// outer border around the buffers repaint immediately on focus changes.
     window_activation_observer: Option<gpui::Subscription>,
+    /// OS light/dark appearance observer installed on first render so System
+    /// appearance mode switches themes live across all windows.
+    window_appearance_observer: Option<gpui::Subscription>,
 }
 
 impl Workspace {
@@ -107,6 +110,7 @@ impl Workspace {
             title_drag_pending: Default::default(),
             last_glass: None,
             window_activation_observer: None,
+            window_appearance_observer: None,
         }
     }
 
@@ -143,10 +147,12 @@ impl Workspace {
     pub fn apply_gui_settings(
         &self,
         gui: &crate::gui_settings::GuiSettings,
+        system_is_dark: bool,
         cx: &mut Context<Self>,
     ) {
-        self.editor
-            .update(cx, |editor, cx| editor.apply_gui_settings(gui, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.apply_gui_settings(gui, system_is_dark, cx)
+        });
     }
 
     /// Run the user's config (`init.scm`) like [`Self::eval`], but interrupt it
@@ -303,6 +309,14 @@ impl Render for Workspace {
                 window,
                 |_workspace, _window, cx| {
                     cx.notify();
+                },
+            ));
+        }
+        if self.window_appearance_observer.is_none() {
+            self.window_appearance_observer = Some(cx.observe_window_appearance(
+                window,
+                |_workspace, window, cx| {
+                    crate::settings_window::sync_system_theme_all_windows(window.appearance(), cx);
                 },
             ));
         }

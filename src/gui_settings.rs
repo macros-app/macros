@@ -13,10 +13,60 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::Global;
+use gpui::{Global, WindowAppearance};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::OptionValue;
+
+pub const DEFAULT_DARK_THEME: &str = "macros-dark";
+pub const DEFAULT_LIGHT_THEME: &str = "macros-light";
+
+/// Whether an OS [`WindowAppearance`] represents a dark appearance.
+pub fn is_dark_appearance(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+/// Appearance mode selectable in the Settings GUI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeMode {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: &'static [ThemeMode] = &[ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
 
 /// Top-level keyboard editing paradigm selectable in the Settings GUI.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +148,13 @@ pub struct GuiSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editing_mode: Option<EditingMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<ThemeMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_theme: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -118,9 +174,96 @@ impl GuiSettings {
         self.options.remove(key).is_some()
     }
 
+    pub fn has_theme_settings(&self) -> bool {
+        self.theme_mode.is_some()
+            || self.theme.is_some()
+            || self.light_theme.is_some()
+            || self.dark_theme.is_some()
+    }
+
+    /// Resolve the active [`ThemeMode`], preserving backward compatibility with
+    /// legacy `settings.json` files that only set `theme`.
+    pub fn effective_theme_mode(&self, builtin_theme: &str) -> ThemeMode {
+        if let Some(mode) = self.theme_mode {
+            return mode;
+        }
+        if let Some(theme) = &self.theme {
+            return if crate::runtime::theme_is_light(theme) {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+        }
+        if !builtin_theme.is_empty() && crate::runtime::theme_is_light(builtin_theme) {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        }
+    }
+
+    /// Resolve the theme used for Dark mode (or System mode when OS is Dark).
+    pub fn effective_dark_theme<'a>(&'a self, builtin_theme: &'a str) -> &'a str {
+        if let Some(name) = self.dark_theme.as_deref() {
+            return name;
+        }
+        if let Some(name) = self.theme.as_deref()
+            && !crate::runtime::theme_is_light(name)
+        {
+            return name;
+        }
+        if !builtin_theme.is_empty() && !crate::runtime::theme_is_light(builtin_theme) {
+            return builtin_theme;
+        }
+        DEFAULT_DARK_THEME
+    }
+
+    /// Resolve the theme used for Light mode (or System mode when OS is Light).
+    pub fn effective_light_theme<'a>(&'a self, builtin_theme: &'a str) -> &'a str {
+        if let Some(name) = self.light_theme.as_deref() {
+            return name;
+        }
+        if let Some(name) = self.theme.as_deref()
+            && crate::runtime::theme_is_light(name)
+        {
+            return name;
+        }
+        if !builtin_theme.is_empty() && crate::runtime::theme_is_light(builtin_theme) {
+            return builtin_theme;
+        }
+        DEFAULT_LIGHT_THEME
+    }
+
+    /// Resolve which theme should be active right now given OS dark/light state.
+    pub fn resolve_theme<'a>(&'a self, system_is_dark: bool, builtin_theme: &'a str) -> &'a str {
+        match self.effective_theme_mode(builtin_theme) {
+            ThemeMode::System => {
+                if system_is_dark {
+                    self.effective_dark_theme(builtin_theme)
+                } else {
+                    self.effective_light_theme(builtin_theme)
+                }
+            }
+            ThemeMode::Dark => self.effective_dark_theme(builtin_theme),
+            ThemeMode::Light => self.effective_light_theme(builtin_theme),
+        }
+    }
+
+    /// Resolve the theme to apply during startup, returning `None` if the user
+    /// has not customized any theme settings in `settings.json`.
+    pub fn resolve_startup_theme<'a>(
+        &'a self,
+        system_is_dark: bool,
+        builtin_theme: &'a str,
+    ) -> Option<&'a str> {
+        if !self.has_theme_settings() {
+            return None;
+        }
+        Some(self.resolve_theme(system_is_dark, builtin_theme))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.editing_mode.is_none()
-            && self.theme.is_none()
+            && !self.has_theme_settings()
             && self.options.is_empty()
             && self.lsp_languages.is_empty()
             && self.plugins.is_empty()
@@ -180,10 +323,27 @@ impl GuiSettingsState {
 
     pub fn builtin_theme_name(&self) -> &str {
         if self.builtin_theme.is_empty() {
-            "macros-dark"
+            DEFAULT_DARK_THEME
         } else {
             &self.builtin_theme
         }
+    }
+
+    pub fn effective_theme_mode(&self) -> ThemeMode {
+        self.saved.effective_theme_mode(self.builtin_theme_name())
+    }
+
+    pub fn effective_dark_theme(&self) -> &str {
+        self.saved.effective_dark_theme(self.builtin_theme_name())
+    }
+
+    pub fn effective_light_theme(&self) -> &str {
+        self.saved.effective_light_theme(self.builtin_theme_name())
+    }
+
+    pub fn resolve_theme(&self, system_is_dark: bool) -> &str {
+        self.saved
+            .resolve_theme(system_is_dark, self.builtin_theme_name())
     }
 }
 
@@ -406,5 +566,58 @@ mod tests {
         assert_eq!(EditingMode::parse("vim"), Some(EditingMode::Evil));
         assert_eq!(EditingMode::parse("Helix"), Some(EditingMode::Helix));
         assert_eq!(EditingMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn theme_mode_parse_and_resolution() {
+        assert_eq!(ThemeMode::parse("system"), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::parse("auto"), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::parse("Light"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::parse("DARK"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::parse("bogus"), None);
+
+        // Empty settings do not touch startup theme and default to builtin Dark.
+        let empty = GuiSettings::default();
+        assert_eq!(empty.resolve_startup_theme(true, "macros-dark"), None);
+        assert_eq!(empty.resolve_startup_theme(false, "macros-dark"), None);
+        assert_eq!(empty.effective_theme_mode("macros-dark"), ThemeMode::Dark);
+        assert_eq!(empty.effective_dark_theme("macros-dark"), "macros-dark");
+        assert_eq!(empty.effective_light_theme("macros-dark"), "macros-light");
+
+        // Legacy `theme` only -> infers Light/Dark mode and preserves value.
+        let legacy_light = GuiSettings {
+            theme: Some("macros-light".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            legacy_light.effective_theme_mode("macros-dark"),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            legacy_light.resolve_startup_theme(true, "macros-dark"),
+            Some("macros-light")
+        );
+
+        // System mode switches between dark_theme and light_theme by OS state.
+        let system = GuiSettings {
+            theme_mode: Some(ThemeMode::System),
+            dark_theme: Some("macros-dark".into()),
+            light_theme: Some("macros-light".into()),
+            ..Default::default()
+        };
+        assert!(!system.is_empty());
+        assert_eq!(
+            system.resolve_startup_theme(true, "macros-dark"),
+            Some("macros-dark")
+        );
+        assert_eq!(
+            system.resolve_startup_theme(false, "macros-dark"),
+            Some("macros-light")
+        );
+
+        // Round-trip serialization of theme_mode + light_theme + dark_theme.
+        let json = serde_json::to_string(&system).unwrap();
+        let decoded: GuiSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, system);
     }
 }

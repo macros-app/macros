@@ -336,6 +336,24 @@ pub fn theme_script(name: &str) -> Option<&'static str> {
         .and_then(|f| f.contents_utf8())
 }
 
+/// Whether the bundled theme `name` has a light background (`lightness >= 0.5`).
+/// Inspects `(set-face "background" "#…")` in the theme script, falling back
+/// to checking whether `name` contains `"light"`.
+pub fn theme_is_light(name: &str) -> bool {
+    static BG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if let Some(src) = theme_script(name) {
+        let re = BG_RE.get_or_init(|| {
+            regex::Regex::new(r#"\(set-face\s+"background"\s+"([^"]+)""#).expect("valid regex")
+        });
+        if let Some(cap) = re.captures(src)
+            && let Some(color) = crate::theme::parse_color(&cap[1])
+        {
+            return color.lightness >= 0.5;
+        }
+    }
+    name.to_ascii_lowercase().contains("light")
+}
+
 /// Import the login shell's `PATH` into our own environment, so subprocesses
 /// (LSP servers, `call-process`, `make-process`) can find tools installed via
 /// nvm/pyenv/cargo/brew/asdf/mise/etc.
@@ -779,6 +797,13 @@ mod tests {
             names,
             vec!["macros-dark".to_string(), "macros-light".to_string()]
         );
+
+        // Polarity detection reads background lightness for bundled themes and
+        // falls back to name heuristics for unknown ones.
+        assert!(theme_is_light("macros-light"));
+        assert!(!theme_is_light("macros-dark"));
+        assert!(theme_is_light("custom-light"));
+        assert!(!theme_is_light("custom-dark"));
     }
 
     /// Every color literal in the bundled themes must parse (catches a bad hex
