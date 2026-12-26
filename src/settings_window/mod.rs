@@ -202,13 +202,29 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
 /// Set an editor option globally, persist it to `settings.json`, and sync every
 /// open [`Workspace`] window.
 pub(crate) fn apply_option_all_windows(key: &str, value: OptionValue, cx: &mut App) {
+    apply_options_all_windows_except(&[(key, value)], None, cx);
+}
+
+/// Set one or more editor options globally, persist them to `settings.json` in
+/// one write, sync every open [`Workspace`] window except `exclude` (avoiding
+/// re-entrant borrows when invoked from inside an [`Editor`]), and refresh all
+/// windows (including an open Settings window).
+pub(crate) fn apply_options_all_windows_except(
+    entries: &[(&str, OptionValue)],
+    exclude: Option<gpui::EntityId>,
+    cx: &mut App,
+) {
     cx.update_global::<Settings, _>(|settings, _| {
-        settings.set(key.to_string(), value.clone());
+        for (key, value) in entries {
+            settings.set((*key).to_string(), value.clone());
+        }
     });
     if cx.has_global::<GuiSettingsState>() {
         let mut to_save = None;
         cx.update_global::<GuiSettingsState, _>(|state, _| {
-            state.saved.set_option(key, &value);
+            for (key, value) in entries {
+                state.saved.set_option(*key, value);
+            }
             to_save = Some(state.saved.clone());
         });
         if let Some(saved) = to_save {
@@ -216,7 +232,14 @@ pub(crate) fn apply_option_all_windows(key: &str, value: OptionValue, cx: &mut A
         }
     }
     for ed in live_editors(cx) {
-        ed.update(cx, |ed, cx| ed.sync_settings_from_global(Some(key), cx));
+        if Some(ed.entity_id()) == exclude {
+            continue;
+        }
+        ed.update(cx, |ed, cx| {
+            for (key, _) in entries {
+                ed.sync_settings_from_global(Some(key), cx);
+            }
+        });
     }
     cx.refresh_windows();
 }
@@ -224,24 +247,45 @@ pub(crate) fn apply_option_all_windows(key: &str, value: OptionValue, cx: &mut A
 /// Remove an option from `settings.json` and restore its built-in (or plugin)
 /// default across all open [`Workspace`] windows.
 pub(crate) fn reset_option_all_windows(key: &str, cx: &mut App) {
-    let builtin = cx
-        .try_global::<GuiSettingsState>()
-        .and_then(|s| s.builtin_options.get(key).cloned())
-        .or_else(|| {
-            cx.try_global::<PluginRegistry>()
-                .and_then(|r| r.option_defaults.get(key).cloned())
-        });
+    reset_options_all_windows_except(&[key], None, cx);
+}
+
+/// Remove one or more options from `settings.json` and restore their built-in
+/// (or plugin) defaults across all open [`Workspace`] windows except `exclude`,
+/// refreshing all windows (including Settings).
+pub(crate) fn reset_options_all_windows_except(
+    keys: &[&str],
+    exclude: Option<gpui::EntityId>,
+    cx: &mut App,
+) {
+    let builtins: Vec<(&str, Option<OptionValue>)> = keys
+        .iter()
+        .map(|&key| {
+            let val = cx
+                .try_global::<GuiSettingsState>()
+                .and_then(|s| s.builtin_options.get(key).cloned())
+                .or_else(|| {
+                    cx.try_global::<PluginRegistry>()
+                        .and_then(|r| r.option_defaults.get(key).cloned())
+                });
+            (key, val)
+        })
+        .collect();
     cx.update_global::<Settings, _>(|settings, _| {
-        if let Some(val) = builtin {
-            settings.set(key.to_string(), val);
-        } else {
-            settings.remove(key);
+        for (key, builtin) in builtins {
+            if let Some(val) = builtin {
+                settings.set(key.to_string(), val);
+            } else {
+                settings.remove(key);
+            }
         }
     });
     if cx.has_global::<GuiSettingsState>() {
         let mut to_save = None;
         cx.update_global::<GuiSettingsState, _>(|state, _| {
-            state.saved.remove_option(key);
+            for &key in keys {
+                state.saved.remove_option(key);
+            }
             to_save = Some(state.saved.clone());
         });
         if let Some(saved) = to_save {
@@ -249,7 +293,14 @@ pub(crate) fn reset_option_all_windows(key: &str, cx: &mut App) {
         }
     }
     for ed in live_editors(cx) {
-        ed.update(cx, |ed, cx| ed.sync_settings_from_global(Some(key), cx));
+        if Some(ed.entity_id()) == exclude {
+            continue;
+        }
+        ed.update(cx, |ed, cx| {
+            for &key in keys {
+                ed.sync_settings_from_global(Some(key), cx);
+            }
+        });
     }
     cx.refresh_windows();
 }
@@ -3175,6 +3226,78 @@ mod tests {
             open_settings_window_tab(SettingsTab::Appearance, cx);
         });
         cx.run_until_parked();
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
+
+    #[gpui::test]
+    fn global_text_scale_syncs_appearance_settings_and_other_windows(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let w1 = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        let w2 = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        w1.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("init") {
+                w.eval(src, cx);
+            }
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let opts = cx.global::<Settings>().snapshot();
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.builtin_options = opts;
+            });
+            open_settings_window_tab(SettingsTab::Appearance, cx);
+        });
+        cx.run_until_parked();
+
+        let (base_fs, base_lh) = cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            (s.font_size(), s.line_height())
+        });
+
+        // Running global-text-scale-increase inside w1 updates Settings,
+        // persists to GuiSettingsState, syncs w2, and does not double-borrow w1.
+        w1.update(cx, |w, _, cx| {
+            w.eval("(global-text-scale-increase)", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Settings>().font_size(), base_fs + 1.0);
+            assert!(
+                cx.global::<GuiSettingsState>()
+                    .is_option_modified("font-size")
+            );
+        });
+        let _ = w2;
+
+        // Reset restores builtin font-size & line-height and clears saved overrides.
+        w1.update(cx, |w, _, cx| {
+            w.eval("(global-text-scale-reset)", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.font_size(), base_fs);
+            assert_eq!(s.line_height(), base_lh);
+            let gs = cx.global::<GuiSettingsState>();
+            assert!(!gs.is_option_modified("font-size"));
+            assert!(!gs.is_option_modified("line-height"));
+        });
 
         let _ = std::fs::remove_file(crate::gui_settings::settings_path(
             &crate::runtime::config_directory(),

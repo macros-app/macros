@@ -106,5 +106,10 @@ pub(in crate::script) fn register(
         reg.register_fn("macros-version", || -> String {
             env!("CARGO_PKG_VERSION").to_string()
         });
+        // `(macros-os)` → target operating system name (`"macos"`, `"linux"`,
+        // `"windows"`, …), from `std::env::consts::OS`.
+        reg.register_fn("macros-os", || -> String {
+            std::env::consts::OS.to_string()
+        });
     }
 }

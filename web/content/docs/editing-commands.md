@@ -279,9 +279,9 @@ In **overwrite mode** each typed character replaces the one after point, but nev
 | <kbd>C-x C-+</kbd> / <kbd>C-x C-=</kbd> | `text-scale-increase` | Larger text in this buffer |
 | <kbd>C-x C--</kbd> | `text-scale-decrease` | Smaller text in this buffer |
 | <kbd>C-x C-0</kbd> | `text-scale-reset` | Back to the default size |
-| <kbd>cmd-=</kbd> / <kbd>cmd-+</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> | `global-text-scale-increase` / `-decrease` / `-reset` | Zoom everything (every buffer and the UI) |
+| <kbd>cmd-=</kbd> / <kbd>cmd-+</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> (macOS)<br><kbd>C-=</kbd> / <kbd>C-+</kbd> / <kbd>C--</kbd> / <kbd>C-0</kbd> (Windows & Linux) | `global-text-scale-increase` / `-decrease` / `-reset` | Step the global editor font size by ±1 px (updates Settings → Appearance) |
 
-After any <kbd>C-x C-+</kbd> / <kbd>C-x C--</kbd> / <kbd>C-x C-0</kbd>, the plain keys <kbd>+</kbd> (or <kbd>=</kbd>), <kbd>-</kbd> and <kbd>0</kbd> keep adjusting until you press anything else, as in Emacs. Each step is a factor of 1.2, and <kbd>C-u</kbd> *N* takes *N* steps. The buffer scale belongs to the buffer, so every window showing it changes together. The global zoom (also <kbd>C-x C-M-+</kbd> / <kbd>C-x C-M-=</kbd> / <kbd>C-x C-M--</kbd> / <kbd>C-x C-M-0</kbd>) moves in steps of 1.1. In a [grid](/docs/grid) buffer <kbd>cmd-=</kbd> and <kbd>C-=</kbd> zoom the grid instead, and outside one <kbd>C-=</kbd> stays `er/expand`.
+After any <kbd>C-x C-+</kbd> / <kbd>C-x C--</kbd> / <kbd>C-x C-0</kbd>, the plain keys <kbd>+</kbd> (or <kbd>=</kbd>), <kbd>-</kbd> and <kbd>0</kbd> keep adjusting until you press anything else, as in Emacs. Each buffer-local step is a factor of 1.2, and <kbd>C-u</kbd> *N* takes *N* steps. The buffer scale belongs to the buffer, so every window showing it changes together. The global zoom (also <kbd>C-x C-M-+</kbd> / <kbd>C-x C-M-=</kbd> / <kbd>C-x C-M--</kbd> / <kbd>C-x C-M-0</kbd>) steps `font-size` linearly by 1 px (scaling `line-height` proportionally) and stays synced with **Settings → Appearance**. In a [grid](/docs/grid) buffer <kbd>cmd-=</kbd> and <kbd>C-=</kbd> zoom the grid instead.
 
 ## Repeating a command
 
@@ -311,8 +311,8 @@ Grow the region outward along tree-sitter syntax boundaries — word, then expre
 
 | Key | Command | Action |
 | --- | --- | --- |
-| <kbd>C-=</kbd> | `er/expand` | Widen the selection to the enclosing node |
-| <kbd>C--</kbd> | `er/contract` | Step back to the previous, narrower selection |
+| <kbd>C-=</kbd> (macOS) / <kbd>C-M-=</kbd> (all OSes) | `er/expand` | Widen the selection to the enclosing node |
+| <kbd>C--</kbd> (macOS) / <kbd>C-M--</kbd> (all OSes) | `er/contract` | Step back to the previous, narrower selection |
 
 In evil visual state, <kbd>+</kbd> and <kbd>-</kbd> do the same; in helix normal state, <kbd>M-o</kbd> and <kbd>M-i</kbd> do.
 

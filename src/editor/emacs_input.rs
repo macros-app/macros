@@ -72,10 +72,13 @@ pub const EMACS_INPUT_COMMANDS: &[(&str, EmacsInputCmd)] = {
 
 /// Emacs `mark-ring-max` / `global-mark-ring-max`.
 const MARK_RING_MAX: usize = 16;
-/// Emacs `text-scale-mode-step`: each step scales the font by this factor.
+/// Emacs `text-scale-mode-step`: each step scales the buffer's font by this factor.
 const TEXT_SCALE_STEP: f32 = 1.2;
-/// The global scale moves in smaller steps, like an app's zoom.
-const GLOBAL_SCALE_STEP: f32 = 1.1;
+/// Bounds matching the Appearance steppers in `settings_window/tabs.rs`.
+const FONT_SIZE_MIN: f32 = 6.0;
+const FONT_SIZE_MAX: f32 = 48.0;
+const LINE_HEIGHT_MIN: f32 = 8.0;
+const LINE_HEIGHT_MAX: f32 = 72.0;
 const SCALE_MIN: i32 = -6;
 const SCALE_MAX: i32 = 12;
 
@@ -116,7 +119,14 @@ pub(super) struct EmacsInputState {
     quoted: Option<QuotedInsert>,
     overwrite: HashSet<String>,
     text_scale: HashMap<String, i32>,
-    global_scale: i32,
+    /// `(last_font_size, last_line_height, ratio)` from the previous global
+    /// zoom step so repeated `+`/`-` presses keep the line-height ratio without
+    /// cumulative rounding drift.
+    zoom_line_ratio: Option<(f32, f32, f32)>,
+    /// Baseline `(font_size, line_height)` captured before the first global
+    /// zoom, used by `global-text-scale-reset` when [`GuiSettingsState`] is
+    /// absent (e.g. unit tests).
+    zoom_reset_baseline: Option<(f32, f32)>,
 }
 
 impl EmacsInputState {
@@ -314,48 +324,123 @@ impl Editor {
     // --- Text scale ----------------------------------------------------------
 
     /// `C-x C-+` and friends: scale this buffer's text, then leave `+`/`-`/`0`
-    /// armed for further adjustment. `global` scales all text (`cmd-=`), which
-    /// is a plain app zoom and arms nothing.
+    /// armed for further adjustment. `global` (`cmd-=` / `ctrl-=`) steps the
+    /// global `font-size` option linearly (±1 px, or ±`C-u` N), scales
+    /// `line-height` proportionally, and syncs Settings → Appearance.
     fn text_scale_adjust(&mut self, step: ScaleStep, global: bool, cx: &mut Context<Self>) {
+        if global {
+            self.global_font_size_adjust(step, cx);
+            return;
+        }
         let n = self.emacs.prefix_arg.unwrap_or(1).clamp(-64, 64) as i32;
         let name = self.active.name.clone();
-        let current = if global {
-            self.emacs.global_scale
-        } else {
-            self.emacs.text_scale.get(&name).copied().unwrap_or(0)
-        };
+        let current = self.emacs.text_scale.get(&name).copied().unwrap_or(0);
         let next = match step {
             ScaleStep::Increase => current + n,
             ScaleStep::Decrease => current - n,
             ScaleStep::Reset => 0,
         }
         .clamp(SCALE_MIN, SCALE_MAX);
-        if global {
-            self.emacs.global_scale = next;
-        } else if next == 0 {
+        if next == 0 {
             self.emacs.text_scale.remove(&name);
         } else {
             self.emacs.text_scale.insert(name, next);
         }
-        if global {
-            self.echo(format!("Global text scale {next:+}"), cx);
-        } else {
-            self.emacs.transient = Some(Transient::TextScale);
-            self.echo(
-                format!("Text scale {next:+}; use +, -, 0 for further adjustment"),
-                cx,
-            );
+        self.emacs.transient = Some(Transient::TextScale);
+        self.echo(
+            format!("Text scale {next:+}; use +, -, 0 for further adjustment"),
+            cx,
+        );
+    }
+
+    fn global_font_size_adjust(&mut self, step: ScaleStep, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        match step {
+            ScaleStep::Increase | ScaleStep::Decrease => {
+                let n = self.emacs.prefix_arg.unwrap_or(1).clamp(-64, 64) as f32;
+                let (cur_fs, cur_lh) = {
+                    let s = cx.global::<crate::settings::Settings>();
+                    (s.font_size(), s.line_height())
+                };
+                self.emacs
+                    .zoom_reset_baseline
+                    .get_or_insert((cur_fs, cur_lh));
+                let ratio = match self.emacs.zoom_line_ratio {
+                    Some((prev_fs, prev_lh, r))
+                        if (prev_fs - cur_fs).abs() < 0.01 && (prev_lh - cur_lh).abs() < 0.01 =>
+                    {
+                        r
+                    }
+                    _ if cur_fs > 0.0 => cur_lh / cur_fs,
+                    _ => 20.0 / 13.0,
+                };
+                let delta = match step {
+                    ScaleStep::Increase => n,
+                    ScaleStep::Decrease => -n,
+                    ScaleStep::Reset => 0.0,
+                };
+                let next_fs = (cur_fs.round() + delta).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+                let next_lh = (next_fs * ratio)
+                    .round()
+                    .clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX);
+                self.emacs.zoom_line_ratio = Some((next_fs, next_lh, ratio));
+                crate::settings_window::apply_options_all_windows_except(
+                    &[
+                        (
+                            "font-size",
+                            crate::settings::OptionValue::Float(next_fs as f64),
+                        ),
+                        (
+                            "line-height",
+                            crate::settings::OptionValue::Float(next_lh as f64),
+                        ),
+                    ],
+                    Some(entity_id),
+                    cx,
+                );
+                self.sync_settings_from_global(Some("font-size"), cx);
+                self.sync_settings_from_global(Some("line-height"), cx);
+                self.echo(format!("Font size {} px", next_fs.round() as i64), cx);
+            }
+            ScaleStep::Reset => {
+                self.emacs.zoom_line_ratio = None;
+                if cx.has_global::<crate::gui_settings::GuiSettingsState>() {
+                    crate::settings_window::reset_options_all_windows_except(
+                        &["font-size", "line-height"],
+                        Some(entity_id),
+                        cx,
+                    );
+                } else {
+                    let (base_fs, base_lh) =
+                        self.emacs.zoom_reset_baseline.take().unwrap_or_else(|| {
+                            let d = crate::settings::Settings::default();
+                            (d.font_size(), d.line_height())
+                        });
+                    cx.update_global::<crate::settings::Settings, _>(|settings, _| {
+                        settings.set(
+                            "font-size".to_string(),
+                            crate::settings::OptionValue::Float(base_fs as f64),
+                        );
+                        settings.set(
+                            "line-height".to_string(),
+                            crate::settings::OptionValue::Float(base_lh as f64),
+                        );
+                    });
+                }
+                self.sync_settings_from_global(Some("font-size"), cx);
+                self.sync_settings_from_global(Some("line-height"), cx);
+                let final_fs = cx.global::<crate::settings::Settings>().font_size();
+                self.echo(
+                    format!("Font size reset ({} px)", final_fs.round() as i64),
+                    cx,
+                );
+            }
         }
     }
 
     /// The buffer-local text-scale steps of `buffer` (0 when unscaled).
     pub fn text_scale_steps(&self, buffer: &str) -> i32 {
         self.emacs.text_scale.get(buffer).copied().unwrap_or(0)
-    }
-
-    /// The factor every font size is multiplied by (`cmd-=`).
-    pub(super) fn global_text_scale_factor(&self) -> f32 {
-        GLOBAL_SCALE_STEP.powi(self.emacs.global_scale)
     }
 
     /// The scaled `(font size, line height)` for a pane showing `buffer`, or
@@ -366,7 +451,7 @@ impl Editor {
             return None;
         }
         let settings = cx.global::<crate::settings::Settings>();
-        let f = self.global_text_scale_factor() * TEXT_SCALE_STEP.powi(steps);
+        let f = TEXT_SCALE_STEP.powi(steps);
         Some((settings.font_size() * f, settings.line_height() * f))
     }
 

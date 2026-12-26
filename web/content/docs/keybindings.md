@@ -59,8 +59,8 @@ Sexp and defun motion works in every language, not just Lisp; see [Sexps and def
 | <kbd>Insert</kbd> | `overwrite-mode` |
 | <kbd>C-x z</kbd> | `repeat` (then <kbd>z</kbd> to repeat again) |
 | <kbd>C-x C-+</kbd> / <kbd>C-x C--</kbd> / <kbd>C-x C-0</kbd> | `text-scale-increase` / `-decrease` / `-reset` (then <kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd>) |
-| <kbd>cmd-=</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> | `global-text-scale-increase` / `-decrease` / `-reset` (also <kbd>C-x C-M-+</kbd> / <kbd>C-x C-M-=</kbd> / <kbd>C-x C-M--</kbd> / <kbd>C-x C-M-0</kbd>) |
-| <kbd>C-=</kbd> / <kbd>C--</kbd> | `er/expand-region` / `er/contract-region` |
+| <kbd>cmd-=</kbd> / <kbd>cmd--</kbd> / <kbd>cmd-0</kbd> (macOS) or <kbd>C-=</kbd> / <kbd>C--</kbd> / <kbd>C-0</kbd> (Windows/Linux) | `global-text-scale-increase` / `-decrease` / `-reset` (also <kbd>C-x C-M-+</kbd> / <kbd>C-x C-M-=</kbd> / <kbd>C-x C-M--</kbd> / <kbd>C-x C-M-0</kbd>) |
+| <kbd>C-=</kbd> / <kbd>C--</kbd> (macOS) or <kbd>C-M-=</kbd> / <kbd>C-M--</kbd> (all OSes) | `er/expand` / `er/contract` |
 | <kbd>C-c f</kbd> | `fold-toggle-at-point` |
 | <kbd>C-c j</kbd> | `avy-goto-char` |
 | <kbd>C-M-t</kbd> | `transpose-sexps` |

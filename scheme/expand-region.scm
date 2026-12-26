@@ -5,8 +5,10 @@
 ;; expand-region.el. Unlike the LSP-backed `lsp-expand-selection`, this works in
 ;; ANY buffer with a tree-sitter grammar — no language server required.
 ;;
-;;   C-=    er/expand     widen selection to the enclosing syntax node
-;;   C--    er/contract   step back to the previous (narrower) selection
+;;   C-=    er/expand     widen selection to the enclosing syntax node (macOS)
+;;   C--    er/contract   step back to the previous (narrower) selection (macOS)
+;;   C-M-=  er/expand     widen selection (all OSes)
+;;   C-M--  er/contract   step back to the previous selection (all OSes)
 ;;
 ;; Built on `ts-ancestors`, which returns the enclosing node chain
 ;; (innermost → outermost) as a flat `(kind start end …)` list synchronously
@@ -62,8 +64,14 @@
             (set-region (nth prev 0) (nth prev 1))
             (goto-char (nth prev 0))))))
 
-(define-key "fundamental" "ctrl-=" 'er/expand)
-(define-key "fundamental" "ctrl--" 'er/contract)   ; M-= is count-words-region
+;; On macOS, Cmd+=/- zoom so C-=/C-- stay free for Emacs expand-region.
+;; On Windows and Linux, Ctrl+=/- are standard OS zoom shortcuts, so
+;; expand-region uses C-M-=/C-M-- (which also work on macOS).
+(when (string=? (macros-os) "macos")
+  (define-key "fundamental" "ctrl-=" 'er/expand)
+  (define-key "fundamental" "ctrl--" 'er/contract))   ; M-= is count-words-region
+(define-key "fundamental" "ctrl-alt-=" 'er/expand)
+(define-key "fundamental" "ctrl-alt--" 'er/contract)
 ;; Evil: keep growing with `+` / shrinking with `-` in visual state (harmless
 ;; if evil-mode is never enabled — it's just an unused keymap entry).
 (define-key "evil-visual" "+" 'er/expand)

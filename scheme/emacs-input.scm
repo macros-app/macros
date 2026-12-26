@@ -17,8 +17,10 @@
 (define-key "fundamental" "ctrl-x ctrl-=" 'text-scale-increase)
 (define-key "fundamental" "ctrl-x ctrl--" 'text-scale-decrease)
 (define-key "fundamental" "ctrl-x ctrl-0" 'text-scale-reset)
-;; Every buffer and the UI (macOS-style zoom; Emacs C-x C-M-+ / C-M-- / C-M-0).
-;; Grid buffers keep their own cmd-= zoom (scheme/grid.scm).
+;; Every buffer and Settings (macOS Cmd+= / Cmd++ / Cmd-- / Cmd-0; Windows &
+;; Linux Ctrl+= / Ctrl++ / Ctrl-- / Ctrl-0 via `zoom_alias`; Emacs
+;; C-x C-M-+ / C-M-- / C-M-0). Grid buffers keep their own cmd-= / ctrl-= zoom
+;; (scheme/grid-keys.scm).
 (define-key "fundamental" "cmd-=" 'global-text-scale-increase)
 (define-key "fundamental" "cmd-+" 'global-text-scale-increase)
 (define-key "fundamental" "cmd--" 'global-text-scale-decrease)

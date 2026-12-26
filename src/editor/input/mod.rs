@@ -141,18 +141,23 @@ impl Editor {
     /// Route one keystroke through the modal layers (see [`Self::on_key_down`]);
     /// also how `:normal` feeds its keys.
     pub(super) fn dispatch_keystroke(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
-        // The PC clipboard chords (C-Insert, S-Insert, S-Delete, and C-S-c /
-        // C-S-v off macOS) become their cmd-c/x/v twins before any layer sees
-        // them, so they copy/cut/paste wherever cmd-c/x/v do — buffers,
-        // special buffers, the minibuffer, a live terminal, a grid. A user's
-        // own binding of the chord wins (e.g. `C-S-c C-S-c` → mc-edit-lines),
-        // and mid-sequence keys are never rewritten.
-        let alias = clipboard_alias(ks, cfg!(target_os = "macos")).filter(|_| {
-            let chord = chord_string(ks);
-            self.pending_keys.is_empty()
-                && self.keymap.resolve(&self.active.modes, &chord).is_none()
-                && !self.keymap.is_prefix(&self.active.modes, &chord)
-        });
+        // Platform key aliases before any layer sees the keystroke:
+        // - PC clipboard chords (C-Insert, S-Insert, S-Delete, and C-S-c /
+        //   C-S-v off macOS) become cmd-c/x/v.
+        // - Zoom chords (shift-cmd-=/+ on macOS; ctrl-=/+/shift-=/shift-+/-/0
+        //   on Windows & Linux) become cmd-=/cmd--/cmd-0 so they zoom
+        //   consistently across buffers, modal states, live terminals, and
+        //   grids.
+        // A user's own binding of the chord wins (e.g. `C-S-c C-S-c` →
+        // mc-edit-lines), and mid-sequence keys are never rewritten.
+        let alias = clipboard_alias(ks, cfg!(target_os = "macos"))
+            .or_else(|| zoom_alias(ks, cfg!(target_os = "macos")))
+            .filter(|_| {
+                let chord = chord_string(ks);
+                self.pending_keys.is_empty()
+                    && self.keymap.resolve(&self.active.modes, &chord).is_none()
+                    && !self.keymap.is_prefix(&self.active.modes, &chord)
+            });
         let ks = alias.as_ref().unwrap_or(ks);
         // Precedence: startup gate → transient → helm → minibuffer → completion
         // popup → terminal → evil replace-pending → evil Normal/Visual → modal
@@ -1319,6 +1324,35 @@ fn clipboard_alias(ks: &Keystroke, mac: bool) -> Option<Keystroke> {
     Keystroke::parse(&format!("cmd-{target}")).ok()
 }
 
+/// The `cmd-=` / `cmd--` / `cmd-0` zoom keystroke a platform zoom chord stands
+/// for, or `None` when `ks` isn't one:
+///
+/// - On **every OS**, `shift-cmd-=` / `shift-cmd-+` (pressing `Cmd++` on a US
+///   keyboard where `+` is `Shift+=`) aliases to `cmd-=`.
+/// - On **Windows & Linux**, `ctrl-=`, `ctrl-+`, `ctrl-shift-=`,
+///   `ctrl-shift-+` alias to `cmd-=`, `ctrl--` to `cmd--`, and `ctrl-0` to
+///   `cmd-0`, matching standard OS shortcuts across buffers, modal states,
+///   terminals, and grids.
+fn zoom_alias(ks: &Keystroke, mac: bool) -> Option<Keystroke> {
+    let m = &ks.modifiers;
+    if m.alt || m.function {
+        return None;
+    }
+    let target = if m.platform && !m.control && m.shift && matches!(ks.key.as_str(), "=" | "+") {
+        "="
+    } else if !mac && m.control && !m.platform {
+        match (m.shift, ks.key.as_str()) {
+            (_, "=" | "+") => "=",
+            (false, "-") => "-",
+            (false, "0") => "0",
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Keystroke::parse(&format!("cmd-{target}")).ok()
+}
+
 /// Whether a keystroke in a live terminal belongs to the editor instead of the
 /// shell: an in-progress editor sequence continues, `C-x` is the editor prefix,
 /// platform (cmd) chords stay the editor's (so cmd-c/cmd-v copy/paste and cmd-q
@@ -1343,7 +1377,7 @@ fn terminal_key_goes_to_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::{clipboard_alias, terminal_key_goes_to_editor};
+    use super::{clipboard_alias, terminal_key_goes_to_editor, zoom_alias};
     use crate::mode::{Keymap, LEADER_KEYMAP};
     use gpui::Keystroke;
 
@@ -1413,5 +1447,35 @@ mod tests {
         let km = Keymap::default();
         let v = clipboard_alias(&key("ctrl-shift-v"), false).unwrap();
         assert!(terminal_key_goes_to_editor(&v, false, "", &km));
+    }
+
+    #[test]
+    fn platform_zoom_chords_alias_to_cmd() {
+        let alias =
+            |k: &str, mac: bool| zoom_alias(&key(k), mac).map(|ks| super::chord_string(&ks));
+        // Windows & Linux: standard Ctrl+= / Ctrl++ / Ctrl-- / Ctrl-0 zoom.
+        for k in ["ctrl-=", "ctrl-+", "ctrl-shift-=", "ctrl-shift-+"] {
+            assert_eq!(alias(k, false).as_deref(), Some("cmd-="), "{k}");
+        }
+        assert_eq!(alias("ctrl--", false).as_deref(), Some("cmd--"));
+        assert_eq!(alias("ctrl-0", false).as_deref(), Some("cmd-0"));
+        // Shift-Cmd-=/+ aliases to cmd-= on every OS.
+        for mac in [false, true] {
+            assert_eq!(alias("shift-cmd-=", mac).as_deref(), Some("cmd-="));
+            assert_eq!(alias("shift-cmd-+", mac).as_deref(), Some("cmd-="));
+        }
+        // macOS: Ctrl-= stays free for Emacs expand-region.
+        for k in ["ctrl-=", "ctrl-+", "ctrl--", "ctrl-0", "cmd-=", "cmd--"] {
+            assert_eq!(alias(k, true), None, "mac should leave {k} unaliased");
+        }
+        // Alt-modified chords (e.g. C-M-= for expand-region) are untouched.
+        for mac in [false, true] {
+            assert_eq!(alias("ctrl-alt-=", mac), None);
+            assert_eq!(alias("ctrl-alt--", mac), None);
+        }
+        // An aliased zoom chord routes to the editor in a live terminal.
+        let km = Keymap::default();
+        let z = zoom_alias(&key("ctrl-="), false).unwrap();
+        assert!(terminal_key_goes_to_editor(&z, false, "", &km));
     }
 }

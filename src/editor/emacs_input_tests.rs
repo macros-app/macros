@@ -148,18 +148,77 @@ fn text_scale_adjust_keeps_adjusting_with_plain_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn global_text_scale_zooms_without_a_transient_map(cx: &mut TestAppContext) {
+fn global_text_scale_steps_font_size_linearly_and_syncs_settings(cx: &mut TestAppContext) {
     let (ed, vcx) = setup(cx, "abc\n");
+    let (base_fs, base_lh) = vcx.read(|cx| {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.font_size(), s.line_height())
+    });
+
+    // Each press steps font-size linearly by +1 px and keeps Settings in sync.
     press(&ed, vcx, "s-=");
-    assert!(ed.read_with(vcx, |e, _| e.global_text_scale_factor() > 1.0));
-    // cmd-= is an app zoom: a following `+` is just text.
+    assert_eq!(
+        vcx.read(|cx| cx.global::<crate::settings::Settings>().font_size()),
+        base_fs + 1.0
+    );
+    // cmd-= is an app zoom (no transient map): a following `+` is just text.
     press(&ed, vcx, "+");
     assert_eq!(text(&ed, vcx), "+abc\n");
+
+    // Shift-Cmd-= (Cmd++ on US keyboards) also steps by +1 px.
+    press(&ed, vcx, "S-s-=");
+    assert_eq!(
+        vcx.read(|cx| cx.global::<crate::settings::Settings>().font_size()),
+        base_fs + 2.0
+    );
+    assert!(
+        vcx.read(|cx| cx.global::<crate::settings::Settings>().line_height()) > base_lh,
+        "line-height scales up with font-size"
+    );
+
+    // Stepping back down returns linearly without rounding drift.
+    press(&ed, vcx, "s-- s--");
+    let (fs_back, lh_back) = vcx.read(|cx| {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.font_size(), s.line_height())
+    });
+    assert_eq!(fs_back, base_fs);
+    assert_eq!(lh_back, base_lh);
+
+    // Stepping below baseline and resetting restores baseline.
     press(&ed, vcx, "s-- s-- s--");
-    assert!(ed.read_with(vcx, |e, _| e.global_text_scale_factor() < 1.0));
+    assert_eq!(
+        vcx.read(|cx| cx.global::<crate::settings::Settings>().font_size()),
+        base_fs - 3.0
+    );
     press(&ed, vcx, "s-0");
-    assert_eq!(ed.read_with(vcx, |e, _| e.global_text_scale_factor()), 1.0);
+    let (fs_reset, lh_reset) = vcx.read(|cx| {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.font_size(), s.line_height())
+    });
+    assert_eq!(fs_reset, base_fs);
+    assert_eq!(lh_reset, base_lh);
     assert_eq!(scale(&ed, vcx), 0, "the buffer scale is separate");
+
+    // On Windows & Linux, Ctrl-= / Ctrl-Shift-= / Ctrl-- / Ctrl-0 work the same.
+    #[cfg(not(target_os = "macos"))]
+    {
+        press(&ed, vcx, "C-= C-S-=");
+        assert_eq!(
+            vcx.read(|cx| cx.global::<crate::settings::Settings>().font_size()),
+            base_fs + 2.0
+        );
+        press(&ed, vcx, "C--");
+        assert_eq!(
+            vcx.read(|cx| cx.global::<crate::settings::Settings>().font_size()),
+            base_fs + 1.0
+        );
+        press(&ed, vcx, "C-0");
+        assert_eq!(
+            vcx.read(|cx| cx.global::<crate::settings::Settings>().font_size()),
+            base_fs
+        );
+    }
 }
 
 // --- overwrite-mode --------------------------------------------------------------
