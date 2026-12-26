@@ -214,9 +214,7 @@ impl Editor {
     }
 
     fn rename_buffer_references(&mut self, old: &str, new: &str) {
-        for pane in self.panes.iter_mut().filter(|p| p.buffer == old) {
-            pane.buffer = new.to_string();
-        }
+        self.rename_pane_buffers(old, new);
         for terminal in self.terminals.values_mut() {
             if terminal.buffer_name == old {
                 terminal.buffer_name = new.to_string();
@@ -273,6 +271,7 @@ impl Editor {
         if leaves.len() < 2 {
             let new_id = self.next_pane_id; // `split_window` gives the new pane this id
             self.split_window(SplitAxis::Horizontal, cx);
+            self.mark_pane_ephemeral(new_id);
             return new_id;
         }
         let pos = leaves
@@ -302,6 +301,7 @@ impl Editor {
         let target = self.other_window_for_display(cx);
         self.select_pane(target, cx);
         self.switch_to_buffer(name, cx);
+        self.clear_pane_ephemeral(target);
     }
 
     /// `C-x 4 C-o` (Emacs `display-buffer`): show a buffer in another window
@@ -318,7 +318,7 @@ impl Editor {
         };
         let target = self.other_window_for_display(cx);
         if let Some(pane) = self.panes.iter_mut().find(|p| p.id == target) {
-            pane.buffer = name.to_string();
+            pane.show_buffer(name.to_string());
             pane.point = point;
             pane.scroll = px(0.0);
         }

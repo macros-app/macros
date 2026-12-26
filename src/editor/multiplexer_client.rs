@@ -2231,11 +2231,7 @@ impl Editor {
                     None
                 };
                 if let Some(old_name) = renamed {
-                    for pane in &mut self.panes {
-                        if pane.buffer == old_name {
-                            pane.buffer = full_new.clone();
-                        }
-                    }
+                    self.rename_pane_buffers(&old_name, &full_new);
                     for rt in self.multiplexer_clients.remote_terminals.values_mut() {
                         if rt.buffer_name == old_name {
                             rt.buffer_name = full_new.clone();

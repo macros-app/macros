@@ -432,6 +432,55 @@ impl Editor {
         self.panes.iter().find(|p| p.id == id)
     }
 
+    /// Mark a newly-split pane's cloned initial buffer as a transient seed so
+    /// replacing it with the command's target buffer does not push the seed
+    /// onto the pane's history.
+    pub(super) fn mark_pane_ephemeral(&mut self, id: usize) {
+        if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+            pane.ephemeral_initial = true;
+        }
+    }
+
+    /// Clear `ephemeral_initial` on pane `id` after a synchronous switch that
+    /// may have been a no-op because the pane already showed the target buffer.
+    pub(super) fn clear_pane_ephemeral(&mut self, id: usize) {
+        if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+            pane.ephemeral_initial = false;
+        }
+    }
+
+    /// Update every pane's current buffer and history after a buffer rename.
+    pub(super) fn rename_pane_buffers(&mut self, old: &str, new: &str) {
+        for pane in &mut self.panes {
+            pane.rename_buffer(old, new);
+        }
+    }
+
+    /// Remove a killed buffer from every pane's recent-buffer history.
+    pub(super) fn forget_pane_history(&mut self, name: &str) {
+        for pane in &mut self.panes {
+            pane.forget_history(name);
+        }
+    }
+
+    /// Most recent live buffer previously displayed in `pane_id` that is not
+    /// currently displayed in any other pane (or in `pane_id` itself).
+    pub(super) fn pane_previous_buffer(&self, pane_id: usize) -> Option<String> {
+        let pane = self.pane(pane_id)?;
+        pane.history
+            .iter()
+            .rev()
+            .find(|name| {
+                **name != pane.buffer
+                    && self.has_buffer(name)
+                    && !self
+                        .panes
+                        .iter()
+                        .any(|other| other.id != pane_id && other.buffer == **name)
+            })
+            .cloned()
+    }
+
     /// The [`Document`] pane `id` displays: the live active buffer for the
     /// selected pane (and any pane showing the active buffer), else the pane's
     /// inactive document — falling back to the active one if it can't be found.
@@ -615,12 +664,12 @@ impl Editor {
         let buffer = self
             .pane(self.selected_pane)
             .map_or_else(|| self.active.name.clone(), |p| p.buffer.clone());
-        self.panes.push(Pane {
-            id: new_id,
+        self.panes.push(Pane::new(
+            new_id,
             buffer,
-            point: self.cursor_offset(),
-            scroll: self.active.scroll_offset,
-        });
+            self.cursor_offset(),
+            self.active.scroll_offset,
+        ));
         let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(self.selected_pane));
         self.layout = layout.split(self.selected_pane, axis, new_id, ratio);
         cx.notify();
@@ -788,6 +837,7 @@ impl Editor {
         // Show the new buffer in the NEW pane (the split's second half).
         let leaves = self.layout.leaves();
         if let Some(&newest) = leaves.iter().max() {
+            self.mark_pane_ephemeral(newest);
             self.select_pane(newest, cx);
         }
         self.switch_to_doc(make_document(name, None, ""));
@@ -888,13 +938,16 @@ impl Editor {
             "scratch" => {
                 let new_id = self.next_pane_id;
                 self.split_window(axis, cx);
+                self.mark_pane_ephemeral(new_id);
                 self.select_pane(new_id, cx);
                 self.switch_to_buffer("*scratch*", cx);
+                self.clear_pane_ephemeral(new_id);
             }
             cmd => {
                 let cmd = if cmd == "new-terminal" { "term" } else { cmd };
                 let new_id = self.next_pane_id;
                 self.split_window(axis, cx);
+                self.mark_pane_ephemeral(new_id);
                 self.select_pane(new_id, cx);
                 self.script.dispatch_action(cmd, None);
             }
@@ -908,14 +961,39 @@ impl Editor {
         self.delete_other_windows(cx);
     }
 
-    /// Close `pane_id`: deletes the split when other panes remain, or kills the
-    /// buffer when it is the sole window.
+    /// Close `pane_id`'s current buffer:
+    /// - When it is the sole window, kill the buffer (falling back to this
+    ///   pane's previous buffer, global MRU, or `*scratch*`).
+    /// - When other panes remain and this pane has another live, recently-used
+    ///   buffer not already shown in another pane, return this pane to that
+    ///   buffer and keep the split open (killing the closed buffer only if no
+    ///   other pane displays it).
+    /// - Otherwise (no other recently-used buffer in this pane), collapse the
+    ///   split (also killing the buffer if no other pane displays it).
     fn pane_header_close(&mut self, pane_id: usize, cx: &mut Context<Self>) {
         self.select_pane(pane_id, cx);
-        if self.layout.leaves().len() >= 2 {
+        if self.layout.leaves().len() < 2 {
+            self.kill_buffer(cx);
+            return;
+        }
+        let current = self.active.name.clone();
+        let shown_in_other_pane = self
+            .panes
+            .iter()
+            .any(|p| p.id != pane_id && p.buffer == current);
+        if let Some(prev) = self.pane_previous_buffer(pane_id) {
+            if shown_in_other_pane {
+                self.switch_to_buffer(&prev, cx);
+                if let Some(pane) = self.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.forget_history(&current);
+                }
+            } else {
+                self.kill_buffer(cx);
+            }
+        } else if shown_in_other_pane {
             self.delete_window(cx);
         } else {
-            self.kill_buffer(cx);
+            self.kill_buffer_and_window(cx);
         }
     }
 
@@ -1298,7 +1376,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::{Child, Dir, SplitAxis, WindowLayout, union_bounds};
-    use gpui::{Bounds, point, px};
+    use gpui::{AppContext, Bounds, point, px};
     use std::collections::HashMap;
 
     #[test]
@@ -1634,6 +1712,190 @@ mod tests {
                 matches!(e.layout, WindowLayout::Split { ratio, .. } if (ratio - 0.22).abs() < 1e-6),
                 "expected sidebar split reset to 0.22"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn pane_header_close_restores_previous_pane_buffer_before_closing_split(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right = e.layout.leaves()[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("zsh".into(), None, ""));
+            // Opening another buffer in the right pane records `zsh` in that pane's history.
+            e.switch_to_doc(make_document("notes.md".into(), None, "hi\n"));
+            // Focusing the left pane and returning must not disturb pane history.
+            let left = e.layout.leaves()[0];
+            e.select_pane(left, cx);
+            e.select_pane(right, cx);
+
+            // Closing `notes.md` returns the right pane to `zsh` and keeps the split open.
+            e.pane_header_close(right, cx);
+            assert_eq!(e.layout.leaves().len(), 2, "split stays open");
+            assert_eq!(e.pane(right).unwrap().buffer, "zsh");
+            assert_eq!(e.active.name, "zsh");
+            assert!(e.doc("notes.md").is_none(), "closed buffer was killed");
+
+            // Now no other unshown recent buffer remains in the right pane (`main.rs` is in
+            // the left pane), so closing `zsh` kills it and collapses the split.
+            e.pane_header_close(right, cx);
+            assert_eq!(e.layout.leaves().len(), 1, "split collapsed");
+            assert_eq!(e.active.name, "main.rs");
+            assert!(e.doc("zsh").is_none(), "terminal buffer was killed");
+        });
+    }
+
+    #[gpui::test]
+    fn pane_header_close_preserves_shared_buffers_and_collapses_clones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "code\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right = e.layout.leaves()[1];
+
+            // Closing a freshly cloned pane collapses the split without killing `main.rs`.
+            e.pane_header_close(right, cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "main.rs");
+            assert!(e.doc("main.rs").is_some());
+
+            // Split again, put `zsh` in the right pane, then switch the right pane to
+            // `main.rs` (also shown in the left pane). Closing the right pane should pop back
+            // to `zsh` without killing `main.rs`.
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right = e.layout.leaves()[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("zsh".into(), None, ""));
+            e.switch_to_buffer("main.rs", cx);
+
+            e.pane_header_close(right, cx);
+            assert_eq!(e.layout.leaves().len(), 2, "split stays open");
+            assert_eq!(e.pane(right).unwrap().buffer, "zsh");
+            assert!(e.doc("main.rs").is_some(), "shared buffer stays alive");
+            assert_eq!(e.pane(e.layout.leaves()[0]).unwrap().buffer, "main.rs");
+        });
+    }
+
+    #[gpui::test]
+    fn pane_history_tracks_renames_and_kill_buffer_prefers_pane_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "code\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let left = e.layout.leaves()[0];
+            let right = e.layout.leaves()[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("zsh".into(), None, ""));
+            e.switch_to_doc(make_document("notes.md".into(), None, "hi\n"));
+
+            // Simulate a terminal auto-rename while `zsh` sits in the pane's history.
+            e.rename_buffer_named("zsh", "zsh · cargo test", cx)
+                .unwrap();
+
+            // Visit the left pane and return so `main.rs` is at the top of global `inactive`.
+            e.select_pane(left, cx);
+            e.select_pane(right, cx);
+
+            // `kill-buffer` (`C-x k`) should restore the renamed terminal from this pane's
+            // history rather than duplicating `main.rs` from global `inactive`.
+            e.kill_active_buffer(cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+            assert_eq!(e.active.name, "zsh · cargo test");
+            assert_eq!(e.pane(right).unwrap().buffer, "zsh · cargo test");
+        });
+    }
+
+    #[gpui::test]
+    fn pane_header_close_prompts_for_modified_file_buffers(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, MinibufferPurpose, PendingAction, make_document};
+        use std::path::PathBuf;
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "code\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right = e.layout.leaves()[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("zsh".into(), None, ""));
+            e.switch_to_doc(make_document(
+                "dirty.rs".into(),
+                Some(PathBuf::from("/tmp/dirty.rs")),
+                "unsaved\n",
+            ));
+            e.active.modified = true;
+
+            // With `zsh` behind `dirty.rs`, close prompts KillBuffer (keeping the split).
+            e.pane_header_close(right, cx);
+            assert!(matches!(
+                e.minibuffer.as_ref().map(|m| &m.purpose),
+                Some(MinibufferPurpose::Confirm(PendingAction::KillBuffer(n))) if n == "dirty.rs"
+            ));
+            e.mb_abort(cx);
+            assert_eq!(e.active.name, "dirty.rs");
+            e.perform(PendingAction::KillBuffer("dirty.rs".into()), cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+            assert_eq!(e.active.name, "zsh");
+
+            // Now replace `zsh` in a fresh split with a modified file (empty pane history).
+            e.delete_other_windows(cx);
+            e.new_window_buffer(SplitAxis::Horizontal, cx);
+            let right2 = e.selected_pane;
+            e.active.path = Some(PathBuf::from("/tmp/dirty2.rs"));
+            e.active.modified = true;
+            let name2 = e.active.name.clone();
+
+            // With empty history, close prompts KillBufferAndWindow.
+            e.pane_header_close(right2, cx);
+            assert!(matches!(
+                e.minibuffer.as_ref().map(|m| &m.purpose),
+                Some(MinibufferPurpose::Confirm(PendingAction::KillBufferAndWindow(n)))
+                    if *n == name2
+            ));
+            e.perform(PendingAction::KillBufferAndWindow(name2.clone()), cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.doc(&name2).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn new_window_buffer_does_not_seed_history_with_cloned_buffer(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "code\n"));
+            e.new_window_buffer(SplitAxis::Horizontal, cx);
+            let left = e.layout.leaves()[0];
+            let right = e.layout.leaves()[1];
+
+            // Switch the left pane away from `main.rs` so `main.rs` is no longer displayed.
+            e.select_pane(left, cx);
+            e.switch_to_doc(make_document("other.rs".into(), None, "other\n"));
+
+            // Closing the right pane's `[No Name]` buffer should collapse the split because
+            // `main.rs` was only a transient split seed and never used in the right pane.
+            e.pane_header_close(right, cx);
+            assert_eq!(e.layout.leaves().len(), 1, "split should collapse");
+            assert_eq!(e.active.name, "other.rs");
         });
     }
 }

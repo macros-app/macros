@@ -140,6 +140,7 @@ impl Editor {
                 const SIDEBAR_SPLIT_RATIO: f32 = 0.22;
                 let new_id = self.next_pane_id; // split assigns this id to the new pane
                 self.split_window_ratio(SplitAxis::Horizontal, SIDEBAR_SPLIT_RATIO, cx);
+                self.mark_pane_ephemeral(new_id);
                 new_id
             }
         };
@@ -1257,10 +1258,26 @@ impl Editor {
         if let Some(remote) = killed_active_remote {
             self.multiplexer_client_cleanup_remote(killed_id, &remote);
         }
-        let created_scratch = self.inactive.is_empty();
-        let replacement = self
-            .inactive
-            .pop()
+        // Prefer the most recent live buffer previously shown in this pane
+        // (and not already shown in another pane), then an inactive buffer not
+        // shown in another pane, then the global MRU inactive buffer, else a
+        // fresh `*scratch*`.
+        let selected_pane = self.selected_pane;
+        let replacement_idx = self
+            .pane_previous_buffer(selected_pane)
+            .and_then(|name| self.inactive_index(&name))
+            .or_else(|| {
+                self.inactive.iter().rposition(|doc| {
+                    !self
+                        .panes
+                        .iter()
+                        .any(|p| p.id != selected_pane && p.buffer == doc.name)
+                })
+            })
+            .or_else(|| self.inactive.len().checked_sub(1));
+        let created_scratch = replacement_idx.is_none();
+        let replacement = replacement_idx
+            .map(|idx| self.inactive.remove(idx))
             .unwrap_or_else(|| make_document("*scratch*".to_string(), None, ""));
         let replacement_id = replacement.id;
         self.install_active(replacement);
@@ -1268,12 +1285,13 @@ impl Editor {
             self.multiplexer_host_on_buffer_added(replacement_id);
         }
         // `install_active` re-pointed only the selected window; every other
-        // window that showed the killed buffer follows it to the replacement
-        // instead of keeping a dangling name (which selecting it would later
-        // resurrect as an empty buffer).
+        // window that showed the killed buffer follows its own history or the
+        // replacement instead of keeping a dangling name (which selecting it
+        // would later resurrect as an empty buffer).
         let shown = self.active.name.clone();
         let point = self.point();
         self.repoint_panes_showing(&killed, &shown, point);
+        self.forget_pane_history(&killed);
         self.drop_terminal_for_buffer(&killed);
         // The revealed buffer was activated: its mode hooks (a fresh
         // `*scratch*`'s first) and the switch hooks fire, as for any switch.
@@ -1282,13 +1300,31 @@ impl Editor {
         self.reconcile_watches(cx); // stop watching the killed buffer's file
     }
 
-    /// Point every window showing the (killed) buffer `from` at buffer `to`,
-    /// with its saved point at `point` and scrolled to the top.
-    fn repoint_panes_showing(&mut self, from: &str, to: &str, point: usize) {
-        for pane in self.panes.iter_mut().filter(|p| p.buffer == from) {
-            pane.buffer = to.to_string();
-            pane.point = point;
-            pane.scroll = px(0.0);
+    /// Point every window showing the (killed) buffer `from` at its own most
+    /// recent live previous buffer (not shown in another pane), or else at
+    /// `fallback_buffer` with `fallback_point` and scrolled to the top.
+    fn repoint_panes_showing(&mut self, from: &str, fallback_buffer: &str, fallback_point: usize) {
+        let pane_ids: Vec<usize> = self
+            .panes
+            .iter()
+            .filter(|p| p.buffer == from)
+            .map(|p| p.id)
+            .collect();
+        for id in pane_ids {
+            let (target, point) = match self.pane_previous_buffer(id) {
+                Some(prev) => {
+                    let pt = self.doc(&prev).map_or(0, |d| d.selected_range.end);
+                    (prev, pt)
+                }
+                None => (fallback_buffer.to_string(), fallback_point),
+            };
+            if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+                pane.buffer = target;
+                pane.history.retain(|b| b != &pane.buffer && b != from);
+                pane.point = point;
+                pane.scroll = px(0.0);
+                pane.ephemeral_initial = false;
+            }
         }
     }
 
@@ -1348,13 +1384,15 @@ impl Editor {
             super::server::server_buffer_killed(doc.path.as_deref());
             self.end_redirect_to(name);
             self.lsp_close_document(&document_uri(&doc));
-            // Non-selected windows that showed it switch to the most recent
-            // other buffer (or the active one) rather than keep a dangling name.
+            // Non-selected windows that showed it switch to their own most
+            // recent live previous buffer, or else the most recent other
+            // buffer (or the active one) rather than keep a dangling name.
             let (shown, point) = match self.inactive.last() {
                 Some(d) => (d.name.clone(), d.selected_range.end),
                 None => (self.active.name.clone(), self.point()),
             };
             self.repoint_panes_showing(name, &shown, point);
+            self.forget_pane_history(name);
             self.drop_terminal_for_buffer(name);
             self.sync_buffers();
             self.echo(format!("Killed {name}"), cx);

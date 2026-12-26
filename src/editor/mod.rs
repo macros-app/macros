@@ -1246,12 +1246,13 @@ struct ResizeDrag {
     axis: SplitAxis,
 }
 
-/// One window pane: a view onto a buffer with its own point and scroll. The
-/// selected pane's buffer is the live active buffer; other panes render from
-/// their buffer's inactive [`Document`]. This is the Emacs model — buffers are a
-/// shared pool, windows are views — adapted to Macros' single-active-buffer
-/// editor: only the selected pane is "live" (editable); switching panes
-/// (`other-window`) makes that pane's buffer active.
+/// One window pane: a view onto a buffer with its own point, scroll, and
+/// per-pane recent-buffer history. The selected pane's buffer is the live
+/// active buffer; other panes render from their buffer's inactive [`Document`].
+/// This is the Emacs model — buffers are a shared pool, windows are views —
+/// adapted to Macros' single-active-buffer editor: only the selected pane is
+/// "live" (editable); switching panes (`other-window`) makes that pane's buffer
+/// active.
 #[derive(Clone)]
 struct Pane {
     id: usize,
@@ -1259,6 +1260,71 @@ struct Pane {
     /// Saved point/scroll, used while this pane isn't the selected one.
     point: usize,
     scroll: Pixels,
+    /// Buffers previously displayed in this pane (most recent at the back).
+    history: Vec<String>,
+    /// When `true`, this pane was just created by a split-and-open command
+    /// (e.g. header split with `split-action = "term"`, `:new`,
+    /// `open-file-other-window`) whose initial cloned buffer is a transient
+    /// placeholder and should not be recorded in `history` when replaced.
+    ephemeral_initial: bool,
+}
+
+impl Pane {
+    fn new(id: usize, buffer: String, point: usize, scroll: Pixels) -> Self {
+        Self {
+            id,
+            buffer,
+            point,
+            scroll,
+            history: Vec::new(),
+            ephemeral_initial: false,
+        }
+    }
+
+    /// Transition this pane to display `next`, recording its previous buffer in
+    /// `history` unless this is a no-op or replaces a transient split seed.
+    fn show_buffer(&mut self, next: String) {
+        if self.buffer == next {
+            self.ephemeral_initial = false;
+            return;
+        }
+        let prev = std::mem::replace(&mut self.buffer, next);
+        if self.ephemeral_initial {
+            self.ephemeral_initial = false;
+        } else if !prev.is_empty() {
+            self.history.retain(|b| b != &prev);
+            self.history.push(prev);
+        }
+        let current = &self.buffer;
+        self.history.retain(|b| b != current);
+    }
+
+    /// Rename every reference to `old` (current buffer and history) to `new`,
+    /// preserving most-recent ordering and removing duplicates.
+    fn rename_buffer(&mut self, old: &str, new: &str) {
+        if self.buffer == old {
+            self.buffer = new.to_string();
+        }
+        for entry in &mut self.history {
+            if entry == old {
+                *entry = new.to_string();
+            }
+        }
+        let current = self.buffer.clone();
+        let mut deduped = Vec::with_capacity(self.history.len());
+        for entry in self.history.drain(..).rev() {
+            if entry != current && !deduped.contains(&entry) {
+                deduped.push(entry);
+            }
+        }
+        deduped.reverse();
+        self.history = deduped;
+    }
+
+    /// Remove `name` from this pane's history.
+    fn forget_history(&mut self, name: &str) {
+        self.history.retain(|b| b != name);
+    }
 }
 
 /// Parse a yasnippet template into its plain text plus its tab-stop fields as
@@ -1771,12 +1837,7 @@ impl Editor {
             ),
             mode_line_slots: HashMap::new(),
             mode_line_format: default_mode_line_format(),
-            panes: vec![Pane {
-                id: 0,
-                buffer: "*scratch*".to_string(),
-                point: 0,
-                scroll: px(0.),
-            }],
+            panes: vec![Pane::new(0, "*scratch*".to_string(), 0, px(0.))],
             layout: WindowLayout::Leaf(0),
             selected_pane: 0,
             last_pane: None,
