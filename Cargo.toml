@@ -155,13 +155,12 @@ gix = { version = "0.91.0", default-features = false, features = ["blame", "revi
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# macOS-only: NSSpellChecker bindings for the native spellcheck backend
-# (src/spell.rs, driving scheme/spell.scm). All three crates are already in
-# the tree transitively via gpui, so these add no new compilation units —
-# they only surface the AppKit spell-checking API to this crate.
+# macOS-only: AppKit bindings for native spell checking (`src/spell.rs`) and
+# native menu customization (`src/menus.rs`). All three crates are already in
+# the tree transitively via gpui, so these add no new compilation units.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSValue", "NSTextCheckingResult", "NSOrthography"] }
-objc2-app-kit = { version = "0.3", features = ["NSSpellChecker", "block2"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSValue", "NSTextCheckingResult", "NSOrthography", "NSNotification", "NSObjCRuntime", "NSOperation", "block2"] }
+objc2-app-kit = { version = "0.3", features = ["NSSpellChecker", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSUserInterfaceItemIdentification", "block2"] }
 block2 = "0.6"
 
 # Lint policy. Every `unsafe` block must say why it is sound (`// SAFETY:`),

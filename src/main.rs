@@ -493,6 +493,7 @@ fn start_app(
     // and Linux read the same menus back via `cx.get_menus()` to paint the
     // in-window title-bar menu bar.
     cx.set_menus(menus::app_menus());
+    menus::configure_native_menus();
     cx.set_dock_menu(vec![MenuItem::action("New Window", menus::NewWindow)]);
     menus::register_menu_actions(cx, open_workspace_window);
 

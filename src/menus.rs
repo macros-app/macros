@@ -8,9 +8,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{
-    App, KeyBinding, Menu, MenuItem, PathPromptOptions, SystemMenuType, WindowHandle, actions,
-};
+use gpui::{App, KeyBinding, Menu, MenuItem, PathPromptOptions, WindowHandle, actions};
 
 use crate::script::EditorCommand;
 use crate::settings_window::{
@@ -78,27 +76,21 @@ actions!(
 /// its title with the bundle name). On Windows and Linux, the in-window title
 /// bar renders the exact same menus from `cx.get_menus()`.
 pub fn app_menus() -> Vec<Menu> {
-    let mut app_items = vec![
-        MenuItem::action("About Macros", AboutMacros),
-        MenuItem::action("Check for Updates…", CheckForUpdates),
-        MenuItem::separator(),
-        MenuItem::action("Settings…", OpenSettings),
-        MenuItem::action("Languages & LSP…", OpenLanguagesSettings),
-        MenuItem::action("Plugins…", OpenPluginsSettings),
-        MenuItem::action("Secrets…", OpenSecretsSettings),
-        MenuItem::action("Open init.scm", OpenInitScm),
-    ];
-    if cfg!(target_os = "macos") {
-        app_items.push(MenuItem::separator());
-        app_items.push(MenuItem::os_submenu("Services", SystemMenuType::Services));
-    }
-    app_items.push(MenuItem::separator());
-    app_items.push(MenuItem::action("Quit Macros", Quit));
-
     vec![
         Menu {
             name: "Macros".into(),
-            items: app_items,
+            items: vec![
+                MenuItem::action("About Macros", AboutMacros),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Languages & LSP…", OpenLanguagesSettings),
+                MenuItem::action("Plugins…", OpenPluginsSettings),
+                MenuItem::action("Secrets…", OpenSecretsSettings),
+                MenuItem::action("Open init.scm", OpenInitScm),
+                MenuItem::separator(),
+                MenuItem::action("Quit Macros", Quit),
+            ],
             disabled: false,
         },
         Menu {
@@ -182,6 +174,216 @@ pub fn app_menus() -> Vec<Menu> {
             disabled: false,
         },
     ]
+}
+
+/// Apply platform-specific adjustments to the installed native menu bar.
+///
+/// On macOS, AppKit automatically augments the `Edit` menu with Apple
+/// Intelligence's **Writing Tools** submenu; this disables automatic insertion
+/// (macOS 15.2+) and removes any Writing Tools item AppKit injects.
+pub fn configure_native_menus() {
+    #[cfg(target_os = "macos")]
+    macos_native::disable_edit_writing_tools();
+}
+
+/// Returns `true` when an `NSMenuItem`'s metadata identifies it as macOS's
+/// system-injected **Writing Tools** item or submenu.
+#[cfg(any(target_os = "macos", test))]
+fn is_writing_tools_descriptor(
+    title: &str,
+    identifier: Option<&str>,
+    has_show_writing_tools_action: bool,
+) -> bool {
+    has_show_writing_tools_action
+        || identifier.is_some_and(|id| id.contains("WritingTools"))
+        || title == "Writing Tools"
+}
+
+/// Given `(is_hidden, is_separator)` for each item in a menu, return the
+/// indices of leading, consecutive, or trailing visible separators that should
+/// be removed after stripping items.
+#[cfg(any(target_os = "macos", test))]
+fn orphan_separator_indices(items: &[(bool, bool)]) -> Vec<usize> {
+    let mut remove = Vec::new();
+    let mut prev_was_separator = true;
+    let mut last_visible_separator = None;
+
+    for (idx, &(is_hidden, is_separator)) in items.iter().enumerate() {
+        if is_hidden {
+            continue;
+        }
+        if is_separator {
+            if prev_was_separator {
+                remove.push(idx);
+            } else {
+                prev_was_separator = true;
+                last_visible_separator = Some(idx);
+            }
+        } else {
+            prev_was_separator = false;
+            last_visible_separator = None;
+        }
+    }
+
+    if let Some(trailing) = last_visible_separator {
+        remove.push(trailing);
+    }
+    remove
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2_app_kit::{
+        NSApplication, NSMenu, NSMenuDidAddItemNotification, NSMenuItem,
+        NSUserInterfaceItemIdentification,
+    };
+    #[allow(deprecated)]
+    use objc2_foundation::MainThreadMarker;
+    use objc2_foundation::{
+        NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
+        NSSelectorFromString, NSString,
+    };
+
+    use super::{is_writing_tools_descriptor, orphan_separator_indices};
+
+    thread_local! {
+        // Keeps the active `NSMenuDidAddItemNotification` observer registered
+        // for the lifetime of the Edit menu and unregisters any prior observer
+        // if `configure_native_menus` is called again.
+        static EDIT_MENU_OBSERVER_CLEANUP: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    fn is_writing_tools_item(item: &NSMenuItem) -> bool {
+        let show_wt_sel = NSSelectorFromString(&NSString::from_str("showWritingTools:"));
+        let has_wt_action = item.action() == Some(show_wt_sel)
+            || item.submenu().is_some_and(|sub| {
+                sub.itemArray()
+                    .iter()
+                    .any(|child| child.action() == Some(show_wt_sel))
+            });
+        let title = item.title().to_string();
+        let identifier = item.identifier().map(|id| id.to_string());
+        is_writing_tools_descriptor(&title, identifier.as_deref(), has_wt_action)
+    }
+
+    pub(super) fn disable_automatic_writing_tools(menu: &NSMenu) {
+        let set_auto_sel = NSSelectorFromString(&NSString::from_str(
+            "setAutomaticallyInsertsWritingToolsItems:",
+        ));
+        if menu.respondsToSelector(set_auto_sel) {
+            menu.setAutomaticallyInsertsWritingToolsItems(false);
+        }
+    }
+
+    pub(super) fn strip_writing_tools_items(menu: &NSMenu) -> bool {
+        let wt_items: Vec<_> = menu
+            .itemArray()
+            .into_iter()
+            .filter(|item| is_writing_tools_item(item))
+            .collect();
+        if wt_items.is_empty() {
+            return false;
+        }
+        for item in wt_items {
+            menu.removeItem(&item);
+        }
+
+        let remaining = menu.itemArray();
+        let flags: Vec<(bool, bool)> = remaining
+            .iter()
+            .map(|item| (item.isHidden(), item.isSeparatorItem()))
+            .collect();
+        for idx in orphan_separator_indices(&flags).into_iter().rev() {
+            menu.removeItem(&remaining.objectAtIndex(idx));
+        }
+        true
+    }
+
+    fn with_edit_menu<R>(mtm: MainThreadMarker, f: impl FnOnce(&NSMenu) -> R) -> Option<R> {
+        let app = NSApplication::sharedApplication(mtm);
+        let main_menu = app.mainMenu()?;
+        for item in main_menu.itemArray() {
+            if let Some(submenu) = item.submenu()
+                && (submenu.title().to_string() == "Edit" || item.title().to_string() == "Edit")
+            {
+                return Some(f(&submenu));
+            }
+        }
+        None
+    }
+
+    pub fn disable_edit_writing_tools() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        with_edit_menu(mtm, |edit_menu| {
+            disable_automatic_writing_tools(edit_menu);
+            strip_writing_tools_items(edit_menu);
+
+            let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let found = with_edit_menu(mtm, |edit_menu| {
+                    let mut any = false;
+                    for item in edit_menu.itemArray() {
+                        if is_writing_tools_item(&item) {
+                            // Hide synchronously without mutating `itemArray`
+                            // re-entrantly while AppKit is inserting items.
+                            item.setHidden(true);
+                            any = true;
+                        }
+                    }
+                    any
+                })
+                .unwrap_or(false);
+
+                if found {
+                    let cleanup = RcBlock::new(|| {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            with_edit_menu(mtm, |edit_menu| {
+                                strip_writing_tools_items(edit_menu);
+                            });
+                        }
+                    });
+                    // SAFETY: `cleanup` is a valid `RcBlock` retained by the
+                    // main operation queue until it executes on the main thread.
+                    unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&cleanup) };
+                }
+            });
+
+            let center = NSNotificationCenter::defaultCenter();
+            // SAFETY: `NSMenuDidAddItemNotification` is a valid AppKit
+            // notification name, `edit_menu` is a live `NSMenu`, and `block`
+            // is retained by the notification center until `removeObserver:`.
+            let observer = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSMenuDidAddItemNotification),
+                    Some(edit_menu.as_ref()),
+                    None,
+                    &block,
+                )
+            };
+
+            EDIT_MENU_OBSERVER_CLEANUP.with(|slot| {
+                let prev = slot.borrow_mut().replace(Box::new(move || {
+                    // SAFETY: `observer` is the opaque token returned by
+                    // `addObserverForName:object:queue:usingBlock:` above.
+                    unsafe {
+                        NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref())
+                    };
+                }));
+                if let Some(cleanup) = prev {
+                    cleanup();
+                }
+            });
+        });
+    }
 }
 
 /// Bind safe global app shortcuts (without clobbering Emacs/Evil/Helix `Ctrl-`
@@ -518,5 +720,121 @@ mod tests {
         assert!(has_item("View", "Toggle Buffer Bevels"));
         assert!(has_item("Window", "Buffer Multiplexer…"));
         assert!(has_item("Help", "Third-Party Licenses"));
+
+        // Ensure no macOS Services system submenu is included in any menu.
+        for menu in &menus {
+            for item in &menu.items {
+                assert!(
+                    !matches!(item, MenuItem::SystemMenu(_)),
+                    "unexpected system submenu in {}",
+                    menu.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn writing_tools_descriptor_matches_action_identifier_and_title() {
+        assert!(is_writing_tools_descriptor("Outils d'écriture", None, true));
+        assert!(is_writing_tools_descriptor(
+            "Localized",
+            Some("__NSTextViewContextSubmenuIdentifierWritingTools"),
+            false
+        ));
+        assert!(is_writing_tools_descriptor("Writing Tools", None, false));
+
+        assert!(!is_writing_tools_descriptor("Copy", Some("copy:"), false));
+        assert!(!is_writing_tools_descriptor(
+            "AutoFill",
+            Some("_NSMenuItemAutoFillIdentifier"),
+            false
+        ));
+        assert!(!is_writing_tools_descriptor(
+            "Emoji & Symbols",
+            Some("orderFrontCharacterPalette:"),
+            false
+        ));
+    }
+
+    #[test]
+    fn orphan_separator_indices_collapses_leading_duplicate_and_trailing_separators() {
+        // Leading, duplicate, and trailing separators are removed while valid
+        // middle separators and hidden items are preserved.
+        let items = [
+            (false, true),  // 0: leading sep -> remove
+            (false, false), // 1: Replace…
+            (false, true),  // 2: sep -> keep
+            (false, true),  // 3: duplicate sep -> remove
+            (true, false),  // 4: hidden item (ignored)
+            (false, false), // 5: AutoFill
+            (false, true),  // 6: trailing sep -> remove
+        ];
+        assert_eq!(orphan_separator_indices(&items), vec![0, 3, 6]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_strip_writing_tools_removes_system_writing_tools_items() {
+        use objc2_app_kit::{NSMenu, NSMenuItem};
+        #[allow(deprecated)]
+        use objc2_foundation::MainThreadMarker;
+        use objc2_foundation::{NSObjectProtocol, NSSelectorFromString, NSString};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            // Rust's default parallel test runner executes tests on worker
+            // threads; run with `--test-threads=1` to exercise live AppKit.
+            return;
+        };
+
+        let edit_menu = NSMenu::new(mtm);
+        edit_menu.setTitle(&NSString::from_str("Edit"));
+        macos_native::disable_automatic_writing_tools(&edit_menu);
+        let set_auto_sel = NSSelectorFromString(&NSString::from_str(
+            "setAutomaticallyInsertsWritingToolsItems:",
+        ));
+        if edit_menu.respondsToSelector(set_auto_sel) {
+            assert!(!edit_menu.automaticallyInsertsWritingToolsItems());
+        }
+
+        // SAFETY: `addItemWithTitle:action:keyEquivalent:` accepts valid
+        // strings and a `None` selector.
+        unsafe {
+            edit_menu.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str("Copy"),
+                None,
+                &NSString::from_str(""),
+            );
+        }
+        edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let wt_sel = NSSelectorFromString(&NSString::from_str("writingToolsItems"));
+        let sample_wt_available = NSMenuItem::separatorItem(mtm)
+            .class()
+            .metaclass()
+            .responds_to(wt_sel);
+        if sample_wt_available {
+            for item in NSMenuItem::writingToolsItems(mtm) {
+                edit_menu.addItem(&item);
+            }
+        } else {
+            // SAFETY: `showWritingTools:` is a valid selector and strings are live.
+            unsafe {
+                edit_menu.addItemWithTitle_action_keyEquivalent(
+                    &NSString::from_str("Writing Tools"),
+                    Some(NSSelectorFromString(&NSString::from_str(
+                        "showWritingTools:",
+                    ))),
+                    &NSString::from_str(""),
+                );
+            }
+        }
+
+        assert!(macos_native::strip_writing_tools_items(&edit_menu));
+        let titles: Vec<String> = edit_menu
+            .itemArray()
+            .iter()
+            .map(|i| i.title().to_string())
+            .collect();
+        assert_eq!(titles, vec!["Copy"]);
     }
 }
