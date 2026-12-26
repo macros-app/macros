@@ -42,7 +42,7 @@ pub use grammar::InstallSpec;
 pub use highlight::{
     BUNDLED_LANGUAGES, Edit, Face, Highlighter, HlSpan, LiteralSpan, bundled_extensions,
     language_for_extension, language_for_filename, parse_tree, tree_ancestors, tree_children,
-    tree_literal_spans, tree_ranges_of_kinds,
+    tree_comment_ranges, tree_literal_spans, tree_ranges_of_kinds,
 };
 
 /// Resolve a file path to a bundled or runtime-installed language id by

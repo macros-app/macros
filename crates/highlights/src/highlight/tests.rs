@@ -1740,3 +1740,35 @@ fn range_restricted_query_matches_the_full_slice() {
             .all(|s| s.range.start >= line2.start && s.range.end <= line2.end)
     );
 }
+
+#[test]
+fn tree_comment_ranges_extracts_and_clips_comments_across_languages() {
+    let rust_src =
+        "fn foo() {}\n// line comment\nlet x = \"not // a comment\";\n/* block\ncomment */\n";
+    let rust_tree = parse_tree("rust", rust_src).unwrap();
+    let all = tree_comment_ranges(&rust_tree, 0, rust_src.len());
+    let texts: Vec<&str> = all.iter().map(|&(s, e)| &rust_src[s..e]).collect();
+    assert_eq!(texts, vec!["// line comment", "/* block\ncomment */"]);
+
+    // Range pruning & clamping: only the overlapping slice of the block comment.
+    let block_start = rust_src.find("/* block").unwrap();
+    let partial = tree_comment_ranges(&rust_tree, block_start + 3, rust_src.len());
+    assert_eq!(partial.len(), 1);
+    assert_eq!(&rust_src[partial[0].0..partial[0].1], "block\ncomment */");
+
+    let py_src = "def f():\n    # python comment\n    return '# not a comment'\n";
+    let py_tree = parse_tree("python", py_src).unwrap();
+    let py_comments: Vec<&str> = tree_comment_ranges(&py_tree, 0, py_src.len())
+        .into_iter()
+        .map(|(s, e)| &py_src[s..e])
+        .collect();
+    assert_eq!(py_comments, vec!["# python comment"]);
+
+    let scm_src = "(define x 1)\n;; scheme comment\n";
+    let scm_tree = parse_tree("scheme", scm_src).unwrap();
+    let scm_comments: Vec<&str> = tree_comment_ranges(&scm_tree, 0, scm_src.len())
+        .into_iter()
+        .map(|(s, e)| &scm_src[s..e])
+        .collect();
+    assert_eq!(scm_comments, vec![";; scheme comment"]);
+}

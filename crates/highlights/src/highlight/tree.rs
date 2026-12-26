@@ -147,6 +147,38 @@ pub struct LiteralSpan {
     pub comment: bool,
 }
 
+/// Every comment span in `tree` overlapping `[start, end)`, outermost only,
+/// clamped to `[start, end]` and in document order. Prunes subtrees outside
+/// `[start, end)` so visible-region spell checking stays O(visible nodes).
+pub fn tree_comment_ranges(tree: &Tree, start: usize, end: usize) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        let n = cursor.node();
+        let n_start = n.start_byte();
+        let n_end = n.end_byte();
+        if n_end > start && n_start < end {
+            if n.kind().contains("comment") && n_start < n_end {
+                out.push((n_start.max(start), n_end.min(end)));
+            } else if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                continue 'walk;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    out
+}
+
 /// Every string literal and comment in the tree, outermost only and in
 /// document order — the spans the generic sexp reader treats as one unit, so
 /// a bracket inside `"(…"` or `// )` never unbalances `forward-sexp`.

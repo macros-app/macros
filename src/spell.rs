@@ -94,6 +94,99 @@ pub fn format_issues(issues: &[SpellIssue]) -> String {
     rows.join("\n")
 }
 
+/// Mask `region` (covering buffer bytes `[region_start, region_start + region.len())`)
+/// down to only the syntax comment spans in `comment_ranges`, replacing every
+/// non-comment byte with ASCII space while preserving `\n`, `\r`, and exact
+/// UTF-8 byte offsets. Inline backtick code spans (`` `...` ``) and URLs inside
+/// comments are also masked so identifiers and links in doc comments don't
+/// trigger false-positive misspellings.
+///
+/// Returns an empty string when `comment_ranges` has no overlap with `region`
+/// so callers can skip invoking the spell checker altogether.
+pub fn mask_to_comment_ranges(
+    region: &str,
+    region_start: usize,
+    comment_ranges: &[(usize, usize)],
+) -> String {
+    if region.is_empty() || comment_ranges.is_empty() {
+        return String::new();
+    }
+    let region_bytes = region.as_bytes();
+    let region_end = region_start.saturating_add(region_bytes.len());
+    let mut out = vec![b' '; region_bytes.len()];
+    for (i, &b) in region_bytes.iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            out[i] = b;
+        }
+    }
+    let mut copied_any = false;
+    for &(s, e) in comment_ranges {
+        let clamped_s = s.max(region_start).min(region_end);
+        let clamped_e = e.max(region_start).min(region_end);
+        if clamped_s >= clamped_e {
+            continue;
+        }
+        let mut rel_s = clamped_s - region_start;
+        let mut rel_e = clamped_e - region_start;
+        // Snap inward to UTF-8 char boundaries in case a caller passed an
+        // unaligned range.
+        while rel_s < rel_e && !region.is_char_boundary(rel_s) {
+            rel_s += 1;
+        }
+        while rel_e > rel_s && !region.is_char_boundary(rel_e) {
+            rel_e -= 1;
+        }
+        if rel_s >= rel_e {
+            continue;
+        }
+        out[rel_s..rel_e].copy_from_slice(&region_bytes[rel_s..rel_e]);
+        mask_comment_noise(&mut out[rel_s..rel_e]);
+        copied_any = true;
+    }
+    if !copied_any {
+        return String::new();
+    }
+    // SAFETY: `out` starts as pure ASCII (`' '`, `\n`, `\r`), every copied
+    // comment slice is valid UTF-8 from `region`, and `mask_comment_noise`
+    // only overwrites ASCII-delimited spans with ASCII spaces.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Overwrite single-line inline code spans (`` `...` ``) and `http(s)://` URLs
+/// inside a comment slice with ASCII spaces of the exact same byte length.
+fn mask_comment_noise(slice: &mut [u8]) {
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] == b'`' {
+            // Find a matching closing backtick on the same line.
+            let mut j = i + 1;
+            while j < slice.len() && slice[j] != b'`' && slice[j] != b'\n' && slice[j] != b'\r' {
+                j += 1;
+            }
+            if j < slice.len() && slice[j] == b'`' {
+                slice[i..=j].fill(b' ');
+                i = j + 1;
+                continue;
+            }
+        }
+        if slice[i..].starts_with(b"https://") || slice[i..].starts_with(b"http://") {
+            let mut j = i;
+            while j < slice.len()
+                && !matches!(
+                    slice[j],
+                    b' ' | b'\t' | b'\n' | b'\r' | b')' | b']' | b'>' | b'"' | b'\'' | b'`'
+                )
+            {
+                j += 1;
+            }
+            slice[i..j].fill(b' ');
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+}
+
 /// Whether the native backend exists on this platform.
 pub fn available() -> bool {
     cfg!(target_os = "macos")
@@ -153,6 +246,12 @@ mod native {
     where
         F: Fn(Vec<SpellIssue>) + Send + Sync + 'static,
     {
+        // `NSSpellChecker` is main-thread-affine and talks to AppKit XPC,
+        // which is unavailable on `cargo test` worker threads.
+        if cfg!(test) {
+            deliver(Vec::new());
+            return;
+        }
         let checker = NSSpellChecker::sharedSpellChecker();
         let ns = NSString::from_str(&text);
         let range = NSRange::new(0, ns.length());
@@ -400,5 +499,35 @@ mod tests {
         // threads), so only the availability probe is exercised here; the
         // check/suggest paths are covered by using spell-mode in the editor.
         assert!(super::available());
+    }
+
+    #[test]
+    fn mask_to_comment_ranges_preserves_utf8_byte_offsets_and_masks_code_noise() {
+        // Multi-byte UTF-8 ("café") outside comments becomes spaces of equal
+        // UTF-8 byte length so the trailing comment keeps its exact byte offset.
+        let src = "let café = 1; // wrld `ident_name` https://example.com/foo ok\nlet y = 2;\n";
+        let comment_start = src.find("// wrld").unwrap();
+        let comment_end = src.find('\n').unwrap();
+        let masked = super::mask_to_comment_ranges(src, 0, &[(comment_start, comment_end)]);
+        assert_eq!(masked.len(), src.len());
+        assert_eq!(masked.find("wrld"), src.find("wrld"));
+        assert_eq!(masked.find("ok"), src.find("ok"));
+        assert!(!masked.contains("café"));
+        assert!(!masked.contains("let"));
+        assert!(!masked.contains("ident_name"));
+        assert!(!masked.contains("example.com"));
+        // Newlines are preserved for line-oriented pipe checkers.
+        assert_eq!(masked.matches('\n').count(), src.matches('\n').count());
+
+        // No overlapping comments -> empty string (skip spell-check call).
+        assert_eq!(super::mask_to_comment_ranges(src, 0, &[]), "");
+        assert_eq!(
+            super::mask_to_comment_ranges(
+                "let y = 2;\n",
+                comment_end + 1,
+                &[(comment_start, comment_end)]
+            ),
+            ""
+        );
     }
 }

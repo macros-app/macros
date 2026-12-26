@@ -1038,3 +1038,97 @@ fn empty_hook_keys_drop_out_of_the_snapshot(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn spell_auto_enables_for_prose_and_code_comments_on_open_file(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("macros-spell-auto-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let org_path = dir.join("notes.org");
+    let md_path = dir.join("README.md");
+    let txt_path = dir.join("draft.txt");
+    let rs_path = dir.join("main.rs");
+    let json_path = dir.join("data.json");
+    std::fs::write(&org_path, "* Heading\nSome prose.\n").unwrap();
+    std::fs::write(&md_path, "# Title\nSome markdown.\n").unwrap();
+    std::fs::write(&txt_path, "Plain text.\n").unwrap();
+    std::fs::write(&rs_path, "// a comment\nfn main() {}\n").unwrap();
+    std::fs::write(&json_path, "{\"a\": 1}\n").unwrap();
+
+    let editor = setup(cx, "");
+    // Pin a no-op backend symbol so auto-enable runs deterministically on every
+    // OS (even Linux/Windows CI without aspell) without touching OS XPC.
+    run_cmd(&editor, cx, "(set! *spell-backend* 'test)");
+
+    for (path, label) in [(&org_path, "org"), (&md_path, "md"), (&txt_path, "txt")] {
+        editor.update(cx, |e, cx| {
+            e.apply_command(EditorCommand::OpenFile(path.to_string_lossy().into()), cx);
+        });
+        settle(&editor, cx);
+        editor.read_with(cx, |e, _| {
+            assert!(
+                e.active.modes.minor("spell-mode"),
+                "{label} file should auto-enable spell-mode: {:?}",
+                e.active.modes.names()
+            );
+            assert!(
+                !e.active.modes.minor("spell-prog-mode"),
+                "{label} file should not enable spell-prog-mode"
+            );
+            assert!(
+                e.status.contains("Visiting"),
+                "auto-enable must preserve Visiting status for {label}, got {:?}",
+                e.status
+            );
+        });
+    }
+
+    // Code file with a Tree-sitter grammar auto-enables `spell-prog-mode`.
+    editor.update(cx, |e, cx| {
+        e.apply_command(
+            EditorCommand::OpenFile(rs_path.to_string_lossy().into()),
+            cx,
+        );
+    });
+    settle(&editor, cx);
+    editor.read_with(cx, |e, _| {
+        assert!(
+            e.active.modes.minor("spell-prog-mode"),
+            "main.rs should auto-enable spell-prog-mode: {:?}",
+            e.active.modes.names()
+        );
+        assert!(!e.active.modes.minor("spell-mode"));
+        let ml: String = e
+            .mode_line_segments()
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect();
+        assert!(ml.contains("spell:prog"), "mode line: {ml}");
+    });
+
+    // Toggling `spell-mode` while `spell-prog-mode` is active swaps cleanly.
+    run_cmd(&editor, cx, "(spell-mode)");
+    editor.read_with(cx, |e, _| {
+        assert!(e.active.modes.minor("spell-mode"));
+        assert!(!e.active.modes.minor("spell-prog-mode"));
+    });
+    run_cmd(&editor, cx, "(spell-prog-mode)");
+    editor.read_with(cx, |e, _| {
+        assert!(e.active.modes.minor("spell-prog-mode"));
+        assert!(!e.active.modes.minor("spell-mode"));
+    });
+
+    // JSON is excluded from auto spell checking.
+    editor.update(cx, |e, cx| {
+        e.apply_command(
+            EditorCommand::OpenFile(json_path.to_string_lossy().into()),
+            cx,
+        );
+    });
+    settle(&editor, cx);
+    editor.read_with(cx, |e, _| {
+        assert!(!e.active.modes.minor("spell-mode"));
+        assert!(!e.active.modes.minor("spell-prog-mode"));
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

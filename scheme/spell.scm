@@ -12,14 +12,20 @@
 ;;     aspell` / `apt install aspell`). hunspell and enchant speak the same
 ;;     protocol — point at them with (spell-set-program ...).
 ;;
-;; `M-x spell-mode` toggles checking for the current buffer. While on, the
-;; visible region is rechecked (debounced) after every edit and misspellings
-;; are painted with the "spell-error" face (wavy underline). Evil normal mode:
+;; `M-x spell-mode` toggles full-buffer checking (spelling + grammar on macOS).
+;; `M-x spell-prog-mode` checks only syntax comments (powered by Tree-sitter)
+;; so code identifiers never trigger false-positive squiggles.
+;; By default, `spell-mode` auto-enables for prose files (.org, .md, .txt, …)
+;; and `spell-prog-mode` auto-enables for code buffers with a Tree-sitter
+;; grammar. While active, the visible region is rechecked (debounced) after
+;; every edit and misspellings are painted with the "spell-error" face (wavy
+;; underline). Evil / Helix normal mode:
 ;;   ] s  spell-next-error      [ s  spell-prev-error
 ;;   z =  spell-correct-word    z g  spell-learn-word-at-point
 ;;
 ;; From ~/.config/macros/init.scm:
-;;   (spell-auto-enable '(".org" ".md" ".txt"))   ; spell-mode on at find-file
+;;   (spell-auto-enable '(".org" ".md" ".txt"))   ; customize prose auto-enable ('() to disable)
+;;   (spell-auto-prog #f)                         ; disable auto spell-prog-mode in code files
 ;;   (spell-set-delay 600)                        ; recheck debounce (ms)
 ;;   (spell-set-program "hunspell" '("-a"))       ; alternative pipe checker
 
@@ -40,14 +46,24 @@
 (define *spell-grammar-errors* '())     ; ((start end text description suggestions) ...)
 (define *spell-errors-buffer* "")       ; buffer the ranges belong to
 (define *spell-suggest-cache* (hash))   ; word -> suggestions, from the last pipe pass
-(define *spell-auto-exts* '())          ; find-file auto-enable extensions
+(define *spell-auto-exts*
+  '(".org" ".md" ".markdown" ".txt" ".text" ".rst" ".adoc" ".asciidoc"))
+(define *spell-auto-prog* #t)           ; auto-enable spell-prog-mode in code files
+(define *spell-prog-exclude-languages* '("json" "markdown"))
 (define *spell-ignored* '())            ; words accepted for this session (both backends)
 (define *spell-ignored-grammar* '())    ; grammar phrases ignored for this session
 
-;; On/off is the buffer's mode stack (spell-mode is a real stack entry). Reads
-;; the PRE-command snapshot — see the caveat in minor-mode.scm — so code that
-;; runs in the same command as the toggle must not gate on it.
-(define (spell--on?) (minor-mode-active? 'spell-mode))
+;; On/off is the buffer's mode stack (`spell-mode` and `spell-prog-mode` are
+;; real stack entries). Reads the PRE-command snapshot — see the caveat in
+;; minor-mode.scm — so code that runs in the same command as the toggle must
+;; not gate on it.
+(define (spell--full-on?) (minor-mode-active? 'spell-mode))
+(define (spell--prog-on?) (minor-mode-active? 'spell-prog-mode))
+(define (spell--on?) (or (spell--full-on?) (spell--prog-on?)))
+(define (spell--active-kind)
+  (cond ((spell--prog-on?) 'prog)
+        ((spell--full-on?) 'full)
+        (else #f)))
 
 ;; The cached error lists, valid only for the buffer they were computed in.
 (define (spell--errors)
@@ -78,8 +94,12 @@
 (define (spell-set-delay ms) (set! *spell-delay* ms))
 
 ;; Turn spell-mode on automatically when a file with one of these extensions
-;; is opened: (spell-auto-enable '(".org" ".md" ".txt"))
+;; is opened (pass '() to disable): (spell-auto-enable '(".org" ".md" ".txt"))
 (define (spell-auto-enable exts) (set! *spell-auto-exts* exts))
+
+;; Turn spell-prog-mode (comments only) on automatically when visiting code
+;; files with a Tree-sitter grammar: (spell-auto-prog #t) / (spell-auto-prog #f)
+(define (spell-auto-prog on?) (set! *spell-auto-prog* (if on? #t #f)))
 
 ;; --- backend probe --------------------------------------------------------------
 (define (spell--pipe-program-exists?)
@@ -133,10 +153,10 @@
 ;; and the exact buffer text — it was computed against.
 (define *spell-native-fifo* '())
 
-(define (spell--check-native start text)
+(define (spell--check-native start text prog?)
   (set! *spell-native-fifo*
         (append *spell-native-fifo*
-                (list (list start (buffer-tick) (current-buffer)))))
+                (list (list start (buffer-tick) (current-buffer) prog?))))
   (spell-check-text text "spell--native-apply"))
 
 ;; Drop the first `n` elements of `lst` (safe if `lst` is shorter than `n`).
@@ -152,7 +172,8 @@
 (define (spell--native-apply rows)
   (unless (null? *spell-native-fifo*)
     (let* ((entry (car *spell-native-fifo*))
-           (base (nth entry 0)))
+           (base (nth entry 0))
+           (prog? (and (>= (length entry) 4) (nth entry 3))))
       (set! *spell-native-fifo* (cdr *spell-native-fifo*))
       (let loop ((lines (non-empty-lines rows)) (spell '()) (grammar '()))
         (if (null? lines)
@@ -163,11 +184,15 @@
                    (e (+ base (string->number (nth p 1))))
                    (text (nth p 2)))
               (if (and (>= (length p) 4) (equal? (nth p 3) "grammar"))
-                  (let ((desc (if (>= (length p) 5) (nth p 4) ""))
-                        (sugs (filter (lambda (x) (not (equal? x "")))
-                                      (spell--drop p 5))))
-                    (loop (cdr lines) spell
-                          (cons (list s e text desc sugs) grammar)))
+                  (if prog?
+                      ;; Comment fragments routinely omit subjects/punctuation;
+                      ;; keep spelling checks in `spell-prog-mode` and skip grammar.
+                      (loop (cdr lines) spell grammar)
+                      (let ((desc (if (>= (length p) 5) (nth p 4) ""))
+                            (sugs (filter (lambda (x) (not (equal? x "")))
+                                          (spell--drop p 5))))
+                        (loop (cdr lines) spell
+                              (cons (list s e text desc sugs) grammar))))
                   (loop (cdr lines)
                         (cons (list s e text) spell)
                         grammar))))))))
@@ -290,19 +315,32 @@
 
 ;; --- checking -------------------------------------------------------------------
 (define (spell--check-now)
-  (when (spell--on?) (spell--check-visible)))
+  (let ((kind (spell--active-kind)))
+    (when kind (spell--check-visible-kind kind))))
 
 ;; Unguarded: the enable path calls this directly, since its own snapshot
-;; still says the mode is off.
-(define (spell--check-visible)
+;; still says the mode is off. `kind` is `'full` (entire visible region) or
+;; `'prog` (syntax comments only, masked to preserve exact byte offsets).
+(define (spell--check-visible-kind kind)
   (let* ((region (spell--visible-region))
          (start (car region))
          (end (cdr region)))
     (when (> end start)
-      (let ((text (buffer-substring start end)))
-        (cond ((eq? *spell-backend* 'native) (spell--check-native start text))
-              ((eq? *spell-backend* 'pipe) (spell--check-pipe start text))
-              (else #f))))))
+      (let* ((prog? (eq? kind 'prog))
+             (text (if prog?
+                       (spell-comment-text start end)
+                       (buffer-substring start end))))
+        (if (equal? text "")
+            (begin
+              (spell--set-errors '())
+              (spell--set-grammar-errors '())
+              (spell--repaint))
+            (cond ((eq? *spell-backend* 'native) (spell--check-native start text prog?))
+                  ((eq? *spell-backend* 'pipe) (spell--check-pipe start text))
+                  (else #f)))))))
+
+(define (spell--check-visible)
+  (spell--check-visible-kind (if (spell--prog-on?) 'prog 'full)))
 
 (define spell--debounce
   (make-debounce "spell" 400 (lambda () (when (spell--on?) (spell--check-now)))))
@@ -319,21 +357,22 @@
         (spell--schedule)))))
 
 ;; --- mode stack entry ------------------------------------------------------------
-;; spell-mode is a real stack entry: the " spell" lighter renders from the mode
-;; line, C-h m lists it, and it survives a major-mode switch. Registered here
-;; with the raw primitive, not `define-minor-mode` — see spell-mode below.
+;; `spell-mode` and `spell-prog-mode` are real stack entries: their lighters
+;; render from the mode line, C-h m lists them, and they survive a major-mode
+;; switch. Registered here with the raw primitive, not `define-minor-mode` —
+;; see `spell--enable-kind` below.
 (register-minor-mode-def "spell-mode" " spell" #f)
+(register-minor-mode-def "spell-prog-mode" " spell:prog" #f)
 
 ;; The error cache is per-buffer; a switch rechecks the newly shown buffer
-;; (a no-op where the mode is off).
+;; (a no-op where neither mode is on).
 (define (spell--buffer-switch)
   (spell--schedule))
 
-;; --- the minor mode -----------------------------------------------------------------
+;; --- the minor modes ---------------------------------------------------------------
 ;; The per-edit and per-motion hooks are registered on FIRST enable, not at
-;; load: spell-mode is off by default, and an unregistered hook costs nothing
-;; (registered, it dispatches to the engine on every edit even when the guard
-;; then no-ops).
+;; load: an unregistered hook costs nothing (registered, it dispatches to the
+;; engine on every edit even when the guard then no-ops).
 (define *spell-hooks-registered* #f)
 (define (spell--ensure-hooks)
   (unless *spell-hooks-registered*
@@ -341,37 +380,77 @@
     (add-hook "after-change-functions" "spell--schedule")
     (add-hook "post-command-hook" "spell--follow-view")))
 
+(define (spell--clear-buffer-results)
+  (spell--set-errors '())
+  (spell--set-grammar-errors '())
+  (clear-overlay-faces-matching "spell-error")
+  (clear-overlay-faces-matching "grammar-error"))
+
 ;; Not `define-minor-mode`: its body runs BEFORE the stack push is queued and
-;; cannot veto it, but spell-mode must refuse to turn on when no checker
-;; backend exists. So the toggle calls enable-minor-mode / disable-minor-mode
-;; itself, only once it knows the flip will happen, and keeps its own
-;; messages. The editor fires spell-mode-hook from those primitives, as for
-;; any minor mode.
+;; cannot veto it, but spell-mode / spell-prog-mode must refuse to turn on when
+;; no checker backend exists. So the toggles call enable-minor-mode /
+;; disable-minor-mode themselves, only once they know the flip will happen, and
+;; keep their own messages. The editor fires spell-mode-hook /
+;; spell-prog-mode-hook from those primitives, as for any minor mode.
+(define (spell--enable-kind kind silent?)
+  (unless *spell-backend* (set! *spell-backend* (spell--resolve-backend)))
+  (if (not *spell-backend*)
+      (unless silent?
+        (message (string-append "spell-mode: no checker — install aspell, or "
+                                "(spell-set-program \"hunspell\" '(\"-a\"))")))
+      (let ((mode-name (if (eq? kind 'prog) "spell-prog-mode" "spell-mode")))
+        ;; `spell-mode` and `spell-prog-mode` are mutually exclusive per buffer.
+        (if (eq? kind 'prog)
+            (when (spell--full-on?) (disable-minor-mode "spell-mode"))
+            (when (spell--prog-on?) (disable-minor-mode "spell-prog-mode")))
+        (spell--ensure-hooks)
+        (enable-minor-mode mode-name)
+        (spell--check-visible-kind kind)
+        (unless silent?
+          (message (string-append mode-name " on ("
+                                  (symbol->string *spell-backend*) ")"))))))
+
 (define-command (spell-mode)
-  (if (spell--on?)
+  (if (spell--full-on?)
       (begin
         (disable-minor-mode "spell-mode")
-        (spell--set-errors '())
-        (spell--set-grammar-errors '())
-        (clear-overlay-faces-matching "spell-error")
-        (clear-overlay-faces-matching "grammar-error")
+        (spell--clear-buffer-results)
         (message "spell-mode off"))
+      (spell--enable-kind 'full #f)))
+
+(define-command (spell-prog-mode)
+  (if (spell--prog-on?)
       (begin
-        (unless *spell-backend* (set! *spell-backend* (spell--resolve-backend)))
-        (if (not *spell-backend*)
-            (message (string-append "spell-mode: no checker — install aspell, or "
-                                    "(spell-set-program \"hunspell\" '(\"-a\"))"))
-            (begin
-              (spell--ensure-hooks)
-              (enable-minor-mode "spell-mode")
-              (spell--check-visible)
-              (message (string-append "spell-mode on ("
-                                      (symbol->string *spell-backend*) ")")))))))
+        (disable-minor-mode "spell-prog-mode")
+        (spell--clear-buffer-results)
+        (message "spell-prog-mode off"))
+      (spell--enable-kind 'prog #f)))
+
+(define (spell--prose-buffer?)
+  (and (not (null? *spell-auto-exts*))
+       (or (ends-with-any? (string-downcase (buffer-path-or-name)) *spell-auto-exts*)
+           (member (major-mode) '("org" "markdown")))))
+
+(define (spell--prog-buffer?)
+  (let ((lang (buffer-language)))
+    (and *spell-auto-prog*
+         (not (equal? lang ""))
+         (not (member lang *spell-prog-exclude-languages*)))))
 
 (define (spell--maybe-auto-enable)
-  (when (and (not (null? *spell-auto-exts*)) (not (spell--on?)))
-    (when (ends-with-any? (buffer-path-or-name) *spell-auto-exts*)
-      (spell-mode))))
+  (unless (or (spell--on?)
+              (member (major-mode) '("hex" "grid" "term")))
+    (cond ((spell--prose-buffer?) (spell--enable-kind 'full #t))
+          ((spell--prog-buffer?) (spell--enable-kind 'prog #t))
+          (else #f))))
+
+;; Also enable full `spell-mode` when switching any buffer into Org or Markdown
+;; mode (e.g. a new unsaved scratch buffer), unless the user disabled prose
+;; auto-enable with `(spell-auto-enable '())`.
+(define (spell--maybe-auto-enable-prose)
+  (when (and (not (null? *spell-auto-exts*))
+             (not (spell--full-on?)))
+    (spell--enable-kind 'full #t)))
 
 ;; --- navigation -----------------------------------------------------------------
 (define (spell--error-after pos)
@@ -390,16 +469,18 @@
 ;; the buffer on demand — the whole-buffer "keep hitting next" flow. Skips
 ;; session-ignored words (the OS scan doesn't know about them).
 (define *spell-next-base* 0)
+(define *spell-next-prog* #f)
 (define (spell--native-next-apply rows)
   (let loop ((lines (non-empty-lines rows)))
     (if (null? lines)
         (message "No more spelling errors")
         (let* ((p (split-many (car lines) "\t"))
                (is-grammar (and (>= (length p) 4) (equal? (nth p 3) "grammar")))
-               (ignored (if is-grammar
-                            (member (nth p 2) *spell-ignored-grammar*)
-                            (member (nth p 2) *spell-ignored*))))
-          (if ignored
+               (skip (or (and is-grammar *spell-next-prog*)
+                         (if is-grammar
+                             (member (nth p 2) *spell-ignored-grammar*)
+                             (member (nth p 2) *spell-ignored*)))))
+          (if skip
               (loop (cdr lines))
               (goto-char (+ *spell-next-base* (string->number (nth p 0)))))))))
 
@@ -407,10 +488,17 @@
   (let ((e (spell--error-after (point))))
     (cond (e (goto-char (nth e 0)))
           ((eq? *spell-backend* 'native)
-           (let ((from (min (point-max) (+ (point) 1))))
-             (set! *spell-next-base* from)
-             (spell-check-text (buffer-substring from (point-max))
-                               "spell--native-next-apply")))
+           (let* ((from (min (point-max) (+ (point) 1)))
+                  (prog? (spell--prog-on?))
+                  (text (if prog?
+                            (spell-comment-text from (point-max))
+                            (buffer-substring from (point-max)))))
+             (if (equal? text "")
+                 (message "No more spelling errors")
+                 (begin
+                   (set! *spell-next-base* from)
+                   (set! *spell-next-prog* prog?)
+                   (spell-check-text text "spell--native-next-apply")))))
           (else (message "No more spelling errors")))))
 
 (define-command (spell-prev-error)
@@ -601,6 +689,8 @@
 ;; see spell--ensure-hooks. These two are infrequent and stay cheap.)
 (add-hook "buffer-switch-hook" "spell--buffer-switch")
 (add-hook "find-file-hook" "spell--maybe-auto-enable")
+(add-hook "org-mode-hook" "spell--maybe-auto-enable-prose")
+(add-hook "markdown-mode-hook" "spell--maybe-auto-enable-prose")
 
 ;; Modal keys go on BOTH Normal maps: `evil-normal` alone left Helix users with
 ;; no spell keys at all (the two styles have separate keymaps — see

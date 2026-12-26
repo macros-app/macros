@@ -809,6 +809,224 @@ fn spell_grammar_rows_paint_squiggles_and_answer_context_menu_queries() {
 }
 
 #[test]
+fn spell_prog_mode_checks_only_comments_and_skips_grammar() {
+    let (engine, _rx) = ScriptEngine::new();
+    for src in crate::runtime::startup_scripts() {
+        engine.eval(src).expect("a startup script failed to load");
+    }
+    let code = "fn wrld_ident() {\n    // mispelled `foo_bar` wrld\n    let zzq = 1;\n}\n";
+    let rope = Rope::from_str(code);
+    let tree = highlights::parse_tree("rust", code);
+    engine.set_snapshot(EditorSnapshot {
+        name: "lib.rs".into(),
+        language: "rust".into(),
+        major_mode: "rust".into(),
+        tick: 1,
+        text: rope.clone(),
+        tree: tree.clone(),
+        visible_lines: (0, 3),
+        minor_modes: "".into(),
+        ..Default::default()
+    });
+    let _ = engine.eval("(set! *spell-backend* 'native)").unwrap();
+
+    // Enabling `spell-prog-mode` pushes `spell-prog-mode` and sends ONLY
+    // comment-masked text (preserving exact byte offsets, masking code & backticks).
+    let cmds = engine.eval("(spell-prog-mode)").unwrap().commands;
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, EditorCommand::EnableMinorMode(n) if n == "spell-prog-mode")),
+        "{cmds:?}"
+    );
+    let (text, callback) = cmds
+        .iter()
+        .find_map(|c| match c {
+            EditorCommand::SpellCheck { text, callback } => Some((text.clone(), callback.clone())),
+            _ => None,
+        })
+        .expect("spell-prog-mode should queue a comment-masked check");
+    assert_eq!(text.len(), code.len());
+    assert!(
+        !text.contains("wrld_ident"),
+        "code must be masked: {text:?}"
+    );
+    assert!(
+        !text.contains("foo_bar"),
+        "backtick code must be masked: {text:?}"
+    );
+    assert!(!text.contains("zzq"), "code must be masked: {text:?}");
+    assert_eq!(text.find("mispelled"), code.find("mispelled"));
+    assert_eq!(text.find("wrld"), code.rfind("wrld"));
+
+    // Reply containing both a spelling error and a grammar error: `spell-prog-mode`
+    // paints the spelling error at exact byte offsets and suppresses grammar squiggles.
+    engine.set_snapshot(EditorSnapshot {
+        name: "lib.rs".into(),
+        language: "rust".into(),
+        major_mode: "rust".into(),
+        tick: 1,
+        text: rope,
+        tree,
+        visible_lines: (0, 3),
+        minor_modes: "spell-prog-mode".into(),
+        ..Default::default()
+    });
+    let mis_start = code.find("mispelled").unwrap();
+    let mis_end = mis_start + "mispelled".len();
+    let payload = format!(
+        "{mis_start}\t{mis_end}\tmispelled\n{mis_start}\t{mis_end}\tmispelled\tgrammar\tFragment\tFix"
+    );
+    let cmds = engine.call_action(&callback, Some(&payload));
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::OverlayFace { start, end, face }
+                if *start == mis_start && *end == mis_end && face == "spell-error"
+        )),
+        "expected spell-error at exact comment byte offset: {cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::OverlayFace { face, .. } if face == "grammar-error"
+        )),
+        "spell-prog-mode must suppress grammar squiggles: {cmds:?}"
+    );
+
+    // When the visible region has no comments at all, `spell-prog-mode` skips
+    // calling the spell checker and clears stale overlays.
+    let no_comments = "fn clean() { let x = 1; }\n";
+    let nc_rope = Rope::from_str(no_comments);
+    let nc_tree = highlights::parse_tree("rust", no_comments);
+    engine.set_snapshot(EditorSnapshot {
+        name: "lib.rs".into(),
+        language: "rust".into(),
+        major_mode: "rust".into(),
+        tick: 2,
+        text: nc_rope,
+        tree: nc_tree,
+        visible_lines: (0, 0),
+        minor_modes: "spell-prog-mode".into(),
+        ..Default::default()
+    });
+    let cmds = engine.eval("(spell--check-now)").unwrap().commands;
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, EditorCommand::SpellCheck { .. })),
+        "no comments visible should skip SpellCheck: {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(
+            |c| matches!(c, EditorCommand::ClearOverlayFacesMatching(f) if f == "spell-error")
+        )
+    );
+}
+
+#[test]
+fn spell_auto_enable_defaults_for_prose_and_code_files() {
+    let (engine, _rx) = ScriptEngine::new();
+    for src in crate::runtime::startup_scripts() {
+        engine.eval(src).expect("a startup script failed to load");
+    }
+    let _ = engine.eval("(set! *spell-backend* 'native)").unwrap();
+
+    // Prose files (.org, .md, .txt, .MD) auto-enable full `spell-mode` silently.
+    for (name, major, lang) in [
+        ("notes.org", "org", ""),
+        ("README.MD", "markdown", "markdown"),
+        ("draft.txt", "fundamental", ""),
+        ("guide.rst", "fundamental", ""),
+    ] {
+        engine.set_snapshot(EditorSnapshot {
+            name: name.into(),
+            path: format!("/tmp/{name}"),
+            major_mode: major.into(),
+            language: lang.into(),
+            text: Rope::from_str("hello world\n"),
+            visible_lines: (0, 0),
+            ..Default::default()
+        });
+        let cmds = engine.eval("(spell--maybe-auto-enable)").unwrap().commands;
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::EnableMinorMode(n) if n == "spell-mode")),
+            "{name} should auto-enable spell-mode: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(c, EditorCommand::Message(_))),
+            "auto-enable must not overwrite Visiting status: {cmds:?}"
+        );
+    }
+
+    // Code files with a Tree-sitter grammar auto-enable `spell-prog-mode` silently.
+    let rs = "// hello\nfn main() {}\n";
+    let rs_rope = Rope::from_str(rs);
+    let rs_tree = highlights::parse_tree("rust", rs);
+    engine.set_snapshot(EditorSnapshot {
+        name: "main.rs".into(),
+        path: "/tmp/main.rs".into(),
+        major_mode: "rust".into(),
+        language: "rust".into(),
+        text: rs_rope,
+        tree: rs_tree,
+        visible_lines: (0, 1),
+        ..Default::default()
+    });
+    let cmds = engine.eval("(spell--maybe-auto-enable)").unwrap().commands;
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, EditorCommand::EnableMinorMode(n) if n == "spell-prog-mode")),
+        "main.rs should auto-enable spell-prog-mode: {cmds:?}"
+    );
+
+    // JSON and hex/grid/term buffers do not auto-enable either spell mode.
+    for (name, major, lang) in [
+        ("data.json", "json", "json"),
+        ("bin.txt", "hex", ""),
+        ("sheet.csv", "grid", ""),
+        ("*terminal*", "term", ""),
+    ] {
+        engine.set_snapshot(EditorSnapshot {
+            name: name.into(),
+            path: format!("/tmp/{name}"),
+            major_mode: major.into(),
+            language: lang.into(),
+            text: Rope::from_str("{}\n"),
+            visible_lines: (0, 0),
+            ..Default::default()
+        });
+        let cmds = engine.eval("(spell--maybe-auto-enable)").unwrap().commands;
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::EnableMinorMode(_))),
+            "{name} ({major}) should not auto-enable spell checking: {cmds:?}"
+        );
+    }
+
+    // Users can opt out of either auto-enable independently.
+    let _ = engine
+        .eval("(spell-auto-enable '()) (spell-auto-prog #f)")
+        .unwrap();
+    engine.set_snapshot(EditorSnapshot {
+        name: "notes.org".into(),
+        path: "/tmp/notes.org".into(),
+        major_mode: "org".into(),
+        text: Rope::from_str("hello\n"),
+        visible_lines: (0, 0),
+        ..Default::default()
+    });
+    let cmds = engine.eval("(spell--maybe-auto-enable)").unwrap().commands;
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, EditorCommand::EnableMinorMode(_))),
+        "opting out must disable auto-enable: {cmds:?}"
+    );
+}
+
+#[test]
 fn spell_corrections_open_a_helm_session_with_actions() {
     let (engine, _rx) = ScriptEngine::new();
     for src in crate::runtime::startup_scripts() {

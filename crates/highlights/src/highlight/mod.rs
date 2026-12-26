@@ -19,8 +19,8 @@ pub use languages::{
     BUNDLED_LANGUAGES, bundled_extensions, language_for_extension, language_for_filename,
 };
 pub use tree::{
-    LiteralSpan, parse_tree, tree_ancestors, tree_children, tree_literal_spans,
-    tree_ranges_of_kinds,
+    LiteralSpan, parse_tree, tree_ancestors, tree_children, tree_comment_ranges,
+    tree_literal_spans, tree_ranges_of_kinds,
 };
 
 use indent::outdent_literals;

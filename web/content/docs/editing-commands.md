@@ -244,19 +244,22 @@ In a grid buffer, <kbd>C-x n n</kbd> and <kbd>C-x n w</kbd> keep their grid mean
 - `upcase-region` / `downcase-region` / `capitalize-region` (<kbd>M-x</kbd>) — change case of the active region (no-op without a region).
 - <kbd>M-u</kbd> / <kbd>M-l</kbd> / <kbd>M-c</kbd> (`upcase-word` / `downcase-word` / `capitalize-word`) — change case of the word at point (or the active region).
 
-## Live spell checking (`spell-mode`)
+## Live spell checking (`spell-mode` & `spell-prog-mode`)
 
-`M-x spell-mode` is a buffer-local minor mode (`spell` in the mode line) that underlines misspelled words with a wavy `spell-error` face. On macOS it uses native `NSSpellChecker` automatically; elsewhere (or if you prefer) it pipes to `aspell -a --encoding=utf-8` (retarget to `hunspell` or `enchant` via `(spell-set-program "hunspell" '("-a"))`).
+`M-x spell-mode` is a buffer-local minor mode (`spell` in the mode line) that underlines misspelled words with a wavy `spell-error` face (and grammar issues with `grammar-error` on macOS). `M-x spell-prog-mode` (`spell:prog` in the mode line) restricts spell checking to syntax comments via Tree-sitter — masking code identifiers, inline `` `backtick` `` spans, and URLs so only prose inside comments is checked.
+
+By default, `spell-mode` auto-enables for prose files (`.org`, `.md`, `.markdown`, `.txt`, `.text`, `.rst`, `.adoc`, `.asciidoc`, plus `org-mode` and `markdown-mode`), and `spell-prog-mode` auto-enables for code files with a Tree-sitter grammar. On macOS it uses native `NSSpellChecker` automatically; elsewhere (or if you prefer) it pipes to `aspell -a --encoding=utf-8` (retarget to `hunspell` or `enchant` via `(spell-set-program "hunspell" '("-a"))`).
 
 | Key (evil / helix) | Command | Action |
 | --- | --- | --- |
-| <kbd>M-x</kbd> | `spell-mode` | Toggle live spell checking in this buffer |
+| <kbd>M-x</kbd> | `spell-mode` | Toggle live full-buffer spell checking in this buffer |
+| <kbd>M-x</kbd> | `spell-prog-mode` | Toggle live comment-only spell checking (via Tree-sitter) in this buffer |
 | <kbd>] s</kbd> / <kbd>[ s</kbd> | `spell-next-error` / `spell-prev-error` | Jump to the next / previous misspelling |
 | <kbd>z =</kbd> | `spell-correct-word` | Pick a suggestion in Helm (<kbd>M-a</kbd> to add to dictionary or ignore this session) |
 | <kbd>z g</kbd> | `spell-learn-word-at-point` | Add the word at point to your personal dictionary |
 | <kbd>M-x</kbd> | `spell-ignore-word-at-point` | Ignore the word for this session |
 
-Configure in `init.scm` with `(spell-set-delay 400)` (debounce in ms) and `(spell-auto-enable '(".org" ".md" ".txt"))` to turn `spell-mode` on automatically for prose files.
+Configure in `init.scm` with `(spell-set-delay 400)` (debounce in ms), `(spell-auto-enable '(".org" ".md" ".txt"))` (or `'()` to disable prose auto-enable), and `(spell-auto-prog #f)` to disable automatic comment checking in code files.
 
 ## Typing
 

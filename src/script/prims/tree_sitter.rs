@@ -80,6 +80,25 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
     }
+    {
+        // `(ts-comment-ranges start end)` → flat `(start end …)` byte ranges of
+        // every syntax comment overlapping `[start, end)`, clamped to `[start, end]`,
+        // in document order; `()` without a syntax tree.
+        let shared = snapshot.clone();
+        reg.register_fn(
+            "ts-comment-ranges",
+            move |NonNeg(start): NonNeg, NonNeg(end): NonNeg| -> Vec<usize> {
+                let snap = shared.load();
+                let Some(tree) = snap.tree.as_ref() else {
+                    return Vec::new();
+                };
+                highlights::highlight::tree_comment_ranges(tree, start, end)
+                    .into_iter()
+                    .flat_map(|(s, e)| [s, e])
+                    .collect()
+            },
+        );
+    }
     register_binary(
         reg,
         queue,
