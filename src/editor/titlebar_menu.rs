@@ -22,12 +22,8 @@ pub(crate) const BUFFER_SWITCHER_HEADER_HEIGHT: f32 = 28.0;
 pub(crate) const BUFFER_SWITCHER_ROW_HEIGHT: f32 = 26.0;
 /// Trailing spacing (px) after each host section in the buffer switcher.
 pub(crate) const BUFFER_SWITCHER_GROUP_GAP: f32 = 4.0;
-/// Fixed height (px) of the pinned footer row ("Show Special Buffers").
-pub(crate) const BUFFER_SWITCHER_FOOTER_ROW_HEIGHT: f32 = 28.0;
-/// Total pinned footer chrome (1px hairline + 8px vertical padding + 1 row).
-const BUFFER_SWITCHER_FOOTER_HEIGHT: f32 = 9.0 + BUFFER_SWITCHER_FOOTER_ROW_HEIGHT;
 /// Vertical chrome overhead (px) for the buffer switcher panel (borders + bottom margin).
-const BUFFER_SWITCHER_CHROME_PADDING: f32 = 20.0;
+const BUFFER_SWITCHER_CHROME_PADDING: f32 = 24.0;
 
 /// Label for the default (local) tab group in the title-bar switcher.
 pub(crate) fn local_computer_label() -> &'static str {
@@ -49,39 +45,238 @@ fn host_display_from_url(url: &str) -> String {
         .to_string()
 }
 
+/// Strip any `host:` multiplexer prefix and trailing `<n>` uniquifier from a
+/// buffer name so special-buffer classification sees the underlying name.
+fn bare_buffer_name(name: &str) -> &str {
+    let bare = name.split_once(':').map_or(name, |(_, r)| r);
+    bare.rsplit_once('<')
+        .filter(|(_, suffix)| suffix.ends_with('>') && suffix.len() > 1)
+        .map_or(bare, |(prefix, _)| prefix)
+}
+
 /// Whether a buffer name follows the Emacs `*special*` naming convention
 /// (stripping any `host:` multiplexer prefix and trailing `<n>` uniquifier).
 fn is_special_buffer_name(name: &str) -> bool {
-    let bare = name.split_once(':').map_or(name, |(_, r)| r);
-    let base = bare
-        .rsplit_once('<')
-        .filter(|(_, suffix)| suffix.ends_with('>') && suffix.len() > 1)
-        .map_or(bare, |(prefix, _)| prefix);
+    let base = bare_buffer_name(name);
     base.starts_with('*') && base.ends_with('*') && base.len() > 1
 }
 
-/// Whether a local/proxy [`Document`] is a special buffer (hidden from the
-/// title-bar tabs and switcher unless `show_special_buffers` is enabled).
-/// Terminals are treated as normal user buffers and are always shown.
-fn is_special_doc(doc: &Document) -> bool {
-    if buffers::is_terminal_doc(doc) {
-        return false;
-    }
-    doc.special.is_some() || is_special_buffer_name(&doc.name)
+/// Visibility and workspace-priority tier for a buffer in the title bar and
+/// tab-group switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BufferTabTier {
+    /// Normal files, grids, hex buffers, terminals, and interactive first-class
+    /// tool buffers (`*magit*`, `*dired*`, `*Org Agenda*`, `*feeds-*`,
+    /// `*skim*`, `*ediff*`, `*Ibuffer*`, `*multiplexer*`, `*plot*`, `*anvil*`,
+    /// `*shell*`). Shown directly in the active tab group and switcher.
+    Primary = 0,
+    /// Workspace companion / auxiliary panes (`*dired-sidebar*`,
+    /// `*compilation*`, `*diagnostics*`, `*grep*`, `*occur*`, `*Help*`,
+    /// `*apropos*`, `*bindings*`, `*vundo*`, `*dap-*`, `*magit-diff*`,
+    /// `*magit-log*`, `*magit-commit*`, `*magit-blame*`, `*magit-stash*`,
+    /// `*org-roam-*`, `*Org Columns*`). Shown in the workspace hover popover
+    /// while visible in a pane, deprioritized behind `Primary` panes for
+    /// stacked icons and workspace labels, and hidden from standalone tabs when
+    /// backgrounded.
+    Companion = 1,
+    /// Internal / system buffers (`*scratch*`, `*Messages*`, `*which-key*`,
+    /// `*magit-process*`, `*Register List*`, `*licenses*`, `*skim-source*`, and
+    /// any unrecognized `*special*` buffer). Never shown as tabs in `Default`;
+    /// accessible via switcher search or the collapsible "Special" section.
+    Internal = 2,
+    /// Disposable startup/empty-state placeholder (`*welcome*`). Excluded from
+    /// tabs, the "Special" section, and workspace stacked icons/labels when
+    /// real panes exist.
+    Placeholder = 3,
 }
 
-/// Whether a remote [`BufferSummary`] is a special buffer (hidden unless
-/// `show_special_buffers` is enabled). Remote terminals are always shown.
-fn is_special_remote_summary(summary: &crate::multiplexer::protocol::BufferSummary) -> bool {
-    if summary.kind == crate::multiplexer::BufferKind::Terminal
-        || summary.special_mode.as_deref() == Some("term")
-        || matches!(summary.major_mode.as_str(), "term" | "term-mode")
-    {
-        return false;
+/// Classify a buffer into a [`BufferTabTier`] from its name, major/special
+/// modes, and terminal flag. Shared across local documents, remote proxies, and
+/// remote multiplexer summaries.
+fn classify_buffer_tier(
+    name: &str,
+    major_mode: &str,
+    special_mode: Option<&str>,
+    is_terminal: bool,
+    is_special_kind: bool,
+) -> BufferTabTier {
+    if is_terminal {
+        return BufferTabTier::Primary;
     }
-    summary.kind == crate::multiplexer::BufferKind::Special
-        || summary.special_mode.is_some()
-        || is_special_buffer_name(&summary.name)
+
+    let base = bare_buffer_name(name);
+    let lower_name = base.to_ascii_lowercase();
+    let norm_mode = |m: &str| {
+        let l = m.trim().to_ascii_lowercase();
+        l.strip_suffix("-mode").unwrap_or(&l).to_string()
+    };
+    let sm = special_mode.map(norm_mode);
+    let mm = norm_mode(major_mode);
+
+    // 1. Disposable startup placeholder (`*welcome*`).
+    if lower_name == "*welcome*" || sm.as_deref() == Some("welcome") || mm == "welcome" {
+        return BufferTabTier::Placeholder;
+    }
+
+    let looks_special = is_special_kind || special_mode.is_some() || is_special_buffer_name(name);
+    if !looks_special {
+        return BufferTabTier::Primary;
+    }
+
+    let inner = lower_name
+        .strip_prefix('*')
+        .and_then(|s| s.strip_suffix('*'));
+
+    // 2. Explicit internal / plumbing buffers (checked before mode-based rules
+    //    because e.g. `*licenses*` and `*Register List*` reuse `help-mode`, and
+    //    `*magit-process*` reuses `magit-log-mode`).
+    if let Some(inner) = inner
+        && matches!(
+            inner,
+            "scratch"
+                | "messages"
+                | "which-key"
+                | "magit-process"
+                | "register list"
+                | "licenses"
+                | "skim-source"
+        )
+    {
+        return BufferTabTier::Internal;
+    }
+    if matches!(sm.as_deref(), Some("which-key" | "skim-source"))
+        || matches!(mm.as_str(), "which-key" | "skim-source")
+    {
+        return BufferTabTier::Internal;
+    }
+
+    // 3. Explicit companion / auxiliary panes (checked before primary tool
+    //    rules so `*dired-sidebar*` and `*magit-diff*`/`*magit-log*` stay
+    //    companions rather than matching `*dired*`/`*magit*`).
+    if let Some(inner) = inner
+        && (inner == "dired-sidebar"
+            || inner == "compilation"
+            || inner == "diagnostics"
+            || inner == "grep"
+            || inner == "occur"
+            || inner == "xref"
+            || inner == "help"
+            || inner == "apropos"
+            || inner == "bindings"
+            || inner == "vundo"
+            || inner == "org columns"
+            || inner.starts_with("dap-")
+            || inner.starts_with("org-roam-")
+            || matches!(
+                inner,
+                "magit-diff" | "magit-log" | "magit-commit" | "magit-blame" | "magit-stash"
+            ))
+    {
+        return BufferTabTier::Companion;
+    }
+    if let Some(mode) = sm.as_deref().or((!mm.is_empty()).then_some(mm.as_str()))
+        && (mode == "dired-sidebar"
+            || mode == "compile"
+            || mode == "compilation"
+            || mode == "diagnostics"
+            || mode == "grep"
+            || mode == "occur"
+            || mode.starts_with("results")
+            || mode == "help"
+            || mode == "vundo"
+            || mode == "org-columns"
+            || mode.starts_with("dap")
+            || mode.starts_with("org-roam")
+            || matches!(mode, "magit-log" | "magit-diff"))
+    {
+        return BufferTabTier::Companion;
+    }
+
+    // 4. First-class interactive tool buffers.
+    if let Some(inner) = inner
+        && (matches!(
+            inner,
+            "magit"
+                | "dired"
+                | "org agenda"
+                | "ediff"
+                | "ibuffer"
+                | "multiplexer"
+                | "anvil"
+                | "shell"
+                | "eshell"
+                | "skim"
+                | "feeds"
+                | "feeds-search"
+                | "feeds-entry"
+                | "plot"
+                | "plot-demo"
+        ) || inner.starts_with("skim-")
+            || inner.starts_with("feeds-")
+            || inner.starts_with("plot"))
+    {
+        return BufferTabTier::Primary;
+    }
+    if let Some(mode) = sm.as_deref().or((!mm.is_empty()).then_some(mm.as_str()))
+        && matches!(
+            mode,
+            "magit-status"
+                | "magit"
+                | "dired"
+                | "wdired"
+                | "org-agenda"
+                | "feeds-search"
+                | "feeds-show"
+                | "skim"
+                | "ediff"
+                | "diff"
+                | "ibuffer"
+                | "multiplexer"
+                | "plot"
+                | "anvil"
+                | "shell"
+                | "eshell"
+        )
+    {
+        return BufferTabTier::Primary;
+    }
+
+    // 5. Fallback: unrecognized `*special*` / special buffers default to Internal.
+    BufferTabTier::Internal
+}
+
+/// Classify a local or remote-proxy [`Document`] into its [`BufferTabTier`].
+pub(crate) fn doc_tab_tier(doc: &Document) -> BufferTabTier {
+    let is_terminal = buffers::is_terminal_doc(doc);
+    let display_name = doc
+        .remote
+        .as_deref()
+        .map_or(doc.name.as_str(), |r| r.remote_name.as_str());
+    let is_special_kind = doc
+        .remote
+        .as_deref()
+        .is_some_and(|r| r.kind == crate::multiplexer::BufferKind::Special);
+    classify_buffer_tier(
+        display_name,
+        doc.modes.major(),
+        doc.special.as_deref(),
+        is_terminal,
+        is_special_kind,
+    )
+}
+
+/// Classify a remote [`BufferSummary`] into its [`BufferTabTier`].
+fn remote_summary_tab_tier(summary: &crate::multiplexer::protocol::BufferSummary) -> BufferTabTier {
+    let is_terminal = summary.kind == crate::multiplexer::BufferKind::Terminal
+        || summary.special_mode.as_deref() == Some("term")
+        || matches!(summary.major_mode.as_str(), "term" | "term-mode");
+    classify_buffer_tier(
+        &summary.name,
+        &summary.major_mode,
+        summary.special_mode.as_deref(),
+        is_terminal,
+        summary.kind == crate::multiplexer::BufferKind::Special,
+    )
 }
 
 /// Persistent editor state for the title-bar workspace/buffer switcher pill.
@@ -94,20 +289,25 @@ pub(crate) struct BufferSwitcherState {
     pub(crate) selected: Option<usize>,
     /// Vertical scroll offset in pixels over the scrollable group+row content.
     pub(crate) scroll_offset: f32,
-    /// Whether special buffers (`*scratch*`, `*Messages*`, `*magit*`, etc.)
-    /// appear in the title-bar tab strip and workspace dropdown. Off by default.
-    pub(crate) show_special_buffers: bool,
+    /// Whether the collapsible "Special" section in the tab-group switcher
+    /// dropdown is currently expanded (reset when the dropdown closes).
+    pub(crate) special_expanded: bool,
     /// Cached saved remote multiplexer hosts from `hosts.json` (never read in `render`).
     pub(crate) saved_hosts: Vec<SavedHost>,
 }
 
-/// Connection status of a host group in the buffer switcher.
+/// Connection status / kind of a section in the buffer switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferSwitcherHostStatus {
     Local,
     Connected,
     Connecting,
     Offline,
+    /// Collapsible bottom section holding local companion/internal special buffers.
+    Special {
+        expanded: bool,
+        count: usize,
+    },
 }
 
 /// Action executed when a selectable row in the buffer switcher is clicked or
@@ -159,7 +359,6 @@ pub struct BufferSwitcherView {
     pub trigger_subtitle: Option<SharedString>,
     pub trigger_remote: bool,
     pub open: bool,
-    pub show_special_buffers: bool,
     pub filter: String,
     pub cursor: usize,
     pub selected: Option<usize>,
@@ -248,10 +447,7 @@ struct SelectableSpan {
 /// Maximum scrollable viewport height (px) for the buffer switcher popover in a
 /// window of height `window_height` when anchored `top_offset` px from the top.
 pub(crate) fn buffer_switcher_max_viewport_height(window_height: f32, top_offset: f32) -> f32 {
-    let chrome = top_offset
-        + BUFFER_SWITCHER_SEARCH_HEIGHT
-        + BUFFER_SWITCHER_FOOTER_HEIGHT
-        + BUFFER_SWITCHER_CHROME_PADDING;
+    let chrome = top_offset + BUFFER_SWITCHER_SEARCH_HEIGHT + BUFFER_SWITCHER_CHROME_PADDING;
     let available = (window_height - chrome).max(BUFFER_SWITCHER_ROW_HEIGHT);
     available.min(BUFFER_SWITCHER_MAX_HEIGHT)
 }
@@ -304,6 +500,7 @@ impl Editor {
         self.buffer_switcher.cursor = 0;
         self.buffer_switcher.selected = None;
         self.buffer_switcher.scroll_offset = 0.0;
+        self.buffer_switcher.special_expanded = false;
     }
 
     pub(super) fn buffer_switcher_fold_menu(&mut self) {
@@ -381,7 +578,6 @@ impl Editor {
     fn buffer_switcher_groups(&self) -> (Vec<BufferSwitcherGroup>, Vec<BufferSwitcherRowAction>) {
         let needle = self.buffer_switcher.filter.trim().to_lowercase();
         let filtering = !needle.is_empty();
-        let show_special = self.buffer_switcher.show_special_buffers;
         let mut groups = Vec::new();
         let mut actions = Vec::new();
 
@@ -392,11 +588,12 @@ impl Editor {
                 || host_sub.is_some_and(|s| s.to_lowercase().contains(&needle))
         };
 
-        // 1. Default (local) tab group.
+        // 1. Default (local) tab group: Primary local buffers (files, grids,
+        //    hex, terminals, and interactive first-class tool buffers).
         let local_label = local_computer_label();
         let mut local_docs: Vec<&Document> = self
             .docs()
-            .filter(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
+            .filter(|d| d.remote.is_none() && doc_tab_tier(d) == BufferTabTier::Primary)
             .collect();
         local_docs.sort_by_key(|d| d.id);
 
@@ -509,7 +706,10 @@ impl Editor {
                 buffers.sort_by_key(|b| b.buf_id);
                 for summary in buffers {
                     seen_remote_ids.insert(summary.buf_id);
-                    if !show_special && is_special_remote_summary(&summary) {
+                    let tier = remote_summary_tab_tier(&summary);
+                    if tier == BufferTabTier::Placeholder
+                        || (!filtering && tier != BufferTabTier::Primary)
+                    {
                         continue;
                     }
                     if matches_filter(&alias, host_sub.as_deref(), &summary.name) {
@@ -526,7 +726,7 @@ impl Editor {
                         rows.push(BufferSwitcherRow {
                             label: summary.name.into(),
                             icon: Some(icon),
-                            dimmed: false,
+                            dimmed: tier != BufferTabTier::Primary,
                             modified: summary.modified,
                             active: is_active,
                             selectable_index: Some(sel_idx),
@@ -546,7 +746,10 @@ impl Editor {
                     if seen_remote_ids.contains(&remote.remote_buf_id) {
                         continue;
                     }
-                    if !show_special && is_special_doc(doc) {
+                    let tier = doc_tab_tier(doc);
+                    if tier == BufferTabTier::Placeholder
+                        || (!filtering && tier != BufferTabTier::Primary)
+                    {
                         continue;
                     }
                     if matches_filter(&alias, host_sub.as_deref(), &remote.remote_name) {
@@ -557,7 +760,8 @@ impl Editor {
                             label: remote.remote_name.clone().into(),
                             icon: Some(self.tab_icon_for_doc(doc)),
                             dimmed: remote.disconnected
-                                || status != BufferSwitcherHostStatus::Connected,
+                                || status != BufferSwitcherHostStatus::Connected
+                                || tier != BufferTabTier::Primary,
                             modified: doc.modified,
                             active: doc.id == self.active.id,
                             selectable_index: Some(sel_idx),
@@ -628,7 +832,7 @@ impl Editor {
                             }
                         }
                     }
-                    BufferSwitcherHostStatus::Local => {}
+                    BufferSwitcherHostStatus::Local | BufferSwitcherHostStatus::Special { .. } => {}
                 }
             }
 
@@ -641,6 +845,80 @@ impl Editor {
                     rows,
                 });
             }
+        }
+
+        // 3. Collapsible "Special" section for local companion & internal
+        //    buffers (`*scratch*`, `*Messages*`, `*Help*`, `*compilation*`,
+        //    etc.), excluding the disposable `*welcome*` placeholder. Always
+        //    searched and auto-expanded when filtering.
+        let mut special_docs: Vec<&Document> = self
+            .docs()
+            .filter(|d| {
+                d.remote.is_none()
+                    && matches!(
+                        doc_tab_tier(d),
+                        BufferTabTier::Companion | BufferTabTier::Internal
+                    )
+            })
+            .collect();
+        special_docs.sort_by_key(|d| d.id);
+
+        if filtering {
+            let mut special_rows = Vec::new();
+            for doc in special_docs {
+                if matches_filter("Special", None, &doc.name) {
+                    let sel_idx = actions.len();
+                    actions.push(BufferSwitcherRowAction::SwitchLocal(doc.name.clone()));
+                    special_rows.push(BufferSwitcherRow {
+                        label: doc.name.clone().into(),
+                        icon: Some(self.tab_icon_for_doc(doc)),
+                        dimmed: false,
+                        modified: doc.modified,
+                        active: doc.id == self.active.id,
+                        selectable_index: Some(sel_idx),
+                        action: Some(BufferSwitcherRowAction::SwitchLocal(doc.name.clone())),
+                    });
+                }
+            }
+            if !special_rows.is_empty() {
+                let count = special_rows.len();
+                groups.push(BufferSwitcherGroup {
+                    host_alias: None,
+                    label: SharedString::from("Special"),
+                    subtitle: None,
+                    status: BufferSwitcherHostStatus::Special {
+                        expanded: true,
+                        count,
+                    },
+                    rows: special_rows,
+                });
+            }
+        } else if !special_docs.is_empty() {
+            let count = special_docs.len();
+            let expanded = self.buffer_switcher.special_expanded;
+            let mut special_rows = Vec::new();
+            if expanded {
+                for doc in special_docs {
+                    let sel_idx = actions.len();
+                    actions.push(BufferSwitcherRowAction::SwitchLocal(doc.name.clone()));
+                    special_rows.push(BufferSwitcherRow {
+                        label: doc.name.clone().into(),
+                        icon: Some(self.tab_icon_for_doc(doc)),
+                        dimmed: false,
+                        modified: doc.modified,
+                        active: doc.id == self.active.id,
+                        selectable_index: Some(sel_idx),
+                        action: Some(BufferSwitcherRowAction::SwitchLocal(doc.name.clone())),
+                    });
+                }
+            }
+            groups.push(BufferSwitcherGroup {
+                host_alias: None,
+                label: SharedString::from("Special"),
+                subtitle: None,
+                status: BufferSwitcherHostStatus::Special { expanded, count },
+                rows: special_rows,
+            });
         }
 
         (groups, actions)
@@ -687,7 +965,6 @@ impl Editor {
                 trigger_subtitle,
                 trigger_remote,
                 open: false,
-                show_special_buffers: self.buffer_switcher.show_special_buffers,
                 filter: String::new(),
                 cursor: 0,
                 selected: None,
@@ -714,7 +991,6 @@ impl Editor {
             trigger_subtitle,
             trigger_remote,
             open: true,
-            show_special_buffers: self.buffer_switcher.show_special_buffers,
             filter: self.buffer_switcher.filter.clone(),
             cursor: self
                 .buffer_switcher
@@ -796,7 +1072,6 @@ impl Editor {
     ///   buffers (connected host's shared buffers ordered by `buf_id`, plus any
     ///   locally-open proxy buffers for that host not already listed).
     pub fn titlebar_tabs(&self) -> Vec<TitlebarTab> {
-        let show_special = self.buffer_switcher.show_special_buffers;
         if let Some(active_remote) = self.active.remote.as_deref() {
             let alias = &active_remote.host_alias;
             let conn = self.multiplexer_clients.connections.get(alias);
@@ -811,7 +1086,7 @@ impl Editor {
                 buffers.sort_by_key(|b| b.buf_id);
                 for summary in buffers {
                     seen_remote_ids.insert(summary.buf_id);
-                    if !show_special && is_special_remote_summary(&summary) {
+                    if remote_summary_tab_tier(&summary) != BufferTabTier::Primary {
                         continue;
                     }
                     let icon = self.tab_icon_for_remote_summary(&summary);
@@ -845,7 +1120,7 @@ impl Editor {
             let mut proxy_docs: Vec<&Document> = self
                 .docs()
                 .filter(|d| {
-                    (show_special || !is_special_doc(d))
+                    doc_tab_tier(d) == BufferTabTier::Primary
                         && d.remote.as_deref().is_some_and(|r| {
                             r.host_alias == *alias && !seen_remote_ids.contains(&r.remote_buf_id)
                         })
@@ -878,13 +1153,13 @@ impl Editor {
             tabs
         } else {
             // Simple single-workspace, single-pane mode: preserve stable
-            // document-id ordering across open local buffers so switching
-            // buffers without splits never reorders tabs.
+            // document-id ordering across open Primary local buffers (files,
+            // grids, hex, terminals, and interactive first-class tools).
             let single_pane_single_ws = self.workspace_tabs.len() == 1 && self.panes.len() == 1;
             if single_pane_single_ws {
                 let mut local_docs: Vec<&Document> = self
                     .docs()
-                    .filter(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
+                    .filter(|d| d.remote.is_none() && doc_tab_tier(d) == BufferTabTier::Primary)
                     .collect();
                 local_docs.sort_by_key(|d| d.id);
                 return local_docs
@@ -911,8 +1186,10 @@ impl Editor {
             }
 
             // Multi-panel workspace or multi-workspace mode: each workspace tab
-            // represents all panels in its view (collapsed stacked tilted icons
-            // in pane-open order + hover popover listing every panel).
+            // represents all real panels in its view. Primary panes take
+            // priority over companion/internal panes for the top stacked icon,
+            // workspace directory, and fallback label; the disposable `*welcome*`
+            // placeholder is omitted whenever any real pane is present.
             let mut tabs = Vec::new();
 
             for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
@@ -925,28 +1202,41 @@ impl Editor {
                 if panes_slice.is_empty() {
                     continue;
                 }
-                let mut ordered_panes: Vec<&Pane> = panes_slice.iter().collect();
-                ordered_panes.sort_by_key(|p| p.id);
+                let mut ordered_panes: Vec<(&Pane, &Document, BufferTabTier)> = panes_slice
+                    .iter()
+                    .map(|p| {
+                        let doc = self.doc_by_name(&p.buffer).unwrap_or(&self.active);
+                        (p, doc, doc_tab_tier(doc))
+                    })
+                    .collect();
+                ordered_panes.sort_by_key(|(p, _, _)| p.id);
 
-                let mut icons = Vec::with_capacity(ordered_panes.len());
-                let mut items = Vec::with_capacity(ordered_panes.len());
+                let has_non_placeholder = ordered_panes
+                    .iter()
+                    .any(|(_, _, tier)| *tier != BufferTabTier::Placeholder);
+                let visible_panes: Vec<(&Pane, &Document, BufferTabTier)> = if has_non_placeholder {
+                    ordered_panes
+                        .into_iter()
+                        .filter(|(_, _, tier)| *tier != BufferTabTier::Placeholder)
+                        .collect()
+                } else {
+                    ordered_panes
+                };
+
+                let any_primary = visible_panes
+                    .iter()
+                    .any(|(_, _, tier)| *tier == BufferTabTier::Primary);
+                if self.workspace_tabs.len() == 1 && visible_panes.len() == 1 && !any_primary {
+                    continue;
+                }
+
+                // Hover popover lists panes in natural pane-open order.
+                let mut items = Vec::with_capacity(visible_panes.len());
                 let mut any_modified = false;
-                let mut any_non_special = false;
-                let mut first_dir: Option<std::path::PathBuf> = None;
-
-                for pane in &ordered_panes {
-                    let doc = self.doc_by_name(&pane.buffer).unwrap_or(&self.active);
-                    if !is_special_doc(doc) {
-                        any_non_special = true;
-                    }
+                for (pane, doc, _) in &visible_panes {
                     if doc.modified {
                         any_modified = true;
                     }
-                    if first_dir.is_none() {
-                        first_dir = self.doc_directory(doc);
-                    }
-                    let icon = self.tab_icon_for_doc(doc);
-                    icons.push(icon);
                     items.push(self.tab_buffer_item_for_doc(
                         doc,
                         pane.id == selected_pane,
@@ -954,41 +1244,46 @@ impl Editor {
                     ));
                 }
 
-                if self.workspace_tabs.len() == 1
-                    && ordered_panes.len() == 1
-                    && !show_special
-                    && !any_non_special
-                {
-                    continue;
-                }
+                // Stacked icons, lead label, and directory prioritize Primary
+                // panes ahead of Companion/Internal panes so auxiliary splits
+                // (`*dired-sidebar*`, `*Help*`, `*compilation*`) never hijack
+                // the tab's front icon or title.
+                let mut prioritized = visible_panes.clone();
+                prioritized.sort_by_key(|(p, _, tier)| (*tier, p.id));
+
+                let icons: Vec<TabIcon> = prioritized
+                    .iter()
+                    .map(|(_, doc, _)| self.tab_icon_for_doc(doc))
+                    .collect();
+                let first_dir = prioritized
+                    .iter()
+                    .find_map(|(_, doc, _)| self.doc_directory(doc));
 
                 let primary_icon = icons.first().copied().unwrap_or(TabIcon::File);
-                let first_doc = self
-                    .doc_by_name(&ordered_panes[0].buffer)
-                    .unwrap_or(&self.active);
-                let (label, subtitle) = if ordered_panes.len() >= 2 {
+                let lead_doc = prioritized[0].1;
+                let (label, subtitle) = if visible_panes.len() >= 2 {
                     if let Some(dir) = &first_dir {
                         let folder = dir
                             .file_name()
                             .and_then(|n| n.to_str())
                             .filter(|s| !s.is_empty())
                             .map(str::to_string)
-                            .unwrap_or_else(|| first_doc.name.clone());
+                            .unwrap_or_else(|| lead_doc.name.clone());
                         (
                             SharedString::from(folder),
                             Some(SharedString::from(shorten_home_path(dir))),
                         )
                     } else {
                         (
-                            SharedString::from(first_doc.name.clone()),
+                            SharedString::from(lead_doc.name.clone()),
                             Some(SharedString::from(format!(
                                 "{} panels",
-                                ordered_panes.len()
+                                visible_panes.len()
                             ))),
                         )
                     }
                 } else {
-                    (SharedString::from(first_doc.name.clone()), None)
+                    (SharedString::from(lead_doc.name.clone()), None)
                 };
 
                 tabs.push(TitlebarTab {
@@ -1177,12 +1472,16 @@ impl Editor {
     ) {
         self.context_menu = None;
         self.buffer_switcher_fold();
-        let show_special = self.buffer_switcher.show_special_buffers;
         match host_alias {
             None => {
                 let local_name = if self.active.remote.is_some() {
                     self.docs()
-                        .find(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
+                        .find(|d| d.remote.is_none() && doc_tab_tier(d) == BufferTabTier::Primary)
+                        .or_else(|| {
+                            self.docs().find(|d| {
+                                d.remote.is_none() && doc_tab_tier(d) != BufferTabTier::Placeholder
+                            })
+                        })
                         .or_else(|| self.docs().find(|d| d.remote.is_none()))
                         .map(|d| d.name.clone())
                 } else {
@@ -1201,12 +1500,12 @@ impl Editor {
                     .get(alias)
                     .is_some_and(|c| c.connected);
                 if conn_connected {
-                    // Prefer the most recently visited visible proxy buffer for this host.
+                    // Prefer the most recently visited Primary proxy buffer for this host.
                     let existing_proxy = self
                         .docs()
                         .find_map(|d| {
                             let r = d.remote.as_deref()?;
-                            (r.host_alias == alias && (show_special || !is_special_doc(d)))
+                            (r.host_alias == alias && doc_tab_tier(d) == BufferTabTier::Primary)
                                 .then(|| d.name.clone())
                         })
                         .or_else(|| {
@@ -1226,7 +1525,9 @@ impl Editor {
                             .and_then(|c| {
                                 c.remote_buffers
                                     .iter()
-                                    .filter(|b| show_special || !is_special_remote_summary(b))
+                                    .filter(|b| {
+                                        remote_summary_tab_tier(b) == BufferTabTier::Primary
+                                    })
                                     .min_by_key(|b| b.buf_id)
                                     .or_else(|| c.remote_buffers.iter().min_by_key(|b| b.buf_id))
                                     .map(|b| b.name.clone())
@@ -1406,14 +1707,25 @@ impl Editor {
         self.new_empty_buffer(cx);
     }
 
-    /// Toggle whether special buffers (`*scratch*`, `*Messages*`, `*magit*`,
-    /// etc.) are shown in the title-bar tab strip and workspace dropdown.
-    /// Keeps the dropdown open so the user immediately sees the updated list.
-    pub fn buffer_switcher_toggle_special_buffers(&mut self, cx: &mut Context<Self>) {
+    /// Expand or collapse the "Special" section at the bottom of the tab-group
+    /// switcher dropdown, keeping the dropdown open.
+    pub fn buffer_switcher_toggle_special_section(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
-        self.buffer_switcher.show_special_buffers = !self.buffer_switcher.show_special_buffers;
+        self.buffer_switcher.special_expanded = !self.buffer_switcher.special_expanded;
         self.buffer_switcher.selected = None;
-        self.buffer_switcher.scroll_offset = 0.0;
+        let viewport_h = self
+            .buffer_switcher_max_viewport_height
+            .get()
+            .max(BUFFER_SWITCHER_ROW_HEIGHT);
+        let (groups, _) = self.buffer_switcher_groups();
+        let (content_height, _) = buffer_switcher_layout(&groups);
+        let max_scroll = buffer_switcher_max_scroll(content_height, viewport_h);
+        if self.buffer_switcher.special_expanded {
+            self.buffer_switcher.scroll_offset = max_scroll;
+        } else {
+            self.buffer_switcher.scroll_offset =
+                self.buffer_switcher.scroll_offset.clamp(0.0, max_scroll);
+        }
         cx.notify();
     }
 
@@ -1691,17 +2003,18 @@ mod tests {
             assert!(!closed.trigger_remote);
             assert!(closed.trigger_subtitle.is_none());
 
-            // Opening scrolls the active last buffer into view and includes local + remote groups.
+            // Opening scrolls the active last buffer into view and includes Default,
+            // remote host, and collapsed Special (*scratch*) sections.
             e.buffer_switcher_toggle(cx);
             assert!(e.titlebar_dropdown_open());
             let open = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
             assert!(open.open);
             assert!(open.content_height > open.max_viewport_height);
             assert!(open.scroll_offset > 0.0);
-            assert_eq!(open.groups.len(), 2);
+            assert_eq!(open.groups.len(), 3);
             assert_eq!(open.groups[0].label.as_ref(), local_computer_label());
             assert_eq!(open.groups[0].status, BufferSwitcherHostStatus::Local);
-            // 14 created normal buffers (*scratch* is hidden by default).
+            // 14 created normal buffers (*scratch* sits in collapsed Special).
             assert_eq!(open.groups[0].rows.len(), 14);
             assert_eq!(open.groups[1].label.as_ref(), "workstation");
             assert_eq!(open.groups[1].status, BufferSwitcherHostStatus::Offline);
@@ -1710,6 +2023,15 @@ mod tests {
                 open.groups[1].rows[0].action,
                 Some(BufferSwitcherRowAction::ConnectHost { ref alias, .. }) if alias == "workstation"
             ));
+            assert_eq!(open.groups[2].label.as_ref(), "Special");
+            assert_eq!(
+                open.groups[2].status,
+                BufferSwitcherHostStatus::Special {
+                    expanded: false,
+                    count: 1,
+                }
+            );
+            assert!(open.groups[2].rows.is_empty());
 
             // Wheel scroll to top and bottom clamps cleanly.
             e.buffer_switcher_scroll(10_000.0, BUFFER_SWITCHER_MAX_HEIGHT, cx);
@@ -1775,14 +2097,22 @@ mod tests {
                 Some("kyles-mac-mini-rex.tail5582f.ts.net")
             );
 
-            // Local group must NOT include the remote proxy buffer.
-            assert_eq!(view.groups.len(), 2);
+            // Local group must NOT include the remote proxy buffer; collapsed
+            // Special section sits at the bottom holding `*scratch*`.
+            assert_eq!(view.groups.len(), 3);
             assert_eq!(view.groups[0].status, BufferSwitcherHostStatus::Local);
             assert!(
                 !view.groups[0]
                     .rows
                     .iter()
                     .any(|r| r.label.as_ref().contains("macros"))
+            );
+            assert_eq!(
+                view.groups[2].status,
+                BufferSwitcherHostStatus::Special {
+                    expanded: false,
+                    count: 1,
+                }
             );
 
             // Remote group shows both remote buffers with `macros` active and modified.
@@ -1960,22 +2290,117 @@ mod tests {
         });
     }
 
+    #[test]
+    fn buffer_tab_tier_classifies_tools_companions_internals_and_welcome() {
+        // Regular files and terminals -> Primary.
+        assert_eq!(
+            classify_buffer_tier("main.rs", "rust", None, false, false),
+            BufferTabTier::Primary
+        );
+        assert_eq!(
+            classify_buffer_tier("*terminal*", "term-mode", Some("term"), true, true),
+            BufferTabTier::Primary
+        );
+        // Interactive first-class tools -> Primary.
+        for (name, mode) in [
+            ("*magit*", "magit-status"),
+            ("*dired*", "dired-mode"),
+            ("*Org Agenda*", "org-agenda-mode"),
+            ("*feeds-search*", "feeds-search-mode"),
+            ("*feeds-entry*", "feeds-show-mode"),
+            ("*skim*", "skim-mode"),
+            ("*ediff*", "ediff-mode"),
+            ("*Ibuffer*", "ibuffer-mode"),
+            ("*multiplexer*", "multiplexer-mode"),
+            ("*plot*", "plot-mode"),
+            ("*anvil*", "fundamental"),
+            ("*shell*", "shell-mode"),
+        ] {
+            assert_eq!(
+                classify_buffer_tier(name, mode, Some(mode), false, true),
+                BufferTabTier::Primary,
+                "expected {name} ({mode}) to be Primary"
+            );
+        }
+        // Workspace companions -> Companion.
+        for (name, mode) in [
+            ("*dired-sidebar*", "dired-sidebar-mode"),
+            ("*compilation*", "compile-mode"),
+            ("*diagnostics*", "diagnostics-mode"),
+            ("*grep*", "grep-mode"),
+            ("*occur*", "occur-mode"),
+            ("*Help*", "help-mode"),
+            ("*apropos*", "help-mode"),
+            ("*bindings*", "help-mode"),
+            ("*vundo*", "vundo-mode"),
+            ("*dap-console*", "dap-console-mode"),
+            ("*magit-diff*", "magit-diff-mode"),
+            ("*magit-log*", "magit-log-mode"),
+            ("*magit-commit*", "magit-log-mode"),
+            ("*org-roam-backlinks*", "org-roam-backlinks-mode"),
+        ] {
+            assert_eq!(
+                classify_buffer_tier(name, mode, Some(mode), false, true),
+                BufferTabTier::Companion,
+                "expected {name} ({mode}) to be Companion"
+            );
+        }
+        // Internal / plumbing -> Internal.
+        for (name, mode) in [
+            ("*scratch*", "scheme"),
+            ("*Messages*", "fundamental"),
+            ("*which-key*", "which-key-mode"),
+            ("*magit-process*", "magit-log-mode"),
+            ("*Register List*", "help-mode"),
+            ("*licenses*", "help-mode"),
+            ("*skim-source*", "skim-source-mode"),
+            ("*unknown-internal*", "fundamental"),
+        ] {
+            assert_eq!(
+                classify_buffer_tier(name, mode, Some(mode), false, true),
+                BufferTabTier::Internal,
+                "expected {name} ({mode}) to be Internal"
+            );
+        }
+        // Disposable startup screen -> Placeholder.
+        assert_eq!(
+            classify_buffer_tier(
+                "*welcome*",
+                "welcome-mode",
+                Some("welcome-mode"),
+                false,
+                true
+            ),
+            BufferTabTier::Placeholder
+        );
+    }
+
     #[gpui::test]
-    fn special_buffers_hidden_by_default_and_toggled_live(cx: &mut TestAppContext) {
+    fn special_buffers_use_three_tiers_collapsible_section_and_search(cx: &mut TestAppContext) {
         crate::editor::test_context(cx);
         let ed = cx.new(Editor::new);
         ed.update(cx, |e, cx| {
-            // Normal file buffer + terminal buffer (not special) + special buffers.
+            // Normal file + terminal + Primary tool (*magit*) + Companion (*Help*,
+            // *compilation*) + Internal (*scratch*, *Messages*) + Placeholder (*welcome*).
             e.switch_to_doc(make_document("main.rs".into(), None, ""));
             let mut term_doc = make_document("zsh · macros".into(), None, "");
             term_doc.special = Some("term".into());
             e.switch_to_doc(term_doc);
             let mut magit_doc = make_document("*magit*".into(), None, "");
-            magit_doc.special = Some("magit".into());
+            magit_doc.special = Some("magit-status".into());
             e.switch_to_doc(magit_doc);
+            let mut help_doc = make_document("*Help*".into(), None, "");
+            help_doc.special = Some("help-mode".into());
+            e.switch_to_doc(help_doc);
+            let mut messages_doc = make_document("*Messages*".into(), None, "");
+            messages_doc.special = None;
+            e.switch_to_doc(messages_doc);
+            let mut welcome_doc = make_document("*welcome*".into(), None, "");
+            welcome_doc.special = Some("welcome-mode".into());
+            e.switch_to_doc(welcome_doc);
             e.switch_to_buffer("main.rs", cx);
 
-            // Remote host with one normal buffer, one terminal, and one special buffer.
+            // Remote host with file, terminal, Primary tool (*magit*), and Companion (*Help*).
             let handle = crate::multiplexer::client::MultiplexerClientHandle::closed_for_test();
             e.multiplexer_clients.connections.insert(
                 "mac-mini".into(),
@@ -2021,7 +2446,19 @@ mod tests {
                             modified: false,
                             read_only: true,
                             rev: 1,
-                            special_mode: Some("magit".into()),
+                            special_mode: Some("magit-status".into()),
+                            size_hint: 0,
+                        },
+                        crate::multiplexer::protocol::BufferSummary {
+                            buf_id: 4,
+                            name: "*Help*".into(),
+                            kind: crate::multiplexer::BufferKind::Special,
+                            major_mode: "help-mode".into(),
+                            path: None,
+                            modified: false,
+                            read_only: true,
+                            rev: 1,
+                            special_mode: Some("help-mode".into()),
                             size_hint: 0,
                         },
                     ],
@@ -2030,74 +2467,161 @@ mod tests {
                 },
             );
 
-            // Default: special buffers hidden in both tab bar and dropdown; terminals shown.
+            // 1. Title-bar tabs include files, terminals, and first-class tools (*magit*),
+            //    while excluding companions (*Help*), internals (*scratch*, *Messages*), and *welcome*.
+            let tabs: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(tabs, vec!["main.rs", "zsh · macros", "*magit*"]);
+
+            // 2. Switcher at rest: Default has Primary buffers, remote host has Primary
+            //    buffers, and bottom "Special" section is collapsed with count 3
+            //    (*scratch*, *Help*, *Messages* — NOT *welcome*).
             e.buffer_switcher_toggle(cx);
-            let view_off = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
-            assert!(!view_off.show_special_buffers);
-            let tabs_off: Vec<String> = e
+            let view_collapsed = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            assert_eq!(view_collapsed.groups.len(), 3);
+            let dd_local: Vec<&str> = view_collapsed.groups[0]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(dd_local, vec!["main.rs", "zsh · macros", "*magit*"]);
+            let dd_remote: Vec<&str> = view_collapsed.groups[1]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(dd_remote, vec!["app.rs", "*terminal*", "*magit*"]);
+            assert_eq!(view_collapsed.groups[2].label.as_ref(), "Special");
+            assert_eq!(
+                view_collapsed.groups[2].status,
+                BufferSwitcherHostStatus::Special {
+                    expanded: false,
+                    count: 3,
+                }
+            );
+            assert!(view_collapsed.groups[2].rows.is_empty());
+
+            // 3. Expanding the Special section keeps the dropdown open and lists
+            //    *scratch*, *Help*, and *Messages* (still excluding *welcome*),
+            //    without polluting the title-bar tabs.
+            e.buffer_switcher_toggle_special_section(cx);
+            let view_expanded = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            assert!(view_expanded.open);
+            assert_eq!(
+                view_expanded.groups[2].status,
+                BufferSwitcherHostStatus::Special {
+                    expanded: true,
+                    count: 3,
+                }
+            );
+            let special_rows: Vec<&str> = view_expanded.groups[2]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(special_rows, vec!["*scratch*", "*Help*", "*Messages*"]);
+            let tabs_still_clean: Vec<String> = e
                 .titlebar_tabs()
                 .into_iter()
                 .map(|t| t.label.to_string())
                 .collect();
-            assert_eq!(tabs_off, vec!["main.rs", "zsh · macros"]);
-            let dd_local_off: Vec<&str> = view_off.groups[0]
-                .rows
-                .iter()
-                .map(|r| r.label.as_ref())
-                .collect();
-            assert_eq!(dd_local_off, vec!["main.rs", "zsh · macros"]);
-            let dd_remote_off: Vec<&str> = view_off.groups[1]
-                .rows
-                .iter()
-                .map(|r| r.label.as_ref())
-                .collect();
-            assert_eq!(dd_remote_off, vec!["app.rs", "*terminal*"]);
+            assert_eq!(tabs_still_clean, vec!["main.rs", "zsh · macros", "*magit*"]);
 
-            // Toggle ON: keeps dropdown open and reveals special buffers everywhere.
-            e.buffer_switcher_toggle_special_buffers(cx);
-            let view_on = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
-            assert!(view_on.open);
-            assert!(view_on.show_special_buffers);
-            let tabs_on: Vec<String> = e
-                .titlebar_tabs()
-                .into_iter()
-                .map(|t| t.label.to_string())
-                .collect();
+            // 4. Closing and reopening resets Special back to collapsed.
+            e.titlebar_dropdown_close(cx);
+            e.buffer_switcher_toggle(cx);
             assert_eq!(
-                tabs_on,
-                vec!["*scratch*", "main.rs", "zsh · macros", "*magit*"]
+                e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT).groups[2].status,
+                BufferSwitcherHostStatus::Special {
+                    expanded: false,
+                    count: 3,
+                }
             );
-            let dd_local_on: Vec<&str> = view_on.groups[0]
-                .rows
-                .iter()
-                .map(|r| r.label.as_ref())
-                .collect();
-            assert_eq!(
-                dd_local_on,
-                vec!["*scratch*", "main.rs", "zsh · macros", "*magit*"]
-            );
-            let dd_remote_on: Vec<&str> = view_on.groups[1]
-                .rows
-                .iter()
-                .map(|r| r.label.as_ref())
-                .collect();
-            assert_eq!(dd_remote_on, vec!["app.rs", "*terminal*", "*magit*"]);
 
-            // Remote tabs also respect the toggle.
+            // 5. Filtering automatically matches and expands both local and remote
+            //    special buffers without expanding the section manually.
+            e.titlebar_dropdown_input("help", cx);
+            let filtered = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            assert_eq!(filtered.groups.len(), 2);
+            assert_eq!(filtered.groups[0].label.as_ref(), "mac-mini");
+            assert_eq!(filtered.groups[0].rows[0].label.as_ref(), "*Help*");
+            assert!(filtered.groups[0].rows[0].dimmed);
+            assert_eq!(filtered.groups[1].label.as_ref(), "Special");
+            assert_eq!(
+                filtered.groups[1].status,
+                BufferSwitcherHostStatus::Special {
+                    expanded: true,
+                    count: 1,
+                }
+            );
+            assert_eq!(filtered.groups[1].rows[0].label.as_ref(), "*Help*");
+
+            // Remote tabs also include *magit* (Primary) and hide *Help* (Companion).
+            e.titlebar_dropdown_close(cx);
             e.switch_to_doc(make_remote_proxy("mac-mini", 1, "app.rs"));
-            let remote_tabs_on: Vec<String> = e
+            let remote_tabs: Vec<String> = e
                 .titlebar_tabs()
                 .into_iter()
                 .map(|t| t.label.to_string())
                 .collect();
-            assert_eq!(remote_tabs_on, vec!["app.rs", "*terminal*", "*magit*"]);
-            e.buffer_switcher_toggle_special_buffers(cx);
-            let remote_tabs_off: Vec<String> = e
-                .titlebar_tabs()
-                .into_iter()
-                .map(|t| t.label.to_string())
+            assert_eq!(remote_tabs, vec!["app.rs", "*terminal*", "*magit*"]);
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_tab_prioritizes_primary_panes_over_companions_and_ignores_welcome(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Put a companion (*dired-sidebar*) in pane 0 and a real file in pane 1.
+            let mut sidebar = make_document("*dired-sidebar*".into(), None, "");
+            sidebar.special = Some("dired-sidebar-mode".into());
+            e.switch_to_doc(sidebar);
+
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right_pane = e.layout.leaves()[1];
+            e.select_pane(right_pane, cx);
+            let main_rs = make_document(
+                "main.rs".into(),
+                Some(std::path::PathBuf::from("/tmp/myproject/src/main.rs")),
+                "fn main() {}\n",
+            );
+            e.switch_to_doc(main_rs);
+
+            let tabs = e.titlebar_tabs();
+            assert_eq!(tabs.len(), 1);
+            // Primary pane (Rust) takes the front icon ahead of Folder (sidebar),
+            // and the workspace folder label comes from main.rs's directory.
+            assert_eq!(tabs[0].icons, vec![TabIcon::Rust, TabIcon::Folder]);
+            assert_eq!(tabs[0].icon, TabIcon::Rust);
+            assert_eq!(tabs[0].label.as_ref(), "src");
+            // Hover popover still exposes both panes in pane-open order.
+            let titles: Vec<&str> = tabs[0].buffers.iter().map(|b| b.title.as_ref()).collect();
+            assert_eq!(titles, vec!["*dired-sidebar*", "main.rs"]);
+
+            // If *welcome* is ever in pane 0 beside a real buffer, *welcome* is
+            // omitted from icons, popover, and panel count.
+            e.select_pane(e.layout.leaves()[0], cx);
+            let mut welcome = make_document("*welcome*".into(), None, "");
+            welcome.special = Some("welcome-mode".into());
+            e.switch_to_doc(welcome);
+
+            let tabs_with_welcome = e.titlebar_tabs();
+            assert_eq!(tabs_with_welcome.len(), 1);
+            assert_eq!(tabs_with_welcome[0].label.as_ref(), "main.rs");
+            assert!(tabs_with_welcome[0].subtitle.is_none());
+            assert_eq!(tabs_with_welcome[0].icons, vec![TabIcon::Rust]);
+            let titles: Vec<&str> = tabs_with_welcome[0]
+                .buffers
+                .iter()
+                .map(|b| b.title.as_ref())
                 .collect();
-            assert_eq!(remote_tabs_off, vec!["app.rs", "*terminal*"]);
+            assert_eq!(titles, vec!["main.rs"]);
         });
     }
 

@@ -9,9 +9,9 @@ use gpui::{
 };
 
 use crate::editor::{
-    BUFFER_SWITCHER_FOOTER_ROW_HEIGHT, BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT,
-    BUFFER_SWITCHER_ROW_HEIGHT, BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus,
-    BufferSwitcherView, TitlebarTab, TitlebarTabTarget,
+    BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT, BUFFER_SWITCHER_ROW_HEIGHT,
+    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus, BufferSwitcherView, TitlebarTab,
+    TitlebarTabTarget,
 };
 
 use super::*;
@@ -735,10 +735,9 @@ impl Workspace {
         )
     }
 
-    /// The unfolded workspace/buffer switcher popover: filter input at top,
-    /// scrollable host groups ("Default" + remote
-    /// multiplexer servers and their buffers), and a pinned footer toggle.
-    /// footer button at the bottom.
+    /// The unfolded tab-group/buffer switcher popover: filter input at top and
+    /// scrollable groups ("Default", remote multiplexer hosts, and a collapsible
+    /// "Special" section for internal/companion buffers).
     pub(super) fn render_buffer_switcher_menu(
         &self,
         view: &BufferSwitcherView,
@@ -900,8 +899,16 @@ impl Workspace {
                 list_col = list_col.pr(px(8.)).mt(px(-view.scroll_offset));
             }
             for (group_index, group) in view.groups.iter().enumerate() {
+                let is_special_section =
+                    matches!(group.status, BufferSwitcherHostStatus::Special { .. });
                 let header_icon = match group.status {
                     BufferSwitcherHostStatus::Local => "icons/layers.svg",
+                    BufferSwitcherHostStatus::Special { expanded: true, .. } => {
+                        "icons/chevron-down.svg"
+                    }
+                    BufferSwitcherHostStatus::Special {
+                        expanded: false, ..
+                    } => "icons/chevron-right.svg",
                     _ => "icons/globe.svg",
                 };
                 let host_alias = group.host_alias.clone();
@@ -924,7 +931,11 @@ impl Workspace {
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _ev, _window, cx| {
                             this.editor.update(cx, |editor, cx| {
-                                editor.buffer_switcher_select_host(host_alias.as_deref(), cx)
+                                if is_special_section {
+                                    editor.buffer_switcher_toggle_special_section(cx)
+                                } else {
+                                    editor.buffer_switcher_select_host(host_alias.as_deref(), cx)
+                                }
                             });
                             cx.stop_propagation();
                         }),
@@ -1007,6 +1018,14 @@ impl Workspace {
                             .flex_none()
                             .mr(px(2.))
                             .text_color(colors.dim.opacity(0.75)),
+                    ),
+                    BufferSwitcherHostStatus::Special { count, .. } => header.child(
+                        div()
+                            .flex_none()
+                            .mr(px(4.))
+                            .text_size(px(11.))
+                            .text_color(colors.dim.opacity(0.75))
+                            .child(SharedString::from(count.to_string())),
                     ),
                 };
                 list_col = list_col.child(header);
@@ -1142,81 +1161,9 @@ impl Workspace {
                         ),
                 );
             } else {
-                panel = panel.child(list_col);
+                panel = panel.child(list_col.pb_1());
             }
         }
-
-        // Pinned footer: Show Special Buffers toggle.
-        let show_special = view.show_special_buffers;
-        let toggle_track_bg = if show_special {
-            colors.prompt_color
-        } else {
-            search_bg
-        };
-        let toggle_border = if show_special {
-            colors.prompt_color
-        } else {
-            hairline.opacity(0.85)
-        };
-        let toggle_knob_bg = if show_special {
-            gpui::white()
-        } else {
-            colors.dim
-        };
-        let footer = div()
-            .flex_none()
-            .border_t_1()
-            .border_color(hairline)
-            .py_1()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("buffer-switcher-toggle-special-buffers")
-                    .h(px(BUFFER_SWITCHER_FOOTER_ROW_HEIGHT))
-                    .mx_1p5()
-                    .px_2()
-                    .rounded(px(6.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            this.editor.update(cx, |editor, cx| {
-                                editor.buffer_switcher_toggle_special_buffers(cx)
-                            });
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(SharedString::from("Show Special Buffers")),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(28.))
-                            .h(px(16.))
-                            .px(px(2.))
-                            .rounded_full()
-                            .bg(toggle_track_bg)
-                            .border_1()
-                            .border_color(toggle_border)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .when(show_special, |d| d.justify_end())
-                            .when(!show_special, |d| d.justify_start())
-                            .child(div().size(px(10.)).rounded_full().bg(toggle_knob_bg)),
-                    ),
-            );
-        panel = panel.child(footer);
 
         gpui::deferred(
             div()

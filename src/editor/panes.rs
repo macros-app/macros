@@ -855,7 +855,7 @@ impl Editor {
             self.active_workspace_idx -= 1;
         }
         for name in exclusive {
-            if name != "*scratch*" && self.has_buffer(&name) {
+            if !matches!(name.as_str(), "*scratch*" | "*Messages*") && self.has_buffer(&name) {
                 self.kill_buffer_named(&name, cx);
             }
         }
@@ -1393,27 +1393,49 @@ impl Editor {
         let action = cx
             .global::<crate::settings::Settings>()
             .split_action_for(major.as_deref());
+        // When `*welcome*` is the sole disposable startup screen, replace it
+        // in place instead of stranding `*welcome*` beside a new split.
+        let replace_welcome = self.panes.len() == 1 && self.active.name == "*welcome*";
         match action.trim() {
             "same" | "clone" => self.split_window(axis, cx),
-            "new" | "empty" => self.new_window_buffer(axis, cx),
+            "new" | "empty" => {
+                if replace_welcome {
+                    self.mark_pane_ephemeral(pane_id);
+                    self.new_empty_buffer(cx);
+                    self.clear_pane_ephemeral(pane_id);
+                } else {
+                    self.new_window_buffer(axis, cx);
+                }
+            }
             "scratch" => {
-                let new_id = self.next_pane_id;
-                self.split_window(axis, cx);
-                self.mark_pane_ephemeral(new_id);
-                self.select_pane(new_id, cx);
-                self.switch_to_buffer("*scratch*", cx);
-                self.clear_pane_ephemeral(new_id);
+                if replace_welcome {
+                    self.mark_pane_ephemeral(pane_id);
+                    self.switch_to_buffer("*scratch*", cx);
+                    self.clear_pane_ephemeral(pane_id);
+                } else {
+                    let new_id = self.next_pane_id;
+                    self.split_window(axis, cx);
+                    self.mark_pane_ephemeral(new_id);
+                    self.select_pane(new_id, cx);
+                    self.switch_to_buffer("*scratch*", cx);
+                    self.clear_pane_ephemeral(new_id);
+                }
             }
             cmd => {
                 let cmd = match cmd {
                     "" | "new-terminal" => "term",
                     other => other,
                 };
-                let new_id = self.next_pane_id;
-                self.split_window(axis, cx);
-                self.mark_pane_ephemeral(new_id);
-                self.select_pane(new_id, cx);
-                self.script.dispatch_action(cmd, None);
+                if replace_welcome {
+                    self.mark_pane_ephemeral(pane_id);
+                    self.script.dispatch_action(cmd, None);
+                } else {
+                    let new_id = self.next_pane_id;
+                    self.split_window(axis, cx);
+                    self.mark_pane_ephemeral(new_id);
+                    self.select_pane(new_id, cx);
+                    self.script.dispatch_action(cmd, None);
+                }
             }
         }
     }
@@ -2907,6 +2929,42 @@ mod tests {
             let new_id = e.layout.leaves()[1];
             assert_eq!(e.selected_pane, orig);
             assert!(!e.pane(new_id).unwrap().ephemeral_initial);
+        });
+    }
+
+    #[gpui::test]
+    fn pane_header_split_on_sole_welcome_replaces_in_place_and_close_tab_spares_messages(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+
+        ed.update(cx, |e, cx| {
+            let mut welcome = make_document("*welcome*".into(), None, "Welcome\n");
+            welcome.special = Some("welcome-mode".into());
+            e.switch_to_doc(welcome);
+            assert_eq!(e.layout.leaves().len(), 1);
+
+            // Default split action ("term") on sole *welcome* marks the pane ephemeral
+            // and dispatches in place instead of stranding *welcome* in a 2-pane split.
+            let orig = e.selected_pane;
+            e.pane_header_split(orig, SplitAxis::Horizontal, cx);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.pane(orig).unwrap().ephemeral_initial);
+
+            // Closing a workspace tab showing *Messages* must preserve *Messages*.
+            e.switch_to_doc(make_document("main.rs".into(), None, ""));
+            e.new_workspace_tab(cx);
+            let messages_ws_id = e.workspace_tabs[e.active_workspace_idx].id;
+            e.switch_to_doc(make_document("*Messages*".into(), None, "log entry\n"));
+            assert!(e.has_buffer("*Messages*"));
+            e.close_workspace_tab(messages_ws_id, cx);
+            assert!(
+                e.has_buffer("*Messages*"),
+                "closing a workspace tab should not kill *Messages*"
+            );
         });
     }
 }

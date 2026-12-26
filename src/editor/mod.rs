@@ -1139,9 +1139,8 @@ pub struct TransientView {
 
 pub use context_menu::{ContextMenuDot, ContextMenuRow, ContextMenuView};
 pub(crate) use titlebar_menu::{
-    BUFFER_SWITCHER_FOOTER_ROW_HEIGHT, BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT,
-    BUFFER_SWITCHER_ROW_HEIGHT, BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState,
-    buffer_switcher_max_viewport_height,
+    BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT, BUFFER_SWITCHER_ROW_HEIGHT,
+    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState, buffer_switcher_max_viewport_height,
 };
 pub use titlebar_menu::{
     BufferSwitcherHostStatus, BufferSwitcherView, TitlebarTab, TitlebarTabTarget,
