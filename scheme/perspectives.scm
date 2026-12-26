@@ -1,24 +1,18 @@
-;; requires: core magit persistence titlebar-menu
+;; requires: core magit persistence
 
-;; Perspectives — one workspace context per project, switched from the title
-;; bar. Visiting a file inside a project (find-file-hook) creates that
-;; project's perspective on first touch and records the file as its resume
-;; point; the title bar's "Projects" menu (a titlebar-menu.scm menu) lists
-;; every perspective and reopens the picked project at its last visited file,
-;; and project-scoped commands (magit, compile, term) follow the current
-;; perspective. It's on by default; turn it off with
-;; `(titlebar-menu-hide "Projects")` — perspectives keep tracking, and
-;; `perspective-switch` (`C-c p s`) still works.
+;; Perspectives — one workspace context per project. Visiting a file inside a
+;; project (find-file-hook) creates that project's perspective on first touch
+;; and records the file as its resume point; `perspective-switch` (`C-c p s`)
+;; reopens any tracked project at its last visited file, and project-scoped
+;; commands (magit, compile, term) follow the current perspective.
 ;; The list survives restarts via ~/.config/macros/perspectives.
 ;;
-;; All the logic lives here — titlebar-menu.scm publishes the menu and hands
-;; the clicked label back to `perspective-select`. This file doesn't
-;; require projectile.scm and Steel resolves free identifiers at definition
-;; time, so it must not call projectile functions; the root
+;; This file doesn't require projectile.scm and Steel resolves free identifiers
+;; at definition time, so it must not call projectile functions; the root
 ;; resolver (`project-root`) lives in core.scm, which is fine.
 
 (define *perspectives* '())        ;; alist: project root -> last visited file, creation order
-(define *perspective-current* #f)  ;; root of the perspective shown in the title bar
+(define *perspective-current* #f)  ;; root of the active perspective
 
 (define (perspectives-file) (persistence-file "perspectives"))
 
@@ -40,11 +34,11 @@
                                 (perspective-suffix root n))))
                  *perspectives*)))
 
-;; A root's dropdown label: the shortest trailing-path suffix ("proj", then
+;; A root's display label: the shortest trailing-path suffix ("proj", then
 ;; "b/proj", then "a/b/proj", …) that no other perspective shares. One
 ;; qualification level isn't always enough (/x/a/proj and /y/a/proj would both
 ;; label "a/proj"), and duplicate labels break the label→root reverse lookup —
-;; a click on either row would open whichever project registered first.
+;; picking either row would open whichever project registered first.
 (define (perspective-display root)
   (define (shortest n)
     (if (or (perspective-suffix-unique? root n)
@@ -58,27 +52,10 @@
                       *perspectives*)))
     (if (null? hits) #f (car (car hits)))))
 
-;; --- title bar ----------------------------------------------------------------
-
-(define perspective-menu "Projects")
-
-;; Registered at load, before the user's init.scm, so it sits leftmost.
-(titlebar-menu-configure! perspective-menu
-                          'section "Recent Projects"
-                          'on-select 'perspective-select)
-
-;; Rows carry no command of their own: a click hands the label to the
-;; 'on-select function, `perspective-select`.
-(define (perspective-sync-titlebar)
-  (titlebar-menu-set!
-    perspective-menu
-    (map (lambda (kv) (cons (perspective-display (car kv)) "")) *perspectives*)
-    (if *perspective-current* (perspective-display *perspective-current*) "")))
-
 ;; --- tracking -----------------------------------------------------------------
 
 ;; Record `file` as `root`'s resume point, creating the perspective on first
-;; touch. Updates happen in place so the dropdown keeps creation order.
+;; touch. Updates happen in place so the list keeps creation order.
 (define (perspective-update root file)
   (if (alist-ref *perspectives* root)
       (set! *perspectives*
@@ -94,41 +71,39 @@
 ;; The current perspective is STICKY: only visiting a file inside some project
 ;; moves it. Everything else — dired / the sidebar / terminal / magit /
 ;; *scratch* (fileless buffers whose buffer-directory can't attribute them to
-;; a project), or a stray file outside every root — leaves the title bar on
-;; the project you were working in rather than flapping to the neutral
-;; "Projects" trigger on every sidebar or terminal visit.
+;; a project), or a stray file outside every root — leaves the current
+;; perspective on the project you were working in rather than clearing on every
+;; sidebar or terminal visit.
 (define (perspective-track)
   (let ((root (project-root (buffer-directory)))
         (file (buffer-file-name)))
     (when (and root (not (equal? file "")))
       (perspective-update root file)
       (set! *perspective-current* root)
-      (perspective-sync-titlebar)
       (perspective-save))))
 
 ;; --- switching ----------------------------------------------------------------
 
 ;; Drop `root`'s perspective (its project vanished from disk): remove it from
-;; the list, clear it from the title bar if it was current, and write through.
+;; the list, clear `*perspective-current*` if it was current, and write through.
 (define (perspective-remove root)
   (set! *perspectives*
         (alist-remove *perspectives* root))
   (when (equal? *perspective-current* root)
     (set! *perspective-current* #f))
-  (perspective-sync-titlebar)
   (perspective-save))
 
 ;; Reopen `root`'s perspective at its last visited file. If that file vanished,
 ;; fall back to a find-file picker in the root (a copy of projectile-find-file-in,
 ;; which this file can't reference — see the load-order note up top). If the
 ;; ROOT itself vanished (project deleted/unmounted mid-session — startup only
-;; prunes at load), drop the perspective instead of switching the title bar to
-;; a dead project over an empty picker.
+;; prunes at load), drop the perspective instead of switching to a dead project
+;; over an empty picker.
 ;;
 ;; Mark the perspective current HERE, not via find-file-hook: `open-file` only
 ;; fires that hook on a fresh visit — switching back to a project whose resume
 ;; file is already buffered just activates the buffer, so relying on the hook
-;; left the title bar showing the previous project.
+;; left `*perspective-current*` pointing at the previous project.
 (define (perspective-open root)
   (if (not (file-exists? root))
       (begin
@@ -136,7 +111,6 @@
         (message (string-append "Project " root " no longer exists — perspective removed")))
       (begin
         (set! *perspective-current* root)
-        (perspective-sync-titlebar)
         (let ((file (alist-ref *perspectives* root)))
           (if (and file (file-exists? file))
               (open-file file)
@@ -144,8 +118,8 @@
                                 (walk-files root)
                                 'open-file))))))))
 
-;; The dropdown's click callback (and perspective-switch's Helm action): the
-;; picked display label, mapped back to its root.
+;; `perspective-switch`'s Helm action: maps the picked display label back to its
+;; root and opens it.
 (define (perspective-select name)
   (let ((root (perspective-root-for-name name)))
     (if root
@@ -155,7 +129,6 @@
                 (filter (lambda (pair) (file-exists? (car pair)))
                         *perspectives*))
           (perspective-save)
-          (perspective-sync-titlebar)
           (message (string-append "Removed stale project: " name))))))
 
 ;; Keyboard access to the same list.
@@ -174,9 +147,7 @@
               (join-lines (map (lambda (kv) (string-append (car kv) "\t" (cdr kv)))
                                *perspectives*))))
 
-;; Restore at startup, dropping projects whose roots no longer exist. The bar
-;; starts with no active perspective (the trigger shows "Projects") until the
-;; first file visit picks one.
+;; Restore at startup, dropping projects whose roots no longer exist.
 (define (perspective-load)
   (when (file-exists? (perspectives-file))
     (for-each
@@ -184,8 +155,7 @@
         (let ((parts (split-many line "\t")))
           (when (and (>= (length parts) 2) (file-exists? (nth parts 0)))
             (perspective-update (nth parts 0) (nth parts 1)))))
-      (non-empty-lines (read-file (perspectives-file))))
-    (perspective-sync-titlebar)))
+      (non-empty-lines (read-file (perspectives-file))))))
 
 ;; Magit follows the title bar: scope it to the current perspective's git work
 ;; tree so `C-x g` opens the project shown in the dropdown, not whatever buffer
@@ -221,28 +191,27 @@
         (file (buffer-file-name)))
     (when (and root (not (equal? file "")))
       (perspective-update root file)
-      (perspective-sync-titlebar)   ; labels may re-qualify on first touch
       (perspective-save))))
 
 ;; buffer-select-hook (DELIBERATE buffer switches only: C-x b, C-x <arrow>
 ;; cycling, revisiting an already-open file, an LSP jump) re-points the current
 ;; perspective the way a fresh find-file does — so switching to a file in
-;; another project moves the title bar (and the project commands that follow it:
-;; compile / term / magit) to that project. Incidental activations (pane-focus
-;; dances, process-output surfacing) fire buffer-switch-hook but NOT this hook,
-;; so they still leave the title bar on the project you were working in.
+;; another project moves the active perspective (and the project commands that
+;; follow it: compile / term / magit) to that project. Incidental activations
+;; (pane-focus dances, process-output surfacing) fire buffer-switch-hook but NOT
+;; this hook, so they still leave the active perspective on the project you were
+;; working in.
 ;;
 ;; Guard on a real file inside a project: switching to *scratch*, a terminal, or
 ;; magit (fileless buffers) leaves the current perspective alone, matching
-;; perspective-track's stickiness. No-op — and no re-render — when the target's
-;; project is already current.
+;; perspective-track's stickiness. No-op when the target's project is already
+;; current.
 (define (perspective-follow)
   (let ((root (project-root (buffer-directory)))
         (file (buffer-file-name)))
     (when (and root (not (equal? file "")) (not (equal? root *perspective-current*)))
       (perspective-update root file)
       (set! *perspective-current* root)
-      (perspective-sync-titlebar)
       (perspective-save))))
 
 ;; --- session (desktop) accessors ------------------------------------------------
@@ -257,8 +226,7 @@
 ;; existing perspective.
 (define (perspective-restore-current! root)
   (when (and root (alist-ref *perspectives* root) (file-exists? root))
-    (set! *perspective-current* root)
-    (perspective-sync-titlebar)))
+    (set! *perspective-current* root)))
 
 (add-hook "find-file-hook" "perspective-track")
 (add-hook "buffer-switch-hook" "perspective-note")

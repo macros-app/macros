@@ -64,14 +64,6 @@ function rust(src: string): Line[] {
   });
 }
 
-function ChevronIcon() {
-  return (
-    <svg className={s.chevron} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="m6 9 6 6 6-6" />
-    </svg>
-  );
-}
-
 function HeaderIcons() {
   return (
     <span className={s.bufActions}>
@@ -116,7 +108,6 @@ function Window({
   current,
   echo,
   overlay,
-  pillActive = false,
 }: {
   title: string;
   label: string;
@@ -128,7 +119,6 @@ function Window({
   current?: number;
   echo?: ReactNode;
   overlay?: ReactNode;
-  pillActive?: boolean;
 }) {
   return (
     <figure className={s.win} role="img" aria-label={label}>
@@ -137,12 +127,6 @@ function Window({
           <i />
           <i />
           <i />
-        </span>
-        <span className={s.dropdowns}>
-          <span className={`${s.trigger} ${pillActive ? s.triggerPill : ""}`}>
-            macros
-            <ChevronIcon />
-          </span>
         </span>
       </div>
       <div className={`${s.cardWrap} ${echo ? s.cardWrapEcho : ""}`} aria-hidden="true">
@@ -273,7 +257,6 @@ export function EditorShots() {
         label="Macros editing scheme/plot.scm, Steel Scheme with syntax highlighting. The buffer header shows the mode line and split/close buttons, and the echo area shows M-: (plot--percent 0.6826894) evaluating to 68.3% in the running editor."
         mode="(Steel Macros LSP)"
         branch="main"
-        pillActive
         lines={scheme(PLOT_SCM)}
         current={6}
         echo={

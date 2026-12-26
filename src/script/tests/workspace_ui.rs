@@ -619,9 +619,6 @@ mod perspectives_lib {
             )
             .unwrap();
         engine
-            .eval(include_str!("../../../scheme/titlebar-menu.scm"))
-            .unwrap();
-        engine
             .eval(include_str!("../../../scheme/perspectives.scm"))
             .unwrap();
         (engine, rx)
@@ -700,71 +697,14 @@ mod perspectives_lib {
         );
     }
 
-    /// The "Projects" title-bar dropdown is visible by default and publishes
-    /// the full label list, and can be hidden/shown with `titlebar-menu-hide` /
-    /// `titlebar-menu-show`.
-    #[test]
-    fn perspective_sync_pushes_titlebar_dropdown() {
-        let (engine, _rx) = engine();
-        engine
-            .eval(r#"(perspective-update "/w/proj" "/w/proj/a.rs")"#)
-            .unwrap();
-        engine
-            .eval(r#"(perspective-update "/w/other" "/w/other/b.rs")"#)
-            .unwrap();
-        engine
-            .eval(r#"(set! *perspective-current* "/w/other")"#)
-            .unwrap();
-        // Visible by default: publishes the full perspective list.
-        match engine
-            .eval("(perspective-sync-titlebar)")
-            .unwrap()
-            .commands
-            .as_slice()
-        {
-            [EditorCommand::SetTitlebarMenu(m)] => {
-                assert_eq!(m.title, "Projects");
-                assert_eq!(m.items, ["proj", "other"]);
-                assert_eq!(m.commands, ["", ""]);
-                assert_eq!(m.active, "other");
-                assert_eq!(m.callback, "perspective-select");
-            }
-            other => panic!("expected SetTitlebarMenu, got {other:?}"),
-        }
-        // Hiding suppresses rows; showing restores them.
-        match engine
-            .eval(r#"(titlebar-menu-hide "Projects")"#)
-            .unwrap()
-            .commands
-            .as_slice()
-        {
-            [EditorCommand::SetTitlebarMenu(m)] => {
-                assert_eq!(m.title, "Projects");
-                assert!(m.items.is_empty());
-            }
-            other => panic!("expected empty SetTitlebarMenu, got {other:?}"),
-        }
-        match engine
-            .eval(r#"(titlebar-menu-show "Projects")"#)
-            .unwrap()
-            .commands
-            .as_slice()
-        {
-            [EditorCommand::SetTitlebarMenu(m)] => {
-                assert_eq!(m.title, "Projects");
-                assert_eq!(m.items, ["proj", "other"]);
-            }
-            other => panic!("expected SetTitlebarMenu, got {other:?}"),
-        }
-    }
-
     /// Selecting a perspective whose resume file vanished (but whose root
     /// still exists) falls back to a find-file Helm picker in that root
     /// instead of opening a dead path (after marking the picked perspective
-    /// current in the title bar).
+    /// current).
     #[test]
     fn perspective_select_missing_file_falls_back_to_helm() {
         let (engine, _rx) = engine();
+        let v = |q: &str| engine.eval(q).unwrap().value.unwrap();
         let _base = TempDir::new("persp-missing");
         let root = _base.join("macros-persp-test-missing-file");
         std::fs::create_dir_all(&root).unwrap();
@@ -780,21 +720,20 @@ mod perspectives_lib {
             .commands
             .as_slice()
         {
-            [
-                EditorCommand::SetTitlebarMenu(m),
-                EditorCommand::Helm(sources),
-            ] => {
-                assert_eq!(m.active, "macros-persp-test-missing-file");
+            [EditorCommand::Helm(sources)] => {
                 assert_eq!(sources.len(), 1);
             }
-            other => panic!("expected SetTitlebarMenu + Helm fallback, got {other:?}"),
+            other => panic!("expected Helm fallback, got {other:?}"),
         }
+        assert_eq!(
+            v("*perspective-current*"),
+            format!("\"{}\"", root.display())
+        );
     }
 
     /// Selecting a perspective whose ROOT vanished (project deleted or
     /// unmounted mid-session — startup only prunes at load) drops it from the
-    /// list and the title bar instead of switching to a dead project over an
-    /// empty picker.
+    /// list instead of switching to a dead project over an empty picker.
     #[test]
     fn perspective_select_vanished_root_removes_perspective() {
         let (engine, _rx) = engine();
@@ -805,21 +744,11 @@ mod perspectives_lib {
         engine
             .eval(r#"(set! *perspective-current* "/nonexistent-macros-test/gone")"#)
             .unwrap();
-        let outcome = engine.eval(r#"(perspective-select "gone")"#).unwrap();
+        let _ = engine.eval(r#"(perspective-select "gone")"#).unwrap();
         assert_eq!(v("(length *perspectives*)"), "0");
         assert_eq!(
             v(r#"(if *perspective-current* "set" "unset")"#),
             "\"unset\""
-        );
-        // The title bar was re-published without the dead perspective (an
-        // empty item list clears the dropdown entirely).
-        assert!(
-            outcome.commands.iter().any(|c| matches!(
-                c,
-                EditorCommand::SetTitlebarMenu(m) if m.items.is_empty()
-            )),
-            "expected an empty SetTitlebarMenu, got {:?}",
-            outcome.commands
         );
     }
 
@@ -935,11 +864,12 @@ mod perspectives_lib {
 
     /// Switching back to a perspective whose resume file is already open gets
     /// no find-file-hook (`open-file` only fires it on a fresh visit), so
-    /// perspective-select must push the title-bar update itself. Regression:
-    /// the bar kept showing the previous project when toggling back and forth.
+    /// perspective-select must update `*perspective-current*` itself before
+    /// opening the resume file.
     #[test]
-    fn perspective_select_syncs_titlebar_before_opening() {
+    fn perspective_select_marks_current_before_opening() {
         let (engine, _rx) = engine();
+        let v = |q: &str| engine.eval(q).unwrap().value.unwrap();
         let _base = TempDir::new("persp-sync");
         let root = _base.join("macros-persp-test");
         std::fs::create_dir_all(&root).unwrap();
@@ -964,15 +894,15 @@ mod perspectives_lib {
             .commands
             .as_slice()
         {
-            [
-                EditorCommand::SetTitlebarMenu(m),
-                EditorCommand::OpenFile(path),
-            ] => {
-                assert_eq!(m.active, "macros-persp-test");
+            [EditorCommand::OpenFile(path)] => {
                 assert!(path.ends_with("resume.rs"), "path: {path}");
             }
-            other => panic!("expected SetTitlebarMenu + OpenFile, got {other:?}"),
+            other => panic!("expected OpenFile, got {other:?}"),
         }
+        assert_eq!(
+            v("*perspective-current*"),
+            format!("\"{}\"", root.display())
+        );
     }
 }
 

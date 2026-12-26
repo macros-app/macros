@@ -32,7 +32,7 @@ The fastest way to learn the editor is from inside it:
 - Press <kbd>Cmd-,</kbd> (<kbd>Ctrl-,</kbd> on Windows and Linux) or run <kbd>M-x</kbd> `settings` to open the native **Settings** window.
 - Press <kbd>C-h B</kbd> to list **all active keybindings**, or <kbd>C-h b</kbd> for top-level bindings.
 
-You can also browse commands from the native menu bar (**File**, **Edit**, **View**, **Help**), switch projects from the **Projects** dropdown in the title bar, and double-click any split divider to reset adjacent panes to 50/50.
+You can also browse commands from the native menu bar (**File**, **Edit**, **View**, **Help**) and double-click any split divider to reset adjacent panes to 50/50.
 
 > Notation: <kbd>C-x</kbd> means hold **Control** and press **x**. <kbd>M-x</kbd> means hold **Meta** (Alt/Option) and press **x**, or press <kbd>Esc</kbd> then **x**. <kbd>C-x C-f</kbd> is a two-key chord: <kbd>C-x</kbd> followed by <kbd>C-f</kbd>.
 

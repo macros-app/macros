@@ -3,14 +3,13 @@
 ;; Title-bar menus — dropdowns in the title bar, right of the traffic lights.
 ;; Each menu is named by its title (the trigger's label) and holds rows of
 ;; (label . command); clicking a row runs its command. Menus appear left to
-;; right in the order they were first defined, rows in insertion order. The
-;; built-in "Projects" switcher (perspectives.scm) is one of these menus.
+;; right in the order they were first defined, rows in insertion order.
 ;;
 ;;   (titlebar-menu-add "Dashboards" "Postgres"   'psql-dashboard)
 ;;   (titlebar-menu-add "Dashboards" "Kubernetes" 'k8s-dashboard)
 ;;   (titlebar-menu-add "Tools" "Scratch" (lambda () (switch-to-buffer "*scratch*")))
 ;;
-;;   (titlebar-menu-hide "Projects")   ; turn off the projects switcher
+;;   (titlebar-menu-hide "Tools")      ; hide a menu without clearing its rows
 ;;
 ;; A command is a function name (symbol or string) or a no-argument procedure.
 ;; Prefer a name for anything a package defines: it's looked up when the row is
@@ -18,7 +17,7 @@
 ;; resolved when the lambda is written, so it may only call functions that
 ;; already exist.
 ;;
-;; Generated menus (like Projects) replace their rows wholesale with
+;; Generated menus replace their rows wholesale with
 ;; `titlebar-menu-set!`, pairing labels with "" commands and an 'on-select
 ;; function that receives the picked label (see `titlebar-menu-configure!`).
 ;;

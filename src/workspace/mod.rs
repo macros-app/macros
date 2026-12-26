@@ -444,7 +444,7 @@ impl Render for Workspace {
         }
         // Left title-bar strip: on Windows and Linux, the in-window menu bar
         // sits leftmost (from `cx.get_menus()`), followed by a hairline divider
-        // and the title-bar dropdown pills (`Projects`, etc.). On macOS only the
+        // and any user-defined title-bar dropdown pills. On macOS only the
         // dropdown pills appear here, just past the traffic lights.
         if has_in_window_menubar || !titlebar_dropdowns.is_empty() {
             let mut row = div()
