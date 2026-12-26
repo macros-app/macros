@@ -2346,7 +2346,7 @@ impl Render for SettingsWindow {
                             gpui::svg()
                                 .path("icons/settings-2.svg")
                                 .size(px(13.))
-                                .text_color(p.accent),
+                                .text_color(p.fg_muted),
                         )
                         .child("Settings"),
                 );
@@ -2389,7 +2389,7 @@ impl Render for SettingsWindow {
                         gpui::svg()
                             .path("icons/settings-2.svg")
                             .size(px(15.))
-                            .text_color(p.accent),
+                            .text_color(p.fg_muted),
                     )
                     .child(
                         div()

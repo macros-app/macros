@@ -1,19 +1,55 @@
-//! Solid-background squircle tab icons for title-bar tabs, the workspace buffer
-//! switcher, and per-buffer title headers.
+//! Adaptive monochrome squircle tab icons for title-bar tabs, the workspace
+//! buffer switcher, and per-buffer title headers.
 //!
-//! Each [`TabIcon`] resolves to a full-color 256×256 squircle PNG bundled under
-//! `assets/icons/tabs/` and rendered via `gpui::img`.
+//! Each [`TabIcon`] resolves to a bundled 256×256 monochrome glyph mask PNG
+//! under `assets/icons/tabs/` and is composited at runtime onto a dark or light
+//! monochrome squircle tile matching the active [`Theme`], automatically
+//! switching whenever the dark/light theme changes.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, AssetSource, ImageSource, IntoElement, ObjectFit, RenderImage, Styled, StyledImage,
-    px,
+    AnyElement, App, AssetSource, ImageSource, IntoElement, ObjectFit, RenderImage, Styled,
+    StyledImage, Window, px,
 };
 
 use crate::terminal_name::{AiAgent, detect_agent_from_buffer_name};
+use crate::theme::Theme;
+
+/// Visual polarity for monochrome tab icons, matching the active theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconAppearance {
+    Dark,
+    Light,
+}
+
+impl IconAppearance {
+    /// Resolve the icon appearance from a [`Theme`].
+    pub fn from_theme(theme: &Theme) -> Self {
+        if crate::glass::is_dark(theme.title_bar_bg()) {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    /// Resolve the active icon appearance from the live [`Theme`] global,
+    /// falling back to the window's OS appearance before the theme loads.
+    pub fn from_context(window: &Window, cx: &App) -> Self {
+        cx.try_global::<Theme>().map_or_else(
+            || {
+                if crate::gui_settings::is_dark_appearance(window.appearance()) {
+                    Self::Dark
+                } else {
+                    Self::Light
+                }
+            },
+            Self::from_theme,
+        )
+    }
+}
 
 /// Visual icon displayed to the left of a tab label and on the left side of
 /// each buffer's title header bar.
@@ -175,24 +211,121 @@ impl TabIcon {
     }
 }
 
-type ScaledIconCache = HashMap<(TabIcon, u32), Arc<RenderImage>>;
-type StackedIconCache = HashMap<([Option<TabIcon>; 3], u32), Arc<RenderImage>>;
+type ScaledIconCache = HashMap<(TabIcon, u32, IconAppearance), Arc<RenderImage>>;
+type StackedIconCache = HashMap<([Option<TabIcon>; 3], u32, IconAppearance), Arc<RenderImage>>;
 
-/// Load a bundled 256×256 PNG icon as premultiplied RGBA8 scaled to `px_size`.
-fn load_premultiplied_rgba(icon: TabIcon, px_size: u32) -> Option<image::RgbaImage> {
+const ICON_SRC_DIM: u32 = 256;
+
+/// Precomputed 256×256 monochrome squircle surface (neutral luma + anti-aliased
+/// superellipse alpha) for either dark or light mode.
+struct SquircleBase {
+    bg_luma: Vec<u8>,
+    alpha: Vec<u8>,
+    ink_luma: f32,
+}
+
+/// Analytic superellipse signed distance in pixels from the 256×256 squircle
+/// boundary (positive inside, negative outside).
+fn squircle_sdf(x: f32, y: f32) -> f32 {
+    const RADIUS: f32 = 123.4;
+    const EXPONENT: f32 = 3.5;
+    let ux = (x - 127.5).abs() / RADIUS;
+    let uy = (y - 127.5).abs() / RADIUS;
+    if ux == 0.0 && uy == 0.0 {
+        return RADIUS;
+    }
+    let f = (ux.powf(EXPONENT) + uy.powf(EXPONENT)).powf(1.0 / EXPONENT);
+    let gx = ux.powf(EXPONENT - 1.0) * f.powf(1.0 - EXPONENT);
+    let gy = uy.powf(EXPONENT - 1.0) * f.powf(1.0 - EXPONENT);
+    let gmag = gx.hypot(gy).max(1e-6);
+    (1.0 - f) * RADIUS / gmag
+}
+
+fn build_squircle_base(appearance: IconAppearance) -> SquircleBase {
+    let dark = appearance == IconAppearance::Dark;
+    let len = (ICON_SRC_DIM * ICON_SRC_DIM) as usize;
+    let mut bg_luma = vec![0u8; len];
+    let mut alpha = vec![0u8; len];
+
+    for y in 0..ICON_SRC_DIM {
+        let t = y as f32 / (ICON_SRC_DIM - 1) as f32;
+        let bg = if dark {
+            50.0 + (29.0 - 50.0) * t
+        } else {
+            252.0 + (230.0 - 252.0) * t
+        };
+        for x in 0..ICON_SRC_DIM {
+            let sd = squircle_sdf(x as f32, y as f32);
+            let cov = (sd + 0.5).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let mut luma = bg;
+            if sd < 4.5 {
+                if dark {
+                    let rim_t = (1.0 - sd.max(0.0) / 4.2).max(0.0);
+                    luma = (bg + (40.0 - 16.0 * t) * rim_t).min(255.0);
+                } else {
+                    let rim_t = (1.0 - sd.max(0.0) / 4.0).max(0.0);
+                    luma = (bg - (34.0 + 10.0 * t) * rim_t).max(0.0);
+                }
+            }
+            let idx = (y * ICON_SRC_DIM + x) as usize;
+            bg_luma[idx] = luma.round().clamp(0.0, 255.0) as u8;
+            alpha[idx] = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    SquircleBase {
+        bg_luma,
+        alpha,
+        ink_luma: if dark { 242.0 } else { 26.0 },
+    }
+}
+
+fn squircle_base(appearance: IconAppearance) -> &'static SquircleBase {
+    static DARK: OnceLock<SquircleBase> = OnceLock::new();
+    static LIGHT: OnceLock<SquircleBase> = OnceLock::new();
+    match appearance {
+        IconAppearance::Dark => DARK.get_or_init(|| build_squircle_base(IconAppearance::Dark)),
+        IconAppearance::Light => LIGHT.get_or_init(|| build_squircle_base(IconAppearance::Light)),
+    }
+}
+
+/// Load a bundled 256×256 monochrome glyph PNG, composite it onto the dark or
+/// light monochrome squircle tile, and return premultiplied RGBA8 scaled to
+/// `px_size`.
+fn load_premultiplied_rgba(
+    icon: TabIcon,
+    px_size: u32,
+    appearance: IconAppearance,
+) -> Option<image::RgbaImage> {
     let bytes = crate::assets::Assets
         .load(icon.asset_path())
         .ok()
         .flatten()?;
-    let mut rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    let mask = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .ok()?
         .into_rgba8();
-    for p in rgba.pixels_mut() {
-        let a = p[3] as u32;
-        p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
-        p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
-        p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+    if mask.width() != ICON_SRC_DIM || mask.height() != ICON_SRC_DIM {
+        return None;
     }
+
+    let base = squircle_base(appearance);
+    let mut rgba = image::RgbaImage::new(ICON_SRC_DIM, ICON_SRC_DIM);
+    for (idx, (out_px, mask_px)) in rgba.pixels_mut().zip(mask.pixels()).enumerate() {
+        let sa = base.alpha[idx];
+        if sa == 0 {
+            *out_px = image::Rgba([0, 0, 0, 0]);
+            continue;
+        }
+        let g = mask_px[3] as f32 / 255.0;
+        let c = base.bg_luma[idx] as f32 * (1.0 - g) + base.ink_luma * g;
+        let straight = c.round().clamp(0.0, 255.0) as u32;
+        let premul = ((straight * sa as u32 + 127) / 255) as u8;
+        *out_px = image::Rgba([premul, premul, premul, sa]);
+    }
+
     if rgba.width() != px_size || rgba.height() != px_size {
         rgba = image::imageops::resize(
             &rgba,
@@ -257,7 +390,7 @@ struct LayerPlacement {
     cy: f32,
     target_size: f32,
     angle_deg: f32,
-    cast_shadow: bool,
+    shadow_strength: f32,
 }
 
 /// Composite `src` rotated by `placement.angle_deg` (counter-clockwise when
@@ -275,7 +408,7 @@ fn composite_rotated_layer(
         cy,
         target_size,
         angle_deg,
-        cast_shadow,
+        shadow_strength,
     } = placement;
     let rad = angle_deg.to_radians();
     let cos_a = rad.cos();
@@ -310,7 +443,7 @@ fn composite_rotated_layer(
         }
     }
 
-    if cast_shadow {
+    if shadow_strength > 0.0 {
         let sx_off = (target_size * 0.065).round() as i32;
         let sy_off = (target_size * 0.03).round() as i32;
         for y in 0..dst_h as i32 {
@@ -326,7 +459,7 @@ fn composite_rotated_layer(
                         }
                     }
                 }
-                let sa = (alpha_sum / 9.0) * 0.36 / 255.0;
+                let sa = (alpha_sum / 9.0) * shadow_strength / 255.0;
                 if sa > 0.001 {
                     let idx = (y as u32 * dst_w + x as u32) as usize;
                     let d = dst[idx];
@@ -359,7 +492,11 @@ fn composite_rotated_layer(
 /// `RenderImage`: the top icon (first buffer opened) is tilted `-9°`, the second
 /// icon behind it is slightly less tilted (`-3°`), and any 3rd+ icon sits flat
 /// (`0°`) stacked behind.
-fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<RenderImage>> {
+fn load_stacked_tab_icons(
+    icons: &[TabIcon],
+    device_px: u32,
+    appearance: IconAppearance,
+) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
     let key_icons: [Option<TabIcon>; 3] = [
         icons.first().copied(),
@@ -369,7 +506,7 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
     static STACK_CACHE: OnceLock<Mutex<StackedIconCache>> = OnceLock::new();
     let cache = STACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&(key_icons, device_px))
+        && let Some(hit) = guard.get(&(key_icons, device_px, appearance))
     {
         return Some(hit.clone());
     }
@@ -379,7 +516,7 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
         return None;
     }
     if count == 1 {
-        return load_scaled_tab_icon(icons[0], device_px);
+        return load_scaled_tab_icon(icons[0], device_px, appearance);
     }
 
     let icon_f = device_px as f32;
@@ -390,12 +527,16 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
     let base_cy = canvas_h as f32 * 0.5;
     // Supersample source PNGs at 2× device_px (clamped to 256) for crisp rotation.
     let src_px = (device_px * 2).min(256);
+    let base_shadow = match appearance {
+        IconAppearance::Dark => 0.40,
+        IconAppearance::Light => 0.22,
+    };
 
     let mut dst = vec![[0.0f32; 4]; (canvas_w * canvas_h) as usize];
 
     // Paint back-to-front so `icons[0]` (first buffer opened) sits on top.
     for layer_idx in (0..count).rev() {
-        let src = load_premultiplied_rgba(icons[layer_idx], src_px)?;
+        let src = load_premultiplied_rgba(icons[layer_idx], src_px, appearance)?;
         let (angle, scale, y_shift) = match (count, layer_idx) {
             (2, 0) => (-9.0f32, 0.96f32, 0.0f32),
             (2, _) => (-3.0f32, 0.92f32, icon_f * 0.02),
@@ -405,7 +546,11 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
         };
         let cx = base_cx + step_x * layer_idx as f32;
         let cy = base_cy + y_shift;
-        let cast_shadow = layer_idx + 1 < count;
+        let shadow_strength = if layer_idx + 1 < count {
+            base_shadow
+        } else {
+            0.0
+        };
         composite_rotated_layer(
             &mut dst,
             (canvas_w, canvas_h),
@@ -415,7 +560,7 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
                 cy,
                 target_size: icon_f * scale,
                 angle_deg: angle,
-                cast_shadow,
+                shadow_strength,
             },
         );
     }
@@ -431,46 +576,53 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(out)]));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert((key_icons, device_px), render_img.clone());
+        guard.insert((key_icons, device_px, appearance), render_img.clone());
     }
     Some(render_img)
 }
 
-/// Decode a bundled 256×256 PNG tab icon and high-quality downsample it in
-/// premultiplied alpha to exact `device_px × device_px` device pixels, cached
-/// per `(TabIcon, device_px)`.
+/// Decode a bundled 256×256 monochrome glyph PNG, composite it onto the dark or
+/// light squircle tile, and high-quality downsample in premultiplied alpha to
+/// exact `device_px × device_px` device pixels, cached per
+/// `(TabIcon, device_px, IconAppearance)`.
 ///
 /// GPUI's GPU image atlas samples textures with single-level bilinear filtering
 /// (no mipmaps), so painting a 256×256 PNG directly into a 44×44 Retina rect
-/// produces severe minification aliasing. Prescaling once per DPI to exact 1:1
-/// device pixels gives razor-sharp, smooth edges with zero GPU aliasing and
-/// zero async first-frame flicker.
-fn load_scaled_tab_icon(icon: TabIcon, device_px: u32) -> Option<Arc<RenderImage>> {
+/// produces severe minification aliasing. Prescaling once per DPI and theme
+/// polarity to exact 1:1 device pixels gives razor-sharp, smooth edges with
+/// zero GPU aliasing and instant dark/light switching.
+fn load_scaled_tab_icon(
+    icon: TabIcon,
+    device_px: u32,
+    appearance: IconAppearance,
+) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
     static CACHE: OnceLock<Mutex<ScaledIconCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&(icon, device_px))
+        && let Some(hit) = guard.get(&(icon, device_px, appearance))
     {
         return Some(hit.clone());
     }
 
-    let mut rgba = load_premultiplied_rgba(icon, device_px)?;
+    let mut rgba = load_premultiplied_rgba(icon, device_px, appearance)?;
     premul_rgba_to_straight_bgra(&mut rgba);
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert((icon, device_px), render_img.clone());
+        guard.insert((icon, device_px, appearance), render_img.clone());
     }
     Some(render_img)
 }
 
-/// Render a squircle tab icon as a fixed-size GPUI full-color image element,
-/// rasterized at exact 1:1 device pixels for the window's live scale factor.
+/// Render a monochrome squircle tab icon as a fixed-size GPUI image element,
+/// rasterized at exact 1:1 device pixels for the window's live scale factor and
+/// automatically matching the active dark or light theme.
 pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement {
-    let source = ImageSource::Custom(Arc::new(move |window, _cx| {
+    let source = ImageSource::Custom(Arc::new(move |window, cx| {
         let device_px = (size_px * window.scale_factor()).round().max(8.0) as u32;
-        load_scaled_tab_icon(icon, device_px).map(Ok)
+        let appearance = IconAppearance::from_context(window, cx);
+        load_scaled_tab_icon(icon, device_px, appearance).map(Ok)
     }));
     let mut el = gpui::img(source)
         .size(px(size_px))
@@ -482,9 +634,10 @@ pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement 
     el.into_any_element()
 }
 
-/// Render a single squircle icon (when `icons.len() <= 1`) or a collapsed
-/// tilted stack (when a workspace tab has 2+ panels: top icon tilted most,
-/// second icon slightly less tilted, and 3rd+ stacked flat behind).
+/// Render a single monochrome squircle icon (when `icons.len() <= 1`) or a
+/// collapsed tilted stack (when a workspace tab has 2+ panels: top icon tilted
+/// most, second icon slightly less tilted, and 3rd+ stacked flat behind),
+/// automatically matching the active dark or light theme.
 pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -> AnyElement {
     if icons.len() <= 1 {
         return render_tab_icon(
@@ -497,9 +650,10 @@ pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -
     let count = stack.len();
     let logical_h = (size_px * 1.18).ceil();
     let logical_w = (size_px * 1.18 + size_px * 0.25 * (count - 1) as f32).ceil();
-    let source = ImageSource::Custom(Arc::new(move |window, _cx| {
+    let source = ImageSource::Custom(Arc::new(move |window, cx| {
         let device_px = (size_px * window.scale_factor()).round().max(8.0) as u32;
-        load_stacked_tab_icons(&stack, device_px).map(Ok)
+        let appearance = IconAppearance::from_context(window, cx);
+        load_stacked_tab_icons(&stack, device_px, appearance).map(Ok)
     }));
     let mut el = gpui::img(source)
         .w(px(logical_w))
@@ -821,21 +975,66 @@ mod tests {
                 (256, 256),
                 "unexpected resolution for {path}: {size:?}"
             );
-            // Verify 1:1 Retina prescaling succeeds and returns exact device pixels.
-            let scaled = load_scaled_tab_icon(icon, 44)
-                .unwrap_or_else(|| panic!("failed to prescale {path} to 44px"));
-            assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
+            // Verify 1:1 Retina prescaling succeeds in both dark and light modes,
+            // stays strictly monochrome (R == G == B), and adapts contrast polarity.
+            for appearance in [IconAppearance::Dark, IconAppearance::Light] {
+                let scaled = load_scaled_tab_icon(icon, 44, appearance)
+                    .unwrap_or_else(|| panic!("failed to prescale {path} for {appearance:?}"));
+                assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
+                let rgba = load_premultiplied_rgba(icon, 44, appearance).unwrap();
+                for p in rgba.pixels() {
+                    assert_eq!(
+                        (p[0], p[1]),
+                        (p[1], p[2]),
+                        "non-monochrome pixel {p:?} in {path} ({appearance:?})"
+                    );
+                }
+            }
+
+            // Dark mode uses a dark squircle surface; light mode uses a light one.
+            let dark_px = load_premultiplied_rgba(icon, 44, IconAppearance::Dark).unwrap();
+            let light_px = load_premultiplied_rgba(icon, 44, IconAppearance::Light).unwrap();
+            // Sample a clean background pixel inside the top squircle margin.
+            let dark_bg = dark_px.get_pixel(22, 4)[0];
+            let light_bg = light_px.get_pixel(22, 4)[0];
+            assert!(
+                dark_bg < 90 && light_bg > 180,
+                "expected dark squircle < 90 and light squircle > 180 for {path}, got dark={dark_bg} light={light_bg}"
+            );
         }
 
-        // Verify stacked tilted icon compositing for 2-panel and 3-panel workspaces.
-        let two = load_stacked_tab_icons(&[TabIcon::Terminal, TabIcon::Antigravity], 44).unwrap();
-        assert!(two.size(0).width.0 > 44 && two.size(0).height.0 > 44);
-        let three = load_stacked_tab_icons(
-            &[TabIcon::Terminal, TabIcon::Antigravity, TabIcon::Rust],
-            44,
-        )
-        .unwrap();
-        assert!(three.size(0).width.0 > two.size(0).width.0);
+        // Verify stacked tilted icon compositing for 2-panel and 3-panel workspaces
+        // in both dark and light modes.
+        for appearance in [IconAppearance::Dark, IconAppearance::Light] {
+            let two =
+                load_stacked_tab_icons(&[TabIcon::Terminal, TabIcon::Antigravity], 44, appearance)
+                    .unwrap();
+            assert!(two.size(0).width.0 > 44 && two.size(0).height.0 > 44);
+            let three = load_stacked_tab_icons(
+                &[TabIcon::Terminal, TabIcon::Antigravity, TabIcon::Rust],
+                44,
+                appearance,
+            )
+            .unwrap();
+            assert!(three.size(0).width.0 > two.size(0).width.0);
+        }
+    }
+
+    #[test]
+    fn icon_appearance_tracks_theme_dark_and_light_changes() {
+        let mut theme = Theme::default();
+        theme.set("title-bar-bg", crate::theme::rgb(0x242426));
+        assert_eq!(IconAppearance::from_theme(&theme), IconAppearance::Dark);
+
+        theme.set("title-bar-bg", crate::theme::rgb(0xececee));
+        assert_eq!(IconAppearance::from_theme(&theme), IconAppearance::Light);
+
+        // Falls back to `background` when `title-bar-bg` is absent.
+        let mut bg_only = Theme::default();
+        bg_only.set("background", crate::theme::rgb(0xfcfcfc));
+        assert_eq!(IconAppearance::from_theme(&bg_only), IconAppearance::Light);
+        bg_only.set("background", crate::theme::rgb(0x18181a));
+        assert_eq!(IconAppearance::from_theme(&bg_only), IconAppearance::Dark);
     }
 
     #[test]
