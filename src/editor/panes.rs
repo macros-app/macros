@@ -942,7 +942,7 @@ impl Editor {
         let icon_hover_fg = foreground.opacity(0.95);
         let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
 
-        let segments = self.pane_mode_line_segments(pane_id);
+        let spans = self.pane_mode_line_spans(pane_id);
         let mut title_row = div()
             .flex_1()
             .min_w_0()
@@ -953,12 +953,42 @@ impl Editor {
             .whitespace_nowrap()
             .text_size(px(12.))
             .text_color(base_fg);
-        for (text, face) in segments {
-            let color = face
-                .as_ref()
-                .map(|f| theme.color(f, base_fg))
-                .unwrap_or(base_fg);
-            title_row = title_row.child(div().flex().flex_none().text_color(color).child(text));
+        for span in spans {
+            match span {
+                MlSpan::Text { text, face } => {
+                    let color = face
+                        .as_ref()
+                        .map(|f| theme.color(f, base_fg))
+                        .unwrap_or(base_fg);
+                    title_row =
+                        title_row.child(div().flex().flex_none().text_color(color).child(text));
+                }
+                MlSpan::Icon {
+                    path,
+                    face,
+                    leading,
+                } => {
+                    let color = face
+                        .as_ref()
+                        .map(|f| theme.color(f, base_fg))
+                        .unwrap_or(base_fg);
+                    let icon = if leading {
+                        gpui::svg().path(path).size(px(14.)).text_color(color)
+                    } else {
+                        gpui::svg()
+                            .path(path)
+                            .size(px(11.))
+                            .text_color(color.opacity(0.75))
+                    };
+                    let mut wrap = div().flex().flex_none().items_center().justify_center();
+                    wrap = if leading {
+                        wrap.mr(px(6.))
+                    } else {
+                        wrap.ml(px(5.))
+                    };
+                    title_row = title_row.child(wrap.child(icon));
+                }
+            }
         }
 
         let icon_btn =

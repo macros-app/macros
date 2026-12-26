@@ -18,8 +18,9 @@
 (define (ml--seg kind payload face prefix suffix)
   (string-append kind "\t" payload "\t" face "\t" prefix "\t" suffix))
 
-;; A live field. `name` is one of: modified buffer-name modes evil-mode lsp
-;; diagnostics grid grid-cell grid-filter. Plain form takes no styling; `ml-field*` adds face/prefix/suffix.
+;; A live field. `name` is one of: icon status modified buffer-name modes evil-mode
+;; lsp diagnostics grid grid-cell grid-filter. Plain form takes no styling;
+;; `ml-field*` adds face/prefix/suffix.
 (define (ml-field name) (ml--seg "field" (symbol->string name) "" "" ""))
 (define (ml-field* name face prefix suffix)
   (ml--seg "field" (symbol->string name) face prefix suffix))
@@ -33,14 +34,14 @@
 (define (ml-text* s face) (ml--seg "lit" s face "" ""))
 
 ;; The default layout — identical to the Rust fallback:
-;;   -- name  (modes)  [project]  git:branch  lsp …  [progress]  E:n W:n
+;;   [icon] name [status]  (modes)  [project]  git:branch  lsp …  [progress]  E:n W:n
 ;; Reorder, drop, restyle, or add slots here to taste. Held in a global so a
 ;; module loaded later (e.g. a plugin) can contribute a segment via
 ;; `mode-line-add-segment` without restating the whole list.
 (define *mode-line-format*
- (list (ml-field 'modified)
-       "  "
+ (list (ml-field 'icon)
        (ml-field 'buffer-name)
+       (ml-field 'status)
        "  ("
        (ml-field 'modes)
        ")"

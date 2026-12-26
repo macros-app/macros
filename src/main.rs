@@ -21,6 +21,7 @@ mod glass;
 mod grid_fn;
 mod gui_settings;
 mod hexview;
+mod icons;
 mod json_format;
 mod jsonrpc;
 mod launch;
