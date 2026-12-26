@@ -1062,7 +1062,7 @@ mod tests {
     };
 
     use super::super::test_harness::{
-        KeyStyle, TempFile, boot_startup, headless_settle, window_press,
+        KeyStyle, TempFile, boot_startup, headless_settle, window_press, window_settle,
     };
     use super::super::{key_bindings, test_context};
 
@@ -1143,7 +1143,7 @@ mod tests {
         });
         let focus = ed.read_with(vcx, |e, _| e.focus_handle.clone());
         vcx.update(|window, cx| window.focus(&focus, cx));
-        vcx.run_until_parked();
+        window_settle(&ed, vcx);
         paint_editor(&ed, vcx);
         (ed, vcx, file)
     }
