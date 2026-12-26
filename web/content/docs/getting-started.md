@@ -23,7 +23,7 @@ Macros runs on **macOS**, **Windows**, and **Linux**. It's native — built on Z
 
 ## First launch
 
-On first launch (with no files and no restored desktop session) Macros opens a live `*terminal*` buffer running your login shell. To start on the welcome screen or `*scratch*` instead, change **Startup Buffer** in **Settings** (<kbd>Cmd-,</kbd> on macOS, <kbd>Ctrl-,</kbd> on Windows and Linux) or set `startup-buffer` in `init.scm`. **Macros uses standard Emacs keybindings by default.** If you prefer modal editing, pick **Evil (Vim)** or **Helix** in **Settings › General**, or add `(evil-mode)` / `(helix-mode)` to your config (see [Configuration](/docs/configuration)).
+On first launch (with no files and no restored desktop session) Macros opens the welcome screen. To start in a live `*terminal*` or `*scratch*` buffer instead, change **Startup Buffer** in **Settings** (<kbd>Cmd-,</kbd> on macOS, <kbd>Ctrl-,</kbd> on Windows and Linux) or set `startup-buffer` in `init.scm`. **Macros uses standard Emacs keybindings by default.** If you prefer modal editing, pick **Evil (Vim)** or **Helix** in **Settings › General**, or add `(evil-mode)` / `(helix-mode)` to your config (see [Configuration](/docs/configuration)).
 
 The fastest way to learn the editor is from inside it:
 

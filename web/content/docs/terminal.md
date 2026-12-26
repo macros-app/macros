@@ -9,10 +9,10 @@ Macros embeds a real terminal emulator backed by **`rustty`**, Macros's pure-Rus
 
 ## Opening a terminal
 
-When Macros launches with no files and no restored desktop session (including new <kbd>Cmd-N</kbd> windows), it opens straight into a terminal buffer by default. To start on the welcome screen or `*scratch*` instead, change **Startup Buffer** in **Settings › General** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>) or set `startup-buffer` in your `init.scm`:
+To have Macros open straight into a terminal buffer when launched with no files and no restored desktop session (including new <kbd>Cmd-N</kbd> windows), change **Startup Buffer** in **Settings › General** (<kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd>) or set `startup-buffer` in your `init.scm`:
 
 ```scheme
-(set-option "startup-buffer" "welcome")  ; or "scratch"
+(set-option "startup-buffer" "terminal")  ; default is "welcome"; also "scratch"
 ```
 
 | Key | Command | Action |

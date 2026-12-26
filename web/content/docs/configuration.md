@@ -97,7 +97,7 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
                                           ; (defaults to "term" in term mode via "split-action:term")
 (set-option "divider-width"       1)      ; minimum width (px) of the draggable gap between splits
 (set-option "winner-mode"         #t)     ; record window layout history (C-c left / C-c right)
-(set-option "startup-buffer"      "terminal") ; empty-launch buffer: "terminal", "welcome", or "scratch"
+(set-option "startup-buffer"      "welcome") ; empty-launch buffer: "welcome", "terminal", or "scratch"
 
 ;; Terminal — see Terminal
 (set-option "terminal-passthrough-keys"  "alt-x alt-:")    ; chords a live terminal hands to the editor
