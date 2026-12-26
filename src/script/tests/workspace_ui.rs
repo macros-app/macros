@@ -346,9 +346,6 @@ fn dropdown_switch_then_first_compile_uses_new_project() {
         ))
         .unwrap();
     engine
-        .eval(include_str!("../../../scheme/titlebar-menu.scm"))
-        .unwrap();
-    engine
         .eval(include_str!("../../../scheme/perspectives.scm"))
         .unwrap();
     engine
@@ -451,9 +448,6 @@ fn deliberate_buffer_switch_follows_project_incidental_does_not() {
             "#,
             fresh_persistence_dir()
         ))
-        .unwrap();
-    engine
-        .eval(include_str!("../../../scheme/titlebar-menu.scm"))
         .unwrap();
     engine
         .eval(include_str!("../../../scheme/perspectives.scm"))
@@ -888,9 +882,6 @@ mod perspectives_lib {
             ))
             .unwrap();
         engine
-            .eval(include_str!("../../../scheme/titlebar-menu.scm"))
-            .unwrap();
-        engine
             .eval(include_str!("../../../scheme/perspectives.scm"))
             .unwrap();
         let v = |q: &str| engine.eval(q).unwrap().value.unwrap();
@@ -940,9 +931,6 @@ mod perspectives_lib {
                 "#,
                 fresh_persistence_dir()
             ))
-            .unwrap();
-        engine
-            .eval(include_str!("../../../scheme/titlebar-menu.scm"))
             .unwrap();
         engine
             .eval(include_str!("../../../scheme/perspectives.scm"))
@@ -1380,105 +1368,6 @@ mod session_lib {
             .collect();
         assert!(hooks.contains(&"after-init-hook".to_string()), "{hooks:?}");
         assert!(hooks.contains(&"kill-emacs-hook".to_string()), "{hooks:?}");
-    }
-}
-
-mod titlebar_menu_lib {
-    use super::*;
-
-    /// The last `SetTitlebarMenu` an eval emitted, as `(title, items, commands)`.
-    fn published(engine: &ScriptEngine, q: &str) -> (String, Vec<String>, Vec<String>) {
-        let commands = engine.eval(q).unwrap().commands;
-        match commands.into_iter().last() {
-            Some(EditorCommand::SetTitlebarMenu(m)) => (m.title, m.items, m.commands),
-            other => panic!("expected SetTitlebarMenu, got {other:?}"),
-        }
-    }
-
-    /// Rows keep insertion order; re-adding a label rebinds it in place; a
-    /// symbol command passes through by name and a lambda gets a stub name.
-    #[test]
-    fn add_publishes_rows_in_order() {
-        let (engine, _rx) = ScriptEngine::new();
-        load_with_deps(&engine, "titlebar-menu");
-        published(
-            &engine,
-            r#"(titlebar-menu-add "Dashboards" "Postgres" 'psql-dashboard)"#,
-        );
-        let (title, items, commands) = published(
-            &engine,
-            r#"(titlebar-menu-add "Dashboards" "Kubernetes" "k8s-dashboard")"#,
-        );
-        assert_eq!(title, "Dashboards");
-        assert_eq!(items, ["Postgres", "Kubernetes"]);
-        assert_eq!(commands, ["psql-dashboard", "k8s-dashboard"]);
-
-        let (_, items, commands) = published(
-            &engine,
-            r#"(titlebar-menu-add "Dashboards" "Postgres" (lambda () 1))"#,
-        );
-        assert_eq!(items, ["Postgres", "Kubernetes"]);
-        assert!(commands[0].starts_with("hook-fn-"), "{commands:?}");
-    }
-
-    /// Removing the last row publishes an empty menu (which drops it from the
-    /// title bar); clearing does the same in one step.
-    #[test]
-    fn remove_and_clear_empty_the_menu() {
-        let (engine, _rx) = ScriptEngine::new();
-        load_with_deps(&engine, "titlebar-menu");
-        engine
-            .eval(r#"(titlebar-menu-add "Tools" "A" 'a) (titlebar-menu-add "Tools" "B" 'b)"#)
-            .unwrap();
-        let (_, items, _) = published(&engine, r#"(titlebar-menu-remove "Tools" "A")"#);
-        assert_eq!(items, ["B"]);
-        let (_, items, commands) = published(&engine, r#"(titlebar-menu-clear "Tools")"#);
-        assert!(items.is_empty() && commands.is_empty());
-    }
-
-    /// A hidden menu publishes no rows however its owner refreshes it, and
-    /// showing it again restores them.
-    #[test]
-    fn hide_survives_refresh_until_shown() {
-        let (engine, _rx) = ScriptEngine::new();
-        load_with_deps(&engine, "titlebar-menu");
-        engine
-            .eval(r#"(titlebar-menu-add "Tools" "A" 'a)"#)
-            .unwrap();
-        let (_, items, _) = published(&engine, r#"(titlebar-menu-hide "Tools")"#);
-        assert!(items.is_empty());
-        let (_, items, _) = published(
-            &engine,
-            r#"(titlebar-menu-set! "Tools" (list (cons "B" "")) "")"#,
-        );
-        assert!(items.is_empty());
-        let (_, items, _) = published(&engine, r#"(titlebar-menu-show "Tools")"#);
-        assert_eq!(items, ["B"]);
-    }
-
-    /// `titlebar-menu-configure!` sets the heading and the on-select function
-    /// (by name) that rows without a command of their own fall back to.
-    #[test]
-    fn configure_sets_section_and_on_select() {
-        let (engine, _rx) = ScriptEngine::new();
-        load_with_deps(&engine, "titlebar-menu");
-        engine
-            .eval(r#"(titlebar-menu-configure! "Projects" 'section "Recent Projects" 'on-select 'perspective-select)"#)
-            .unwrap();
-        let commands = engine
-            .eval(r#"(titlebar-menu-set! "Projects" (list (cons "macros" "")) "macros")"#)
-            .unwrap()
-            .commands;
-        match commands.as_slice() {
-            [EditorCommand::SetTitlebarMenu(m)] => {
-                assert_eq!(m.items, ["macros"]);
-                assert_eq!(m.commands, [""]);
-                assert_eq!(m.active, "macros");
-                assert_eq!(m.section, "Recent Projects");
-                assert_eq!(m.callback, "perspective-select");
-            }
-            other => panic!("expected one SetTitlebarMenu, got {other:?}"),
-        }
     }
 }
 

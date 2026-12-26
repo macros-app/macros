@@ -399,28 +399,26 @@ impl Workspace {
             .items_center()
             .gap(px(6.))
             .h(px(28.))
-            .px(px(11.))
+            .px(px(10.))
             .bg(pill_fill)
             .border_1()
             .border_color(border)
             .shadow(shadows)
-            .rounded_full()
+            .rounded(px(8.))
+            .rounded_smoothing_ios()
             .text_size(px(12.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(if interactive { foreground } else { dim })
             .child(label_el)
             .child(close);
 
-        // Anchored to the right of the title bar, vertically centered. It sits
-        // above the draggable title layer; `occlude` blocks the drag hitbox
-        // behind it (a plain hitbox wouldn't — the hit test only stops on a
-        // blocking one), so clicking the pill never starts a window drag.
+        // Sits at the right end of the title bar's flex row, vertically
+        // centered. `occlude` blocks the drag hitbox behind it so clicking the
+        // pill never starts a window drag.
         Some(
             div()
                 .occlude()
-                .absolute()
-                .right(px(8.) + CAPTION_BUTTONS_WIDTH)
-                .top_0()
+                .flex_none()
                 .h_full()
                 .flex()
                 .items_center()

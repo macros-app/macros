@@ -1,4 +1,5 @@
-//! Workspace title-bar dropdown triggers, backdrop, and menu rendering.
+//! Workspace title-bar workspace switcher dropdown, per-host buffer pill tabs,
+//! backdrop, and menu rendering.
 
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, px,
@@ -7,14 +8,13 @@ use gpui::{
 use crate::editor::{
     BUFFER_SWITCHER_FOOTER_ROW_HEIGHT, BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT,
     BUFFER_SWITCHER_ROW_HEIGHT, BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus,
-    BufferSwitcherView, TITLEBAR_DROPDOWN_ROW_HEIGHT, TITLEBAR_DROPDOWN_SEARCH_HEIGHT,
-    TITLEBAR_DROPDOWN_SECTION_HEIGHT, TitlebarDropdownView,
+    BufferSwitcherView, TitlebarTab,
 };
 
 use super::*;
 
 impl Workspace {
-    /// Shared glass capsule gradient and shadows for title-bar pill triggers.
+    /// Shared glass capsule gradient and shadows for title-bar pill controls.
     fn titlebar_pill_style(theme: &Theme) -> (gpui::Background, gpui::Hsla, Vec<gpui::BoxShadow>) {
         let pill_bg = theme.title_bar_pill_bg();
         let pill_border = theme.title_bar_pill_border();
@@ -59,9 +59,10 @@ impl Workspace {
         (pill_fill, pill_border, shadows)
     }
 
-    /// The default title-bar buffer switcher pill: laptop or globe icon, active
-    /// buffer name (plus host subtitle when viewing a remote multiplexer
-    /// buffer), and a chevron. Clicking unfolds [`Self::render_buffer_switcher_menu`].
+    /// The main title-bar workspace/host switcher pill: laptop or globe icon,
+    /// active host name ("This Mac" / remote host alias + optional host
+    /// subtitle), and a chevron. Clicking unfolds
+    /// [`Self::render_buffer_switcher_menu`].
     pub(super) fn render_buffer_switcher_trigger(
         &self,
         view: &BufferSwitcherView,
@@ -88,7 +89,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .max_w(px(210.))
+                .max_w(px(190.))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -112,7 +113,7 @@ impl Workspace {
         } else {
             div()
                 .min_w_0()
-                .max_w(px(210.))
+                .max_w(px(190.))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
@@ -136,9 +137,10 @@ impl Workspace {
             .items_center()
             .gap(px(7.))
             .h(px(if has_subtitle { 30. } else { 28. }))
-            .pl(px(10.))
-            .pr(px(9.))
-            .rounded_full()
+            .pl(px(9.))
+            .pr(px(8.))
+            .rounded(px(8.))
+            .rounded_smoothing_ios()
             .text_size(px(12.5))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(resting_fg)
@@ -177,10 +179,156 @@ impl Workspace {
         trigger
     }
 
-    /// The unfolded buffer switcher popover: filter input at top, scrollable
-    /// host groups ("This Mac" / "This Computer" + remote multiplexer servers
-    /// and their buffers), and a pinned "Add Remote Host…" footer button at
-    /// the bottom.
+    /// Horizontally scrollable strip of buffer pill tabs for the currently
+    /// active host (either all local buffers, or only the active remote host's
+    /// buffers). Sits directly to the right of the main workspace switcher.
+    pub(super) fn render_titlebar_buffer_tabs(
+        &self,
+        tabs: &[TitlebarTab],
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        // Put `.occlude()` on the scrollable strip itself rather than on each
+        // child tab pill: a child with `BlockMouse` sits in front of its parent
+        // hitbox and blocks GPUI's `should_handle_scroll` on the strip. Because
+        // the strip shrinks to fit (`flex_shrink(1.)`, no `flex_grow`), empty
+        // title-bar space to the right still falls through to `drag_layer`.
+        let mut strip = div()
+            .id("titlebar-buffer-tabs")
+            .occlude()
+            .flex_shrink(1.)
+            .min_w_0()
+            .h_full()
+            .px(px(2.))
+            .overflow_x_scroll()
+            .track_scroll(&self.tabs_scroll_handle)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.));
+        for (index, tab) in tabs.iter().enumerate() {
+            strip = strip.child(self.render_titlebar_buffer_tab(index, tab, colors, cx));
+        }
+        strip
+    }
+
+    /// One buffer pill tab in the title bar. Active buffer gets the elevated
+    /// glass capsule style; inactive buffers render as softer recessed pills
+    /// that brighten on hover. Left-click activates, right-click opens the
+    /// buffer context menu, middle-click closes local buffers.
+    fn render_titlebar_buffer_tab(
+        &self,
+        index: usize,
+        tab: &TitlebarTab,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        let pill_bg = theme.title_bar_pill_bg();
+        let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
+
+        let inactive_fg = if tab.dimmed {
+            colors.dim
+        } else {
+            foreground.opacity(0.74)
+        };
+        let target_left = tab.target.clone();
+        let target_right = tab.target.clone();
+        let target_mid = tab.target.clone();
+
+        let mut pill = div()
+            .id(("titlebar-buffer-tab", index))
+            .flex_none()
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .rounded_smoothing_ios()
+            .border_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .cursor(gpui::CursorStyle::PointingHand)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.open_app_menu = None;
+                    this.editor.update(cx, |editor, cx| {
+                        editor.titlebar_tab_activate(&target_left, cx)
+                    });
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    this.open_app_menu = None;
+                    let pos = ev.position;
+                    this.editor.update(cx, |editor, cx| {
+                        editor.titlebar_tab_open_context_menu(&target_right, pos, cx)
+                    });
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
+                cx.listener(move |this, _ev, _window, cx| {
+                    this.open_app_menu = None;
+                    this.editor
+                        .update(cx, |editor, cx| editor.titlebar_tab_close(&target_mid, cx));
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(160.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(tab.label.clone()),
+            )
+            .when(tab.modified, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(colors.prompt_color.opacity(0.85)),
+                )
+            });
+
+        if tab.active {
+            pill = pill
+                .bg(pill_fill)
+                .border_color(pill_border)
+                .shadow(shadows)
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if tab.dimmed { colors.dim } else { foreground });
+        } else {
+            let hover_bg = pill_bg.opacity(0.75);
+            let hover_border = pill_border.opacity(0.75);
+            pill = pill
+                .bg(pill_bg.opacity(0.32))
+                .border_color(pill_border.opacity(0.35))
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_color(inactive_fg)
+                .hover(move |style| {
+                    style
+                        .bg(hover_bg)
+                        .border_color(hover_border)
+                        .text_color(foreground)
+                });
+        }
+        pill
+    }
+
+    /// The unfolded workspace/buffer switcher popover: filter input at top,
+    /// scrollable host groups ("This Mac" / "This Computer" + remote
+    /// multiplexer servers and their buffers), and a pinned "Add Remote Host…"
+    /// footer button at the bottom.
     pub(super) fn render_buffer_switcher_menu(
         &self,
         view: &BufferSwitcherView,
@@ -341,21 +489,36 @@ impl Workspace {
             if scrollable {
                 list_col = list_col.pr(px(8.)).mt(px(-view.scroll_offset));
             }
-            for group in &view.groups {
+            for (group_index, group) in view.groups.iter().enumerate() {
                 let header_icon = match group.status {
                     BufferSwitcherHostStatus::Local => "icons/laptop.svg",
                     _ => "icons/globe.svg",
                 };
+                let host_alias = group.host_alias.clone();
                 let mut header = div()
+                    .id(("buffer-switcher-host-header", group_index))
                     .h(px(BUFFER_SWITCHER_HEADER_HEIGHT))
                     .flex_none()
                     .pt(px(4.))
-                    .px_3()
+                    .mx_1p5()
+                    .px_2()
+                    .rounded(px(6.))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.editor.update(cx, |editor, cx| {
+                                editor.buffer_switcher_select_host(host_alias.as_deref(), cx)
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -570,7 +733,23 @@ impl Workspace {
             }
         }
 
-        // Pinned footer: Add Remote Host…
+        // Pinned footer: Show Special Buffers toggle + Add Remote Host…
+        let show_special = view.show_special_buffers;
+        let toggle_track_bg = if show_special {
+            colors.prompt_color
+        } else {
+            search_bg
+        };
+        let toggle_border = if show_special {
+            colors.prompt_color
+        } else {
+            hairline.opacity(0.85)
+        };
+        let toggle_knob_bg = if show_special {
+            gpui::white()
+        } else {
+            colors.dim
+        };
         let footer = div()
             .flex_none()
             .border_t_1()
@@ -578,6 +757,52 @@ impl Workspace {
             .py_1()
             .flex()
             .flex_col()
+            .child(
+                div()
+                    .id("buffer-switcher-toggle-special-buffers")
+                    .h(px(BUFFER_SWITCHER_FOOTER_ROW_HEIGHT))
+                    .mx_1p5()
+                    .px_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.editor.update(cx, |editor, cx| {
+                                editor.buffer_switcher_toggle_special_buffers(cx)
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(SharedString::from("Show Special Buffers")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(28.))
+                            .h(px(16.))
+                            .px(px(2.))
+                            .rounded_full()
+                            .bg(toggle_track_bg)
+                            .border_1()
+                            .border_color(toggle_border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .when(show_special, |d| d.justify_end())
+                            .when(!show_special, |d| d.justify_start())
+                            .child(div().size(px(10.)).rounded_full().bg(toggle_knob_bg)),
+                    ),
+            )
             .child(
                 div()
                     .id("buffer-switcher-add-remote-host")
@@ -627,79 +852,9 @@ impl Workspace {
         .into_any_element()
     }
 
-    /// One title-bar dropdown trigger: the active item's name (else the
-    /// dropdown's own) plus a chevron. Clicking toggles its menu (see
-    /// [`Self::render_titlebar_dropdown_menu`]). The triggers sit in a row just
-    /// right of the macOS traffic lights; like the update pill, the row floats
-    /// above the draggable title layer and `occlude`s so a click never starts
-    /// a window drag.
-    pub(super) fn render_titlebar_dropdown_trigger(
-        &self,
-        index: usize,
-        dropdown: &TitlebarDropdownView,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let theme = cx.global::<Theme>();
-        let foreground = theme.foreground();
-        let resting_fg = foreground.opacity(0.85);
-        let chevron_color = foreground.opacity(0.65);
-        let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
-        let hover_shadows = shadows.clone();
-        let key = dropdown.key.clone();
-        let mut trigger = div()
-            .id(("titlebar-dropdown-trigger", index))
-            // Keep the 1px border box reserved at rest so hovering never shifts
-            // the label by a pixel.
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .hover(move |style| {
-                style
-                    .bg(pill_fill)
-                    .border_color(pill_border)
-                    .shadow(hover_shadows.clone())
-                    .text_color(foreground)
-            })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .h(px(28.))
-            .pl(px(12.))
-            .pr(px(10.))
-            .rounded_full()
-            .text_size(px(12.5))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(resting_fg)
-            .cursor(gpui::CursorStyle::PointingHand)
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, _ev, _window, cx| {
-                    this.open_app_menu = None;
-                    this.editor
-                        .update(cx, |editor, cx| editor.titlebar_dropdown_toggle(&key, cx));
-                    cx.stop_propagation();
-                }),
-            )
-            .child(dropdown.trigger.clone())
-            .child(
-                gpui::svg()
-                    .path("icons/chevron-down.svg")
-                    .size(px(12.))
-                    .text_color(chevron_color),
-            );
-        if dropdown.open {
-            trigger = trigger
-                .bg(pill_fill)
-                .border_color(pill_border)
-                .shadow(shadows)
-                .text_color(foreground);
-        }
-        trigger
-    }
-
     /// The full-window transparent backdrop behind an unfolded title-bar
-    /// menu: folds it on any stray click. Rendered as the workspace root's
-    /// last child so it covers the editor area.
+    /// workspace switcher: folds it on any stray click. Rendered as the
+    /// workspace root's last child so it covers the editor area.
     pub(super) fn render_titlebar_dropdown_backdrop(
         &self,
         cx: &mut Context<Self>,
@@ -719,262 +874,92 @@ impl Workspace {
             )
             .into_any_element()
     }
+}
 
-    /// An unfolded title-bar menu: the search field over the item panel,
-    /// anchored beneath its trigger and `deferred` so it paints above the
-    /// editor area and the backdrop.
-    pub(super) fn render_titlebar_dropdown_menu(
-        &self,
-        dropdown: &TitlebarDropdownView,
-        colors: Colors,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let theme = cx.global::<Theme>();
-        let foreground = theme.foreground();
-        // Menu chrome: a hairline border and a soft hover pill (both derived
-        // from the theme's dim at reduced alpha) over the mode-line panel color.
-        let mut hairline = colors.dim;
-        hairline.alpha *= 0.4;
-        let mut hover_bg = colors.dim;
-        hover_bg.alpha = 0.15;
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, point, px};
 
-        // The search field: typed keys route here while the menu is open (the
-        // key layer + IME, like Helm's filter). Rendered like the minibuffer —
-        // the text split at the caret with a thin caret quad between the
-        // halves. Each character is its own child so a click can land the
-        // caret on it; the flex filler after the text catches clicks past the
-        // end. Placeholder (caret first) when empty.
-        // The caret: cursor color softened (a full-strength block reads too
-        // heavy at this size) and blinking in step with the editor cursor.
-        // When blinked off it keeps its 2px slot, just unpainted, so the text
-        // doesn't jiggle.
-        let mut caret_color = colors.cursor_color;
-        caret_color.alpha *= 0.6;
-        let caret_on = self.editor.read(cx).cursor_blink_visible();
-        let caret = move || {
-            let slot = div().flex_none().w(px(2.)).h(px(14.));
-            if caret_on { slot.bg(caret_color) } else { slot }
-        };
-        let filter_chars: Vec<char> = dropdown.filter.chars().collect();
-        let mut search_row = div()
-            .h(px(TITLEBAR_DROPDOWN_SEARCH_HEIGHT))
-            .flex_none()
-            .px_3()
-            .border_b_1()
-            .border_color(hairline)
-            .flex()
-            .flex_row()
-            .items_center()
-            .cursor(gpui::CursorStyle::IBeam)
-            .text_color(foreground);
-        if filter_chars.is_empty() {
-            search_row = search_row.child(caret()).child(
-                div()
-                    .text_color(colors.dim)
-                    .child(dropdown.placeholder.clone()),
-            );
-        } else {
-            for (char_index, ch) in filter_chars.iter().enumerate() {
-                if char_index == dropdown.cursor {
-                    search_row = search_row.child(caret());
+    use super::*;
+
+    #[gpui::test]
+    fn titlebar_buffer_tabs_scroll_horizontally_when_overflowing(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        // Create 20 normal local buffers so the tabs easily overflow the title bar.
+        ws.update(vcx, |w, cx| {
+            w.editor.update(cx, |e, cx| {
+                for _ in 0..20 {
+                    e.new_empty_buffer(cx);
                 }
-                let label: SharedString = ch.to_string().into();
-                search_row = search_row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, _ev, _window, cx| {
-                                this.editor.update(cx, |editor, cx| {
-                                    editor.titlebar_dropdown_cursor_set(char_index, cx)
-                                });
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(label),
-                );
-            }
-            if dropdown.cursor >= filter_chars.len() {
-                search_row = search_row.child(caret());
-            }
-            // Clicks in the blank space right of the text put the caret at the
-            // end (the row itself is taller than this filler; height keeps it
-            // clickable inside the centered flex row).
-            search_row = search_row.child(div().flex_grow(1.).h(px(16.)).on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _ev, _window, cx| {
-                    this.editor.update(cx, |editor, cx| {
-                        editor.titlebar_dropdown_cursor_set(usize::MAX, cx)
-                    });
-                    cx.stop_propagation();
-                }),
-            ));
-        }
+                // Switch back to the first tab so scroll starts at 0.
+                let first = e.titlebar_tabs()[0].target.clone();
+                e.titlebar_tab_activate(&first, cx);
+            });
+        });
 
-        // Dim section label over the row list, per the reference design.
-        let section_label = div()
-            .h(px(TITLEBAR_DROPDOWN_SECTION_HEIGHT))
-            .flex_none()
-            .px_3()
-            .pb(px(2.))
-            .flex()
-            .items_end()
-            .text_size(px(10.))
-            .text_color(colors.dim)
-            .child(dropdown.section.clone());
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
 
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .pb_1()
-            .min_w(px(220.))
-            // Laid out inside the trigger's narrow slot: without nowrap, text
-            // measures as wrapped (tall) but paints on one line, leaving gaps.
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .text_size(px(12.))
-            .text_color(foreground)
-            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation());
+        let (bounds, max_x, initial_x) = ws.read_with(vcx, |w, _| {
+            (
+                w.tabs_scroll_handle.bounds(),
+                w.tabs_scroll_handle.max_offset().x,
+                w.tabs_scroll_handle.offset().x,
+            )
+        });
+        assert!(
+            max_x > px(0.),
+            "expected overflowing tabs to have positive max horizontal scroll, got {max_x:?} (bounds: {bounds:?})"
+        );
+        assert_eq!(initial_x, px(0.));
 
-        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
-        let dark = crate::glass::is_dark(colors.mode_line_bg);
-        if glass {
-            panel = panel
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, hairline, true))
-                .rounded(px(12.))
-                .rounded_smoothing_ios()
-                .shadow(crate::glass::floating_shadows(dark));
-        } else {
-            panel = panel
-                .bg(colors.mode_line_bg)
-                .border_1()
-                .border_color(hairline)
-                .rounded_lg()
-                .shadow_md();
-        }
-        panel = panel.child(search_row).child(section_label);
+        // Hover directly over a tab pill inside the strip and scroll right via horizontal delta.
+        let over_tab = point(
+            bounds.origin.x + px(40.),
+            bounds.origin.y + bounds.size.height / 2.,
+        );
+        vcx.simulate_event(ScrollWheelEvent {
+            position: over_tab,
+            delta: ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+        let after_horiz = ws.read_with(vcx, |w, _| w.tabs_scroll_handle.offset().x);
+        assert!(
+            after_horiz < px(0.),
+            "horizontal scroll over tab pill should scroll right, got {after_horiz:?}"
+        );
 
-        let scrollable = dropdown.items.len() > dropdown.max_visible;
-        if dropdown.items.is_empty() {
-            panel = panel.child(
-                div()
-                    .px_3()
-                    .py(px(3.))
-                    .text_color(colors.dim)
-                    .child(SharedString::from("No matches")),
-            );
-        } else {
-            let mut rows_col = div().w_full().flex().flex_col().flex_none();
-            if scrollable {
-                rows_col = rows_col.pr(px(8.)).mt(px(-dropdown.scroll_offset));
-            }
-            for (row_index, (item_index, item)) in dropdown.items.iter().enumerate() {
-                let active = !dropdown.active.is_empty() && *item == dropdown.active;
-                let item_index = *item_index;
-                let key = dropdown.key.clone();
-                // Rows are inset (mx_1 + rounded) so the highlight reads as a pill
-                // inside the panel; the keyboard-selected row is filled the same
-                // way a hover is. The id makes the row stateful so gpui tracks its
-                // hover state across frames.
-                let mut row = div()
-                    .id(row_index)
-                    .h(px(TITLEBAR_DROPDOWN_ROW_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .mx_1()
-                    .px_1p5()
-                    .rounded_md()
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .hover(move |style| style.bg(hover_bg))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _ev, _window, cx| {
-                            this.editor.update(cx, |editor, cx| {
-                                editor.titlebar_dropdown_click(&key, item_index, cx)
-                            });
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(item.clone());
-                if Some(row_index) == dropdown.selected {
-                    row = row.bg(hover_bg);
-                }
-                if active {
-                    row = row.child(
-                        div()
-                            .text_color(colors.prompt_color)
-                            .text_size(px(11.))
-                            .child(SharedString::from("✓")),
-                    );
-                }
-                rows_col = rows_col.child(row);
-            }
-            if scrollable {
-                let viewport_h = dropdown.max_visible as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
-                let total_h = dropdown.items.len() as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
-                let max_scroll = (total_h - viewport_h).max(1.0);
-                let thumb_h = ((viewport_h / total_h) * viewport_h).clamp(20.0, viewport_h);
-                let thumb_top = (dropdown.scroll_offset / max_scroll) * (viewport_h - thumb_h);
-                let mut thumb_color = colors.dim;
-                thumb_color.alpha = (thumb_color.alpha * 0.65).max(0.25);
-                let scroll_key = dropdown.key.clone();
-                let max_visible = dropdown.max_visible;
-                panel = panel.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .h(px(viewport_h))
-                        .overflow_hidden()
-                        .on_scroll_wheel(cx.listener(
-                            move |this, ev: &gpui::ScrollWheelEvent, _window, cx| {
-                                let delta_y = f32::from(
-                                    ev.delta.pixel_delta(px(TITLEBAR_DROPDOWN_ROW_HEIGHT)).y,
-                                );
-                                this.editor.update(cx, |editor, cx| {
-                                    editor.titlebar_dropdown_scroll(
-                                        &scroll_key,
-                                        delta_y,
-                                        max_visible,
-                                        cx,
-                                    )
-                                });
-                                cx.stop_propagation();
-                            },
-                        ))
-                        .child(rows_col)
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(thumb_top))
-                                .right(px(3.))
-                                .w(px(4.))
-                                .h(px(thumb_h))
-                                .rounded_full()
-                                .bg(thumb_color),
-                        ),
-                );
-            } else {
-                panel = panel.child(rows_col);
-            }
-        }
-        gpui::deferred(
-            div()
-                .occlude()
-                .absolute()
-                .top(TITLE_BAR_HEIGHT - px(2.))
-                .left_0()
-                .child(panel),
-        )
-        .priority(1)
-        .into_any_element()
+        // Vertical wheel scroll over the tab pill should also scroll horizontally.
+        vcx.simulate_event(ScrollWheelEvent {
+            position: over_tab,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+        let after_vert = ws.read_with(vcx, |w, _| w.tabs_scroll_handle.offset().x);
+        assert!(
+            after_vert < after_horiz,
+            "vertical scroll wheel over tab pill should scroll further right ({after_vert:?} vs {after_horiz:?})"
+        );
+
+        // Scrolling back left returns toward 0.
+        vcx.simulate_event(ScrollWheelEvent {
+            position: over_tab,
+            delta: ScrollDelta::Pixels(point(px(1000.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+        let back_left = ws.read_with(vcx, |w, _| w.tabs_scroll_handle.offset().x);
+        assert_eq!(back_left, px(0.));
     }
 }

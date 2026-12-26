@@ -95,6 +95,11 @@ pub struct Workspace {
     /// OS light/dark appearance observer installed on first render so System
     /// appearance mode switches themes live across all windows.
     window_appearance_observer: Option<gpui::Subscription>,
+    /// Horizontal scroll handle for the title-bar buffer pill tabs strip.
+    tabs_scroll_handle: gpui::ScrollHandle,
+    /// Last active tab identity `(is_remote, host_label, tab_label)` used to
+    /// auto-scroll the active buffer pill tab into view when switching buffers.
+    last_active_tab: Option<(bool, SharedString, SharedString)>,
 }
 
 impl Workspace {
@@ -111,6 +116,8 @@ impl Workspace {
             last_glass: None,
             window_activation_observer: None,
             window_appearance_observer: None,
+            tabs_scroll_handle: gpui::ScrollHandle::new(),
+            last_active_tab: None,
         }
     }
 
@@ -356,10 +363,6 @@ impl Render for Workspace {
             Self::helm_max_lines(viewport_height, cx.global::<crate::settings::Settings>());
         let helm = self.editor.read(cx).helm_view(helm_lines);
         let minibuffer = self.editor.read(cx).minibuffer_view();
-        let dropdown_max_rows = crate::editor::titlebar_dropdown_max_rows(
-            viewport_height,
-            f32::from(TITLE_BAR_HEIGHT) - 2.0,
-        );
         let buffer_switcher_max_h = crate::editor::buffer_switcher_max_viewport_height(
             viewport_height,
             f32::from(TITLE_BAR_HEIGHT) - 2.0,
@@ -368,10 +371,22 @@ impl Render for Workspace {
             .editor
             .read(cx)
             .buffer_switcher_view(buffer_switcher_max_h);
-        let titlebar_dropdowns = self
-            .editor
-            .read(cx)
-            .titlebar_dropdown_views(dropdown_max_rows);
+        let titlebar_tabs = self.editor.read(cx).titlebar_tabs();
+        if let Some((active_idx, active_tab)) =
+            titlebar_tabs.iter().enumerate().find(|(_, tab)| tab.active)
+        {
+            let key = (
+                buffer_switcher.trigger_remote,
+                buffer_switcher.trigger_label.clone(),
+                active_tab.label.clone(),
+            );
+            if self.last_active_tab.as_ref() != Some(&key) {
+                self.last_active_tab = Some(key);
+                self.tabs_scroll_handle.scroll_to_item(active_idx);
+            }
+        } else {
+            self.last_active_tab = None;
+        }
         let context_menu = self.editor.read(cx).context_menu_view();
 
         // The bottom region is, in priority order: a transient popup, the Helm
@@ -479,41 +494,51 @@ impl Render for Workspace {
             Vec::new()
         };
         let has_in_window_menubar = !app_menus.is_empty();
-        // The default buffer switcher pill always lives in the title bar.
+        // The default workspace switcher pill always lives in the title bar.
         let title_bar_has_content = true;
-        if let Some(pill) = update_pill {
-            title_bar = title_bar.child(pill);
-        }
+        let caption_width = caption.as_ref().map_or(px(0.), |(w, _)| *w);
         if let Some((_, buttons)) = caption {
             title_bar = title_bar.child(buttons);
         }
-        // Left title-bar strip: on Windows and Linux, the in-window menu bar
-        // sits leftmost (from `cx.get_menus()`), followed by a hairline divider,
-        // the default buffer switcher pill, and any user-defined title-bar
-        // dropdown pills. On macOS the buffer switcher sits first past the
-        // traffic lights.
+        // Title-bar strip: on Windows and Linux, the in-window menu bar sits
+        // leftmost (from `cx.get_menus()`), followed by a hairline divider,
+        // the main local/remote workspace switcher pill, and pill tabs for the
+        // active host's buffers. On macOS the workspace switcher sits first
+        // past the traffic lights. The outer row does NOT `.occlude()` so empty
+        // space between the tabs and the right edge passes clicks straight
+        // through to `drag_layer` for window dragging.
         {
             let mut row = div()
-                .occlude()
                 .absolute()
                 .left(TITLE_LEFT_INSET + px(4.))
+                .right(caption_width + px(8.))
                 .top_0()
                 .h_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.));
+                .gap(px(6.));
             if has_in_window_menubar {
-                row = row.child(self.render_app_menubar(&app_menus, colors, cx));
                 row = row.child(
                     div()
+                        .occlude()
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(self.render_app_menubar(&app_menus, colors, cx)),
+                );
+                row = row.child(
+                    div()
+                        .flex_none()
                         .w(px(1.))
                         .h(px(16.))
-                        .mx(px(4.))
                         .bg(colors.dim.opacity(0.35)),
                 );
             }
             let mut switcher_slot = div()
+                .occlude()
+                .flex_none()
                 .relative()
                 .h_full()
                 .flex()
@@ -527,17 +552,22 @@ impl Render for Workspace {
                 ));
             }
             row = row.child(switcher_slot);
-            for (index, dropdown) in titlebar_dropdowns.iter().enumerate() {
-                let mut slot = div()
-                    .relative()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .child(self.render_titlebar_dropdown_trigger(index, dropdown, cx));
-                if dropdown.open {
-                    slot = slot.child(self.render_titlebar_dropdown_menu(dropdown, colors, cx));
-                }
-                row = row.child(slot);
+            if !titlebar_tabs.is_empty() {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .bg(colors.dim.opacity(0.28)),
+                );
+                row = row.child(self.render_titlebar_buffer_tabs(&titlebar_tabs, colors, cx));
+            }
+            // Non-occluding spacer: reserves a draggable handle on the right
+            // even when many buffer tabs are open, and pushes the update pill
+            // flush to the right edge.
+            row = row.child(div().flex_1().min_w(px(24.)).h_full());
+            if let Some(pill) = update_pill {
+                row = row.child(pill);
             }
             title_bar = title_bar.child(row);
         }
@@ -594,7 +624,7 @@ impl Render for Workspace {
                 .child(self.render_context_menu(menu, window.viewport_size(), colors, cx));
         } else if self.open_app_menu.is_some() {
             root = root.child(self.render_app_menubar_backdrop(cx));
-        } else if buffer_switcher.open || titlebar_dropdowns.iter().any(|d| d.open) {
+        } else if buffer_switcher.open {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));
         }
         match client_tiling {

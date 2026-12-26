@@ -1775,11 +1775,12 @@ mod tests {
             e.switch_to_doc(file_doc);
             e.switch_to_doc(make_document("work.rs".into(), None, "fn main() {}"));
 
-            // Open the buffer switcher: rows are [0: *scratch*, 1: notes.md, 2: work.rs (active)].
+            // Open the buffer switcher: rows are [0: notes.md, 1: work.rs (active)]
+            // (`*scratch*` is a special buffer hidden by default).
             e.buffer_switcher_toggle(cx);
             let sw = e.buffer_switcher_view(312.0);
-            assert_eq!(sw.groups[0].rows[1].label.as_ref(), "notes.md");
-            let notes_idx = sw.groups[0].rows[1].selectable_index.unwrap();
+            assert_eq!(sw.groups[0].rows[0].label.as_ref(), "notes.md");
+            let notes_idx = sw.groups[0].rows[0].selectable_index.unwrap();
 
             // Right-click inactive file-backed buffer `notes.md`.
             e.buffer_switcher_open_context_menu(notes_idx, point(px(120.), px(90.)), cx);

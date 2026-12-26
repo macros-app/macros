@@ -1413,37 +1413,6 @@ impl Editor {
                 self.mode_line_format = parse_mode_line_format(tokens);
                 cx.notify();
             }
-            SetTitlebarMenu(menu) => {
-                let crate::script::TitlebarMenuArgs {
-                    title,
-                    items,
-                    commands,
-                    active,
-                    section,
-                    callback,
-                } = *menu;
-                self.titlebar_dropdown_publish(TitlebarDropdownState {
-                    placeholder: format!("Search {}…", title.to_lowercase()).into(),
-                    section: if section.is_empty() {
-                        title.clone()
-                    } else {
-                        section
-                    }
-                    .into(),
-                    trigger: title.clone().into(),
-                    key: title,
-                    items: items.into_iter().map(SharedString::from).collect(),
-                    commands,
-                    active: active.into(),
-                    callback,
-                    open: false,
-                    filter: String::new(),
-                    cursor: 0,
-                    selected: None,
-                    scroll_offset: 0.0,
-                });
-                cx.notify();
-            }
             StartKbdMacro => self.start_kbd_macro(cx),
             EndKbdMacro => self.end_kbd_macro(cx),
             CallLastKbdMacro => self.call_last_kbd_macro(cx),

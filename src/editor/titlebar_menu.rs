@@ -1,5 +1,5 @@
-//! Title-bar dropdown state, built-in buffer switcher, filtering, and
-//! keyboard/click interaction for [`Editor`].
+//! Title-bar workspace/buffer switcher dropdown state, per-host buffer pill
+//! tabs, filtering, and keyboard/click interaction for [`Editor`].
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -10,20 +10,8 @@ use crate::multiplexer::multiplexer_state_dir;
 
 use super::*;
 
-/// Maximum visible rows in a Scheme title-bar dropdown before it begins to scroll.
-pub(crate) const TITLEBAR_DROPDOWN_MAX_ROWS: usize = 10;
-/// Fixed height (px) of one item row in a Scheme title-bar dropdown.
-pub(crate) const TITLEBAR_DROPDOWN_ROW_HEIGHT: f32 = 24.0;
-/// Fixed height (px) of the search bar at the top of a Scheme title-bar dropdown.
-pub(crate) const TITLEBAR_DROPDOWN_SEARCH_HEIGHT: f32 = 30.0;
-/// Fixed height (px) of the dim section heading above the rows.
-pub(crate) const TITLEBAR_DROPDOWN_SECTION_HEIGHT: f32 = 22.0;
-/// Vertical chrome overhead (px): top/bottom borders (2) + bottom padding (4) +
-/// bottom viewport margin (12) so the menu never clips past the window edge.
-const TITLEBAR_DROPDOWN_CHROME_PADDING: f32 = 18.0;
-
-/// Maximum scrollable viewport height (px) for the built-in buffer switcher
-/// popover before its buffer list begins to scroll (~10 buffers + headers).
+/// Maximum scrollable viewport height (px) for the built-in workspace/buffer
+/// switcher popover before its buffer list begins to scroll (~10 buffers + headers).
 pub(crate) const BUFFER_SWITCHER_MAX_HEIGHT: f32 = 312.0;
 /// Fixed height (px) of the search bar at the top of the buffer switcher.
 pub(crate) const BUFFER_SWITCHER_SEARCH_HEIGHT: f32 = 38.0;
@@ -33,14 +21,15 @@ pub(crate) const BUFFER_SWITCHER_HEADER_HEIGHT: f32 = 28.0;
 pub(crate) const BUFFER_SWITCHER_ROW_HEIGHT: f32 = 26.0;
 /// Trailing spacing (px) after each host section in the buffer switcher.
 pub(crate) const BUFFER_SWITCHER_GROUP_GAP: f32 = 4.0;
-/// Fixed height (px) of the pinned footer button row ("Add Remote Host…").
+/// Fixed height (px) of each pinned footer row ("Show Special Buffers",
+/// "Add Remote Host…").
 pub(crate) const BUFFER_SWITCHER_FOOTER_ROW_HEIGHT: f32 = 28.0;
-/// Total pinned footer chrome (1px hairline + 8px vertical padding + 1 row).
-const BUFFER_SWITCHER_FOOTER_HEIGHT: f32 = 9.0 + BUFFER_SWITCHER_FOOTER_ROW_HEIGHT;
+/// Total pinned footer chrome (1px hairline + 8px vertical padding + 2 rows).
+const BUFFER_SWITCHER_FOOTER_HEIGHT: f32 = 9.0 + 2.0 * BUFFER_SWITCHER_FOOTER_ROW_HEIGHT;
 /// Vertical chrome overhead (px) for the buffer switcher panel (borders + bottom margin).
 const BUFFER_SWITCHER_CHROME_PADDING: f32 = 20.0;
 
-/// Platform-appropriate label for the local computer section in the buffer switcher.
+/// Platform-appropriate label for the local computer section in the switcher.
 pub(crate) fn local_computer_label() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -71,7 +60,42 @@ fn host_display_from_url(url: &str) -> String {
         .to_string()
 }
 
-/// Persistent editor state for the default title-bar buffer switcher pill.
+/// Whether a buffer name follows the Emacs `*special*` naming convention
+/// (stripping any `host:` multiplexer prefix and trailing `<n>` uniquifier).
+fn is_special_buffer_name(name: &str) -> bool {
+    let bare = name.split_once(':').map_or(name, |(_, r)| r);
+    let base = bare
+        .rsplit_once('<')
+        .filter(|(_, suffix)| suffix.ends_with('>') && suffix.len() > 1)
+        .map_or(bare, |(prefix, _)| prefix);
+    base.starts_with('*') && base.ends_with('*') && base.len() > 1
+}
+
+/// Whether a local/proxy [`Document`] is a special buffer (hidden from the
+/// title-bar tabs and switcher unless `show_special_buffers` is enabled).
+/// Terminals are treated as normal user buffers and are always shown.
+fn is_special_doc(doc: &Document) -> bool {
+    if buffers::is_terminal_doc(doc) {
+        return false;
+    }
+    doc.special.is_some() || is_special_buffer_name(&doc.name)
+}
+
+/// Whether a remote [`BufferSummary`] is a special buffer (hidden unless
+/// `show_special_buffers` is enabled). Remote terminals are always shown.
+fn is_special_remote_summary(summary: &crate::multiplexer::protocol::BufferSummary) -> bool {
+    if summary.kind == crate::multiplexer::BufferKind::Terminal
+        || summary.special_mode.as_deref() == Some("term")
+        || matches!(summary.major_mode.as_str(), "term" | "term-mode")
+    {
+        return false;
+    }
+    summary.kind == crate::multiplexer::BufferKind::Special
+        || summary.special_mode.is_some()
+        || is_special_buffer_name(&summary.name)
+}
+
+/// Persistent editor state for the title-bar workspace/buffer switcher pill.
 #[derive(Default)]
 pub(crate) struct BufferSwitcherState {
     pub(crate) open: bool,
@@ -81,6 +105,9 @@ pub(crate) struct BufferSwitcherState {
     pub(crate) selected: Option<usize>,
     /// Vertical scroll offset in pixels over the scrollable group+row content.
     pub(crate) scroll_offset: f32,
+    /// Whether special buffers (`*scratch*`, `*Messages*`, `*magit*`, etc.)
+    /// appear in the title-bar tab strip and workspace dropdown. Off by default.
+    pub(crate) show_special_buffers: bool,
     /// Cached saved remote multiplexer hosts from `hosts.json` (never read in `render`).
     pub(crate) saved_hosts: Vec<SavedHost>,
 }
@@ -127,19 +154,22 @@ pub struct BufferSwitcherRow {
 /// One host section ("This Mac" or a remote multiplexer host) in the buffer switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferSwitcherGroup {
+    /// `None` for the local computer, `Some(alias)` for a remote multiplexer host.
+    pub host_alias: Option<String>,
     pub label: SharedString,
     pub subtitle: Option<SharedString>,
     pub status: BufferSwitcherHostStatus,
     pub rows: Vec<BufferSwitcherRow>,
 }
 
-/// Render snapshot of the default title-bar buffer switcher pill and popover.
+/// Render snapshot of the title-bar workspace/buffer switcher pill and popover.
 #[derive(Debug, Clone)]
 pub struct BufferSwitcherView {
     pub trigger_label: SharedString,
     pub trigger_subtitle: Option<SharedString>,
     pub trigger_remote: bool,
     pub open: bool,
+    pub show_special_buffers: bool,
     pub filter: String,
     pub cursor: usize,
     pub selected: Option<usize>,
@@ -147,6 +177,33 @@ pub struct BufferSwitcherView {
     pub content_height: f32,
     pub max_viewport_height: f32,
     pub scroll_offset: f32,
+}
+
+/// Target buffer represented by a title-bar buffer pill tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitlebarTabTarget {
+    Local {
+        name: String,
+    },
+    Remote {
+        alias: String,
+        buf_id: u64,
+        remote_name: String,
+    },
+    LocalProxy {
+        full_name: String,
+        remote_name: String,
+    },
+}
+
+/// One buffer pill tab rendered to the right of the main workspace switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitlebarTab {
+    pub label: SharedString,
+    pub active: bool,
+    pub modified: bool,
+    pub dimmed: bool,
+    pub target: TitlebarTabTarget,
 }
 
 /// Geometry for one selectable row inside the buffer switcher scroll area.
@@ -159,20 +216,6 @@ struct SelectableSpan {
     active: bool,
 }
 
-/// Maximum rows a Scheme title-bar dropdown can show without scrolling in a
-/// window of height `window_height` when anchored `top_offset` px from the top:
-/// the lesser of [`TITLEBAR_DROPDOWN_MAX_ROWS`] (10) and however many rows fit
-/// on screen (at least 1).
-pub(crate) fn titlebar_dropdown_max_rows(window_height: f32, top_offset: f32) -> usize {
-    let chrome = top_offset
-        + TITLEBAR_DROPDOWN_SEARCH_HEIGHT
-        + TITLEBAR_DROPDOWN_SECTION_HEIGHT
-        + TITLEBAR_DROPDOWN_CHROME_PADDING;
-    let available = (window_height - chrome).max(0.0);
-    let screen_rows = (available / TITLEBAR_DROPDOWN_ROW_HEIGHT).floor().max(1.0) as usize;
-    screen_rows.min(TITLEBAR_DROPDOWN_MAX_ROWS)
-}
-
 /// Maximum scrollable viewport height (px) for the buffer switcher popover in a
 /// window of height `window_height` when anchored `top_offset` px from the top.
 pub(crate) fn buffer_switcher_max_viewport_height(window_height: f32, top_offset: f32) -> f32 {
@@ -182,17 +225,6 @@ pub(crate) fn buffer_switcher_max_viewport_height(window_height: f32, top_offset
         + BUFFER_SWITCHER_CHROME_PADDING;
     let available = (window_height - chrome).max(BUFFER_SWITCHER_ROW_HEIGHT);
     available.min(BUFFER_SWITCHER_MAX_HEIGHT)
-}
-
-/// Maximum vertical scroll offset (px) for `item_count` rows in a viewport of
-/// `max_visible` rows (`0.0` when all rows fit).
-pub(crate) fn titlebar_dropdown_max_scroll(item_count: usize, max_visible: usize) -> f32 {
-    let max_visible = max_visible.max(1);
-    if item_count <= max_visible {
-        0.0
-    } else {
-        (item_count - max_visible) as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT
-    }
 }
 
 /// Compute total pixel height and per-selectable-row vertical spans for
@@ -230,7 +262,7 @@ fn buffer_switcher_max_scroll(content_height: f32, viewport_height: f32) -> f32 
 }
 
 impl Editor {
-    // --- Built-in buffer switcher pill ---------------------------------------
+    // --- Built-in workspace / buffer switcher pill ---------------------------
 
     /// Refresh the cached saved multiplexer hosts from `hosts.json`.
     pub(crate) fn buffer_switcher_refresh_saved_hosts(&mut self) {
@@ -255,6 +287,7 @@ impl Editor {
     fn buffer_switcher_groups(&self) -> (Vec<BufferSwitcherGroup>, Vec<BufferSwitcherRowAction>) {
         let needle = self.buffer_switcher.filter.trim().to_lowercase();
         let filtering = !needle.is_empty();
+        let show_special = self.buffer_switcher.show_special_buffers;
         let mut groups = Vec::new();
         let mut actions = Vec::new();
 
@@ -267,7 +300,10 @@ impl Editor {
 
         // 1. Local computer ("This Mac" / "This PC" / "This Computer").
         let local_label = local_computer_label();
-        let mut local_docs: Vec<&Document> = self.docs().filter(|d| d.remote.is_none()).collect();
+        let mut local_docs: Vec<&Document> = self
+            .docs()
+            .filter(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
+            .collect();
         local_docs.sort_by_key(|d| d.id);
 
         let mut local_rows = Vec::new();
@@ -297,6 +333,7 @@ impl Editor {
         }
         if !local_rows.is_empty() {
             groups.push(BufferSwitcherGroup {
+                host_alias: None,
                 label: SharedString::from(local_label),
                 subtitle: None,
                 status: BufferSwitcherHostStatus::Local,
@@ -376,6 +413,9 @@ impl Editor {
                 buffers.sort_by_key(|b| b.buf_id);
                 for summary in buffers {
                     seen_remote_ids.insert(summary.buf_id);
+                    if !show_special && is_special_remote_summary(&summary) {
+                        continue;
+                    }
                     if matches_filter(&alias, host_sub.as_deref(), &summary.name) {
                         let is_active = active_remote.is_some_and(|(a, bid, rname)| {
                             a == alias && (bid == summary.buf_id || rname == summary.name)
@@ -406,6 +446,9 @@ impl Editor {
                         continue;
                     };
                     if seen_remote_ids.contains(&remote.remote_buf_id) {
+                        continue;
+                    }
+                    if !show_special && is_special_doc(doc) {
                         continue;
                     }
                     if matches_filter(&alias, host_sub.as_deref(), &remote.remote_name) {
@@ -488,6 +531,7 @@ impl Editor {
 
             if !rows.is_empty() {
                 groups.push(BufferSwitcherGroup {
+                    host_alias: Some(alias.clone()),
                     label: alias.into(),
                     subtitle: host_sub.map(SharedString::from),
                     status,
@@ -499,7 +543,12 @@ impl Editor {
         (groups, actions)
     }
 
-    /// Render snapshot of the default title-bar buffer switcher pill + popover.
+    /// Render snapshot of the title-bar workspace/buffer switcher pill + popover.
+    ///
+    /// The trigger pill displays the active host/workspace ("This Mac" / "This PC"
+    /// / "This Computer" when a local buffer is active, or the remote host alias
+    /// plus optional host subtitle when a remote host buffer is active). Individual
+    /// buffers for that host appear as pill tabs to the right (see [`Self::titlebar_tabs`]).
     pub fn buffer_switcher_view(&self, max_viewport_height: f32) -> BufferSwitcherView {
         let max_viewport_height = max_viewport_height.max(BUFFER_SWITCHER_ROW_HEIGHT);
         self.buffer_switcher_max_viewport_height
@@ -507,28 +556,26 @@ impl Editor {
 
         let (trigger_label, trigger_subtitle, trigger_remote) =
             if let Some(remote) = self.active.remote.as_deref() {
-                let host_label = self
+                let host_sub = self
                     .multiplexer_clients
                     .connections
                     .get(&remote.host_alias)
                     .map(|c| host_display_from_url(&c.url))
-                    .filter(|s| !s.is_empty())
                     .or_else(|| {
                         self.buffer_switcher
                             .saved_hosts
                             .iter()
                             .find(|h| h.alias == remote.host_alias)
                             .map(|h| host_display_from_url(&h.url))
-                            .filter(|s| !s.is_empty())
                     })
-                    .unwrap_or_else(|| remote.host_alias.clone());
+                    .filter(|s| !s.is_empty() && s != &remote.host_alias);
                 (
-                    SharedString::from(remote.remote_name.clone()),
-                    Some(SharedString::from(host_label)),
+                    SharedString::from(remote.host_alias.clone()),
+                    host_sub.map(SharedString::from),
                     true,
                 )
             } else {
-                (SharedString::from(self.active.name.clone()), None, false)
+                (SharedString::from(local_computer_label()), None, false)
             };
 
         if !self.buffer_switcher.open {
@@ -537,6 +584,7 @@ impl Editor {
                 trigger_subtitle,
                 trigger_remote,
                 open: false,
+                show_special_buffers: self.buffer_switcher.show_special_buffers,
                 filter: String::new(),
                 cursor: 0,
                 selected: None,
@@ -563,6 +611,7 @@ impl Editor {
             trigger_subtitle,
             trigger_remote,
             open: true,
+            show_special_buffers: self.buffer_switcher.show_special_buffers,
             filter: self.buffer_switcher.filter.clone(),
             cursor: self
                 .buffer_switcher
@@ -576,15 +625,309 @@ impl Editor {
         }
     }
 
-    /// Toggle the default title-bar buffer switcher popover, closing any open
-    /// Scheme title-bar dropdown. When opening, refreshes saved hosts and
-    /// scrolls the active buffer into view if it sits below the fold.
+    /// Ordered buffer pill tabs for the currently active host/workspace:
+    /// - When a local buffer is selected, returns all local buffers (stably
+    ///   ordered by document creation id).
+    /// - When a remote host buffer is selected, returns only that remote host's
+    ///   buffers (connected host's shared buffers ordered by `buf_id`, plus any
+    ///   locally-open proxy buffers for that host not already listed).
+    pub fn titlebar_tabs(&self) -> Vec<TitlebarTab> {
+        let show_special = self.buffer_switcher.show_special_buffers;
+        if let Some(active_remote) = self.active.remote.as_deref() {
+            let alias = &active_remote.host_alias;
+            let conn = self.multiplexer_clients.connections.get(alias);
+            let connected = conn.is_some_and(|c| c.connected);
+            let mut tabs = Vec::new();
+            let mut seen_remote_ids: HashSet<u64> = HashSet::new();
+
+            if let Some(c) = conn
+                && c.connected
+            {
+                let mut buffers = c.remote_buffers.clone();
+                buffers.sort_by_key(|b| b.buf_id);
+                for summary in buffers {
+                    seen_remote_ids.insert(summary.buf_id);
+                    if !show_special && is_special_remote_summary(&summary) {
+                        continue;
+                    }
+                    let is_active = active_remote.remote_buf_id == summary.buf_id
+                        || active_remote.remote_name == summary.name;
+                    tabs.push(TitlebarTab {
+                        label: summary.name.clone().into(),
+                        active: is_active,
+                        modified: summary.modified,
+                        dimmed: false,
+                        target: TitlebarTabTarget::Remote {
+                            alias: alias.clone(),
+                            buf_id: summary.buf_id,
+                            remote_name: summary.name,
+                        },
+                    });
+                }
+            }
+
+            let mut proxy_docs: Vec<&Document> = self
+                .docs()
+                .filter(|d| {
+                    (show_special || !is_special_doc(d))
+                        && d.remote.as_deref().is_some_and(|r| {
+                            r.host_alias == *alias && !seen_remote_ids.contains(&r.remote_buf_id)
+                        })
+                })
+                .collect();
+            proxy_docs.sort_by_key(|d| d.id);
+            for doc in proxy_docs {
+                let Some(remote) = doc.remote.as_deref() else {
+                    continue;
+                };
+                tabs.push(TitlebarTab {
+                    label: remote.remote_name.clone().into(),
+                    active: doc.id == self.active.id,
+                    modified: doc.modified,
+                    dimmed: remote.disconnected || !connected,
+                    target: TitlebarTabTarget::LocalProxy {
+                        full_name: doc.name.clone(),
+                        remote_name: remote.remote_name.clone(),
+                    },
+                });
+            }
+
+            tabs
+        } else {
+            let mut local_docs: Vec<&Document> = self
+                .docs()
+                .filter(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
+                .collect();
+            local_docs.sort_by_key(|d| d.id);
+            local_docs
+                .into_iter()
+                .map(|doc| TitlebarTab {
+                    label: doc.name.clone().into(),
+                    active: doc.id == self.active.id,
+                    modified: doc.modified,
+                    dimmed: false,
+                    target: TitlebarTabTarget::Local {
+                        name: doc.name.clone(),
+                    },
+                })
+                .collect()
+        }
+    }
+
+    /// Activate (switch to / open) the buffer represented by a title-bar pill tab.
+    pub fn titlebar_tab_activate(&mut self, target: &TitlebarTabTarget, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold();
+        match target {
+            TitlebarTabTarget::Local { name }
+            | TitlebarTabTarget::LocalProxy {
+                full_name: name, ..
+            } => {
+                self.switch_to_buffer(name, cx);
+            }
+            TitlebarTabTarget::Remote {
+                alias, remote_name, ..
+            } => {
+                self.multiplexer_open_remote_buffer(alias, remote_name, cx);
+            }
+        }
+    }
+
+    /// Middle-click close on a title-bar pill tab. Local buffers and offline
+    /// proxy views close with the standard save confirmation; connected remote
+    /// host buffers are left untouched to avoid accidentally killing buffers on
+    /// the remote server (use the right-click context menu for explicit actions).
+    pub fn titlebar_tab_close(&mut self, target: &TitlebarTabTarget, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher_fold();
+        match target {
+            TitlebarTabTarget::Local { name }
+            | TitlebarTabTarget::LocalProxy {
+                full_name: name, ..
+            } => {
+                self.kill_buffer_named_confirming(name, cx);
+            }
+            TitlebarTabTarget::Remote { .. } => {}
+        }
+    }
+
+    /// Open a right-click context menu for a title-bar buffer pill tab, anchored
+    /// at window coordinate `position`.
+    pub fn titlebar_tab_open_context_menu(
+        &mut self,
+        target: &TitlebarTabTarget,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.buffer_switcher_fold();
+        let ctx_target = match target {
+            TitlebarTabTarget::Local { name } => self.local_buffer_context_target(name),
+            TitlebarTabTarget::Remote {
+                alias, remote_name, ..
+            } => self.remote_buffer_context_target(alias, remote_name),
+            TitlebarTabTarget::LocalProxy {
+                full_name,
+                remote_name,
+            } => Some(context_menu::BufferSwitcherContextTarget::LocalProxy {
+                full_name: full_name.clone(),
+                remote_name: remote_name.clone(),
+            }),
+        };
+        if let Some(ctx_target) = ctx_target {
+            self.open_buffer_switcher_context_menu(position, ctx_target, cx);
+        }
+    }
+
+    fn local_buffer_context_target(
+        &self,
+        name: &str,
+    ) -> Option<context_menu::BufferSwitcherContextTarget> {
+        let doc = self.doc_by_name(name)?;
+        let other_local_count = self
+            .docs()
+            .filter(|d| d.remote.is_none() && d.name != name)
+            .count();
+        Some(context_menu::BufferSwitcherContextTarget::Local {
+            name: doc.name.clone(),
+            path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            modified: doc.modified,
+            read_only: doc.read_only,
+            can_toggle_read_only: doc.special.is_none() && doc.grid.is_none(),
+            is_active: doc.id == self.active.id,
+            other_local_count,
+        })
+    }
+
+    fn remote_buffer_context_target(
+        &self,
+        alias: &str,
+        remote_name: &str,
+    ) -> Option<context_menu::BufferSwitcherContextTarget> {
+        let conn = self.multiplexer_clients.connections.get(alias)?;
+        let summary = conn.remote_buffers.iter().find(|b| b.name == remote_name)?;
+        let full_name = crate::editor::multiplexer_client::remote_buffer_name(alias, &summary.name);
+        Some(context_menu::BufferSwitcherContextTarget::Remote {
+            alias: alias.to_string(),
+            buf_id: summary.buf_id,
+            remote_name: summary.name.clone(),
+            path: summary.path.clone(),
+            modified: summary.modified,
+            is_open_locally: self.has_buffer(&full_name),
+        })
+    }
+
+    /// Switch to the host represented by a section header in the workspace
+    /// switcher (`None` = local computer, `Some(alias)` = remote host).
+    pub fn buffer_switcher_select_host(
+        &mut self,
+        host_alias: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.buffer_switcher_fold();
+        let show_special = self.buffer_switcher.show_special_buffers;
+        match host_alias {
+            None => {
+                let local_name = if self.active.remote.is_some() {
+                    self.docs()
+                        .find(|d| d.remote.is_none() && (show_special || !is_special_doc(d)))
+                        .or_else(|| self.docs().find(|d| d.remote.is_none()))
+                        .map(|d| d.name.clone())
+                } else {
+                    None
+                };
+                if let Some(name) = local_name {
+                    self.switch_to_buffer(&name, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Some(alias) => {
+                let conn_connected = self
+                    .multiplexer_clients
+                    .connections
+                    .get(alias)
+                    .is_some_and(|c| c.connected);
+                if conn_connected {
+                    // Prefer the most recently visited visible proxy buffer for this host.
+                    let existing_proxy = self
+                        .docs()
+                        .find_map(|d| {
+                            let r = d.remote.as_deref()?;
+                            (r.host_alias == alias && (show_special || !is_special_doc(d)))
+                                .then(|| d.name.clone())
+                        })
+                        .or_else(|| {
+                            self.docs().find_map(|d| {
+                                let r = d.remote.as_deref()?;
+                                (r.host_alias == alias).then(|| d.name.clone())
+                            })
+                        });
+                    if let Some(full_name) = existing_proxy {
+                        self.switch_to_buffer(&full_name, cx);
+                        return;
+                    }
+                    let first_remote =
+                        self.multiplexer_clients
+                            .connections
+                            .get(alias)
+                            .and_then(|c| {
+                                c.remote_buffers
+                                    .iter()
+                                    .filter(|b| show_special || !is_special_remote_summary(b))
+                                    .min_by_key(|b| b.buf_id)
+                                    .or_else(|| c.remote_buffers.iter().min_by_key(|b| b.buf_id))
+                                    .map(|b| b.name.clone())
+                            });
+                    if let Some(remote_name) = first_remote {
+                        self.multiplexer_open_remote_buffer(alias, &remote_name, cx);
+                    } else {
+                        cx.notify();
+                    }
+                } else {
+                    // Offline host: initiate reconnect if we know its URL, else switch to a local proxy.
+                    let saved = self
+                        .buffer_switcher
+                        .saved_hosts
+                        .iter()
+                        .find(|h| h.alias == alias)
+                        .cloned();
+                    let conn_url = self
+                        .multiplexer_clients
+                        .connections
+                        .get(alias)
+                        .map(|c| c.url.clone());
+                    if let Some(url) = conn_url.or_else(|| saved.as_ref().map(|s| s.url.clone())) {
+                        self.multiplexer_connect(
+                            alias.to_string(),
+                            url,
+                            saved.as_ref().and_then(|s| s.token.clone()),
+                            saved.as_ref().and_then(|s| s.cert_fingerprint.clone()),
+                            false,
+                            cx,
+                        );
+                    } else {
+                        let proxy_name = self.docs().find_map(|d| {
+                            let r = d.remote.as_deref()?;
+                            (r.host_alias == alias).then(|| d.name.clone())
+                        });
+                        if let Some(full_name) = proxy_name {
+                            self.switch_to_buffer(&full_name, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Toggle the title-bar workspace/buffer switcher popover. When opening,
+    /// refreshes saved hosts and scrolls the active buffer into view if it
+    /// sits below the fold.
     pub fn buffer_switcher_toggle(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         let opening = !self.buffer_switcher.open;
-        for d in &mut self.titlebar_dropdowns {
-            Self::titlebar_dropdown_fold(d);
-        }
         self.buffer_switcher_fold();
         if opening {
             self.buffer_switcher_refresh_saved_hosts();
@@ -672,42 +1015,9 @@ impl Editor {
             return;
         };
         let target = match action {
-            BufferSwitcherRowAction::SwitchLocal(name) => {
-                let Some(doc) = self.doc_by_name(&name) else {
-                    return;
-                };
-                let other_local_count = self
-                    .docs()
-                    .filter(|d| d.remote.is_none() && d.name != name)
-                    .count();
-                context_menu::BufferSwitcherContextTarget::Local {
-                    name: doc.name.clone(),
-                    path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    modified: doc.modified,
-                    read_only: doc.read_only,
-                    can_toggle_read_only: doc.special.is_none() && doc.grid.is_none(),
-                    is_active: doc.id == self.active.id,
-                    other_local_count,
-                }
-            }
+            BufferSwitcherRowAction::SwitchLocal(name) => self.local_buffer_context_target(&name),
             BufferSwitcherRowAction::OpenRemote { alias, remote_name } => {
-                let Some(conn) = self.multiplexer_clients.connections.get(&alias) else {
-                    return;
-                };
-                let Some(summary) = conn.remote_buffers.iter().find(|b| b.name == remote_name)
-                else {
-                    return;
-                };
-                let full_name =
-                    crate::editor::multiplexer_client::remote_buffer_name(&alias, &summary.name);
-                context_menu::BufferSwitcherContextTarget::Remote {
-                    alias,
-                    buf_id: summary.buf_id,
-                    remote_name: summary.name.clone(),
-                    path: summary.path.clone(),
-                    modified: summary.modified,
-                    is_open_locally: self.has_buffer(&full_name),
-                }
+                self.remote_buffer_context_target(&alias, &remote_name)
             }
             BufferSwitcherRowAction::SwitchLocalProxy(full_name) => {
                 let remote_name = self
@@ -715,24 +1025,26 @@ impl Editor {
                     .and_then(|d| d.remote.as_deref())
                     .map(|r| r.remote_name.clone())
                     .unwrap_or_else(|| full_name.clone());
-                context_menu::BufferSwitcherContextTarget::LocalProxy {
+                Some(context_menu::BufferSwitcherContextTarget::LocalProxy {
                     full_name,
                     remote_name,
-                }
+                })
             }
             BufferSwitcherRowAction::ConnectHost {
                 alias,
                 url,
                 token,
                 fingerprint,
-            } => context_menu::BufferSwitcherContextTarget::OfflineHost {
+            } => Some(context_menu::BufferSwitcherContextTarget::OfflineHost {
                 alias,
                 url,
                 token,
                 fingerprint,
-            },
+            }),
         };
-        self.open_buffer_switcher_context_menu(position, target, cx);
+        if let Some(target) = target {
+            self.open_buffer_switcher_context_menu(position, target, cx);
+        }
     }
 
     /// Create a fresh local buffer from the buffer switcher's header button.
@@ -740,6 +1052,17 @@ impl Editor {
         self.context_menu = None;
         self.buffer_switcher_fold();
         self.new_empty_buffer(cx);
+    }
+
+    /// Toggle whether special buffers (`*scratch*`, `*Messages*`, `*magit*`,
+    /// etc.) are shown in the title-bar tab strip and workspace dropdown.
+    /// Keeps the dropdown open so the user immediately sees the updated list.
+    pub fn buffer_switcher_toggle_special_buffers(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.buffer_switcher.show_special_buffers = !self.buffer_switcher.show_special_buffers;
+        self.buffer_switcher.selected = None;
+        self.buffer_switcher.scroll_offset = 0.0;
+        cx.notify();
     }
 
     /// Trigger the "Add Remote Host…" flow from the buffer switcher footer to
@@ -751,11 +1074,41 @@ impl Editor {
         self.script.dispatch_action("multiplexer-attach", None);
     }
 
-    fn buffer_switcher_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        let at = Self::titlebar_dropdown_byte_at(
-            &self.buffer_switcher.filter,
-            self.buffer_switcher.cursor,
-        );
+    /// Byte offset of char index `cursor` in `filter` (caret ops are
+    /// char-indexed; `String` mutation wants bytes).
+    fn filter_byte_at(filter: &str, cursor: usize) -> usize {
+        filter
+            .char_indices()
+            .nth(cursor)
+            .map(|(byte, _)| byte)
+            .unwrap_or(filter.len())
+    }
+
+    /// Whether the title-bar workspace/buffer switcher popover is currently
+    /// unfolded (and thus modal: editing keys belong to its search field).
+    pub(super) fn titlebar_dropdown_open(&self) -> bool {
+        self.buffer_switcher.open
+    }
+
+    /// Fold the open workspace/buffer switcher without selecting (backdrop
+    /// click, Escape, C-g).
+    pub fn titlebar_dropdown_close(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.context_menu.take().is_some();
+        if self.buffer_switcher.open {
+            self.buffer_switcher_fold();
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Typed text while the buffer switcher is open (routed from the IME).
+    pub(super) fn titlebar_dropdown_input(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.buffer_switcher.open {
+            return;
+        }
+        let at = Self::filter_byte_at(&self.buffer_switcher.filter, self.buffer_switcher.cursor);
         self.buffer_switcher.filter.insert_str(at, text);
         self.buffer_switcher.cursor += text.chars().count();
         self.buffer_switcher.selected = None;
@@ -763,13 +1116,12 @@ impl Editor {
         cx.notify();
     }
 
-    fn buffer_switcher_backspace(&mut self, cx: &mut Context<Self>) {
-        if self.buffer_switcher.cursor > 0 {
+    /// Backspace in the filter field: delete the char before the caret.
+    pub(super) fn titlebar_dropdown_backspace(&mut self, cx: &mut Context<Self>) {
+        if self.buffer_switcher.open && self.buffer_switcher.cursor > 0 {
             self.buffer_switcher.cursor -= 1;
-            let at = Self::titlebar_dropdown_byte_at(
-                &self.buffer_switcher.filter,
-                self.buffer_switcher.cursor,
-            );
+            let at =
+                Self::filter_byte_at(&self.buffer_switcher.filter, self.buffer_switcher.cursor);
             self.buffer_switcher.filter.remove(at);
             self.buffer_switcher.selected = None;
             self.buffer_switcher.scroll_offset = 0.0;
@@ -777,12 +1129,13 @@ impl Editor {
         }
     }
 
-    fn buffer_switcher_delete(&mut self, cx: &mut Context<Self>) {
-        if self.buffer_switcher.cursor < self.buffer_switcher.filter.chars().count() {
-            let at = Self::titlebar_dropdown_byte_at(
-                &self.buffer_switcher.filter,
-                self.buffer_switcher.cursor,
-            );
+    /// Forward delete in the filter field: delete the char under the caret.
+    pub(super) fn titlebar_dropdown_delete(&mut self, cx: &mut Context<Self>) {
+        if self.buffer_switcher.open
+            && self.buffer_switcher.cursor < self.buffer_switcher.filter.chars().count()
+        {
+            let at =
+                Self::filter_byte_at(&self.buffer_switcher.filter, self.buffer_switcher.cursor);
             self.buffer_switcher.filter.remove(at);
             self.buffer_switcher.selected = None;
             self.buffer_switcher.scroll_offset = 0.0;
@@ -790,7 +1143,11 @@ impl Editor {
         }
     }
 
-    fn buffer_switcher_cursor_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// Move the filter-field caret by `delta` chars (Left/Right), clamped.
+    pub(super) fn titlebar_dropdown_cursor_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.buffer_switcher.open {
+            return;
+        }
         let max = self.buffer_switcher.filter.chars().count();
         self.buffer_switcher.cursor = self
             .buffer_switcher
@@ -801,12 +1158,21 @@ impl Editor {
         cx.notify();
     }
 
-    fn buffer_switcher_cursor_set(&mut self, pos: usize, cx: &mut Context<Self>) {
+    /// Place the filter-field caret at char index `pos`, clamped to the text.
+    pub fn titlebar_dropdown_cursor_set(&mut self, pos: usize, cx: &mut Context<Self>) {
+        if !self.buffer_switcher.open {
+            return;
+        }
         self.buffer_switcher.cursor = pos.min(self.buffer_switcher.filter.chars().count());
         cx.notify();
     }
 
-    fn buffer_switcher_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// Move the keyboard selection by `delta` within the filtered rows,
+    /// scrolling to keep the selected row in view.
+    pub(super) fn titlebar_dropdown_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.buffer_switcher.open {
+            return;
+        }
         let viewport_h = self
             .buffer_switcher_max_viewport_height
             .get()
@@ -839,7 +1205,12 @@ impl Editor {
         cx.notify();
     }
 
-    fn buffer_switcher_select_current(&mut self, cx: &mut Context<Self>) {
+    /// Enter: pick the keyboard-selected row, or — with no selection but a
+    /// non-empty filter — the top match.
+    pub(super) fn titlebar_dropdown_select_current(&mut self, cx: &mut Context<Self>) {
+        if !self.buffer_switcher.open {
+            return;
+        }
         let (_, actions) = self.buffer_switcher_groups();
         if actions.is_empty() {
             return;
@@ -853,391 +1224,72 @@ impl Editor {
             self.buffer_switcher_activate(sel_index, cx);
         }
     }
-
-    // --- Title-bar dropdowns (Scheme menus) ----------------------------------
-
-    /// The rows surviving `filter` as `(original_index, label)` — the shared
-    /// definition of "visible" for rendering, arrow keys, and Enter.
-    pub(super) fn titlebar_dropdown_filtered(
-        d: &TitlebarDropdownState,
-    ) -> Vec<(usize, SharedString)> {
-        let needle = d.filter.to_lowercase();
-        d.items
-            .iter()
-            .enumerate()
-            .filter(|(_, label)| needle.is_empty() || label.to_lowercase().contains(&needle))
-            .map(|(index, label)| (index, label.clone()))
-            .collect()
-    }
-
-    /// The unfolded Scheme title-bar menu, if any (at most one is open at a time).
-    pub(super) fn titlebar_dropdown_open_mut(&mut self) -> Option<&mut TitlebarDropdownState> {
-        self.titlebar_dropdowns.iter_mut().find(|d| d.open)
-    }
-
-    /// Fold `d` and clear its transient search state.
-    pub(super) fn titlebar_dropdown_fold(d: &mut TitlebarDropdownState) {
-        d.open = false;
-        d.filter.clear();
-        d.cursor = 0;
-        d.selected = None;
-        d.scroll_offset = 0.0;
-    }
-
-    /// Whether any title-bar dropdown menu (built-in buffer switcher or Scheme
-    /// menu) is currently unfolded (and thus modal: editing keys belong to its
-    /// search field, not the buffer).
-    pub(super) fn titlebar_dropdown_open(&self) -> bool {
-        self.buffer_switcher.open || self.titlebar_dropdowns.iter().any(|d| d.open)
-    }
-
-    /// Byte offset of char index `cursor` in `filter` (caret ops are
-    /// char-indexed; `String` mutation wants bytes).
-    pub(super) fn titlebar_dropdown_byte_at(filter: &str, cursor: usize) -> usize {
-        filter
-            .char_indices()
-            .nth(cursor)
-            .map(|(byte, _)| byte)
-            .unwrap_or(filter.len())
-    }
-
-    /// Render snapshots of the visible (non-empty) title-bar menus, left to
-    /// right. `max_visible` caps visible rows (see [`titlebar_dropdown_max_rows`]).
-    pub fn titlebar_dropdown_views(&self, max_visible: usize) -> Vec<TitlebarDropdownView> {
-        let max_visible = max_visible.max(1);
-        self.titlebar_dropdown_max_visible.set(max_visible);
-        self.titlebar_dropdowns
-            .iter()
-            .filter(|d| !d.items.is_empty())
-            .map(|d| {
-                let items = Self::titlebar_dropdown_filtered(d);
-                let max_scroll = titlebar_dropdown_max_scroll(items.len(), max_visible);
-                TitlebarDropdownView {
-                    key: d.key.clone(),
-                    trigger: if d.active.is_empty() {
-                        d.trigger.clone()
-                    } else {
-                        d.active.clone()
-                    },
-                    section: d.section.clone(),
-                    placeholder: d.placeholder.clone(),
-                    selected: d.selected.map(|s| s.min(items.len().saturating_sub(1))),
-                    scroll_offset: d.scroll_offset.clamp(0.0, max_scroll),
-                    max_visible,
-                    items,
-                    active: d.active.clone(),
-                    open: d.open,
-                    filter: d.filter.clone(),
-                    cursor: d.cursor.min(d.filter.chars().count()),
-                }
-            })
-            .collect()
-    }
-
-    /// Insert or replace the menu keyed `state.key`, keeping its position
-    /// and — when it is unfolded (a find-file-hook re-publishing mid-browse) —
-    /// its open state, filter, caret, selection, and scroll position. A menu
-    /// emptied of items stays in the list (hidden, and folded) so it keeps its
-    /// slot.
-    pub(super) fn titlebar_dropdown_publish(&mut self, mut state: TitlebarDropdownState) {
-        match self
-            .titlebar_dropdowns
-            .iter()
-            .position(|d| d.key == state.key)
-        {
-            Some(i) => {
-                let old = &self.titlebar_dropdowns[i];
-                if !state.items.is_empty() {
-                    state.open = old.open;
-                    state.filter = old.filter.clone();
-                    state.cursor = old.cursor;
-                    state.selected = old.selected;
-                    state.scroll_offset = old.scroll_offset;
-                }
-                self.titlebar_dropdowns[i] = state;
-            }
-            None => self.titlebar_dropdowns.push(state),
-        }
-    }
-
-    /// A click on the trigger for dropdown `key`: unfold or fold its menu,
-    /// folding any other (including the buffer switcher). The search field
-    /// starts empty on every unfold, and no row is highlighted until an arrow
-    /// key summons the keyboard selection.
-    pub fn titlebar_dropdown_toggle(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.buffer_switcher_fold();
-        let max_visible = self.titlebar_dropdown_max_visible.get().max(1);
-        for d in &mut self.titlebar_dropdowns {
-            let open = d.key == key && !d.open;
-            Self::titlebar_dropdown_fold(d);
-            d.open = open;
-            if open && !d.active.is_empty() {
-                let max_scroll = titlebar_dropdown_max_scroll(d.items.len(), max_visible);
-                if let Some(pos) = d.items.iter().position(|item| *item == d.active) {
-                    let viewport_h = max_visible as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
-                    let row_bottom = (pos + 1) as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
-                    if row_bottom > viewport_h {
-                        d.scroll_offset = (row_bottom - viewport_h).min(max_scroll);
-                    }
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    /// Fold the open menu (buffer switcher or Scheme dropdown) without
-    /// selecting (backdrop click, Escape, C-g).
-    pub fn titlebar_dropdown_close(&mut self, cx: &mut Context<Self>) {
-        let mut changed = self.context_menu.take().is_some();
-        if self.buffer_switcher.open {
-            self.buffer_switcher_fold();
-            changed = true;
-        }
-        if let Some(d) = self.titlebar_dropdown_open_mut() {
-            Self::titlebar_dropdown_fold(d);
-            changed = true;
-        }
-        if changed {
-            cx.notify();
-        }
-    }
-
-    /// A click on the row for item `index` (an index into the FULL item list,
-    /// as carried by the filtered view) of dropdown `key`: fold the menu, then
-    /// run the row's own command if it has one, else hand the row's label to
-    /// the dropdown's callback (e.g. `(perspective-select "macros")`),
-    /// mirroring `transient_click`'s close-then-dispatch shape.
-    pub fn titlebar_dropdown_click(&mut self, key: &str, index: usize, cx: &mut Context<Self>) {
-        let Some(d) = self.titlebar_dropdowns.iter_mut().find(|d| d.key == key) else {
-            return;
-        };
-        let Some(item) = d.items.get(index).cloned() else {
-            return;
-        };
-        Self::titlebar_dropdown_fold(d);
-        let command = d.commands.get(index).filter(|c| !c.is_empty()).cloned();
-        let callback = d.callback.clone();
-        cx.notify();
-        match command {
-            Some(command) => self.script.dispatch_action(&command, None),
-            None => self.script.dispatch_action(&callback, Some(item.as_ref())),
-        }
-    }
-
-    /// Scroll the open dropdown `key` vertically by `delta_y` pixels (negative
-    /// scrolls down, matching `ScrollWheelEvent::delta`).
-    pub fn titlebar_dropdown_scroll(
-        &mut self,
-        key: &str,
-        delta_y: f32,
-        max_visible: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let max_visible = max_visible.max(1);
-        self.titlebar_dropdown_max_visible.set(max_visible);
-        let Some(d) = self
-            .titlebar_dropdowns
-            .iter_mut()
-            .find(|d| d.key == key && d.open)
-        else {
-            return;
-        };
-        let len = Self::titlebar_dropdown_filtered(d).len();
-        let max_scroll = titlebar_dropdown_max_scroll(len, max_visible);
-        let next = (d.scroll_offset - delta_y).clamp(0.0, max_scroll);
-        if (next - d.scroll_offset).abs() > f32::EPSILON {
-            d.scroll_offset = next;
-            cx.notify();
-        }
-    }
-
-    /// Typed text while a menu is open (routed from the IME, like Helm's
-    /// filter): insert at the caret. The keyboard selection and scroll reset —
-    /// the narrowed list starts at the top with no highlight until arrows
-    /// summon one (Enter still picks the top match).
-    pub(super) fn titlebar_dropdown_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.buffer_switcher.open {
-            self.buffer_switcher_input(text, cx);
-            return;
-        }
-        if let Some(d) = self.titlebar_dropdown_open_mut() {
-            let at = Self::titlebar_dropdown_byte_at(&d.filter, d.cursor);
-            d.filter.insert_str(at, text);
-            d.cursor += text.chars().count();
-            d.selected = None;
-            d.scroll_offset = 0.0;
-            cx.notify();
-        }
-    }
-
-    /// Backspace in the search field: delete the char before the caret.
-    pub(super) fn titlebar_dropdown_backspace(&mut self, cx: &mut Context<Self>) {
-        if self.buffer_switcher.open {
-            self.buffer_switcher_backspace(cx);
-            return;
-        }
-        if let Some(d) = self.titlebar_dropdown_open_mut()
-            && d.cursor > 0
-        {
-            d.cursor -= 1;
-            let at = Self::titlebar_dropdown_byte_at(&d.filter, d.cursor);
-            d.filter.remove(at);
-            d.selected = None;
-            d.scroll_offset = 0.0;
-            cx.notify();
-        }
-    }
-
-    /// Forward delete in the search field: delete the char under the caret.
-    pub(super) fn titlebar_dropdown_delete(&mut self, cx: &mut Context<Self>) {
-        if self.buffer_switcher.open {
-            self.buffer_switcher_delete(cx);
-            return;
-        }
-        if let Some(d) = self.titlebar_dropdown_open_mut()
-            && d.cursor < d.filter.chars().count()
-        {
-            let at = Self::titlebar_dropdown_byte_at(&d.filter, d.cursor);
-            d.filter.remove(at);
-            d.selected = None;
-            d.scroll_offset = 0.0;
-            cx.notify();
-        }
-    }
-
-    /// Move the search-field caret by `delta` chars (Left/Right), clamped.
-    pub(super) fn titlebar_dropdown_cursor_move(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.buffer_switcher.open {
-            self.buffer_switcher_cursor_move(delta, cx);
-            return;
-        }
-        if let Some(d) = self.titlebar_dropdown_open_mut() {
-            let max = d.filter.chars().count();
-            d.cursor = d.cursor.min(max).saturating_add_signed(delta).min(max);
-            cx.notify();
-        }
-    }
-
-    /// Place the search-field caret at char index `pos` (a click on the field,
-    /// or Home/End via 0 / `usize::MAX`), clamped to the text.
-    pub fn titlebar_dropdown_cursor_set(&mut self, pos: usize, cx: &mut Context<Self>) {
-        if self.buffer_switcher.open {
-            self.buffer_switcher_cursor_set(pos, cx);
-            return;
-        }
-        if let Some(d) = self.titlebar_dropdown_open_mut() {
-            d.cursor = pos.min(d.filter.chars().count());
-            cx.notify();
-        }
-    }
-
-    /// Move the keyboard selection by `delta` within the filtered rows,
-    /// scrolling to keep the selected row in view. The first press summons the
-    /// highlight at the top row.
-    pub(super) fn titlebar_dropdown_move(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.buffer_switcher.open {
-            self.buffer_switcher_move(delta, cx);
-            return;
-        }
-        let max_visible = self.titlebar_dropdown_max_visible.get().max(1);
-        if let Some(d) = self.titlebar_dropdown_open_mut() {
-            let len = Self::titlebar_dropdown_filtered(d).len();
-            if len == 0 {
-                return;
-            }
-            let max = len - 1;
-            let next = match d.selected {
-                None => 0,
-                Some(s) => s.min(max).saturating_add_signed(delta).min(max),
-            };
-            d.selected = Some(next);
-            let max_scroll = titlebar_dropdown_max_scroll(len, max_visible);
-            let viewport_h = max_visible as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
-            let row_top = next as f32 * TITLEBAR_DROPDOWN_ROW_HEIGHT;
-            let row_bottom = row_top + TITLEBAR_DROPDOWN_ROW_HEIGHT;
-            let mut scroll = d.scroll_offset.clamp(0.0, max_scroll);
-            if row_top < scroll {
-                scroll = row_top;
-            } else if row_bottom > scroll + viewport_h {
-                scroll = (row_bottom - viewport_h).min(max_scroll);
-            }
-            d.scroll_offset = scroll;
-            cx.notify();
-        }
-    }
-
-    /// Enter: pick the keyboard-selected row, or — with no selection but a
-    /// non-empty filter — the top match (type-and-enter, the picker idiom).
-    pub(super) fn titlebar_dropdown_select_current(&mut self, cx: &mut Context<Self>) {
-        if self.buffer_switcher.open {
-            self.buffer_switcher_select_current(cx);
-            return;
-        }
-        let Some(d) = self.titlebar_dropdowns.iter().find(|d| d.open) else {
-            return;
-        };
-        let items = Self::titlebar_dropdown_filtered(d);
-        let row = match d.selected {
-            Some(s) => Some(s.min(items.len().saturating_sub(1))),
-            None if !d.filter.is_empty() => Some(0),
-            None => None,
-        };
-        if let Some(row) = row
-            && let Some((index, _)) = items.get(row)
-        {
-            let (key, index) = (d.key.clone(), *index);
-            self.titlebar_dropdown_click(&key, index, cx);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, point, px};
 
     use super::*;
 
-    fn publish_menu(e: &mut Editor, title: &str, items: &[&str], active: &str) {
-        e.titlebar_dropdown_publish(TitlebarDropdownState {
-            key: title.to_string(),
-            items: items.iter().map(|s| SharedString::from(*s)).collect(),
-            commands: vec![String::new(); items.len()],
-            active: SharedString::from(active),
-            callback: "perspective-select".to_string(),
-            trigger: SharedString::from(title),
-            section: SharedString::from(title),
-            placeholder: format!("Search {}…", title.to_lowercase()).into(),
-            open: false,
-            filter: String::new(),
-            cursor: 0,
-            selected: None,
-            scroll_offset: 0.0,
-        });
+    fn add_connected_host(
+        e: &mut Editor,
+        conn_id: u64,
+        alias: &str,
+        url: &str,
+        buffers: Vec<(u64, &str, bool)>,
+    ) {
+        let handle = crate::multiplexer::client::MultiplexerClientHandle::closed_for_test();
+        e.multiplexer_clients.connections.insert(
+            alias.into(),
+            crate::editor::multiplexer_client::MultiplexerHostConnection {
+                conn_id,
+                alias: alias.into(),
+                url: url.into(),
+                handle,
+                client_id: conn_id,
+                last_session_id: None,
+                session: None,
+                remote_buffers: buffers
+                    .into_iter()
+                    .map(
+                        |(buf_id, name, modified)| crate::multiplexer::protocol::BufferSummary {
+                            buf_id,
+                            name: name.into(),
+                            kind: crate::multiplexer::BufferKind::Text,
+                            major_mode: "fundamental".into(),
+                            path: None,
+                            modified,
+                            read_only: false,
+                            rev: 1,
+                            special_mode: None,
+                            size_hint: 0,
+                        },
+                    )
+                    .collect(),
+                connected: true,
+                last_error: None,
+            },
+        );
     }
 
-    #[test]
-    fn max_rows_caps_at_ten_and_adapts_to_short_windows() {
-        let top = 38.0;
-        // Tall screen: capped at 10 rows.
-        assert_eq!(
-            titlebar_dropdown_max_rows(900.0, top),
-            TITLEBAR_DROPDOWN_MAX_ROWS
-        );
-        // Short screen (260px - 108px chrome = 152px => 6 rows of 24px).
-        assert_eq!(titlebar_dropdown_max_rows(260.0, top), 6);
-        // Tiny screen never drops below 1 row.
-        assert_eq!(titlebar_dropdown_max_rows(100.0, top), 1);
-
-        // Exactly max_visible rows fit without scrolling; one more starts scrolling.
-        assert_eq!(titlebar_dropdown_max_scroll(10, 10), 0.0);
-        assert_eq!(
-            titlebar_dropdown_max_scroll(11, 10),
-            TITLEBAR_DROPDOWN_ROW_HEIGHT
-        );
-        assert_eq!(
-            titlebar_dropdown_max_scroll(7, 6),
-            TITLEBAR_DROPDOWN_ROW_HEIGHT
-        );
+    fn make_remote_proxy(alias: &str, buf_id: u64, remote_name: &str) -> Document {
+        let mut doc = make_document(format!("{alias}:{remote_name}"), None, "");
+        doc.remote = Some(Box::new(
+            crate::editor::multiplexer_client::RemoteDocHandle {
+                host_alias: alias.into(),
+                remote_buf_id: buf_id,
+                remote_name: remote_name.into(),
+                kind: crate::multiplexer::BufferKind::Text,
+                rev: 1,
+                inflight: None,
+                pending: Vec::new(),
+                remote_peers: Vec::new(),
+                disconnected: false,
+                suppress_send: false,
+            },
+        ));
+        doc
     }
 
     #[test]
@@ -1267,78 +1319,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dropdown_scrolls_with_wheel_arrows_filter_and_resize(cx: &mut TestAppContext) {
-        crate::editor::test_context(cx);
-        let ed = cx.new(Editor::new);
-        let key = "Projects";
-        let names: Vec<String> = (0..15).map(|i| format!("proj-{i:02}")).collect();
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        ed.update(cx, |e, cx| {
-            publish_menu(e, key, &refs, "proj-00");
-            e.titlebar_dropdown_toggle(key, cx);
-
-            let views = e.titlebar_dropdown_views(TITLEBAR_DROPDOWN_MAX_ROWS);
-            assert_eq!(views[0].max_visible, 10);
-            assert_eq!(views[0].scroll_offset, 0.0);
-
-            // Wheel scroll down (negative delta_y) and clamp at bottom/top.
-            e.titlebar_dropdown_scroll(key, -48.0, 10, cx);
-            assert_eq!(e.titlebar_dropdown_views(10)[0].scroll_offset, 48.0);
-            e.titlebar_dropdown_scroll(key, -1000.0, 10, cx);
-            assert_eq!(
-                e.titlebar_dropdown_views(10)[0].scroll_offset,
-                5.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
-            );
-            e.titlebar_dropdown_scroll(key, 1000.0, 10, cx);
-            assert_eq!(e.titlebar_dropdown_views(10)[0].scroll_offset, 0.0);
-
-            // Keyboard Down past row 9 scrolls to keep the selected row in view.
-            for _ in 0..12 {
-                e.titlebar_dropdown_move(1, cx);
-            }
-            let view = &e.titlebar_dropdown_views(10)[0];
-            assert_eq!(view.selected, Some(11));
-            assert_eq!(view.scroll_offset, 2.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT);
-
-            // Keyboard Up back to row 0 scrolls back to top.
-            for _ in 0..11 {
-                e.titlebar_dropdown_move(-1, cx);
-            }
-            let view = &e.titlebar_dropdown_views(10)[0];
-            assert_eq!(view.selected, Some(0));
-            assert_eq!(view.scroll_offset, 0.0);
-
-            // Filtering resets scroll_offset and disables scrolling when <= max_visible.
-            e.titlebar_dropdown_scroll(key, -72.0, 10, cx);
-            e.titlebar_dropdown_input("1", cx); // matches proj-01, proj-10..proj-14 (6 items)
-            let view = &e.titlebar_dropdown_views(10)[0];
-            assert_eq!(view.items.len(), 6);
-            assert_eq!(view.scroll_offset, 0.0);
-
-            // Clear filter, shrink screen cap to 5 rows, scroll to bottom, then expand back to 10.
-            e.titlebar_dropdown_backspace(cx);
-            e.titlebar_dropdown_scroll(key, -1000.0, 5, cx);
-            assert_eq!(
-                e.titlebar_dropdown_views(5)[0].scroll_offset,
-                10.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
-            );
-            assert_eq!(
-                e.titlebar_dropdown_views(10)[0].scroll_offset,
-                5.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
-            );
-
-            // Re-opening a menu whose active item is past row 10 scrolls it into view.
-            publish_menu(e, key, &refs, "proj-13");
-            e.titlebar_dropdown_close(cx);
-            e.titlebar_dropdown_toggle(key, cx);
-            assert_eq!(
-                e.titlebar_dropdown_views(10)[0].scroll_offset,
-                4.0 * TITLEBAR_DROPDOWN_ROW_HEIGHT
-            );
-        });
-    }
-
-    #[gpui::test]
     fn buffer_switcher_lists_local_remote_and_scrolls(cx: &mut TestAppContext) {
         crate::editor::test_context(cx);
         let ed = cx.new(Editor::new);
@@ -1360,10 +1340,10 @@ mod tests {
             )
             .unwrap();
 
-            // Closed view still carries the active buffer name for the pill trigger.
+            // Closed view carries the active local host label on the workspace trigger.
             let closed = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
             assert!(!closed.open);
-            assert_eq!(closed.trigger_label.as_ref(), "buf-13.rs");
+            assert_eq!(closed.trigger_label.as_ref(), local_computer_label());
             assert!(!closed.trigger_remote);
             assert!(closed.trigger_subtitle.is_none());
 
@@ -1377,8 +1357,8 @@ mod tests {
             assert_eq!(open.groups.len(), 2);
             assert_eq!(open.groups[0].label.as_ref(), local_computer_label());
             assert_eq!(open.groups[0].status, BufferSwitcherHostStatus::Local);
-            // *scratch* + 14 created buffers = 15 local rows.
-            assert_eq!(open.groups[0].rows.len(), 15);
+            // 14 created normal buffers (*scratch* is hidden by default).
+            assert_eq!(open.groups[0].rows.len(), 14);
             assert_eq!(open.groups[1].label.as_ref(), "workstation");
             assert_eq!(open.groups[1].status, BufferSwitcherHostStatus::Offline);
             assert_eq!(open.groups[1].rows[0].label.as_ref(), "Offline");
@@ -1427,75 +1407,25 @@ mod tests {
     }
 
     #[gpui::test]
-    fn buffer_switcher_shows_connected_remote_buffers_and_pill_subtitle(cx: &mut TestAppContext) {
+    fn buffer_switcher_shows_connected_remote_buffers_and_host_trigger(cx: &mut TestAppContext) {
         crate::editor::test_context(cx);
         let ed = cx.new(Editor::new);
         ed.update(cx, |e, cx| {
-            // Simulate a connected remote multiplexer host with two buffers.
-            let handle = crate::multiplexer::client::MultiplexerClientHandle::closed_for_test();
-            e.multiplexer_clients.connections.insert(
-                "mac-mini".into(),
-                crate::editor::multiplexer_client::MultiplexerHostConnection {
-                    conn_id: 1,
-                    alias: "mac-mini".into(),
-                    url: "https://kyles-mac-mini-rex.tail5582f.ts.net".into(),
-                    handle,
-                    client_id: 1,
-                    last_session_id: None,
-                    session: None,
-                    remote_buffers: vec![
-                        crate::multiplexer::protocol::BufferSummary {
-                            buf_id: 10,
-                            name: "onebee".into(),
-                            kind: crate::multiplexer::BufferKind::Text,
-                            major_mode: "fundamental".into(),
-                            path: None,
-                            modified: false,
-                            read_only: false,
-                            rev: 1,
-                            special_mode: None,
-                            size_hint: 0,
-                        },
-                        crate::multiplexer::protocol::BufferSummary {
-                            buf_id: 20,
-                            name: "macros".into(),
-                            kind: crate::multiplexer::BufferKind::Terminal,
-                            major_mode: "term-mode".into(),
-                            path: None,
-                            modified: true,
-                            read_only: false,
-                            rev: 1,
-                            special_mode: None,
-                            size_hint: 0,
-                        },
-                    ],
-                    connected: true,
-                    last_error: None,
-                },
+            add_connected_host(
+                e,
+                1,
+                "mac-mini",
+                "https://kyles-mac-mini-rex.tail5582f.ts.net",
+                vec![(10, "onebee", false), (20, "macros", true)],
             );
 
             // Make a remote buffer active.
-            let mut remote_doc = make_document("mac-mini:macros".into(), None, "");
-            remote_doc.remote = Some(Box::new(
-                crate::editor::multiplexer_client::RemoteDocHandle {
-                    host_alias: "mac-mini".into(),
-                    remote_buf_id: 20,
-                    remote_name: "macros".into(),
-                    kind: crate::multiplexer::BufferKind::Terminal,
-                    rev: 1,
-                    inflight: None,
-                    pending: Vec::new(),
-                    remote_peers: Vec::new(),
-                    disconnected: false,
-                    suppress_send: false,
-                },
-            ));
-            e.switch_to_doc(remote_doc);
+            e.switch_to_doc(make_remote_proxy("mac-mini", 20, "macros"));
 
             e.buffer_switcher_toggle(cx);
             let view = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
             assert!(view.trigger_remote);
-            assert_eq!(view.trigger_label.as_ref(), "macros");
+            assert_eq!(view.trigger_label.as_ref(), "mac-mini");
             assert_eq!(
                 view.trigger_subtitle.as_deref(),
                 Some("kyles-mac-mini-rex.tail5582f.ts.net")
@@ -1525,30 +1455,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn buffer_switcher_keyboard_nav_mutual_exclusion_and_add_host(cx: &mut TestAppContext) {
+    fn buffer_switcher_keyboard_nav_and_add_host(cx: &mut TestAppContext) {
         crate::editor::test_context(cx);
         let ed = cx.new(Editor::new);
         ed.update(cx, |e, cx| {
-            for i in 0..12 {
+            for i in 0..13 {
                 e.switch_to_doc(make_document(format!("file-{i:02}.rs"), None, ""));
             }
-            // Switch back to *scratch* (first row) so scroll starts at 0 on open.
-            e.switch_to_buffer("*scratch*", cx);
+            // Switch back to file-00.rs (first visible row) so scroll starts at 0 on open.
+            e.switch_to_buffer("file-00.rs", cx);
 
-            // Opening a Scheme dropdown then opening buffer switcher folds the Scheme dropdown.
-            publish_menu(e, "Tools", &["Alpha", "Beta"], "Alpha");
-            e.titlebar_dropdown_toggle("Tools", cx);
-            assert!(e.titlebar_dropdown_views(10)[0].open);
-            e.buffer_switcher_toggle(cx);
-            assert!(!e.titlebar_dropdown_views(10)[0].open);
-            assert!(e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT).open);
-
-            // Opening a Scheme dropdown folds the buffer switcher.
-            e.titlebar_dropdown_toggle("Tools", cx);
-            assert!(!e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT).open);
-            assert!(e.titlebar_dropdown_views(10)[0].open);
-
-            // Re-open buffer switcher and navigate down past the viewport fold with arrows.
+            // Open buffer switcher and navigate down past the viewport fold with arrows.
             e.buffer_switcher_toggle(cx);
             assert_eq!(
                 e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT)
@@ -1573,6 +1490,237 @@ mod tests {
             // Add Remote Host folds the switcher cleanly.
             e.buffer_switcher_add_remote_host(cx);
             assert!(!e.titlebar_dropdown_open());
+        });
+    }
+
+    #[gpui::test]
+    fn titlebar_tabs_scope_strictly_to_active_local_or_remote_host(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Create two local buffers alongside *scratch*.
+            e.switch_to_doc(make_document("main.rs".into(), None, ""));
+            e.switch_to_doc(make_document("Cargo.toml".into(), None, ""));
+
+            // Connect two remote hosts with distinct buffers.
+            add_connected_host(
+                e,
+                1,
+                "mac-mini",
+                "https://mac-mini.ts.net",
+                vec![(10, "onebee", false), (20, "macros", true)],
+            );
+            add_connected_host(
+                e,
+                2,
+                "workstation",
+                "https://workstation.ts.net",
+                vec![(30, "server.rs", false)],
+            );
+
+            // Also open a remote proxy buffer in the background, then return to local.
+            e.switch_to_doc(make_remote_proxy("mac-mini", 20, "macros"));
+            e.switch_to_buffer("main.rs", cx);
+
+            // 1. Local buffer active -> ONLY non-special local buffers appear by default.
+            let local_tabs = e.titlebar_tabs();
+            let labels: Vec<&str> = local_tabs.iter().map(|t| t.label.as_ref()).collect();
+            assert_eq!(labels, vec!["main.rs", "Cargo.toml"]);
+            assert!(local_tabs[0].active);
+            assert!(!local_tabs[1].active);
+
+            // Clicking a local pill tab switches buffers without reordering tabs.
+            let cargo_target = local_tabs[1].target.clone();
+            e.titlebar_tab_activate(&cargo_target, cx);
+            assert_eq!(e.buffer_name(), "Cargo.toml");
+            let after_click = e.titlebar_tabs();
+            let labels: Vec<&str> = after_click.iter().map(|t| t.label.as_ref()).collect();
+            assert_eq!(labels, vec!["main.rs", "Cargo.toml"]);
+            assert!(after_click[1].active);
+
+            // 2. Remote host buffer active -> ONLY that remote host's buffers appear.
+            e.switch_to_buffer("mac-mini:macros", cx);
+            let mini_tabs = e.titlebar_tabs();
+            let labels: Vec<&str> = mini_tabs.iter().map(|t| t.label.as_ref()).collect();
+            assert_eq!(labels, vec!["onebee", "macros"]);
+            assert!(!mini_tabs[0].active);
+            assert!(mini_tabs[1].active);
+            assert!(mini_tabs[1].modified);
+
+            // 3. Switching to a second remote host shows ONLY that host's buffers.
+            e.switch_to_doc(make_remote_proxy("workstation", 30, "server.rs"));
+            let ws_tabs = e.titlebar_tabs();
+            let labels: Vec<&str> = ws_tabs.iter().map(|t| t.label.as_ref()).collect();
+            assert_eq!(labels, vec!["server.rs"]);
+            assert!(ws_tabs[0].active);
+            assert_eq!(
+                e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT)
+                    .trigger_label
+                    .as_ref(),
+                "workstation"
+            );
+
+            // 4. Host header click switches cleanly back to local workspace.
+            e.buffer_switcher_select_host(None, cx);
+            assert!(e.active.remote.is_none());
+            let back_local = e.titlebar_tabs();
+            let labels: Vec<&str> = back_local.iter().map(|t| t.label.as_ref()).collect();
+            assert_eq!(labels, vec!["main.rs", "Cargo.toml"]);
+
+            // 5. Right-click on a pill tab opens the buffer context menu.
+            e.titlebar_tab_open_context_menu(&back_local[0].target, point(px(200.), px(20.)), cx);
+            assert!(e.context_menu_view().is_some());
+
+            // 6. Middle-click close removes a clean local buffer tab; `*Messages*`
+            //    created by the echo remains hidden while special buffers are off.
+            e.titlebar_tab_close(&back_local[1].target, cx);
+            let after_close: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(after_close, vec!["main.rs"]);
+        });
+    }
+
+    #[gpui::test]
+    fn special_buffers_hidden_by_default_and_toggled_live(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Normal file buffer + terminal buffer (not special) + special buffers.
+            e.switch_to_doc(make_document("main.rs".into(), None, ""));
+            let mut term_doc = make_document("zsh · macros".into(), None, "");
+            term_doc.special = Some("term".into());
+            e.switch_to_doc(term_doc);
+            let mut magit_doc = make_document("*magit*".into(), None, "");
+            magit_doc.special = Some("magit".into());
+            e.switch_to_doc(magit_doc);
+            e.switch_to_buffer("main.rs", cx);
+
+            // Remote host with one normal buffer, one terminal, and one special buffer.
+            let handle = crate::multiplexer::client::MultiplexerClientHandle::closed_for_test();
+            e.multiplexer_clients.connections.insert(
+                "mac-mini".into(),
+                crate::editor::multiplexer_client::MultiplexerHostConnection {
+                    conn_id: 1,
+                    alias: "mac-mini".into(),
+                    url: "https://mac-mini.ts.net".into(),
+                    handle,
+                    client_id: 1,
+                    last_session_id: None,
+                    session: None,
+                    remote_buffers: vec![
+                        crate::multiplexer::protocol::BufferSummary {
+                            buf_id: 1,
+                            name: "app.rs".into(),
+                            kind: crate::multiplexer::BufferKind::Text,
+                            major_mode: "rust".into(),
+                            path: None,
+                            modified: false,
+                            read_only: false,
+                            rev: 1,
+                            special_mode: None,
+                            size_hint: 0,
+                        },
+                        crate::multiplexer::protocol::BufferSummary {
+                            buf_id: 2,
+                            name: "*terminal*".into(),
+                            kind: crate::multiplexer::BufferKind::Terminal,
+                            major_mode: "term-mode".into(),
+                            path: None,
+                            modified: false,
+                            read_only: false,
+                            rev: 1,
+                            special_mode: Some("term".into()),
+                            size_hint: 0,
+                        },
+                        crate::multiplexer::protocol::BufferSummary {
+                            buf_id: 3,
+                            name: "*magit*".into(),
+                            kind: crate::multiplexer::BufferKind::Special,
+                            major_mode: "magit-status".into(),
+                            path: None,
+                            modified: false,
+                            read_only: true,
+                            rev: 1,
+                            special_mode: Some("magit".into()),
+                            size_hint: 0,
+                        },
+                    ],
+                    connected: true,
+                    last_error: None,
+                },
+            );
+
+            // Default: special buffers hidden in both tab bar and dropdown; terminals shown.
+            e.buffer_switcher_toggle(cx);
+            let view_off = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            assert!(!view_off.show_special_buffers);
+            let tabs_off: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(tabs_off, vec!["main.rs", "zsh · macros"]);
+            let dd_local_off: Vec<&str> = view_off.groups[0]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(dd_local_off, vec!["main.rs", "zsh · macros"]);
+            let dd_remote_off: Vec<&str> = view_off.groups[1]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(dd_remote_off, vec!["app.rs", "*terminal*"]);
+
+            // Toggle ON: keeps dropdown open and reveals special buffers everywhere.
+            e.buffer_switcher_toggle_special_buffers(cx);
+            let view_on = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            assert!(view_on.open);
+            assert!(view_on.show_special_buffers);
+            let tabs_on: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(
+                tabs_on,
+                vec!["*scratch*", "main.rs", "zsh · macros", "*magit*"]
+            );
+            let dd_local_on: Vec<&str> = view_on.groups[0]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(
+                dd_local_on,
+                vec!["*scratch*", "main.rs", "zsh · macros", "*magit*"]
+            );
+            let dd_remote_on: Vec<&str> = view_on.groups[1]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(dd_remote_on, vec!["app.rs", "*terminal*", "*magit*"]);
+
+            // Remote tabs also respect the toggle.
+            e.switch_to_doc(make_remote_proxy("mac-mini", 1, "app.rs"));
+            let remote_tabs_on: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(remote_tabs_on, vec!["app.rs", "*terminal*", "*magit*"]);
+            e.buffer_switcher_toggle_special_buffers(cx);
+            let remote_tabs_off: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(remote_tabs_off, vec!["app.rs", "*terminal*"]);
         });
     }
 }

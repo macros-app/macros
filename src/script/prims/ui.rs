@@ -31,36 +31,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
     }
-    {
-        // `(set-titlebar-menu title labels commands active section callback)` —
-        // publish the title-bar menu named `title`. `labels` and `commands` are
-        // parallel lists; clicking a row calls its command (a function name)
-        // with no arguments, or — when that entry is "" — `(callback label)`.
-        // `active` is checkmarked and shown on the trigger ("" for none);
-        // `section` heads the rows. An empty list hides the menu. Driven from
-        // scheme/titlebar-menu.scm, which is the API to use.
-        let q = queue.clone();
-        reg.register_fn(
-            "set-titlebar-menu",
-            move |title: String,
-                  StringList(items): StringList,
-                  StringList(commands): StringList,
-                  active: String,
-                  section: String,
-                  callback: Callback| {
-                q.push(EditorCommand::SetTitlebarMenu(Box::new(
-                    crate::script::TitlebarMenuArgs {
-                        title,
-                        items,
-                        commands,
-                        active,
-                        section,
-                        callback: callback.0,
-                    },
-                )));
-            },
-        );
-    }
     // `(context-menu-set-prose seq kind start end text description suggestions)` —
     // populate the open right-click context menu's spelling or grammar section.
     {

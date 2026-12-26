@@ -958,14 +958,6 @@ pub struct Editor {
     /// Monotonic token pairing async spell/grammar & LSP quick-fix replies with
     /// the context menu instance that requested them.
     context_menu_seq: u64,
-    /// The title-bar menus (`set-titlebar-menu`, scheme/titlebar-menu.scm),
-    /// left to right in first-publish order. Empty ones are kept (hidden) so
-    /// they hold their place.
-    titlebar_dropdowns: Vec<TitlebarDropdownState>,
-    /// Most recently computed visible-row cap for title-bar dropdowns (from
-    /// the window's viewport height, capped at [`TITLEBAR_DROPDOWN_MAX_ROWS`]),
-    /// used by keyboard navigation to scroll the selected row into view.
-    titlebar_dropdown_max_visible: std::cell::Cell<usize>,
     /// The built-in default title-bar buffer switcher pill and its grouped
     /// local + remote multiplexer buffer popover.
     buffer_switcher: BufferSwitcherState,
@@ -1117,77 +1109,13 @@ pub struct TransientView {
     pub columns: Vec<TransientColumnView>,
 }
 
-/// One title-bar menu, as published from Scheme via `set-titlebar-menu` (the
-/// perspectives switcher is one). The editor owns the open/closed state, the
-/// live filter, and the keyboard selection; the items and commands are
-/// Scheme's.
-pub(crate) struct TitlebarDropdownState {
-    /// The menu's title: its identity across re-publishes.
-    pub(crate) key: String,
-    pub(crate) items: Vec<SharedString>,
-    /// Per-item Scheme command, parallel to `items`; a missing or empty entry
-    /// falls back to `callback`.
-    pub(crate) commands: Vec<String>,
-    /// The checkmarked item, shown on the trigger in place of `trigger`.
-    pub(crate) active: SharedString,
-    /// The Scheme function a click hands the picked label to.
-    pub(crate) callback: String,
-    /// The trigger's label while nothing is active (the title).
-    pub(crate) trigger: SharedString,
-    /// The dim heading over the rows.
-    pub(crate) section: SharedString,
-    /// The empty search field's placeholder.
-    pub(crate) placeholder: SharedString,
-    /// Whether the menu is unfolded beneath the title bar.
-    pub(crate) open: bool,
-    /// The search-field text; filters the visible rows (case-insensitive
-    /// substring). Cleared whenever the menu opens or closes.
-    pub(crate) filter: String,
-    /// Caret position in `filter`, as a CHAR index (the filter is a short
-    /// single line, so char-indexed ops are cheap and avoid byte/char mixups).
-    pub(crate) cursor: usize,
-    /// Keyboard selection, as an index into the FILTERED row list. `None`
-    /// until an arrow key summons it — a freshly opened menu shows no
-    /// highlight (the checkmark marks the active item; hover marks the mouse).
-    pub(crate) selected: Option<usize>,
-    /// Vertical scroll offset in pixels over the filtered row list (clamped to
-    /// `0.0..=max_scroll`). Reset whenever the menu opens, closes, or filters.
-    pub(crate) scroll_offset: f32,
-}
-
-/// A render snapshot of one title-bar dropdown for `Workspace::render`. The
-/// rows are pre-filtered; each carries its index into the full item list so a
-/// click can name the item stably while the filter narrows.
-pub struct TitlebarDropdownView {
-    pub key: String,
-    /// The trigger's label: the active item, else the dropdown's name.
-    pub trigger: SharedString,
-    pub section: SharedString,
-    pub placeholder: SharedString,
-    /// `(original_index, label)` for each row surviving the filter.
-    pub items: Vec<(usize, SharedString)>,
-    pub active: SharedString,
-    pub open: bool,
-    pub filter: String,
-    /// Caret position in `filter` as a char index, for painting the caret.
-    pub cursor: usize,
-    /// Index into `items` of the keyboard-selected row, if arrows summoned one.
-    pub selected: Option<usize>,
-    /// Vertical scroll offset in pixels into `items` (already clamped).
-    pub scroll_offset: f32,
-    /// Maximum rows shown without scrolling (`min(10, screen_fit)`).
-    pub max_visible: usize,
-}
-
 pub use context_menu::{ContextMenuDot, ContextMenuRow, ContextMenuView};
 pub(crate) use titlebar_menu::{
     BUFFER_SWITCHER_FOOTER_ROW_HEIGHT, BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT,
     BUFFER_SWITCHER_ROW_HEIGHT, BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState,
-    TITLEBAR_DROPDOWN_ROW_HEIGHT, TITLEBAR_DROPDOWN_SEARCH_HEIGHT,
-    TITLEBAR_DROPDOWN_SECTION_HEIGHT, buffer_switcher_max_viewport_height,
-    titlebar_dropdown_max_rows,
+    buffer_switcher_max_viewport_height,
 };
-pub use titlebar_menu::{BufferSwitcherHostStatus, BufferSwitcherView};
+pub use titlebar_menu::{BufferSwitcherHostStatus, BufferSwitcherView, TitlebarTab};
 
 /// A message from an async worker (HTTP stream, socket, …): one output line,
 /// or the stream closing.
@@ -1827,10 +1755,6 @@ impl Editor {
             transient: None,
             context_menu: None,
             context_menu_seq: 0,
-            titlebar_dropdowns: Vec::new(),
-            titlebar_dropdown_max_visible: std::cell::Cell::new(
-                titlebar_menu::TITLEBAR_DROPDOWN_MAX_ROWS,
-            ),
             buffer_switcher: BufferSwitcherState::default(),
             buffer_switcher_max_viewport_height: std::cell::Cell::new(
                 titlebar_menu::BUFFER_SWITCHER_MAX_HEIGHT,

@@ -129,17 +129,6 @@ pub struct MakeProcessArgs {
     pub on_exit: Option<String>,
 }
 
-/// Payload for [`EditorCommand::SetTitlebarMenu`] (boxed: keeps the enum small).
-#[derive(Debug, Clone)]
-pub struct TitlebarMenuArgs {
-    pub title: String,
-    pub items: Vec<String>,
-    pub commands: Vec<String>,
-    pub active: String,
-    pub section: String,
-    pub callback: String,
-}
-
 /// Payload for [`EditorCommand::ContextMenuSetProse`] (boxed: keeps the enum small).
 #[derive(Debug, Clone)]
 pub struct ContextMenuProseArgs {
@@ -941,13 +930,6 @@ pub enum EditorCommand {
     /// Replace the mode-line format with tab-encoded segment tokens (see
     /// `parse_mode_line_format`).
     SetModeLineFormat(Vec<String>),
-    /// Publish the title-bar menu named the payload's `title` (see scheme/titlebar-menu.scm):
-    /// one row per `items` label, each running the parallel `commands` entry
-    /// by name (a late-bound call, so package-defined commands resolve). A row
-    /// with an empty command hands its label to `callback` instead. `active`
-    /// (if non-empty) is checkmarked and shown on the trigger; `section` heads
-    /// the rows. An empty `items` hides the menu but keeps its position.
-    SetTitlebarMenu(Box<TitlebarMenuArgs>),
     /// Populate the open right-click context menu's spelling or grammar section
     /// (sent by `scheme/spell.scm` in answer to `spell--context-menu-query`).
     ContextMenuSetProse(Box<ContextMenuProseArgs>),
