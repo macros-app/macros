@@ -265,6 +265,9 @@ pub struct Terminal {
     /// without a fresh `633;E` (e.g. bash `PS0`), allowing live foreground
     /// `argv` to show the running command until `PROMPT_COMMAND` reports it.
     current_command_reported: bool,
+    /// Tracks the last prompt/command sent interactively to an active AI coding
+    /// agent (`agy`, `claude`, `codex`, `cursor`, …).
+    agent_prompt: crate::terminal_name::AgentPromptTracker,
     /// Timestamp of the last foreground process poll (throttled on wakeups).
     last_fg_poll: Option<std::time::Instant>,
     /// Set once the child process has exited.
@@ -376,6 +379,7 @@ impl Terminal {
             last_command_from_shell: false,
             command_running: false,
             current_command_reported: false,
+            agent_prompt: crate::terminal_name::AgentPromptTracker::default(),
             last_fg_poll: Some(std::time::Instant::now()),
             exited: false,
             session,
@@ -388,6 +392,7 @@ impl Terminal {
             retired_images: Mutex::new(Vec::new()),
         };
         term.record_foreground_command();
+        term.sync_active_agent();
         Ok(term)
     }
 
@@ -409,6 +414,7 @@ impl Terminal {
         self.last_fg_poll = Some(now);
         self.foreground_args = self.session.foreground_process_args();
         self.record_foreground_command();
+        self.sync_active_agent();
     }
 
     /// Record a shell-reported command line (`OSC 633;E` or `OSC 133;C;cmdline`).
@@ -451,19 +457,48 @@ impl Terminal {
         }
     }
 
-    /// Derive the ideal (un-uniquified) auto-generated buffer name for this
-    /// terminal's current state.
-    pub fn desired_name(&self) -> String {
-        crate::terminal_name::format_terminal_name(crate::terminal_name::TerminalNameInput {
+    fn name_input(&self) -> crate::terminal_name::TerminalNameInput<'_> {
+        crate::terminal_name::TerminalNameInput {
             launched_executable: &self.launched_executable,
             launched_args: &self.launched_args,
             is_shell_launch: self.is_shell_launch,
             foreground_args: &self.foreground_args,
             title: &self.title,
             last_command: self.last_command.as_deref(),
+            last_agent_command: self.agent_prompt.last_command(),
             command_running: self.command_running && self.current_command_reported,
             cwd: self.cwd.as_deref(),
-        })
+        }
+    }
+
+    fn sync_active_agent(&mut self) {
+        let agent = crate::terminal_name::detect_active_agent(&self.name_input());
+        self.agent_prompt.sync_agent(agent);
+    }
+
+    /// Observe raw PTY input bytes to capture the last command/prompt sent to
+    /// an active AI coding agent. Returns `true` when the agent's recorded
+    /// command changed and the buffer should be auto-renamed.
+    pub fn record_input_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.agent_prompt.active_agent().is_none() {
+            self.refresh_foreground_args(false);
+        }
+        self.agent_prompt.record_input_bytes(bytes)
+    }
+
+    /// Observe pasted text so multi-word or multiline pastes sent into an AI
+    /// coding agent composer are captured when submitted.
+    pub fn record_paste_text(&mut self, text: &str) {
+        if self.agent_prompt.active_agent().is_none() {
+            self.refresh_foreground_args(false);
+        }
+        self.agent_prompt.record_paste(text);
+    }
+
+    /// Derive the ideal (un-uniquified) auto-generated buffer name for this
+    /// terminal's current state.
+    pub fn desired_name(&self) -> String {
+        crate::terminal_name::format_terminal_name(self.name_input())
     }
 
     /// Send raw bytes to the PTY (already-encoded key input).

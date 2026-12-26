@@ -154,6 +154,7 @@ pub struct HeadlessTerminal {
     pub last_command_from_shell: bool,
     pub command_running: bool,
     pub current_command_reported: bool,
+    pub agent_prompt: crate::terminal_name::AgentPromptTracker,
     pub last_fg_poll: Option<std::time::Instant>,
     pub title: String,
     pub cwd: Option<String>,
@@ -181,6 +182,7 @@ impl HeadlessTerminal {
         self.last_fg_poll = Some(now);
         self.foreground_args = self.session.foreground_process_args();
         self.record_foreground_command();
+        self.sync_active_agent();
     }
 
     fn record_foreground_command(&mut self) {
@@ -193,19 +195,61 @@ impl HeadlessTerminal {
         }
     }
 
-    fn desired_name(&self) -> String {
+    fn name_input(&self) -> crate::terminal_name::TerminalNameInput<'_> {
         let cwd = self.cwd.as_deref().map(Path::new);
-        crate::terminal_name::format_terminal_name(crate::terminal_name::TerminalNameInput {
+        crate::terminal_name::TerminalNameInput {
             launched_executable: &self.launched_executable,
             launched_args: &self.launched_args,
             is_shell_launch: self.is_shell_launch,
             foreground_args: &self.foreground_args,
             title: &self.title,
             last_command: self.last_command.as_deref(),
+            last_agent_command: self.agent_prompt.last_command(),
             command_running: self.command_running && self.current_command_reported,
             cwd,
-        })
+        }
     }
+
+    fn sync_active_agent(&mut self) {
+        let agent = crate::terminal_name::detect_active_agent(&self.name_input());
+        self.agent_prompt.sync_agent(agent);
+    }
+
+    fn record_input_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.agent_prompt.active_agent().is_none() {
+            self.refresh_foreground_args(false);
+        }
+        self.agent_prompt.record_input_bytes(bytes)
+    }
+
+    fn record_paste_text(&mut self, text: &str) {
+        if self.agent_prompt.active_agent().is_none() {
+            self.refresh_foreground_args(false);
+        }
+        self.agent_prompt.record_paste(text);
+    }
+
+    fn desired_name(&self) -> String {
+        crate::terminal_name::format_terminal_name(self.name_input())
+    }
+}
+
+fn maybe_rename_terminal_locked(core: &mut SessionCore, buf_id: BufferId) -> Option<BufferSummary> {
+    let (current, desired) = core.docs.get(&buf_id).and_then(|d| {
+        let t = d.terminal.as_ref()?;
+        t.auto_rename.then(|| (d.name.clone(), t.desired_name()))
+    })?;
+    let target = crate::terminal_name::unique_terminal_name(&desired, Some(&current), |cand| {
+        core.docs
+            .iter()
+            .any(|(&id, d)| id != buf_id && d.name == cand)
+    });
+    if target == current {
+        return None;
+    }
+    let doc = core.docs.get_mut(&buf_id)?;
+    doc.name = target;
+    Some(SessionCore::summary_of(doc))
 }
 
 /// One sheet inside a headless spreadsheet buffer (`crates/sheets`).
@@ -792,33 +836,7 @@ impl SessionCore {
                     core.blobs.extend(new_blobs);
                 }
                 let renamed_summary = if check_rename {
-                    let rename_candidate = core.docs.get(&buf_id).and_then(|d| {
-                        let t = d.terminal.as_ref()?;
-                        t.auto_rename.then(|| (d.name.clone(), t.desired_name()))
-                    });
-                    if let Some((current, desired)) = rename_candidate {
-                        let target = crate::terminal_name::unique_terminal_name(
-                            &desired,
-                            Some(&current),
-                            |cand| {
-                                core.docs
-                                    .iter()
-                                    .any(|(&id, d)| id != buf_id && d.name == cand)
-                            },
-                        );
-                        if target != current {
-                            if let Some(doc) = core.docs.get_mut(&buf_id) {
-                                doc.name = target;
-                                Some(SessionCore::summary_of(doc))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    maybe_rename_terminal_locked(&mut core, buf_id)
                 } else {
                     None
                 };
@@ -862,6 +880,7 @@ impl SessionCore {
             last_command_from_shell: false,
             command_running: false,
             current_command_reported: false,
+            agent_prompt: crate::terminal_name::AgentPromptTracker::default(),
             last_fg_poll: Some(std::time::Instant::now()),
             title: String::new(),
             cwd: Some(launch_cwd),
@@ -872,6 +891,7 @@ impl SessionCore {
             client_sizes: HashMap::new(),
         };
         headless_term.record_foreground_command();
+        headless_term.sync_active_agent();
 
         let summary = {
             let mut core = core_arc.lock().unwrap();
@@ -1458,12 +1478,19 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }
                 if !text.is_empty() {
                     let session = {
-                        let core = self.core.lock().unwrap();
-                        core.docs
-                            .get(&buf_id)
-                            .filter(|d| core.is_allowed(d))
-                            .and_then(|d| d.terminal.as_ref())
-                            .map(|t| t.session.clone())
+                        let mut core = self.core.lock().unwrap();
+                        let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                        if allowed {
+                            core.docs
+                                .get_mut(&buf_id)
+                                .and_then(|d| d.terminal.as_mut())
+                                .map(|t| {
+                                    t.record_paste_text(&text);
+                                    t.session.clone()
+                                })
+                        } else {
+                            None
+                        }
                     };
                     if let Some(session) = session {
                         session.send_paste(&text);
@@ -2234,16 +2261,33 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
         if !perms.can_edit || bytes.is_empty() {
             return;
         }
-        let session = {
-            let core = self.core.lock().unwrap();
-            core.docs
-                .get(&buf_id)
-                .filter(|d| core.is_allowed(d))
-                .and_then(|d| d.terminal.as_ref())
-                .map(|t| t.session.clone())
+        let (session, renamed_summary) = {
+            let mut core = self.core.lock().unwrap();
+            let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+            if allowed {
+                let (session, changed) =
+                    match core.docs.get_mut(&buf_id).and_then(|d| d.terminal.as_mut()) {
+                        Some(t) => {
+                            let changed = t.record_input_bytes(bytes);
+                            (Some(t.session.clone()), changed)
+                        }
+                        None => (None, false),
+                    };
+                let renamed = if changed {
+                    maybe_rename_terminal_locked(&mut core, buf_id)
+                } else {
+                    None
+                };
+                (session, renamed)
+            } else {
+                (None, None)
+            }
         };
         if let Some(session) = session {
             session.send_bytes(bytes.to_vec());
+        }
+        if let Some(summary) = renamed_summary {
+            self.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
         }
     }
 

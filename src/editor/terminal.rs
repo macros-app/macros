@@ -377,10 +377,14 @@ impl Editor {
         {
             self.terminal_hover = None;
         }
-        if let Some(t) = self.terminals.get(&id) {
+        if let Some(t) = self.terminals.get_mut(&id) {
             t.selection_clear(); // typing dismisses any mouse selection
             t.scroll_to_bottom();
+            let agent_cmd_changed = t.record_input_bytes(&bytes);
             t.input(bytes);
+            if agent_cmd_changed {
+                self.maybe_auto_rename_terminal(id);
+            }
             cx.notify();
         } else if self.multiplexer_client_send_term_input(id, bytes) {
             cx.notify();
@@ -820,9 +824,10 @@ impl Editor {
             return self.terminals.contains_key(&id)
                 || self.multiplexer_clients.remote_terminals.contains_key(&id);
         }
-        if let Some(t) = self.terminals.get(&id) {
+        if let Some(t) = self.terminals.get_mut(&id) {
             t.selection_clear();
             t.scroll_to_bottom();
+            t.record_paste_text(text);
             t.paste(text);
             cx.notify();
             true

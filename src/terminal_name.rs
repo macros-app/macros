@@ -1,9 +1,10 @@
 //! Dynamic, human-readable naming for embedded and remote terminal buffers.
 //!
 //! Replaces generic `*terminal*<N>` names with names reflecting the active AI
-//! coding agent (`Claude · Fix terminal naming`, `Antigravity · Rename terminals`),
-//! interactive shell + running/last command (`zsh · cargo test`, `bash · git status`,
-//! `zsh`), or directly launched CLI program (`nvim · src/terminal.rs`, `htop`).
+//! coding agent + last prompt/command sent (`Claude · fix terminal naming`,
+//! `Antigravity · implement spell-prog-mode`), interactive shell + running/last
+//! command (`zsh · cargo test`, `bash · git status`, `zsh`), or directly
+//! launched CLI program (`nvim · src/terminal.rs`, `htop`).
 
 use std::path::Path;
 
@@ -30,16 +31,18 @@ pub struct TerminalNameInput<'a> {
     pub title: &'a str,
     /// Most recent command executed in the shell (from OSC 633;E / OSC 133;C or fg poll).
     pub last_command: Option<&'a str>,
+    /// Most recent prompt/command submitted interactively to an active AI coding agent.
+    pub last_agent_command: Option<&'a str>,
     /// `true` while a shell command is actively executing (between OSC 133;C and 133;D/A).
     pub command_running: bool,
     /// Live working directory (OSC 7 or launch directory).
     pub cwd: Option<&'a Path>,
 }
 
-/// Known AI coding agents rendered with capitalized product names and live
-/// session titles (`Claude · Fix terminal naming`, `Antigravity · macros`, …).
+/// Known AI coding agents rendered with capitalized product names and the last
+/// prompt/command sent (`Claude · fix terminal naming`, `Antigravity · add tests`, …).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AiAgent {
+pub enum AiAgent {
     Claude,
     Antigravity,
     Cursor,
@@ -295,8 +298,10 @@ fn looks_like_shell_prompt_title(s: &str) -> bool {
     false
 }
 
-/// Extract a clean task/session subtitle from an AI agent's OSC window title.
-fn clean_agent_osc_title(agent: AiAgent, raw_title: &str) -> Option<String> {
+/// Extract a clean task/session subtitle from an AI agent's OSC window title,
+/// rejecting boilerplate brand titles and titles that only repeat the current
+/// repository/folder name (e.g. `"Antigravity — macros"`).
+fn clean_agent_osc_title(agent: AiAgent, raw_title: &str, cwd: Option<&Path>) -> Option<String> {
     let collapsed = collapse_whitespace(raw_title);
     let cleaned = strip_leading_status_glyphs(&collapsed).trim();
     if cleaned.is_empty() || looks_like_shell_prompt_title(cleaned) {
@@ -344,6 +349,11 @@ fn clean_agent_osc_title(agent: AiAgent, raw_title: &str) -> Option<String> {
         .iter()
         .any(|p| final_clean.eq_ignore_ascii_case(p))
     {
+        return None;
+    }
+    // Reject OSC titles that just echo the working directory / repo basename
+    // (e.g. `"Antigravity — macros"` in `.../macros`).
+    if cwd_basename(cwd).is_some_and(|dir| final_clean.eq_ignore_ascii_case(&dir)) {
         return None;
     }
     Some(final_clean.to_string())
@@ -543,6 +553,29 @@ fn cwd_basename(cwd: Option<&Path>) -> Option<String> {
     }
 }
 
+/// Identify the currently active AI coding agent (if any) from live terminal
+/// metadata. Uses the exact same detection rules as [`format_terminal_name`].
+pub fn detect_active_agent(input: &TerminalNameInput<'_>) -> Option<AiAgent> {
+    let fg_is_shell = input
+        .foreground_args
+        .first()
+        .is_some_and(|a| is_shell_executable(a));
+    let fg_is_wrapper = input
+        .foreground_args
+        .first()
+        .is_some_and(|a| is_session_wrapper(a));
+
+    let fg_agent = agent_from_args(input.foreground_args).map(|(a, _)| a);
+    let launched_agent = (!input.is_shell_launch)
+        .then(|| agent_from_token(input.launched_executable))
+        .flatten();
+    let title_agent = (!fg_is_shell && (input.foreground_args.is_empty() || fg_is_wrapper))
+        .then(|| agent_from_title(input.title))
+        .flatten();
+
+    fg_agent.or(launched_agent).or(title_agent)
+}
+
 /// Derive the ideal (un-uniquified) buffer name for a terminal from its live
 /// state.
 pub fn format_terminal_name(input: TerminalNameInput<'_>) -> String {
@@ -555,9 +588,10 @@ pub fn format_terminal_name(input: TerminalNameInput<'_>) -> String {
         .first()
         .is_some_and(|a| is_session_wrapper(a));
 
-    // 1. Active AI coding agent: `Claude · <task/args/cwd>`, `Antigravity · …`, etc.
-    //    Never let a stale OSC title override an interactive shell that is
-    //    confirmed to be back in the foreground.
+    // 1. Active AI coding agent: `<Agent> · <last command sent>`, falling back
+    //    to a non-repo OSC task title, CLI args, or SSH target (never the raw
+    //    repo/folder name). Never let a stale OSC title override an interactive
+    //    shell that is confirmed to be back in the foreground.
     let fg_agent = agent_from_args(input.foreground_args);
     let launched_agent = (!input.is_shell_launch)
         .then(|| agent_from_token(input.launched_executable))
@@ -567,7 +601,11 @@ pub fn format_terminal_name(input: TerminalNameInput<'_>) -> String {
         .flatten();
 
     if let Some(agent) = fg_agent.map(|(a, _)| a).or(launched_agent).or(title_agent) {
-        let detail = clean_agent_osc_title(agent, input.title)
+        let detail = input
+            .last_agent_command
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty())
+            .or_else(|| clean_agent_osc_title(agent, input.title, input.cwd))
             .or_else(|| {
                 fg_agent.and_then(|(_, idx)| agent_trailing_args(input.foreground_args, idx))
             })
@@ -583,8 +621,7 @@ pub fn format_terminal_name(input: TerminalNameInput<'_>) -> String {
                 fg_is_wrapper
                     .then(|| extract_ssh_target(input.foreground_args))
                     .flatten()
-            })
-            .or_else(|| cwd_basename(input.cwd));
+            });
 
         return join_name_and_detail(agent.display_name(), detail.as_deref());
     }
@@ -646,6 +683,440 @@ fn join_name_and_detail(primary: &str, detail: Option<&str>) -> String {
     } else {
         format!("{primary}{NAME_SEP}{truncated}")
     }
+}
+
+/// Maximum characters buffered in [`AgentPromptTracker`]'s pending prompt draft
+/// (well above [`MAX_DETAIL_CHARS`], bounded so huge pastes stay cheap).
+const MAX_AGENT_DRAFT_CHARS: usize = 512;
+
+#[derive(Debug, Default)]
+enum EscParseState {
+    #[default]
+    Normal,
+    Esc,
+    Csi(Vec<u8>),
+    Ss3,
+    Osc {
+        saw_esc: bool,
+    },
+}
+
+/// Lightweight input observer that tracks the last prompt/command submitted to
+/// an active AI coding agent (`agy`, `claude`, `codex`, `cursor`, `gemini`,
+/// `aider`, `opencode`, `copilot`).
+///
+/// Understands legacy terminal input, Kitty Keyboard Protocol (`CSI u`,
+/// ignoring key-release events), xterm `modifyOtherKeys`, bracketed paste
+/// (`CSI 200~`/`201~` and direct `paste()` calls), cursor movement, and basic
+/// line editing so the terminal buffer name stays in sync with the latest
+/// command sent to the agent.
+#[derive(Debug, Default)]
+pub struct AgentPromptTracker {
+    active_agent: Option<AiAgent>,
+    draft: Vec<char>,
+    cursor: usize,
+    last_command: Option<String>,
+    in_bracketed_paste: bool,
+    utf8_pending: Vec<u8>,
+    esc_state: EscParseState,
+}
+
+impl AgentPromptTracker {
+    /// Update which AI agent (if any) is currently active in the terminal.
+    /// Transitions (launching an agent, switching agents, or exiting back to a
+    /// shell) clear the pending draft and previous session's last command.
+    pub fn sync_agent(&mut self, agent: Option<AiAgent>) {
+        if agent != self.active_agent {
+            self.active_agent = agent;
+            self.clear_draft();
+            self.last_command = None;
+            self.in_bracketed_paste = false;
+            self.utf8_pending.clear();
+            self.esc_state = EscParseState::Normal;
+        }
+    }
+
+    pub fn active_agent(&self) -> Option<AiAgent> {
+        self.active_agent
+    }
+
+    pub fn last_command(&self) -> Option<&str> {
+        self.last_command.as_deref()
+    }
+
+    /// Record pasted text sent via bracketed paste (`t.paste(text)`). Newlines
+    /// inside a paste join with spaces without submitting until Enter is pressed.
+    pub fn record_paste(&mut self, text: &str) {
+        if self.active_agent.is_none() || text.is_empty() {
+            return;
+        }
+        self.utf8_pending.clear();
+        for ch in text.chars() {
+            if matches!(ch, '\r' | '\n' | '\t') {
+                self.insert_char(' ');
+            } else if !ch.is_control() {
+                self.insert_char(ch);
+            }
+        }
+    }
+
+    /// Feed raw PTY input bytes while an AI agent is active. Returns `true`
+    /// when a new command was submitted and `last_command` changed.
+    pub fn record_input_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.active_agent.is_none() || bytes.is_empty() {
+            return false;
+        }
+        let mut updated = false;
+        for &b in bytes {
+            if self.feed_byte(b) {
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    fn feed_byte(&mut self, b: u8) -> bool {
+        let state = std::mem::take(&mut self.esc_state);
+        match state {
+            EscParseState::Normal => self.feed_normal(b),
+            EscParseState::Esc => {
+                match b {
+                    b'[' => self.esc_state = EscParseState::Csi(Vec::new()),
+                    b'O' => self.esc_state = EscParseState::Ss3,
+                    b']' => self.esc_state = EscParseState::Osc { saw_esc: false },
+                    // Alt+Enter inserts a newline in multiline agent composers.
+                    b'\r' | b'\n' => self.insert_char(' '),
+                    // Alt+Backspace deletes previous word.
+                    0x7f | 0x08 => self.delete_prev_word(),
+                    _ => {}
+                }
+                false
+            }
+            EscParseState::Ss3 => {
+                match b {
+                    b'D' => self.cursor = self.cursor.saturating_sub(1),
+                    b'C' => self.cursor = (self.cursor + 1).min(self.draft.len()),
+                    b'H' => self.cursor = 0,
+                    b'F' => self.cursor = self.draft.len(),
+                    _ => {}
+                }
+                false
+            }
+            EscParseState::Osc { saw_esc } => {
+                if b == 0x07 || (saw_esc && b == b'\\') {
+                    self.esc_state = EscParseState::Normal;
+                } else {
+                    self.esc_state = EscParseState::Osc { saw_esc: b == 0x1b };
+                }
+                false
+            }
+            EscParseState::Csi(mut buf) => {
+                if (0x40..=0x7e).contains(&b) {
+                    self.handle_csi(&buf, b)
+                } else {
+                    if buf.len() < 64 {
+                        buf.push(b);
+                    }
+                    self.esc_state = EscParseState::Csi(buf);
+                    false
+                }
+            }
+        }
+    }
+
+    fn feed_normal(&mut self, b: u8) -> bool {
+        if b == 0x1b {
+            self.utf8_pending.clear();
+            self.esc_state = EscParseState::Esc;
+            return false;
+        }
+        if b >= 0x80 {
+            self.utf8_pending.push(b);
+            match std::str::from_utf8(&self.utf8_pending) {
+                Ok(s) => {
+                    let chars: Vec<char> = s.chars().collect();
+                    self.utf8_pending.clear();
+                    for ch in chars {
+                        if !ch.is_control() {
+                            self.insert_char(ch);
+                        }
+                    }
+                }
+                Err(e) if e.error_len().is_some() || self.utf8_pending.len() >= 4 => {
+                    self.utf8_pending.clear();
+                }
+                Err(_) => {}
+            }
+            return false;
+        }
+        self.utf8_pending.clear();
+
+        if self.in_bracketed_paste {
+            match b {
+                b'\r' | b'\n' | b'\t' => self.insert_char(' '),
+                0x20..=0x7e => self.insert_char(b as char),
+                _ => {}
+            }
+            return false;
+        }
+
+        match b {
+            b'\r' => self.submit(),
+            // Ctrl+J / LF inserts a newline in multiline composers rather than submitting.
+            b'\n' => {
+                self.insert_char(' ');
+                false
+            }
+            0x7f | 0x08 => {
+                self.backspace();
+                false
+            }
+            // Ctrl+W: delete previous word.
+            0x17 => {
+                self.delete_prev_word();
+                false
+            }
+            // Ctrl+U / Ctrl+C / Ctrl+D: discard pending prompt draft.
+            0x15 | 0x03 | 0x04 => {
+                self.clear_draft();
+                false
+            }
+            // Ctrl+A / Ctrl+E / Ctrl+B / Ctrl+F / Ctrl+K: Readline line editing.
+            0x01 => {
+                self.cursor = 0;
+                false
+            }
+            0x05 => {
+                self.cursor = self.draft.len();
+                false
+            }
+            0x02 => {
+                self.cursor = self.cursor.saturating_sub(1);
+                false
+            }
+            0x06 => {
+                self.cursor = (self.cursor + 1).min(self.draft.len());
+                false
+            }
+            0x0b => {
+                self.draft.truncate(self.cursor);
+                false
+            }
+            0x20..=0x7e => {
+                self.insert_char(b as char);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_csi(&mut self, params: &[u8], final_byte: u8) -> bool {
+        let param_str = std::str::from_utf8(params).unwrap_or("");
+        match final_byte {
+            b'u' => self.handle_kitty_csi_u(param_str),
+            b'~' => {
+                match param_str {
+                    "200" => self.in_bracketed_paste = true,
+                    "201" => self.in_bracketed_paste = false,
+                    // xterm modifyOtherKeys Shift/Alt/Ctrl+Enter inserts a newline.
+                    "27;2;13" | "27;3;13" | "27;5;13" => self.insert_char(' '),
+                    "3" => self.delete_forward(),
+                    "1" | "7" => self.cursor = 0,
+                    "4" | "8" => self.cursor = self.draft.len(),
+                    _ => {}
+                }
+                false
+            }
+            b'D' if !param_str.starts_with('<') => {
+                self.cursor = self.cursor.saturating_sub(1);
+                false
+            }
+            b'C' if !param_str.starts_with('<') => {
+                self.cursor = (self.cursor + 1).min(self.draft.len());
+                false
+            }
+            b'H' if !param_str.starts_with('<') => {
+                self.cursor = 0;
+                false
+            }
+            b'F' if !param_str.starts_with('<') => {
+                self.cursor = self.draft.len();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Parse Kitty Keyboard Protocol `CSI key[:shifted][;mods[:event_type][;text_cps]]u`.
+    fn handle_kitty_csi_u(&mut self, param_str: &str) -> bool {
+        let mut sections = param_str.split(';');
+        let key_part = sections.next().unwrap_or("");
+        let mod_part = sections.next().unwrap_or("");
+        let text_part = sections.next();
+
+        // Ignore key-release events (`event_type == 3`).
+        let mut mod_fields = mod_part.split(':');
+        let mods_code: u32 = mod_fields.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let event_type: u32 = mod_fields.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        if event_type == 3 {
+            return false;
+        }
+
+        let mod_bits = mods_code.saturating_sub(1);
+        let shift = (mod_bits & 1) != 0;
+        let alt = (mod_bits & 2) != 0;
+        let ctrl = (mod_bits & 4) != 0;
+        let super_key = (mod_bits & 8) != 0;
+
+        let mut key_fields = key_part.split(':');
+        let codepoint: u32 = match key_fields.next().and_then(|s| s.parse().ok()) {
+            Some(cp) => cp,
+            None => return false,
+        };
+        let shifted_cp: Option<u32> = key_fields.next().and_then(|s| s.parse().ok());
+
+        if ctrl && !alt && !super_key {
+            match codepoint {
+                99 | 117 | 100 => self.clear_draft(),    // Ctrl+C / U / D
+                119 => self.delete_prev_word(),          // Ctrl+W
+                104 => self.backspace(),                 // Ctrl+H
+                106 => self.insert_char(' '),            // Ctrl+J (newline)
+                109 => return self.submit(),             // Ctrl+M (Enter)
+                97 => self.cursor = 0,                   // Ctrl+A
+                101 => self.cursor = self.draft.len(),   // Ctrl+E
+                107 => self.draft.truncate(self.cursor), // Ctrl+K
+                _ => {}
+            }
+            return false;
+        }
+
+        if alt || super_key {
+            match codepoint {
+                13 if alt && !super_key => self.insert_char(' '), // Alt+Enter
+                127 | 8 if alt && !super_key => self.delete_prev_word(),
+                _ => {}
+            }
+            return false;
+        }
+
+        match codepoint {
+            13 => {
+                if shift {
+                    self.insert_char(' ');
+                    false
+                } else {
+                    self.submit()
+                }
+            }
+            127 | 8 => {
+                self.backspace();
+                false
+            }
+            9 | 27 => false,
+            _ => {
+                if let Some(txt) = text_part
+                    && !txt.is_empty()
+                {
+                    for cp_str in txt.split(':') {
+                        if let Ok(cp) = cp_str.parse::<u32>()
+                            && let Some(ch) = char::from_u32(cp)
+                            && !ch.is_control()
+                        {
+                            self.insert_char(ch);
+                        }
+                    }
+                    return false;
+                }
+                let effective = if shift {
+                    shifted_cp.unwrap_or(codepoint)
+                } else {
+                    codepoint
+                };
+                if let Some(ch) = char::from_u32(effective)
+                    && !ch.is_control()
+                {
+                    let ch = if shift && shifted_cp.is_none() && ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    self.insert_char(ch);
+                }
+                false
+            }
+        }
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        if self.draft.len() >= MAX_AGENT_DRAFT_CHARS {
+            return;
+        }
+        let idx = self.cursor.min(self.draft.len());
+        self.draft.insert(idx, ch);
+        self.cursor = idx + 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 && self.cursor <= self.draft.len() {
+            self.cursor -= 1;
+            self.draft.remove(self.cursor);
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cursor < self.draft.len() {
+            self.draft.remove(self.cursor);
+        }
+    }
+
+    fn delete_prev_word(&mut self) {
+        let mut end = self.cursor.min(self.draft.len());
+        let mut start = end;
+        while start > 0 && self.draft[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !self.draft[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start < end {
+            self.draft.drain(start..end);
+            end = start;
+        }
+        self.cursor = end;
+    }
+
+    fn clear_draft(&mut self) {
+        self.draft.clear();
+        self.cursor = 0;
+    }
+
+    fn submit(&mut self) -> bool {
+        let raw: String = self.draft.iter().collect();
+        self.clear_draft();
+        let cleaned = collapse_whitespace(&raw);
+        if !is_meaningful_agent_command(&cleaned) {
+            return false;
+        }
+        if self.last_command.as_deref() == Some(cleaned.as_str()) {
+            return false;
+        }
+        self.last_command = Some(cleaned);
+        true
+    }
+}
+
+/// Filter out empty submits, single-character confirmation/menu keys (`y`, `n`,
+/// `1`, `2`), and pure numeric picker selections so they don't overwrite the
+/// real prompt/command sent to an agent.
+fn is_meaningful_agent_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.chars().count() <= 1 {
+        return false;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    true
 }
 
 /// Collapse runs of whitespace / control characters into single spaces and trim.
@@ -853,7 +1324,8 @@ mod tests {
             "Claude · --resume"
         );
 
-        // Claude Code with boilerplate title and no flags falls back to cwd basename.
+        // Claude Code with boilerplate title and no command sent shows plain
+        // agent name (NOT the repo/folder name).
         assert_eq!(
             format_terminal_name(TerminalNameInput {
                 launched_executable: "/bin/zsh",
@@ -863,10 +1335,77 @@ mod tests {
                 cwd: Some(&cwd),
                 ..Default::default()
             }),
-            "Claude · macros"
+            "Claude"
         );
 
-        // Antigravity with brand-prefixed OSC title.
+        // Antigravity with repo-echoing OSC title ("Antigravity — macros") and
+        // no command sent yet shows plain "Antigravity" (NOT "Antigravity · macros").
+        assert_eq!(
+            format_terminal_name(TerminalNameInput {
+                launched_executable: "/bin/zsh",
+                is_shell_launch: true,
+                foreground_args: &vecs(&["node", "/Users/dev/.local/antigravity-cli/index.js"]),
+                title: "Antigravity — macros",
+                cwd: Some(&cwd),
+                ..Default::default()
+            }),
+            "Antigravity"
+        );
+
+        // Once a command/prompt is sent to Antigravity, it takes precedence over
+        // OSC titles, CLI flags, and cwd!
+        assert_eq!(
+            format_terminal_name(TerminalNameInput {
+                launched_executable: "/bin/zsh",
+                is_shell_launch: true,
+                foreground_args: &vecs(&["node", "/Users/dev/.local/antigravity-cli/index.js"]),
+                title: "Antigravity — macros",
+                last_agent_command: Some("fix terminal naming for agents"),
+                cwd: Some(&cwd),
+                ..Default::default()
+            }),
+            "Antigravity · fix terminal naming for agents"
+        );
+
+        // Last command sent to Claude/Codex/Cursor overrides OSC titles & flags.
+        assert_eq!(
+            format_terminal_name(TerminalNameInput {
+                launched_executable: "/bin/zsh",
+                is_shell_launch: true,
+                foreground_args: &vecs(&["claude", "--resume"]),
+                title: "✳ Old conversation title",
+                last_agent_command: Some("add unit tests for spell-prog-mode"),
+                cwd: Some(&cwd),
+                ..Default::default()
+            }),
+            "Claude · add unit tests for spell-prog-mode"
+        );
+        assert_eq!(
+            format_terminal_name(TerminalNameInput {
+                launched_executable: "/bin/zsh",
+                is_shell_launch: true,
+                foreground_args: &vecs(&["codex"]),
+                last_agent_command: Some("/review"),
+                cwd: Some(&cwd),
+                ..Default::default()
+            }),
+            "Codex · /review"
+        );
+        assert_eq!(
+            format_terminal_name(TerminalNameInput {
+                launched_executable: "/bin/zsh",
+                is_shell_launch: true,
+                foreground_args: &vecs(&["cursor-agent"]),
+                title: "Cursor Agent — macros",
+                last_agent_command: Some("refactor buffer switcher"),
+                cwd: Some(&cwd),
+                ..Default::default()
+            }),
+            "Cursor · refactor buffer switcher"
+        );
+
+        // Antigravity with meaningful non-repo OSC task title still works before
+        // any command is sent.
         assert_eq!(
             format_terminal_name(TerminalNameInput {
                 launched_executable: "/bin/zsh",
@@ -919,7 +1458,7 @@ mod tests {
                 cwd: Some(&cwd),
                 ..Default::default()
             }),
-            "Gemini · macros"
+            "Gemini"
         );
         assert_eq!(
             format_terminal_name(TerminalNameInput {
@@ -1015,5 +1554,60 @@ mod tests {
             Some("cargo test".to_string())
         );
         assert_eq!(format_foreground_command(&vecs(&["-zsh"])), None);
+    }
+
+    #[test]
+    fn agent_prompt_tracker_captures_typing_editing_paste_and_kitty_protocol() {
+        let mut tracker = AgentPromptTracker::default();
+
+        // While no agent is active (in plain zsh), input is ignored.
+        assert!(!tracker.record_input_bytes(b"agy\r"));
+        assert_eq!(tracker.last_command(), None);
+
+        // Agent starts: normal typing + backspace + Ctrl+W + Enter.
+        tracker.sync_agent(Some(AiAgent::Antigravity));
+        assert!(!tracker.record_input_bytes(b"fixx\x7f the wrong\x17naming bug"));
+        assert!(tracker.record_input_bytes(b"\r"));
+        assert_eq!(tracker.last_command(), Some("fix the naming bug"));
+
+        // Empty Enter or single-char confirmation ("y", "1") keeps previous command.
+        assert!(!tracker.record_input_bytes(b"\r"));
+        assert!(!tracker.record_input_bytes(b"y\r"));
+        assert!(!tracker.record_input_bytes(b"1\r"));
+        assert!(!tracker.record_input_bytes(b"12\r"));
+        assert_eq!(tracker.last_command(), Some("fix the naming bug"));
+
+        // Multiline prompt with Shift+Enter (Kitty CSI 13;2u) and Alt+Enter joins cleanly.
+        assert!(!tracker.record_input_bytes(b"line one\x1b[13;2uline two\x1b\rline three"));
+        assert!(tracker.record_input_bytes(b"\x1b[13;1:1u"));
+        // Key release for Enter (:3) is ignored.
+        assert!(!tracker.record_input_bytes(b"\x1b[13;1:3u"));
+        assert_eq!(tracker.last_command(), Some("line one line two line three"));
+
+        // Kitty Keyboard Protocol REPORT_ALL_KEYS + release events + associated text.
+        assert!(tracker.record_input_bytes(
+            b"\x1b[104;1:1;104u\x1b[104;1:3u\x1b[105;1:1;105u\x1b[105;1:3u\x1b[47;2:1;63u\x1b[13;1:1u"
+        ));
+        assert_eq!(tracker.last_command(), Some("hi?"));
+
+        // Bracketed paste (direct API + raw CSI 200~/201~) does not submit until Enter.
+        tracker.record_paste("paste\nmultiline prompt");
+        assert_eq!(tracker.last_command(), Some("hi?"));
+        assert!(tracker.record_input_bytes(b"\r"));
+        assert_eq!(tracker.last_command(), Some("paste multiline prompt"));
+
+        assert!(!tracker.record_input_bytes(b"\x1b[200~raw\npaste\x1b[201~"));
+        assert_eq!(tracker.last_command(), Some("paste multiline prompt"));
+        assert!(tracker.record_input_bytes(b"\r"));
+        assert_eq!(tracker.last_command(), Some("raw paste"));
+
+        // Cursor editing (Left arrow + insert) + Ctrl+C clears draft without clobbering last command.
+        assert!(!tracker.record_input_bytes(b"aborted prompt\x03"));
+        assert!(tracker.record_input_bytes(b"run git pull\x1b[D\x1b[D\x1b[D\x1b[D--rebase \r"));
+        assert_eq!(tracker.last_command(), Some("run git --rebase pull"));
+
+        // Exiting the agent back to shell clears tracked command.
+        tracker.sync_agent(None);
+        assert_eq!(tracker.last_command(), None);
     }
 }
