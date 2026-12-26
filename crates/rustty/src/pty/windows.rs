@@ -218,12 +218,6 @@ impl PtyProcess {
         self.child_pid.load(Ordering::Acquire)
     }
 
-    /// Foreground child argv inspection is Unix-only; ConPTY falls back to
-    /// terminal window titles and the launched program name.
-    pub fn foreground_process_args(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     pub fn start(&self, config: &PtySpawnConfig, callbacks: PtyCallbacks) -> Result<(), PtyError> {
         let mut guard = self
             .state

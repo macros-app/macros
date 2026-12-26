@@ -177,31 +177,17 @@ fn read_only_mode_refuses_edits_and_shows_in_the_mode_line(cx: &mut TestAppConte
     let path = dir.join("ro.txt");
     std::fs::write(&path, "fixed\n").unwrap();
     visit(&ed, cx, &path);
-
-    let spans =
-        |ed: &Entity<Editor>, cx: &mut TestAppContext| ed.read_with(cx, |e, _| e.mode_line_spans());
-    let has_icon = |list: &[MlSpan], expected: &str| {
-        list.iter()
-            .any(|s| matches!(s, MlSpan::Icon { path, .. } if path.as_ref() == expected))
+    let marker = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
+        ed.read_with(cx, |e, _| {
+            e.mode_line_segments()
+                .first()
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_default()
+        })
     };
-    let has_text = |list: &[MlSpan], needle: &str| {
-        list.iter()
-            .any(|s| matches!(s, MlSpan::Text { text, .. } if text.contains(needle)))
-    };
-
-    // Clean `.txt` file leads with its monochrome filetype icon (no `--`, no lock, no dot).
-    let initial = spans(&ed, cx);
-    assert!(matches!(
-        initial.first(),
-        Some(MlSpan::Icon { path, leading: true, .. }) if path.as_ref() == "icons/filetypes/text.svg"
-    ));
-    assert!(!has_text(&initial, "--"));
-    assert!(!has_icon(&initial, "icons/lock.svg"));
-
-    // Read-only mode refuses edits and displays the monochrome lock indicator.
+    assert!(marker(&ed, cx).contains("--"));
     run(&ed, cx, EditorCommand::ToggleReadOnly);
-    let ro_spans = spans(&ed, cx);
-    assert!(has_icon(&ro_spans, "icons/lock.svg"));
+    assert!(marker(&ed, cx).contains("%%"));
     append(&ed, cx, "nope");
     run(&ed, cx, EditorCommand::Newline);
     run(
@@ -214,52 +200,10 @@ fn read_only_mode_refuses_edits_and_shows_in_the_mode_line(cx: &mut TestAppConte
         assert!(!e.active.modified);
         assert!(e.status.contains("read-only"), "{}", e.status);
     });
-
-    // Toggling read-only off and editing clears the lock and shows the modified dot.
     run(&ed, cx, EditorCommand::ToggleReadOnly);
     append(&ed, cx, "ok");
     assert_eq!(text(&ed, cx), "fixed\nok");
-    let mod_spans = spans(&ed, cx);
-    assert!(!has_icon(&mod_spans, "icons/lock.svg"));
-    assert!(has_text(&mod_spans, "•"));
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[gpui::test]
-fn mode_line_leading_icon_tracks_filetype_and_terminal_cli(cx: &mut TestAppContext) {
-    let (ed, dir) = setup(cx);
-
-    let rs_path = dir.join("lib.rs");
-    std::fs::write(&rs_path, "fn main() {}\n").unwrap();
-    visit(&ed, cx, &rs_path);
-    ed.read_with(cx, |e, _| {
-        assert!(matches!(
-            e.mode_line_spans().first(),
-            Some(MlSpan::Icon { path, leading: true, .. }) if path.as_ref() == "icons/filetypes/rust.svg"
-        ));
-    });
-
-    let py_path = dir.join("script.py");
-    std::fs::write(&py_path, "print('hi')\n").unwrap();
-    visit(&ed, cx, &py_path);
-    ed.read_with(cx, |e, _| {
-        assert!(matches!(
-            e.mode_line_spans().first(),
-            Some(MlSpan::Icon { path, leading: true, .. }) if path.as_ref() == "icons/filetypes/python.svg"
-        ));
-    });
-
-    // Legacy `(ml-field 'modified)` remains supported when explicitly configured.
-    ed.update(cx, |e, _| {
-        e.mode_line_format = parse_mode_line_format(vec!["field\tmodified\t\t\t".into()]);
-    });
-    ed.read_with(cx, |e, _| {
-        assert_eq!(
-            e.mode_line_segments().first().map(|(s, _)| s.as_ref()),
-            Some("--")
-        );
-    });
-
+    assert!(marker(&ed, cx).contains("**"));
     std::fs::remove_dir_all(&dir).ok();
 }
 

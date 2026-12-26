@@ -61,12 +61,5 @@ mod tests {
         assert!(registry.load("icons/search.svg").is_some());
         assert!(registry.load("icons/plus.svg").is_some());
         assert!(registry.load("icons/zap-off.svg").is_some());
-        // Nested filetype & CLI icon sets must also be discovered recursively.
-        assert!(registry.load("icons/filetypes/rust.svg").is_some());
-        assert!(registry.load("icons/filetypes/python.svg").is_some());
-        assert!(registry.load("icons/cli/claude.svg").is_some());
-        assert!(registry.load("icons/cli/antigravity.svg").is_some());
-        assert!(registry.load("icons/cli/codex.svg").is_some());
-        assert!(registry.load("icons/cli/cursor.svg").is_some());
     }
 }

@@ -432,7 +432,7 @@ impl Workspace {
         // against live state. We paint each span as its own colored child so a
         // segment can carry its own face (e.g. the git slot), falling back to the
         // default mode-line foreground.
-        let spans = editor.mode_line_spans();
+        let segments = editor.mode_line_segments();
         // Mode line: fixed-height strip carrying buffer/mode/diagnostic summary.
         // The echo message (e.g. the LSP diagnostic at point) lives on its own
         // wrapping row below, Emacs-style, so it no longer fights the mode line
@@ -449,42 +449,12 @@ impl Workspace {
             .bg(chrome_bg)
             .text_color(colors.mode_line_fg)
             .text_size(px(13.));
-        for span in spans {
-            match span {
-                crate::editor::MlSpan::Text { text, face } => {
-                    let color = face
-                        .as_ref()
-                        .map(|f| theme.color(f, colors.mode_line_fg))
-                        .unwrap_or(colors.mode_line_fg);
-                    mode_line =
-                        mode_line.child(div().flex().flex_none().text_color(color).child(text));
-                }
-                crate::editor::MlSpan::Icon {
-                    path,
-                    face,
-                    leading,
-                } => {
-                    let color = face
-                        .as_ref()
-                        .map(|f| theme.color(f, colors.mode_line_fg))
-                        .unwrap_or(colors.mode_line_fg);
-                    let icon = if leading {
-                        gpui::svg().path(path).size(px(14.)).text_color(color)
-                    } else {
-                        gpui::svg()
-                            .path(path)
-                            .size(px(11.))
-                            .text_color(color.opacity(0.75))
-                    };
-                    let mut wrap = div().flex().flex_none().items_center().justify_center();
-                    wrap = if leading {
-                        wrap.mr(px(6.))
-                    } else {
-                        wrap.ml(px(5.))
-                    };
-                    mode_line = mode_line.child(wrap.child(icon));
-                }
-            }
+        for (text, face) in segments {
+            let color = face
+                .as_ref()
+                .map(|f| theme.color(f, colors.mode_line_fg))
+                .unwrap_or(colors.mode_line_fg);
+            mode_line = mode_line.child(div().flex().flex_none().text_color(color).child(text));
         }
         // The echo row is always present so the layout never shifts when a
         // pending-chord hint (or any status message) appears and clears. A live

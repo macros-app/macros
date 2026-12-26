@@ -928,15 +928,10 @@ impl Editor {
     /// Apply a terminal event from its background event loop.
     pub(super) fn on_terminal_event(&mut self, id: u64, event: TermEvent, cx: &mut Context<Self>) {
         match event {
-            TermEvent::Wakeup => {
-                if let Some(t) = self.terminals.get_mut(&id) {
-                    t.refresh_foreground_args(false);
-                }
-            }
+            TermEvent::Wakeup => {}
             TermEvent::Title(title) => {
                 if let Some(t) = self.terminals.get_mut(&id) {
                     t.title = title;
-                    t.refresh_foreground_args(true);
                 }
             }
             TermEvent::WorkingDirectory(dir) => {

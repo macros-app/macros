@@ -134,7 +134,6 @@ use lisp_indent::{
     lisp_indent_for_dialect,
 };
 use minibuffer::MinibufferHistory;
-pub use modeline::MlSpan;
 use modeline::{MlSeg, default_mode_line_format, parse_mode_line_format};
 use overlays::{Overlays, shift_line_map};
 use panes::{Child, SplitAxis, WindowLayout, union_bounds};

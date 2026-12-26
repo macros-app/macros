@@ -231,12 +231,6 @@ impl TerminalSession {
         self.inner.pty.child_pid()
     }
 
-    /// Leading argv tokens of the PTY's current foreground process, when
-    /// discoverable by the OS (macOS / Linux).
-    pub fn foreground_process_args(&self) -> Vec<String> {
-        self.inner.pty.foreground_process_args()
-    }
-
     pub fn send_signal(&self, signal: i32) -> bool {
         self.inner.pty.send_signal(signal)
     }

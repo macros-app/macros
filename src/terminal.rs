@@ -236,12 +236,6 @@ pub struct Terminal {
     pub title: String,
     /// Latest working directory reported by `OSC 7` (or initial launch directory).
     pub cwd: Option<PathBuf>,
-    /// Explicit program passed to `Terminal::new` (e.g. via `M-x term-run`), if any.
-    pub launched_program: Option<String>,
-    /// Cached leading argv tokens of the PTY's foreground process (macOS/Linux).
-    pub foreground_args: Vec<String>,
-    /// Timestamp of the last foreground process poll (throttled on wakeups).
-    last_fg_poll: Option<std::time::Instant>,
     /// Set once the child process has exited.
     pub exited: bool,
     session: TerminalSession,
@@ -282,7 +276,6 @@ impl Terminal {
         extra_env.apply_to_map(&mut env);
 
         let initial_cwd = working_directory.clone();
-        let launched_program = program.as_ref().map(|(prog, _)| prog.clone());
         let command = build_shell_command(program, &launch, working_directory, env);
 
         let theme = TerminalTheme {
@@ -324,16 +317,11 @@ impl Terminal {
             .start(&command, cell_width.max(1), cell_height.max(1))
             .map_err(std::io::Error::from)?;
 
-        let foreground_args = session.foreground_process_args();
-
         Ok(Self {
             id,
             buffer_name,
             title: String::new(),
             cwd: initial_cwd,
-            launched_program,
-            foreground_args,
-            last_fg_poll: Some(std::time::Instant::now()),
             exited: false,
             session,
             _observation: observation,
@@ -344,25 +332,6 @@ impl Terminal {
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
         })
-    }
-
-    /// Refresh the cached foreground process argv from the PTY, throttled so
-    /// high-frequency terminal output never stalls on OS process queries.
-    pub fn refresh_foreground_args(&mut self, force: bool) {
-        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
-        if self.exited {
-            return;
-        }
-        let now = std::time::Instant::now();
-        if !force
-            && self
-                .last_fg_poll
-                .is_some_and(|prev| now.duration_since(prev) < POLL_INTERVAL)
-        {
-            return;
-        }
-        self.last_fg_poll = Some(now);
-        self.foreground_args = self.session.foreground_process_args();
     }
 
     /// Send raw bytes to the PTY (already-encoded key input).
