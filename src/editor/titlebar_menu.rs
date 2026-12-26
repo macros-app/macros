@@ -7,6 +7,7 @@ use gpui::{Context, SharedString};
 
 use crate::multiplexer::config::{SavedHost, load_hosts};
 use crate::multiplexer::multiplexer_state_dir;
+use crate::tab_icons::{TabIcon, TabIconInput, resolve_tab_icon};
 
 use super::*;
 
@@ -143,6 +144,7 @@ pub enum BufferSwitcherRowAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferSwitcherRow {
     pub label: SharedString,
+    pub icon: Option<TabIcon>,
     pub dimmed: bool,
     pub modified: bool,
     pub active: bool,
@@ -200,6 +202,7 @@ pub enum TitlebarTabTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitlebarTab {
     pub label: SharedString,
+    pub icon: TabIcon,
     pub active: bool,
     pub modified: bool,
     pub dimmed: bool,
@@ -281,6 +284,71 @@ impl Editor {
         self.buffer_switcher_fold();
     }
 
+    /// Resolve the squircle [`TabIcon`] for a local or remote-proxy [`Document`].
+    pub(super) fn tab_icon_for_doc(&self, doc: &Document) -> TabIcon {
+        let is_terminal = buffers::is_terminal_doc(doc);
+        let active_agent = if is_terminal && doc.remote.is_none() {
+            self.terminals
+                .values()
+                .find(|t| t.buffer_name == doc.name)
+                .and_then(|t| t.active_agent())
+        } else {
+            None
+        };
+        let display_name = doc
+            .remote
+            .as_deref()
+            .map_or(doc.name.as_str(), |r| r.remote_name.as_str());
+        let path_str = doc.path.as_ref().map(|p| p.to_string_lossy());
+        let is_grid = doc.grid.is_some()
+            || doc
+                .remote
+                .as_deref()
+                .is_some_and(|r| r.kind == crate::multiplexer::BufferKind::Grid);
+        let is_hex = doc.hex.is_some()
+            || doc
+                .remote
+                .as_deref()
+                .is_some_and(|r| r.kind == crate::multiplexer::BufferKind::Hex);
+        resolve_tab_icon(TabIconInput {
+            name: display_name,
+            path: path_str.as_deref(),
+            major_mode: doc.modes.major(),
+            special_mode: doc.special.as_deref(),
+            is_terminal,
+            is_grid,
+            is_hex,
+            active_agent,
+        })
+    }
+
+    /// Resolve the squircle [`TabIcon`] for a remote multiplexer [`BufferSummary`].
+    fn tab_icon_for_remote_summary(
+        &self,
+        summary: &crate::multiplexer::protocol::BufferSummary,
+    ) -> TabIcon {
+        let is_terminal = summary.kind == crate::multiplexer::BufferKind::Terminal
+            || summary.special_mode.as_deref() == Some("term")
+            || matches!(summary.major_mode.as_str(), "term" | "term-mode");
+        let is_grid = summary.kind == crate::multiplexer::BufferKind::Grid;
+        let is_hex = summary.kind == crate::multiplexer::BufferKind::Hex;
+        resolve_tab_icon(TabIconInput {
+            name: &summary.name,
+            path: summary.path.as_deref(),
+            major_mode: &summary.major_mode,
+            special_mode: summary.special_mode.as_deref(),
+            is_terminal,
+            is_grid,
+            is_hex,
+            active_agent: None,
+        })
+    }
+
+    /// Resolve the squircle [`TabIcon`] for the buffer displayed in pane `pane_id`.
+    pub(super) fn pane_tab_icon(&self, pane_id: usize) -> TabIcon {
+        self.tab_icon_for_doc(self.pane_doc(pane_id))
+    }
+
     /// Build the filtered host groups and selectable actions for the buffer
     /// switcher from the editor's live local buffers, active remote multiplexer
     /// connections, and cached saved remote hosts.
@@ -313,6 +381,7 @@ impl Editor {
                 actions.push(BufferSwitcherRowAction::SwitchLocal(doc.name.clone()));
                 local_rows.push(BufferSwitcherRow {
                     label: doc.name.clone().into(),
+                    icon: Some(self.tab_icon_for_doc(doc)),
                     dimmed: false,
                     modified: doc.modified,
                     active: doc.id == self.active.id,
@@ -324,6 +393,7 @@ impl Editor {
         if local_rows.is_empty() && !filtering {
             local_rows.push(BufferSwitcherRow {
                 label: SharedString::from("No open buffers"),
+                icon: None,
                 dimmed: true,
                 modified: false,
                 active: false,
@@ -420,6 +490,7 @@ impl Editor {
                         let is_active = active_remote.is_some_and(|(a, bid, rname)| {
                             a == alias && (bid == summary.buf_id || rname == summary.name)
                         });
+                        let icon = self.tab_icon_for_remote_summary(&summary);
                         let action = BufferSwitcherRowAction::OpenRemote {
                             alias: alias.clone(),
                             remote_name: summary.name.clone(),
@@ -428,6 +499,7 @@ impl Editor {
                         actions.push(action.clone());
                         rows.push(BufferSwitcherRow {
                             label: summary.name.into(),
+                            icon: Some(icon),
                             dimmed: false,
                             modified: summary.modified,
                             active: is_active,
@@ -457,6 +529,7 @@ impl Editor {
                         actions.push(action.clone());
                         rows.push(BufferSwitcherRow {
                             label: remote.remote_name.clone().into(),
+                            icon: Some(self.tab_icon_for_doc(doc)),
                             dimmed: remote.disconnected
                                 || status != BufferSwitcherHostStatus::Connected,
                             modified: doc.modified,
@@ -474,6 +547,7 @@ impl Editor {
                         if !filtering {
                             rows.push(BufferSwitcherRow {
                                 label: SharedString::from("No shared buffers"),
+                                icon: None,
                                 dimmed: true,
                                 modified: false,
                                 active: false,
@@ -486,6 +560,7 @@ impl Editor {
                         if matches_filter(&alias, host_sub.as_deref(), "Connecting") {
                             rows.push(BufferSwitcherRow {
                                 label: SharedString::from("Connecting…"),
+                                icon: None,
                                 dimmed: true,
                                 modified: false,
                                 active: false,
@@ -507,6 +582,7 @@ impl Editor {
                                 actions.push(action.clone());
                                 rows.push(BufferSwitcherRow {
                                     label: SharedString::from("Offline"),
+                                    icon: None,
                                     dimmed: true,
                                     modified: false,
                                     active: false,
@@ -516,6 +592,7 @@ impl Editor {
                             } else {
                                 rows.push(BufferSwitcherRow {
                                     label: SharedString::from("Offline"),
+                                    icon: None,
                                     dimmed: true,
                                     modified: false,
                                     active: false,
@@ -650,10 +727,12 @@ impl Editor {
                     if !show_special && is_special_remote_summary(&summary) {
                         continue;
                     }
+                    let icon = self.tab_icon_for_remote_summary(&summary);
                     let is_active = active_remote.remote_buf_id == summary.buf_id
                         || active_remote.remote_name == summary.name;
                     tabs.push(TitlebarTab {
                         label: summary.name.clone().into(),
+                        icon,
                         active: is_active,
                         modified: summary.modified,
                         dimmed: false,
@@ -682,6 +761,7 @@ impl Editor {
                 };
                 tabs.push(TitlebarTab {
                     label: remote.remote_name.clone().into(),
+                    icon: self.tab_icon_for_doc(doc),
                     active: doc.id == self.active.id,
                     modified: doc.modified,
                     dimmed: remote.disconnected || !connected,
@@ -703,6 +783,7 @@ impl Editor {
                 .into_iter()
                 .map(|doc| TitlebarTab {
                     label: doc.name.clone().into(),
+                    icon: self.tab_icon_for_doc(doc),
                     active: doc.id == self.active.id,
                     modified: doc.modified,
                     dimmed: false,
@@ -1721,6 +1802,54 @@ mod tests {
                 .map(|t| t.label.to_string())
                 .collect();
             assert_eq!(remote_tabs_off, vec!["app.rs", "*terminal*"]);
+        });
+    }
+
+    #[gpui::test]
+    fn titlebar_tabs_and_pane_headers_resolve_agent_and_file_icons(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, ""));
+            e.switch_to_doc(make_document("notes.org".into(), None, ""));
+            for agent_name in [
+                "Antigravity · add icons",
+                "Claude · fix tests",
+                "Cursor · refactor",
+                "Codex · review",
+                "zsh · cargo test",
+            ] {
+                let mut term_doc = make_document(agent_name.into(), None, "");
+                term_doc.special = Some("term".into());
+                e.switch_to_doc(term_doc);
+            }
+            e.switch_to_buffer("Claude · fix tests", cx);
+
+            let tabs = e.titlebar_tabs();
+            let pairs: Vec<(&str, TabIcon)> =
+                tabs.iter().map(|t| (t.label.as_ref(), t.icon)).collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    ("main.rs", TabIcon::Rust),
+                    ("notes.org", TabIcon::Org),
+                    ("Antigravity · add icons", TabIcon::Antigravity),
+                    ("Claude · fix tests", TabIcon::Claude),
+                    ("Cursor · refactor", TabIcon::Cursor),
+                    ("Codex · review", TabIcon::Codex),
+                    ("zsh · cargo test", TabIcon::Terminal),
+                ]
+            );
+            // Active pane header resolves the same icon as the active tab.
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Claude);
+
+            // Switching active buffer updates the pane header icon in lockstep.
+            e.switch_to_buffer("Antigravity · add icons", cx);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Antigravity);
+            e.switch_to_buffer("main.rs", cx);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Rust);
+            e.switch_to_buffer("*scratch*", cx);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Macros);
         });
     }
 }

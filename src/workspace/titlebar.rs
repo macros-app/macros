@@ -72,7 +72,6 @@ impl Workspace {
         let theme = cx.global::<Theme>();
         let foreground = theme.foreground();
         let resting_fg = foreground.opacity(0.9);
-        let pill_bg = theme.title_bar_pill_bg();
         let icon_color = foreground.opacity(0.75);
         let chevron_color = foreground.opacity(0.65);
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
@@ -123,8 +122,7 @@ impl Workspace {
         let mut trigger = div()
             .id("titlebar-buffer-switcher-trigger")
             .border_1()
-            .border_color(pill_border.opacity(0.55))
-            .bg(pill_bg.opacity(0.55))
+            .border_color(gpui::transparent_black())
             .hover(move |style| {
                 style
                     .bg(pill_fill)
@@ -136,11 +134,10 @@ impl Workspace {
             .flex_row()
             .items_center()
             .gap(px(7.))
-            .h(px(if has_subtitle { 30. } else { 28. }))
-            .pl(px(9.))
-            .pr(px(8.))
-            .rounded(px(8.))
-            .rounded_smoothing_ios()
+            .h(px(if has_subtitle { 34. } else { 32. }))
+            .pl(px(12.))
+            .pr(px(10.))
+            .rounded_full()
             .text_size(px(12.5))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(resting_fg)
@@ -240,16 +237,16 @@ impl Workspace {
         let mut pill = div()
             .id(("titlebar-buffer-tab", index))
             .flex_none()
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(8.))
-            .rounded_smoothing_ios()
+            .h(px(32.))
+            .pl(px(6.))
+            .pr(px(12.))
+            .rounded_full()
             .border_1()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
-            .text_size(px(12.))
+            .gap(px(7.))
+            .text_size(px(12.5))
             .cursor(gpui::CursorStyle::PointingHand)
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -281,6 +278,7 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             )
+            .child(crate::tab_icons::render_tab_icon(tab.icon, 22., tab.dimmed))
             .child(
                 div()
                     .min_w_0()
@@ -639,6 +637,9 @@ impl Workspace {
                         .px_2()
                         .rounded(px(6.))
                         .child(check_slot)
+                        .when_some(row.icon, |d, icon| {
+                            d.child(crate::tab_icons::render_tab_icon(icon, 18., row.dimmed))
+                        })
                         .child(label_el)
                         .when(row.modified, |d| {
                             d.child(
