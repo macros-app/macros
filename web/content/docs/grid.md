@@ -135,7 +135,7 @@ Replacing works on the selection, or the whole sheet when nothing is selected (u
 | <kbd>C-c C-y</kbd> | <kbd>zp</kbd> | Paste values only: the copied formulas' results, not the formulas |
 | <kbd>C-c C-v</kbd> | <kbd>zP</kbd> | Paste special: values, formulas, formats, or transposed |
 | <kbd>C-c C-x v</kbd> | <kbd>zv</kbd> | Turn the selected formulas into their current values |
-| <kbd>C-/</kbd> / <kbd>C-?</kbd> | <kbd>u</kbd> / <kbd>C-r</kbd> (helix: <kbd>U</kbd>), <kbd>.</kbd> | Undo / redo (every command is one step), repeat |
+| <kbd>C-/</kbd> / <kbd>C-z</kbd> / <kbd>cmd-z</kbd> and <kbd>C-?</kbd> / <kbd>C-S-z</kbd> / <kbd>S-cmd-z</kbd> | <kbd>u</kbd> / <kbd>C-r</kbd> (helix: <kbd>U</kbd>), <kbd>.</kbd> | Undo / redo (every command is one step), repeat |
 
 ### Filling ranges
 

@@ -15,6 +15,8 @@
 ;; active buffer's tree — actual movement is via undo / redo in the buffer.
 
 (define-key "fundamental" "ctrl-?" 'redo)
+(define-key "fundamental" "ctrl-shift-z" 'redo)
+(define-key "fundamental" "shift-cmd-z" 'redo)
 
 (define *vundo-source* "")
 

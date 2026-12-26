@@ -1400,9 +1400,11 @@ mod tests {
             terminal_key_goes_to_editor(&key(k), pending, pass, &km)
         };
 
-        // The shell owns ordinary keys — including the plain leader (SPC types).
+        // The shell owns ordinary keys — including the plain leader (SPC types)
+        // and job control (Ctrl+Z / SIGTSTP).
         assert!(!to_editor("space", false, ""));
         assert!(!to_editor("ctrl-c", false, ""));
+        assert!(!to_editor("ctrl-z", false, ""));
         assert!(!to_editor("alt-o", false, ""));
         // Built-in editor chords.
         assert!(to_editor("ctrl-x", false, ""));
@@ -1421,6 +1423,7 @@ mod tests {
         assert!(to_editor("alt-x", false, default_pass));
         assert!(to_editor("alt-:", false, default_pass));
         assert!(!to_editor("ctrl-c", false, default_pass));
+        assert!(!to_editor("ctrl-z", false, default_pass));
         assert!(!to_editor("alt-o", false, default_pass));
     }
 

@@ -1052,3 +1052,26 @@ fn pane_header_grid_toggle_shows_for_delimited_files_and_toggles_view(cx: &mut T
     assert_eq!(cell(&ed, cx, 1, 0), "web1");
     assert_eq!(cell(&ed, cx, 1, 1), "42");
 }
+
+#[gpui::test]
+fn ctrl_z_and_cmd_z_undo_and_redo_in_grid(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, CSV, "emacs");
+    keys(&ed, cx, "ctrl-n ctrl-d");
+    assert_eq!(cell(&ed, cx, 1, 0), "");
+
+    keys(&ed, cx, "ctrl-z");
+    assert_eq!(cell(&ed, cx, 1, 0), "apple");
+    keys(&ed, cx, "ctrl-shift-z");
+    assert_eq!(cell(&ed, cx, 1, 0), "");
+    keys(&ed, cx, "cmd-z");
+    assert_eq!(cell(&ed, cx, 1, 0), "apple");
+    keys(&ed, cx, "shift-cmd-z");
+    assert_eq!(cell(&ed, cx, 1, 0), "");
+
+    // C-c C-z stays bound to grid-toggle-freeze.
+    keys(&ed, cx, "ctrl-c ctrl-z");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.grid.as_ref().unwrap().view.frozen_rows),
+        1
+    );
+}

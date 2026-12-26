@@ -130,6 +130,58 @@ fn emacs_kill_yank_and_undo(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn ctrl_z_and_cmd_z_undo_and_redo_across_key_styles(cx: &mut TestAppContext) {
+    // Emacs: Ctrl+Z and Cmd+Z undo; Ctrl+Shift+Z and Shift+Cmd+Z redo.
+    let (ed, vcx) = setup(cx, Style::Emacs, "alpha beta\n");
+    press(&ed, vcx, "C-k");
+    assert_eq!(text(&ed, vcx), "\n");
+    press(&ed, vcx, "ctrl-z");
+    assert_eq!(text(&ed, vcx), "alpha beta\n");
+    press(&ed, vcx, "ctrl-shift-z");
+    assert_eq!(text(&ed, vcx), "\n");
+    press(&ed, vcx, "cmd-z");
+    assert_eq!(text(&ed, vcx), "alpha beta\n");
+    press(&ed, vcx, "shift-cmd-z");
+    assert_eq!(text(&ed, vcx), "\n");
+
+    // User bindings still override the defaults.
+    ed.update(vcx, |e, cx| {
+        e.run_script_blocking("(define-key \"fundamental\" \"ctrl-z\" 'end-of-buffer)", cx)
+    });
+    press(&ed, vcx, "M-< ctrl-z");
+    assert_eq!(text(&ed, vcx), "\n");
+    assert_eq!(point(&ed, vcx), 1);
+
+    // Evil (Normal and Insert).
+    let (ed, vcx) = setup(cx, Style::Evil, "one two three\n");
+    press(&ed, vcx, "d w");
+    assert_eq!(text(&ed, vcx), "two three\n");
+    press(&ed, vcx, "ctrl-z");
+    assert_eq!(text(&ed, vcx), "one two three\n");
+    press(&ed, vcx, "ctrl-shift-z");
+    assert_eq!(text(&ed, vcx), "two three\n");
+    press(&ed, vcx, "cmd-z");
+    assert_eq!(text(&ed, vcx), "one two three\n");
+    press(&ed, vcx, "shift-cmd-z");
+    assert_eq!(text(&ed, vcx), "two three\n");
+    press(&ed, vcx, "i \"X\" cmd-z ESC");
+    assert_eq!(text(&ed, vcx), "two three\n");
+
+    // Helix.
+    let (ed, vcx) = setup(cx, Style::Helix, "one two three\n");
+    press(&ed, vcx, "w d");
+    assert_eq!(text(&ed, vcx), "two three\n");
+    press(&ed, vcx, "ctrl-z");
+    assert_eq!(text(&ed, vcx), "one two three\n");
+    press(&ed, vcx, "ctrl-shift-z");
+    assert_eq!(text(&ed, vcx), "two three\n");
+    press(&ed, vcx, "cmd-z");
+    assert_eq!(text(&ed, vcx), "one two three\n");
+    press(&ed, vcx, "shift-cmd-z");
+    assert_eq!(text(&ed, vcx), "two three\n");
+}
+
+#[gpui::test]
 fn emacs_prefix_and_minibuffer(cx: &mut TestAppContext) {
     let (ed, vcx) = setup(cx, Style::Emacs, "x\n");
     // M-x opens a minibuffer; typed text goes into it, not the buffer.

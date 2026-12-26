@@ -474,3 +474,19 @@ fn write_file_copies_a_hex_buffer(cx: &mut TestAppContext) {
     settle(&ed, cx);
     assert_eq!(std::fs::read(&copy).unwrap(), ELF);
 }
+
+#[gpui::test]
+fn ctrl_z_and_cmd_z_undo_and_redo_in_hex(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "undo.bin", &[0x00, 0x01], "emacs");
+    keys(&ed, cx, "a b");
+    assert_eq!(bytes(&ed, cx), vec![0xab, 0x01]);
+
+    keys(&ed, cx, "ctrl-z");
+    assert_eq!(bytes(&ed, cx), vec![0x00, 0x01]);
+    keys(&ed, cx, "ctrl-shift-z");
+    assert_eq!(bytes(&ed, cx), vec![0xab, 0x01]);
+    keys(&ed, cx, "cmd-z");
+    assert_eq!(bytes(&ed, cx), vec![0x00, 0x01]);
+    keys(&ed, cx, "shift-cmd-z");
+    assert_eq!(bytes(&ed, cx), vec![0xab, 0x01]);
+}

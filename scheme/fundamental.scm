@@ -46,6 +46,11 @@
 ;; Windows paths: the base key with shift, "ctrl-shift--") — bind both.
 (define-key "fundamental" "ctrl-_" 'undo)
 (define-key "fundamental" "ctrl-shift--" 'undo)
+;; Standard OS undo chords (Ctrl+Z everywhere, Cmd+Z on macOS). Live terminals
+;; handle ctrl-z before this map so shell job control (SIGTSTP) still works,
+;; and multi-key sequences like C-c C-z / C-x C-z stay unaffected.
+(define-key "fundamental" "ctrl-z" 'undo)
+(define-key "fundamental" "cmd-z" 'undo)
 (define-key "fundamental" "ctrl-t" 'transpose-chars)
 (define-key "fundamental" "ctrl-l" 'recenter)
 (define-key "fundamental" "ctrl-o" 'open-line)

@@ -50,8 +50,8 @@ Sexp and defun motion works in every language, not just Lisp; see [Sexps and def
 | <kbd>C-x C-Space</kbd> | `pop-global-mark` |
 | <kbd>C-w</kbd> / <kbd>M-w</kbd> | `kill-region` / `kill-ring-save` |
 | <kbd>C-y</kbd> / <kbd>M-y</kbd> | `yank` / `yank-pop` |
-| <kbd>C-/</kbd> | `undo` |
-| <kbd>C-?</kbd> | `redo` |
+| <kbd>C-/</kbd> / <kbd>C-z</kbd> / <kbd>cmd-z</kbd> | `undo` |
+| <kbd>C-?</kbd> / <kbd>C-S-z</kbd> / <kbd>S-cmd-z</kbd> | `redo` |
 | <kbd>C-t</kbd> | `transpose-chars` |
 | <kbd>C-o</kbd> | `open-line` |
 | <kbd>M-;</kbd> | `comment-dwim` |
