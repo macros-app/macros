@@ -1,126 +1,63 @@
 import Link from "next/link";
-import { Logo } from "./Logo";
+import { ThemeToggle } from "./ThemeProvider";
+
+const REPO = "https://github.com/macros-app/macros";
 
 export function Footer() {
   return (
     <footer
       style={{
         borderTop: "1px solid var(--border)",
-        background: "var(--surface)",
-        marginTop: 80,
+        padding: "36px 0 44px",
+        fontSize: 13,
+        color: "var(--text3)",
       }}
     >
       <div
         style={{
-          maxWidth: 1120,
+          maxWidth: 1080,
           margin: "0 auto",
-          padding: "40px 24px",
+          padding: "0 28px",
           display: "flex",
-          flexWrap: "wrap",
-          gap: 32,
-          alignItems: "flex-start",
+          alignItems: "center",
           justifyContent: "space-between",
+          gap: 24,
+          flexWrap: "wrap",
         }}
       >
-        <div style={{ maxWidth: 300 }}>
-          <Logo size={24} />
-          <p
-            style={{
-              color: "var(--text2)",
-              fontSize: 13.5,
-              lineHeight: 1.6,
-              marginTop: 14,
-            }}
-          >
-            An Emacs-style, GPU-rendered editor scripted in Steel. Free software,
-            licensed MIT.
-          </p>
-        </div>
+        <span>© {new Date().getFullYear()} Macros</span>
 
-        <FooterCol
-          title="Documentation"
-          links={[
-            ["Overview", "/docs"],
-            ["Getting started", "/docs/getting-started"],
-            ["Configuration", "/docs/configuration"],
-            ["Keybindings", "/docs/keybindings"],
-            ["Scripting", "/docs/scripting"],
-          ]}
-        />
-        <FooterCol
-          title="Features"
-          links={[
-            ["Modal editing", "/docs/modal-editing"],
-            ["Git (Magit)", "/docs/git"],
-            ["Language servers", "/docs/lsp"],
-            ["Org mode", "/docs/org-mode"],
-            ["Terminal", "/docs/terminal"],
-          ]}
-        />
-        <FooterCol
-          title="Project"
-          links={[
-            ["Download", "/download"],
-            ["Packages", "/docs/packages"],
-            ["Source code", "https://github.com/macros-app/macros"],
-            ["Report an issue", "https://github.com/macros-app/macros/issues"],
-          ]}
-        />
-      </div>
-
-      <div
-        style={{
-          maxWidth: 1120,
-          margin: "0 auto",
-          padding: "0 24px 32px",
-          color: "var(--text3)",
-          fontSize: 12.5,
-        }}
-      >
-        © {new Date().getFullYear()} Macros. Built with paren­theses.
-      </div>
-    </footer>
-  );
-}
-
-function FooterCol({
-  title,
-  links,
-}: {
-  title: string;
-  links: [string, string][];
-}) {
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      <div
-        style={{
-          fontSize: 12,
-          fontWeight: 600,
-          textTransform: "uppercase",
-          letterSpacing: "0.08em",
-          color: "var(--text3)",
-          marginBottom: 2,
-        }}
-      >
-        {title}
-      </div>
-      {links.map(([label, href]) =>
-        href.startsWith("http") ? (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 20,
+            flexWrap: "wrap",
+          }}
+        >
+          <Link className="nav-link" href="/docs">
+            Documentation
+          </Link>
+          <Link className="nav-link" href="/blog">
+            Blog
+          </Link>
+          <Link className="nav-link" href="/download">
+            Download
+          </Link>
+          <a className="nav-link" href={REPO} target="_blank" rel="noreferrer">
+            GitHub
+          </a>
           <a
-            key={href}
             className="nav-link"
-            href={href}
+            href={`${REPO}/issues`}
             target="_blank"
             rel="noreferrer"
           >
-            {label}
+            Issues
           </a>
-        ) : (
-          <Link key={href} className="nav-link" href={href}>
-            {label}
-          </Link>
-        ),
-      )}
-    </div>
+          <ThemeToggle />
+        </div>
+      </div>
+    </footer>
   );
 }

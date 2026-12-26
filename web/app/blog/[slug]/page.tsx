@@ -3,7 +3,6 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Nav } from "../../components/Nav";
 import { Footer } from "../../components/Footer";
-import { DocStrip } from "../../docs/DocStrip";
 import { allPosts, formatDate, getPost } from "@/lib/blog";
 
 export const dynamicParams = false;
@@ -35,13 +34,15 @@ export default async function BlogPost({
   return (
     <>
       <Nav />
-      <article className="doc-article" style={{ maxWidth: 820, margin: "0 auto", padding: "44px 24px 72px" }}>
-        <DocStrip seed={slug} />
+      <article
+        className="doc-article"
+        style={{ maxWidth: 740, margin: "0 auto", padding: "52px 28px 96px" }}
+      >
         <div className="doc-eyebrow">
           <Link href="/blog" style={{ color: "inherit", textDecoration: "none" }}>
             Blog
           </Link>{" "}
-          · {formatDate(post.date)}
+          / {formatDate(post.date)}
         </div>
         <div className="prose" dangerouslySetInnerHTML={{ __html: post.html }} />
       </article>

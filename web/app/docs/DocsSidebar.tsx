@@ -8,15 +8,15 @@ import type { NavGroup } from "@/lib/docs";
 export function DocsSidebar({ groups }: { groups: NavGroup[] }) {
   const pathname = usePathname();
   const [q, setQ] = useState("");
-  // Phones only (CSS hides the toggle on wider screens): the page list starts
-  // collapsed so the article is on the first screen. Searching always shows it.
   const [open, setOpen] = useState(false);
-  // The docs layout (and this sidebar) stays mounted across client
-  // navigations, so collapse the menu once a page link is followed.
+
   useEffect(() => setOpen(false), [pathname]);
-  const current = groups.flatMap((g) => g.items).find(
-    (i) => pathname === `/docs/${i.slug}` || pathname === `/docs/${i.slug}/`,
-  );
+
+  const current = groups
+    .flatMap((g) => g.items)
+    .find(
+      (i) => pathname === `/docs/${i.slug}` || pathname === `/docs/${i.slug}/`,
+    );
 
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -35,7 +35,7 @@ export function DocsSidebar({ groups }: { groups: NavGroup[] }) {
   }, [q, groups]);
 
   return (
-    <nav>
+    <nav aria-label="Documentation">
       <input
         className="docs-search-input"
         type="search"
@@ -44,13 +44,13 @@ export function DocsSidebar({ groups }: { groups: NavGroup[] }) {
         onChange={(e) => setQ(e.target.value)}
         style={{
           width: "100%",
-          fontSize: 13.5,
-          padding: "8px 12px",
-          borderRadius: 8,
+          fontSize: 13,
+          padding: "8px 11px",
+          borderRadius: 7,
           border: "1px solid var(--border2)",
           background: "var(--surface)",
           color: "var(--text)",
-          fontFamily: "'IBM Plex Sans', sans-serif",
+          fontFamily: "var(--sans)",
         }}
       />
 
@@ -69,33 +69,29 @@ export function DocsSidebar({ groups }: { groups: NavGroup[] }) {
         id="docs-nav-groups"
         className="docs-nav-groups"
         data-open={open || q.trim() !== "" ? "true" : "false"}
-        style={{ marginTop: 18 }}
+        style={{ marginTop: 20 }}
       >
-      {filtered.map((group) => (
-        <div key={group.title} style={{ marginBottom: 22 }}>
-          <div className="docs-group-title">
-            {group.title}
+        {filtered.map((group) => (
+          <div key={group.title} style={{ marginBottom: 22 }}>
+            <div className="docs-group-title">{group.title}</div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
+              {group.items.map((item) => {
+                const href = `/docs/${item.slug}`;
+                const active = pathname === href || pathname === `${href}/`;
+                return (
+                  <Link
+                    key={item.slug}
+                    href={href}
+                    className="docs-nav-link"
+                    aria-current={active ? "page" : undefined}
+                  >
+                    {item.label}
+                  </Link>
+                );
+              })}
+            </div>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-            {group.items.map((item) => {
-              const href = `/docs/${item.slug}`;
-              const active =
-                pathname === href || pathname === `${href}/`;
-              return (
-                <Link
-                  key={item.slug}
-                  href={href}
-                  className="docs-nav-link"
-                  aria-current={active ? "page" : undefined}
-                >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </div>
-        </div>
-      ))}
-
+        ))}
       </div>
 
       {filtered.length === 0 && (

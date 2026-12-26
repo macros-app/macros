@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Logo } from "./Logo";
+import { ThemeToggle } from "./ThemeProvider";
 
 const REPO = "https://github.com/macros-app/macros";
 
@@ -8,37 +8,42 @@ export function Nav() {
     <header className="topnav">
       <div
         style={{
-          maxWidth: 1120,
+          maxWidth: 1080,
           margin: "0 auto",
-          padding: "13px 24px",
+          padding: "0 28px",
+          height: 60,
           display: "flex",
           alignItems: "center",
-          justifyContent: "space-between",
-          gap: 18,
+          justifyContent: "flex-end",
         }}
       >
-        <Logo />
-
         <nav
+          aria-label="Primary"
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 22,
+            gap: 20,
           }}
         >
+          <Link className="nav-link" href="/">
+            Home
+          </Link>
           <Link className="nav-link" href="/docs">
             Docs
           </Link>
-          <Link className="nav-link nav-hide-sm" href="/docs/getting-started">
-            Get started
-          </Link>
-          <Link className="nav-link" href="/blog">
+          <Link className="nav-link nav-hide-sm" href="/blog">
             Blog
           </Link>
-          <a className="nav-link nav-hide-sm" href={REPO} target="_blank" rel="noreferrer">
+          <a
+            className="nav-link nav-hide-sm"
+            href={REPO}
+            target="_blank"
+            rel="noreferrer"
+          >
             GitHub
           </a>
-          <Link className="nav-pill nav-pill-dark" href="/download">
+          <ThemeToggle />
+          <Link className="btn-primary-sm" href="/download">
             Download
           </Link>
         </nav>
