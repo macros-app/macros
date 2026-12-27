@@ -1023,10 +1023,67 @@ impl Editor {
             })
     }
 
+    /// Mark `buffer_name` as having an unread completion when it is not
+    /// currently focused, and send an OS notification banner (without any
+    /// Dock/taskbar bounce) when the Macros window itself is inactive.
+    pub(super) fn on_buffer_processing_finished(
+        &mut self,
+        buffer_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let window_active = self.blink.window_active;
+        if window_active && self.active.name == buffer_name {
+            return;
+        }
+        let Some(doc) = self.doc_mut(buffer_name) else {
+            return;
+        };
+        let newly_unread = !doc.has_unread_completion;
+        doc.has_unread_completion = true;
+        let display_name = doc
+            .remote
+            .as_deref()
+            .map_or(doc.name.as_str(), |r| r.remote_name.as_str())
+            .to_string();
+        if newly_unread
+            && !window_active
+            && cx.global::<crate::settings::Settings>().notify_on_finish()
+        {
+            crate::notify::send_completion_banner("Macros", &format!("{display_name} finished"));
+        }
+        cx.notify();
+    }
+
+    /// Observe any running-state transition on terminal `id`:
+    /// - idle → running clears any stale unread completion dot on its buffer;
+    /// - running → idle marks an unread completion (and fires an OS banner if
+    ///   the Macros window is unfocused).
+    fn reconcile_terminal_activity(&mut self, id: u64, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let (buf_name, transition) = {
+            let Some(t) = self.terminals.get_mut(&id) else {
+                return;
+            };
+            (t.buffer_name.clone(), t.poll_running_transition(now))
+        };
+        match transition {
+            Some(true) => {
+                if let Some(doc) = self.doc_mut(&buf_name) {
+                    doc.has_unread_completion = false;
+                }
+            }
+            Some(false) => {
+                self.on_buffer_processing_finished(&buf_name, cx);
+            }
+            None => {}
+        }
+    }
+
     /// Keep a single debounced timer armed for terminal `id` whenever its AI
     /// agent activity is backed by an idle-expiry deadline so the titlebar
     /// running dots automatically disappear once the agent goes quiet.
     pub(super) fn sync_terminal_activity_timer(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.reconcile_terminal_activity(id, cx);
         let Some(delay) = self
             .terminals
             .get(&id)
@@ -1087,8 +1144,19 @@ impl Editor {
                 }
             }
             TermEvent::Bell => {
+                let mut idle_agent_buf: Option<String> = None;
                 if let Some(t) = self.terminals.get_mut(&id) {
+                    let was_running = t.is_running_activity();
                     t.record_bell();
+                    // An AI agent ringing BEL while already idle (e.g. awaiting
+                    // approval) should still surface an unread completion dot
+                    // and OS notification banner when unfocused.
+                    if !was_running && !t.exited && t.active_agent().is_some() {
+                        idle_agent_buf = Some(t.buffer_name.clone());
+                    }
+                }
+                if let Some(buf_name) = idle_agent_buf {
+                    self.on_buffer_processing_finished(&buf_name, cx);
                 }
             }
             TermEvent::WorkingDirectory(dir) => {

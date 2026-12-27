@@ -217,6 +217,9 @@ impl Editor {
 
     pub(super) fn install_active(&mut self, doc: Document) {
         let left = std::mem::replace(&mut self.active, doc).name;
+        if self.blink.window_active {
+            self.active.has_unread_completion = false;
+        }
         // A keyboard selection belongs to the buffer just left.
         self.special_select_drop();
         if self.render_redirect.as_deref() == Some(self.active.name.as_str()) {

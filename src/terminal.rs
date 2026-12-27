@@ -281,6 +281,10 @@ pub struct Terminal {
     last_agent_text_hash: u64,
     /// Timestamp of the last foreground process poll (throttled on wakeups).
     last_fg_poll: Option<std::time::Instant>,
+    /// Last observed value of [`Self::is_running_activity_at`], used to detect
+    /// `running: true -> false` completion transitions reliably across both
+    /// PTY events and quiet-idle timers.
+    last_running_activity: bool,
     /// Set once the child process has exited.
     pub exited: bool,
     session: TerminalSession,
@@ -397,6 +401,7 @@ impl Terminal {
             last_agent_output_gen: 0,
             last_agent_text_hash: 0,
             last_fg_poll: Some(std::time::Instant::now()),
+            last_running_activity: false,
             exited: false,
             session,
             _observation: observation,
@@ -409,6 +414,7 @@ impl Terminal {
         };
         term.record_foreground_command();
         term.sync_active_agent();
+        term.last_running_activity = term.is_running_activity();
         Ok(term)
     }
 
@@ -591,6 +597,15 @@ impl Terminal {
         self.command_running
             || !self.is_shell_launch
             || crate::terminal_name::format_foreground_command(&self.foreground_args).is_some()
+    }
+
+    /// Update the cached running state and return the transition when it
+    /// flips (`Some(true)` on idle → running, `Some(false)` on running → idle).
+    pub fn poll_running_transition(&mut self, now: std::time::Instant) -> Option<bool> {
+        let now_running = self.is_running_activity_at(now);
+        let prev = self.last_running_activity;
+        self.last_running_activity = now_running;
+        (now_running != prev).then_some(now_running)
     }
 
     /// Remaining duration before an active AI agent's quiet-idle deadline

@@ -282,6 +282,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("lsp-log-on-start", false),
     flag("winner-mode", true),
     flag("auto-update", true),
+    flag("notify-on-finish", true),
     flag("helm-fuzzy", true),
     flag("line-numbers", true),
     text("line-numbers-style", "absolute"),
@@ -754,6 +755,9 @@ impl Settings {
         startup_buffer: str("startup-buffer");
         /// Whether Macros checks macros.dev for a newer release at launch.
         auto_update: bool("auto-update");
+        /// Send an OS notification banner when an unfocused buffer finishes
+        /// processing while the Macros window is inactive.
+        notify_on_finish: bool("notify-on-finish");
         /// Width (px) of the line dividing split windows.
         divider_width: f32("divider-width");
         /// Helm matching: fuzzy (nucleo) vs plain substring.

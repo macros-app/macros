@@ -92,6 +92,9 @@ impl Editor {
     /// process (Emacs `set-process-buffer`). Unbound processes live until they
     /// exit, are killed, or the app quits.
     pub(super) fn set_process_buffer(&mut self, id: u64, name: String) {
+        if let Some(doc) = self.doc_mut(&name) {
+            doc.has_unread_completion = false;
+        }
         if let Some(h) = self.processes.get_mut(&id) {
             h.buffer = Some(name);
         }
@@ -251,7 +254,7 @@ impl Editor {
         cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.next().await {
                 let alive = this
-                    .update(cx, |editor, _| match &msg {
+                    .update(cx, |editor, cx| match &msg {
                         ChildMsg::Line(line) => {
                             // Publish the active buffer first, so a callback
                             // reading `(current-buffer)` sees the buffer the user
@@ -265,7 +268,15 @@ impl Editor {
                         ChildMsg::Exited(code) => {
                             // Already reaped by the worker: dropping the handle
                             // is a no-op signal-wise.
-                            editor.processes.remove(&id);
+                            let finished_buf = editor
+                                .processes
+                                .remove(&id)
+                                .and_then(|mut h| h.buffer.take());
+                            if let Some(buf_name) = finished_buf
+                                && !editor.has_running_process_for_buffer(&buf_name)
+                            {
+                                editor.on_buffer_processing_finished(&buf_name, cx);
+                            }
                             if let Some(cb) = &on_exit {
                                 // Same as the Line branch: a process whose
                                 // output goes elsewhere (a file) fires only

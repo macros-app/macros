@@ -886,6 +886,279 @@ fn titlebar_running_dots_reflect_agent_chat_processing_only(cx: &mut TestAppCont
     settle(&ed, cx);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
+    let _ = crate::notify::take_test_notifications();
+    let ed = setup(cx, "");
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"(make-terminal "" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let (id, term_buf_name) = ed.read_with(cx, |e, _| {
+        let (&id, t) = e.terminals.iter().next().expect("a terminal");
+        (id, t.buffer_name.clone())
+    });
+
+    // Normalize into an idle shell prompt.
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get_mut(&id) {
+            t.is_shell_launch = true;
+            t.foreground_args = vec!["-sh".into()];
+            t.command_running = false;
+            t.sync_active_agent();
+        }
+        e.sync_terminal_activity_timer(id, cx);
+    });
+
+    // 1. Focused terminal in a focused window: finishing a command must NOT
+    //    set an unread dot or emit an OS notification banner.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Command("cargo check".into()), cx);
+        e.on_terminal_event(
+            id,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            cx,
+        );
+    });
+    ed.read_with(cx, |e, _| {
+        let tabs = e.titlebar_tabs();
+        assert!(
+            tabs.iter().all(|t| !t.unread),
+            "focused terminal must not show unread dot: {tabs:?}"
+        );
+        assert!(
+            !e.buffer_switcher_view(300.0).trigger_unread,
+            "focused completion must not flag switcher trigger"
+        );
+    });
+    assert!(
+        crate::notify::take_test_notifications().is_empty(),
+        "focused window must not send OS notification banner"
+    );
+
+    // 2. Open a second workspace tab group so the terminal tab group is
+    //    unfocused, while the Macros window itself stays active.
+    ed.update(cx, |e, cx| {
+        e.new_workspace_tab(cx);
+        e.switch_to_doc(make_document("notes.rs".into(), None, "fn main() {}\n"));
+        e.sync_tab_groups();
+    });
+
+    // Finish a command in the background terminal tab group.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Command("cargo test".into()), cx);
+        e.on_terminal_event(
+            id,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            cx,
+        );
+    });
+    let current_term_name = ed.read_with(cx, |e, _| {
+        e.terminals
+            .get(&id)
+            .map(|t| t.buffer_name.clone())
+            .unwrap_or_else(|| term_buf_name.clone())
+    });
+
+    // Unfocused terminal tab group shows the unread dot in:
+    //  - the tab group pill (`tab.unread`)
+    //  - the tab group hover popover (`item.unread`)
+    //  - the buffer switcher dropdown (`trigger_unread`, `group.unread`, `row.unread`)
+    // and does NOT send an OS banner while the Macros window is active.
+    ed.update(cx, |e, _| {
+        let tabs = e.titlebar_tabs();
+        let term_tab = tabs
+            .iter()
+            .find(|t| {
+                t.buffers
+                    .iter()
+                    .any(|b| b.title.as_ref() == current_term_name)
+            })
+            .expect("terminal tab group present");
+        assert!(
+            term_tab.unread,
+            "unfocused finished tab group must show unread dot: {term_tab:?}"
+        );
+        assert!(
+            term_tab
+                .buffers
+                .iter()
+                .find(|b| b.title.as_ref() == current_term_name)
+                .unwrap()
+                .unread,
+            "tab group popover item must show unread dot"
+        );
+        let active_tab = tabs.iter().find(|t| t.active).expect("active tab");
+        assert!(!active_tab.unread, "focused tab group must not be unread");
+
+        e.buffer_switcher.open = true;
+        let view = e.buffer_switcher_view(300.0);
+        assert!(view.trigger_unread, "switcher trigger must reflect unread");
+        let default_group = view
+            .groups
+            .iter()
+            .find(|g| g.status == BufferSwitcherHostStatus::Local)
+            .expect("Default group");
+        assert!(default_group.unread, "Default group header must be unread");
+        assert!(
+            default_group
+                .rows
+                .iter()
+                .find(|r| r.label.as_ref() == current_term_name)
+                .expect("terminal row in switcher")
+                .unread,
+            "terminal row in buffer switcher dropdown must show unread dot"
+        );
+        e.buffer_switcher.open = false;
+    });
+    assert!(
+        crate::notify::take_test_notifications().is_empty(),
+        "in-app unfocused completion while window is active must not send OS banner"
+    );
+
+    // 3. Focusing the terminal clears the unread dot everywhere.
+    ed.update(cx, |e, cx| {
+        let target = e
+            .titlebar_tabs()
+            .into_iter()
+            .find(|t| {
+                t.buffers
+                    .iter()
+                    .any(|b| b.title.as_ref() == current_term_name)
+            })
+            .expect("terminal tab")
+            .target;
+        e.titlebar_tab_activate(&target, cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.titlebar_tabs().iter().all(|t| !t.unread),
+            "focusing the terminal must clear its unread dot"
+        );
+        assert!(!e.buffer_switcher_view(300.0).trigger_unread);
+    });
+
+    // 4. When the Macros window itself is unfocused, completion sets the
+    //    unread dot AND sends an OS notification banner.
+    ed.update(cx, |e, cx| {
+        e.set_window_active(false, cx);
+        e.on_terminal_event(id, TermEvent::Command("cargo build".into()), cx);
+        e.on_terminal_event(
+            id,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            cx,
+        );
+    });
+    let notes = crate::notify::take_test_notifications();
+    assert_eq!(
+        notes.len(),
+        1,
+        "unfocused window completion must send exactly one OS notification banner: {notes:?}"
+    );
+    assert_eq!(notes[0].0, "Macros");
+    assert!(
+        notes[0].1.ends_with(" finished"),
+        "banner body should describe the finished buffer: {:?}",
+        notes[0]
+    );
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.titlebar_tabs().iter().any(|t| t.unread),
+            "completion while window is unfocused must mark buffer unread"
+        );
+    });
+
+    // Returning focus to the Macros window clears the active buffer's dot.
+    ed.update(cx, |e, cx| e.set_window_active(true, cx));
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.titlebar_tabs().iter().all(|t| !t.unread),
+            "refocusing the window must clear the active buffer's unread dot"
+        );
+    });
+
+    // 5. Setting `notify-on-finish` to false suppresses OS banners while
+    //    preserving the in-app unread dot.
+    ed.update(cx, |e, cx| {
+        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+            s.set(
+                "notify-on-finish".into(),
+                crate::settings::OptionValue::Bool(false),
+            );
+        });
+        e.set_window_active(false, cx);
+        e.on_terminal_event(id, TermEvent::Command("make".into()), cx);
+        e.on_terminal_event(
+            id,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            cx,
+        );
+    });
+    assert!(
+        crate::notify::take_test_notifications().is_empty(),
+        "notify-on-finish = false must suppress OS notification banners"
+    );
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.titlebar_tabs().iter().any(|t| t.unread),
+            "in-app unread dot must still appear when OS banners are disabled"
+        );
+    });
+
+    // 6. Non-terminal background buffer (e.g. `*compilation*`) also shows an
+    //    unread dot in the collapsed/expanded Special section and clears on focus.
+    ed.update(cx, |e, cx| {
+        e.set_window_active(true, cx);
+        e.inactive
+            .push(make_document("*compilation*".into(), None, "finished\n"));
+        e.on_buffer_processing_finished("*compilation*", cx);
+        e.buffer_switcher.open = true;
+        let collapsed = e.buffer_switcher_view(300.0);
+        assert!(collapsed.trigger_unread);
+        let special_collapsed = collapsed
+            .groups
+            .iter()
+            .find(|g| matches!(g.status, BufferSwitcherHostStatus::Special { .. }))
+            .expect("Special section");
+        assert!(
+            special_collapsed.unread,
+            "collapsed Special section must show unread dot when *compilation* finishes"
+        );
+        e.buffer_switcher.special_expanded = true;
+        let expanded = e.buffer_switcher_view(300.0);
+        let special_expanded = expanded
+            .groups
+            .iter()
+            .find(|g| matches!(g.status, BufferSwitcherHostStatus::Special { .. }))
+            .expect("expanded Special section");
+        assert!(
+            special_expanded
+                .rows
+                .iter()
+                .find(|r| r.label.as_ref() == "*compilation*")
+                .expect("*compilation* row")
+                .unread,
+            "*compilation* row must show unread dot"
+        );
+        e.buffer_switcher.open = false;
+        e.switch_to_buffer("*compilation*", cx);
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(
+            !e.buffer_switcher_view(300.0).trigger_unread,
+            "focusing *compilation* must clear its unread dot"
+        );
+    });
+
+    // Clean up terminal.
+    ed.update(cx, |e, cx| e.on_terminal_event(id, TermEvent::Exit, cx));
+    settle(&ed, cx);
+}
+
 /// Lisp reindent leaves multi-line string content alone — including a docstring
 /// line that starts with `(`, which must not be taken for a top-level form.
 #[gpui::test]

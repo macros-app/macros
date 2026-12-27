@@ -102,6 +102,7 @@
 ;; (set-option "completion-capf" #t)     ; consult Scheme completion-at-point fns before the LSP
 ;; (set-option "auto-revert" #f)         ; re-read unmodified buffers when the file changes on disk
 ;; (set-option "auto-update" #t)         ; check macros.dev for a newer release at launch (daily)
+;; (set-option "notify-on-finish" #t)    ; OS notification banner when a buffer finishes while unfocused
 
 ;; Fast search (ripgrep as a library) — used by projectile find-file & grep.
 ;; .gitignore/.ignore are respected automatically; add extra rules here.

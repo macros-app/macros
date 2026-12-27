@@ -618,6 +618,7 @@ impl Editor {
         self.blink.window_active = active;
         self.sync_terminal_focus();
         if active {
+            self.active.has_unread_completion = false;
             self.reset_blink(cx); // shown + restart the blink chain
             cx.notify();
         } else {

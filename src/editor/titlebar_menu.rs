@@ -335,6 +335,7 @@ pub struct BufferSwitcherRow {
     pub icon: Option<TabIcon>,
     pub dimmed: bool,
     pub modified: bool,
+    pub unread: bool,
     pub active: bool,
     /// Index into the flattened selectable rows (`None` for non-interactive status lines).
     pub selectable_index: Option<usize>,
@@ -349,6 +350,9 @@ pub struct BufferSwitcherGroup {
     pub label: SharedString,
     pub subtitle: Option<SharedString>,
     pub status: BufferSwitcherHostStatus,
+    /// True when any buffer in this section (even if collapsed) has an unread
+    /// background completion.
+    pub unread: bool,
     pub rows: Vec<BufferSwitcherRow>,
 }
 
@@ -358,6 +362,8 @@ pub struct BufferSwitcherView {
     pub trigger_label: SharedString,
     pub trigger_subtitle: Option<SharedString>,
     pub trigger_remote: bool,
+    /// True when any unfocused buffer has an unread background completion.
+    pub trigger_unread: bool,
     pub open: bool,
     pub filter: String,
     pub cursor: usize,
@@ -414,6 +420,7 @@ pub struct TitlebarTabBufferItem {
     pub icon: TabIcon,
     pub active: bool,
     pub running: bool,
+    pub unread: bool,
     pub pane_id: Option<usize>,
 }
 
@@ -430,6 +437,7 @@ pub struct TitlebarTab {
     pub buffers: Vec<TitlebarTabBufferItem>,
     pub active: bool,
     pub modified: bool,
+    pub unread: bool,
     pub dimmed: bool,
     pub target: TitlebarTabTarget,
 }
@@ -598,7 +606,11 @@ impl Editor {
         local_docs.sort_by_key(|d| d.id);
 
         let mut local_rows = Vec::new();
+        let mut local_unread = false;
         for doc in local_docs {
+            if doc.has_unread_completion {
+                local_unread = true;
+            }
             if matches_filter(local_label, None, &doc.name) {
                 let sel_idx = actions.len();
                 actions.push(BufferSwitcherRowAction::SwitchLocal(doc.name.clone()));
@@ -607,6 +619,7 @@ impl Editor {
                     icon: Some(self.tab_icon_for_doc(doc)),
                     dimmed: false,
                     modified: doc.modified,
+                    unread: doc.has_unread_completion,
                     active: doc.id == self.active.id,
                     selectable_index: Some(sel_idx),
                     action: Some(BufferSwitcherRowAction::SwitchLocal(doc.name.clone())),
@@ -619,6 +632,7 @@ impl Editor {
                 icon: None,
                 dimmed: true,
                 modified: false,
+                unread: false,
                 active: false,
                 selectable_index: None,
                 action: None,
@@ -630,6 +644,7 @@ impl Editor {
                 label: SharedString::from(local_label),
                 subtitle: None,
                 status: BufferSwitcherHostStatus::Local,
+                unread: local_unread,
                 rows: local_rows,
             });
         }
@@ -728,6 +743,7 @@ impl Editor {
                             icon: Some(icon),
                             dimmed: tier != BufferTabTier::Primary,
                             modified: summary.modified,
+                            unread: false,
                             active: is_active,
                             selectable_index: Some(sel_idx),
                             action: Some(action),
@@ -763,6 +779,7 @@ impl Editor {
                                 || status != BufferSwitcherHostStatus::Connected
                                 || tier != BufferTabTier::Primary,
                             modified: doc.modified,
+                            unread: doc.has_unread_completion,
                             active: doc.id == self.active.id,
                             selectable_index: Some(sel_idx),
                             action: Some(action),
@@ -780,6 +797,7 @@ impl Editor {
                                 icon: None,
                                 dimmed: true,
                                 modified: false,
+                                unread: false,
                                 active: false,
                                 selectable_index: None,
                                 action: None,
@@ -793,6 +811,7 @@ impl Editor {
                                 icon: None,
                                 dimmed: true,
                                 modified: false,
+                                unread: false,
                                 active: false,
                                 selectable_index: None,
                                 action: None,
@@ -815,6 +834,7 @@ impl Editor {
                                     icon: None,
                                     dimmed: true,
                                     modified: false,
+                                    unread: false,
                                     active: false,
                                     selectable_index: Some(sel_idx),
                                     action: Some(action),
@@ -825,6 +845,7 @@ impl Editor {
                                     icon: None,
                                     dimmed: true,
                                     modified: false,
+                                    unread: false,
                                     active: false,
                                     selectable_index: None,
                                     action: None,
@@ -837,11 +858,13 @@ impl Editor {
             }
 
             if !rows.is_empty() {
+                let group_unread = rows.iter().any(|r| r.unread);
                 groups.push(BufferSwitcherGroup {
                     host_alias: Some(alias.clone()),
                     label: alias.into(),
                     subtitle: host_sub.map(SharedString::from),
                     status,
+                    unread: group_unread,
                     rows,
                 });
             }
@@ -862,6 +885,7 @@ impl Editor {
             })
             .collect();
         special_docs.sort_by_key(|d| d.id);
+        let special_unread = special_docs.iter().any(|d| d.has_unread_completion);
 
         if filtering {
             let mut special_rows = Vec::new();
@@ -874,6 +898,7 @@ impl Editor {
                         icon: Some(self.tab_icon_for_doc(doc)),
                         dimmed: false,
                         modified: doc.modified,
+                        unread: doc.has_unread_completion,
                         active: doc.id == self.active.id,
                         selectable_index: Some(sel_idx),
                         action: Some(BufferSwitcherRowAction::SwitchLocal(doc.name.clone())),
@@ -882,6 +907,7 @@ impl Editor {
             }
             if !special_rows.is_empty() {
                 let count = special_rows.len();
+                let filtered_unread = special_rows.iter().any(|r| r.unread);
                 groups.push(BufferSwitcherGroup {
                     host_alias: None,
                     label: SharedString::from("Special"),
@@ -890,6 +916,7 @@ impl Editor {
                         expanded: true,
                         count,
                     },
+                    unread: filtered_unread,
                     rows: special_rows,
                 });
             }
@@ -906,6 +933,7 @@ impl Editor {
                         icon: Some(self.tab_icon_for_doc(doc)),
                         dimmed: false,
                         modified: doc.modified,
+                        unread: doc.has_unread_completion,
                         active: doc.id == self.active.id,
                         selectable_index: Some(sel_idx),
                         action: Some(BufferSwitcherRowAction::SwitchLocal(doc.name.clone())),
@@ -917,6 +945,7 @@ impl Editor {
                 label: SharedString::from("Special"),
                 subtitle: None,
                 status: BufferSwitcherHostStatus::Special { expanded, count },
+                unread: special_unread,
                 rows: special_rows,
             });
         }
@@ -959,11 +988,14 @@ impl Editor {
                 (SharedString::from(local_computer_label()), None, false)
             };
 
+        let trigger_unread = self.docs().any(|d| d.has_unread_completion);
+
         if !self.buffer_switcher.open {
             return BufferSwitcherView {
                 trigger_label,
                 trigger_subtitle,
                 trigger_remote,
+                trigger_unread,
                 open: false,
                 filter: String::new(),
                 cursor: 0,
@@ -990,6 +1022,7 @@ impl Editor {
             trigger_label,
             trigger_subtitle,
             trigger_remote,
+            trigger_unread,
             open: true,
             filter: self.buffer_switcher.filter.clone(),
             cursor: self
@@ -1052,6 +1085,7 @@ impl Editor {
             icon,
             active,
             running: self.doc_is_running(doc),
+            unread: doc.has_unread_completion,
             pane_id,
         }
     }
@@ -1210,6 +1244,7 @@ impl Editor {
                         icon,
                         active: is_active,
                         running: false,
+                        unread: false,
                         pane_id: None,
                     };
                     tabs.push(TitlebarTab {
@@ -1220,6 +1255,7 @@ impl Editor {
                         buffers: vec![item],
                         active: is_active,
                         modified: summary.modified,
+                        unread: false,
                         dimmed: false,
                         target: TitlebarTabTarget::Remote {
                             alias: alias.clone(),
@@ -1255,6 +1291,7 @@ impl Editor {
                     buffers: vec![item],
                     active: is_active,
                     modified: doc.modified,
+                    unread: doc.has_unread_completion,
                     dimmed: remote.disconnected || !connected,
                     target: TitlebarTabTarget::LocalProxy {
                         full_name: doc.name.clone(),
@@ -1289,6 +1326,7 @@ impl Editor {
                             buffers: vec![item],
                             active: is_active,
                             modified: doc.modified,
+                            unread: doc.has_unread_completion,
                             dimmed: false,
                             target: TitlebarTabTarget::Local {
                                 name: doc.name.clone(),
@@ -1346,9 +1384,13 @@ impl Editor {
                 // Hover popover lists panes in natural pane-open order.
                 let mut items = Vec::with_capacity(visible_panes.len());
                 let mut any_modified = false;
+                let mut any_unread = false;
                 for (pane, doc, _) in &visible_panes {
                     if doc.modified {
                         any_modified = true;
+                    }
+                    if doc.has_unread_completion {
+                        any_unread = true;
                     }
                     items.push(self.tab_buffer_item_for_doc(
                         doc,
@@ -1413,6 +1455,7 @@ impl Editor {
                     buffers: items,
                     active: is_active_ws,
                     modified: any_modified,
+                    unread: any_unread,
                     dimmed: false,
                     target: TitlebarTabTarget::Workspace { id: ws.id },
                 });

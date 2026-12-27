@@ -71,6 +71,16 @@ impl Workspace {
         (pill_fill, pill_border, shadows)
     }
 
+    /// Accent dot shown to the left of a buffer or tab group label when
+    /// background processing finished while that buffer was unfocused.
+    fn render_unread_dot(color: gpui::Hsla) -> impl IntoElement {
+        div().flex_none().size(px(6.)).rounded_full().bg(color)
+    }
+
+    fn unread_dot_color(theme: &Theme) -> gpui::Hsla {
+        theme.color("diagnostic-info", crate::theme::rgb(0x3794ff))
+    }
+
     /// The main title-bar workspace/host switcher pill: laptop or globe icon,
     /// active tab group / host name ("Default" / remote host alias + optional host
     /// subtitle), and a chevron. Clicking unfolds
@@ -86,6 +96,7 @@ impl Workspace {
         let resting_fg = foreground.opacity(0.9);
         let icon_color = foreground.opacity(0.75);
         let chevron_color = foreground.opacity(0.65);
+        let unread_dot = Self::unread_dot_color(theme);
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
         let hover_shadows = shadows.clone();
 
@@ -172,6 +183,9 @@ impl Workspace {
                     .flex_none()
                     .text_color(icon_color),
             )
+            .when(view.trigger_unread, |d| {
+                d.child(Self::render_unread_dot(unread_dot))
+            })
             .child(label_block)
             .child(
                 gpui::svg()
@@ -316,6 +330,7 @@ impl Workspace {
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.global::<Theme>();
         let foreground = theme.foreground();
+        let unread_dot = Self::unread_dot_color(theme);
         let pill_bg = theme.title_bar_pill_bg();
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
         let dark = pill_bg.lightness < 0.5;
@@ -506,6 +521,7 @@ impl Workspace {
             )
             .child(bounds_tracker)
             .child(icon_el)
+            .when(tab.unread, |d| d.child(Self::render_unread_dot(unread_dot)))
             .child(label_el)
             .child(trailing_slot);
 
@@ -588,6 +604,7 @@ impl Workspace {
         let anchor_bounds = *self.tab_pill_bounds.borrow().get(&index)?;
         let theme = cx.global::<Theme>();
         let foreground = theme.foreground();
+        let unread_dot = Self::unread_dot_color(theme);
         let dark = crate::glass::is_dark(colors.mode_line_bg);
         let mut hairline = colors.dim;
         hairline.alpha *= 0.35;
@@ -604,6 +621,7 @@ impl Workspace {
             .gap(px(6.))
             .overflow_hidden()
             .whitespace_nowrap()
+            .when(tab.unread, |d| d.child(Self::render_unread_dot(unread_dot)))
             .child(
                 div()
                     .flex_none()
@@ -659,6 +677,9 @@ impl Workspace {
                 .child(div().flex_none().child(crate::tab_icons::render_tab_icon(
                     item.icon, 18., tab.dimmed,
                 )))
+                .when(item.unread, |d| {
+                    d.child(Self::render_unread_dot(unread_dot))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -754,6 +775,7 @@ impl Workspace {
         let active_selected_bg = colors.prompt_color.opacity(0.3);
         let online_dot = theme.color("magit-label-new", crate::theme::rgb(0x4ec9b0));
         let warning_dot = theme.color("diagnostic-warning", crate::theme::rgb(0xdcdcaa));
+        let unread_dot = Self::unread_dot_color(theme);
         let dark = crate::glass::is_dark(colors.mode_line_bg);
         let search_bg = if dark {
             gpui::white().opacity(0.06)
@@ -955,6 +977,9 @@ impl Workspace {
                                     .flex_none()
                                     .text_color(colors.dim),
                             )
+                            .when(group.unread, |d| {
+                                d.child(Self::render_unread_dot(unread_dot))
+                            })
                             .child(
                                 div()
                                     .min_w_0()
@@ -1071,6 +1096,7 @@ impl Workspace {
                         .when_some(row.icon, |d, icon| {
                             d.child(crate::tab_icons::render_tab_icon(icon, 18., row.dimmed))
                         })
+                        .when(row.unread, |d| d.child(Self::render_unread_dot(unread_dot)))
                         .child(label_el)
                         .when(row.modified, |d| {
                             d.child(

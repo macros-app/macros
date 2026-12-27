@@ -80,9 +80,11 @@
     ;; cancellable via kill-compilation / C-g in *compilation*.
     ;; `shell-command-argv` merges stderr into stdout (across the whole command,
     ;; including `a && b`) and selects the native platform shell (sh / cmd.exe).
-    (let ((argv (shell-command-argv dir cmd #t)))
-      (when (async-lane-run "compile" (car argv) (cdr argv)
-                            'compile-output 'compile-done)
+    (let* ((argv (shell-command-argv dir cmd #t))
+           (id (async-lane-run "compile" (car argv) (cdr argv)
+                               'compile-output 'compile-done)))
+      (when id
+        (set-process-buffer id "*compilation*")
         (set! *compile-dir* dir)
         (set! *compile-fixed-dir* (and pinned dir))
         (set! *compile-last* cmd)

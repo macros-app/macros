@@ -30,6 +30,7 @@ mod mcp;
 mod menus;
 mod mode;
 mod multiplexer;
+mod notify;
 mod plugins;
 mod process;
 mod rect;

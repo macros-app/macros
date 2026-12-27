@@ -342,6 +342,10 @@ struct Document {
     highlighter: Option<Highlighter>,
     /// Unsaved changes since the last load/save.
     modified: bool,
+    /// Set when a background command, AI agent request, or bound subprocess in
+    /// this buffer finishes while the buffer is not focused. Cleared once the
+    /// user focuses this buffer or starts new processing in it.
+    has_unread_completion: bool,
     /// `read-only-mode`: the text can't be changed (set on visiting a file we
     /// can't write).
     read_only: bool,
@@ -2821,6 +2825,7 @@ fn blank_document(
         modes,
         highlighter: None,
         modified: false,
+        has_unread_completion: false,
         read_only: false,
         hooks_ran: false,
         init_minors_done: std::collections::HashSet::new(),
