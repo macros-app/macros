@@ -8,6 +8,7 @@ const PHRASES = [
   "Scripted in Scheme.",
   "Rendered on the GPU.",
   "A first-class terminal experience.",
+  "A touch of Emacs nostalgia.",
 ];
 
 export function RotatingPhrase() {

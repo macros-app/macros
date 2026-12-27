@@ -3,8 +3,8 @@ import { resolve } from "node:path";
 import { ImageResponse } from "next/og";
 
 /* Static link-preview card (og:image / twitter:image), rendered once at build
-   time into out/og.png. Matches the Paper & Ink design: warm-stone canvas,
-   deep charcoal type, and the slim warm-pastel accent edge. */
+   time into out/og.png. Matches the site's warm cream canvas and warm-ink
+   typography. */
 
 export const dynamic = "force-static";
 
@@ -22,11 +22,10 @@ export function GET() {
           width: "100%",
           height: "100%",
           display: "flex",
-          background: "#f3f3f1",
-          color: "#141413",
+          background: "#f7f7f4",
+          color: "#26251e",
           fontFamily: "Lilex",
           padding: "72px 80px",
-          justifyContent: "space-between",
           alignItems: "stretch",
         }}
       >
@@ -36,13 +35,12 @@ export function GET() {
             flexDirection: "column",
             justifyContent: "space-between",
             flex: 1,
-            paddingRight: 48,
           }}
         >
           <div
             style={{
               fontSize: 28,
-              color: "#575652",
+              color: "#5a5852",
               letterSpacing: -0.5,
             }}
           >
@@ -59,27 +57,18 @@ export function GET() {
             }}
           >
             <span>Emacs ideas.</span>
-            <span style={{ color: "#575652" }}>A modern engine.</span>
+            <span style={{ color: "#5a5852" }}>A modern engine.</span>
           </div>
 
           <div
             style={{
               fontSize: 24,
-              color: "#8a8882",
+              color: "#8a8880",
             }}
           >
             Rust · Steel Scheme · Terminal · Spreadsheets · Text charts
           </div>
         </div>
-
-        <div
-          style={{
-            width: 14,
-            borderRadius: 999,
-            background:
-              "linear-gradient(180deg, #ff8f5c 0%, #f1be78 36%, #ebb0c8 72%, #d9c4ff 100%)",
-          }}
-        />
       </div>
     ),
     {

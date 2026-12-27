@@ -1,89 +1,87 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
 @import "tailwindcss";
 
-/* ── Theme variables ("Paper & Ink" — Light & Dark) ─────────────────────
-   Warm-stone light / warm-ink dark, deep typography contrast, hairline
-   dividers, and a single restrained accent. */
+/* ── Theme variables (Warm Cream & Obsidian — Light & Dark) ─────────────
+   Warm paper cream light / deep warm obsidian dark, crisp warm-ink
+   contrast, hairline dividers, and vivid orange accent. */
 
 :root,
 [data-theme="light"] {
-  --bg:              #f3f3f1;
-  --surface:         #ffffff;
-  --surface-subtle:  #eaeae6;
-  --surface-thead:   #fafaf8;
-  --border:          rgba(20, 20, 19, 0.10);
-  --border2:         rgba(20, 20, 19, 0.18);
-  --border3:         rgba(20, 20, 19, 0.30);
-  --text:            #141413;
-  --text2:           #575652;
-  --text3:           #8a8882;
-  --prose:           #3a3936;
-  --btn-bg:          #141413;
-  --btn-fg:          #ffffff;
-  --btn-hover-bg:    rgba(255, 255, 255, 0.55);
-  --accent:          #d95d39;
-  --gradient-accent: linear-gradient(180deg, #ff8f5c 0%, #f1be78 36%, #ebb0c8 72%, #d9c4ff 100%);
-  --link:            #206595;
-  --link-border:     rgba(32, 101, 149, 0.32);
-  --nav-bg:          rgba(243, 243, 241, 0.86);
-  --code-bg:         #ffffff;
-  --code-border:     rgba(20, 20, 19, 0.10);
-  --shot-shadow:     0 32px 72px -30px rgba(20, 20, 19, 0.24), 0 2px 6px rgba(20, 20, 19, 0.06);
+  --bg:              #f7f7f4;
+  --surface:         #f2f1ed;
+  --surface-subtle:  #e6e5e0;
+  --surface-thead:   #ebeae4;
+  --border:          rgba(38, 37, 30, 0.10);
+  --border2:         rgba(38, 37, 30, 0.16);
+  --border3:         rgba(38, 37, 30, 0.28);
+  --text:            #26251e;
+  --text2:           #5a5852;
+  --text3:           #8a8880;
+  --prose:           #3d3b33;
+  --btn-bg:          #26251e;
+  --btn-fg:          #f7f7f4;
+  --btn-hover-bg:    rgba(38, 37, 30, 0.05);
+  --accent:          #f54e00;
+  --link:            #f54e00;
+  --link-border:     rgba(245, 78, 0, 0.35);
+  --nav-bg:          rgba(247, 247, 244, 0.86);
+  --code-bg:         #f2f1ed;
+  --code-border:     rgba(38, 37, 30, 0.10);
+  --shot-shadow:     0 32px 72px -30px rgba(38, 37, 30, 0.20), 0 2px 6px rgba(38, 37, 30, 0.06);
   --sans:            'Inter', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif;
   --mono:            'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   color-scheme: light;
 }
 
 [data-theme="dark"] {
-  --bg:              #121211;
-  --surface:         #1b1b19;
-  --surface-subtle:  #242421;
-  --surface-thead:   #1f1f1d;
-  --border:          rgba(243, 243, 241, 0.10);
-  --border2:         rgba(243, 243, 241, 0.18);
-  --border3:         rgba(243, 243, 241, 0.30);
-  --text:            #f3f3f1;
-  --text2:           #a8a7a1;
-  --text3:           #787771;
-  --prose:           #d4d3cd;
-  --btn-bg:          #f3f3f1;
-  --btn-fg:          #141413;
-  --btn-hover-bg:    rgba(255, 255, 255, 0.06);
-  --accent:          #e87a56;
-  --gradient-accent: linear-gradient(180deg, #ff8f5c 0%, #f1be78 36%, #ebb0c8 72%, #d9c4ff 100%);
-  --link:            #87c3ff;
-  --link-border:     rgba(135, 195, 255, 0.32);
-  --nav-bg:          rgba(18, 18, 17, 0.86);
-  --code-bg:         #1b1b19;
-  --code-border:     rgba(243, 243, 241, 0.10);
-  --shot-shadow:     0 36px 84px -28px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --bg:              #14120b;
+  --surface:         #1b1913;
+  --surface-subtle:  #26241d;
+  --surface-thead:   #201e18;
+  --border:          rgba(237, 236, 236, 0.10);
+  --border2:         rgba(237, 236, 236, 0.16);
+  --border3:         rgba(237, 236, 236, 0.28);
+  --text:            #edecec;
+  --text2:           #a3a29e;
+  --text3:           #787670;
+  --prose:           #d2d1cd;
+  --btn-bg:          #edecec;
+  --btn-fg:          #14120b;
+  --btn-hover-bg:    rgba(237, 236, 236, 0.06);
+  --accent:          #f54e00;
+  --link:            #f54e00;
+  --link-border:     rgba(245, 78, 0, 0.36);
+  --nav-bg:          rgba(20, 18, 11, 0.86);
+  --code-bg:         #1b1913;
+  --code-border:     rgba(237, 236, 236, 0.10);
+  --shot-shadow:     0 36px 84px -28px rgba(0, 0, 0, 0.70), 0 0 0 1px rgba(237, 236, 236, 0.07);
   color-scheme: dark;
 }
 
 /* Fallback for no-JS visitors matching OS dark mode */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg:              #121211;
-    --surface:         #1b1b19;
-    --surface-subtle:  #242421;
-    --surface-thead:   #1f1f1d;
-    --border:          rgba(243, 243, 241, 0.10);
-    --border2:         rgba(243, 243, 241, 0.18);
-    --border3:         rgba(243, 243, 241, 0.30);
-    --text:            #f3f3f1;
-    --text2:           #a8a7a1;
-    --text3:           #787771;
-    --prose:           #d4d3cd;
-    --btn-bg:          #f3f3f1;
-    --btn-fg:          #141413;
-    --btn-hover-bg:    rgba(255, 255, 255, 0.06);
-    --accent:          #e87a56;
-    --link:            #87c3ff;
-    --link-border:     rgba(135, 195, 255, 0.32);
-    --nav-bg:          rgba(18, 18, 17, 0.86);
-    --code-bg:         #1b1b19;
-    --code-border:     rgba(243, 243, 241, 0.10);
-    --shot-shadow:     0 36px 84px -28px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+    --bg:              #14120b;
+    --surface:         #1b1913;
+    --surface-subtle:  #26241d;
+    --surface-thead:   #201e18;
+    --border:          rgba(237, 236, 236, 0.10);
+    --border2:         rgba(237, 236, 236, 0.16);
+    --border3:         rgba(237, 236, 236, 0.28);
+    --text:            #edecec;
+    --text2:           #a3a29e;
+    --text3:           #787670;
+    --prose:           #d2d1cd;
+    --btn-bg:          #edecec;
+    --btn-fg:          #14120b;
+    --btn-hover-bg:    rgba(237, 236, 236, 0.06);
+    --accent:          #f54e00;
+    --link:            #f54e00;
+    --link-border:     rgba(245, 78, 0, 0.36);
+    --nav-bg:          rgba(20, 18, 11, 0.86);
+    --code-bg:         #1b1913;
+    --code-border:     rgba(237, 236, 236, 0.10);
+    --shot-shadow:     0 36px 84px -28px rgba(0, 0, 0, 0.70), 0 0 0 1px rgba(237, 236, 236, 0.07);
     color-scheme: dark;
   }
 }
@@ -110,7 +108,7 @@ html, body { overflow-x: clip; max-width: 100%; }
 
 a { color: inherit; }
 
-::selection { background: rgba(217, 93, 57, 0.22); color: var(--text); }
+::selection { background: rgba(245, 78, 0, 0.22); color: var(--text); }
 
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }

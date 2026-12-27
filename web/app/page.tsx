@@ -12,7 +12,7 @@ export default function Home() {
       <main>
         {/* ── Hero (no top nav) ────────────────────────────────────── */}
         <section className={s.hero}>
-          <div className={`${s.wrap} ${s.heroGrid}`}>
+          <div className={s.wrap}>
             <div className={s.heroMain}>
               <h1>
                 Emacs ideas.
@@ -26,7 +26,6 @@ export default function Home() {
                 </Link>
               </div>
             </div>
-            <div className={s.accentPanel} aria-hidden="true" />
           </div>
         </section>
 
