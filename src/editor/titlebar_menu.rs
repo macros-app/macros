@@ -1377,7 +1377,7 @@ impl Editor {
                 let any_primary = visible_panes
                     .iter()
                     .any(|(_, _, tier)| *tier == BufferTabTier::Primary);
-                if self.workspace_tabs.len() == 1 && visible_panes.len() == 1 && !any_primary {
+                if !any_primary {
                     continue;
                 }
 
@@ -2941,6 +2941,131 @@ mod tests {
             e.close_workspace_tab(ws1_id, cx);
             assert_eq!(e.layout.leaves().len(), 1);
             assert_eq!(e.active.name, "main.rs");
+        });
+    }
+
+    #[gpui::test]
+    fn new_workspace_tab_from_special_buffers_does_not_turn_special_into_tab(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        cx.update(|cx| {
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("terminal".into()),
+            );
+        });
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // 1. After closing all normal buffers, only special buffers remain
+            //    (`*scratch*` and `*Messages*`) and the title bar has no tabs.
+            e.switch_to_doc(make_document("main.rs".into(), None, ""));
+            e.kill_buffer(cx);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            assert_ne!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+            assert!(e.titlebar_tabs().is_empty());
+
+            // Clicking "+" while on `*scratch*` (or `*Messages*` / `*Help*`)
+            // reuses the sole workspace tab in place instead of stranding the
+            // special buffer as its own tab alongside the new terminal.
+            e.switch_to_buffer("*scratch*", cx);
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            assert!(e.pane(0).unwrap().ephemeral_initial);
+
+            let mut term = make_document("zsh · macros".into(), None, "");
+            term.special = Some("term".into());
+            e.switch_to_doc(term);
+
+            let tabs = e.titlebar_tabs();
+            let labels: Vec<&str> = tabs.iter().map(|t| t.label.as_ref()).collect();
+            assert_eq!(labels, vec!["zsh · macros"]);
+            assert!(tabs[0].active);
+            assert!(
+                e.has_buffer("*scratch*"),
+                "*scratch* remains accessible in Special even though it is not a tab"
+            );
+
+            // 2. Clicking "+" again while on the new Primary terminal DOES open
+            //    a second workspace tab.
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), 2);
+            let mut term2 = make_document("zsh · macros<2>".into(), None, "");
+            term2.special = Some("term".into());
+            e.switch_to_doc(term2);
+            let two_labels: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(two_labels, vec!["zsh · macros", "zsh · macros<2>"]);
+
+            // 3. Killing the active tab's buffer so that tab falls back to a
+            //    special buffer never surfaces that special buffer as a tab;
+            //    clicking "+" from it reuses that tab slot cleanly.
+            e.kill_buffer(cx);
+            assert_ne!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+            let after_kill: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(after_kill, vec!["zsh · macros"]);
+
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), 2);
+            let mut term3 = make_document("zsh · macros<3>".into(), None, "");
+            term3.special = Some("term".into());
+            e.switch_to_doc(term3);
+            let after_plus: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(after_plus, vec!["zsh · macros", "zsh · macros<3>"]);
+        });
+    }
+
+    #[gpui::test]
+    fn new_workspace_tab_from_companion_or_special_preserves_background_primary_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        cx.update(|cx| {
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("terminal".into()),
+            );
+        });
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Single-pane workspace with a background Primary file (`main.rs`)
+            // while currently viewing a Companion special buffer (`*Help*`).
+            e.switch_to_doc(make_document("main.rs".into(), None, ""));
+            let mut help = make_document("*Help*".into(), None, "help text");
+            help.special = Some("help-mode".into());
+            e.switch_to_doc(help);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            let before: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(before, vec!["main.rs"]);
+
+            // Clicking "+" reuses the single workspace tab so `main.rs` stays in
+            // the title bar and `*Help*` does not turn into a tab.
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            let mut term = make_document("zsh · macros".into(), None, "");
+            term.special = Some("term".into());
+            e.switch_to_doc(term);
+            let after: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(after, vec!["main.rs", "zsh · macros"]);
         });
     }
 }

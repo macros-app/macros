@@ -952,34 +952,47 @@ impl Editor {
     /// Create a fresh title-bar workspace tab / tab group (`+` button on the
     /// far right of the title bar), defaulting to whatever buffer is configured
     /// by the `startup-buffer` setting (`"terminal"`, `"welcome"`, or `"scratch"`).
+    ///
+    /// When the active workspace tab contains only non-primary special buffers
+    /// (such as `*scratch*`, `*Messages*`, `*welcome*`, or companion buffers),
+    /// reuses that workspace tab in place so special buffers are never stranded
+    /// as standalone title-bar tabs.
     pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
-        self.save_selected_pane();
-        let cur = self.active_workspace_idx;
-        let seed_buffer = self.active.name.clone();
-        self.workspace_tabs[cur].panes = std::mem::take(&mut self.panes);
-        self.workspace_tabs[cur].layout =
-            std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
-        self.workspace_tabs[cur].selected_pane = self.selected_pane;
-        self.workspace_tabs[cur].zoomed_pane = self.zoomed_pane;
-        self.workspace_tabs[cur].last_pane = self.last_pane;
-        self.workspace_tabs[cur].next_pane_id = self.next_pane_id;
-        self.workspace_tabs[cur].winner = std::mem::take(&mut self.winner);
-
-        let id = self.next_workspace_id;
-        self.next_workspace_id += 1;
-        self.workspace_tabs.push(WorkspaceTab {
-            id,
-            panes: Vec::new(),
-            layout: WindowLayout::Leaf(0),
-            selected_pane: 0,
-            zoomed_pane: None,
-            last_pane: None,
-            next_pane_id: 1,
-            winner: winner::Winner::default(),
+        let active_ws_has_primary = self.panes.iter().any(|p| {
+            let doc = self.doc_by_name(&p.buffer).unwrap_or(&self.active);
+            titlebar_menu::doc_tab_tier(doc) == titlebar_menu::BufferTabTier::Primary
         });
-        self.active_workspace_idx = self.workspace_tabs.len() - 1;
+        let seed_buffer = self.active.name.clone();
+        if active_ws_has_primary {
+            self.save_selected_pane();
+            let cur = self.active_workspace_idx;
+            self.workspace_tabs[cur].panes = std::mem::take(&mut self.panes);
+            self.workspace_tabs[cur].layout =
+                std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
+            self.workspace_tabs[cur].selected_pane = self.selected_pane;
+            self.workspace_tabs[cur].zoomed_pane = self.zoomed_pane;
+            self.workspace_tabs[cur].last_pane = self.last_pane;
+            self.workspace_tabs[cur].next_pane_id = self.next_pane_id;
+            self.workspace_tabs[cur].winner = std::mem::take(&mut self.winner);
+
+            let id = self.next_workspace_id;
+            self.next_workspace_id += 1;
+            self.workspace_tabs.push(WorkspaceTab {
+                id,
+                panes: Vec::new(),
+                layout: WindowLayout::Leaf(0),
+                selected_pane: 0,
+                zoomed_pane: None,
+                last_pane: None,
+                next_pane_id: 1,
+                winner: winner::Winner::default(),
+            });
+            self.active_workspace_idx = self.workspace_tabs.len() - 1;
+        } else {
+            self.winner = winner::Winner::default();
+        }
         self.panes = vec![Pane::new(0, seed_buffer, 0, px(0.))];
         self.mark_pane_ephemeral(0);
         self.layout = WindowLayout::Leaf(0);
@@ -3656,6 +3669,7 @@ mod tests {
         ed.update(cx, |e, cx| {
             e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
             let initial_tabs = e.workspace_tabs.len();
+            let main_ws_id = e.workspace_tabs[e.active_workspace_idx].id;
 
             // 1. Default ("welcome"): creates a new tab group showing `*welcome*`.
             e.new_workspace_tab(cx);
@@ -3666,19 +3680,30 @@ mod tests {
             assert!(!e.pane(0).unwrap().ephemeral_initial);
             assert!(!e.has_buffer("[No Name]"));
 
-            // 2. Explicit "terminal": creates a new tab group with an ephemeral
-            //    initial pane ready to be replaced by the dispatched `term`.
+            // 2. Explicit "terminal": calling `+` while on `*welcome*` reuses that
+            //    placeholder workspace in place; calling `+` from a real buffer
+            //    tab creates a new tab group with an ephemeral initial pane ready
+            //    to be replaced by the dispatched `term`.
             cx.global_mut::<Settings>()
                 .set("startup-buffer".into(), OptionValue::Str("terminal".into()));
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 1);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.pane(0).unwrap().ephemeral_initial);
+            assert!(!e.has_buffer("[No Name]"));
+
+            e.switch_workspace_tab(main_ws_id, cx);
             e.new_workspace_tab(cx);
             assert_eq!(e.workspace_tabs.len(), initial_tabs + 2);
             assert_eq!(e.layout.leaves().len(), 1);
             assert!(e.pane(0).unwrap().ephemeral_initial);
             assert!(!e.has_buffer("[No Name]"));
 
-            // 3. Explicit "scratch": creates a new tab group showing `*scratch*`.
+            // 3. Explicit "scratch": calling `+` from a real buffer tab creates a
+            //    new tab group showing `*scratch*`.
             cx.global_mut::<Settings>()
                 .set("startup-buffer".into(), OptionValue::Str("scratch".into()));
+            e.switch_workspace_tab(main_ws_id, cx);
             e.new_workspace_tab(cx);
             assert_eq!(e.workspace_tabs.len(), initial_tabs + 3);
             assert_eq!(e.layout.leaves().len(), 1);
