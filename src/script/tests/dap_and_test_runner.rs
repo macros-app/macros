@@ -747,6 +747,20 @@ mod tests {
         assert_eq!(at(&engine, "test-rust-point", RUST, 25), "#f");
         assert_eq!(at(&engine, "test-rust-point", RUST, 13), "#f");
         assert_eq!(at(&engine, "test-rust-point", RUST, 2), "#f");
+
+        // Unicode identifiers in Rust, Python, and Go tests are not truncated.
+        let rust_u = "mod café {\n    #[tokio::test]\n    async fn handles_café_input() {\n        assert!(true);\n    }\n}\n";
+        assert_eq!(
+            at(&engine, "test-rust-point", rust_u, 3),
+            r#"(("café") "handles_café_input")"#
+        );
+        let py_u = "class TestCafé:\n    async def test_café(self):\n        assert True\n";
+        assert_eq!(
+            at(&engine, "test-python-point", py_u, 2),
+            r#""TestCafé::test_café""#
+        );
+        let go_u = "func TestCafé(t *testing.T) {\n\tt.Log(\"ok\")\n}\n";
+        assert_eq!(at(&engine, "test-go-point", go_u, 1), r#""TestCafé""#);
     }
 
     #[test]

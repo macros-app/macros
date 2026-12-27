@@ -244,6 +244,9 @@ fn parse_iso8601(s: &str) -> Option<f64> {
             let (th, tm) = tz.split_once(':')?;
             let h: i64 = th.parse().ok()?;
             let m: i64 = tm.parse().ok()?;
+            if !(0..24).contains(&h) || !(0..60).contains(&m) {
+                return None;
+            }
             (&rest[..idx], sign * (h * 3600 + m * 60))
         };
 
@@ -256,6 +259,9 @@ fn parse_iso8601(s: &str) -> Option<f64> {
     }
 
     let (sec_whole, sec_frac): (i64, f64) = if let Some((w, f)) = sec_str.split_once('.') {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let whole: i64 = w.parse().ok()?;
         let frac: f64 = format!("0.{f}").parse().ok()?;
         (whole, frac)
@@ -267,6 +273,10 @@ fn parse_iso8601(s: &str) -> Option<f64> {
     }
 
     let days = days_from_civil(year, month, day);
+    // Reject impossible calendar dates (e.g. 2025-02-29, 2026-04-31).
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
     let total_secs = days * 86_400 + hour * 3600 + minute * 60 + sec_whole - tz_offset_secs;
     Some(total_secs as f64 + sec_frac)
 }
@@ -368,6 +378,9 @@ fn install_datetime(vm: &mut VM) {
         None,
         |vm, args| {
             let ts = vm.expect_double(args[0], "date-format-iso8601")?;
+            if !ts.is_finite() {
+                return Err(vm.runtime_error("date-format-iso8601: timestamp must be finite"));
+            }
             let has_frac = (ts % 1.0) != 0.0;
             let s = format_iso8601(ts, has_frac);
             vm.alloc_string(s)
@@ -395,6 +408,9 @@ fn install_datetime(vm: &mut VM) {
         None,
         |vm, args| {
             let ts = vm.expect_double(args[0], "date-components")?;
+            if !ts.is_finite() {
+                return Err(vm.runtime_error("date-components: timestamp must be finite"));
+            }
             let secs = ts.floor() as i64;
             let days = secs.div_euclid(86_400);
             let sod = secs.rem_euclid(86_400);

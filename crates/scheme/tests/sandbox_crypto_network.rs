@@ -324,4 +324,23 @@ fn json_regex_and_datetime_stdlib() {
         dt_res.to_string(),
         "(\"2026-12-26T18:30:45Z\" 2026 12 26 18)"
     );
+
+    // Reject impossible calendar dates, bad timezone offsets, and non-digit fractions;
+    // accept valid leap day 2024-02-29.
+    let dt_validation: Vec<bool> = engine
+        .eval_as(
+            r#"
+            (list
+              (number? (date-parse-iso8601 "2024-02-29T00:00:00Z"))
+              (not (date-parse-iso8601 "2025-02-29T00:00:00Z"))
+              (not (date-parse-iso8601 "2026-02-31T00:00:00Z"))
+              (not (date-parse-iso8601 "2026-04-31T00:00:00Z"))
+              (not (date-parse-iso8601 "2026-12-26T12:00:00+99:99"))
+              (not (date-parse-iso8601 "2026-12-26T12:00:00.1e5Z")))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(dt_validation, vec![true; 6]);
+    assert!(engine.eval("(date-format-iso8601 (/ 1.0 0.0))").is_err());
+    assert!(engine.eval("(date-components (/ 0.0 0.0))").is_err());
 }

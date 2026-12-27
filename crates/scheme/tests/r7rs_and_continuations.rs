@@ -410,3 +410,39 @@ fn write_read_round_trips_special_and_escaped_symbols() {
         .unwrap();
     assert_eq!(formatted, vec!["foo-bar?", "+", "|a b|", "||", "a b"]);
 }
+
+#[test]
+fn number_to_string_preserves_inexact_and_r7rs_special_reals() {
+    let mut engine = Engine::new();
+
+    let formatted: Vec<String> = engine
+        .eval_as(
+            r#"
+            (list
+              (number->string 1.0)
+              (number->string -0.0)
+              (number->string (/ 1.0 0.0))
+              (number->string (/ -1.0 0.0))
+              (number->string (/ 0.0 0.0)))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(formatted, vec!["1.0", "-0.0", "+inf.0", "-inf.0", "+nan.0"]);
+
+    let roundtrips: Vec<bool> = engine
+        .eval_as(
+            r#"
+            (list
+              (inexact? (string->number (number->string 1.0)))
+              (infinite? (string->number (number->string (/ 1.0 0.0))))
+              (and (infinite? (string->number (number->string (/ -1.0 0.0))))
+                   (< (string->number (number->string (/ -1.0 0.0))) 0))
+              (nan? (string->number (number->string (/ 0.0 0.0)))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(roundtrips, vec![true; 4]);
+
+    // Non-decimal radix on an inexact float returns a runtime error (R7RS 6.2.7).
+    assert!(engine.eval("(number->string 1.5 16)").is_err());
+}

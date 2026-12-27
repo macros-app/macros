@@ -660,7 +660,28 @@ pub fn install(vm: &mut VM) {
                     r.denominator.to_string_radix(radix)
                 )
             } else if let Some(f) = args[0].as_float() {
-                f.to_string()
+                if radix != 10 {
+                    return Err(vm.runtime_error(
+                        "number->string: non-decimal radix is only supported for exact numbers",
+                    ));
+                }
+                if f.is_nan() {
+                    "+nan.0".to_string()
+                } else if f.is_infinite() {
+                    if f.is_sign_positive() {
+                        "+inf.0"
+                    } else {
+                        "-inf.0"
+                    }
+                    .to_string()
+                } else {
+                    let s = f.to_string();
+                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                        format!("{s}.0")
+                    } else {
+                        s
+                    }
+                }
             } else {
                 return Err(SchemeError::type_err(
                     "number",

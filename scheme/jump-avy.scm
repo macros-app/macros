@@ -14,18 +14,22 @@
 (define *avy-keys* "asdfghjklqwertyuiopzxcvbnm")
 (define *avy-map* '())   ; label -> byte position, for the active hint set
 
-;; Byte offsets of `ch` (a one-char string) on lines [first,last), tracking the
-;; byte offset and line as we walk the buffer text.
+;; Byte offsets of `ch` (a one-char string) on lines [first,last) inside the
+;; accessible (narrowed) region [point-min, point-max), tracking the byte
+;; offset and line as we walk the buffer text.
 (define (avy--targets ch first last)
-  (let loop ((chars (string->list (buffer-string))) (byte 0) (line 0) (acc '()))
-    (if (null? chars)
-        (reverse acc)
-        (let* ((cs (string (car chars)))
-               (clen (utf8-length cs))
-               (hit (and (>= line first) (< line last) (equal? cs ch)))
-               (acc2 (if hit (cons byte acc) acc))
-               (line2 (if (equal? cs "\n") (+ line 1) line)))
-          (loop (cdr chars) (+ byte clen) line2 acc2)))))
+  (let ((lo (point-min)) (hi (point-max)))
+    (let loop ((chars (string->list (buffer-string))) (byte 0) (line 0) (acc '()))
+      (if (or (null? chars) (>= byte hi) (>= line last))
+          (reverse acc)
+          (let* ((cs (string (car chars)))
+                 (clen (utf8-length cs))
+                 (hit (and (>= byte lo) (< byte hi)
+                           (>= line first) (< line last)
+                           (equal? cs ch)))
+                 (acc2 (if hit (cons byte acc) acc))
+                 (line2 (if (equal? cs "\n") (+ line 1) line)))
+            (loop (cdr chars) (+ byte clen) line2 acc2))))))
 
 ;; Pair each target byte with a hint letter (capped at the available letters).
 (define (avy--assign positions)

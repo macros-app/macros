@@ -129,9 +129,9 @@
           (else (loop (cdr cs) d)))))
 
 (define *test-rust-fn-re*
-  "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:default\\s+)?(?:const\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:extern\\s+\"[^\"]*\"\\s+)?fn\\s+([A-Za-z_][A-Za-z0-9_]*)")
+  "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:default\\s+)?(?:const\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:extern\\s+\"[^\"]*\"\\s+)?fn\\s+([\\p{L}_]\\w*)")
 (define *test-rust-mod-re*
-  "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\{")
+  "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+([\\p{L}_]\\w*)\\s*\\{")
 (define *test-rust-attr-re*
   "^\\s*#\\[(?:[A-Za-z_]+::)*(?:test|rstest|test_case|wasm_bindgen_test)\\b")
 
@@ -246,8 +246,8 @@
               (loop (cdr ls) stack)
               (let* ((ind (test-indent line))
                      (kept (filter (lambda (f) (< (nth f 2) ind)) stack))
-                     (def (test-capture "^\\s*(?:async\\s+)?def\\s+([A-Za-z_][A-Za-z0-9_]*)" line 1))
-                     (cls (test-capture "^\\s*class\\s+([A-Za-z_][A-Za-z0-9_]*)" line 1)))
+                     (def (test-capture "^\\s*(?:async\\s+)?def\\s+([\\p{L}_]\\w*)" line 1))
+                     (cls (test-capture "^\\s*class\\s+([\\p{L}_]\\w*)" line 1)))
                 (loop (cdr ls)
                       (cond (def (cons (list 'def def ind) kept))
                             (cls (cons (list 'class cls ind) kept))
@@ -255,7 +255,7 @@
 
 ;; --- go -----------------------------------------------------------------------------
 
-(define *test-go-re* "^func\\s+((?:Test|Benchmark|Example|Fuzz)[A-Za-z0-9_]*)\\s*\\(")
+(define *test-go-re* "^func\\s+((?:Test|Benchmark|Example|Fuzz)\\w*)\\s*\\(")
 
 ;; The Go test func enclosing line `n`: the nearest top-level `func` at or above
 ;; it, if that func is a Test/Benchmark/Example/Fuzz; else #f.

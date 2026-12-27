@@ -2524,4 +2524,29 @@ mod search_replace_tests {
             assert_eq!(value(&e, &q), r#""y""#, "{cmd} not registered");
         }
     }
+
+    #[test]
+    fn avy_targets_respects_narrowing_and_utf8() {
+        let (e, _rx) = ScriptEngine::new();
+        e.eval(include_str!("../../../scheme/core.scm")).unwrap();
+        e.eval(include_str!("../../../scheme/jump-avy.scm"))
+            .unwrap();
+        let text = "HEADER a\nTARGET café a\nFOOTER a\n";
+        let start = text.find("TARGET").unwrap();
+        let end = text.find("FOOTER").unwrap();
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(text),
+            point: start,
+            narrow: Some((start, end)),
+            ..Default::default()
+        });
+        // Only the 'a' inside "TARGET café a\n" (bytes start..end) should be returned —
+        // NOT HEADER's 'a' (byte 7) and NOT FOOTER's 'a' (past point-max).
+        let targets = value(&e, r#"(avy--targets "a" 0 10)"#);
+        let a_in_cafe = text.find("café").unwrap() + 1;
+        let a_trailing = text.find("café a").unwrap() + "café ".len();
+        assert_eq!(targets, format!("({a_in_cafe} {a_trailing})"));
+        let e_target = value(&e, r#"(avy--targets "é" 0 10)"#);
+        assert_eq!(e_target, format!("({})", text.find('é').unwrap()));
+    }
 }
