@@ -176,7 +176,7 @@ impl TabIcon {
 }
 
 type ScaledIconCache = HashMap<(TabIcon, u32), Arc<RenderImage>>;
-type StackedIconCache = HashMap<([Option<TabIcon>; 3], u32), Arc<RenderImage>>;
+type StackedIconCache = HashMap<([Option<TabIcon>; 2], u32), Arc<RenderImage>>;
 
 const ICON_SRC_DIM: u32 = 256;
 
@@ -374,30 +374,24 @@ fn composite_stack_layer(
 }
 
 /// Shared canvas dimensions `(width, height)` for a receding stack of `count`
-/// icons (`1..=3`), scaled from `base_px`. Keeps logical and device aspect
+/// icons (`1..=2`), scaled from `base_px`. Keeps logical and device aspect
 /// ratios identical, with uniform width so tab labels don't shift and clean
 /// top/bottom breathing room inside the 32px tab pill.
 fn stacked_canvas_dims(base_px: f32, count: usize) -> (f32, f32) {
     match count {
         0 | 1 => (base_px, base_px),
-        2 => (base_px.ceil(), (base_px * 1.13).ceil()),
-        _ => (base_px.ceil(), (base_px * 1.21).ceil()),
+        _ => (base_px.ceil(), (base_px * 1.13).ceil()),
     }
 }
 
-/// Composite up to 3 stacked workspace tab icons into one exact 1:1 device-pixel
+/// Composite up to 2 stacked workspace tab icons into one exact 1:1 device-pixel
 /// `RenderImage` styled like a macOS Dock receding stack: upright and centered,
-/// with the focused icon (`icons[0]`) in front and up to 2 background icons
-/// receding behind it — progressively smaller, raised above the front edge,
-/// separated by a crisp ~0.9pt cutout gap, and gently receding in opacity with
-/// full card-on-card occlusion.
+/// with the focused icon (`icons[0]`) in front and a receding background icon
+/// raised and scaled down behind it, separated by a crisp ~0.9pt cutout gap and
+/// gentle occluded opacity recession.
 fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
-    let key_icons: [Option<TabIcon>; 3] = [
-        icons.first().copied(),
-        icons.get(1).copied(),
-        icons.get(2).copied(),
-    ];
+    let key_icons: [Option<TabIcon>; 2] = [icons.first().copied(), icons.get(1).copied()];
     static STACK_CACHE: OnceLock<Mutex<StackedIconCache>> = OnceLock::new();
     let cache = STACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -406,7 +400,7 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
         return Some(hit.clone());
     }
 
-    let count = icons.len().min(3);
+    let count = icons.len().min(2);
     if count == 0 {
         return None;
     }
@@ -422,24 +416,21 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
     let bottom_y = ch_f - icon_f * 0.02;
     // Supersample source PNGs at 2× device_px (clamped to 256) for crisp downscaling.
     let src_px = (device_px * 2).min(256);
-    let cutout_gap_px = (icon_f * 0.042).clamp(1.0, 2.0);
+    let cutout_gap_px = (icon_f * 0.05).clamp(1.1, 2.2);
 
     let mut dst = vec![[0.0f32; 4]; (canvas_w * canvas_h) as usize];
 
-    // Precompute per-layer `(scale, top_y, opacity)` from front (0) to back (count-1).
-    let front_scale = if count == 2 { 0.86f32 } else { 0.82f32 };
+    // Precompute per-layer `(scale, top_y, opacity)` from front (0) to back (1).
+    let front_scale = 0.86f32;
     let front_top = bottom_y - icon_f * front_scale;
     let layer_spec = |layer_idx: usize| -> (f32, f32, f32) {
-        match (count, layer_idx) {
-            (2, 0) => (0.86, front_top, 1.0),
-            (2, _) => (0.72, front_top - icon_f * 0.20, 0.88),
-            (_, 0) => (0.82, front_top, 1.0),
-            (_, 1) => (0.68, front_top - icon_f * 0.18, 0.90),
-            _ => (0.54, front_top - icon_f * 0.35, 0.76),
+        match layer_idx {
+            0 => (0.86, front_top, 1.0),
+            _ => (0.72, front_top - icon_f * 0.20, 0.88),
         }
     };
 
-    // Paint back-to-front so `icons[0]` (focused buffer) sits in front and each
+    // Paint back-to-front so `icons[0]` (focused buffer) sits in front and the
     // receding buffer shows its own full-color squircle peeking above.
     for layer_idx in (0..count).rev() {
         let src = load_premultiplied_rgba(icons[layer_idx], src_px)?;
@@ -527,9 +518,9 @@ pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement 
 }
 
 /// Render a single full-color squircle icon (when `icons.len() <= 1`) or a
-/// receding stack of up to 3 upright icons (styled like a macOS Dock stack,
-/// with the focused buffer's icon in front and receding icons raised and
-/// progressively smaller behind it).
+/// receding stack of up to 2 upright icons (styled like a macOS Dock stack,
+/// with the focused buffer's icon in front and the companion icon raised and
+/// slightly smaller behind it).
 pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -> AnyElement {
     if icons.len() <= 1 {
         return render_tab_icon(
@@ -538,7 +529,7 @@ pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -
             dimmed,
         );
     }
-    let stack: Vec<TabIcon> = icons.iter().copied().take(3).collect();
+    let stack: Vec<TabIcon> = icons.iter().copied().take(2).collect();
     let count = stack.len();
     let (logical_w, logical_h) = stacked_canvas_dims(size_px, count);
     let source = ImageSource::Custom(Arc::new(move |window, _cx| {
@@ -878,47 +869,34 @@ mod tests {
             "expected full-color non-monochrome pixels in rust icon"
         );
 
-        // Verify receding stack icon compositing for 2-panel, 3-panel, and 4-panel
-        // (capped at 3) workspaces.
+        // Verify receding stack icon compositing for 2-panel and 3+-panel
+        // (capped at 2) workspaces.
         let two = load_stacked_tab_icons(&[TabIcon::Terminal, TabIcon::Antigravity], 44).unwrap();
         assert_eq!(two.size(0).width.0, 44);
         assert!(two.size(0).height.0 > 44);
+        // 3+ icons cap to the first 2 icons.
         let three = load_stacked_tab_icons(
             &[TabIcon::Terminal, TabIcon::Antigravity, TabIcon::Rust],
             44,
         )
         .unwrap();
-        assert_eq!(three.size(0).width.0, 44);
-        assert!(three.size(0).height.0 > two.size(0).height.0);
-        // 4+ icons cap to the first 3 icons.
-        let four = load_stacked_tab_icons(
-            &[
-                TabIcon::Terminal,
-                TabIcon::Antigravity,
-                TabIcon::Rust,
-                TabIcon::Python,
-            ],
-            44,
-        )
-        .unwrap();
-        assert_eq!(four.size(0), three.size(0));
-        // Receding icons show raised top pixels, step down in opacity
-        // back -> mid -> front == 255 without bleed-through, and have a crisp
-        // transparent cutout gap separating each centered layer.
-        let bytes = three.as_bytes(0).unwrap();
+        assert_eq!(three.size(0), two.size(0));
+        assert_eq!(three.as_bytes(0), two.as_bytes(0));
+        // Receding icon shows a raised top crown at reduced occluded opacity
+        // (< 255) separated from the front icon (alpha == 255) by a crisp
+        // transparent cutout gap.
+        let bytes = two.as_bytes(0).unwrap();
         let alpha_at = |x: u32, y: u32| -> u8 { bytes[((y * 44 + x) * 4 + 3) as usize] };
-        let back_a = alpha_at(22, 4);
-        let back_gap_a = alpha_at(22, 8);
-        let mid_a = alpha_at(22, 12);
-        let front_gap_a = alpha_at(22, 16);
-        let front_a = alpha_at(22, 35);
+        let back_a = alpha_at(22, 6);
+        let gap_a = alpha_at(22, 10);
+        let front_a = alpha_at(22, 30);
         assert!(
-            back_a > 170 && back_a < mid_a && mid_a < 245 && front_a == 255,
-            "expected receding occluded alpha back < mid < front == 255, got back={back_a} mid={mid_a} front={front_a}"
+            back_a > 200 && back_a < 245 && front_a == 255,
+            "expected receding occluded alpha back < front == 255, got back={back_a} front={front_a}"
         );
-        assert!(
-            back_gap_a == 0 && front_gap_a == 0,
-            "expected crisp transparent cutout gaps between layers, got back_gap={back_gap_a} front_gap={front_gap_a}"
+        assert_eq!(
+            gap_a, 0,
+            "expected crisp transparent cutout gap between layers, got gap={gap_a}"
         );
     }
 

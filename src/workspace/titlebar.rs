@@ -303,7 +303,7 @@ impl Workspace {
     /// One workspace / buffer pill tab in the title bar. Active tab gets the
     /// elevated glass capsule style; inactive tabs render as softer recessed
     /// pills that brighten on hover. Multi-panel workspaces display a receding
-    /// stack of up to 3 upright icons (focused buffer in front), and hovering
+    /// stack of up to 2 upright icons (focused buffer in front), and hovering
     /// any tab reveals a popover listing all buffers inside it. Left-click
     /// activates, right-click opens the context menu, and middle-click or the
     /// hover close "×" button closes the tab.

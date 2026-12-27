@@ -1363,15 +1363,15 @@ impl Editor {
                 let mut prioritized = visible_panes.clone();
                 prioritized.sort_by_key(|(p, _, tier)| (*tier, p.id));
 
-                // Stacked icons show at most 3 icons with the currently focused
-                // pane's icon always in front, followed by remaining panes in
+                // Stacked icons show at most 2 icons with the currently focused
+                // pane's icon always in front, followed by the next pane in
                 // priority/creation order so the stack rearranges live as focus
                 // moves between panes in the tab group.
                 let mut icon_order = visible_panes.clone();
                 icon_order.sort_by_key(|(p, _, tier)| (p.id != selected_pane, *tier, p.id));
                 let icons: Vec<TabIcon> = icon_order
                     .iter()
-                    .take(3)
+                    .take(2)
                     .map(|(_, doc, _)| self.tab_icon_for_doc(doc))
                     .collect();
                 let first_dir = prioritized
@@ -2874,7 +2874,7 @@ mod tests {
                 vec![TabIcon::Terminal, TabIcon::Antigravity]
             );
 
-            // Adding a 3rd and 4th pane caps the stack at 3 icons, always keeping
+            // Adding a 3rd and 4th pane caps the stack at 2 icons, always keeping
             // the focused pane's icon in front.
             e.split_window(SplitAxis::Vertical, cx);
             let third_pane = *e.layout.leaves().iter().max().unwrap();
@@ -2886,12 +2886,12 @@ mod tests {
             e.switch_to_doc(make_document("app.py".into(), None, ""));
             assert_eq!(
                 e.titlebar_tabs()[0].icons,
-                vec![TabIcon::Python, TabIcon::Terminal, TabIcon::Antigravity]
+                vec![TabIcon::Python, TabIcon::Terminal]
             );
             e.select_pane(third_pane, cx);
             assert_eq!(
                 e.titlebar_tabs()[0].icons,
-                vec![TabIcon::Rust, TabIcon::Terminal, TabIcon::Antigravity]
+                vec![TabIcon::Rust, TabIcon::Terminal]
             );
 
             // Closing Workspace 1 switches cleanly to Workspace 2 (`main.rs`).
