@@ -70,6 +70,7 @@ impl SettingsWindow {
     pub(super) fn render_general_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<Settings>();
         let startup_buffer = settings.startup_buffer().to_string();
+        let restore_last_opened_files = settings.restore_last_opened_files();
         let split_action = settings.split_action_for(None);
         let auto_update = settings.auto_update();
         let server = settings.server();
@@ -159,6 +160,15 @@ impl SettingsWindow {
                 },
                 cx,
             ),
+        );
+
+        let restore_files_row = self.bool_row(
+            p,
+            "restore-last-opened-files",
+            "Restore Last Opened Files",
+            "Reopen previously opened files and window layout on launch",
+            restore_last_opened_files,
+            cx,
         );
 
         let split_label = match split_action.as_str() {
@@ -278,7 +288,7 @@ impl SettingsWindow {
             .child(section_card(
                 p,
                 "WORKFLOW & STARTUP",
-                vec![editing_mode_row, startup_row, split_row],
+                vec![editing_mode_row, startup_row, restore_files_row, split_row],
             ))
             .child(section_card(p, "SYSTEM & SERVICES", services_rows))
             .into_any_element()

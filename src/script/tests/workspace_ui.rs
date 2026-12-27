@@ -1266,6 +1266,10 @@ mod session_lib {
     #[test]
     fn desktop_clear_deletes_file_and_stops_autosave() {
         let (engine, _rx, dir) = engine();
+        engine.set_options(std::collections::HashMap::from([(
+            "restore-last-opened-files".to_string(),
+            crate::settings::OptionValue::Bool(true),
+        )]));
         engine.eval("(set! *desktop-primary* #t)").unwrap();
         engine.set_session(SessionState::default());
         engine.eval("(session-save-all)").unwrap();
@@ -1286,6 +1290,86 @@ mod session_lib {
             )
         );
         assert_eq!(v(&engine, "(desktop-auto-save?)"), "#true");
+    }
+
+    #[test]
+    fn desktop_restore_and_autosave_default_off_and_honor_option() {
+        let (engine, _rx) = ScriptEngine::new();
+        engine
+            .eval(include_str!("../../../scheme/core.scm"))
+            .unwrap();
+        engine
+            .eval(include_str!("../../../scheme/hooks.scm"))
+            .unwrap();
+        let dir = fresh_persistence_dir();
+        engine
+            .eval(&format!(
+                r#"(define (persistence-dir) "{dir}")
+                   (define (perspective-current) #f)
+                   (define (perspective-restore-current! root) #f)
+                   (define (session-claim-primary!) #t)"#
+            ))
+            .unwrap();
+        engine
+            .eval(include_str!("../../../scheme/session.scm"))
+            .expect("session.scm loads");
+
+        let real = format!("{dir}/saved.txt");
+        std::fs::write(&real, "hello").unwrap();
+        let desktop_path = format!("{dir}/desktop");
+        let saved_desktop =
+            format!("# macros desktop v1\nbuffer\t2\t{real}\nleaf\t2\t1\tsaved.txt\t{real}");
+        std::fs::write(&desktop_path, &saved_desktop).unwrap();
+
+        // Off by default: startup neither restores the saved desktop nor arms autosave.
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#false");
+        let out = engine.eval("(session-startup)").unwrap();
+        assert!(
+            !out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::RestoreFileBuffers(_))),
+            "desktop should not restore by default: {:?}",
+            out.commands
+        );
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#false");
+        engine.set_session(SessionState::default());
+        engine.eval("(session-save-all)").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&desktop_path).unwrap(),
+            saved_desktop,
+            "autosave should not overwrite desktop while option is off"
+        );
+
+        // Turning `restore-last-opened-files` on enables restore on startup and autosave.
+        engine.set_options(std::collections::HashMap::from([(
+            "restore-last-opened-files".to_string(),
+            crate::settings::OptionValue::Bool(true),
+        )]));
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#true");
+        let out = engine.eval("(session-startup)").unwrap();
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::RestoreFileBuffers(entries)
+                    if entries.iter().any(|(p, _)| p == &real))),
+            "expected saved file to restore when option is on: {:?}",
+            out.commands
+        );
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#true");
+
+        // `(desktop-save-mode #f)` overrides and queues `set-option`; a live
+        // option watcher notification clears the override so Settings wins live.
+        let out = engine.eval("(desktop-save-mode #f)").unwrap();
+        assert!(out.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::SetOption(k, crate::settings::OptionValue::Bool(false))
+                if k == "restore-last-opened-files"
+        )));
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#false");
+        engine
+            .eval(r#"(run-option-watchers "restore-last-opened-files")"#)
+            .unwrap();
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#true");
     }
 
     /// The after-init entry point and the autosave tick run cleanly and keep
@@ -1315,11 +1399,15 @@ mod session_lib {
         assert_eq!(v(&engine, "(desktop-auto-save?)"), "#false");
     }
 
-    /// Launched on explicit files: the saved desktop is neither restored nor
-    /// overwritten by the quit/autosave path.
+    /// Launched on explicit files: even with restore enabled, the saved desktop
+    /// is neither restored nor overwritten by the quit/autosave path.
     #[test]
     fn file_launch_leaves_the_saved_desktop_alone() {
         let (engine, _rx, dir) = engine();
+        engine.set_options(std::collections::HashMap::from([(
+            "restore-last-opened-files".to_string(),
+            crate::settings::OptionValue::Bool(true),
+        )]));
         let file = format!("{dir}/desktop");
         std::fs::write(&file, "saved desktop").unwrap();
         engine

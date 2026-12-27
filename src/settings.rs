@@ -265,6 +265,7 @@ const OPTIONS: &[OptionSpec] = &[
     float("terminal-line-height", 0.0, Some(0.0), Some(200.0)),
     text("terminal-passthrough-keys", "alt-x alt-:"),
     text("startup-buffer", "welcome"),
+    flag("restore-last-opened-files", false),
     text("split-action", "term"),
     flag("completion-auto", true),
     flag("completion-show-detail", true),
@@ -753,6 +754,8 @@ impl Settings {
         lsp_log_on_start: bool("lsp-log-on-start");
         /// Initial buffer opened when launching with no files or restored session.
         startup_buffer: str("startup-buffer");
+        /// Restore previously opened file buffers and window layout on launch (off by default).
+        restore_last_opened_files: bool("restore-last-opened-files");
         /// Whether Macros checks macros.dev for a newer release at launch.
         auto_update: bool("auto-update");
         /// Send an OS notification banner when an unfocused buffer finishes
@@ -1055,6 +1058,8 @@ mod tests {
         assert!(!s.terminal_bold_is_bright());
         assert!(KNOWN_OPTIONS.contains(&"startup-buffer"));
         assert_eq!(s.startup_buffer(), "welcome");
+        assert!(KNOWN_OPTIONS.contains(&"restore-last-opened-files"));
+        assert!(!s.restore_last_opened_files());
         assert_eq!(s.completion_style(), CompletionStyle::Popup);
         assert!(s.completion_auto());
         assert_eq!(s.completion_auto_prefix(), 1);

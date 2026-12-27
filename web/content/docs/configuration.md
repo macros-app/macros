@@ -95,7 +95,8 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "split-action"        "term") ; header split action: "term", "same", "new", "scratch", or command
 (set-option "divider-width"       1)      ; minimum width (px) of the draggable gap between splits
 (set-option "winner-mode"         #t)     ; record window layout history (C-c left / C-c right)
-(set-option "startup-buffer"      "terminal") ; empty-launch buffer: "terminal", "welcome", or "scratch"
+(set-option "startup-buffer"            "terminal") ; empty-launch buffer: "terminal", "welcome", or "scratch"
+(set-option "restore-last-opened-files" #f)         ; reopen previous session's files & layout on launch
 
 ;; Terminal — see Terminal
 (set-option "terminal-passthrough-keys"  "alt-x alt-:")    ; chords a live terminal hands to the editor
@@ -224,7 +225,7 @@ Some state persists across restarts automatically, no configuration required:
 - **Cursor position** — when you reopen a file, point jumps back to where you left it (Emacs `save-place-mode`).
 - **Recent files** — the recent-files ring survives a restart (Emacs `recentf`).
 - **Histories** — minibuffer, search, and <kbd>M-x</kbd> command history, and the kill ring (Emacs `savehist-mode`).
-- **Open buffers and windows** — the files you had open, where point was in each, the window splits, and the current perspective (Emacs `desktop-save-mode`). When you launch Macros on specific files (from a terminal, with **Open With**, or with `--attach`), you get just those files or the remote session: the saved buffers and windows are neither restored nor overwritten, so they're still there next time you launch normally. You can also manage the saved desktop manually with <kbd>M-x</kbd> `desktop-save`, `desktop-read`, and `desktop-clear`.
+- **Open buffers and windows** *(opt-in, off by default)* — the files you had open, where point was in each, the window splits, and the current perspective (Emacs `desktop-save-mode`). Enable **Restore Last Opened Files** in **Settings › General**, or set `(set-option "restore-last-opened-files" #t)` / `(desktop-save-mode #t)` in `init.scm`. When enabled and you launch Macros on specific files (from a terminal, with **Open With**, or with `--attach`), you get just those files or the remote session: the saved buffers and windows are neither restored nor overwritten, so they're still there next time you launch normally. You can also manage the saved desktop manually with <kbd>M-x</kbd> `desktop-save`, `desktop-read`, and `desktop-clear`.
 - **Projects and perspectives** — recent projects for the welcome screen, and the [perspective](/docs/projects#names-and-persistence) list.
 - **Breakpoints** — debugger breakpoints and their conditions.
 
@@ -236,13 +237,14 @@ Some state persists across restarts automatically, no configuration required:
 | `projects`, `perspectives` | recent projects, perspectives | when a project is opened or changed |
 | `dap-breakpoints` | breakpoints | when breakpoints change |
 
-These always live in `~/.config/macros`, even when `$XDG_CONFIG_HOME` points your `init.scm` somewhere else. From Scheme, `(persistence-directory)` returns the path. To opt out of the histories or the buffer and window restore, add any of these to `init.scm`:
+These always live in `~/.config/macros`, even when `$XDG_CONFIG_HOME` points your `init.scm` somewhere else. From Scheme, `(persistence-directory)` returns the path. To opt out of the histories or opt in to restoring open files and windows, add any of these to `init.scm`:
 
 ```scheme
-(savehist-mode #f)              ; don't save or restore histories
-(savehist-save-kill-ring #f)    ; keep histories, but never write the kill ring to disk
-(savehist-set-max 500)          ; entries kept per history (default 300)
-(desktop-save-mode #f)          ; don't save or restore buffers and windows
+(savehist-mode #f)                          ; don't save or restore histories
+(savehist-save-kill-ring #f)                ; keep histories, but never write the kill ring to disk
+(savehist-set-max 500)                      ; entries kept per history (default 300)
+(set-option "restore-last-opened-files" #t) ; save and restore open files + windows across restarts
+(desktop-save-mode #t)                      ; equivalent helper
 ```
 
 ## Turning on modal editing

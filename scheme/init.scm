@@ -60,6 +60,8 @@
 ;; Initial buffer opened when Macros launches with no files and no restored
 ;; session: "welcome" (default), "terminal", or "scratch".
 (set-option "startup-buffer" "welcome")
+;; Restore previously opened file buffers and window layout on launch (off by default).
+(set-option "restore-last-opened-files" #f)
 ;; Embedded terminal options (defaults live in Rust; override them here).
 ;; A live terminal grabs the keyboard; let M-x and M-: through to the editor
 ;; (C-x, Cmd chords, and the alt leader always pass through; set to "" to send

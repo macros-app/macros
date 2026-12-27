@@ -11,13 +11,17 @@
 ;; Both are saved on quit (`kill-emacs-hook`, run synchronously by the editor
 ;; before it exits) and every `*session-autosave-ms*` (a timer, so a crash loses
 ;; at most a few minutes), and restored at startup from `after-init-hook` — which
-;; the editor runs once the bundled runtime AND your init.scm have loaded, before
-;; the window is revealed. So opting out from init.scm works:
+;; the editor runs once the bundled runtime, Settings, AND your init.scm have
+;; loaded, before the window is revealed. `savehist` is on by default; desktop
+;; restore/save is off by default and controlled by the
+;; `restore-last-opened-files` option (Settings → General → Restore Last Opened
+;; Files) or `desktop-save-mode` in init.scm:
 ;;
-;;   (savehist-mode #f)               ; don't save/restore histories at all
-;;   (savehist-save-kill-ring #f)     ; keep histories, but never write kills to disk
-;;   (savehist-set-max 500)           ; entries kept per history ring
-;;   (desktop-save-mode #f)           ; don't save/restore buffers + windows
+;;   (savehist-mode #f)                         ; don't save/restore histories at all
+;;   (savehist-save-kill-ring #f)               ; keep histories, but never write kills to disk
+;;   (savehist-set-max 500)                     ; entries kept per history ring
+;;   (set-option "restore-last-opened-files" #t) ; restore open files + windows on launch
+;;   (desktop-save-mode #t)                     ; equivalent helper for init.scm
 ;;
 ;; (Set these via the functions, not `set!` — a cross-file `set!` never reaches
 ;; this file's readers; see steel-language gotchas.)
@@ -144,12 +148,27 @@
 ;; desktop
 ;; =============================================================================
 
-(define *desktop-save-mode* #t)
+;; Explicit override from `(desktop-save-mode #t/#f)` (#f = unset, 'on / 'off).
+;; When unset, follows the `restore-last-opened-files` option (default #f).
+(define *desktop-save-override* #f)
 (define *desktop-primary* #f)  ; this window owns the desktop (first in process)
 (define *desktop-cleared* #f)  ; desktop-clear: stop writing until desktop-save
 
 (define (desktop-file) (persistence-file "desktop"))
-(define (desktop-save-mode on) (set! *desktop-save-mode* on))
+(define (desktop-save-mode on)
+  (set! *desktop-save-override* (if on 'on 'off))
+  (set-option "restore-last-opened-files" (if on #t #f)))
+
+(define (desktop-save-enabled?)
+  (cond
+    ((equal? *desktop-save-override* 'on) #t)
+    ((equal? *desktop-save-override* 'off) #f)
+    (else (if (get-option "restore-last-opened-files") #t #f))))
+
+(add-option-watcher "restore-last-opened-files"
+  (lambda (val)
+    (set! *desktop-save-override* #f)
+    (when val (set! *desktop-cleared* #f))))
 
 ;; --- layout <-> lines (pure) ------------------------------------------------------
 ;; The split tree `(split vertical? ratio a b)` / `(leaf name path point selected?)`
@@ -289,7 +308,7 @@
 
 ;; Should the automatic paths (timer, quit) write the desktop?
 (define (desktop-auto-save?)
-  (and *desktop-save-mode* *desktop-primary* (not *desktop-cleared*)))
+  (and (desktop-save-enabled?) *desktop-primary* (not *desktop-cleared*)))
 
 ;; Restore a parsed desktop: files (missing ones skipped), then the tab groups /
 ;; pane tree pruned to leaves showing a restorable file, then the current perspective.
@@ -386,7 +405,7 @@
         (and (null? (session-launch-files))
              (not (multiplexer-attach-launch?))
              (session-claim-primary!)))
-  (when (and *desktop-save-mode* *desktop-primary*)
+  (when (and (desktop-save-enabled?) *desktop-primary*)
     (desktop-read-file))
   (when (> *session-autosave-ms* 0)
     (run-with-timer *session-autosave-ms* "session-autosave-tick")))

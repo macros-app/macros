@@ -3419,4 +3419,92 @@ mod tests {
             &crate::runtime::config_directory(),
         ));
     }
+
+    #[gpui::test]
+    fn restore_last_opened_files_defaults_off_and_syncs_settings_and_session(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        ws.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("init") {
+                w.eval(src, cx);
+            }
+            for src in crate::runtime::script_with_deps("session") {
+                w.eval(src, cx);
+            }
+            w.mark_config_loaded(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let opts = cx.global::<Settings>().snapshot();
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.builtin_options = opts;
+            });
+        });
+
+        // Default is off.
+        cx.update(|cx| {
+            assert!(!cx.global::<Settings>().restore_last_opened_files());
+            assert!(
+                !cx.global::<GuiSettingsState>()
+                    .is_option_modified("restore-last-opened-files")
+            );
+        });
+
+        // Opening General settings renders cleanly with the toggle off.
+        cx.update(|cx| open_settings_window_tab(SettingsTab::General, cx));
+        cx.run_until_parked();
+
+        // Toggling on via Settings persists and syncs to Settings + Scheme.
+        cx.update(|cx| {
+            apply_option_all_windows("restore-last-opened-files", OptionValue::Bool(true), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.global::<Settings>().restore_last_opened_files());
+            assert!(
+                cx.global::<GuiSettingsState>()
+                    .is_option_modified("restore-last-opened-files")
+            );
+        });
+
+        // Resetting restores built-in default (off) and clears GUI modification.
+        cx.update(|cx| reset_option_all_windows("restore-last-opened-files", cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!cx.global::<Settings>().restore_last_opened_files());
+            assert!(
+                !cx.global::<GuiSettingsState>()
+                    .is_option_modified("restore-last-opened-files")
+            );
+        });
+
+        // User init.scm calling `(desktop-save-mode #t)` enables it and marks it overridden.
+        ws.update(cx, |w, _, cx| {
+            w.eval_user_config("(desktop-save-mode #t)", Duration::from_secs(5), cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert!(cx.global::<Settings>().restore_last_opened_files());
+            assert!(
+                cx.global::<GuiSettingsState>()
+                    .is_option_overridden("restore-last-opened-files")
+            );
+        });
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
 }
