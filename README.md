@@ -1,19 +1,19 @@
 # Macros
 
-Macros is a code editor that works like Emacs, renders on the GPU, and is scripted in [Steel](https://github.com/mattwparas/steel), a fast embedded Scheme. Like Emacs, it's written in its own extension language, so you can change any part of it while it runs. Magit, evil, helix, Org mode, LSP, a debugger, and a terminal ship in the box. It runs on macOS, Linux, and Windows.
+Macros is a code editor that works like Emacs, renders on the GPU, and is scripted in an embedded R7RS Scheme with a pure-Rust ARM64/x86-64 JIT, NaN-boxed tracing GC, and exact numeric tower. Like Emacs, it's written in its own extension language, so you can change any part of it while it runs. Magit, evil, helix, Org mode, LSP, a debugger, and a terminal ship in the box. It runs on macOS, Linux, and Windows.
 
-![Editing a Steel package with LSP completion](docs/screenshots/steel-lsp.png)
+![Editing a Scheme package with LSP completion](docs/screenshots/steel-lsp.png)
 
 ## What's in it
 
-- **Steel all the way down.** Your config, most modes, and every package are Steel. Evaluate a form in place and the running editor picks it up. Config and package files get a built-in language server that knows the whole editor API, so you get completion, docs, and diagnostics for every editor function.
+- **R7RS Scheme all the way down.** Your config, most modes, and every package are R7RS Scheme running on Macros's zero-dependency bytecode VM and 3-tier native JIT (ARM64 & x86-64) with hygienic macros, continuations, and `C-g` cancellation. Evaluate a form in place and the running editor picks it up. Config and package files get a built-in language server that knows the whole editor API, so you get completion, docs, and diagnostics for every editor function.
 - **Your keys.** Emacs bindings by default, or evil (Vim) or helix modal editing.
 - **The usual tools.** A Magit-style git porcelain, Org mode with agenda, capture, tables, and babel, language servers for other languages, a debugger (DAP), Helm, Dired, a text web browser (skim), an RSS/Atom feed reader, and a VT terminal in a buffer.
 - **Spreadsheets.** Open a CSV, TSV, or `.xlsx` as a grid with formulas, number formats, and conditional highlighting, then flip back to the raw text with one key.
 - **Hex editor.** Binary files open as color-coded hex and ASCII columns with byte-pattern search, in-place overwrite or insert editing, and a live data inspector.
 - **Charts made of text.** Sparklines, bars, line and scatter plots, histograms, distributions, and heatmaps drawn with braille and block glyphs. Because a chart is just text, it works anywhere text does: an Org file, a dashboard, the REPL.
 
-![An Org file charting a table as bars and plotting a normal distribution from a Steel source block](docs/screenshots/plots.png)
+![An Org file charting a table as bars and plotting a normal distribution from a Scheme source block](docs/screenshots/plots.png)
 
 ![A CSV of orders open as a grid: currency and percent formats, late and pending statuses colored, and a SUMIFS summary being edited with its references outlined](docs/screenshots/grid.png)
 
@@ -44,7 +44,7 @@ sudo apt-get install build-essential pkg-config cmake perl \
 
 When you first open it, press `C-h t` for the built-in tutorial. `M-x` lists every command and `C-h b` shows every key that's currently bound.
 
-Your config is just a Steel program at `~/.config/macros/init.scm` (or under `$XDG_CONFIG_HOME` if you set it). It runs after the defaults load, so you can override anything you like. The [docs](https://macros.dev/docs) go into much more detail on configuration, scripting, and every built-in mode.
+Your config is just a Scheme program at `~/.config/macros/init.scm` (or under `$XDG_CONFIG_HOME` if you set it). It runs after the defaults load, so you can override anything you like. The [docs](https://macros.dev/docs) go into much more detail on configuration, scripting, and every built-in mode.
 
 ## Contributing
 

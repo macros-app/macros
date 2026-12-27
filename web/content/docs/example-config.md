@@ -143,7 +143,7 @@ It's a working `~/.config/macros/init.scm` — a Doom/Spacemacs-style `evil-mode
 ;;; ============================================================================
 ;;; PACKAGES
 ;;; ============================================================================
-;; macros-agent-shell — an ACP chat client + built-in Steel agent. MACROS_AGENT
+;; macros-agent-shell — an ACP chat client + built-in Scheme agent. MACROS_AGENT
 ;; picks the backend and MUST be set before the package loads. "claude" wraps a
 ;; local logged-in `claude` via the claude-code-acp adapter (no API key). Prereq:
 ;; `npm install -g @zed-industries/claude-code-acp` then `claude /login`.
@@ -242,7 +242,7 @@ And `my/font-inc` / `my/font-dec` bump the font size at runtime. Because `font-s
 (define (my/font-inc) (set-option "font-size" (+ (my/font-size-num) 1)))
 ```
 
-These are ordinary Steel — `let`, `cond`, `for-each`, list operations. [Scripting with Steel](/docs/scripting) is the full reference; the [Anvil REPL](/docs/anvil) lets you prototype them live.
+These are ordinary Scheme — `let`, `cond`, `for-each`, list operations. [Scripting with Scheme](/docs/scripting) is the full reference; the [Anvil REPL](/docs/anvil) lets you prototype them live.
 
 ## The SPC leader
 
@@ -278,7 +278,7 @@ So <kbd>SPC n f</kbd> finds a file in the project and <kbd>SPC m s</kbd> opens [
         (cons "g u" 'enable-lsp)))
 ```
 
-In any Rust/Go/TypeScript/Steel buffer, <kbd>SPC g g</kbd> jumps to definition, <kbd>SPC g r</kbd> renames, <kbd>SPC t</kbd> shows hover docs. See [Language servers](/docs/lsp). The Org block does the same for Org-only actions:
+In any Rust/Go/TypeScript/Scheme buffer, <kbd>SPC g g</kbd> jumps to definition, <kbd>SPC g r</kbd> renames, <kbd>SPC t</kbd> shows hover docs. See [Language servers](/docs/lsp). The Org block does the same for Org-only actions:
 
 ```scheme
 (evil-leader-set-for-modes
@@ -316,5 +316,5 @@ The second package takes a `'config` thunk — a `(lambda () …)` that runs *af
 - **[Configuration](/docs/configuration)** — the reference: config paths, the full option list, splitting your config across files.
 - **[Keybindings](/docs/keybindings)** — every default binding and the `bind-key` form.
 - **[Modal editing](/docs/modal-editing)** — the evil layer this config builds on.
-- **[Scripting with Steel](/docs/scripting)** — write commands like the `my/…` ones above.
-- **[Packages](/docs/packages)** — install third-party Steel extensions with `package-install`.
+- **[Scripting with Scheme](/docs/scripting)** — write commands like the `my/…` ones above.
+- **[Packages](/docs/packages)** — install third-party Scheme extensions with `package-install`.

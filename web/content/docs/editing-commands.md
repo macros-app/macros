@@ -236,7 +236,7 @@ In a grid buffer, <kbd>C-x n n</kbd> and <kbd>C-x n w</kbd> keep their grid mean
 
 ## Comment toggling
 
-<kbd>M-;</kbd> (`comment-dwim`) toggles a line comment on the current line (or inserts the comment leader on a blank line). The comment prefix checks a buffer-local `comment-string` first, then falls back to the built-in per-language table (`# ` for Python/Bash/YAML/TOML/Ruby/R/PowerShell, `-- ` for Lua/SQL/Haskell, `;; ` for Scheme/Racket/Clojure/Steel, `% ` for LaTeX, `(* *)` for OCaml, `<!-- -->` for HTML/Markdown, `/* */` for CSS, etc.), and defaults to `// `.
+<kbd>M-;</kbd> (`comment-dwim`) toggles a line comment on the current line (or inserts the comment leader on a blank line). The comment prefix checks a buffer-local `comment-string` first, then falls back to the built-in per-language table (`# ` for Python/Bash/YAML/TOML/Ruby/R/PowerShell, `-- ` for Lua/SQL/Haskell, `;; ` for Scheme/Racket/Clojure, `% ` for LaTeX, `(* *)` for OCaml, `<!-- -->` for HTML/Markdown, `/* */` for CSS, etc.), and defaults to `// `.
 
 ## Sorting & case
 

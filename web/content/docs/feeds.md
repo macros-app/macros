@@ -5,7 +5,7 @@ description: feeds is the built-in RSS/Atom reader, modelled on Emacs's elfeed â
 
 # Feed reader (feeds)
 
-**feeds** is an RSS and Atom reader built into Macros, modelled on Emacs's [elfeed](https://github.com/skeeto/elfeed) and written entirely in Steel.
+**feeds** is an RSS and Atom reader built into Macros, modelled on Emacs's [elfeed](https://github.com/skeeto/elfeed) and written entirely in Scheme.
 
 - **A search buffer** lists entries from all your feeds, newest first, filtered with elfeed's query language.
 - **A show buffer** renders one entry as text, and <kbd>b</kbd> opens the real link in your browser.

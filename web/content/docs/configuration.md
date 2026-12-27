@@ -8,7 +8,7 @@ description: The native Settings window, init.scm, how configuration loads, and 
 Macros can be configured two ways that work together:
 
 1. **The Settings window** (<kbd>Cmd-,</kbd> on macOS, <kbd>Ctrl-,</kbd> on Windows and Linux, <kbd>M-x</kbd> `settings` / `preferences`, or **Macros › Settings…**) — a native 7-tab window covering **General**, **Appearance**, **Editing**, **Languages & LSP**, **Plugins**, **Secrets**, and **Server**. Changes take effect immediately and save sparsely to `settings.json` in your config directory.
-2. **`init.scm`** — a **Steel program** evaluated at startup. It can set options, rebind keys, define commands, load themes, install packages, and call any of the editor's primitives.
+2. **`init.scm`** — an **R7RS Scheme program** evaluated at startup. It can set options, rebind keys, define commands, load themes, install packages, and call any of the editor's primitives.
 
 At startup, configuration loads in this order:
 
@@ -282,6 +282,6 @@ Motions select, then verbs act on the selection, with first-class multiple selec
   (insert (call-process "date" '("+%Y-%m-%d"))))
 ```
 
-Reload by restarting, or evaluate expressions live with <kbd>M-:</kbd> (`eval-expression`). For the full API, see [Scripting with Steel](/docs/scripting).
+Reload by restarting, or evaluate expressions live with <kbd>M-:</kbd> (`eval-expression`). For the full API, see [Scripting with Scheme](/docs/scripting).
 
 For a complete, lived-in config — `evil-mode`, a Spacemacs-style `SPC` leader, custom commands, and per-mode LSP/Org bindings, annotated piece by piece — see [Example config](/docs/example-config).

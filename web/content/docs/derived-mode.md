@@ -1,6 +1,6 @@
 ---
 title: Derived modes
-description: Write Emacs-style derived major modes in Steel — one form defines the mode command, its keymap, and its registry entry; keymaps, hooks and highlighting inherit down the chain.
+description: Write Emacs-style derived major modes in Scheme — one form defines the mode command, its keymap, and its registry entry; keymaps, hooks and highlighting inherit down the chain.
 ---
 
 # Derived modes
@@ -34,14 +34,14 @@ Deviation from Emacs: Emacs's `major-mode` would hold `mylang-mode`. Macros' `(m
 |---|---|
 | `mylang-mode` command | M-x registered. Refuses to define a mode whose command already exists (e.g. `rust-mode`) instead of silently replacing it; re-defining your own mode (a config reload) is fine. |
 | `mylang-mode-map` | An introspection alist of the mode's `:keymap` bindings. |
-| `mylang-mode-hook` | Fires when the editor applies the mode switch — hooks keyed by `"mylang"`, `"mylang-hook"` AND `"mylang-mode-hook"` all run; the Emacs spelling `mylang-mode-hook` is the documented API (the others are back-compat aliases). Add hooks with `(add-hook "mylang-mode-hook" 'my-setup)` — a `'symbol` (or a string), NOT `#'`: Steel's `#'` is `syntax`, and the hook fails with "Application not a procedure". |
+| `mylang-mode-hook` | Fires when the editor applies the mode switch — hooks keyed by `"mylang"`, `"mylang-hook"` AND `"mylang-mode-hook"` all run; the Emacs spelling `mylang-mode-hook` is the documented API (the others are back-compat aliases). Add hooks with `(add-hook "mylang-mode-hook" 'my-setup)` — a `'symbol` (or a string), NOT Emacs's `#'` syntax. |
 | Keymap inheritance | Automatic: the buffer's mode stack is built from the ancestry (`fundamental → mylang → mylang-test`), and keymap resolution walks it top-down — the child's binding wins, unbound keys fall through to the parent. |
 | Hook inheritance | Automatic: every ancestor's hook fires, furthest ancestor first, each exactly once (`fundamental` once). |
 | Highlighting | The grammar of the nearest mode in the chain that declares one — `:language mylang` on the parent covers the children. Without `:language`, the default is the mode's bare name when a grammar with that exact id exists. |
 
 ## Keywords
 
-- `:keymap ((CHORD COMMAND) ...)` — the mode's own bindings, active while the mode is in the buffer's major-mode chain (installed into `bare`, `evil-normal:bare`, and `helix-normal:bare`). Steel list shape: chord and command as two elements.
+- `:keymap ((CHORD COMMAND) ...)` — the mode's own bindings, active while the mode is in the buffer's major-mode chain (installed into `bare`, `evil-normal:bare`, and `helix-normal:bare`). Scheme list shape: chord and command as two elements.
 - `:language SYM-OR-STRING` — the tree-sitter language id to highlight with (a bundled grammar id, or a user-installed one). Inherited by children that don't set their own.
 
 Defining a child mode before its parent is allowed (Emacs forward-reference parity); parent existence is validated when switching to the mode, echoing an error naming the unknown parent if it is still unregistered.

@@ -109,12 +109,12 @@ The in-process Scheme server needs no binary and runs automatically for `.scm` f
 - **Completion**, including the names defined in files you `include`, `require` or `load`.
 - **Go-to-definition** (<kbd>M-.</kbd>), which finds internal defines too.
 - **Find-references** (<kbd>M-?</kbd>).
-- **Hover** (<kbd>C-c C-l h</kbd>): your own `;;` doc comments, then the editor API's docs, then Steel's built-in docs.
+- **Hover** (<kbd>C-c C-l h</kbd>): your own `;;` doc comments, then the editor API's docs, then the Scheme runtime's built-in docs.
 - **Signature help** for the call you're typing.
 - **Document symbols** for your top-level definitions.
 - **Rename** (<kbd>C-c C-l n</kbd>).
 
-The server runs on its own thread, so checking a large file never stalls typing. Files are compiled with their path, so a relative `(require "util.scm")` resolves against the file's directory. Steel's prelude macros (`while`, `case-lambda`, `define/contract`, `->`, …) are known names. A `define-syntax` in one file doesn't carry over into another.
+The server runs on its own thread, so checking a large file never stalls typing. Files are compiled with their path, so a relative `(require "util.scm")` resolves against the file's directory. Built-in Scheme macros (`while`, `case-lambda`, `when`, `unless`, `match`, `guard`, `parameterize`, …) are known names. A `define-syntax` in one file doesn't carry over into another.
 
 Because command/keybinding references are `'symbols` rather than strings, the server sees them as real identifiers: <kbd>M-.</kbd> on `'magit-status` in a keybinding jumps to its `(define …)` (in your config or the bundled source), <kbd>M-?</kbd> lists its uses — quoted references included — and hover shows its docs. The leading quote is a word boundary, so the bare name is what resolves.
 

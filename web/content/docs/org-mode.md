@@ -85,11 +85,11 @@ Tables are interactive, like Emacs. Inside a table:
 | <kbd>C-c C-c</kbd> | Recalculate `#+TBLFM:` table formulas and re-align the table |
 | <kbd>C-c " g</kbd> | Chart the table (`org-plot/text`) |
 
-Outside a table these keys keep their heading meanings (fold, promote/demote, move subtree). `C-c C-c` also executes the source block at point (including inline `src_lang{code}` blocks → `{{{results(…)}}}` and noweb `<<name>>` / `#+name:` expansion) and writes its output to a `#+RESULTS:` block below it. Blocks can be `sh`/`bash`/`shell`, `python`/`python3`, `ruby`, `js`/`javascript`/`node`, or `scheme`/`steel`. The Org AST parser drives tables, babel, and export, so they all see the same structure.
+Outside a table these keys keep their heading meanings (fold, promote/demote, move subtree). `C-c C-c` also executes the source block at point (including inline `src_lang{code}` blocks → `{{{results(…)}}}` and noweb `<<name>>` / `#+name:` expansion) and writes its output to a `#+RESULTS:` block below it. Blocks can be `sh`/`bash`/`shell`, `python`/`python3`, `ruby`, `js`/`javascript`/`node`, or `scheme`. The Org AST parser drives tables, babel, and export, so they all see the same structure.
 
 ### Scheme blocks
 
-A `scheme` (or `steel`) block runs inside the editor, like an `emacs-lisp` block in Emacs. Its defines stay defined, and it can call any editor function. The value of the last form is the result. A string is written as-is, and other values are printed. If the value is a [text chart](/docs/plotting), the chart is written, colors included:
+A `scheme` block runs inside the editor, like an `emacs-lisp` block in Emacs. Its defines stay defined, and it can call any editor function. The value of the last form is the result. A string is written as-is, and other values are printed. If the value is a [text chart](/docs/plotting), the chart is written, colors included:
 
 ```org
 #+begin_src scheme

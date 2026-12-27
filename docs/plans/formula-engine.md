@@ -340,7 +340,7 @@ Excel's documentation examples.
 - **A separate interpreter runs grid functions.** With a 2-minute timeout,
   running them on the config engine would freeze every Scheme-backed key
   binding and `M-x` command while a slow function runs. Instead they run on
-  a second Steel interpreter, the same arrangement as the ANVIL REPL
+  a second Scheme interpreter, the same arrangement as the ANVIL REPL
   (`src/anvil.rs`):
   - `define-grid-function` sends each definition's source to that
     interpreter as well as defining it in the config.

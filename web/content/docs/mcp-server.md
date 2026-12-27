@@ -1,11 +1,11 @@
 ---
 title: MCP server
-description: Let an AI assistant such as Claude Code evaluate Steel and read buffers in the running editor, for debugging and package development.
+description: Let an AI assistant such as Claude Code evaluate Scheme and read buffers in the running editor, for debugging and package development.
 ---
 
 # MCP server
 
-Macros can run a [Model Context Protocol](https://modelcontextprotocol.io) server so an AI assistant can work against the **live editor**: evaluate Steel, redefine a package's functions without restarting, and read back buffers, messages, and documentation. It's meant for debugging and package development.
+Macros can run a [Model Context Protocol](https://modelcontextprotocol.io) server so an AI assistant can work against the **live editor**: evaluate Scheme, redefine a package's functions without restarting, and read back buffers, messages, and documentation. It's meant for debugging and package development.
 
 The server is **off by default**.
 
@@ -39,7 +39,7 @@ The server exposes eight tools (annotated with MCP `readOnlyHint` / `destructive
 
 | Tool | What it does |
 |---|---|
-| `eval` | Evaluates Steel code in the editor and returns the value, any error, and echo-area messages. Editor commands it queues (insert, render a buffer, set an option, …) are applied. |
+| `eval` | Evaluates Scheme code in the editor and returns the value, any error, and echo-area messages. Editor commands it queues (insert, render a buffer, set an option, …) are applied. |
 | `buffer_text` | Reads a buffer with metadata. For **text** buffers: name, file, major mode, point, modified flag, optional line range, and optional overlay face spans. For **terminal** buffers: dimensions, title, live `cwd` (OSC 7), `exited`, `last_exit_code`, OSC 133 `prompts` line indices, and scrollback + screen lines. For **grid** (`.csv`/`.tsv`/`.xlsx`) buffers: dimensions, sheets, cursor/selection, filter count, tab-separated values, formulas, and optional cell formatting. |
 | `list_buffers` | Every open buffer with its mode and file. |
 | `messages` | Recent `*Messages*` lines, where errors from hooks and async callbacks end up. |

@@ -1,6 +1,6 @@
 # macros-scheme
 
-**macros-scheme** is a modern, full-featured, embeddable Scheme scripting language written in pure Rust with **zero external dependencies** — modeled after [Alloy](../alloy) and inspired by [Steel](https://github.com/mattwparas/steel) and R7RS-small, designed for ergonomic embedding in the **Macros** editor.
+**macros-scheme** is a modern, full-featured, embeddable **R7RS Scheme** implementation written in pure Rust with **zero external dependencies**, designed for ergonomic embedding in the **Macros** editor.
 
 ## Highlights
 
@@ -20,7 +20,7 @@
   - Full UTF-8 identifiers (`λ`, Greek, CJK, emoji), Unicode character literals & predicates, hex escapes (`\x...;`), and UTF-8 string/bytevector conversions.
   - Hygienic `syntax-rules` macros (`define-syntax`, `let-syntax`, `letrec-syntax`, ellipses, literals).
   - Multiple return values (`values`, `call-with-values`, `let-values`, `let*-values`, `define-values`, multi-value `call/cc`).
-  - Steel/Racket-style `struct` (`#:transparent`, `#:mutable`) & R7RS `define-record-type`.
+  - Structs (`struct` with `#:transparent`, `#:mutable`) & R7RS `define-record-type`.
   - Pattern matching (`match` with literals, lists, pairs, vectors, structs, predicates, `and`/`or`, and `#:when` guards).
   - Composable lazy **transducers** (`mapping`, `filtering`, `taking`, `dropping`, `flat-mapping`, `transduce`, `into-list`, `into-vector`, `into-sum`, `into-count`).
   - First-class **continuations** (`call/cc`, `dynamic-wind`), composable **delimited continuations** (`reset` / `shift`), dynamic parameters (`make-parameter`, `parameterize`), and R7RS structured exceptions (`guard`, `raise`, `raise-continuable`, `with-exception-handler`).
@@ -31,11 +31,11 @@
   - **HTTP/1.1 & JSON**: `http-get`, `http-post`, `http-request`, pluggable `HttpTransport` (for TLS or mock servers), `json-parse`, `json-stringify`, `url-encode`/`url-decode` — strictly gated by `NetworkPolicy` (host wildcards, scheme allowlist, redirect SSRF validation, max response size, timeout).
   - **Unicode Regex & Date/Time**: `regex-match?`, `regex-find`, `regex-find-all`, `regex-replace`, `regex-replace-all`, `regex-split`, `current-second`, `current-jiffy`, `jiffies-per-second`, `date-now-iso8601`, `date-format-iso8601`, `date-parse-iso8601`, `date-components`.
 - **Ergonomic Rust Embedding (`Send`), Cooperative `AsyncEngine`, Modular Features & Diagnostics**:
-  - `Engine` and `AsyncEngine` are `Send`, with typed `register_fn` (0..=8 args + zero-copy `&str` support, infallible or `Result` return), `FromSchemeVal`/`IntoSchemeVal`, custom `UserData` types + `register_method`, GC-rooted `SchemeFunction` handles, and zero-`SchemeValue` typed callbacks (`call_fn_0`..`call_fn_3`).
+  - `Engine` and `AsyncEngine` are `Send`, with typed `register_fn` (0..=12 args + zero-copy `&str` support, infallible or `Result` return), `FromSchemeVal`/`IntoSchemeVal`, custom `UserData` types + `register_method`, GC-rooted `SchemeFunction` handles, and zero-`SchemeValue` typed callbacks (`call_fn_0`..`call_fn_3`).
   - `AsyncEngine` (zero-dependency `std::future::Future`) with **true cooperative VM suspension** across `.await` points and cooperative time-slicing (`set_yield_interval`), plus lock-free `CancellationToken` (`C-g`) polled in both the VM loop and JIT back-edges.
   - Modular Cargo feature flags (`jit`, `async`, `ports`, `json`, `regex`, `crypto`, `network`, `repl` — all enabled by default; use `default-features = false` for a minimal core embed).
   - Declarative JSON sandbox (`SandboxConfig`) enforcing instruction fuel, GC heap caps, call depth, capabilities, canonicalized filesystem prefixes, env allowlists, module policies, and network policies.
-  - Rich Rust/Steel-style multi-line error diagnostics with source snippets, caret underlines (`^^^`), and Scheme stack backtraces (`engine.format_error(&err)`).
+  - Rich Rust-style multi-line error diagnostics with source snippets, caret underlines (`^^^`), and Scheme stack backtraces (`engine.format_error(&err)`).
 
 ## Quick Start
 

@@ -5,7 +5,7 @@ description: The default keymap, the chord notation, and how to rebind any key.
 
 # Keybindings
 
-Every key in Macros is bound in Steel and every binding is overridable. Keymaps are named (`"fundamental"` is the global map; major modes add their own), and you set one with `(bind-key "<map>" "<chord>" <command>)`.
+Every key in Macros is bound in Scheme and every binding is overridable. Keymaps are named (`"fundamental"` is the global map; major modes add their own), and you set one with `(bind-key "<map>" "<chord>" <command>)`.
 
 ## Notation
 

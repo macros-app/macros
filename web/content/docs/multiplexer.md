@@ -88,7 +88,7 @@ Additional `--serve` flags include `--shell` (alias `--term`), `--resize-policy 
 
 ## Reusable Rust Crates
 
-The operational-transform engine, wire protocol, pure-Rust Tailscale transport, terminal core, and spreadsheet engine live in standalone workspace crates (zero GPUI/Steel/tree-sitter dependencies) that other Rust or mobile/UniFFI projects can depend on directly:
+The operational-transform engine, wire protocol, pure-Rust Tailscale transport, terminal core, spreadsheet engine, and R7RS Scheme runtime (`crates/scheme`) live in standalone workspace crates (zero GPUI/tree-sitter dependencies) that other Rust or mobile/UniFFI projects can depend on directly:
 
 - `crates/byte-ot` — 1D byte-range operational transformation, cursor shifting, bounded revision ring, and selective undo.
 - `crates/multiplexer-protocol` — Versioned HTTPS + WebSocket wire types (`ClientMsg`, `ServerMsg`, `SessionInfo`, `BufferSummary`), binary framing, raw deflate codec, and `macros+pair://` URI parser.

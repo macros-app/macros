@@ -20,13 +20,13 @@ type Cap = {
 const CAPS: Cap[] = [
   {
     key: "scheme",
-    title: "Steel Scheme",
+    title: "R7RS Scheme + JIT",
     meta: "init.scm",
-    body: "Every command, mode, and keymap is live Scheme. Evaluate any expression in place and watch the running editor update immediately.",
-    caption: "scheme/plot.scm · Steel Macros LSP",
+    body: "Every command, mode, and keymap is live R7RS Scheme running on a zero-dependency bytecode VM with a native ARM64/x86-64 JIT. Evaluate any expression in place and watch the running editor update immediately.",
+    caption: "scheme/plot.scm · built-in Scheme LSP",
     lightSrc: "/screenshots/home-scheme-light.png",
     darkSrc: "/screenshots/home-scheme-dark.png",
-    alt: "Macros editing scheme/plot.scm in Steel Scheme with built-in LSP and live evaluation in the echo area.",
+    alt: "Macros editing scheme/plot.scm in R7RS Scheme with built-in LSP and live evaluation in the echo area.",
   },
   {
     key: "terminal",

@@ -34,7 +34,7 @@ The exceptions that stay with the editor so window, buffer, and command shortcut
 | <kbd>C-x …</kbd> | Editor `C-x` prefix chords (`C-x o`, `C-x k`, `C-x 2`, `C-x 3`, `C-x b`, `C-x C-f`, …) |
 | <kbd>Cmd-…</kbd> | macOS Command chords (clipboard, new window, Settings, prompt navigation, scrollback search) |
 | <kbd>M-x</kbd> | Run any editor command (via `terminal-passthrough-keys`) |
-| <kbd>M-:</kbd> | Evaluate a Steel expression (via `terminal-passthrough-keys`) |
+| <kbd>M-:</kbd> | Evaluate a Scheme expression (via `terminal-passthrough-keys`) |
 
 Two more ways out of the shell:
 

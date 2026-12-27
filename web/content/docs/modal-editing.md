@@ -200,4 +200,4 @@ Because it's all Scheme, you can add operators, motions, and text objects of you
 (evil-ts-set-kinds "kotlin:function" '("function_declaration"))
 ```
 
-A key binding whose command contains `%c` reads one more key as its argument (that is how <kbd>m</kbd>, <kbd>"</kbd>, <kbd>@</kbd>, and <kbd>f</kbd> under an operator work). Commands registered with `(set-jump-command! 'name)` are recorded in the jump list. See [Scripting with Steel](/docs/scripting).
+A key binding whose command contains `%c` reads one more key as its argument (that is how <kbd>m</kbd>, <kbd>"</kbd>, <kbd>@</kbd>, and <kbd>f</kbd> under an operator work). Commands registered with `(set-jump-command! 'name)` are recorded in the jump list. See [Scripting with Scheme](/docs/scripting).

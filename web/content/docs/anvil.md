@@ -1,13 +1,11 @@
 ---
 title: Anvil REPL
-description: An interactive Steel REPL backed by a second, independent interpreter — evaluate forms in an isolated, interruptible image.
+description: An interactive R7RS Scheme REPL backed by a second, independent interpreter — evaluate forms in an isolated, interruptible image.
 ---
 
 # Anvil REPL
 
-**Anvil** is an interactive Steel REPL — the SLIME-style way to develop Steel. It runs your code in a *second, fully independent* Steel interpreter, separate from the editor's own config/scripting engine. Forms you evaluate in Anvil live in their own image: experiments never leak into the running editor, the image can be restarted from scratch, and a runaway loop can be **interrupted** instead of freezing the editor.
-
-> The name: you hammer Steel into shape on an anvil.
+**Anvil** is an interactive R7RS Scheme REPL — the SLIME-style way to develop Scheme. It runs your code in a *second, fully independent* Scheme interpreter (with the same bytecode VM and native ARM64/x86-64 JIT), separate from the editor's own config/scripting engine. Forms you evaluate in Anvil live in their own image: experiments never leak into the running editor, the image can be restarted from scratch, and a runaway loop can be **interrupted** instead of freezing the editor.
 
 ## Anvil vs. `eval-buffer`
 
@@ -24,7 +22,7 @@ Anvil is the opposite trade-off, for when you want a clean room:
 | Printed output | Goes to the editor | Captured and shown with the result |
 | Introspection | Static (LSP, compile-only) | Live image (`apropos`, `doc`, `macroexpand`) |
 
-Use in-editor eval to hack on your config; use Anvil to test pure Steel code in isolation without risking the running editor.
+Use in-editor eval to hack on your config; use Anvil to test pure Scheme code in isolation without risking the running editor.
 
 ## Opening the REPL
 
@@ -45,7 +43,7 @@ Everything the REPL writes is a `;;` comment. That includes captured output, err
 - <kbd>M-p</kbd> / <kbd>M-n</kbd> step back and forth through the forms you've submitted.
 - <kbd>RET</kbd> on an earlier form in the transcript copies it down to the input, ready to edit and resubmit, the way SLIME does.
 
-From a Steel source buffer you can pop straight to the REPL with <kbd>C-c C-z</kbd>.
+From a Scheme source buffer you can pop straight to the REPL with <kbd>C-c C-z</kbd>.
 
 ## Interrupting a runaway evaluation
 
@@ -57,9 +55,9 @@ If you evaluate something that never returns — an infinite loop or unbounded r
 ;; error: Interrupted by user
 ```
 
-This works for *any* Steel loop, including raw tail recursion like the above. Steel's VM checks an interrupt flag on every instruction, so there's nowhere for a loop to hide.
+This works for *any* Scheme loop, including raw tail recursion and JIT-compiled loops. Both the VM and JIT back-edges poll the cancellation flag, and `(time/sleep-ms …)` checks it too, so there's nowhere for a loop to hide.
 
-The one thing an interrupt can't reach is code blocked inside a native call that runs no instructions, such as `(time/sleep-ms 60000)` or a read from stdin. For those, use <kbd>C-c C-k</kbd> (below). It abandons the stuck evaluation and gives you a fresh image immediately.
+The one thing an interrupt can't reach is code blocked inside an uninterruptible native I/O call (such as a blocking read from stdin). For those, use <kbd>C-c C-k</kbd> (below). It abandons the stuck evaluation and gives you a fresh image immediately.
 
 ## Restarting the image
 
@@ -95,16 +93,14 @@ While editing a `.scm` file (`steel` or `macros-steel` mode), you can send code 
 
 Each evaluation starts with a fresh output buffer, so you only ever see *this* form's output.
 
-## Running Steel tests
+## Running Scheme tests
 
 The test runner's <kbd>C-c x f</kbd> (`test-file`) and <kbd>C-c x t</kbd> (`test-at-point`) work in `.scm` files too.
 
-- **With the [`steel` CLI](https://github.com/mattwparas/steel) on your `PATH`**, the file runs as `steel <file>` from the nearest `cog.scm` directory. Output goes to `*compilation*`, so failures are clickable.
-- **Without the CLI**, Anvil runs the tests instead.
+- **In Anvil (built-in)**:
   - <kbd>C-c x f</kbd> restarts the image and loads the file into it. Everything the file prints, and its error if it fails, lands in the REPL transcript. A clean run can't pass on state left over from an earlier session.
   - <kbd>C-c x t</kbd> evaluates the top-level form at point in the current image.
-
-Change the CLI command from `init.scm` with `test-runner-set-command`, e.g. `(test-runner-set-command "steel" 'file "steel test {file}")`.
+- **With an external Scheme CLI** configured via `test-runner-set-command`, output goes to `*compilation*`, so failures are clickable.
 
 ## Introspecting the live image
 
@@ -137,7 +133,7 @@ Inside the `*anvil-repl*` buffer, <kbd>M-i</kbd> (`completion-at-point`) complet
 
 This is the SLIME model: completion asks the running interpreter, the same way `anvil-apropos` does, rather than the editor's compile-only [LSP](/docs/lsp). Completion is symbol-aware, so hyphenated/punctuated names like `string->number` and `set!` complete as one token. The popup narrows as you keep typing.
 
-> **Not here:** an interactive debugger with restarts. Steel unwinds on error rather than offering a condition/restart system, so a runaway or failing form surfaces as an error string (and stays interruptible), not a debugger stack.
+> **Not here:** an interactive debugger with restarts. Macros's Scheme runtime unwinds on uncaught errors rather than offering a condition/restart debugger, so a runaway or failing form surfaces as an error with a stack trace (and stays interruptible), not a debugger stack.
 
 ## Command & key reference
 
@@ -161,4 +157,4 @@ This is the SLIME model: completion asks the running interpreter, the same way `
 | <kbd>C-c C-x</kbd> (in `steel`) | `anvil-macroexpand` | Macroexpand the region / form at point |
 | <kbd>C-c C-a</kbd> (in `steel`) | `anvil-apropos-prompt` | List live image bindings matching a pattern |
 
-In `macros-steel` buffers, <kbd>C-c C-z</kbd>, <kbd>C-c C-n</kbd>, <kbd>C-c C-l</kbd>, <kbd>C-c C-s</kbd>, <kbd>C-c C-x</kbd>, and <kbd>C-c C-a</kbd> remain bound to Anvil, while <kbd>C-x C-e</kbd>/<kbd>C-c C-e</kbd> (`eval-last-sexp`), <kbd>C-M-x</kbd> (`eval-defun`), <kbd>C-c C-b</kbd> (`eval-buffer`), and <kbd>C-c C-d</kbd> (`macros-eldoc`) target the live editor engine. All of these are ordinary Steel commands defined in the bundled runtime — see [Scripting with Steel](/docs/scripting) to rebind them or build on `anvil-eval`.
+In `macros-steel` buffers, <kbd>C-c C-z</kbd>, <kbd>C-c C-n</kbd>, <kbd>C-c C-l</kbd>, <kbd>C-c C-s</kbd>, <kbd>C-c C-x</kbd>, and <kbd>C-c C-a</kbd> remain bound to Anvil, while <kbd>C-x C-e</kbd>/<kbd>C-c C-e</kbd> (`eval-last-sexp`), <kbd>C-M-x</kbd> (`eval-defun`), <kbd>C-c C-b</kbd> (`eval-buffer`), and <kbd>C-c C-d</kbd> (`macros-eldoc`) target the live editor engine. All of these are ordinary Scheme commands defined in the bundled runtime — see [Scripting with Scheme](/docs/scripting) to rebind them or build on `anvil-eval`.

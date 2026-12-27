@@ -1,6 +1,6 @@
 ---
 title: Mode-local variables
-description: Mode-scoped variables in Steel — one value per major mode, inherited by derived children; set once from config, read while the mode is active.
+description: Mode-scoped variables in Scheme — one value per major mode, inherited by derived children; set once from config, read while the mode is active.
 ---
 
 # Mode-local variables

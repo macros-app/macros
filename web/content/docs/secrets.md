@@ -106,7 +106,7 @@ Never prompt for a password yourself. Ask the store, and let it handle prompting
   'prompt "Token for db.example.com: ")            ; optional: replaces "Password for …: "
 ```
 
-This is asynchronous. The callback runs once the secret is available: straight away on a hit, or after the prompts on a miss. Requests are handled one at a time, so two packages asking at once get their prompts in turn rather than one replacing the other. If the callback throws, the error is reported **without** its message, because Steel's error text quotes the offending value, which could be the secret.
+This is asynchronous. The callback runs once the secret is available: straight away on a hit, or after the prompts on a miss. Requests are handled one at a time, so two packages asking at once get their prompts in turn rather than one replacing the other. If the callback throws, the error is reported **without** its message, because Scheme error text can quote the offending value, which could be the secret.
 
 ### `secret-lookup`: synchronous, never prompts
 

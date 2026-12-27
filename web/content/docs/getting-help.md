@@ -5,7 +5,7 @@ description: Discover commands, keybindings, and documentation from inside the e
 
 # Getting help
 
-Macros is self-documenting. Function docs are scraped from the `;;` comments above each definition in the Steel source, so the same explanations you'd read in the code are available live through `describe-function`, `apropos`, and `helm-apropos`. This covers not just the built-in library but every [package](/docs/packages) you install — a package's documented definitions are folded into the same index as it loads. The help commands live under the <kbd>C-h</kbd> prefix, mirroring Emacs.
+Macros is self-documenting. Function docs are scraped from the `;;` comments above each definition in the Scheme source, so the same explanations you'd read in the code are available live through `describe-function`, `apropos`, and `helm-apropos`. This covers not just the built-in library but every [package](/docs/packages) you install — a package's documented definitions are folded into the same index as it loads. The help commands live under the <kbd>C-h</kbd> prefix, mirroring Emacs.
 
 ## The command palette — `M-x`
 

@@ -1,16 +1,16 @@
 ---
 title: Packages
-description: Install and configure third-party Steel extensions from Settings → Plugins or declaratively in init.scm with package-install.
+description: Install and configure third-party Scheme extensions from Settings → Plugins or declaratively in init.scm with package-install.
 ---
 
 # Packages
 
-Macros supports installing third-party Steel extensions two ways:
+Macros supports installing third-party Scheme extensions two ways:
 
 1. **Settings › Plugins** (<kbd>Cmd-,</kbd> on macOS / <kbd>Ctrl-,</kbd> on Windows and Linux, or **Macros › Plugins…**) — a native GUI to clone any git URL (with optional ref/tag), add a local plugin folder via a directory picker, toggle plugins on/off, update, reload, remove, and configure plugin options (including linking `"secret"` options directly to [Passwords & secrets](/docs/secrets)).
 2. **`package-install` / `package-install-local` in `init.scm`** — a declarative git-based package manager. Point it at a repository (or local working tree) and Macros clones it into your config directory on first launch, optionally pins it to a commit or tag, and loads its entry file. Later launches skip the clone and just load, so startup stays fast and works offline.
 
-It builds on existing primitives (git via `call-process`, the file predicates, and Steel's `load`), so there's nothing to enable — `package-install` and `package-install-local` are available in your `init.scm`.
+It builds on existing primitives (git via `call-process`, the file predicates, and Scheme's `load`), so there's nothing to enable — `package-install` and `package-install-local` are available in your `init.scm`.
 
 ## Installing a package
 
@@ -143,7 +143,7 @@ To **remove** an `init.scm`-managed package, delete its directory under `(packag
 
 ## Creating a package
 
-A package is a git repository (or local folder) containing Steel that uses the editor's scripting API. There's no build step, and a manifest is **optional**.
+A package is a git repository (or local folder) containing Scheme that uses the editor's scripting API. There's no build step, and a manifest is **optional**.
 
 ### Layout, entry point, and optional `plugin.json`
 
@@ -237,7 +237,7 @@ A few conventions that make a package well-behaved:
 
 ### Multi-file packages
 
-Steel's `load` resolves relative paths against the process working directory, **not** the entry file — so `(load "helper.scm")` from your entry will not reliably find a sibling. Use `*package-directory*`, which is bound to your package's own directory while the entry loads. Capture it at load time:
+Scheme's `load` resolves relative paths against the process working directory, **not** the entry file — so `(load "helper.scm")` from your entry will not reliably find a sibling. Use `*package-directory*`, which is bound to your package's own directory while the entry loads. Capture it at load time:
 
 ```scheme
 ;; macros-foo.scm

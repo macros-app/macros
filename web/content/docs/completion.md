@@ -81,4 +81,4 @@ To use the language server exclusively and skip the CAPF path entirely:
 (set-option "completion-capf" #f)
 ```
 
-See [Language servers](/docs/lsp) for LSP-driven completion, and [Scripting with Steel](/docs/scripting) for the primitives a CAPF can call.
+See [Language servers](/docs/lsp) for LSP-driven completion, and [Scripting with Scheme](/docs/scripting) for the primitives a CAPF can call.

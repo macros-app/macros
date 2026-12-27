@@ -66,7 +66,7 @@ export function GET() {
               color: "#8a8880",
             }}
           >
-            Rust · Steel Scheme · Terminal · Spreadsheets · Text charts
+            Rust · R7RS Scheme + JIT · Terminal · Spreadsheets · Text charts
           </div>
         </div>
       </div>

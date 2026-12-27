@@ -1,11 +1,11 @@
 ---
 title: Web browser (skim)
-description: skim is the built-in text web browser — an HTML parser, a CSS engine and a character-cell layout engine written in Steel, with tables, forms, inline images, history and bookmarks, and no JavaScript.
+description: skim is the built-in text web browser — an HTML parser, a CSS engine and a character-cell layout engine written in Scheme, with tables, forms, inline images, history and bookmarks, and no JavaScript.
 ---
 
 # Web browser (skim)
 
-**skim** is a text web browser built into Macros. Think Emacs's `eww`, but it tries much harder to render pages the way a real browser lays them out. It is written entirely in Steel and runs no JavaScript, by design.
+**skim** is a text web browser built into Macros. Think Emacs's `eww`, but it tries much harder to render pages the way a real browser lays them out. It is written entirely in Scheme and runs no JavaScript, by design.
 
 <kbd>M-x skim</kbd> asks for a URL or search terms. Anything that isn't URL-shaped goes to the search engine. <kbd>M-x skim-browse-url</kbd> takes the URL as an argument, so you can call it from your own commands. The page opens in the `*skim*` buffer; press <kbd>?</kbd> there for a menu of every command.
 

@@ -121,4 +121,4 @@ Helix bindings live in the `"helix-normal"` and `"helix-insert"` maps. Rebind ex
 (define-key "helix-normal" "shift-q" 'kill-buffer)
 ```
 
-Because it's all Scheme, you can add your own motions, verbs, and multi-selection commands. See [Scripting with Steel](/docs/scripting).
+Because it's all Scheme, you can add your own motions, verbs, and multi-selection commands. See [Scripting with Scheme](/docs/scripting).

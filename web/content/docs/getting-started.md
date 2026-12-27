@@ -5,9 +5,9 @@ description: Install Macros, launch it for the first time, and learn the handful
 
 # Getting started
 
-Macros is an Emacs-style, GPU-rendered code editor that you script in **Steel** — a fast, embedded Scheme. The entire editing experience — commands, keymaps, modes, even the git interface — is written in Steel source that ships with the binary, and every bit of it is yours to read, rebind, and rewrite.
+Macros is an Emacs-style, GPU-rendered code editor that you script in **R7RS Scheme**, powered by an embedded pure-Rust bytecode VM and native ARM64/x86-64 JIT. The entire editing experience — commands, keymaps, modes, even the git interface — is written in Scheme source that ships with the binary, and every bit of it is yours to read, rebind, and rewrite.
 
-This page gets you installed and oriented. When you're ready to make it yours, head to [Configuration](/docs/configuration) and [Scripting with Steel](/docs/scripting).
+This page gets you installed and oriented. When you're ready to make it yours, head to [Configuration](/docs/configuration) and [Scripting with Scheme](/docs/scripting).
 
 ## Install
 
@@ -78,4 +78,4 @@ If you enable modal editing, you move around in Normal state with <kbd>h</kbd> <
 - **[Example config](/docs/example-config)** — a real, annotated `init.scm` (evil + `SPC` leader) to read and crib from.
 - **[Keybindings](/docs/keybindings)** — the full default keymap and how to rebind any key.
 - **[Getting help](/docs/getting-help)** — discover commands and bindings without leaving the editor.
-- **[Scripting with Steel](/docs/scripting)** — define your own commands, keymaps, and modes.
+- **[Scripting with Scheme](/docs/scripting)** — define your own commands, keymaps, and modes.

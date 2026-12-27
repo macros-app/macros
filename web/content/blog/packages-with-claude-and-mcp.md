@@ -40,7 +40,7 @@ One caution. `eval` runs on the same thread as your keymaps, so an infinite loop
 
 ## What it produces
 
-I recently needed a dashboard to measure some AI context data: how big our prompts get, which models serve them, and what each turn's context is made of. Claude wrote nearly all of its roughly 1,500 lines of Steel using exactly this loop: read the `api`, write a section, `eval`, read the buffer back, and fix whatever looked off.
+I recently needed a dashboard to measure some AI context data: how big our prompts get, which models serve them, and what each turn's context is made of. Claude wrote nearly all of its roughly 1,500 lines of Scheme using exactly this loop: read the `api`, write a section, `eval`, read the buffer back, and fix whatever looked off.
 
 It works like magit. Press <kbd>?</kbd> and a menu pops up at the bottom with every view, time window and action on a single key.
 

@@ -1,11 +1,11 @@
 ---
 title: Minor modes
-description: Write Emacs-style minor modes in Steel — one form gives you the toggle command, per-buffer (or editor-wide) state, a mode-line lighter, and a mode hook.
+description: Write Emacs-style minor modes in Scheme — one form gives you the toggle command, per-buffer (or editor-wide) state, a mode-line lighter, and a mode hook.
 ---
 
 # Minor modes
 
-`define-minor-mode` is the Emacs-style way to write a minor mode in Steel — buffer-local by default, or editor-wide with [`:global`](#global-minor-modes). One form defines everything a mode needs: the toggle command (M-x registered), per-buffer on/off state, a mode-line lighter, and a mode hook.
+`define-minor-mode` is the Emacs-style way to write a minor mode in Scheme — buffer-local by default, or editor-wide with [`:global`](#global-minor-modes). One form defines everything a mode needs: the toggle command (M-x registered), per-buffer on/off state, a mode-line lighter, and a mode hook.
 
 ```scheme
 (define-minor-mode my-mode
@@ -38,7 +38,7 @@ A minor mode is a real entry on the buffer's [mode stack](/docs/derived-mode), p
 | Per-buffer state | The mode is buffer-local: enabling pushes it onto *this buffer's* mode stack. `my-mode` in one buffer doesn't affect another. |
 | `:lighter` | Rendered in the mode line from the stack entry while the mode is on in that buffer. |
 | `:keymap` | Bound into the mode's **own keymap** (active only while the mode is on the stack — so non-modal users get the bindings too) plus `evil-normal:my-mode` and `helix-normal:my-mode` for modal users. Two minor modes can bind the same chord and each keeps its own binding; nothing lands in the shared global Normal maps. Chords are the usual whitespace-separated sequences and may be any length. |
-| `my-mode-hook` | Fired by the editor after every enable **and** disable, once the change has applied, so `(minor-mode-enabled? 'my-mode)` inside the hook tells you which it was. Add hooks with `(add-hook "my-mode-hook" 'my-setup)` — a `'symbol` or string, not `#'` (Steel's `#'` is `syntax`, and the hook fails with "Application not a procedure"). |
+| `my-mode-hook` | Fired by the editor after every enable **and** disable, once the change has applied, so `(minor-mode-enabled? 'my-mode)` inside the hook tells you which it was. Add hooks with `(add-hook "my-mode-hook" 'my-setup)` — a `'symbol` or string, not Emacs's `#'` syntax. |
 | Body | Runs when the mode **actually flips** — not on redundant re-invocations — and after the flip, so `(minor-mode-enabled? 'my-mode)` reads the new state. |
 
 ## Keywords
@@ -46,7 +46,7 @@ A minor mode is a real entry on the buffer's [mode stack](/docs/derived-mode), p
 - `:lighter STRING` — mode-line text while on (default `""`).
 - `:init-value BOOL` — the mode is enabled in a buffer's **first activation** (default `#f`). If the user disables it there, it stays off in that buffer; other new buffers still start with it on. For a `:global` mode, it is switched on once, when the mode is first defined.
 - `:global BOOL` — one editor-wide on/off state instead of per-buffer (default `#f`). See [Global minor modes](#global-minor-modes).
-- `:keymap ((CHORD COMMAND) ...)` — chords active while the mode is on. Note this is a Steel list: chord and command as two elements, not Emacs's dotted `(CHORD . COMMAND)`. Commands are `'symbol`s (or plain strings without `%c`); `%c` substitution forms aren't supported inside a minor-mode keymap — wrap them in a named command first.
+- `:keymap ((CHORD COMMAND) ...)` — chords active while the mode is on. Note this is a proper Scheme list: chord and command as two elements, not Emacs's dotted `(CHORD . COMMAND)`. Commands are `'symbol`s (or plain strings without `%c`); `%c` substitution forms aren't supported inside a minor-mode keymap — wrap them in a named command first.
 
 Unknown keywords raise an error at definition time. Not supported: `:variable`, `:interactive`, `:set`/`:initialize`/`:type`, `:after-hook`, and the pre-Emacs-21 positional triplet.
 
