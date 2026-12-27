@@ -66,6 +66,19 @@ fn parses_emacs_and_gpui_notation() {
         ["h|h", "i|i", "space| ", "t|t", "h|h", "e|e", "r|r", "e|e"]
     );
     assert_eq!(show(r#""a\"b\n""#), ["a|a", "\"|\"", "b|b", "enter|"]);
+    assert_eq!(
+        show("c i \" \"NEW\" ESC"),
+        [
+            "c|c",
+            "i|i",
+            "\"|\"",
+            "shift-n|N",
+            "shift-e|E",
+            "shift-w|W",
+            "escape|"
+        ]
+    );
+    assert_eq!(show("d a \""), ["d|d", "a|a", "\"|\""]);
     assert!(parse_keys("C-x <nope>").is_err());
     assert!(parse_keys("frobnicate").is_err());
     assert!(parse_keys("\"open").is_err());

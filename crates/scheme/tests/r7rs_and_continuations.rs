@@ -279,13 +279,49 @@ fn string_to_number_r7rs_prefixes_and_special_reals() {
         .unwrap();
     assert_eq!(ints, vec![10, -10, 63, 42, 255, -16, 16, 255, 16]);
 
-    // Exactness conversion (#e on float -> exact rational, #i on rational/int -> float).
+    // Exactness conversion (#e on decimal/scientific -> exact base-10 rational,
+    // without binary IEEE-754 rounding drift; #i on rational/int -> float).
     assert_eq!(
         engine
             .eval(r##"(string->number "#e1.5")"##)
             .unwrap()
             .to_string(),
         "3/2"
+    );
+    assert_eq!(
+        engine
+            .eval(r##"(string->number "#e0.1")"##)
+            .unwrap()
+            .to_string(),
+        "1/10"
+    );
+    assert_eq!(
+        engine
+            .eval(r##"(string->number "#e1e-3")"##)
+            .unwrap()
+            .to_string(),
+        "1/1000"
+    );
+    assert_eq!(
+        engine
+            .eval(r##"(string->number "#e-2.50")"##)
+            .unwrap()
+            .to_string(),
+        "-5/2"
+    );
+    assert_eq!(
+        engine
+            .eval(r##"(string->number "#e1e3")"##)
+            .unwrap()
+            .to_string(),
+        "1000"
+    );
+    assert_eq!(
+        engine
+            .eval(r##"(string->number "#e1e-25")"##)
+            .unwrap()
+            .to_string(),
+        "1/10000000000000000000000000"
     );
     assert_eq!(
         engine

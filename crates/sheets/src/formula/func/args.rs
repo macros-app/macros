@@ -29,11 +29,12 @@ pub enum Area<'a> {
 }
 
 /// View an argument as an area. Ranges are clamped to the used area where
-/// open-ended; a missing sheet is `#REF!`.
+/// open-ended; a missing sheet is `#REF!`, and a lone scalar error propagates.
 pub fn area<'a>(arg: &'a Arg, ctx: &dyn Ctx) -> Result<Area<'a>, ErrorKind> {
     Ok(match arg {
         Arg::Range(r) => Area::Range(ctx.clamp(r).ok_or(ErrorKind::Ref)?),
         Arg::Array(a) => Area::Array(Cow::Borrowed(a)),
+        Arg::Value(Value::Error(e)) => return Err(*e),
         Arg::Value(v) => Area::Scalar(v.clone()),
         Arg::Omitted => Area::Scalar(Value::Empty),
     })

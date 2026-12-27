@@ -220,6 +220,10 @@ pub(super) fn parse_keys(seq: &str) -> Result<Vec<Keystroke>, String> {
             chars.next();
         } else if c == '"' {
             chars.next();
+            if chars.peek().is_none_or(|n| n.is_whitespace()) {
+                out.push(char_key('"'));
+                continue;
+            }
             let mut closed = false;
             while let Some(c) = chars.next() {
                 match c {

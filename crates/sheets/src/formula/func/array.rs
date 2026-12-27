@@ -50,6 +50,7 @@ pub(super) const FUNCS: &[FuncDef] = &[
         sequence,
         "rows, [columns], [start], [step]"
     ),
+    def!(array "TRANSPOSE", 1, 1, transpose_fn, "array"),
 ];
 
 /// An argument as an array: a range's cells (open ends clamped to the
@@ -75,6 +76,12 @@ fn to_array(arg: &Arg, ctx: &mut dyn Ctx) -> Result<Array, ErrorKind> {
 /// Row `r` of `a`.
 fn row(a: &Array, r: usize) -> &[Value] {
     &a.data[r * a.cols..(r + 1) * a.cols]
+}
+
+/// `TRANSPOSE(array)`: swap rows and columns.
+fn transpose_fn(args: &[Arg], ctx: &mut dyn Ctx) -> Result<Array, ErrorKind> {
+    let a = to_array(&args[0], ctx)?;
+    Ok(transpose(&a))
 }
 
 /// `a` with rows and columns swapped (so by-column work reuses the row
@@ -538,6 +545,41 @@ mod tests {
                 ("=UNIQUE({1,1},TRUE,TRUE)", "#CALC!"),
                 ("=SORT(UNIQUE(C1:C5),,-1)", "{\"y\";\"x\"}"),
                 ("=ROWS(UNIQUE(B1:B5))", "4"),
+            ],
+        );
+    }
+
+    #[test]
+    fn transpose_swaps_rows_and_columns() {
+        let mut m = Mock::grid(&[&["10", "20", "30"], &["40", "50", "60"]]);
+        check(
+            &mut m,
+            &[
+                ("=TRANSPOSE(A1:C2)", "{10,40;20,50;30,60}"),
+                ("=TRANSPOSE(A1:A2)", "{10,40}"),
+                ("=INDEX(TRANSPOSE(A1:A2), 1, 2)", "40"),
+                ("=TRANSPOSE(7)", "7"),
+                ("=TRANSPOSE(1/0)", "#DIV/0!"),
+            ],
+        );
+    }
+
+    #[test]
+    fn scalar_error_area_propagates_across_lookups_and_aggregates() {
+        let mut m = Mock::grid(&[&["10"], &["20"], &["30"]]);
+        check(
+            &mut m,
+            &[
+                ("=INDEX(1/0, 1, 2)", "#DIV/0!"),
+                ("=INDEX(FILTER(A1:A3, A1:A3>999), 2, 1)", "#CALC!"),
+                ("=VLOOKUP(\"x\", 1/0, 2, FALSE)", "#DIV/0!"),
+                ("=HLOOKUP(\"x\", 1/0, 2, FALSE)", "#DIV/0!"),
+                ("=MATCH(\"x\", 1/0, 0)", "#DIV/0!"),
+                ("=XLOOKUP(\"x\", 1/0, A1:A3, \"NA\")", "#DIV/0!"),
+                ("=XLOOKUP(\"x\", A1:A3, 1/0, \"NA\")", "#DIV/0!"),
+                ("=SUMPRODUCT({1,2}, 1/0)", "#DIV/0!"),
+                ("=COUNTBLANK(1/0)", "#DIV/0!"),
+                ("=SUMIF(1/0, \">0\")", "#DIV/0!"),
             ],
         );
     }

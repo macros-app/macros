@@ -317,6 +317,7 @@ fn registry_is_consistent() {
         ("SORTBY", 2, usize::MAX),
         ("UNIQUE", 1, 3),
         ("SEQUENCE", 1, 4),
+        ("TRANSPOSE", 1, 1),
     ] {
         let f = super::lookup(name).unwrap();
         assert_eq!((f.min_args, f.max_args), (min, max), "{name}");
@@ -327,7 +328,17 @@ fn registry_is_consistent() {
         .filter(|f| f.array.is_some())
         .map(|f| f.name)
         .collect();
-    assert_eq!(arrays, ["FILTER", "SORT", "SORTBY", "UNIQUE", "SEQUENCE"]);
+    assert_eq!(
+        arrays,
+        [
+            "FILTER",
+            "SORT",
+            "SORTBY",
+            "UNIQUE",
+            "SEQUENCE",
+            "TRANSPOSE"
+        ]
+    );
     let volatile: Vec<_> = super::all()
         .filter(|f| f.volatile)
         .map(|f| f.name)

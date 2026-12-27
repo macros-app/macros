@@ -767,20 +767,91 @@ pub fn install(vm: &mut VM) {
             if radix == 10
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
-                && let Ok(d) = s.parse::<f64>()
             {
                 if exactness == Some(true) {
-                    if d.is_finite()
-                        && let Some((num, den)) = BigInt::exact_fraction(d)
-                    {
+                    if let Some((num, den)) = parse_exact_decimal(s) {
                         return vm
                             .alloc_with_gc(|h| h.make_rational_parts(num.clone(), den.clone()));
                     }
                     return Ok(Value::FALSE);
                 }
-                return Ok(Value::from_float(d));
+                if let Ok(d) = s.parse::<f64>() {
+                    return Ok(Value::from_float(d));
+                }
             }
             Ok(Value::FALSE)
         },
     );
+}
+
+/// Parse an exact base-10 decimal literal (`[+-]?(digits(.digits)?|.digits)([eE][+-]?digits)?`)
+/// directly into an exact `(numerator, denominator)` pair without going through IEEE-754 `f64`,
+/// so `#e0.1` yields `1/10` and `#e1e-3` yields `1/1000` (R7RS 6.2.7).
+fn parse_exact_decimal(s: &str) -> Option<(BigInt, BigInt)> {
+    const MAX_EXP: i32 = 10_000;
+    let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(idx) => {
+            let exp_str = &rest[idx + 1..];
+            if exp_str.is_empty() {
+                return None;
+            }
+            let exp_digits = exp_str
+                .strip_prefix('+')
+                .or_else(|| exp_str.strip_prefix('-'))
+                .unwrap_or(exp_str);
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let exp: i32 = exp_str.parse().ok()?;
+            if exp.abs() > MAX_EXP {
+                return None;
+            }
+            (&rest[..idx], exp)
+        }
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return None;
+            }
+            (i, f)
+        }
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac_len = i32::try_from(frac_part.len()).ok()?;
+    let shift = exp.checked_sub(frac_len)?;
+    if shift.abs() > MAX_EXP {
+        return None;
+    }
+    let mut digits = String::with_capacity(1 + int_part.len() + frac_part.len());
+    if negative {
+        digits.push('-');
+    }
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let value = BigInt::from_str_radix(&digits, 10)?;
+    if value.is_zero() {
+        return Some((BigInt::zero(), BigInt::one()));
+    }
+    if shift >= 0 {
+        let scale = BigInt::from_i64(10).power(shift as usize);
+        Some((&value * &scale, BigInt::one()))
+    } else {
+        let scale = BigInt::from_i64(10).power((-shift) as usize);
+        Some((value, scale))
+    }
 }
