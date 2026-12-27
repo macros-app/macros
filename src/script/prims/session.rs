@@ -58,6 +58,10 @@ fn layout_to_steel(spec: &LayoutSpec) -> SchemeValue {
 fn steel_usize(v: &SchemeValue) -> Option<usize> {
     steel_index(v).or(match v {
         SchemeValue::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as usize),
+        SchemeValue::Rational(r) => {
+            let f = r.to_f64();
+            (f.is_finite() && f >= 0.0).then_some(f as usize)
+        }
         _ => None,
     })
 }

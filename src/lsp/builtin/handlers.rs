@@ -257,7 +257,6 @@ impl SteelServer {
     /// files — filtered by the prefix at point, with bindings in scope at the
     /// cursor ranked first.
     #[cfg(test)]
-    #[cfg(test)]
     pub(super) fn complete(&self, text: &str, line: usize, character: usize) -> Vec<Value> {
         self.complete_in(text, None, line, character)
     }

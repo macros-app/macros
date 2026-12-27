@@ -24,6 +24,7 @@ fn sql_params(val: &macros_scheme::SchemeValue) -> Result<Vec<rusqlite::types::V
             SchemeValue::String(s) | SchemeValue::Symbol(s) => SqlVal::Text(s.clone()),
             SchemeValue::Int(i) => SqlVal::Integer(*i),
             SchemeValue::Float(f) if f.is_finite() => SqlVal::Real(*f),
+            SchemeValue::Rational(r) if r.to_f64().is_finite() => SqlVal::Real(r.to_f64()),
             SchemeValue::Bool(b) => SqlVal::Integer(i64::from(*b)),
             other => {
                 return Err(format!(

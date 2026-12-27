@@ -200,6 +200,10 @@ pub(crate) fn steel_cell_text(v: &SchemeValue) -> Option<String> {
         SchemeValue::Int(i) => Some(i.to_string()),
         SchemeValue::BigInt(b) => Some(b.to_string()),
         SchemeValue::Float(n) if n.is_finite() => Some(n.to_string()),
+        SchemeValue::Rational(r) => {
+            let f = r.to_f64();
+            f.is_finite().then(|| f.to_string())
+        }
         SchemeValue::Bool(b) => Some((if *b { "TRUE" } else { "FALSE" }).to_string()),
         _ => None,
     }
@@ -213,6 +217,14 @@ pub(crate) fn steel_value_text(v: &SchemeValue) -> String {
         SchemeValue::Int(i) => i.to_string(),
         SchemeValue::BigInt(b) => b.to_string(),
         SchemeValue::Float(n) if n.is_finite() => n.to_string(),
+        SchemeValue::Rational(r) => {
+            let f = r.to_f64();
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                String::new()
+            }
+        }
         SchemeValue::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
         other => steel_name(other),
     }
@@ -268,6 +280,8 @@ pub(crate) fn option_from_steelval(value: &SchemeValue) -> crate::settings::Opti
         SchemeValue::Bool(b) => OptionValue::Bool(*b),
         SchemeValue::Int(i) => OptionValue::Int(*i),
         SchemeValue::Float(f) => OptionValue::Float(*f),
+        SchemeValue::Rational(r) if r.to_f64().is_finite() => OptionValue::Float(r.to_f64()),
+        SchemeValue::BigInt(b) if b.to_f64().is_finite() => OptionValue::Float(b.to_f64()),
         SchemeValue::String(s) => OptionValue::Str(s.clone()),
         SchemeValue::Symbol(s) => OptionValue::Symbol(s.clone()),
         // Structured values round-trip: a list stays a list, a hash stays a

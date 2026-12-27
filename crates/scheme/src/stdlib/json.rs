@@ -463,6 +463,24 @@ fn scheme_to_json(value: Value, vm: &VM, depth: usize) -> SchemeResult<JsonValue
     if let Some(i) = vm.heap.int_value(value) {
         return Ok(JsonValue::Int(i));
     }
+    if let Some(b) = vm.heap.as_bigint(value) {
+        let f = b.to_f64();
+        if !f.is_finite() {
+            return Err(vm.runtime_error(format!(
+                "json-stringify: integer too large for JSON number: {b}"
+            )));
+        }
+        return Ok(JsonValue::Float(f));
+    }
+    if let Some(r) = vm.heap.as_rational(value) {
+        let f = r.to_f64();
+        if !f.is_finite() {
+            return Err(vm.runtime_error(format!(
+                "json-stringify: cannot encode non-finite rational {r}"
+            )));
+        }
+        return Ok(JsonValue::Float(f));
+    }
     if let Some(f) = value.as_float() {
         if !f.is_finite() {
             return Err(vm.runtime_error(format!(

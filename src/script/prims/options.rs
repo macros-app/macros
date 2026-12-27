@@ -82,7 +82,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                         crate::plugins::PluginOptionKind::Bool => Some(serde_json::Value::Bool(
                             matches!(
                                 default_str.trim().to_ascii_lowercase().as_str(),
-                                "true" | "t" | "yes" | "1" | "on"
+                                "true" | "t" | "#t" | "#true" | "yes" | "1" | "on"
                             ),
                         )),
                         crate::plugins::PluginOptionKind::Int => default_str
