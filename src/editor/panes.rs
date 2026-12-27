@@ -1839,6 +1839,160 @@ impl Editor {
         cx.notify();
     }
 
+    /// Remove `removed` from the active tab group's layout and pane metadata
+    /// (without changing `selected_pane`). Caller must ensure `removed != self.selected_pane`.
+    fn remove_active_pane_state(&mut self, removed: usize) {
+        let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(self.selected_pane));
+        if let Some(l) = layout.remove(removed) {
+            self.layout = l;
+        }
+        self.panes.retain(|p| p.id != removed);
+        self.pane_bounds.retain(|(id, _)| *id != removed);
+        self.pane_card_bounds.borrow_mut().remove(&removed);
+        if self.last_pane == Some(removed) {
+            self.last_pane = None;
+        }
+        if self.hovered_pane_title == Some(removed) {
+            self.hovered_pane_title = None;
+        }
+        if self
+            .pane_drag
+            .as_ref()
+            .is_some_and(|d| d.source_pane == removed)
+        {
+            self.pane_drag = None;
+        }
+        if self.zoomed_pane == Some(removed) || self.layout.leaves().len() < 2 {
+            self.clear_zoom();
+        }
+    }
+
+    /// Remove `dead` panes from inactive workspace tab `idx`, dropping the tab
+    /// group if zero panes remain. Returns `true` when the tab group itself was
+    /// removed (so the caller should keep `idx` unchanged while iterating).
+    fn remove_inactive_workspace_panes(&mut self, idx: usize, dead: &[usize]) -> bool {
+        let ws = &mut self.workspace_tabs[idx];
+        for &removed in dead {
+            let layout = std::mem::replace(&mut ws.layout, WindowLayout::Leaf(0));
+            if let Some(l) = layout.remove(removed) {
+                ws.layout = l;
+            }
+            ws.panes.retain(|p| p.id != removed);
+            if ws.last_pane == Some(removed) {
+                ws.last_pane = None;
+            }
+            if ws.zoomed_pane == Some(removed) {
+                ws.zoomed_pane = None;
+            }
+        }
+        if ws.panes.is_empty() {
+            self.workspace_tabs.remove(idx);
+            if idx < self.active_workspace_idx {
+                self.active_workspace_idx -= 1;
+            }
+            true
+        } else {
+            if !ws.panes.iter().any(|p| p.id == ws.selected_pane) {
+                ws.selected_pane = ws
+                    .layout
+                    .leaves()
+                    .first()
+                    .copied()
+                    .unwrap_or(ws.panes[0].id);
+            }
+            if ws.layout.leaves().len() < 2 {
+                ws.zoomed_pane = None;
+            }
+            false
+        }
+    }
+
+    /// Collapse every pane displaying any buffer in `buffers` across both the
+    /// active tab group (except `self.selected_pane`) and inactive workspace
+    /// tab groups. Inactive workspace tab groups left with zero surviving panes
+    /// are dropped.
+    pub(super) fn close_panes_showing_buffers(
+        &mut self,
+        buffers: &std::collections::HashSet<&str>,
+    ) {
+        if buffers.is_empty() {
+            return;
+        }
+        let active_dead: Vec<usize> = self
+            .panes
+            .iter()
+            .filter(|p| p.id != self.selected_pane && buffers.contains(p.buffer.as_str()))
+            .map(|p| p.id)
+            .collect();
+        for removed in active_dead {
+            self.remove_active_pane_state(removed);
+        }
+
+        let mut idx = 0;
+        while idx < self.workspace_tabs.len() {
+            if idx == self.active_workspace_idx {
+                idx += 1;
+                continue;
+            }
+            let dead: Vec<usize> = self.workspace_tabs[idx]
+                .panes
+                .iter()
+                .filter(|p| buffers.contains(p.buffer.as_str()))
+                .map(|p| p.id)
+                .collect();
+            if dead.is_empty() || !self.remove_inactive_workspace_panes(idx, &dead) {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Collapse any non-selected pane showing `name` that has no other live
+    /// previous buffer in its pane history (mirroring [`Self::pane_header_close`]
+    /// for inactive panes and inactive workspace tab groups).
+    pub(super) fn close_empty_panes_showing_buffer(&mut self, name: &str) {
+        let active_dead: Vec<usize> = self
+            .panes
+            .iter()
+            .filter(|p| {
+                p.id != self.selected_pane
+                    && p.buffer == name
+                    && self.pane_previous_buffer(p.id).is_none()
+            })
+            .map(|p| p.id)
+            .collect();
+        for removed in active_dead {
+            self.remove_active_pane_state(removed);
+        }
+
+        let mut idx = 0;
+        while idx < self.workspace_tabs.len() {
+            if idx == self.active_workspace_idx {
+                idx += 1;
+                continue;
+            }
+            let dead: Vec<usize> = {
+                let ws_panes = &self.workspace_tabs[idx].panes;
+                ws_panes
+                    .iter()
+                    .filter(|p| {
+                        p.buffer == name
+                            && !p.history.iter().rev().any(|prev| {
+                                prev != name
+                                    && self.has_buffer(prev)
+                                    && !ws_panes
+                                        .iter()
+                                        .any(|other| other.id != p.id && other.buffer == *prev)
+                            })
+                    })
+                    .map(|p| p.id)
+                    .collect()
+            };
+            if dead.is_empty() || !self.remove_inactive_workspace_panes(idx, &dead) {
+                idx += 1;
+            }
+        }
+    }
+
     /// Close `pane_id`'s current buffer (always killing the buffer, never just
     /// hiding it):
     /// - When it is the sole window, kill the buffer (falling back to this
@@ -1847,7 +2001,7 @@ impl Editor {
     ///   buffer not already shown in another pane, kill the buffer and return
     ///   this pane to that previous buffer (keeping the split open).
     /// - Otherwise, kill the buffer and collapse the split pane.
-    fn pane_header_close(&mut self, pane_id: usize, cx: &mut Context<Self>) {
+    pub(super) fn pane_header_close(&mut self, pane_id: usize, cx: &mut Context<Self>) {
         self.select_pane(pane_id, cx);
         if self.layout.leaves().len() < 2 {
             self.kill_buffer(cx);

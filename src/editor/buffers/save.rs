@@ -1446,6 +1446,56 @@ impl Editor {
                 pane.ephemeral_initial = false;
             }
         }
+
+        // Also repoint any panes in inactive workspace tab groups so no tab
+        // group retains a dangling reference to the killed buffer.
+        for idx in 0..self.workspace_tabs.len() {
+            if idx == self.active_workspace_idx {
+                continue;
+            }
+            let matching_ids: Vec<usize> = self.workspace_tabs[idx]
+                .panes
+                .iter()
+                .filter(|p| p.buffer == from)
+                .map(|p| p.id)
+                .collect();
+            for id in matching_ids {
+                let prev = {
+                    let ws_panes = &self.workspace_tabs[idx].panes;
+                    ws_panes.iter().find(|p| p.id == id).and_then(|p| {
+                        p.history
+                            .iter()
+                            .rev()
+                            .find(|name| {
+                                **name != from
+                                    && self.has_buffer(name)
+                                    && !ws_panes
+                                        .iter()
+                                        .any(|other| other.id != id && other.buffer == **name)
+                            })
+                            .cloned()
+                    })
+                };
+                let (target, point) = match prev {
+                    Some(prev) => {
+                        let pt = self.doc(&prev).map_or(0, |d| d.selected_range.end);
+                        (prev, pt)
+                    }
+                    None => (fallback_buffer.to_string(), fallback_point),
+                };
+                if let Some(pane) = self.workspace_tabs[idx]
+                    .panes
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                {
+                    pane.buffer = target;
+                    pane.history.retain(|b| b != &pane.buffer && b != from);
+                    pane.point = point;
+                    pane.scroll = px(0.0);
+                    pane.ephemeral_initial = false;
+                }
+            }
+        }
     }
 
     /// Shut down and forget any embedded terminal backing buffer `name` (its
@@ -1496,6 +1546,21 @@ impl Editor {
     /// Kill `name` outright, unsaved changes and all (see
     /// [`Self::kill_buffer_named_confirming`] for the guarded path).
     pub(in crate::editor) fn kill_buffer_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.kill_buffer_named_inner(name, true, cx);
+    }
+
+    /// Like [`Self::kill_buffer_named`], without echoing `"Killed {name}"` (for
+    /// batch operations like "Close Other Buffers" that emit a single summary
+    /// message instead of logging every kill to `*Messages*`).
+    pub(in crate::editor) fn kill_buffer_named_quiet(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.kill_buffer_named_inner(name, false, cx);
+    }
+
+    fn kill_buffer_named_inner(&mut self, name: &str, echo: bool, cx: &mut Context<Self>) {
         if name == self.active.name {
             self.kill_active_buffer(cx);
         } else if let Some(idx) = self.inactive_index(name) {
@@ -1506,17 +1571,38 @@ impl Editor {
             self.end_redirect_to(name);
             self.lsp_close_document(&document_uri(&doc));
             // Non-selected windows that showed it switch to their own most
-            // recent live previous buffer, or else the most recent other
-            // buffer (or the active one) rather than keep a dangling name.
-            let (shown, point) = match self.inactive.last() {
-                Some(d) => (d.name.clone(), d.selected_range.end),
-                None => (self.active.name.clone(), self.point()),
+            // recent live previous buffer, or else the most recent non-internal
+            // other buffer (skipping auto-created `*Messages*` / placeholders)
+            // or the active buffer rather than keep a dangling name.
+            let is_real_buffer = |d: &Document| {
+                !matches!(
+                    super::titlebar_menu::doc_tab_tier(d),
+                    super::titlebar_menu::BufferTabTier::Internal
+                        | super::titlebar_menu::BufferTabTier::Placeholder
+                )
             };
+            let (shown, point) = self
+                .inactive
+                .iter()
+                .rev()
+                .find(|d| is_real_buffer(d))
+                .map(|d| (d.name.clone(), d.selected_range.end))
+                .or_else(|| {
+                    is_real_buffer(&self.active).then(|| (self.active.name.clone(), self.point()))
+                })
+                .or_else(|| {
+                    self.inactive
+                        .last()
+                        .map(|d| (d.name.clone(), d.selected_range.end))
+                })
+                .unwrap_or_else(|| (self.active.name.clone(), self.point()));
             self.repoint_panes_showing(name, &shown, point);
             self.forget_pane_history(name);
             self.drop_terminal_for_buffer(name);
             self.sync_buffers();
-            self.echo(format!("Killed {name}"), cx);
+            if echo {
+                self.echo(format!("Killed {name}"), cx);
+            }
             self.reconcile_watches(cx); // stop watching the killed buffer's file
         }
     }

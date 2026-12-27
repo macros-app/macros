@@ -1458,32 +1458,46 @@ impl Editor {
                 cx.notify();
             }
             ContextMenuAction::BufferCloseLocal(name) => {
-                self.kill_buffer_named_confirming(&name, cx);
+                if name == self.active.name {
+                    self.pane_header_close(self.selected_pane, cx);
+                } else if self.doc(&name).is_some_and(buffers::doc_needs_kill_confirm) {
+                    self.kill_buffer_named_confirming(&name, cx);
+                } else {
+                    self.close_empty_panes_showing_buffer(&name);
+                    self.kill_buffer_named(&name, cx);
+                    self.sync_tab_groups();
+                }
             }
             ContextMenuAction::BufferCloseOtherLocal(keep_name) => {
-                if self.active.name != keep_name && self.has_buffer(&keep_name) {
+                if let Some(pane_id) = self.pane_showing_buffer(&keep_name) {
+                    if pane_id != self.selected_pane {
+                        self.select_pane(pane_id, cx);
+                    }
+                } else if self.active.name != keep_name && self.has_buffer(&keep_name) {
                     self.switch_to_buffer(&keep_name, cx);
                 }
                 let others: Vec<(String, bool)> = self
                     .docs()
                     .filter(|d| d.remote.is_none() && d.name != keep_name)
-                    .map(|d| {
-                        (
-                            d.name.clone(),
-                            d.modified && (d.path.is_some() || d.grid.is_some()),
-                        )
-                    })
+                    .map(|d| (d.name.clone(), buffers::doc_needs_kill_confirm(d)))
                     .collect();
-                let mut closed = 0usize;
+                let mut to_close = Vec::new();
                 let mut skipped = 0usize;
                 for (name, needs_save) in others {
                     if needs_save {
                         skipped += 1;
                     } else {
-                        self.kill_buffer_named(&name, cx);
-                        closed += 1;
+                        to_close.push(name);
                     }
                 }
+                let close_set: std::collections::HashSet<&str> =
+                    to_close.iter().map(String::as_str).collect();
+                self.close_panes_showing_buffers(&close_set);
+                let closed = to_close.len();
+                for name in &to_close {
+                    self.kill_buffer_named_quiet(name, cx);
+                }
+                self.sync_tab_groups();
                 let msg = match (closed, skipped) {
                     (0, 0) => "No other local buffers to close".to_string(),
                     (0, s) => format!("Skipped {s} modified buffer(s)"),
@@ -1964,6 +1978,176 @@ mod tests {
                 )
                 .is_empty()
             );
+        });
+    }
+
+    #[gpui::test]
+    fn close_other_buffers_on_two_terminal_tab_group_collapses_split_without_messages_pane(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Set up a tab group with two terminal panels and an inactive `*Messages*` buffer.
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            let new_id = e.next_pane_id;
+            e.split_window(SplitAxis::Horizontal, cx);
+            e.mark_pane_ephemeral(new_id);
+            e.select_pane(new_id, cx);
+            e.switch_to_doc(make_special_document("*terminal*<2>".into(), "term", ""));
+            e.echo("prior log message", cx);
+            assert!(e.has_buffer("*Messages*"));
+            assert_eq!(e.panes.len(), 2);
+            assert_eq!(e.layout.leaves().len(), 2);
+
+            // Right-click the tab group pill in the title bar and click "Close Other Buffers".
+            let tabs = e.titlebar_tabs();
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].buffers.len(), 2);
+            e.titlebar_tab_open_context_menu(&tabs[0].target, point(px(200.), px(20.)), cx);
+            let close_others_id =
+                action_id(&e.context_menu_view().unwrap(), "Close Other Buffers").unwrap();
+            e.context_menu_click(close_others_id, cx);
+
+            // Only the kept terminal remains in a single pane; `*terminal*` is closed and
+            // `*Messages*` is NOT placed in a second pane.
+            assert_eq!(
+                e.panes.len(),
+                1,
+                "split pane for closed terminal must collapse"
+            );
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "*terminal*<2>");
+            assert_eq!(e.panes[0].buffer, "*terminal*<2>");
+            assert!(!e.has_buffer("*terminal*"));
+            assert!(
+                !e.panes.iter().any(|p| p.buffer == "*Messages*"),
+                "*Messages* must not replace the closed terminal pane"
+            );
+            let tabs_after = e.titlebar_tabs();
+            assert_eq!(tabs_after.len(), 1);
+            assert_eq!(tabs_after[0].buffers.len(), 1);
+            assert_eq!(tabs_after[0].buffers[0].title.as_ref(), "*terminal*<2>");
+        });
+    }
+
+    #[gpui::test]
+    fn close_other_buffers_via_switcher_collapses_non_selected_terminal_and_other_tab_groups(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Tab group 1: two terminals (`*terminal*` and `*terminal*<2>`).
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            let pane2 = e.next_pane_id;
+            e.split_window(SplitAxis::Horizontal, cx);
+            e.mark_pane_ephemeral(pane2);
+            e.select_pane(pane2, cx);
+            e.switch_to_doc(make_special_document("*terminal*<2>".into(), "term", ""));
+
+            // Tab group 2: an unmodified terminal (should be dropped entirely).
+            e.new_workspace_tab(cx);
+            e.switch_to_doc(make_special_document("*terminal*<3>".into(), "term", ""));
+
+            // Tab group 3: a modified file + an unmodified terminal (modified file survives,
+            // unmodified terminal pane collapses).
+            e.new_workspace_tab(cx);
+            let mut dirty = make_document(
+                "dirty.rs".into(),
+                Some(PathBuf::from("/tmp/dirty.rs")),
+                "unsaved",
+            );
+            dirty.modified = true;
+            e.switch_to_doc(dirty);
+            let dirty_split = e.next_pane_id;
+            e.split_window(SplitAxis::Horizontal, cx);
+            e.mark_pane_ephemeral(dirty_split);
+            e.select_pane(dirty_split, cx);
+            e.switch_to_doc(make_special_document("*terminal*<4>".into(), "term", ""));
+            e.echo("seed messages", cx);
+
+            // Switch back to tab group 1 (active pane is `*terminal*<2>`).
+            let ws1_id = e.workspace_tabs[0].id;
+            e.switch_workspace_tab(ws1_id, cx);
+            assert_eq!(e.panes.len(), 2);
+            assert_eq!(e.workspace_tabs.len(), 3);
+
+            // Open the buffer switcher, right-click `*terminal*` (the NON-selected pane),
+            // and click "Close Other Buffers".
+            e.buffer_switcher_toggle(cx);
+            let sw = e.buffer_switcher_view(312.0);
+            let term1_idx = sw.groups[0]
+                .rows
+                .iter()
+                .find(|r| r.label.as_ref() == "*terminal*")
+                .unwrap()
+                .selectable_index
+                .unwrap();
+            e.buffer_switcher_open_context_menu(term1_idx, point(px(120.), px(90.)), cx);
+            let close_others_id =
+                action_id(&e.context_menu_view().unwrap(), "Close Other Buffers").unwrap();
+            e.context_menu_click(close_others_id, cx);
+
+            // Active tab group collapsed to sole `*terminal*` pane.
+            assert_eq!(e.active.name, "*terminal*");
+            assert_eq!(e.panes.len(), 1);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.panes[0].buffer, "*terminal*");
+            assert!(!e.has_buffer("*terminal*<2>"));
+            assert!(!e.has_buffer("*terminal*<3>"));
+            assert!(!e.has_buffer("*terminal*<4>"));
+            assert!(e.has_buffer("dirty.rs"));
+
+            // Tab group 2 (only `*terminal*<3>`) was dropped; tab group 3 survived with
+            // only its `dirty.rs` pane.
+            assert_eq!(e.workspace_tabs.len(), 2);
+            let other_ws = e
+                .workspace_tabs
+                .iter()
+                .enumerate()
+                .find(|(i, _)| *i != e.active_workspace_idx)
+                .map(|(_, w)| w)
+                .unwrap();
+            assert_eq!(other_ws.panes.len(), 1);
+            assert_eq!(other_ws.panes[0].buffer, "dirty.rs");
+            assert_eq!(other_ws.layout.leaves().len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn close_buffer_on_split_terminal_collapses_pane_without_messages(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.mark_pane_ephemeral(0);
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            let pane2 = e.next_pane_id;
+            e.split_window(SplitAxis::Horizontal, cx);
+            e.mark_pane_ephemeral(pane2);
+            e.select_pane(pane2, cx);
+            e.switch_to_doc(make_special_document("*terminal*<2>".into(), "term", ""));
+            e.echo("seed messages", cx);
+
+            // Right-click the non-selected `*terminal*` in the buffer switcher and click "Close Buffer".
+            e.buffer_switcher_toggle(cx);
+            let sw = e.buffer_switcher_view(312.0);
+            let term1_idx = sw.groups[0]
+                .rows
+                .iter()
+                .find(|r| r.label.as_ref() == "*terminal*")
+                .unwrap()
+                .selectable_index
+                .unwrap();
+            e.buffer_switcher_open_context_menu(term1_idx, point(px(120.), px(90.)), cx);
+            let close_id = action_id(&e.context_menu_view().unwrap(), "Close Buffer").unwrap();
+            e.context_menu_click(close_id, cx);
+
+            assert_eq!(e.panes.len(), 1);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "*terminal*<2>");
+            assert!(!e.has_buffer("*terminal*"));
+            assert!(!e.panes.iter().any(|p| p.buffer == "*Messages*"));
         });
     }
 }
