@@ -680,20 +680,76 @@ pub fn install(vm: &mut VM) {
         None,
         |vm, args| {
             let raw = vm.expect_string(args[0], "string->number")?;
-            let s = raw.trim();
-            let radix = if args.len() == 2 {
+            let default_radix = if args.len() == 2 {
                 vm.expect_int(args[1], "string->number")? as u32
             } else {
                 10
             };
-            if !(2..=36).contains(&radix) || s.is_empty() {
+            if !(2..=36).contains(&default_radix) {
                 return Ok(Value::FALSE);
             }
+
+            // R7RS 6.2.7: optional `#b`/`#o`/`#d`/`#x` radix prefix and `#e`/`#i`
+            // exactness prefix in either order (at most one of each).
+            let mut s = raw.trim();
+            let mut prefix_radix: Option<u32> = None;
+            let mut exactness: Option<bool> = None; // Some(true) = #e, Some(false) = #i
+            while let Some(rest) = s.strip_prefix('#') {
+                let mut chars = rest.chars();
+                let Some(flag) = chars.next() else {
+                    return Ok(Value::FALSE);
+                };
+                match flag.to_ascii_lowercase() {
+                    'b' if prefix_radix.is_none() => prefix_radix = Some(2),
+                    'o' if prefix_radix.is_none() => prefix_radix = Some(8),
+                    'd' if prefix_radix.is_none() => prefix_radix = Some(10),
+                    'x' if prefix_radix.is_none() => prefix_radix = Some(16),
+                    'e' if exactness.is_none() => exactness = Some(true),
+                    'i' if exactness.is_none() => exactness = Some(false),
+                    _ => return Ok(Value::FALSE),
+                }
+                s = chars.as_str();
+            }
+
+            let radix = prefix_radix.unwrap_or(default_radix);
+            if s.is_empty() {
+                return Ok(Value::FALSE);
+            }
+
+            // R7RS special non-finite reals (base 10 only; have no exact form).
+            if radix == 10 {
+                let special = match s.to_ascii_lowercase().as_str() {
+                    "+inf.0" => Some(f64::INFINITY),
+                    "-inf.0" => Some(f64::NEG_INFINITY),
+                    "+nan.0" | "-nan.0" => Some(f64::NAN),
+                    _ => None,
+                };
+                if let Some(f) = special {
+                    return Ok(if exactness == Some(true) {
+                        Value::FALSE
+                    } else {
+                        Value::from_float(f)
+                    });
+                }
+            }
+
+            let finish_exact = |vm: &mut VM, exact_val: Value| -> Result<Value, SchemeError> {
+                if exactness == Some(false) {
+                    Ok(Value::from_float(
+                        vm.expect_double(exact_val, "string->number")?,
+                    ))
+                } else {
+                    Ok(exact_val)
+                }
+            };
+
             if let Ok(i) = i64::from_str_radix(s, radix) {
-                return vm.alloc_with_gc(|h| h.make_int(i));
+                let val = vm.alloc_with_gc(|h| h.make_int(i))?;
+                return finish_exact(vm, val);
             }
             if let Some(big) = BigInt::from_str_radix(s, radix) {
-                return vm.alloc_with_gc(|h| h.make_bigint(big.clone()));
+                let val = vm.alloc_with_gc(|h| h.make_bigint(big.clone()))?;
+                return finish_exact(vm, val);
             }
             if let Some((n_str, d_str)) = s.split_once('/')
                 && !d_str.is_empty()
@@ -705,11 +761,23 @@ pub fn install(vm: &mut VM) {
                 )
                 && !d.is_zero()
             {
-                return vm.alloc_with_gc(|h| h.make_rational_parts(n.clone(), d.clone()));
+                let val = vm.alloc_with_gc(|h| h.make_rational_parts(n.clone(), d.clone()))?;
+                return finish_exact(vm, val);
             }
             if radix == 10
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
                 && let Ok(d) = s.parse::<f64>()
             {
+                if exactness == Some(true) {
+                    if d.is_finite()
+                        && let Some((num, den)) = BigInt::exact_fraction(d)
+                    {
+                        return vm
+                            .alloc_with_gc(|h| h.make_rational_parts(num.clone(), den.clone()));
+                    }
+                    return Ok(Value::FALSE);
+                }
                 return Ok(Value::from_float(d));
             }
             Ok(Value::FALSE)

@@ -141,6 +141,27 @@ fn feeds_parses_rss_and_atom_and_filters() {
         ),
         r#""Atom|A@https://e.com/a;""#
     );
+    // CDATA `<item>` inside a description must not split the feed or drop content,
+    // CDATA literal `<World>` in a title must be preserved, and Atom rel="alternate"
+    // must win even when `href` precedes `rel` after another `<link>`.
+    assert_eq!(
+        v(
+            r##"(let* ((xml "<rss><channel><title>Feed</title><item><title><![CDATA[Hello <World> & Friends]]></title><link>https://e.com/1</link><description><![CDATA[<p>Use <item> safely</p>]]></description></item></channel></rss>")
+                     (p (ef--parse-feed xml))
+                     (es (cdr p))
+                     (e (car es)))
+                (list (length es) (hash-try-get e 'title) (hash-try-get e 'content)))"##
+        ),
+        r#"(1 "Hello <World> & Friends" "<p>Use <item> safely</p>")"#
+    );
+    assert_eq!(
+        v(
+            r##"(let* ((xml "<feed><title>Atom</title><entry><title>Post</title><link rel='replies' href='https://e.com/comments'/><link href='https://e.com/post' rel='alternate'/><id>urn:p</id></entry></feed>")
+                     (e (car (cdr (ef--parse-feed xml)))))
+                (hash-try-get e 'link))"##
+        ),
+        r#""https://e.com/post""#
+    );
     // "url|tag,tag url" → ((url tag tag) (url)).
     assert_eq!(
         v(r#"(ef--parse-feeds-option "https://a/rss|dev,news   https://b/atom")"#),

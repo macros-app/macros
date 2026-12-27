@@ -255,3 +255,122 @@ fn equal_handles_long_and_cyclic_structures_and_eval_rejects_cycles() {
         .unwrap();
     assert_eq!(shared, 6);
 }
+
+#[test]
+fn string_to_number_r7rs_prefixes_and_special_reals() {
+    let mut engine = Engine::new();
+
+    // Radix prefixes (#b, #o, #d, #x) and exactness prefixes (#e, #i) in either order.
+    let ints: Vec<i64> = engine
+        .eval_as(
+            r##"
+            (list
+              (string->number "#b1010")
+              (string->number "#B-1010")
+              (string->number "#o77")
+              (string->number "#d42")
+              (string->number "#xff")
+              (string->number "#X-10")
+              (string->number "#x10" 2)
+              (string->number "#e#xff")
+              (string->number "#x#e10"))
+            "##,
+        )
+        .unwrap();
+    assert_eq!(ints, vec![10, -10, 63, 42, 255, -16, 16, 255, 16]);
+
+    // Exactness conversion (#e on float -> exact rational, #i on rational/int -> float).
+    assert_eq!(
+        engine
+            .eval(r##"(string->number "#e1.5")"##)
+            .unwrap()
+            .to_string(),
+        "3/2"
+    );
+    assert_eq!(
+        engine
+            .eval(r##"(inexact? (string->number "#i3/4"))"##)
+            .unwrap(),
+        SchemeValue::Bool(true)
+    );
+    assert_eq!(
+        engine
+            .eval(r##"(string->number "#i#x10")"##)
+            .unwrap()
+            .to_string(),
+        "16.0"
+    );
+
+    // R7RS special non-finite reals round-trip with number->string.
+    let specials: Vec<bool> = engine
+        .eval_as(
+            r##"
+            (list
+              (infinite? (string->number "+inf.0"))
+              (and (infinite? (string->number "-inf.0")) (< (string->number "-inf.0") 0))
+              (nan? (string->number "+nan.0"))
+              (nan? (string->number "-nan.0"))
+              (not (string->number "#e+inf.0"))
+              (not (string->number "inf"))
+              (not (string->number "nan"))
+              (not (string->number "#x#b10"))
+              (not (string->number "#e#i1")))
+            "##,
+        )
+        .unwrap();
+    assert_eq!(specials, vec![true; 9]);
+}
+
+#[test]
+fn write_read_round_trips_special_and_escaped_symbols() {
+    let mut engine = Engine::new();
+
+    // Every tricky symbol round-trips through write -> read.
+    let round_trips: Vec<bool> = engine
+        .eval_as(
+            r##"
+            (define (rt s)
+              (let* ((sym (string->symbol s))
+                     (out (open-output-string)))
+                (write sym out)
+                (let ((back (read (open-input-string (get-output-string out)))))
+                  (and (symbol? back) (eq? sym back)))))
+            (list
+              (rt "")
+              (rt ".")
+              (rt "a b")
+              (rt "a|b")
+              (rt "a\\b")
+              (rt "a\nb\tc")
+              (rt (string #\a (integer->char 7) #\b))
+              (rt "123")
+              (rt "-3/4")
+              (rt "+inf.0")
+              (rt "(paren)")
+              (rt "#hash")
+              (rt "plain-symbol")
+              (rt "café"))
+            "##,
+        )
+        .unwrap();
+    assert_eq!(round_trips, vec![true; 14]);
+
+    // Normal symbols stay bare (no unnecessary vertical bars), display stays unquoted.
+    let formatted: Vec<String> = engine
+        .eval_as(
+            r#"
+            (define (wr v)
+              (let ((out (open-output-string))) (write v out) (get-output-string out)))
+            (define (dsp v)
+              (let ((out (open-output-string))) (display v out) (get-output-string out)))
+            (list
+              (wr 'foo-bar?)
+              (wr '+)
+              (wr (string->symbol "a b"))
+              (wr (string->symbol ""))
+              (dsp (string->symbol "a b")))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(formatted, vec!["foo-bar?", "+", "|a b|", "||", "a b"]);
+}

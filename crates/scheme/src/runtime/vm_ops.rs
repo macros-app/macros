@@ -431,7 +431,32 @@ impl VM {
             };
         }
         if let Some(id) = value.as_symbol_id() {
-            return self.interner.name(id).to_string();
+            let name = self.interner.name(id);
+            if !readable || !symbol_needs_vertical_bars(name) {
+                return name.to_string();
+            }
+            let mut out = String::with_capacity(name.len() + 2);
+            out.push('|');
+            for ch in name.chars() {
+                match ch {
+                    '|' => out.push_str("\\|"),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\x07' => out.push_str("\\a"),
+                    '\x08' => out.push_str("\\b"),
+                    c if c.is_control() => {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut out,
+                            format_args!("\\x{:x};", c as u32),
+                        );
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('|');
+            return out;
         }
         if value.is_pair() {
             let mut out = String::from("(");
@@ -684,4 +709,59 @@ impl VM {
         }
         Ok(out)
     }
+}
+
+/// Returns `true` when `write` must wrap a symbol name in `|...|` so `read`
+/// reconstructs the exact same symbol (R7RS 7.1.1).
+fn symbol_needs_vertical_bars(name: &str) -> bool {
+    if name.is_empty() || name == "." {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    let first = bytes[0];
+    if matches!(
+        first,
+        b'\'' | b'`' | b',' | b'#' | b'|' | b'"' | b'(' | b')' | b'[' | b']' | b';'
+    ) {
+        return true;
+    }
+    for ch in name.chars() {
+        if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '|' | '\\' | '(' | ')' | '[' | ']' | '"' | ';')
+        {
+            return true;
+        }
+    }
+    if name.eq_ignore_ascii_case("+inf.0")
+        || name.eq_ignore_ascii_case("-inf.0")
+        || name.eq_ignore_ascii_case("+nan.0")
+        || name.eq_ignore_ascii_case("-nan.0")
+    {
+        return true;
+    }
+    let len = bytes.len();
+    let is_digit = first.is_ascii_digit();
+    let is_signed = matches!(first, b'+' | b'-') && len > 1;
+    let is_dot_num = first == b'.' && len > 1 && bytes[1].is_ascii_digit();
+    if is_digit || is_signed {
+        if BigInt::from_str_radix(name, 10).is_some() {
+            return true;
+        }
+        if let Some((n_str, d_str)) = name.split_once('/')
+            && !d_str.is_empty()
+            && !d_str.starts_with('+')
+            && !d_str.starts_with('-')
+            && BigInt::from_str_radix(n_str, 10).is_some()
+            && let Some(d) = BigInt::from_str_radix(d_str, 10)
+            && !d.is_zero()
+        {
+            return true;
+        }
+    }
+    (is_digit || is_signed || is_dot_num)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        && name.parse::<f64>().is_ok()
 }

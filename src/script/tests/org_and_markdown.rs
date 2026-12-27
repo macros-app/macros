@@ -1569,4 +1569,24 @@ mod scheme_audit_fixes {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn org_latex_export_escapes_special_characters() {
+        let e = engine_at("a.org", "/tmp/a.org", "", 0, 0);
+        let latex = v(
+            &e,
+            r##"(org--ast->latex (org-parse "#+TITLE: Cost $50 & 100% #1 {x} _u_ ~approx\n\n* Sec $10\nPrice $10, {braces}, a^2, ~code~, a ~ b, C:\\dir, [[http://x.com/a_b][l_k]].\n"))"##,
+        );
+        for expected in [
+            r#"\\title{Cost \\$50 \\& 100\\% \\#1 \\{x\\} \\_u\\_ \\textasciitilde{}approx}"#,
+            r#"\\section{Sec \\$10}"#,
+            r#"Price \\$10, \\{braces\\}, a\\textasciicircum{}2, \\texttt{code}, a \\textasciitilde{} b, C:\\textbackslash{}dir"#,
+            r#"\\href{http://x.com/a_b}{l\\_k}"#,
+        ] {
+            assert!(
+                latex.contains(expected),
+                "expected {expected} in LaTeX output:\n{latex}"
+            );
+        }
+    }
 }

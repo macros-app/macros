@@ -174,6 +174,8 @@
 (define ef--rs (list->string (list (integer->char 30))))   ; escaped newline
 (define ef--soh (integer->char 1))                          ; regex sentinel
 (define ef--soh-str (list->string (list ef--soh)))
+(define ef--stx (integer->char 2))                          ; CDATA sentinel
+(define ef--stx-str (list->string (list ef--stx)))
 
 ;; Strip control chars that would corrupt the db line format or the rendered
 ;; buffer; newlines become spaces (single-line fields only).
@@ -237,52 +239,84 @@
 (define (ef--strip-cdata s)
   (replace-regexp-in-string "(?is)<!\\[CDATA\\[(.*?)\\]\\]>" "$1" s))
 
-;; Clean a single-line text field: drop tags, decode entities, squeeze
-;; whitespace, strip control chars.
+;; Split `s` into alternating outside-CDATA / inside-CDATA segments using
+;; `ef--stx` (stripping any raw STX control bytes first).
+(define (ef--split-cdata s)
+  (let* ((clean (replace-regexp-in-string ef--stx-str "" s))
+         (fenced (replace-regexp-in-string "(?is)<!\\[CDATA\\[(.*?)\\]\\]>"
+                                           (string-append ef--stx-str "$1" ef--stx-str)
+                                           clean)))
+    (ef--split-char fenced ef--stx)))
+
+;; Clean a single-line text field: drop XML tags and decode entities outside
+;; CDATA, preserve literal text inside CDATA, then squeeze whitespace and strip
+;; control chars.
 (define (ef--clean-text s)
   (if (not s)
       ""
-      (ef--sanitize
-       (ef--trim
-        (replace-regexp-in-string "\\s+" " "
-                                  (ef--entities
-                                   (replace-regexp-in-string "(?s)<[^>]*>" " " s)))))))
+      (let* ((parts (ef--split-cdata s))
+             (joined
+              (let loop ((ps parts) (cdata? #f) (acc '()))
+                (if (null? ps)
+                    (ef--concat (reverse acc))
+                    (let ((seg (if cdata?
+                                   (car ps)
+                                   (ef--entities
+                                    (replace-regexp-in-string "(?s)<[^>]*>" " " (car ps))))))
+                      (loop (cdr ps) (not cdata?) (cons seg acc)))))))
+        (ef--sanitize
+         (ef--trim
+          (replace-regexp-in-string "\\s+" " " joined))))))
 
 ;; Split a feed document into (header . entry-blocks) by fencing each
-;; <item>/<entry> open tag with the sentinel and splitting on it — byte-safe.
+;; <item>/<entry> open tag OUTSIDE CDATA with the sentinel and splitting on it —
+;; byte-safe, and immune to `<item>`/`<entry>` appearing inside CDATA sections.
 (define (ef--blocks xml)
-  (let* ((marked (replace-regexp-in-string "(?i)<(item|entry)([\\s>])"
-                                           (string-append ef--soh-str "<$1$2") xml))
+  (let* ((clean (replace-regexp-in-string ef--soh-str "" xml))
+         (parts (ef--split-cdata clean))
+         (marked
+          (let loop ((ps parts) (cdata? #f) (acc '()))
+            (if (null? ps)
+                (ef--concat (reverse acc))
+                (let ((seg (if cdata?
+                               (string-append "<![CDATA[" (car ps) "]]>")
+                               (replace-regexp-in-string "(?i)<(item|entry)([\\s>])"
+                                                         (string-append ef--soh-str "<$1$2")
+                                                         (car ps)))))
+                  (loop (cdr ps) (not cdata?) (cons seg acc))))))
          (pieces (ef--split-char marked ef--soh)))
     (cons (car pieces) (cdr pieces))))
 
-;; The entry's link. Atom: prefer rel="alternate" href, then any href.
-;; RSS: the text inside <link>…</link>.
+;; The entry's link. Atom: prefer rel="alternate" href (in either attribute
+;; order), then RSS <link>…</link> (plain or CDATA), then any <link href="…">.
 (define (ef--block-link block)
   (or (ef--cap "(?is)<link[^>]*rel=[\"']alternate[\"'][^>]*href=[\"']([^\"']+)" block)
+      (ef--cap "(?is)<link[^>]*href=[\"']([^\"']+)[\"'][^>]*rel=[\"']alternate[\"']" block)
+      (ef--cap "(?is)<link[^>]*>\\s*<!\\[CDATA\\[\\s*(https?://[^\\s\\]]+)\\s*\\]\\]>\\s*</link>" block)
       (ef--cap "(?is)<link[^>]*>\\s*(https?://[^<\\s]+)\\s*</link>" block)
       (ef--cap "(?is)<link[^>]+href=[\"']([^\"']+)" block)
       ""))
 
 (define (ef--block-content block)
-  (or (ef--cap "(?is)<content:encoded[^>]*>(.*?)</content:encoded>" block)
-      (ef--cap "(?is)<content[\\s>][^>]*>(.*?)</content>" block)
-      (ef--cap "(?is)<description[^>]*>(.*?)</description>" block)
-      (ef--cap "(?is)<summary[^>]*>(.*?)</summary>" block)
-      ""))
+  (ef--strip-cdata
+   (or (ef--cap "(?is)<content:encoded[^>]*>(.*?)</content:encoded>" block)
+       (ef--cap "(?is)<content[\\s>][^>]*>(.*?)</content>" block)
+       (ef--cap "(?is)<description[^>]*>(.*?)</description>" block)
+       (ef--cap "(?is)<summary[^>]*>(.*?)</summary>" block)
+       "")))
 
 (define (ef--block-date block)
-  (or (ef--cap "(?is)<pubDate[^>]*>(.*?)</pubDate>" block)
-      (ef--cap "(?is)<dc:date[^>]*>(.*?)</dc:date>" block)
-      (ef--cap "(?is)<published[^>]*>(.*?)</published>" block)
-      (ef--cap "(?is)<updated[^>]*>(.*?)</updated>" block)
-      ""))
+  (ef--strip-cdata
+   (or (ef--cap "(?is)<pubDate[^>]*>(.*?)</pubDate>" block)
+       (ef--cap "(?is)<dc:date[^>]*>(.*?)</dc:date>" block)
+       (ef--cap "(?is)<published[^>]*>(.*?)</published>" block)
+       (ef--cap "(?is)<updated[^>]*>(.*?)</updated>" block)
+       "")))
 
 ;; Parse one feed body → (feed-title . entries), each entry a hash WITHOUT id /
 ;; feed-url / tags (the merge step adds those). Malformed blocks are skipped.
 (define (ef--parse-feed body)
-  (let* ((body (ef--strip-cdata body))
-         (hb (ef--blocks body))
+  (let* ((hb (ef--blocks body))
          (feed-title (ef--clean-text (or (ef--cap "(?is)<title[^>]*>(.*?)</title>" (car hb)) "")))
          (entries
           (filter

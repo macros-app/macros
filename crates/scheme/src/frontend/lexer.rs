@@ -354,8 +354,56 @@ impl<'a> Lexer<'a> {
             }
             if b == b'\\' {
                 self.advance();
-                if let Some(esc) = self.advance() {
-                    out.push(esc);
+                let Some(esc) = self.advance() else {
+                    return Err(SchemeError::lex(
+                        "Unterminated escape sequence in escaped symbol `|...|`",
+                        SourceSpan::new(self.source_name.clone(), start, self.current_position()),
+                    ));
+                };
+                match esc {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'|' => out.push(b'|'),
+                    b'\\' => out.push(b'\\'),
+                    b'x' => {
+                        let hex_start = self.index;
+                        while let Some(hc) = self.peek(0) {
+                            if hc == b';' {
+                                break;
+                            }
+                            self.advance();
+                        }
+                        let hex_end = self.index;
+                        if self.peek(0) != Some(b';') {
+                            return Err(SchemeError::lex(
+                                "Expected ';' after hex escape `\\x...;` in symbol",
+                                SourceSpan::new(
+                                    self.source_name.clone(),
+                                    start,
+                                    self.current_position(),
+                                ),
+                            ));
+                        }
+                        self.advance();
+                        let hex = &self.source[hex_start..hex_end];
+                        let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                        else {
+                            return Err(SchemeError::lex(
+                                format!("Invalid hex scalar `\\x{hex};` in symbol"),
+                                SourceSpan::new(
+                                    self.source_name.clone(),
+                                    start,
+                                    self.current_position(),
+                                ),
+                            ));
+                        };
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    other => out.push(other),
                 }
             } else {
                 self.advance();
