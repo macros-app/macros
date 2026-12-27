@@ -64,6 +64,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "clear-overlay-faces-matching",
         EditorCommand::ClearOverlayFacesMatching,
     );
+    // `(clear-overlay-faces-with-prefix prefix)` — drop only the overlays whose
+    // face name starts with `prefix` (e.g. `"org-"`), preserving spell squiggles.
+    register_unary(
+        reg,
+        queue,
+        "clear-overlay-faces-with-prefix",
+        EditorCommand::ClearOverlayFacesWithPrefix,
+    );
     {
         let q = queue.clone();
         reg.register_fn(

@@ -1025,6 +1025,10 @@ pub enum EditorCommand {
     /// one — lets a feature (e.g. spellcheck squiggles) repaint its own faces
     /// without wiping co-resident overlays from org/rainbow/LSP.
     ClearOverlayFacesMatching(String),
+    /// Remove only the sub-line overlay faces whose face name starts with the
+    /// given prefix — lets a whole-buffer fontifier (e.g. org-mode's `org-*` /
+    /// `plot-*` spans) repaint without wiping spell/grammar squiggles.
+    ClearOverlayFacesWithPrefix(String),
     /// Remove only the `overlay-hide` concealment ranges (keeps faces/folds) —
     /// for refreshing markdown/org heading-marker hiding.
     ClearOverlayHides,

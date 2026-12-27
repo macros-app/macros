@@ -110,6 +110,7 @@ Display-only overlays change how text *renders* without touching the buffer. The
 | `(set-line-indent line cols)` | shift a line right by `cols` columns (display-only) |
 | `(put-text-property start end "key" "val")` | attach a property to a byte range |
 | `(clear-overlay-faces-matching "face")` | clear only overlay faces with the given face name |
+| `(clear-overlay-faces-with-prefix "prefix")` | clear only overlay faces whose name starts with `prefix` |
 | `(clear-overlay-faces)` / `(clear-overlay-hides)` | clear **all** overlay faces / hides on the buffer |
 | `(clear-line-scales)` / `(clear-line-indents)` | reset scaling / indentation |
 

@@ -166,11 +166,18 @@ pub(super) fn line_runs(
             let mut mid = seg.with_range(seg.start.max(os), seg.end.min(oe));
             if bg_only {
                 mid.background = face_bg;
-            } else {
-                if !wavy_only {
-                    mid.color = fcolor;
-                }
+            } else if wavy_only {
                 mid.underline = ul;
+                mid.background = face_bg.or(mid.background);
+            } else {
+                mid.color = fcolor;
+                // Keep an existing wavy (spell/grammar) squiggle underneath a
+                // syntax/org face that has no underline of its own.
+                mid.underline = match (ul, mid.underline) {
+                    (Some(u), _) => Some(u),
+                    (None, Some(prev @ (Underline::Wavy, _))) => Some(prev),
+                    (None, _) => None,
+                };
                 mid.bold = bold;
                 mid.background = face_bg.or(mid.background);
             }

@@ -444,7 +444,10 @@
 (define (org--fontify)
   (when (org--fontify-ok?)
     (guard-buffer-unchanged "org--fontify-schedule")
-    (clear-overlay-faces)
+    ;; Clear only Org's own faces (and embedded plot faces) so co-resident
+    ;; overlays like `spell-error` / `grammar-error` squiggles survive repaints.
+    (clear-overlay-faces-with-prefix "org-")
+    (clear-overlay-faces-with-prefix "plot-")
     (clear-overlay-hides)   ; clear-overlay-faces no longer clears hides
     (set! *org--spans* '()) ; fresh batch (a prior aborted walk can't leak)
     (let ((all-lines (org--lines)))   ; ONE split, shared with the indent pass

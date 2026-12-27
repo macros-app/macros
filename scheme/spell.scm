@@ -365,9 +365,17 @@
 (register-minor-mode-def "spell-prog-mode" " spell:prog" #f)
 
 ;; The error cache is per-buffer; a switch rechecks the newly shown buffer
-;; (a no-op where neither mode is on).
+;; (a no-op where neither mode is on). Also auto-enable `spell-mode` on a
+;; prose-mode buffer (such as `*scratch*`, which enters `org-mode` before
+;; spell.scm loads) the first time it becomes active, unless the user already
+;; toggled spell checking in that buffer or disabled prose auto-enable.
 (define (spell--buffer-switch)
-  (spell--schedule))
+  (if (and (not (spell--on?))
+           (not (null? *spell-auto-exts*))
+           (spell--prose-mode?)
+           (not (equal? (buffer-local-get "spell-auto-done") "t")))
+      (spell--enable-kind 'full #t)
+      (spell--schedule)))
 
 ;; --- the minor modes ---------------------------------------------------------------
 ;; The per-edit and per-motion hooks are registered on FIRST enable, not at
@@ -404,6 +412,7 @@
             (when (spell--full-on?) (disable-minor-mode "spell-mode"))
             (when (spell--prog-on?) (disable-minor-mode "spell-prog-mode")))
         (spell--ensure-hooks)
+        (buffer-local-set "spell-auto-done" "t")
         (enable-minor-mode mode-name)
         (spell--check-visible-kind kind)
         (unless silent?
@@ -414,6 +423,7 @@
   (if (spell--full-on?)
       (begin
         (disable-minor-mode "spell-mode")
+        (buffer-local-set "spell-auto-done" "t")
         (spell--clear-buffer-results)
         (message "spell-mode off"))
       (spell--enable-kind 'full #f)))
@@ -422,14 +432,20 @@
   (if (spell--prog-on?)
       (begin
         (disable-minor-mode "spell-prog-mode")
+        (buffer-local-set "spell-auto-done" "t")
         (spell--clear-buffer-results)
         (message "spell-prog-mode off"))
       (spell--enable-kind 'prog #f)))
 
+(define *spell-prose-modes* '("org" "org-mode" "markdown" "markdown-mode"))
+
+(define (spell--prose-mode?)
+  (if (member (major-mode) *spell-prose-modes*) #t #f))
+
 (define (spell--prose-buffer?)
   (and (not (null? *spell-auto-exts*))
        (or (ends-with-any? (string-downcase (buffer-path-or-name)) *spell-auto-exts*)
-           (member (major-mode) '("org" "markdown")))))
+           (spell--prose-mode?))))
 
 (define (spell--prog-buffer?)
   (let ((lang (buffer-language)))
@@ -443,6 +459,12 @@
     (cond ((spell--prose-buffer?) (spell--enable-kind 'full #t))
           ((spell--prog-buffer?) (spell--enable-kind 'prog #t))
           (else #f))))
+
+;; Enable `spell-mode` on the initial buffer (e.g. `*scratch*`, which enters
+;; `org-mode` before spell.scm loads) once user init.scm has had a chance to
+;; customize `spell-auto-enable`.
+(define (spell--after-init)
+  (spell--maybe-auto-enable))
 
 ;; Also enable full `spell-mode` when switching any buffer into Org or Markdown
 ;; mode (e.g. a new unsaved scratch buffer), unless the user disabled prose
@@ -687,6 +709,7 @@
 ;; --- triggers / keys -------------------------------------------------------------
 ;; (after-change-functions and post-command-hook register on first enable —
 ;; see spell--ensure-hooks. These two are infrequent and stay cheap.)
+(add-hook "after-init-hook" "spell--after-init")
 (add-hook "buffer-switch-hook" "spell--buffer-switch")
 (add-hook "find-file-hook" "spell--maybe-auto-enable")
 (add-hook "org-mode-hook" "spell--maybe-auto-enable-prose")

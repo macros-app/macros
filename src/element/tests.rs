@@ -178,6 +178,46 @@ fn wavy_face_colors_only_the_squiggle_not_the_text() {
 }
 
 #[test]
+fn wavy_face_coexists_with_org_faces_in_either_order() {
+    let red: Hsla = rgb(0xff0000);
+    let gold: Hsla = rgb(0xffcc00);
+    let mut theme = Theme::default();
+    theme.set("spell-error", red);
+    theme.set_wavy("spell-error", true);
+    theme.set("org-level-1", gold);
+    theme.set_bold("org-level-1", true);
+    let font = font("Lilex");
+    let default: Hsla = rgb(0x000000);
+
+    // 1. org face first, then spell-error on top: keeps gold + bold + red wavy.
+    let overlays = vec![
+        (0usize..10usize, SharedString::from("org-level-1")),
+        (2usize..5usize, SharedString::from("spell-error")),
+    ];
+    let runs = line_runs(&[], &overlays, 0..10, &font, default, false, &theme, None);
+    assert_eq!(runs[1].color, gold);
+    assert_eq!(runs[1].font.weight, gpui::FontWeight::BOLD);
+    let ul = runs[1].underline.as_ref().expect("wavy underline kept");
+    assert!(ul.wavy);
+    assert_eq!(ul.color, Some(red));
+
+    // 2. spell-error first, then org-level-1 repainted on top: still keeps red wavy.
+    let overlays = vec![
+        (2usize..5usize, SharedString::from("spell-error")),
+        (0usize..10usize, SharedString::from("org-level-1")),
+    ];
+    let runs = line_runs(&[], &overlays, 0..10, &font, default, false, &theme, None);
+    assert_eq!(runs[1].color, gold);
+    assert_eq!(runs[1].font.weight, gpui::FontWeight::BOLD);
+    let ul = runs[1]
+        .underline
+        .as_ref()
+        .expect("wavy underline preserved");
+    assert!(ul.wavy);
+    assert_eq!(ul.color, Some(red));
+}
+
+#[test]
 fn no_overlays_tiles_whole_line() {
     let theme = Theme::default();
     let font = font("Lilex");

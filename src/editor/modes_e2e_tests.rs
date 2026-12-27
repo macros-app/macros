@@ -1132,3 +1132,125 @@ fn spell_auto_enables_for_prose_and_code_comments_on_open_file(cx: &mut TestAppC
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn spell_mode_defaults_on_for_org_mode_scratch_and_survives_fontify(cx: &mut TestAppContext) {
+    // 1. `*scratch*` enters `org-mode` during startup_scripts (before spell.scm
+    //    loads). `after-init-hook` enables `spell-mode` on it once init.scm has
+    //    had a chance to run.
+    super::test_context(cx);
+    let scratch_ed = cx.new(Editor::new);
+    scratch_ed.update(cx, |e, cx| {
+        super::test_harness::boot_startup(e, KeyStyle::Evil, cx);
+        e.run_script_blocking("(set! *spell-backend* 'test)", cx);
+        // Keep *scratch* current during after-init-hook.
+        e.run_script_blocking(r#"(set-option "startup-buffer" "scratch")"#, cx);
+        e.run_after_init(cx);
+    });
+    settle(&scratch_ed, cx);
+    scratch_ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "*scratch*");
+        assert_eq!(e.active.modes.major(), "org-mode");
+        assert!(
+            e.active.modes.minor("spell-mode"),
+            "*scratch* in org-mode should auto-enable spell-mode: {:?}",
+            e.active.modes.names()
+        );
+    });
+
+    // Respects `(spell-auto-enable '())` set before `after-init-hook`.
+    let optout_ed = cx.new(Editor::new);
+    optout_ed.update(cx, |e, cx| {
+        super::test_harness::boot_startup(e, KeyStyle::Evil, cx);
+        e.run_script_blocking("(set! *spell-backend* 'test)", cx);
+        e.run_script_blocking("(spell-auto-enable '())", cx);
+        e.run_script_blocking(r#"(set-option "startup-buffer" "scratch")"#, cx);
+        e.run_after_init(cx);
+    });
+    settle(&optout_ed, cx);
+    optout_ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "*scratch*");
+        assert!(
+            !e.active.modes.minor("spell-mode"),
+            "opting out via (spell-auto-enable '()) must keep spell-mode off"
+        );
+    });
+
+    // 2. Switching to an already-org-mode buffer (e.g. `*scratch*` after
+    //    another buffer was active during startup) enables `spell-mode` once;
+    //    an explicit `M-x spell-mode` off sticks across subsequent switches.
+    let editor = setup(cx, "* Heading\nSome mispeled prose.\n");
+    run_cmd(&editor, cx, "(set! *spell-backend* 'test)");
+    run_cmd(&editor, cx, r#"(switch-to-buffer "*scratch*")"#);
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "*scratch*");
+        assert_eq!(e.active.modes.major(), "org-mode");
+        assert!(
+            e.active.modes.minor("spell-mode"),
+            "switching to *scratch* (org-mode) should auto-enable spell-mode: {:?}",
+            e.active.modes.names()
+        );
+    });
+    // Explicitly turning spell-mode off sticks across buffer switches.
+    run_cmd(&editor, cx, "(spell-mode)");
+    editor.read_with(cx, |e, _| assert!(!e.active.modes.minor("spell-mode")));
+    run_cmd(&editor, cx, r#"(switch-to-buffer "test.txt")"#);
+    run_cmd(&editor, cx, r#"(switch-to-buffer "*scratch*")"#);
+    editor.read_with(cx, |e, _| {
+        assert!(
+            !e.active.modes.minor("spell-mode"),
+            "explicitly disabled spell-mode must stay off after buffer switch"
+        );
+    });
+
+    // 3. `M-x org-mode` on a plain buffer enables `spell-mode`, and
+    //    `org--fontify` preserves existing `spell-error` / `grammar-error`
+    //    squiggles while repainting `org-*` faces.
+    run_cmd(&editor, cx, r#"(switch-to-buffer "test.txt")"#);
+    run_cmd(&editor, cx, "(org-mode)");
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.active.modes.major(), "org-mode");
+        assert!(
+            e.active.modes.minor("spell-mode"),
+            "M-x org-mode should auto-enable spell-mode: {:?}",
+            e.active.modes.names()
+        );
+    });
+    // Paint spell/grammar overlays, then trigger `org--fontify` — both must survive.
+    run_cmd(
+        &editor,
+        cx,
+        r#"(overlay-set-face 15 23 "spell-error")
+           (overlay-set-face 10 14 "grammar-error")
+           (org--fontify)"#,
+    );
+    editor.read_with(cx, |e, _| {
+        assert!(
+            e.active
+                .overlays
+                .faces
+                .iter()
+                .any(|(r, f)| *r == (15..23) && f.as_ref() == "spell-error"),
+            "org--fontify must preserve spell-error overlays: {:?}",
+            e.active.overlays.faces
+        );
+        assert!(
+            e.active
+                .overlays
+                .faces
+                .iter()
+                .any(|(r, f)| *r == (10..14) && f.as_ref() == "grammar-error"),
+            "org--fontify must preserve grammar-error overlays: {:?}",
+            e.active.overlays.faces
+        );
+        assert!(
+            e.active
+                .overlays
+                .faces
+                .iter()
+                .any(|(_, f)| f.as_ref() == "org-level-1"),
+            "org--fontify must still paint org faces: {:?}",
+            e.active.overlays.faces
+        );
+    });
+}

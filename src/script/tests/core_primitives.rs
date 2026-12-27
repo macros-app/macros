@@ -931,16 +931,20 @@ fn spell_auto_enable_defaults_for_prose_and_code_files() {
     }
     let _ = engine.eval("(set! *spell-backend* 'native)").unwrap();
 
-    // Prose files (.org, .md, .txt, .MD) auto-enable full `spell-mode` silently.
-    for (name, major, lang) in [
-        ("notes.org", "org", ""),
-        ("README.MD", "markdown", "markdown"),
-        ("draft.txt", "fundamental", ""),
-        ("guide.rst", "fundamental", ""),
+    // Prose files (.org, .md, .txt, .MD) and prose major modes (including
+    // fileless org-mode buffers like `*scratch*`) auto-enable full `spell-mode`
+    // silently.
+    for (name, path, major, lang) in [
+        ("notes.org", "/tmp/notes.org", "org-mode", ""),
+        ("*scratch*", "", "org-mode", ""),
+        ("README.MD", "/tmp/README.MD", "markdown", "markdown"),
+        ("notes", "", "markdown-mode", ""),
+        ("draft.txt", "/tmp/draft.txt", "fundamental", ""),
+        ("guide.rst", "/tmp/guide.rst", "fundamental", ""),
     ] {
         engine.set_snapshot(EditorSnapshot {
             name: name.into(),
-            path: format!("/tmp/{name}"),
+            path: path.into(),
             major_mode: major.into(),
             language: lang.into(),
             text: Rope::from_str("hello world\n"),
@@ -951,7 +955,7 @@ fn spell_auto_enable_defaults_for_prose_and_code_files() {
         assert!(
             cmds.iter()
                 .any(|c| matches!(c, EditorCommand::EnableMinorMode(n) if n == "spell-mode")),
-            "{name} should auto-enable spell-mode: {cmds:?}"
+            "{name} ({major}) should auto-enable spell-mode: {cmds:?}"
         );
         assert!(
             !cmds.iter().any(|c| matches!(c, EditorCommand::Message(_))),

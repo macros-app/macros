@@ -1281,6 +1281,13 @@ impl Editor {
                     .retain(|(_, f)| f.as_ref() != face);
                 cx.notify();
             }
+            ClearOverlayFacesWithPrefix(prefix) => {
+                self.redirect_target()
+                    .overlays
+                    .faces
+                    .retain(|(_, f)| !f.starts_with(prefix.as_str()));
+                cx.notify();
+            }
             ClearOverlayHides => {
                 let overlays = &mut self.redirect_target().overlays;
                 overlays.hidden.clear();
