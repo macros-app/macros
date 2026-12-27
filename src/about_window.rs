@@ -40,22 +40,25 @@ pub fn open_about_window(cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, size(px(400.0), px(350.0)), cx);
-    let Ok(handle) = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("About Macros".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(gpui::point(px(14.), px(14.))),
-            }),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            app_id: Some("macros".into()),
-            focus: true,
-            show: true,
-            ..Default::default()
-        },
-        |_window, cx| cx.new(AboutWindow::new),
-    ) else {
+    let initial_glass = cx
+        .try_global::<crate::settings::Settings>()
+        .map(|s| s.liquid_glass())
+        .unwrap_or(true);
+    let mut window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("About Macros".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(px(14.), px(14.))),
+        }),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        app_id: Some("macros".into()),
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+    crate::glass::configure_window_options(&mut window_options, initial_glass);
+    let Ok(handle) = cx.open_window(window_options, |_window, cx| cx.new(AboutWindow::new)) else {
         return;
     };
 
@@ -82,6 +85,7 @@ pub struct AboutWindow {
     focus_handle: FocusHandle,
     update_state: AboutUpdateState,
     window_activation_observer: Option<gpui::Subscription>,
+    last_glass: Option<(bool, bool)>,
 }
 
 impl AboutWindow {
@@ -90,6 +94,7 @@ impl AboutWindow {
             focus_handle: cx.focus_handle(),
             update_state: AboutUpdateState::Idle,
             window_activation_observer: None,
+            last_glass: None,
         }
     }
 
@@ -163,13 +168,22 @@ impl Render for AboutWindow {
             self.window_activation_observer =
                 Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
         }
+        let glass = cx
+            .try_global::<crate::settings::Settings>()
+            .map(|s| s.liquid_glass())
+            .unwrap_or(true);
         let theme = cx.global::<Theme>();
         let bg = theme.title_bar_bg_for_active(window.is_window_active());
-        let card_bg = theme.background();
+        let dark = crate::glass::is_dark(theme.title_bar_bg());
+        if self.last_glass != Some((glass, dark)) {
+            crate::glass::apply_window_background(window, glass, dark);
+            self.last_glass = Some((glass, dark));
+        }
+        let frame_fill = crate::glass::frame_fill(bg, glass);
+        let card_bg = crate::glass::buffer_card_bg(theme.background(), glass);
         let fg = theme.foreground();
         let dim = theme.color("dim", fg.opacity(0.65));
         let accent = theme.color("minibuffer-prompt", fg);
-        let dark = theme.title_bar_bg().lightness < 0.5;
         let border = if dark {
             gpui::white().opacity(0.10)
         } else {
@@ -358,7 +372,7 @@ impl Render for AboutWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(bg)
+            .bg(frame_fill)
             .text_color(fg)
             .child(title_bar)
             .child(body)

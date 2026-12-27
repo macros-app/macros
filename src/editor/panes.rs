@@ -59,7 +59,7 @@ impl gpui::Render for IconTooltip {
         let glass = cx.global::<crate::settings::Settings>().liquid_glass();
         let dark = crate::glass::is_dark(bg);
 
-        let mut pill = div()
+        let pill_body = div()
             .px(px(8.))
             .py(px(4.))
             .whitespace_nowrap()
@@ -68,23 +68,16 @@ impl gpui::Render for IconTooltip {
             .text_color(fg)
             .child(self.text.clone());
 
-        if glass {
-            pill = pill
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, hairline, true))
-                .rounded(px(6.))
-                .rounded_smoothing_ios()
-                .shadow(crate::glass::floating_shadows(dark));
+        let pill = if glass {
+            crate::glass::floating_glass_panel(pill_body, bg, px(6.), dark)
         } else {
-            pill = pill
+            pill_body
                 .bg(bg)
                 .border_1()
                 .border_color(hairline)
                 .rounded(px(6.))
-                .shadow_sm();
-        }
+                .shadow_sm()
+        };
 
         // Offset slightly below the cursor so the pointer does not obscure the label.
         div().pt(px(16.)).px(px(4.)).child(pill)
@@ -2282,10 +2275,13 @@ impl Editor {
             .items_center()
             .child(title_pill);
 
+        let settings = cx.global::<crate::settings::Settings>();
+        let glass = settings.liquid_glass();
+        let buffer_bevel = settings.buffer_bevel();
         let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
 
         let mut header = div()
-            .h(px(34.))
+            .h(px(crate::glass::PANE_HEADER_HEIGHT))
             .w_full()
             .flex_none()
             .pl(px(6.))
@@ -2306,8 +2302,34 @@ impl Editor {
                     this.select_pane(pane_id, cx);
                     cx.stop_propagation();
                 }),
-            )
-            .child(left_group);
+            );
+        if glass {
+            // Match `beveled_card`'s inner 9px squircle top corners because
+            // GPUI's `overflow_hidden()` clips to a rectangle rather than the
+            // parent's rounded corners.
+            let top_r = if buffer_bevel { px(9.) } else { px(0.) };
+            let noise_corners = gpui::Corners {
+                top_left: top_r,
+                top_right: top_r,
+                bottom_right: px(0.),
+                bottom_left: px(0.),
+            };
+            header = header
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .backdrop_blur(crate::glass::HEADER_BLUR)
+                .bg(crate::glass::pane_header_fill(theme.background(), true))
+                .border_b_1()
+                .border_color(crate::glass::pane_header_border(dark))
+                .child(crate::glass::noise_overlay_corners(dark, noise_corners));
+            if buffer_bevel {
+                header = header.rounded_t(top_r).rounded_smoothing_ios();
+            }
+        }
+        header = header.child(left_group);
 
         let icon_fg = foreground.opacity(0.55);
         let icon_hover_fg = foreground.opacity(0.95);
@@ -2459,24 +2481,12 @@ impl Editor {
         let doc = self.pane_doc(drag.source_pane);
         let icon = self.pane_tab_icon(drag.source_pane);
         let label: SharedString = doc.name.clone().into();
-        let shadow = gpui::BoxShadow::new(
-            px(0.),
-            px(6.),
-            gpui::black().opacity(if dark { 0.45 } else { 0.22 }),
-        )
-        .blur_radius(px(16.));
-
-        let ghost = div()
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let ghost_body = div()
             .h(px(30.))
             .pl(px(5.))
             .pr(px(12.))
             .max_w(px(220.))
-            .rounded(px(8.))
-            .rounded_smoothing_ios()
-            .bg(pill_bg.opacity(0.95))
-            .border_1()
-            .border_color(pill_border)
-            .shadow(vec![shadow])
             .flex()
             .flex_row()
             .items_center()
@@ -2493,6 +2503,23 @@ impl Editor {
                     .text_ellipsis()
                     .child(label),
             );
+        let ghost = if glass {
+            crate::glass::floating_glass_panel(ghost_body, pill_bg, px(8.), dark)
+        } else {
+            let shadow = gpui::BoxShadow::new(
+                px(0.),
+                px(6.),
+                gpui::black().opacity(if dark { 0.45 } else { 0.22 }),
+            )
+            .blur_radius(px(16.));
+            ghost_body
+                .rounded(px(8.))
+                .rounded_smoothing_ios()
+                .bg(pill_bg.opacity(0.95))
+                .border_1()
+                .border_color(pill_border)
+                .shadow(vec![shadow])
+        };
 
         Some(
             gpui::deferred(
@@ -2579,13 +2606,24 @@ impl Editor {
                     .into_any_element()
                 };
                 let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
+                let overlay_header = glass && show_header;
                 // `C-x C-+` scales this pane's buffer text (Emacs text-scale).
+                // When Liquid Glass overlays the frosted pane header, reserve
+                // `PANE_HEADER_BLEED` (`34px` header + `6px` gap) at the top so
+                // line 1 starts at the exact same position while scrolled lines
+                // flow upward behind the blurred header.
                 let cell = div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .px(px(8.))
-                    .pt(px(if show_header { 6. } else { 8. }))
+                    .pt(px(if overlay_header {
+                        crate::glass::PANE_HEADER_BLEED
+                    } else if show_header {
+                        6.
+                    } else {
+                        8.
+                    }))
                     .pb(px(8.))
                     .cursor(if is_any_dragging {
                         CursorStyle::ClosedHand
@@ -2611,11 +2649,19 @@ impl Editor {
                 });
                 // Dim unfocused split panes slightly so focus reads at a glance,
                 // and dim the dragged source pane further while it is picked up.
-                let mut body = div().flex_1().min_h_0().flex().flex_col();
-                if show_header {
-                    body = body.child(self.render_pane_header(*id, pane_count, cx));
+                let mut body = div().relative().flex_1().min_h_0().flex().flex_col();
+                if overlay_header {
+                    // Paint buffer content first so the overlaid frosted pane
+                    // header's `backdrop_blur` samples scrolled lines behind it.
+                    body = body
+                        .child(cell.child(content))
+                        .child(self.render_pane_header(*id, pane_count, cx));
+                } else {
+                    if show_header {
+                        body = body.child(self.render_pane_header(*id, pane_count, cx));
+                    }
+                    body = body.child(cell.child(content));
                 }
-                body = body.child(cell.child(content));
                 if is_drag_source {
                     body = body.opacity(0.42);
                 } else if pane_count > 1 && !selected {

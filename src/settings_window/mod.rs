@@ -1421,7 +1421,7 @@ pub struct SettingsWindow {
     pub(super) scroll_handle: ScrollHandle,
     pub(super) status_note: Option<StatusNote>,
     pub(super) window_appearance: WindowAppearance,
-    last_glass: Option<bool>,
+    last_glass: Option<(bool, bool)>,
     _window_activation_sub: Subscription,
     _window_appearance_sub: Subscription,
     _editor_subs: Vec<Subscription>,
@@ -2300,15 +2300,14 @@ impl Render for SettingsWindow {
         let settings = cx.global::<Settings>();
         let ui_font = settings.font();
         let glass = settings.liquid_glass();
-        if self.last_glass != Some(glass) {
-            crate::glass::apply_window_background(window, glass);
-            self.last_glass = Some(glass);
-        }
         let theme = cx.global::<Theme>();
-        let title_bar_bg = crate::glass::frame_bg(
-            theme.title_bar_bg_for_active(window.is_window_active()),
-            glass,
-        );
+        let raw_title_bar_bg = theme.title_bar_bg_for_active(window.is_window_active());
+        let backdrop_dark = crate::glass::is_dark(theme.background());
+        if self.last_glass != Some((glass, backdrop_dark)) {
+            crate::glass::apply_window_background(window, glass, backdrop_dark);
+            self.last_glass = Some((glass, backdrop_dark));
+        }
+        let title_bar_bg = crate::glass::frame_bg(raw_title_bar_bg, glass);
         let title_bar_fg = theme.title_bar_fg();
         let p = Palette::from_theme(theme, glass);
 

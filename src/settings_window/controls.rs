@@ -512,24 +512,13 @@ pub(super) fn dropdown(
             .take(60)
             .collect();
 
-        let shadow = gpui::BoxShadow::new(
-            px(0.),
-            px(6.),
-            gpui::black().opacity(if p.dark { 0.45 } else { 0.16 }),
-        )
-        .blur_radius(px(16.));
-        let mut panel = div()
-            .occlude()
-            .absolute()
-            .right_0()
-            .top(px(28.))
+        let glass = cx
+            .try_global::<crate::settings::Settings>()
+            .map(|s| s.liquid_glass())
+            .unwrap_or(true);
+        let mut panel_body = div()
             .w(px(width.max(190.)))
             .max_h(px(240.))
-            .rounded(px(7.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.card_bg)
-            .shadow(vec![shadow])
             .p(px(4.))
             .flex()
             .flex_col()
@@ -547,7 +536,7 @@ pub(super) fn dropdown(
                 .cloned()
                 .unwrap_or_default();
             let filter_focused = this.active_field.as_ref() == Some(&FieldId::FontFilter);
-            panel = panel.child(div().mb(px(4.)).child(render_text_box(
+            panel_body = panel_body.child(div().mb(px(4.)).child(render_text_box(
                 p,
                 FieldId::FontFilter,
                 &filter_state,
@@ -623,7 +612,29 @@ pub(super) fn dropdown(
             }
         }
 
-        panel = panel.child(list);
+        panel_body = panel_body.child(list);
+        let panel = if glass {
+            div().occlude().absolute().right_0().top(px(28.)).child(
+                crate::glass::floating_glass_panel(panel_body, p.card_bg, px(8.), p.dark),
+            )
+        } else {
+            let shadow = gpui::BoxShadow::new(
+                px(0.),
+                px(6.),
+                gpui::black().opacity(if p.dark { 0.45 } else { 0.16 }),
+            )
+            .blur_radius(px(16.));
+            panel_body
+                .occlude()
+                .absolute()
+                .right_0()
+                .top(px(28.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card_bg)
+                .shadow(vec![shadow])
+        };
         slot = slot.child(deferred(panel).priority(2));
     }
 
