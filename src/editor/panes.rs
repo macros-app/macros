@@ -1776,7 +1776,8 @@ impl Editor {
 
         let mut title_pill = div()
             .id(("pane-title-drag", pane_id))
-            .rounded_full()
+            .rounded(px(7.))
+            .rounded_smoothing_ios()
             .border_1()
             .border_color(if show_move_pill {
                 pill_border
@@ -2043,7 +2044,8 @@ impl Editor {
             .pl(px(5.))
             .pr(px(12.))
             .max_w(px(220.))
-            .rounded_full()
+            .rounded(px(8.))
+            .rounded_smoothing_ios()
             .bg(pill_bg.opacity(0.95))
             .border_1()
             .border_color(pill_border)
