@@ -260,7 +260,7 @@
 
 (register-command 'welcome)
 
-;; Open the configured `startup-buffer` ("welcome" by default, or "terminal" /
+;; Open the configured `startup-buffer` ("terminal" by default, or "welcome" /
 ;; "scratch") after init and desktop restore complete. Runs lazily from
 ;; `after-init-hook` (after `session-startup`) so CLI file launches, `--attach`,
 ;; restored desktop sessions, and any buffer opened by the user's `init.scm`
@@ -269,11 +269,11 @@
   (when (and (null? (session-launch-files))
              (not (multiplexer-attach-launch?))
              (equal? (current-buffer) "*scratch*"))
-    (let ((choice (or (get-option "startup-buffer") "welcome")))
+    (let ((choice (or (get-option "startup-buffer") "terminal")))
       (cond
-        ((equal? choice "welcome") (welcome))
         ((or (equal? choice "terminal") (equal? choice "term")) (term))
+        ((equal? choice "welcome") (welcome))
         ((equal? choice "scratch") #f)
-        (else (welcome))))))
+        (else (term))))))
 
 (add-hook "after-init-hook" 'startup-open-initial-buffer)

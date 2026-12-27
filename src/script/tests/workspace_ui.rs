@@ -2076,35 +2076,35 @@ mod startup_buffer {
     fn startup_buffer_honors_option_and_skips_when_files_or_restored_buffer_present() {
         let (engine, _rx) = engine();
 
-        // Default ("welcome") renders `*welcome*` without spawning a terminal.
+        // Default ("terminal") opens an auto-named terminal in the project/buffer directory.
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name.is_empty())),
+            "expected default startup-buffer to open an auto-named terminal: {:?}",
+            out.commands
+        );
+
+        // Explicit "welcome" renders `*welcome*` instead of a terminal.
+        engine.set_options(std::collections::HashMap::from([(
+            "startup-buffer".to_string(),
+            OptionValue::Str("welcome".to_string()),
+        )]));
         let out = engine.eval("(startup-open-initial-buffer)").unwrap();
         assert!(
             out.commands.iter().any(|c| matches!(
                 c,
                 EditorCommand::RenderBuffer { name, .. } if name == "*welcome*"
             )),
-            "expected default startup-buffer to render *welcome*: {:?}",
+            "expected startup-buffer=\"welcome\" to render *welcome*: {:?}",
             out.commands
         );
         assert!(
             !out.commands
                 .iter()
                 .any(|c| matches!(c, EditorCommand::MakeTerminal(_))),
-            "default welcome mode should not spawn a terminal"
-        );
-
-        // Explicit "terminal" opens an auto-named terminal in the project/buffer directory.
-        engine.set_options(std::collections::HashMap::from([(
-            "startup-buffer".to_string(),
-            OptionValue::Str("terminal".to_string()),
-        )]));
-        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
-        assert!(
-            out.commands
-                .iter()
-                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name.is_empty())),
-            "expected startup-buffer=\"terminal\" to open an auto-named terminal: {:?}",
-            out.commands
+            "welcome mode should not spawn a terminal"
         );
 
         // Explicit "scratch" leaves `*scratch*` untouched.
@@ -2119,10 +2119,10 @@ mod startup_buffer {
             out.commands
         );
 
-        // Back to default "welcome": launching with explicit CLI files skips it.
+        // Back to default "terminal": launching with explicit CLI files skips it.
         engine.set_options(std::collections::HashMap::from([(
             "startup-buffer".to_string(),
-            OptionValue::Str("welcome".to_string()),
+            OptionValue::Str("terminal".to_string()),
         )]));
         engine
             .eval(r#"(session-set-launch-files! (list "README.md"))"#)

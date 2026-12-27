@@ -123,9 +123,9 @@ impl SettingsWindow {
         );
 
         let startup_label = match startup_buffer.as_str() {
-            "terminal" | "term" => "Terminal",
+            "welcome" => "Welcome Screen",
             "scratch" => "Scratch Buffer",
-            _ => "Welcome Screen",
+            _ => "Terminal",
         };
         let startup_row = setting_row(
             p,
@@ -140,12 +140,12 @@ impl SettingsWindow {
                 startup_label.to_string(),
                 vec![
                     DropdownItem {
-                        value: "welcome".into(),
-                        label: "Welcome Screen".into(),
-                    },
-                    DropdownItem {
                         value: "terminal".into(),
                         label: "Terminal".into(),
+                    },
+                    DropdownItem {
+                        value: "welcome".into(),
+                        label: "Welcome Screen".into(),
                     },
                     DropdownItem {
                         value: "scratch".into(),

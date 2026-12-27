@@ -849,7 +849,7 @@ impl Editor {
 
     /// Create a fresh title-bar workspace tab / tab group (`+` button on the
     /// far right of the title bar), defaulting to whatever buffer is configured
-    /// by the `startup-buffer` setting (`"welcome"`, `"terminal"`, or `"scratch"`).
+    /// by the `startup-buffer` setting (`"terminal"`, `"welcome"`, or `"scratch"`).
     pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
@@ -893,23 +893,11 @@ impl Editor {
             .trim()
             .to_ascii_lowercase();
         match choice.as_str() {
-            "terminal" | "term" => {
-                self.script.dispatch_action("term", None);
-            }
-            "scratch" => {
-                if self.has_buffer("*scratch*") {
-                    self.switch_to_buffer_in_current_pane("*scratch*", true, cx);
-                } else {
-                    self.switch_to_doc(make_document("*scratch*".into(), None, ""));
-                    self.after_activation(true, cx);
-                }
-                self.clear_pane_ephemeral(0);
-            }
-            _ => {
-                // Default ("welcome"): show `*welcome*` immediately (creating a
-                // placeholder if not yet rendered so the new tab shows it with
-                // zero flicker and stays reusable), then dispatch `welcome` to
-                // render/refresh its content.
+            "welcome" => {
+                // Show `*welcome*` immediately (creating a placeholder if not
+                // yet rendered so the new tab shows it with zero flicker and
+                // stays reusable), then dispatch `welcome` to render/refresh
+                // its content.
                 if self.has_buffer("*welcome*") {
                     self.switch_to_buffer_in_current_pane("*welcome*", true, cx);
                 } else {
@@ -922,6 +910,20 @@ impl Editor {
                 }
                 self.clear_pane_ephemeral(0);
                 self.script.dispatch_action("welcome", None);
+            }
+            "scratch" => {
+                if self.has_buffer("*scratch*") {
+                    self.switch_to_buffer_in_current_pane("*scratch*", true, cx);
+                } else {
+                    self.switch_to_doc(make_document("*scratch*".into(), None, ""));
+                    self.after_activation(true, cx);
+                }
+                self.clear_pane_ephemeral(0);
+            }
+            _ => {
+                // Default ("terminal" / "term"): keep pane 0 ephemeral so the
+                // dispatched `term` replaces it in place.
+                self.script.dispatch_action("term", None);
             }
         }
         self.sync_tab_groups();
@@ -3089,8 +3091,12 @@ mod tests {
             assert_eq!(e.layout.leaves().len(), 3);
             assert_eq!(e.layout.leaves()[1], e.selected_pane);
 
-            // In a brand-new workspace tab (defaulting to `*welcome*`),
-            // opening the first term/file reuses the placeholder pane without splitting.
+            // In a brand-new workspace tab showing `*welcome*`, opening the
+            // first term/file reuses the placeholder pane without splitting.
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("welcome".into()),
+            );
             e.new_workspace_tab(cx);
             assert_eq!(e.layout.leaves().len(), 1);
             assert_eq!(e.active.name, "*welcome*");
@@ -3112,33 +3118,33 @@ mod tests {
             e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
             let initial_tabs = e.workspace_tabs.len();
 
-            // 1. Default ("welcome"): creates a new tab group showing `*welcome*`.
+            // 1. Default ("terminal"): creates a new tab group with an ephemeral
+            //    initial pane ready to be replaced by the dispatched `term`.
             e.new_workspace_tab(cx);
             assert_eq!(e.workspace_tabs.len(), initial_tabs + 1);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.pane(0).unwrap().ephemeral_initial);
+            assert!(!e.has_buffer("[No Name]"));
+
+            // 2. Explicit "welcome": creates a new tab group showing `*welcome*`.
+            cx.global_mut::<Settings>()
+                .set("startup-buffer".into(), OptionValue::Str("welcome".into()));
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 2);
             assert_eq!(e.layout.leaves().len(), 1);
             assert_eq!(e.active.name, "*welcome*");
             assert_eq!(e.active.special.as_deref(), Some("welcome-mode"));
             assert!(!e.pane(0).unwrap().ephemeral_initial);
             assert!(!e.has_buffer("[No Name]"));
 
-            // 2. Explicit "scratch": creates a new tab group showing `*scratch*`.
+            // 3. Explicit "scratch": creates a new tab group showing `*scratch*`.
             cx.global_mut::<Settings>()
                 .set("startup-buffer".into(), OptionValue::Str("scratch".into()));
             e.new_workspace_tab(cx);
-            assert_eq!(e.workspace_tabs.len(), initial_tabs + 2);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 3);
             assert_eq!(e.layout.leaves().len(), 1);
             assert_eq!(e.active.name, "*scratch*");
             assert!(!e.pane(0).unwrap().ephemeral_initial);
-            assert!(!e.has_buffer("[No Name]"));
-
-            // 3. Explicit "terminal": creates a new tab group with an ephemeral
-            //    initial pane ready to be replaced by the dispatched `term`.
-            cx.global_mut::<Settings>()
-                .set("startup-buffer".into(), OptionValue::Str("terminal".into()));
-            e.new_workspace_tab(cx);
-            assert_eq!(e.workspace_tabs.len(), initial_tabs + 3);
-            assert_eq!(e.layout.leaves().len(), 1);
-            assert!(e.pane(0).unwrap().ephemeral_initial);
             assert!(!e.has_buffer("[No Name]"));
         });
     }
