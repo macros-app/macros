@@ -142,6 +142,11 @@ impl Workspace {
 
         let glass = cx.global::<crate::settings::Settings>().liquid_glass();
         let dark = crate::glass::is_dark(colors.mode_line_bg);
+        let row_hover_bg = if glass {
+            crate::glass::interactive_row_hover_bg(colors.dim, dark)
+        } else {
+            hover_bg.into()
+        };
         let mut panel = div()
             .flex()
             .flex_col()
@@ -152,16 +157,7 @@ impl Workspace {
             .text_size(px(12.))
             .text_color(fg)
             .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation());
-        if glass {
-            panel = panel
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, hairline, true))
-                .rounded(px(11.))
-                .rounded_smoothing_ios()
-                .shadow(crate::glass::floating_shadows(dark));
-        } else {
+        if !glass {
             panel = panel
                 .bg(colors.mode_line_bg)
                 .border_1()
@@ -223,7 +219,7 @@ impl Workspace {
                     if !is_disabled {
                         row = row
                             .cursor(gpui::CursorStyle::PointingHand)
-                            .hover(move |s| s.bg(hover_bg))
+                            .hover(move |s| s.bg(row_hover_bg))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _ev, window, cx| {
@@ -243,13 +239,19 @@ impl Workspace {
             }
         }
 
+        let menu_shell = if glass {
+            crate::glass::floating_glass_panel(panel, colors.mode_line_bg, px(11.), dark)
+        } else {
+            panel
+        };
+
         gpui::deferred(
             div()
                 .occlude()
                 .absolute()
                 .top(TITLE_BAR_HEIGHT - px(2.))
                 .left_0()
-                .child(panel),
+                .child(menu_shell),
         )
         .priority(2)
         .into_any_element()

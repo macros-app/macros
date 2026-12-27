@@ -151,6 +151,9 @@ pub struct PrepaintState {
     /// Exact `(buffer_line, extra_wrap_rows)` measured by `shape_text` for each
     /// soft-wrapped line laid out this frame, fed back into the pane's wrap cache.
     measured_wraps: Vec<(usize, u16)>,
+    /// Extra vertical bleed (px) above `bounds.top()` so scrolled buffer lines
+    /// paint smoothly underneath the overlaid frosted Liquid Glass pane header.
+    top_bleed: Pixels,
 }
 
 /// Per-line geometry shared by the prepaint helpers: which buffer line it is,
@@ -953,8 +956,16 @@ impl Element for EditorElement {
         let display_count = editor.pane_display_row_count(pane);
         let max_scroll = (display_count as f32 * lh - viewport_h).max(0.0);
         let effective_scroll = scroll.clamp(0.0, max_scroll);
-        let first_row = (effective_scroll / lh).floor().max(0.0) as usize;
-        let visible = (viewport_h / lh).ceil() as usize + 1;
+        // When Liquid Glass + buffer header are both on, let scrolled lines
+        // flow up behind the overlaid frosted pane header (never hiding line 1
+        // at scroll == 0, since `top_bleed` is capped to `effective_scroll`).
+        let top_bleed = if settings.liquid_glass() && settings.buffer_header() {
+            effective_scroll.min(crate::glass::PANE_HEADER_BLEED)
+        } else {
+            0.0
+        };
+        let first_row = ((effective_scroll - top_bleed) / lh).floor().max(0.0) as usize;
+        let visible = ((viewport_h + top_bleed) / lh).ceil() as usize + 1;
         // Fetch a small slack of extra visual rows so even if an unmeasured
         // wrapped line shapes shorter than estimated, the loop still fills the
         // viewport down to `viewport_bottom`.
@@ -1254,6 +1265,7 @@ impl Element for EditorElement {
             extra_cursors: acc.extra_cursors,
             cursor_rel_y: acc.cursor_px.map(|p| p.y - bounds.top()),
             measured_wraps,
+            top_bleed: px(top_bleed),
         }
     }
 
@@ -1285,13 +1297,18 @@ impl Element for EditorElement {
         // its clickable geometry back to the editor afterwards.
         let popup_hit = prepaint.popup.as_ref().map(|p| p.hit);
 
-        // Clip painting to the viewport so partially-scrolled top/bottom lines
-        // don't bleed past the editor (e.g. into the status line).
+        // Clip painting to the viewport (extended upward by `top_bleed` when
+        // scrolled lines pass behind the overlaid frosted pane header) so
+        // partially-scrolled lines never bleed outside the pane card.
         let text_left = prepaint.text_left;
         let line_x = prepaint.line_x;
+        let paint_bounds = Bounds {
+            origin: point(bounds.left(), bounds.top() - prepaint.top_bleed),
+            size: size(bounds.size.width, bounds.size.height + prepaint.top_bleed),
+        };
         window.with_content_mask(
             Some(ContentMask {
-                bounds,
+                bounds: paint_bounds,
                 ..Default::default()
             }),
             |window| {
@@ -1436,8 +1453,12 @@ impl Element for EditorElement {
 
         // Report this pane's bounds for click-to-focus, and (for the selected
         // pane only) hand back the visible layout for hit-testing / IME / cursor.
+        // Exclude pure bleed lines scrolled completely above `bounds.top()` so
+        // pointer hit-testing stays strictly within the visible viewport.
         let lines = if selected {
-            std::mem::take(&mut prepaint.lines)
+            let mut l = std::mem::take(&mut prepaint.lines);
+            l.retain(|line| line.top + line.height > px(0.));
+            l
         } else {
             Vec::new()
         };

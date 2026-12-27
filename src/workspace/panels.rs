@@ -82,19 +82,38 @@ impl Workspace {
             .children(header)
             .child(columns_row);
         if buffer_bevel {
-            crate::glass::beveled_card(
-                box_el.px_3().py_2(),
-                card_bg,
-                bevel_outer,
-                bevel_inner,
-                dark,
-                window_active,
-                glass,
-            )
-            .mx(px(6.))
-            .mt(px(3.))
-            .mb(px(6.))
-            .into_any_element()
+            let card = if glass {
+                crate::glass::floating_beveled_card(
+                    box_el.px_3().py_2(),
+                    panel_bg,
+                    bevel_outer,
+                    dark,
+                    window_active,
+                )
+            } else {
+                crate::glass::beveled_card(
+                    box_el.px_3().py_2(),
+                    card_bg,
+                    bevel_outer,
+                    bevel_inner,
+                    dark,
+                    window_active,
+                    false,
+                )
+            };
+            card.mx(px(6.)).mt(px(3.)).mb(px(6.)).into_any_element()
+        } else if glass {
+            div()
+                .relative()
+                .w_full()
+                .border_t_1()
+                .border_color(crate::glass::floating_border(dark, divider_color, true))
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(panel_bg, true))
+                .shadow(crate::glass::floating_shadows(dark))
+                .child(crate::glass::noise_overlay(dark, px(0.)))
+                .child(box_el.px_2().py_1())
+                .into_any_element()
         } else {
             box_el
                 .w_full()
@@ -290,20 +309,48 @@ impl Workspace {
                 .flex_row()
                 .child(content)
                 .children(preview_pane);
-            crate::glass::beveled_card(
-                body,
-                card_bg,
-                bevel_outer,
-                bevel_inner,
-                dark,
-                window_active,
-                glass,
-            )
-            .h(px(card_h))
-            .mx(px(6.))
-            .mt(px(3.))
-            .mb(px(6.))
-            .into_any_element()
+            let card = if glass {
+                crate::glass::floating_beveled_card(
+                    body,
+                    panel_bg,
+                    bevel_outer,
+                    dark,
+                    window_active,
+                )
+            } else {
+                crate::glass::beveled_card(
+                    body,
+                    card_bg,
+                    bevel_outer,
+                    bevel_inner,
+                    dark,
+                    window_active,
+                    false,
+                )
+            };
+            card.h(px(card_h))
+                .mx(px(6.))
+                .mt(px(3.))
+                .mb(px(6.))
+                .into_any_element()
+        } else if glass {
+            let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
+            div()
+                .relative()
+                .w_full()
+                .h(px(box_h))
+                .overflow_hidden()
+                .border_t_1()
+                .border_color(crate::glass::floating_border(dark, divider_color, true))
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(panel_bg, true))
+                .shadow(crate::glass::floating_shadows(dark))
+                .flex()
+                .flex_row()
+                .child(crate::glass::noise_overlay(dark, px(0.)))
+                .child(content)
+                .children(preview_pane)
+                .into_any_element()
         } else {
             let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
             div()

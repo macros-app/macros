@@ -13,22 +13,30 @@ const DOC_WRAP_COLS: usize = 64;
 const DOC_MAX_ROWS: usize = 16;
 
 /// A laid-out completion popup: optional frosted-glass backdrop regions,
-/// background/border/selection quads, plus the shaped candidate lines and where
-/// to paint each.
+/// background/border/selection quads, frosted noise overlays, plus the shaped
+/// candidate lines and where to paint each.
 pub(crate) struct PopupLayout {
     pub(crate) backdrops: Vec<(Bounds<Pixels>, gpui::Corners<Pixels>)>,
+    pub(crate) noise_layers: Vec<(Bounds<Pixels>, gpui::Corners<Pixels>, bool)>,
+    pub(crate) bg_quads: Vec<PaintQuad>,
     pub(crate) quads: Vec<PaintQuad>,
     pub(crate) labels: Vec<(ShapedLine, Point<Pixels>)>,
     pub(crate) hit: crate::editor::PopupHit,
 }
 
 impl PopupLayout {
-    /// Paint backdrop blurs, background/border/selection quads, and candidate
-    /// labels in order.
+    /// Paint backdrop blurs, specular rim & glass fill quads, frosted micro-grain
+    /// overlays, selection quads, and candidate labels in order.
     pub(crate) fn paint(self, line_height: Pixels, window: &mut Window, cx: &mut App) {
         let blur = [gpui::Filter::Blur(crate::glass::POPUP_BLUR)];
         for (bounds, corners) in self.backdrops {
             window.paint_backdrop_filter(bounds, corners, crate::glass::SQUIRCLE, &blur);
+        }
+        for quad in self.bg_quads {
+            window.paint_quad(quad);
+        }
+        for (bounds, corners, dark) in self.noise_layers {
+            crate::glass::paint_tiled_noise(bounds, corners, dark, window);
         }
         for quad in self.quads {
             window.paint_quad(quad);
@@ -152,10 +160,13 @@ pub(crate) fn build_popup(
     }
 
     let mut backdrops = Vec::new();
+    let mut noise_layers = Vec::new();
+    let mut bg_quads = Vec::new();
     let mut quads = Vec::new();
     push_bordered_box(
         &mut backdrops,
-        &mut quads,
+        &mut noise_layers,
+        &mut bg_quads,
         left,
         top,
         width,
@@ -273,7 +284,8 @@ pub(crate) fn build_popup(
             };
             push_bordered_box(
                 &mut backdrops,
-                &mut quads,
+                &mut noise_layers,
+                &mut bg_quads,
                 dleft,
                 dtop,
                 doc_width,
@@ -290,6 +302,8 @@ pub(crate) fn build_popup(
 
     PopupLayout {
         backdrops,
+        noise_layers,
+        bg_quads,
         quads,
         labels,
         hit,
@@ -297,10 +311,12 @@ pub(crate) fn build_popup(
 }
 
 /// Push a 1px border quad and its inset background quad (plus a rounded
-/// backdrop blur region and specular rim when `glass` is enabled).
+/// backdrop blur region, 135° Oklab Fresnel specular rim, and frosted micro-grain
+/// layer when `glass` is enabled).
 #[allow(clippy::too_many_arguments)]
 fn push_bordered_box(
     backdrops: &mut Vec<(Bounds<Pixels>, gpui::Corners<Pixels>)>,
+    noise_layers: &mut Vec<(Bounds<Pixels>, gpui::Corners<Pixels>, bool)>,
     quads: &mut Vec<PaintQuad>,
     left: Pixels,
     top: Pixels,
@@ -312,17 +328,33 @@ fn push_bordered_box(
 ) {
     if glass {
         let dark = crate::glass::is_dark(bg);
-        let bounds = Bounds::from_corners(point(left, top), point(left + width, top + height));
-        let radii = gpui::Corners::all(px(8.));
-        backdrops.push((bounds, radii));
+        let outer_bounds = Bounds::from_corners(
+            point(left - px(1.), top - px(1.)),
+            point(left + width + px(1.), top + height + px(1.)),
+        );
+        let inner_bounds =
+            Bounds::from_corners(point(left, top), point(left + width, top + height));
+        let outer_radii = gpui::Corners::all(px(9.));
+        let inner_radii = gpui::Corners::all(px(8.));
+        backdrops.push((outer_bounds, outer_radii));
+        // Outer 1px diagonal 135° Oklab Fresnel specular rim.
         quads.push(
-            PaintQuad::new(bounds)
-                .background(crate::glass::floating_fill(bg, true))
-                .border_widths(gpui::Edges::all(px(1.)))
-                .border_color(crate::glass::floating_border(dark, border, true))
-                .corner_radii(radii)
+            PaintQuad::new(outer_bounds)
+                .background(crate::glass::specular_rim_gradient(
+                    dark,
+                    crate::glass::RimIntensity::Rest,
+                ))
+                .corner_radii(outer_radii)
                 .corner_smoothing(crate::glass::SQUIRCLE),
         );
+        // Inner translucent Oklab sheen fill.
+        quads.push(
+            PaintQuad::new(inner_bounds)
+                .background(crate::glass::floating_fill(bg, true))
+                .corner_radii(inner_radii)
+                .corner_smoothing(crate::glass::SQUIRCLE),
+        );
+        noise_layers.push((inner_bounds, inner_radii, dark));
     } else {
         quads.push(
             PaintQuad::new(Bounds::from_corners(

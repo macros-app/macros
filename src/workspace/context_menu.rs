@@ -117,6 +117,11 @@ impl Workspace {
 
         let glass = cx.global::<crate::settings::Settings>().liquid_glass();
         let dark = crate::glass::is_dark(colors.mode_line_bg);
+        let row_hover_bg = if glass {
+            crate::glass::interactive_row_hover_bg(colors.dim, dark)
+        } else {
+            hover_bg.into()
+        };
 
         let mut panel = div()
             .flex()
@@ -132,16 +137,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_ev, _window, cx| cx.stop_propagation());
 
-        if glass {
-            panel = panel
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, hairline, true))
-                .rounded(px(11.))
-                .rounded_smoothing_ios()
-                .shadow(crate::glass::floating_shadows(dark));
-        } else {
+        if !glass {
             panel = panel
                 .bg(colors.mode_line_bg)
                 .border_1()
@@ -216,7 +212,7 @@ impl Workspace {
                         item = item.font_weight(gpui::FontWeight::MEDIUM);
                     }
                     if is_selected && !*disabled {
-                        item = item.bg(hover_bg);
+                        item = item.bg(row_hover_bg);
                     }
                     item = item.child(div().overflow_hidden().child(label.clone()));
                     if let Some(sc) = shortcut {
@@ -231,7 +227,7 @@ impl Workspace {
                     if !*disabled {
                         item = item
                             .cursor(gpui::CursorStyle::PointingHand)
-                            .hover(move |s| s.bg(hover_bg))
+                            .hover(move |s| s.bg(row_hover_bg))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _ev, _window, cx| {
@@ -257,13 +253,19 @@ impl Workspace {
             f32::from(viewport.height),
         );
 
+        let menu_shell = if glass {
+            crate::glass::floating_glass_panel(panel, colors.mode_line_bg, px(11.), dark)
+        } else {
+            panel
+        };
+
         gpui::deferred(
             div()
                 .occlude()
                 .absolute()
                 .left(px(x))
                 .top(px(y))
-                .child(panel),
+                .child(menu_shell),
         )
         .priority(3)
         .into_any_element()

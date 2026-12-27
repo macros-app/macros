@@ -88,9 +88,10 @@ pub struct Workspace {
     /// rather than the press, since handing the pointer to the compositor
     /// swallows the release — and with it, double-click-to-maximize.
     title_drag_pending: std::rc::Rc<std::cell::Cell<bool>>,
-    /// Last `liquid-glass` setting applied to this window's OS backdrop, so
-    /// toggling it in Settings updates `set_background_appearance` live.
-    last_glass: Option<bool>,
+    /// Last `(liquid-glass, dark)` state applied to this window's OS backdrop,
+    /// so toggling it in Settings or switching dark/light themes updates the
+    /// native backdrop live.
+    last_glass: Option<(bool, bool)>,
     /// Window focus observer installed on first render so the title bar and
     /// outer border around the buffers repaint immediately on focus changes.
     window_activation_observer: Option<gpui::Subscription>,
@@ -352,14 +353,15 @@ impl Render for Workspace {
         let font = settings.font();
         let glass = settings.liquid_glass();
         let buffer_bevel = settings.buffer_bevel();
-        if self.last_glass != Some(glass) {
-            crate::glass::apply_window_background(window, glass);
-            self.last_glass = Some(glass);
-        }
         let theme = cx.global::<Theme>();
         let background = theme.background();
         let unfocused_title_bar_bg = theme.title_bar_bg();
         let active_title_bar_bg = theme.title_bar_bg_for_active(window_active);
+        let backdrop_dark = crate::glass::is_dark(unfocused_title_bar_bg);
+        if self.last_glass != Some((glass, backdrop_dark)) {
+            crate::glass::apply_window_background(window, glass, backdrop_dark);
+            self.last_glass = Some((glass, backdrop_dark));
+        }
         let raw_mode_line_bg = theme.color("mode-line-bg", background);
         let mode_line_bg = if raw_mode_line_bg == unfocused_title_bar_bg {
             active_title_bar_bg
@@ -412,6 +414,7 @@ impl Render for Workspace {
         // The bottom region is, in priority order: a transient popup, the Helm
         // selection panel, the minibuffer, or the status / mode line (absent
         // when `mode-line` is off and nothing is in the echo area).
+        let is_floating_modal = glass && (transient.is_some() || helm.is_some());
         let bottom = if let Some(transient) = transient {
             Some(self.render_transient(transient, colors, window_active, cx))
         } else if let Some(helm) = helm {
@@ -600,7 +603,7 @@ impl Render for Workspace {
         // rounded, beveled card floats cleanly over the frame. When disabled,
         // panes sit flush edge-to-edge with a subtle top hairline below the
         // title bar.
-        let has_bottom = bottom.is_some();
+        let has_docked_bottom = bottom.is_some() && !is_floating_modal;
         let show_title_bar = !system_title_bar || title_bar_has_content;
         let flat_top_border = {
             let theme = cx.global::<Theme>();
@@ -616,7 +619,7 @@ impl Render for Workspace {
         if buffer_bevel {
             editor_area = editor_area
                 .px(px(6.))
-                .pb(px(if has_bottom { 3. } else { 6. }));
+                .pb(px(if has_docked_bottom { 3. } else { 6. }));
         } else if show_title_bar {
             editor_area = editor_area.border_t_1().border_color(flat_top_border);
         }
@@ -636,7 +639,22 @@ impl Render for Workspace {
             .when(show_title_bar, |root| root.child(title_bar))
             .child(editor_area)
             .when_some(bottom, |root, bottom| {
-                root.child(div().w_full().font(font).child(bottom))
+                if is_floating_modal {
+                    // Float Helm & Transient directly over the editor so the
+                    // live syntax-highlighted buffer blurs softly through them.
+                    root.child(
+                        div()
+                            .occlude()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .font(font)
+                            .child(bottom),
+                    )
+                } else {
+                    root.child(div().w_full().font(font).child(bottom))
+                }
             });
         // Behind an unfolded title-bar menu, in-window app menu, or right-click
         // context menu (each deferred above everything), a backdrop folds it on

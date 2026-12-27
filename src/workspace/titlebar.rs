@@ -26,44 +26,31 @@ const TITLEBAR_TAB_GAP: f32 = 4.0;
 const TITLEBAR_TAB_STRIP_PAD_X: f32 = 2.0;
 
 impl Workspace {
-    /// Shared glass capsule gradient and shadows for title-bar pill controls.
+    /// Shared glass capsule Oklab gradient and shadows for title-bar pill controls.
     fn titlebar_pill_style(theme: &Theme) -> (gpui::Background, gpui::Hsla, Vec<gpui::BoxShadow>) {
         let pill_bg = theme.title_bar_pill_bg();
         let pill_border = theme.title_bar_pill_border();
         let dark = pill_bg.lightness < 0.5;
-        let mut top = pill_bg;
-        let mut bottom = pill_bg;
-        if dark {
-            top.lightness = (pill_bg.lightness + 0.025).min(1.0);
-            bottom.lightness = (pill_bg.lightness - 0.015).max(0.0);
-        } else {
-            top.lightness = (pill_bg.lightness + 0.03).min(1.0);
-            bottom.lightness = (pill_bg.lightness - 0.025).max(0.0);
-        }
-        let pill_fill = gpui::linear_gradient(
-            180.,
-            gpui::linear_color_stop(top, 0.),
-            gpui::linear_color_stop(bottom, 1.),
-        );
+        let pill_fill = crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Active);
         let shadows = if dark {
             vec![
-                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.35))
-                    .blur_radius(px(3.)),
-                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.13))
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.38))
+                    .blur_radius(px(4.)),
+                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.14))
                     .blur_radius(px(7.))
                     .inset(),
-                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.11))
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.16))
                     .blur_radius(px(1.))
                     .inset(),
             ]
         } else {
             vec![
-                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.08))
-                    .blur_radius(px(3.)),
-                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.75))
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.09))
+                    .blur_radius(px(4.)),
+                gpui::BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.78))
                     .blur_radius(px(6.))
                     .inset(),
-                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.9))
+                gpui::BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.92))
                     .blur_radius(px(1.))
                     .inset(),
             ]
@@ -82,11 +69,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.global::<Theme>();
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
         let foreground = theme.foreground();
         let resting_fg = foreground.opacity(0.9);
         let icon_color = foreground.opacity(0.75);
         let chevron_color = foreground.opacity(0.65);
+        let pill_bg = theme.title_bar_pill_bg();
+        let dark = pill_bg.lightness < 0.5;
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
+        let hover_fill = crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Hover);
+        let hover_rim =
+            crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Hover);
+        let active_rim =
+            crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Active);
         let hover_shadows = shadows.clone();
 
         let icon_path = if view.trigger_remote {
@@ -95,6 +90,7 @@ impl Workspace {
             "icons/layers.svg"
         };
         let has_subtitle = view.trigger_subtitle.is_some();
+        let height = px(if has_subtitle { 34. } else { 32. });
         let label_block = if let Some(subtitle) = &view.trigger_subtitle {
             div()
                 .flex()
@@ -131,6 +127,73 @@ impl Workspace {
                 .child(view.trigger_label.clone())
         };
 
+        let content_row = || {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .pl(px(10.))
+                .pr(px(8.))
+                .child(
+                    gpui::svg()
+                        .path(icon_path)
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(icon_color),
+                )
+                .child(label_block)
+                .child(
+                    gpui::svg()
+                        .path("icons/chevron-down.svg")
+                        .size(px(12.))
+                        .flex_none()
+                        .text_color(chevron_color),
+                )
+        };
+
+        if glass {
+            let group_name: SharedString = "titlebar-buffer-switcher-group".into();
+            let mut inner = content_row()
+                .h_full()
+                .rounded(px(7.))
+                .rounded_smoothing_ios()
+                .group_hover(group_name.clone(), move |style| {
+                    style.bg(hover_fill).text_color(foreground)
+                });
+            if view.open {
+                inner = inner.bg(pill_fill).text_color(foreground);
+            }
+            let mut trigger = div()
+                .id("titlebar-buffer-switcher-trigger")
+                .group(group_name)
+                .p(px(1.))
+                .h(height)
+                .rounded(px(8.))
+                .rounded_smoothing_ios()
+                .bg(gpui::transparent_black())
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(resting_fg)
+                .cursor(gpui::CursorStyle::PointingHand)
+                .hover(move |style| style.bg(hover_rim).shadow(hover_shadows.clone()))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.open_app_menu = None;
+                        this.dismiss_tab_hover_popover();
+                        this.editor
+                            .update(cx, |editor, cx| editor.buffer_switcher_toggle(cx));
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(inner);
+            if view.open {
+                trigger = trigger.bg(active_rim).shadow(shadows);
+            }
+            return trigger;
+        }
+
         let mut trigger = div()
             .id("titlebar-buffer-switcher-trigger")
             .border_1()
@@ -142,13 +205,7 @@ impl Workspace {
                     .shadow(hover_shadows.clone())
                     .text_color(foreground)
             })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(7.))
-            .h(px(if has_subtitle { 34. } else { 32. }))
-            .pl(px(10.))
-            .pr(px(8.))
+            .h(height)
             .rounded(px(8.))
             .rounded_smoothing_ios()
             .text_size(px(12.5))
@@ -165,21 +222,7 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             )
-            .child(
-                gpui::svg()
-                    .path(icon_path)
-                    .size(px(14.))
-                    .flex_none()
-                    .text_color(icon_color),
-            )
-            .child(label_block)
-            .child(
-                gpui::svg()
-                    .path("icons/chevron-down.svg")
-                    .size(px(12.))
-                    .flex_none()
-                    .text_color(chevron_color),
-            );
+            .child(content_row().h_full());
         if view.open {
             trigger = trigger
                 .bg(pill_fill)
@@ -260,9 +303,57 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.global::<Theme>();
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
         let foreground = theme.foreground();
+        let pill_bg = theme.title_bar_pill_bg();
+        let dark = pill_bg.lightness < 0.5;
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
         let icon_color = foreground.opacity(0.75);
+        if glass {
+            let group_name: SharedString = "titlebar-new-tab-group".into();
+            let hover_rim =
+                crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Hover);
+            let hover_fill =
+                crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Hover);
+            return div()
+                .id("titlebar-new-workspace-tab")
+                .group(group_name.clone())
+                .occlude()
+                .flex_none()
+                .size(px(30.))
+                .p(px(1.))
+                .rounded(px(8.))
+                .rounded_smoothing_ios()
+                .bg(gpui::transparent_black())
+                .cursor(gpui::CursorStyle::PointingHand)
+                .hover(move |style| style.bg(hover_rim).shadow(shadows.clone()))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.open_app_menu = None;
+                        this.dismiss_tab_hover_popover();
+                        this.editor
+                            .update(cx, |editor, cx| editor.new_workspace_tab(cx));
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(7.))
+                        .rounded_smoothing_ios()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .group_hover(group_name, move |style| style.bg(hover_fill))
+                        .child(
+                            gpui::svg()
+                                .path("icons/plus.svg")
+                                .size(px(15.))
+                                .text_color(icon_color),
+                        ),
+                );
+        }
         div()
             .id("titlebar-new-workspace-tab")
             .occlude()
@@ -440,6 +531,127 @@ impl Workspace {
                 )
             })
             .child(close_button);
+
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        if glass {
+            let rest_rim = crate::glass::specular_rim_gradient(
+                dark,
+                if tab.active {
+                    crate::glass::RimIntensity::Active
+                } else {
+                    crate::glass::RimIntensity::Rest
+                },
+            );
+            let hover_rim =
+                crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Hover);
+            let rest_fill = if tab.active {
+                pill_fill
+            } else {
+                crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Rest)
+            };
+            let hover_fill =
+                crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Hover);
+            let hover_shadows = shadows.clone();
+
+            let inner = div()
+                .size_full()
+                .pl(px(6.))
+                .pr(px(7.))
+                .rounded(px(7.))
+                .rounded_smoothing_ios()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .bg(rest_fill)
+                .group_hover(tab_group.clone(), move |style| {
+                    style.bg(hover_fill).text_color(foreground)
+                })
+                .child(icon_el)
+                .child(label_el)
+                .child(trailing_slot);
+
+            let mut pill = div()
+                .id(("titlebar-buffer-tab", index))
+                .group(tab_group)
+                .relative()
+                .flex_none()
+                .w(px(TITLEBAR_TAB_WIDTH))
+                .h(px(32.))
+                .p(px(1.))
+                .rounded(px(8.))
+                .rounded_smoothing_ios()
+                .bg(if tab.active {
+                    rest_rim
+                } else {
+                    rest_rim.opacity(0.55)
+                })
+                .text_size(px(12.5))
+                .font_weight(if tab.active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if tab.active {
+                    if tab.dimmed { colors.dim } else { foreground }
+                } else {
+                    inactive_fg
+                })
+                .cursor(gpui::CursorStyle::PointingHand)
+                .hover(move |style| style.bg(hover_rim).shadow(hover_shadows.clone()))
+                .on_hover(cx.listener(move |this, &hovered, _window, cx| {
+                    if hovered {
+                        this.tab_popover_seq = this.tab_popover_seq.wrapping_add(1);
+                        this.tab_pill_hovered = Some(index);
+                        this.hovered_tab_popover = Some(index);
+                        cx.notify();
+                    } else if this.tab_pill_hovered == Some(index) {
+                        this.tab_pill_hovered = None;
+                        this.schedule_tab_hover_popover_close(cx);
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.open_app_menu = None;
+                        this.dismiss_tab_hover_popover();
+                        this.editor.update(cx, |editor, cx| {
+                            editor.titlebar_tab_activate(&target_left, cx)
+                        });
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                        this.open_app_menu = None;
+                        this.dismiss_tab_hover_popover();
+                        let pos = ev.position;
+                        this.editor.update(cx, |editor, cx| {
+                            editor.titlebar_tab_open_context_menu(&target_right, pos, cx)
+                        });
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Middle,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.open_app_menu = None;
+                        this.dismiss_tab_hover_popover();
+                        this.editor
+                            .update(cx, |editor, cx| editor.titlebar_tab_close(&target_mid, cx));
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(bounds_tracker)
+                .child(inner);
+
+            if tab.active {
+                pill = pill.shadow(shadows);
+            }
+            return pill;
+        }
 
         let mut pill = div()
             .id(("titlebar-buffer-tab", index))
@@ -625,6 +837,13 @@ impl Workspace {
                 )
             });
 
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let row_hover_bg = if glass {
+            crate::glass::interactive_row_hover_bg(colors.dim, dark)
+        } else {
+            hover_bg.into()
+        };
+
         let mut rows = div().w_full().flex().flex_col().gap(px(2.));
         for (row_idx, item) in tab.buffers.iter().enumerate() {
             let target = tab.target.clone();
@@ -640,7 +859,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(8.))
                 .cursor(gpui::CursorStyle::PointingHand)
-                .hover(move |s| s.bg(hover_bg))
+                .hover(move |s| s.bg(row_hover_bg))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _ev, _window, cx| {
@@ -677,8 +896,7 @@ impl Workspace {
             rows = rows.child(row);
         }
 
-        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
-        let mut card = div()
+        let card_body = div()
             .min_w(px(200.))
             .max_w(px(300.))
             .p(px(8.))
@@ -688,23 +906,16 @@ impl Workspace {
             .text_color(foreground)
             .child(header)
             .child(rows);
-        if glass {
-            card = card
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, hairline, true))
-                .rounded(px(12.))
-                .rounded_smoothing_ios()
-                .shadow(crate::glass::floating_shadows(dark));
+        let card = if glass {
+            crate::glass::floating_glass_panel(card_body, colors.mode_line_bg, px(12.), dark)
         } else {
-            card = card
+            card_body
                 .bg(colors.mode_line_bg)
                 .border_1()
                 .border_color(hairline)
                 .rounded_lg()
-                .shadow_md();
-        }
+                .shadow_md()
+        };
 
         // Invisible 6px top hover bridge connects the bottom of the tab pill to
         // the popover card so moving downward never flickers hover off.
@@ -864,16 +1075,12 @@ impl Workspace {
             .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation());
 
         let glass = cx.global::<crate::settings::Settings>().liquid_glass();
-        if glass {
-            panel = panel
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(colors.mode_line_bg, true))
-                .border_1()
-                .border_color(crate::glass::floating_border(dark, hairline, true))
-                .rounded(px(12.))
-                .rounded_smoothing_ios()
-                .shadow(crate::glass::floating_shadows(dark));
+        let row_hover_bg = if glass {
+            crate::glass::interactive_row_hover_bg(colors.dim, dark)
         } else {
+            hover_bg.into()
+        };
+        if !glass {
             panel = panel
                 .bg(colors.mode_line_bg)
                 .border_1()
@@ -926,7 +1133,7 @@ impl Workspace {
                     .justify_between()
                     .gap_2()
                     .cursor(gpui::CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(hover_bg))
+                    .hover(move |s| s.bg(row_hover_bg))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _ev, _window, cx| {
@@ -1087,7 +1294,7 @@ impl Workspace {
                         let mut item = base
                             .id(("buffer-switcher-row", sel_idx))
                             .cursor(gpui::CursorStyle::PointingHand)
-                            .hover(move |style| style.bg(hover_bg))
+                            .hover(move |style| style.bg(row_hover_bg))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _ev, _window, cx| {
@@ -1110,7 +1317,7 @@ impl Workspace {
                         if row.active && is_selected {
                             item = item.bg(active_selected_bg);
                         } else if is_selected {
-                            item = item.bg(hover_bg);
+                            item = item.bg(row_hover_bg);
                         } else if row.active {
                             item = item.bg(active_bg);
                         }
@@ -1165,13 +1372,19 @@ impl Workspace {
             }
         }
 
+        let panel_shell = if glass {
+            crate::glass::floating_glass_panel(panel, colors.mode_line_bg, px(12.), dark)
+        } else {
+            panel
+        };
+
         gpui::deferred(
             div()
                 .occlude()
                 .absolute()
                 .top(TITLE_BAR_HEIGHT - px(2.))
                 .left_0()
-                .child(panel),
+                .child(panel_shell),
         )
         .priority(1)
         .into_any_element()
