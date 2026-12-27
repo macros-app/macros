@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useTheme, ThemeToggle } from "../components/ThemeProvider";
 import s from "./home.module.css";
 
-type CapKey = "scheme" | "terminal" | "magit" | "org" | "modal" | "charts";
+type CapKey = "scheme" | "terminal" | "magit" | "org" | "modal" | "charts" | "hex";
 
 type Cap = {
   key: CapKey;
@@ -77,6 +77,16 @@ const CAPS: Cap[] = [
     lightSrc: "/screenshots/home-charts-light.png",
     darkSrc: "/screenshots/home-charts-dark.png",
     alt: "Macros *plot* buffer displaying a shaded normal distribution curve rendered from braille characters.",
+  },
+  {
+    key: "hex",
+    title: "Hex editor",
+    meta: "hex.scm",
+    body: "Binary files open as color-coded hex and ASCII columns with byte-pattern search, overwrite or insert editing, and a live data inspector.",
+    caption: "icon-256.png · color-coded bytes & data inspector",
+    lightSrc: "/screenshots/home-hex-light.png",
+    darkSrc: "/screenshots/home-hex-dark.png",
+    alt: "Macros hex editor displaying a PNG file with color-coded bytes, ASCII column, matched IHDR chunk header, and live data inspector.",
   },
 ];
 

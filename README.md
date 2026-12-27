@@ -10,11 +10,14 @@ Macros is a code editor that works like Emacs, renders on the GPU, and is script
 - **Your keys.** Emacs bindings by default, or evil (Vim) or helix modal editing.
 - **The usual tools.** A Magit-style git porcelain, Org mode with agenda, capture, tables, and babel, language servers for other languages, a debugger (DAP), Helm, Dired, a text web browser (skim), an RSS/Atom feed reader, and a VT terminal in a buffer.
 - **Spreadsheets.** Open a CSV, TSV, or `.xlsx` as a grid with formulas, number formats, and conditional highlighting, then flip back to the raw text with one key.
+- **Hex editor.** Binary files open as color-coded hex and ASCII columns with byte-pattern search, in-place overwrite or insert editing, and a live data inspector.
 - **Charts made of text.** Sparklines, bars, line and scatter plots, histograms, distributions, and heatmaps drawn with braille and block glyphs. Because a chart is just text, it works anywhere text does: an Org file, a dashboard, the REPL.
 
 ![An Org file charting a table as bars and plotting a normal distribution from a Steel source block](docs/screenshots/plots.png)
 
 ![A CSV of orders open as a grid: currency and percent formats, late and pending statuses colored, and a SUMIFS summary being edited with its references outlined](docs/screenshots/grid.png)
+
+![A PNG file open in the hex editor: bytes colored by kind, ASCII column, matched IHDR chunk header selected, and the data inspector at the bottom](docs/screenshots/hex.png)
 
 ## Getting it
 

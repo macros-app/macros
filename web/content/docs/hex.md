@@ -9,6 +9,8 @@ Any file that isn't text opens as a **hex buffer**: with <kbd>C-x C-f</kbd>, fro
 
 Each row shows an offset, the bytes in hex, and the same bytes as ASCII. Bytes are coloured by kind: NUL, printable, whitespace, other control characters, and bytes with the high bit set. The strip at the bottom shows where point is, whether you're overwriting or inserting, and the **data inspector**: the bytes at point read as binary, `u8`/`i8` through `u64`/`i64`, `f32`, `f64`, and UTF-8.
 
+![A PNG file open in the hex editor: bytes colored by kind, ASCII column, matched IHDR chunk header selected, and the data inspector at the bottom.](/screenshots/hex-editor.png)
+
 To open any file as hex, text included, use <kbd>M-x hex-find-file-prompt</kbd>. <kbd>M-x hex-mode</kbd> shows the current text buffer as hex, and <kbd>C-c C-t</kbd> switches back to text when the bytes are valid UTF-8.
 
 ## Typing
