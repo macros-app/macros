@@ -351,7 +351,7 @@ fn leader_sequences_pass_through_the_grid(cx: &mut TestAppContext) {
 fn scheme_reads_grid_state(cx: &mut TestAppContext) {
     let (ed, _f) = setup(cx, CSV, true);
     keys(&ed, cx, "j l");
-    assert_eq!(eval(&ed, cx, "(grid-buffer?)"), "#true");
+    assert_eq!(eval(&ed, cx, "(grid-buffer?)"), "#t");
     assert_eq!(eval(&ed, cx, "(grid-cursor)"), "(1 1)");
     assert_eq!(eval(&ed, cx, "(grid-dimensions)"), "(4 3)");
     assert_eq!(eval(&ed, cx, "(grid-current-value)"), "\"3\"");

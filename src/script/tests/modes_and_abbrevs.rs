@@ -82,7 +82,7 @@ mod abbrev_lib {
                 &engine,
                 r#"(cdr (assoc 'system (abbrev-symbol "x" 'global-abbrev-table)))"#
             ),
-            "#true"
+            "#t"
         );
     }
 
@@ -118,7 +118,7 @@ mod abbrev_lib {
                 &engine,
                 r#"(cdr (assoc 'system (abbrev-symbol "fnr" 'rust-mode-abbrev-table)))"#
             ),
-            "#true"
+            "#t"
         );
         // …and a definition naming its own :system keeps that value.
         engine
@@ -132,7 +132,7 @@ mod abbrev_lib {
                 &engine,
                 r#"(cdr (assoc 'system (abbrev-symbol "gom" 'go-mode-abbrev-table)))"#
             ),
-            "#false"
+            "#f"
         );
     }
 
@@ -219,7 +219,7 @@ mod abbrev_lib {
     fn abbrev_mode_toggles_per_buffer_with_a_lighter() {
         let engine = engine();
         // Off by default; the CAPF declines.
-        assert_eq!(v(&engine, "(abbrev--on?)"), "#false");
+        assert_eq!(v(&engine, "(abbrev--on?)"), "#f");
         assert_eq!(v(&engine, r#"(abbrev-capf "te")"#), "()");
         // The mode stack is the truth: enabling queues EnableMinorMode (the
         // " abbrev" lighter renders from the stack entry).
@@ -236,7 +236,7 @@ mod abbrev_lib {
             minor_modes: "abbrev-mode".into(),
             ..Default::default()
         });
-        assert_eq!(v(&engine, "(abbrev--on?)"), "#true");
+        assert_eq!(v(&engine, "(abbrev--on?)"), "#t");
         // …and toggling again removes the stack entry.
         let out = engine.eval("(abbrev-mode)").unwrap();
         assert!(
@@ -295,7 +295,7 @@ mod abbrev_lib {
             .unwrap();
         assert_eq!(
             v(&engine, r#"(abbrev-symbol "teh" 'global-abbrev-table)"#),
-            "#false"
+            "#f"
         );
         assert!(
             out.commands
@@ -322,7 +322,7 @@ mod abbrev_lib {
                 &engine,
                 r#"(string=? (nth *abbrev-last* 3) (current-buffer))"#
             ),
-            "#true"
+            "#t"
         );
         // The prefix mark is armed by abbrev-prefix-mark (a hyphen insert is
         // queued), tagged with its buffer, and consumed on expand.
@@ -333,7 +333,7 @@ mod abbrev_lib {
                 &engine,
                 r#"(string=? (nth *abbrev--prefix-mark* 1) (current-buffer))"#
             ),
-            "#true"
+            "#t"
         );
         assert!(
             out.commands
@@ -379,7 +379,7 @@ mod abbrev_lib {
         );
         assert_eq!(
             v(&engine, r#"(abbrev-symbol "AAA" 'global-abbrev-table)"#),
-            "#false"
+            "#f"
         );
     }
 
@@ -487,7 +487,7 @@ mod abbrev_lib {
                 &engine,
                 r#"(cdr (assoc 'system (abbrev-symbol "a" 'global-abbrev-table)))"#
             ),
-            "#true"
+            "#t"
         );
         engine
             .eval(r#"(define-abbrev 'global-abbrev-table "b" "explicit" #f '(:system #f))"#)
@@ -497,14 +497,14 @@ mod abbrev_lib {
                 &engine,
                 r#"(cdr (assoc 'system (abbrev-symbol "b" 'global-abbrev-table)))"#
             ),
-            "#false"
+            "#f"
         );
         // after-init-hook ends the phase (no saved file here)…
         engine
             .eval(r#"(set-abbrev-file-name "/nonexistent-abbrev-test.scm")"#)
             .unwrap();
         engine.eval(r#"(abbrev--after-init)"#).unwrap();
-        assert_eq!(v(&engine, "*abbrev--init-phase*"), "#false");
+        assert_eq!(v(&engine, "*abbrev--init-phase*"), "#f");
         // …and defines from then on are user abbrevs.
         engine
             .eval(r#"(define-abbrev 'global-abbrev-table "c" "user")"#)
@@ -514,7 +514,7 @@ mod abbrev_lib {
                 &engine,
                 r#"(cdr (assoc 'system (abbrev-symbol "c" 'global-abbrev-table)))"#
             ),
-            "#false"
+            "#f"
         );
     }
 
@@ -568,7 +568,7 @@ mod abbrev_lib {
                (abbrev--after-init)"#,
             )
             .unwrap();
-        assert_eq!(v(&engine, "*abbrev--init-phase*"), "#false");
+        assert_eq!(v(&engine, "*abbrev--init-phase*"), "#f");
         assert_eq!(
             v(
                 &engine,
@@ -684,7 +684,7 @@ mod abbrev_lib {
             .unwrap();
         let out = engine.eval("(unexpand-abbrev)").unwrap();
         assert_eq!(expand_edits(&out), (0, 3, "teh".to_string()));
-        assert_eq!(v(&engine, "*abbrev-last*"), "#false");
+        assert_eq!(v(&engine, "*abbrev-last*"), "#f");
         // A second unexpand has nothing to undo.
         let out = engine.eval("(unexpand-abbrev)").unwrap();
         assert!(!edits(&out), "{:?}", out.commands);
@@ -704,7 +704,7 @@ mod abbrev_lib {
             .unwrap();
         let out = engine.eval("(expand-abbrev)").unwrap();
         // The mark is consumed…
-        assert_eq!(v(&engine, "*abbrev--prefix-mark*"), "#false");
+        assert_eq!(v(&engine, "*abbrev--prefix-mark*"), "#f");
         // …and the queued edit replaces the hyphen AND the abbrev (2..6),
         // leaving the prefix: "x the".
         assert_eq!(expand_edits(&out), (2, 6, "the".to_string()));
@@ -860,10 +860,10 @@ mod minor_mode_lib {
                                               (cons 'keymap '())))"#,
             )
             .unwrap();
-        assert_eq!(v(&engine, "(minor-mode--registered? 'test-mode)"), "#true");
-        assert_eq!(v(&engine, "(minor-mode--registered? 'nope)"), "#false");
+        assert_eq!(v(&engine, "(minor-mode--registered? 'test-mode)"), "#t");
+        assert_eq!(v(&engine, "(minor-mode--registered? 'nope)"), "#f");
         assert_eq!(v(&engine, "(minor-mode-lighter 'test-mode)"), "\" Tst\"");
-        assert_eq!(v(&engine, "(minor-mode-init-value 'test-mode)"), "#false");
+        assert_eq!(v(&engine, "(minor-mode-init-value 'test-mode)"), "#f");
     }
 
     #[test]
@@ -874,14 +874,14 @@ mod minor_mode_lib {
             .eval(r#"(minor-mode--register! 'm1 (list (cons 'lighter "") (cons 'init-value #f) (cons 'keymap '())))"#)
             .unwrap();
         // Off while the snapshot's stack carries no minor modes.
-        assert_eq!(v(&engine, "(minor-mode--on? 'm1)"), "#false");
+        assert_eq!(v(&engine, "(minor-mode--on? 'm1)"), "#f");
         // On: the mode is a stack entry, published as the snapshot's
         // space-joined minor_modes.
         engine.set_snapshot(EditorSnapshot {
             minor_modes: "m1".into(),
             ..Default::default()
         });
-        assert_eq!(v(&engine, "(minor-mode--on? 'm1)"), "#true");
+        assert_eq!(v(&engine, "(minor-mode--on? 'm1)"), "#t");
         // Enable/disable queue the Rust stack commands; the toggle itself is
         // idempotent at the Scheme layer (no command when already off).
         let on = engine.eval(r#"(enable-minor-mode "m1")"#).unwrap();
@@ -975,7 +975,7 @@ mod minor_mode_lib {
         );
         // Explicit arg semantics against a live snapshot: #f disables, 1 is a
         // no-op when already on, 0 disables.
-        engine.eval("(test-mode #false)").unwrap();
+        engine.eval("(test-mode #f)").unwrap();
         let out = engine.eval("(test-mode 1)").unwrap();
         assert!(
             !out.commands
@@ -1032,7 +1032,7 @@ mod minor_mode_lib {
         let out = engine
             .eval("(list (twice-mode) (twice-mode) (minor-mode-enabled? 'twice-mode))")
             .unwrap();
-        assert_eq!(out.value.as_deref(), Some("(#true #false #false)"));
+        assert_eq!(out.value.as_deref(), Some("(#t #f #f)"));
         assert_eq!(v(&engine, "*flips*"), "2");
         let toggles: Vec<_> = out
             .commands
@@ -1048,7 +1048,7 @@ mod minor_mode_lib {
         // as is a direct primitive call.
         assert_eq!(
             v(&engine, "(twice-mode 1) (minor-mode-enabled? 'twice-mode)"),
-            "#true"
+            "#t"
         );
         assert_eq!(
             v(
@@ -1059,15 +1059,15 @@ mod minor_mode_lib {
         );
         // A fresh script starts from the snapshot alone: the previous jobs'
         // toggles were never applied here, so the stack (empty) is the truth.
-        assert_eq!(v(&engine, "(minor-mode-enabled? 'twice-mode)"), "#false");
+        assert_eq!(v(&engine, "(minor-mode-enabled? 'twice-mode)"), "#f");
         engine.set_snapshot(EditorSnapshot {
             minor_modes: "twice-mode".into(),
             ..Default::default()
         });
-        assert_eq!(v(&engine, "(minor-mode-enabled? 'twice-mode)"), "#true");
+        assert_eq!(v(&engine, "(minor-mode-enabled? 'twice-mode)"), "#t");
         assert_eq!(
             v(&engine, "(twice-mode 0) (minor-mode-enabled? 'twice-mode)"),
-            "#false"
+            "#f"
         );
         // After a buffer switch, toggles target the new buffer, so the
         // (old buffer's) reads don't pick them up.
@@ -1077,7 +1077,7 @@ mod minor_mode_lib {
                 &engine,
                 r#"(switch-to-buffer "other") (twice-mode 1) (minor-mode-enabled? 'twice-mode)"#
             ),
-            "#false"
+            "#f"
         );
     }
 
@@ -1179,7 +1179,7 @@ mod minor_mode_lib {
         engine
             .eval(r#"(define-minor-mode smoke-mode "d." :lighter " Sm")"#)
             .unwrap();
-        assert_eq!(v(&engine, "(minor-mode-enabled? 'smoke-mode)"), "#false");
+        assert_eq!(v(&engine, "(minor-mode-enabled? 'smoke-mode)"), "#f");
         // Toggling queues the Rust stack command; the reported state follows
         // the snapshot's minor_modes (the editor's stack).
         let out = engine.eval("(smoke-mode)").unwrap();
@@ -1192,7 +1192,7 @@ mod minor_mode_lib {
             minor_modes: "smoke-mode".into(),
             ..Default::default()
         });
-        assert_eq!(v(&engine, "(minor-mode-enabled? 'smoke-mode)"), "#true");
+        assert_eq!(v(&engine, "(minor-mode-enabled? 'smoke-mode)"), "#t");
     }
 
     #[test]
@@ -1512,11 +1512,11 @@ mod auto_mode_lib {
     #[test]
     fn regex_valid_distinguishes_bad_pattern() {
         let engine = engine();
-        assert_eq!(v(&engine, r#"(regex-valid? "\\.el$")"#), "#true");
+        assert_eq!(v(&engine, r#"(regex-valid? "\\.el$")"#), "#t");
         // NOTE: Emacs `\'` compiles here (redundant punctuation escapes are
         // allowed) — the dialect gotcha is match semantics, not compile. Use a
         // genuinely invalid pattern: unclosed bracket class.
-        assert_eq!(v(&engine, r#"(regex-valid? "[a-")"#), "#false");
+        assert_eq!(v(&engine, r#"(regex-valid? "[a-")"#), "#f");
     }
 
     #[test]
@@ -1538,7 +1538,7 @@ mod auto_mode_lib {
         );
         assert_eq!(v(&engine, "(length *auto-mode-alist*)"), "1");
         // No match → #f.
-        assert_eq!(v(&engine, r#"(auto-mode--match "/tmp/x/a.bar")"#), "#false");
+        assert_eq!(v(&engine, r#"(auto-mode--match "/tmp/x/a.bar")"#), "#f");
         // The live path is Rust: each add-auto-mode queues an AddAutoMode.
         // The table stores the COMMAND name verbatim — open_file dispatches to
         // it via eval-string, so derived-mode bodies and bundled wiring run.
@@ -1597,7 +1597,7 @@ mod auto_mode_lib {
         // The bad entry must NOT be registered (either table).
         assert_eq!(
             v(&engine, r#"(member "[a-" (map car *auto-mode-alist*))"#),
-            "#false"
+            "#f"
         );
         // The LATER entry from the SAME eval still landed.
         assert_eq!(
@@ -1702,7 +1702,7 @@ mod mode_local_lib {
         // Explicitly-set #f is a hit, not "unset" (values are stored wrapped).
         assert_eq!(
             v(&engine, r#"(mode-local-value "a-mode" 'disabled 'unset)"#),
-            "#false"
+            "#f"
         );
         // Symbol mode names normalize to the same slot.
         assert_eq!(
@@ -1886,8 +1886,8 @@ mod mode_local_lib {
         // A hand-made cycle terminates at the default instead of looping.
         assert_eq!(v(&engine, r#"(mode-local-value "cyc-x" 'v 42)"#), "42");
         // Unregistered modes have no parent; fundamental is the root.
-        assert_eq!(v(&engine, r#"(mode-parent "never-registered")"#), "#false");
-        assert_eq!(v(&engine, r#"(mode-parent "fundamental")"#), "#false");
+        assert_eq!(v(&engine, r#"(mode-parent "never-registered")"#), "#f");
+        assert_eq!(v(&engine, r#"(mode-parent "fundamental")"#), "#f");
         // A bad mode-name type errors clearly instead of failing inside
         // string=?.
         assert!(engine.eval(r#"(mode-local-value 42 'v 0)"#).is_err());

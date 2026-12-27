@@ -67,7 +67,7 @@ mod plot_tests {
                 &e,
                 "(plot-test-valid? (plot-bars (list (list \"a\" 4) (list 'b 1.5)) 'colors #t))"
             ),
-            "#true"
+            "#t"
         );
     }
 
@@ -96,7 +96,7 @@ mod plot_tests {
         let lines = "(plot-lines (list (list \"a\" (list 0 1 2 3)) (list \"b\" (list 3 2 1 0))) 'width 20 'height 5 'title \"t\")";
         // title + 5 canvas rows + axis + x labels + legend
         assert_eq!(rows(lines), "9");
-        assert_eq!(value(&e, &format!("(plot-test-valid? {lines})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {lines})")), "#t");
         let text = value(&e, &format!("(plot-text {lines})"));
         assert!(text.contains('┤') && text.contains('└'), "{text}");
         assert!(text.contains("■ a") && text.contains("■ b"), "{text}");
@@ -109,7 +109,7 @@ mod plot_tests {
 
         // (x y) points; one named series → no legend by default.
         let scatter = "(plot-scatter (list (list \"s\" (list (list 0 0) (list 5 5) (list 10 2)))) 'width 10 'height 3)";
-        assert_eq!(value(&e, &format!("(plot-test-valid? {scatter})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {scatter})")), "#t");
         assert_eq!(rows(scatter), "5");
         // Bare y-values are a single unnamed series with no legend.
         assert_eq!(rows("(plot-lines (list 5 5 5) 'width 10 'height 3)"), "5");
@@ -119,7 +119,7 @@ mod plot_tests {
     fn histogram_counts_land_in_bins() {
         let e = engine_with("", 0);
         let h = "(plot-histogram (list 0 0 0 0 1 1 9) 'bins 2 'bin-width 2 'height 2)";
-        assert_eq!(value(&e, &format!("(plot-test-valid? {h})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {h})")), "#t");
         let text = value(&e, &format!("(plot-text {h})"));
         // 6 values in the low bin, 1 in the high bin; the count axis rounds
         // up to 10 so its top is labeled (6/10 and 1/10 of 16 eighths).
@@ -135,7 +135,7 @@ mod plot_tests {
     fn heatmap_cell_and_half_modes() {
         let e = engine_with("", 0);
         let cell = "(plot-heatmap (list (list 0 5) (list 10 #f)) 'row-labels (list \"r1\" \"r2\") 'col-labels (list \"a\" \"b\"))";
-        assert_eq!(value(&e, &format!("(plot-test-valid? {cell})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {cell})")), "#t");
         let spans = value(&e, &format!("(plot-spans {cell} 0)"));
         assert!(
             spans.contains("plot-heat-0-bg") && spans.contains("plot-heat-7-bg"),
@@ -145,7 +145,7 @@ mod plot_tests {
         assert_eq!(value(&e, &format!("(length {cell})")), "4");
 
         let half = "(plot-heatmap (list (list 0 1) (list 1 0) (list 0 0)) 'mode 'half 'scale #f)";
-        assert_eq!(value(&e, &format!("(plot-test-valid? {half})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {half})")), "#t");
         // 3 data rows → 2 text rows; the first pairs distinct top/bottom faces.
         assert_eq!(
             value(&e, &format!("(map plot-row-text {half})")),
@@ -174,7 +174,7 @@ mod plot_tests {
         let e = engine_with("", 0);
         // y = x over 0…10, shaded 5…10: the fill sits only in the right half.
         let p = "(plot-function (lambda (x) x) 0 10 'width 10 'height 2 'shade (list 5 10))";
-        assert_eq!(value(&e, &format!("(plot-test-valid? {p})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {p})")), "#t");
         let text = value(&e, &format!("(plot-text {p})"));
         let lines: Vec<&str> = text.trim_matches('"').split("\\n").collect();
         // 2 canvas rows + axis + x labels; y axis rounded out to 0…10.
@@ -223,7 +223,7 @@ mod plot_tests {
         // 1/x is ±inf at 0 and sqrt of a negative isn't real: both become gaps,
         // and the y range comes only from the finite samples.
         let p = "(plot-function (list (list \"inv\" (lambda (x) (if (= x 0) (/ 1.0 0.0) (/ 1.0 x)))) (list \"half\" (lambda (x) (if (< x 0) #f (* 0.5 x))))) -2 2 'width 12 'height 4)";
-        assert_eq!(value(&e, &format!("(plot-test-valid? {p})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {p})")), "#t");
         let text = value(&e, &format!("(plot-text {p})"));
         assert!(text.contains("■ inv") && text.contains("■ half"), "{text}");
         let spans = value(&e, &format!("(plot-spans {p} 0)"));
@@ -237,7 +237,7 @@ mod plot_tests {
     fn normal_plot_titles_ticks_and_probability() {
         let e = engine_with("", 0);
         let p = "(plot-normal 0 1 'width 49 'height 6 'shade (list -1 1))";
-        assert_eq!(value(&e, &format!("(plot-test-valid? {p})")), "#true");
+        assert_eq!(value(&e, &format!("(plot-test-valid? {p})")), "#t");
         let text = value(&e, &format!("(plot-text {p})"));
         let lines: Vec<&str> = text.trim_matches('"').split("\\n").collect();
         assert!(
@@ -292,7 +292,7 @@ mod plot_tests {
         let e = engine_with("", 0);
         let valid = |q: &str| value(&e, &format!("(plot-test-valid? {q})"));
         // Infinite values are dropped, not crashes or squashed axes.
-        assert_eq!(valid("(plot-histogram (list 1 2 (/ 1.0 0.0)))"), "#true");
+        assert_eq!(valid("(plot-histogram (list 1 2 (/ 1.0 0.0)))"), "#t");
         let lines = value(
             &e,
             "(plot-text (plot-lines (list 1 (/ 1.0 0.0) 3) 'width 10 'height 3))",
@@ -301,16 +301,13 @@ mod plot_tests {
         // A pinned y-min above every data point, and a reversed x range.
         assert_eq!(
             valid("(plot-lines (list 1 2 3) 'y-min 5 'width 10 'height 3)"),
-            "#true"
+            "#t"
         );
-        assert_eq!(
-            valid("(plot-function sin 6 -6 'width 10 'height 3)"),
-            "#true"
-        );
+        assert_eq!(valid("(plot-function sin 6 -6 'width 10 'height 3)"), "#t");
         // All-equal values at a magnitude where ±1 rounds away.
         assert_eq!(
             valid("(plot-lines (list 1e17 1e17) 'width 10 'height 3)"),
-            "#true"
+            "#t"
         );
         // A normal with no spread is an error, not a blank chart.
         assert!(e.eval("(plot-normal 0 0)").is_err());
@@ -464,7 +461,7 @@ mod org_plot_tests {
                 &e,
                 r#"(starts-with? (org--run-src "scheme" "(car '())") "Error: ")"#
             ),
-            "#true"
+            "#t"
         );
         // A plot comes back as its rows.
         assert_eq!(
@@ -472,7 +469,7 @@ mod org_plot_tests {
                 &e,
                 r#"(org--styled-rows? (org--run-src "scheme" "(plot-bars (list (list \"a\" 1) (list \"b\" 2)))"))"#
             ),
-            "#true"
+            "#t"
         );
     }
 
@@ -514,7 +511,7 @@ mod org_plot_tests {
             "no chart face painted: {commands:?}"
         );
         // An unknown results line is still plain.
-        assert_eq!(val(&e, r#"(org--chart-line ": hello")"#), "#false");
+        assert_eq!(val(&e, r#"(org--chart-line ": hello")"#), "#f");
     }
 
     #[test]

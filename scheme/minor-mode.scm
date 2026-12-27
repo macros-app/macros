@@ -142,94 +142,63 @@
 ;; includes the colon, so `:lighter` and `':lighter` are eq, and any
 ;; colon-prefixed symbol that survives peeling is an UNSUPPORTED keyword —
 ;; loud error at expansion, not silent body forms.
+;; Runtime helper invoked by `define-minor-mode` after keyword peeling.
+(define (minor-mode--define! name-sym doc-str lighter init-value keymap global raw-body body-thunk)
+  (for-each (lambda (item)
+              (when (and (symbol? item)
+                         (starts-with? (symbol->string item) ":"))
+                (error "define-minor-mode: unsupported keyword:" item)))
+            raw-body)
+  (unless (string? doc-str)
+    (error "define-minor-mode: DOC must be a string:" doc-str))
+  (let ((mode-name (symbol->string name-sym))
+        (global? (if global #t #f)))
+    (eval (list 'define
+                (string->symbol (string-append mode-name "-map"))
+                (list 'quote keymap)))
+    (minor-mode--install-scoped-keys name-sym keymap)
+    ((if global? register-global-minor-mode-def register-minor-mode-def)
+     mode-name lighter init-value)
+    (minor-mode--register!
+     name-sym
+     (list (cons 'lighter lighter)
+           (cons 'init-value init-value)
+           (cons 'global global?)
+           (cons 'keymap keymap)
+           (cons 'doc doc-str)
+           (cons 'body body-thunk)))
+    (register-command name-sym)))
+
+(define-syntax define-minor-mode--parse
+  (syntax-rules (:lighter :init-value :keymap :global)
+    [(_ name doc lighter init-value keymap global (body ...) ())
+     (begin
+       (minor-mode--define! 'name doc lighter init-value 'keymap global
+                            '(body ...) (lambda () body ... #f))
+       (define name (lambda arg (minor-mode--toggle 'name arg))))]
+    [(_ name doc _ init-value keymap global (body ...) (:lighter v rest ...))
+     (define-minor-mode--parse name doc v init-value keymap global (body ...) (rest ...))]
+    [(_ name doc lighter _ keymap global (body ...) (:init-value v rest ...))
+     (define-minor-mode--parse name doc lighter v keymap global (body ...) (rest ...))]
+    [(_ name doc lighter init-value _ global (body ...) (:keymap v rest ...))
+     (define-minor-mode--parse name doc lighter init-value v global (body ...) (rest ...))]
+    [(_ name doc lighter init-value keymap _ (body ...) (:global v rest ...))
+     (define-minor-mode--parse name doc lighter init-value keymap v (body ...) (rest ...))]
+    [(_ name doc lighter init-value keymap global (body ...) (:lighter))
+     (error "define-minor-mode: keyword needs a value:" ':lighter)]
+    [(_ name doc lighter init-value keymap global (body ...) (:init-value))
+     (error "define-minor-mode: keyword needs a value:" ':init-value)]
+    [(_ name doc lighter init-value keymap global (body ...) (:keymap))
+     (error "define-minor-mode: keyword needs a value:" ':keymap)]
+    [(_ name doc lighter init-value keymap global (body ...) (:global))
+     (error "define-minor-mode: keyword needs a value:" ':global)]
+    [(_ name doc lighter init-value keymap global (body ...) (item rest ...))
+     (define-minor-mode--parse name doc lighter init-value keymap global (body ... item) (rest ...))]))
+
 (define-syntax define-minor-mode
-  (lambda (stx)
-    (syntax-case stx ()
-      [(_ name doc rest ...)
-       (let* ((mode-name (symbol->string (syntax->datum #'name)))
-              ;; syntax->datum is SHALLOW: nested lists (e.g. the :keymap
-              ;; alist) stay Syntax-wrapped, and dotted pairs cannot appear
-              ;; in macro arguments at all (the expander refuses improper
-              ;; lists) — hence :keymap bindings are 2-lists (CHORD COMMAND).
-              (items (syntax->datum #'(rest ...)))
-              (items (let deep ((x items))
-                       (cond ((syntax? x) (deep (syntax->datum x)))
-                             ((null? x) '())
-                             ((pair? x) (cons (deep (car x)) (deep (cdr x))))
-                             (else x))))
-              (parsed (let peel ((items items) (kws '()) (body '()))
-                        (cond ((null? items)
-                               (cons (reverse body) (reverse kws)))
-                              ((and (pair? items)
-                                    (memq (car items)
-                                          '(:lighter :init-value :keymap :global))
-                                    (pair? (cdr items)))
-                               (peel (cddr items)
-                                     (cons (list (car items) (cadr items)) kws)
-                                     body))
-                              ((memq (car items) '(:lighter :init-value :keymap :global))
-                               (error "define-minor-mode: keyword needs a value:"
-                                      (car items)))
-                              ((and (pair? items)
-                                    (symbol? (car items))
-                                    (starts-with? (symbol->string (car items)) ":"))
-                               ;; Keeps scanning THROUGH the body, so a stray
-                               ;; keyword after the first body form still errors
-                               ;; loudly instead of being absorbed as body.
-                               (error "define-minor-mode: unsupported keyword:"
-                                      (car items)))
-                              (else (peel (cdr items) kws (cons (car items) body))))))
-              (body (car parsed))
-              (kws (cdr parsed))
-              (doc-str (syntax->datum #'doc)))
-         ;; Expander-time code can only call PRIMITIVES — module defines
-         ;; don't exist yet at macro-expansion (compile) time.
-         (define (kwval kws key default)
-           (cond ((null? kws) default)
-                 ((eq? (caar kws) key) (cadar kws))
-                 (else (kwval (cdr kws) key default))))
-         (unless (string? doc-str)
-           (error "define-minor-mode: DOC must be a string:" doc-str))
-         (let ((lighter (kwval kws ':lighter ""))
-               (init-value (kwval kws ':init-value #f))
-               (keymap (kwval kws ':keymap '()))
-               (global (if (kwval kws ':global #f) #t #f))
-               (name-sym (syntax->datum #'name)))
-           ;; The whole expansion is a constructed datum returned from the
-           ;; transformer — defines land in the caller's scope (probe:
-           ;; syntax_probe2 :: probe_whole_datum_splice). A procedural-macro
-           ;; template cannot contain a dotted list, so the toggle command is
-           ;; (lambda arg …) — rest-args — plus an explicit register-command,
-           ;; exactly what define-command expands to.
-           (list 'begin
-                 (list 'define
-                       (string->symbol (string-append mode-name "-map"))
-                       (list 'quote keymap))
-                 (list 'minor-mode--install-scoped-keys (list 'quote name-sym)
-                       (list 'quote keymap))
-                 ;; The Rust-side definition: stack entry (or global layer)
-                 ;; + lighter + :init-value handling. "" lighter = none.
-                 (list (if global
-                           'register-global-minor-mode-def
-                           'register-minor-mode-def)
-                       mode-name lighter init-value)
-                 (list 'minor-mode--register!
-                       (list 'quote name-sym)
-                       (list 'list
-                             (list 'cons ''lighter lighter)
-                             (list 'cons ''init-value init-value)
-                             (list 'cons ''global global)
-                             (list 'cons ''keymap (list 'quote keymap))
-                             (list 'cons ''doc doc-str)
-                             (list 'cons ''body
-                                   (cons 'lambda
-                                         (cons '()
-                                               (append body (list #f)))))))
-                 (list 'define name-sym
-                       (list 'lambda 'arg
-                             (list 'minor-mode--toggle
-                                   (list 'quote name-sym) 'arg)))
-                 (list 'register-command (list 'quote name-sym)))))])))
+  (syntax-rules ()
+    [(_ name doc rest ...)
+     (define-minor-mode--parse name doc "" #f () #f () (rest ...))]))
 
 ;; --- globalized minor modes ---------------------------------------------------
 ;; (define-globalized-minor-mode GLOBAL-MODE MODE TURN-ON [KEYWORD VAL]... [BODY])

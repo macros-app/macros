@@ -481,8 +481,7 @@ fn regression_save_as_xlsx_strands_an_in_flight_scheme_call(cx: &mut TestAppCont
     scheme(
         &ed,
         cx,
-        "(begin (define-grid-helper (spin n) (if (= n 0) 42 (spin (- n 1))))
-                (define-grid-function (SLOW x) (spin 3000000)))",
+        "(define-grid-function (SLOW x) (begin (time/sleep-ms 250) 42))",
     );
     scheme(&ed, cx, "(grid-set-cells (list (list 1 3 \"=SLOW(1)\")))");
     // The call is still running on the grid-function thread.
@@ -508,8 +507,7 @@ fn regression_control_slow_call_resolves_without_save_as(cx: &mut TestAppContext
     scheme(
         &ed,
         cx,
-        "(begin (define-grid-helper (spin n) (if (= n 0) 42 (spin (- n 1))))
-                (define-grid-function (SLOW x) (spin 3000000)))",
+        "(define-grid-function (SLOW x) (begin (time/sleep-ms 250) 42))",
     );
     scheme(&ed, cx, "(grid-set-cells (list (list 1 3 \"=SLOW(1)\")))");
     assert_ne!(cell(&ed, cx, 1, 3), "42");

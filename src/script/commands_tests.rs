@@ -33,7 +33,7 @@ fn http_requests_pair_up_flat_headers() {
             r#"({name} "PATCH" "https://example.com/x" (list "a" "1" "b" "2" "dangling") "{{}}" 'on-reply)"#
         );
         let out = engine.eval(&src).unwrap();
-        assert_eq!(out.value.as_deref(), Some("#true"));
+        assert_eq!(out.value.as_deref(), Some("#t"));
         match out.commands.as_slice() {
             [EditorCommand::HttpRequest(r)] => {
                 assert_eq!(r.method, "PATCH");
@@ -138,7 +138,7 @@ fn set_window_layout_parses_trees_and_rejects_malformed_ones() {
     let out = engine
         .eval(r#"(set-window-layout '(split #t 2.0 (leaf "a.rs" "/p/a.rs" 4 #f) (leaf "*scratch*")))"#)
         .unwrap();
-    assert_eq!(out.value.as_deref(), Some("#true"));
+    assert_eq!(out.value.as_deref(), Some("#t"));
     match out.commands.as_slice() {
         [EditorCommand::SetWindowLayout(spec)] => assert_eq!(
             spec,
@@ -171,7 +171,7 @@ fn set_window_layout_parses_trees_and_rejects_malformed_ones() {
         "42",
     ] {
         let out = engine.eval(&format!("(set-window-layout {bad})")).unwrap();
-        assert_eq!(out.value.as_deref(), Some("#false"), "{bad}");
+        assert_eq!(out.value.as_deref(), Some("#f"), "{bad}");
         assert!(out.commands.is_empty(), "{bad}");
     }
 }

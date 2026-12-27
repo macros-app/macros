@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use steel::rvals::{IntoSteelVal, SteelVal};
-use steel::steel_vm::ThreadStateController;
-use steel::steel_vm::engine::Engine;
+use macros_scheme::{CancellationToken, Engine, IntoSchemeVal, SchemeValue};
 
 use super::convert::{format_value, parse_capf_result, steel_candidate_list};
 use super::registry::{build_engine, nullary_commands};
@@ -116,7 +114,7 @@ struct WatchState {
     /// Jobs whose blocking caller timed out before they started: skipped
     /// instead of run late with nobody to receive their result.
     cancelled: std::collections::HashSet<u64>,
-    controller: Option<ThreadStateController>,
+    controller: Option<CancellationToken>,
 }
 
 impl Watchdog {
@@ -124,8 +122,8 @@ impl Watchdog {
         self.next_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Engine thread: install the VM's controller once it is built.
-    fn install(&self, controller: ThreadStateController) {
+    /// Engine thread: install the VM's cancellation token once it is built.
+    fn install(&self, controller: CancellationToken) {
         if let Ok(mut s) = self.state.lock() {
             s.controller = Some(controller);
         }
@@ -147,7 +145,7 @@ impl Watchdog {
         s.last_started = s.last_started.max(id);
         s.started = Some(Instant::now());
         if let Some(c) = &s.controller {
-            c.resume();
+            c.reset();
         }
         true
     }
@@ -186,7 +184,7 @@ impl Watchdog {
             && s.started.is_some_and(|t| t.elapsed() >= min_age)
             && let Some(c) = &s.controller
         {
-            c.interrupt();
+            c.cancel();
             return true;
         }
         false
@@ -198,7 +196,7 @@ impl Watchdog {
             && s.running == id
             && let Some(c) = &s.controller
         {
-            c.interrupt();
+            c.cancel();
         }
     }
 }
@@ -676,10 +674,10 @@ fn call_query(
     queue: &Queue,
     function: &str,
     arg: String,
-) -> Result<SteelVal, String> {
-    let arg = arg.into_steelval().unwrap_or(SteelVal::Void);
+) -> Result<SchemeValue, String> {
+    let arg = arg.into_scheme_val();
     let result = engine
-        .call_function_by_name_with_args(function, vec![arg])
+        .call(function, &[arg])
         .map_err(|e| format!("error in {function}: {}", steel_error_string(&e)));
     drop(queue.drain());
     result
@@ -762,10 +760,10 @@ fn run_task(
             });
             return None;
         }
-        Task::Eval(source) => match engine.run(source) {
-            Ok(values) => RawResult {
+        Task::Eval(source) => match engine.eval_preserving_cancel(&source, "<eval>") {
+            Ok(val) => RawResult {
                 commands: queue.drain(),
-                value: values.last().and_then(format_value),
+                value: format_value(&val),
                 error: None,
             },
             Err(error) => RawResult {
@@ -775,12 +773,12 @@ fn run_task(
             },
         },
         Task::Call(name, arg) => {
-            let args: Vec<SteelVal> = arg
-                .and_then(|c| c.into_steelval().ok())
+            let args: Vec<SchemeValue> = arg
+                .map(IntoSchemeVal::into_scheme_val)
                 .into_iter()
                 .collect();
             let error = engine
-                .call_function_by_name_with_args(&name, args)
+                .call(&name, &args)
                 .err()
                 .map(|e| steel_error_string(&e));
             RawResult {
@@ -790,9 +788,9 @@ fn run_task(
             }
         }
         Task::CallSecret(name, secret) => {
-            let args: Vec<SteelVal> = secret.into_steelval().into_iter().collect();
+            let args = [secret.into_scheme_val()];
             let error = engine
-                .call_function_by_name_with_args(&name, args)
+                .call(&name, &args)
                 .err()
                 .map(|_| format!("{name} failed (details hidden: its argument is secret)"));
             RawResult {
@@ -816,7 +814,7 @@ pub(crate) fn engine_thread(
 ) {
     let queue = shared.queue.clone();
     let (mut engine, names) = build_engine(&shared);
-    watchdog.install(engine.get_thread_state_controller());
+    watchdog.install(engine.cancellation_token());
     let _ = names_tx.send(names);
 
     loop {
@@ -848,14 +846,17 @@ pub(crate) fn engine_thread(
         let raw = match ran {
             Ok(Some(raw)) => raw,
             Ok(None) => continue, // answered on the async channel itself
-            Err(payload) => RawResult {
-                commands: queue.drain(),
-                value: None,
-                error: Some(format!(
-                    "internal error in a primitive: {}",
-                    panic_message(payload.as_ref())
-                )),
-            },
+            Err(payload) => {
+                engine.recover_after_panic();
+                RawResult {
+                    commands: queue.drain(),
+                    value: None,
+                    error: Some(format!(
+                        "internal error in a primitive: {}",
+                        panic_message(payload.as_ref())
+                    )),
+                }
+            }
         };
         match reply {
             Reply::Sync(tx) => {

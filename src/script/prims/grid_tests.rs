@@ -89,21 +89,21 @@ fn option(engine: &ScriptEngine, src: &str) -> GridOption {
 fn reads_come_from_the_published_snapshot() {
     let e = grid_engine();
     for (src, want) in [
-        ("(grid-buffer?)", "#true"),
-        ("(equal? (grid-cursor) '(1 1))", "#true"),
-        ("(equal? (grid-selection) '(1 0 2 1))", "#true"),
-        ("(equal? (grid-dimensions) '(3 2))", "#true"),
+        ("(grid-buffer?)", "#t"),
+        ("(equal? (grid-cursor) '(1 1))", "#t"),
+        ("(equal? (grid-selection) '(1 0 2 1))", "#t"),
+        ("(equal? (grid-dimensions) '(3 2))", "#t"),
         ("(grid-current-value)", "\"3\""),
-        ("(grid-header?)", "#true"),
-        ("(equal? (grid-header-names) '(\"name\" \"qty\"))", "#true"),
-        ("(equal? (grid-sheets) '(\"Sheet1\" \"Costs\"))", "#true"),
+        ("(grid-header?)", "#t"),
+        ("(equal? (grid-header-names) '(\"name\" \"qty\"))", "#t"),
+        ("(equal? (grid-sheets) '(\"Sheet1\" \"Costs\"))", "#t"),
         ("(grid-current-sheet)", "\"Sheet1\""),
         ("(grid-frozen-rows)", "1"),
         ("(grid-frozen-columns)", "0"),
         ("(grid-zoom)", "125"),
-        ("(grid-editing?)", "#false"),
+        ("(grid-editing?)", "#f"),
         ("(grid-formula)", "\"=B2*2\""),
-        ("(grid-filtered?)", "#true"),
+        ("(grid-filtered?)", "#t"),
         ("(grid-visible-row-count)", "2"),
         // By index, letter string or symbol; past the used columns a
         // column is text.
@@ -121,14 +121,14 @@ fn reads_come_from_the_published_snapshot() {
 fn reads_without_a_grid_fall_back_to_empty_values() {
     let (e, _rx) = ScriptEngine::new();
     for (src, want) in [
-        ("(grid-buffer?)", "#false"),
-        ("(null? (grid-cursor))", "#true"),
-        ("(null? (grid-dimensions))", "#true"),
+        ("(grid-buffer?)", "#f"),
+        ("(null? (grid-cursor))", "#t"),
+        ("(null? (grid-dimensions))", "#t"),
         ("(grid-current-value)", "\"\""),
         ("(grid-zoom)", "100"),
-        ("(grid-formula)", "#false"),
+        ("(grid-formula)", "#f"),
         ("(grid-column-type 0)", "\"\""),
-        ("(grid-row-visible? 0)", "#false"),
+        ("(grid-row-visible? 0)", "#f"),
     ] {
         assert!(val(&e, src).starts_with(want), "{src}: {}", val(&e, src));
     }
@@ -144,11 +144,11 @@ fn reads_without_a_grid_fall_back_to_empty_values() {
 fn row_visibility_follows_the_filter() {
     let e = grid_engine();
     // Rows below `end` show only when listed; rows past it always show.
-    assert_eq!(val(&e, "(grid-row-visible? 0)"), "#true");
-    assert_eq!(val(&e, "(grid-row-visible? 1)"), "#false");
-    assert_eq!(val(&e, "(grid-row-visible? 2)"), "#true");
-    assert_eq!(val(&e, "(grid-row-visible? 7)"), "#true");
-    assert_eq!(val(&e, "(grid-row-visible? -1)"), "#false");
+    assert_eq!(val(&e, "(grid-row-visible? 0)"), "#t");
+    assert_eq!(val(&e, "(grid-row-visible? 1)"), "#f");
+    assert_eq!(val(&e, "(grid-row-visible? 2)"), "#t");
+    assert_eq!(val(&e, "(grid-row-visible? 7)"), "#t");
+    assert_eq!(val(&e, "(grid-row-visible? -1)"), "#f");
 }
 
 #[test]
@@ -163,11 +163,11 @@ fn synchronous_cell_reads() {
     // Column values skip the header row.
     assert_eq!(
         val(&e, "(equal? (grid-column-values 'A) '(\"apple\" \"pear\"))"),
-        "#true"
+        "#t"
     );
     assert_eq!(
         val(&e, "(equal? (grid-row-values 0) '(\"name\" \"qty\"))"),
-        "#true"
+        "#t"
     );
     assert!(e.eval("(grid-row-values \"x\")").is_err());
     assert!(e.eval("(grid-column-values #f)").is_err());
@@ -517,7 +517,7 @@ fn replace_matches_lists_changes_in_visible_rows() {
             "(equal? (grid-replace-matches \"p\" \"P\" 'literal '(0 0 9 9)) \
              '((2 0 \"pear\" \"Pear\")))"
         ),
-        "#true"
+        "#t"
     );
     // Nothing to change is an empty list, not an error.
     assert_eq!(
@@ -540,7 +540,7 @@ fn replace_matches_lists_changes_in_visible_rows() {
         ("(grid-replace-matches \"(\" \"b\" 'regexp '(0 0 1 1))", ""),
     ] {
         let v = val(&e, &format!("(string? {src})"));
-        assert_eq!(v, "#true", "{src}");
+        assert_eq!(v, "#t", "{src}");
         assert!(val(&e, src).contains(msg), "{src}");
     }
 }

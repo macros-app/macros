@@ -1,7 +1,7 @@
 //! Primitives that mutate the current buffer: insertion, goto, regions and
 //! selections, the clipboard, snippets and undo grouping.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -49,7 +49,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // flat shape (see the `selections` read), so a motion is read → map →
         // set-selections. An odd trailing element is ignored.
         let q = queue.clone();
-        reg.register_fn("set-selections", move |flat: SteelVal| {
+        reg.register_fn("set-selections", move |flat: SchemeValue| {
             let v = steel_usize_list(&flat);
             let pairs = v.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
             q.push(EditorCommand::SetSelections(pairs));

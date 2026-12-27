@@ -513,22 +513,16 @@ fn primitive_gnupg_home() -> Option<PathBuf> {
     None
 }
 
-/// The reference inside a Steel value, if it is one.
-pub(crate) fn secret_ref_of(v: &steel::rvals::SteelVal) -> Option<SecretRef> {
-    match v {
-        steel::rvals::SteelVal::Custom(c) => {
-            use steel::gc::ShareableMut as _;
-            c.read().as_any_ref().downcast_ref::<SecretRef>().cloned()
-        }
-        _ => None,
-    }
+/// The reference inside a Scheme value, if it is one.
+pub(crate) fn secret_ref_of(v: &macros_scheme::SchemeValue) -> Option<SecretRef> {
+    v.as_custom::<SecretRef>().cloned()
 }
 
 /// A reference to a store entry, standing in for its value until the store
 /// can answer: `(secret-get host user)` with no callback returns one, so
 /// config can write `(set-option "psql-url" (secret-get "psql-url-1" "kyle"))`.
 /// The option stores the reference (never the secret), and `get-option`
-/// resolves it on each read via [`lookup`]. It's an opaque Steel value, so it
+/// resolves it on each read via [`lookup`]. It's an opaque Scheme value, so it
 /// can't be confused with a string; it prints as `#<secret user@host>`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SecretRef {
@@ -537,9 +531,23 @@ pub(crate) struct SecretRef {
     pub port: String,
 }
 
-impl steel::rvals::Custom for SecretRef {
-    fn fmt(&self) -> Option<std::result::Result<String, std::fmt::Error>> {
-        Some(Ok(format!("#<secret {}>", self.label())))
+impl macros_scheme::UserData for SecretRef {
+    fn type_name() -> &'static str {
+        "secret-ref"
+    }
+
+    fn scheme_type_name(&self) -> &'static str {
+        "secret-ref"
+    }
+
+    fn scheme_display(&self) -> String {
+        format!("#<secret {}>", self.label())
+    }
+}
+
+impl macros_scheme::IntoSchemeVal for SecretRef {
+    fn into_scheme_val(self) -> macros_scheme::SchemeValue {
+        macros_scheme::SchemeValue::custom(self)
     }
 }
 
@@ -833,7 +841,7 @@ pub(crate) fn register(reg: &mut crate::script::Registrar) {
         |host: String, user: String, port: String| -> SecretRef { SecretRef { host, user, port } },
     );
     // `(secret-ref? v)` → #t for a reference.
-    reg.register_fn("secret-ref?", |v: steel::rvals::SteelVal| -> bool {
+    reg.register_fn("secret-ref?", |v: macros_scheme::SchemeValue| -> bool {
         secret_ref_of(&v).is_some()
     });
     reg.register_fn("authinfo-unlocked?", || -> bool {

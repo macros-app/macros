@@ -2,7 +2,7 @@
 //! moving.
 
 use super::*;
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     let EngineShared { snapshot, .. } = ctx;
@@ -188,24 +188,21 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                   NonNeg(left): NonNeg,
                   NonNeg(right): NonNeg,
                   NonNeg(tab): NonNeg|
-                  -> SteelVal {
+                  -> SchemeValue {
                 let buf = crate::buffer::Buffer::from_rope(shared.load().text.clone());
                 let last = buf.line_count().saturating_sub(1);
                 let lr = buf.line_range(line.min(last));
                 let span =
                     crate::rect::row_span(&buf.slice_to_string(lr.clone()), left, right, tab);
-                let int = |n: usize| SteelVal::IntV(n as isize);
-                SteelVal::ListV(
-                    vec![
-                        int(lr.start + span.start),
-                        int(lr.start + span.end),
-                        int(span.before),
-                        int(span.after),
-                        int(span.pad),
-                        SteelVal::StringV(span.inside.into()),
-                    ]
-                    .into(),
-                )
+                let int = |n: usize| SchemeValue::Int(n as i64);
+                SchemeValue::List(vec![
+                    int(lr.start + span.start),
+                    int(lr.start + span.end),
+                    int(span.before),
+                    int(span.after),
+                    int(span.pad),
+                    SchemeValue::String(span.inside),
+                ])
             },
         );
     }

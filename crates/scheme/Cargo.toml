@@ -1,0 +1,41 @@
+[package]
+name = "macros-scheme"
+version = "0.1.0"
+edition = "2024"
+description = "Full-featured, embeddable R7RS Scheme scripting language with NaN-boxed GC, hygienic macros, continuations, sandboxing, cooperative async, and pure-Rust ARM64/x86-64 JIT — designed for the Macros editor"
+repository = "https://github.com/macros-app/macros"
+authors = ["Kyle Gwinnup"]
+license = "MIT"
+readme = "README.md"
+keywords = ["scheme", "lisp", "scripting", "r7rs", "macros"]
+categories = ["compilers", "interpreters", "embedded"]
+
+[features]
+default = ["jit", "async", "ports", "json", "regex", "crypto", "network", "repl"]
+jit = []
+async = []
+ports = []
+json = []
+regex = []
+crypto = []
+network = []
+repl = ["ports", "json"]
+
+[lib]
+name = "macros_scheme"
+path = "src/lib.rs"
+
+[[bin]]
+name = "macros-scheme-repl"
+path = "src/bin/macros-scheme-repl.rs"
+required-features = ["repl"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"

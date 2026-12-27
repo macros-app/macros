@@ -3,41 +3,41 @@
 //! [`MultiplexerUiSnapshot`] (plus persisted `multiplexer/config.json` and `multiplexer/hosts.json`);
 //! mutations queue [`EditorCommand`]s.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use crate::multiplexer::config::{AuthPolicyKind, TransportMode, load_config, load_hosts};
 use crate::multiplexer::multiplexer_state_dir;
 
 use super::*;
 
-fn s(v: &str) -> SteelVal {
-    SteelVal::StringV(v.to_string().into())
+fn s(v: &str) -> SchemeValue {
+    SchemeValue::String(v.to_string())
 }
 
-fn b(v: bool) -> SteelVal {
-    SteelVal::BoolV(v)
+fn b(v: bool) -> SchemeValue {
+    SchemeValue::Bool(v)
 }
 
-fn i(v: usize) -> SteelVal {
-    SteelVal::IntV(v as isize)
+fn i(v: usize) -> SchemeValue {
+    SchemeValue::Int(v as i64)
 }
 
-fn pair(k: &str, v: SteelVal) -> SteelVal {
-    SteelVal::ListV(vec![s(k), v].into())
+fn pair(k: &str, v: SchemeValue) -> SchemeValue {
+    SchemeValue::List(vec![s(k), v])
 }
 
-fn opt_str(v: &SteelVal) -> Option<String> {
+fn opt_str(v: &SchemeValue) -> Option<String> {
     match v {
-        SteelVal::BoolV(false) | SteelVal::Void => None,
+        SchemeValue::Bool(false) | SchemeValue::Void => None,
         _ => steel_string(v).filter(|s| !s.is_empty()),
     }
 }
 
 /// Like [`opt_str`], but preserves empty string `""` as `Some("")` so pressing
 /// RET on a remote prompt with an empty default submits `Some("")` instead of cancel.
-fn prompt_opt_str(v: &SteelVal) -> Option<String> {
+fn prompt_opt_str(v: &SchemeValue) -> Option<String> {
     match v {
-        SteelVal::BoolV(false) | SteelVal::Void => None,
+        SchemeValue::Bool(false) | SchemeValue::Void => None,
         _ => steel_string(v),
     }
 }
@@ -52,63 +52,54 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // Tailscale browser-login URL, connected clients, active pairing QR, and
         // shared/excluded buffer counts.
         let shared = multiplexer.clone();
-        reg.register_fn("multiplexer-host-status", move || -> SteelVal {
+        reg.register_fn("multiplexer-host-status", move || -> SchemeValue {
             let st = shared.lock().unwrap();
-            let clients: Vec<SteelVal> = st
+            let clients: Vec<SchemeValue> = st
                 .host_clients
                 .iter()
                 .map(|c| {
-                    SteelVal::ListV(
-                        vec![
-                            i(c.client_id as usize),
-                            s(&c.user_label),
-                            s(&c.device_name),
-                            s(&c.access),
-                        ]
-                        .into(),
-                    )
+                    SchemeValue::List(vec![
+                        i(c.client_id as usize),
+                        s(&c.user_label),
+                        s(&c.device_name),
+                        s(&c.access),
+                    ])
                 })
                 .collect();
-            let paired_devices: Vec<SteelVal> = st
+            let paired_devices: Vec<SchemeValue> = st
                 .paired_devices
                 .iter()
                 .map(|d| {
-                    SteelVal::ListV(
-                        vec![
-                            s(&d.id),
-                            s(&d.device_name),
-                            s(&d.access),
-                            i(d.created_at as usize),
-                            i(d.last_seen.unwrap_or(0) as usize),
-                        ]
-                        .into(),
-                    )
+                    SchemeValue::List(vec![
+                        s(&d.id),
+                        s(&d.device_name),
+                        s(&d.access),
+                        i(d.created_at as usize),
+                        i(d.last_seen.unwrap_or(0) as usize),
+                    ])
                 })
                 .collect();
-            SteelVal::ListV(
-                vec![
-                    pair("active", b(st.host_active)),
-                    pair("host-name", s(&st.host_name)),
-                    pair("transport", s(&st.host_transport)),
-                    pair("state", s(&st.host_state)),
-                    pair("url", s(&st.host_url)),
-                    pair("auth-url", s(&st.host_auth_url)),
-                    pair("tailnet-ip", s(&st.host_tailnet_ip)),
-                    pair("bind-addr", s(&st.host_bind_addr)),
-                    pair("fqdn", s(&st.host_fqdn)),
-                    pair("fingerprint", s(&st.host_fingerprint)),
-                    pair("owner-login", s(&st.host_owner_login)),
-                    pair("clients", SteelVal::ListV(clients.into())),
-                    pair("paired-devices", SteelVal::ListV(paired_devices.into())),
-                    pair("pairing-code", s(&st.pairing_code)),
-                    pair("pairing-uri", s(&st.pairing_uri)),
-                    pair("pairing-qr-path", s(&st.pairing_qr_path)),
-                    pair("pairing-ttl", i(st.pairing_ttl_secs as usize)),
-                    pair("shared-count", i(st.shared_count)),
-                    pair("excluded-count", i(st.excluded_count)),
-                ]
-                .into(),
-            )
+            SchemeValue::List(vec![
+                pair("active", b(st.host_active)),
+                pair("host-name", s(&st.host_name)),
+                pair("transport", s(&st.host_transport)),
+                pair("state", s(&st.host_state)),
+                pair("url", s(&st.host_url)),
+                pair("auth-url", s(&st.host_auth_url)),
+                pair("tailnet-ip", s(&st.host_tailnet_ip)),
+                pair("bind-addr", s(&st.host_bind_addr)),
+                pair("fqdn", s(&st.host_fqdn)),
+                pair("fingerprint", s(&st.host_fingerprint)),
+                pair("owner-login", s(&st.host_owner_login)),
+                pair("clients", SchemeValue::List(clients)),
+                pair("paired-devices", SchemeValue::List(paired_devices)),
+                pair("pairing-code", s(&st.pairing_code)),
+                pair("pairing-uri", s(&st.pairing_uri)),
+                pair("pairing-qr-path", s(&st.pairing_qr_path)),
+                pair("pairing-ttl", i(st.pairing_ttl_secs as usize)),
+                pair("shared-count", i(st.shared_count)),
+                pair("excluded-count", i(st.excluded_count)),
+            ])
         });
     }
 
@@ -116,26 +107,23 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (multiplexer-connected-hosts) → list of `(alias url connected? host-name buffer-count last-error)`
         // for every remote host this session is connected or reconnecting to.
         let shared = multiplexer.clone();
-        reg.register_fn("multiplexer-connected-hosts", move || -> SteelVal {
+        reg.register_fn("multiplexer-connected-hosts", move || -> SchemeValue {
             let st = shared.lock().unwrap();
-            let rows: Vec<SteelVal> = st
+            let rows: Vec<SchemeValue> = st
                 .connected_hosts
                 .iter()
                 .map(|h| {
-                    SteelVal::ListV(
-                        vec![
-                            s(&h.alias),
-                            s(&h.url),
-                            b(h.connected),
-                            s(&h.host_name),
-                            i(h.buffer_count),
-                            s(&h.last_error),
-                        ]
-                        .into(),
-                    )
+                    SchemeValue::List(vec![
+                        s(&h.alias),
+                        s(&h.url),
+                        b(h.connected),
+                        s(&h.host_name),
+                        i(h.buffer_count),
+                        s(&h.last_error),
+                    ])
                 })
                 .collect();
-            SteelVal::ListV(rows.into())
+            SchemeValue::List(rows)
         });
     }
 
@@ -143,27 +131,24 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (multiplexer-remote-buffers) → list of `(alias full-name remote-name kind modified? read-only? buf-id)`
         // for every buffer advertised by connected remote hosts (`full-name` is `host:name`).
         let shared = multiplexer.clone();
-        reg.register_fn("multiplexer-remote-buffers", move || -> SteelVal {
+        reg.register_fn("multiplexer-remote-buffers", move || -> SchemeValue {
             let st = shared.lock().unwrap();
-            let rows: Vec<SteelVal> = st
+            let rows: Vec<SchemeValue> = st
                 .remote_buffers
                 .iter()
                 .map(|r| {
-                    SteelVal::ListV(
-                        vec![
-                            s(&r.alias),
-                            s(&r.full_name),
-                            s(&r.remote_name),
-                            s(&r.kind),
-                            b(r.modified),
-                            b(r.read_only),
-                            i(r.buf_id as usize),
-                        ]
-                        .into(),
-                    )
+                    SchemeValue::List(vec![
+                        s(&r.alias),
+                        s(&r.full_name),
+                        s(&r.remote_name),
+                        s(&r.kind),
+                        b(r.modified),
+                        b(r.read_only),
+                        i(r.buf_id as usize),
+                    ])
                 })
                 .collect();
-            SteelVal::ListV(rows.into())
+            SchemeValue::List(rows)
         });
     }
 
@@ -171,21 +156,18 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (multiplexer-saved-hosts) → list of `(alias url pinned-fingerprint has-token?)`
         // read from the editor-published snapshot (no disk I/O on the engine thread).
         let shared = multiplexer.clone();
-        reg.register_fn("multiplexer-saved-hosts", move || -> SteelVal {
+        reg.register_fn("multiplexer-saved-hosts", move || -> SchemeValue {
             let st = shared.lock().unwrap();
-            let rows: Vec<SteelVal> = if !st.config.transport.is_empty() {
+            let rows: Vec<SchemeValue> = if !st.config.transport.is_empty() {
                 st.saved_hosts
                     .iter()
                     .map(|h| {
-                        SteelVal::ListV(
-                            vec![
-                                s(&h.alias),
-                                s(&h.url),
-                                s(&h.fingerprint),
-                                b(h.has_token),
-                            ]
-                            .into(),
-                        )
+                        SchemeValue::List(vec![
+                            s(&h.alias),
+                            s(&h.url),
+                            s(&h.fingerprint),
+                            b(h.has_token),
+                        ])
                     })
                     .collect()
             } else {
@@ -193,19 +175,16 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 load_hosts(&multiplexer_state_dir())
                     .into_iter()
                     .map(|h| {
-                        SteelVal::ListV(
-                            vec![
-                                s(&h.alias),
-                                s(&h.url),
-                                s(h.cert_fingerprint.as_deref().unwrap_or("")),
-                                b(h.token.as_deref().is_some_and(|t| !t.is_empty())),
-                            ]
-                            .into(),
-                        )
+                        SchemeValue::List(vec![
+                            s(&h.alias),
+                            s(&h.url),
+                            s(h.cert_fingerprint.as_deref().unwrap_or("")),
+                            b(h.token.as_deref().is_some_and(|t| !t.is_empty())),
+                        ])
                     })
                     .collect()
             };
-            SteelVal::ListV(rows.into())
+            SchemeValue::List(rows)
         });
     }
 
@@ -213,24 +192,21 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (multiplexer-config) → alist of the effective multiplexer configuration (`transport`,
         // `device-name`, `auth-policy`, `allowlist`, `local-port`, `control-url`, `ephemeral`).
         let shared = multiplexer.clone();
-        reg.register_fn("multiplexer-config", move || -> SteelVal {
+        reg.register_fn("multiplexer-config", move || -> SchemeValue {
             let st = shared.lock().unwrap();
             if !st.config.transport.is_empty() {
                 let c = &st.config;
-                return SteelVal::ListV(
-                    vec![
-                        pair("transport", s(&c.transport)),
-                        pair("device-name", s(&c.device_name)),
-                        pair("auth-policy", s(&c.auth_policy)),
-                        pair("allowlist", s(&c.allowlist.join(","))),
-                        pair("local-port", i(c.local_port as usize)),
-                        pair("control-url", s(&c.control_url)),
-                        pair("ephemeral", b(c.ephemeral)),
-                        pair("auto-start", b(c.auto_start)),
-                        pair("auto-reconnect", b(c.auto_reconnect)),
-                    ]
-                    .into(),
-                );
+                return SchemeValue::List(vec![
+                    pair("transport", s(&c.transport)),
+                    pair("device-name", s(&c.device_name)),
+                    pair("auth-policy", s(&c.auth_policy)),
+                    pair("allowlist", s(&c.allowlist.join(","))),
+                    pair("local-port", i(c.local_port as usize)),
+                    pair("control-url", s(&c.control_url)),
+                    pair("ephemeral", b(c.ephemeral)),
+                    pair("auto-start", b(c.auto_start)),
+                    pair("auto-reconnect", b(c.auto_reconnect)),
+                ]);
             }
             drop(st);
             let cfg = load_config(&multiplexer_state_dir());
@@ -243,20 +219,17 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 AuthPolicyKind::TailnetAllowlist => "tailnet-allowlist",
                 AuthPolicyKind::Token => "token",
             };
-            SteelVal::ListV(
-                vec![
-                    pair("transport", s(transport_str)),
-                    pair("device-name", s(&cfg.hostname)),
-                    pair("auth-policy", s(policy_str)),
-                    pair("allowlist", s(&cfg.allowlist.join(","))),
-                    pair("local-port", i(cfg.local_https_port as usize)),
-                    pair("control-url", s(&cfg.control_url)),
-                    pair("ephemeral", b(cfg.ephemeral)),
-                    pair("auto-start", b(cfg.auto_start)),
-                    pair("auto-reconnect", b(cfg.auto_reconnect)),
-                ]
-                .into(),
-            )
+            SchemeValue::List(vec![
+                pair("transport", s(transport_str)),
+                pair("device-name", s(&cfg.hostname)),
+                pair("auth-policy", s(policy_str)),
+                pair("allowlist", s(&cfg.allowlist.join(","))),
+                pair("local-port", i(cfg.local_https_port as usize)),
+                pair("control-url", s(&cfg.control_url)),
+                pair("ephemeral", b(cfg.ephemeral)),
+                pair("auto-start", b(cfg.auto_start)),
+                pair("auto-reconnect", b(cfg.auto_reconnect)),
+            ])
         });
     }
 
@@ -357,7 +330,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-connect",
-        (alias: String, url: String, token: SteelVal, fingerprint: SteelVal) => {
+        (alias: String, url: String, token: SchemeValue, fingerprint: SchemeValue) => {
             EditorCommand::MultiplexerConnect {
                 alias,
                 url,
@@ -374,7 +347,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-pair",
-        (pair_uri: String, alias: SteelVal) => EditorCommand::MultiplexerPair {
+        (pair_uri: String, alias: SchemeValue) => EditorCommand::MultiplexerPair {
             pair_uri,
             alias: opt_str(&alias),
         }
@@ -485,7 +458,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "multiplexer-prompt-answer",
-        (val: SteelVal) => EditorCommand::MultiplexerPromptAnswer(prompt_opt_str(&val))
+        (val: SchemeValue) => EditorCommand::MultiplexerPromptAnswer(prompt_opt_str(&val))
     );
 
     // (multiplexer-set-config key value): update one field in `<state_dir>/multiplexer/config.json`.

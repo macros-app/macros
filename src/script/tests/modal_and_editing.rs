@@ -1851,7 +1851,7 @@ fn modal_audit_operator_ranges_and_counts() {
     sel(text, vec![(0, 5)], "(helix-delete)");
     assert_eq!(
         engine.eval("*helix-extend*").unwrap().value.as_deref(),
-        Some("#false")
+        Some("#f")
     );
 }
 
@@ -1955,16 +1955,16 @@ mod search_e2e {
 
         // Default walk: real files in, gitignored + hidden out.
         let w = format!("(walk-files {d:?})");
-        assert_eq!(walks(&format!("(any-ends? {w} \"a.rs\")")), "#true");
-        assert_eq!(walks(&format!("(any-ends? {w} \"sub/c.rs\")")), "#true");
+        assert_eq!(walks(&format!("(any-ends? {w} \"a.rs\")")), "#t");
+        assert_eq!(walks(&format!("(any-ends? {w} \"sub/c.rs\")")), "#t");
         assert_eq!(
             walks(&format!("(any-ends? {w} \"junk.rs\")")),
-            "#false",
+            "#f",
             "gitignored"
         );
         assert_eq!(
             walks(&format!("(any-ends? {w} \".secret\")")),
-            "#false",
+            "#f",
             "hidden"
         );
 
@@ -1972,7 +1972,7 @@ mod search_e2e {
         engine.eval(r#"(search-exclude "*.txt")"#).unwrap();
         assert_eq!(
             walks(&format!("(any-ends? {w} \"b.txt\")")),
-            "#false",
+            "#f",
             "excluded glob"
         );
         // Configurable include (whitelist) — only .rs after reset.
@@ -1980,16 +1980,16 @@ mod search_e2e {
         engine.eval(r#"(search-include "*.rs")"#).unwrap();
         assert_eq!(
             walks(&format!("(any-ends? {w} \"b.txt\")")),
-            "#false",
+            "#f",
             "not whitelisted"
         );
-        assert_eq!(walks(&format!("(any-ends? {w} \"a.rs\")")), "#true");
+        assert_eq!(walks(&format!("(any-ends? {w} \"a.rs\")")), "#t");
         // Hidden opt-in surfaces .secret.
         engine.eval("(search-reset)").unwrap();
         engine
             .eval(r#"(set-search-option "hidden" "true")"#)
             .unwrap();
-        assert_eq!(walks(&format!("(any-ends? {w} \".secret\")")), "#true");
+        assert_eq!(walks(&format!("(any-ends? {w} \".secret\")")), "#t");
 
         // grep-files finds the needle and skips ignored dirs.
         engine.eval("(search-reset)").unwrap();
@@ -2356,7 +2356,7 @@ mod search_replace_tests {
         assert_eq!(apply(text, &reps), text);
         reps.extend(replacements(&commands(&e, r#"(qr-key ".")"#)));
         assert_eq!(apply(text, &reps), "<1> a2 a3");
-        assert_eq!(value(&e, "*qr-active?*"), "#false");
+        assert_eq!(value(&e, "*qr-active?*"), "#f");
     }
 
     #[test]

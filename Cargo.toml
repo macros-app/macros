@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/byte-ot", "crates/highlights", "crates/multiplexer-protocol", "crates/net", "crates/rustty", "crates/sheets", "crates/tailnet"]
+members = [".", "crates/byte-ot", "crates/highlights", "crates/multiplexer-protocol", "crates/net", "crates/rustty", "crates/scheme", "crates/sheets", "crates/tailnet"]
 
 [package]
 name = "macros"
@@ -26,9 +26,9 @@ gpui-platform = { version = "0.3.0", package = "gpui_ce_platform", features = [
     "wayland",
     "x11",
 ] }
-# Steel: an embeddable Scheme, used here as the extension ("elisp") language.
-# The crate is published as `steel-core` but its library is named `steel`.
-steel = { package = "steel-core", version = "0.8.3" }
+# macros-scheme: our pure-Rust embeddable R7RS Scheme scripting language
+# (NaN-boxed GC, hygienic macros, continuations, sandboxing, and ARM64/x86-64 JIT).
+macros-scheme = { version = "0.1.0", path = "crates/scheme" }
 # Grapheme-aware cursor movement.
 unicode-segmentation = "1"
 # Display widths (wide CJK / emoji = 2 columns) for rectangle columns.
@@ -177,7 +177,7 @@ dbg_macro = "deny"
 todo = "deny"
 
 [profile.dev]
-# gpui + steel are large; a touch of opt keeps the editor responsive while
+# gpui is large; a touch of opt keeps the editor responsive while
 # still building reasonably fast during development.
 opt-level = 1
 

@@ -1,11 +1,11 @@
+use macros_scheme::{FromSchemeVal, SchemeError, SchemeResult, SchemeValue};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
-use steel::rvals::SteelVal;
 
 use super::*;
 
 /// Parse a list of `(line-number face-name)` pairs for `render-buffer`.
-pub(crate) fn parse_line_faces(value: &SteelVal) -> Vec<(usize, String)> {
+pub(crate) fn parse_line_faces(value: &SchemeValue) -> Vec<(usize, String)> {
     let Some(items) = steel_list_iter(value) else {
         return Vec::new();
     };
@@ -13,7 +13,7 @@ pub(crate) fn parse_line_faces(value: &SteelVal) -> Vec<(usize, String)> {
         .filter_map(|item| {
             let mut pair = steel_list_iter(item)?;
             let line = match pair.next()? {
-                SteelVal::IntV(n) => (*n).max(0) as usize,
+                SchemeValue::Int(n) => (*n).max(0) as usize,
                 _ => return None,
             };
             Some((line, steel_string(pair.next()?)?))
@@ -22,7 +22,7 @@ pub(crate) fn parse_line_faces(value: &SteelVal) -> Vec<(usize, String)> {
 }
 
 /// Parse a list of `(key label command)` rows for `transient`.
-pub(crate) fn parse_transient_item(item: &SteelVal) -> Option<TransientItem> {
+pub(crate) fn parse_transient_item(item: &SchemeValue) -> Option<TransientItem> {
     let mut row = steel_list_iter(item)?;
     Some(TransientItem {
         key: steel_string(row.next()?)?,
@@ -36,7 +36,7 @@ pub(crate) fn parse_transient_item(item: &SteelVal) -> Option<TransientItem> {
 ///   grouped: `(list (title (k l c) …) (title …))`  → titled columns
 /// A group is recognised by its second element being a list (a row) rather than
 /// a string (a key), so the two forms are unambiguous.
-pub(crate) fn parse_transient_columns(value: &SteelVal) -> Vec<TransientColumn> {
+pub(crate) fn parse_transient_columns(value: &SchemeValue) -> Vec<TransientColumn> {
     let elements = steel_list(value).unwrap_or_default();
     let grouped = elements
         .first()
@@ -72,21 +72,20 @@ pub(crate) fn parse_transient_columns(value: &SteelVal) -> Vec<TransientColumn> 
 /// says how to pass one (`callback->name` wraps a closure).
 pub(crate) struct Callback(pub(crate) String);
 
-impl steel::rvals::FromSteelVal for Callback {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for Callback {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         if let Some(name) = steel_string(val) {
             return Ok(Callback(name));
         }
         match val {
-            SteelVal::BoolV(false) | SteelVal::Void => Ok(Callback(String::new())),
-            SteelVal::ListV(l) if l.is_empty() => Ok(Callback(String::new())),
-            _ => Err(steel::SteelErr::new(
-                steel::rerrs::ErrorKind::ConversionError,
-                format!(
-                    "expected a callback name ('my-fn or \"my-fn\"), found: {val} \
-                     (wrap a lambda with callback->name)"
-                ),
-            )),
+            SchemeValue::Bool(false) | SchemeValue::Void | SchemeValue::Nil => {
+                Ok(Callback(String::new()))
+            }
+            SchemeValue::List(l) if l.is_empty() => Ok(Callback(String::new())),
+            _ => Err(SchemeError::ffi(format!(
+                "expected a callback name ('my-fn or \"my-fn\"), found: {val} \
+                 (wrap a lambda with callback->name)"
+            ))),
         }
     }
 }
@@ -94,32 +93,31 @@ impl steel::rvals::FromSteelVal for Callback {
 /// An optional callback name: like [`Callback`], collapsing empty/false to `None`.
 pub(crate) struct OptCallback(pub(crate) Option<String>);
 
-impl steel::rvals::FromSteelVal for OptCallback {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
-        Callback::from_steelval(val).map(|Callback(s)| OptCallback((!s.is_empty()).then_some(s)))
+impl FromSchemeVal for OptCallback {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
+        Callback::from_scheme_val(val).map(|Callback(s)| OptCallback((!s.is_empty()).then_some(s)))
     }
 }
 
 /// A buffer byte position (accepts signed Scheme ints and clamps negative to 0).
 pub(crate) struct Pos(pub(crate) usize);
 
-impl steel::rvals::FromSteelVal for Pos {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for Pos {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         match val {
-            SteelVal::IntV(n) => Ok(Pos(scheme_pos(*n))),
-            _ => Err(steel::SteelErr::new(
-                steel::rerrs::ErrorKind::ConversionError,
-                format!("expected an integer position, found: {val}"),
-            )),
+            SchemeValue::Int(n) => Ok(Pos(scheme_pos(*n as isize))),
+            _ => Err(SchemeError::ffi(format!(
+                "expected an integer position, found: {val}"
+            ))),
         }
     }
 }
 
-/// An optional floating-point number coerced from Int/Num/Rational (`None` otherwise).
+/// An optional floating-point number coerced from Int/Float/Rational (`None` otherwise).
 pub(crate) struct OptNum(pub(crate) Option<f64>);
 
-impl steel::rvals::FromSteelVal for OptNum {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for OptNum {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         Ok(OptNum(steel_f64(val)))
     }
 }
@@ -129,8 +127,8 @@ impl steel::rvals::FromSteelVal for OptNum {
 /// [`steel_string_list`] coercion, so it never fails to convert.
 pub(crate) struct StringList(pub(crate) Vec<String>);
 
-impl steel::rvals::FromSteelVal for StringList {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for StringList {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         Ok(StringList(steel_string_list(val)))
     }
 }
@@ -140,30 +138,27 @@ impl steel::rvals::FromSteelVal for StringList {
 /// it, instead of failing to type-check).
 pub(crate) struct Name(pub(crate) String);
 
-impl steel::rvals::FromSteelVal for Name {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for Name {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         Ok(Name(steel_string(val).unwrap_or_else(|| val.to_string())))
     }
 }
 
-/// Steel's own integer→`u16`/`usize` conversions are bare `as` casts, so a
-/// Scheme `-1` or `70000` silently wraps. These argument types validate the
-/// range instead and raise a Scheme conversion error when it's violated.
-fn int_in_range(val: &SteelVal, what: &str, max: u64) -> steel::rvals::Result<u64> {
+/// Range-checked integer argument converter.
+fn int_in_range(val: &SchemeValue, what: &str, max: u64) -> SchemeResult<u64> {
     match val {
-        SteelVal::IntV(n) if *n >= 0 && (*n as u64) <= max => Ok(*n as u64),
-        _ => Err(steel::SteelErr::new(
-            steel::rerrs::ErrorKind::ConversionError,
-            format!("expected {what} (0..={max}), found: {val}"),
-        )),
+        SchemeValue::Int(n) if *n >= 0 && (*n as u64) <= max => Ok(*n as u64),
+        _ => Err(SchemeError::ffi(format!(
+            "expected {what} (0..={max}), found: {val}"
+        ))),
     }
 }
 
 /// A TCP/UDP port argument: an integer in `0..=65535`.
 pub(crate) struct Port(pub(crate) u16);
 
-impl steel::rvals::FromSteelVal for Port {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for Port {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         int_in_range(val, "a port", u16::MAX as u64).map(|n| Port(n as u16))
     }
 }
@@ -171,8 +166,8 @@ impl steel::rvals::FromSteelVal for Port {
 /// A non-negative integer argument (a count, size or timeout).
 pub(crate) struct NonNeg(pub(crate) usize);
 
-impl steel::rvals::FromSteelVal for NonNeg {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for NonNeg {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         int_in_range(val, "a non-negative integer", isize::MAX as u64).map(|n| NonNeg(n as usize))
     }
 }
@@ -181,16 +176,15 @@ impl steel::rvals::FromSteelVal for NonNeg {
 /// id or a duration).
 pub(crate) struct NonNeg64(pub(crate) u64);
 
-impl steel::rvals::FromSteelVal for NonNeg64 {
-    fn from_steelval(val: &SteelVal) -> steel::rvals::Result<Self> {
+impl FromSchemeVal for NonNeg64 {
+    fn from_scheme_val(val: &SchemeValue) -> SchemeResult<Self> {
         int_in_range(val, "a non-negative integer", i64::MAX as u64).map(NonNeg64)
     }
 }
 
-pub(crate) fn steel_string(value: &SteelVal) -> Option<String> {
+pub(crate) fn steel_string(value: &SchemeValue) -> Option<String> {
     match value {
-        SteelVal::StringV(s) => Some(s.to_string()),
-        SteelVal::SymbolV(s) => Some(s.to_string()),
+        SchemeValue::String(s) | SchemeValue::Symbol(s) => Some(s.clone()),
         _ => None,
     }
 }
@@ -200,12 +194,13 @@ pub(crate) fn steel_string(value: &SteelVal) -> Option<String> {
 /// A value Scheme writes into a cell, as the cell's text: a string as is,
 /// a number in its shortest form, a boolean as `TRUE`/`FALSE`; anything
 /// else can't go in a cell.
-pub(crate) fn steel_cell_text(v: &SteelVal) -> Option<String> {
+pub(crate) fn steel_cell_text(v: &SchemeValue) -> Option<String> {
     match v {
-        SteelVal::StringV(s) => Some(s.to_string()),
-        SteelVal::IntV(i) => Some(i.to_string()),
-        SteelVal::NumV(n) if n.is_finite() => Some(n.to_string()),
-        SteelVal::BoolV(b) => Some((if *b { "TRUE" } else { "FALSE" }).to_string()),
+        SchemeValue::String(s) => Some(s.clone()),
+        SchemeValue::Int(i) => Some(i.to_string()),
+        SchemeValue::BigInt(b) => Some(b.to_string()),
+        SchemeValue::Float(n) if n.is_finite() => Some(n.to_string()),
+        SchemeValue::Bool(b) => Some((if *b { "TRUE" } else { "FALSE" }).to_string()),
         _ => None,
     }
 }
@@ -213,36 +208,37 @@ pub(crate) fn steel_cell_text(v: &SteelVal) -> Option<String> {
 /// A rule/filter value from Scheme as text: numbers print plainly, booleans as
 /// `TRUE`/`FALSE` (matching [`steel_cell_text`]), strings and symbols as
 /// themselves.
-pub(crate) fn steel_value_text(v: &SteelVal) -> String {
+pub(crate) fn steel_value_text(v: &SchemeValue) -> String {
     match v {
-        SteelVal::IntV(i) => i.to_string(),
-        SteelVal::NumV(n) if n.is_finite() => n.to_string(),
-        SteelVal::BoolV(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
+        SchemeValue::Int(i) => i.to_string(),
+        SchemeValue::BigInt(b) => b.to_string(),
+        SchemeValue::Float(n) if n.is_finite() => n.to_string(),
+        SchemeValue::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
         other => steel_name(other),
     }
 }
 
 /// A 0-based row/column index from Scheme (a non-negative integer).
-pub(crate) fn steel_index(v: &SteelVal) -> Option<usize> {
+pub(crate) fn steel_index(v: &SchemeValue) -> Option<usize> {
     match v {
-        SteelVal::IntV(i) if *i >= 0 => Some(*i as usize),
+        SchemeValue::Int(i) if *i >= 0 => Some(*i as usize),
         _ => None,
     }
 }
 
 /// A column from Scheme: a 0-based index or a column name (`"C"`, `'AA`).
 /// `#f` (and anything else) is `None` — "every column" where that's allowed.
-pub(crate) fn steel_col(v: &SteelVal) -> Option<usize> {
+pub(crate) fn steel_col(v: &SchemeValue) -> Option<usize> {
     match v {
-        SteelVal::StringV(s) | SteelVal::SymbolV(s) => sheets::grid::view::parse_col_name(s),
+        SchemeValue::String(s) | SchemeValue::Symbol(s) => sheets::grid::view::parse_col_name(s),
         other => steel_index(other),
     }
 }
 
 /// A palette color argument: `#f`, `""` or `none` is no color; an unknown
 /// name comes back as the second value, to be reported.
-pub(crate) fn steel_palette_color(v: &SteelVal) -> (Option<u8>, Option<String>) {
-    if matches!(v, SteelVal::BoolV(false)) {
+pub(crate) fn steel_palette_color(v: &SchemeValue) -> (Option<u8>, Option<String>) {
+    if matches!(v, SchemeValue::Bool(false)) {
         return (None, None);
     }
     let name = steel_name(v);
@@ -256,7 +252,7 @@ pub(crate) fn steel_palette_color(v: &SteelVal) -> (Option<u8>, Option<String>) 
 }
 
 /// A face, operator, or function name given as a string or a symbol.
-pub(crate) fn steel_name(v: &SteelVal) -> String {
+pub(crate) fn steel_name(v: &SchemeValue) -> String {
     steel_string(v).unwrap_or_default()
 }
 
@@ -266,19 +262,20 @@ pub(crate) fn steel_name(v: &SteelVal) -> String {
 /// packages can store an array/object of config; any other value stringifies.
 /// The real coercion to the option's declared type happens later in
 /// `Settings::set`.
-pub(crate) fn option_from_steelval(value: &SteelVal) -> crate::settings::OptionValue {
+pub(crate) fn option_from_steelval(value: &SchemeValue) -> crate::settings::OptionValue {
     use crate::settings::OptionValue;
     match value {
-        SteelVal::BoolV(b) => OptionValue::Bool(*b),
-        SteelVal::IntV(i) => OptionValue::Int(*i as i64),
-        SteelVal::NumV(f) => OptionValue::Float(*f),
-        SteelVal::StringV(s) => OptionValue::Str(s.to_string()),
-        SteelVal::SymbolV(s) => OptionValue::Symbol(s.to_string()),
+        SchemeValue::Bool(b) => OptionValue::Bool(*b),
+        SchemeValue::Int(i) => OptionValue::Int(*i),
+        SchemeValue::Float(f) => OptionValue::Float(*f),
+        SchemeValue::String(s) => OptionValue::Str(s.clone()),
+        SchemeValue::Symbol(s) => OptionValue::Symbol(s.clone()),
         // Structured values round-trip: a list stays a list, a hash stays a
         // hash. Elements/keys/values recurse, so nested config (an array of
         // account objects, say) survives set-option → get-option intact.
-        SteelVal::ListV(l) => OptionValue::List(l.iter().map(option_from_steelval).collect()),
-        SteelVal::HashMapV(h) => OptionValue::Map(
+        SchemeValue::Nil => OptionValue::List(Vec::new()),
+        SchemeValue::List(l) => OptionValue::List(l.iter().map(option_from_steelval).collect()),
+        SchemeValue::HashMap(h) => OptionValue::Map(
             h.iter()
                 .map(|(k, v)| (option_from_steelval(k), option_from_steelval(v)))
                 .collect(),
@@ -290,52 +287,44 @@ pub(crate) fn option_from_steelval(value: &SteelVal) -> crate::settings::OptionV
     }
 }
 
-/// Convert a stored [`OptionValue`] back into a Steel value for `(get-option …)`.
-pub(crate) fn option_to_steelval(v: &crate::settings::OptionValue) -> SteelVal {
+/// Convert a stored [`OptionValue`] back into a Scheme value for `(get-option …)`.
+pub(crate) fn option_to_steelval(v: &crate::settings::OptionValue) -> SchemeValue {
     use crate::settings::OptionValue;
     match v {
-        OptionValue::Bool(b) => SteelVal::BoolV(*b),
-        OptionValue::Int(i) => SteelVal::IntV(*i as isize),
-        OptionValue::Float(f) => SteelVal::NumV(*f),
-        OptionValue::Str(s) => SteelVal::StringV(s.clone().into()),
-        OptionValue::Symbol(s) => SteelVal::SymbolV(s.clone().into()),
-        OptionValue::List(items) => SteelVal::ListV(items.iter().map(option_to_steelval).collect()),
+        OptionValue::Bool(b) => SchemeValue::Bool(*b),
+        OptionValue::Int(i) => SchemeValue::Int(*i),
+        OptionValue::Float(f) => SchemeValue::Float(*f),
+        OptionValue::Str(s) => SchemeValue::String(s.clone()),
+        OptionValue::Symbol(s) => SchemeValue::Symbol(s.clone()),
+        OptionValue::List(items) => {
+            SchemeValue::List(items.iter().map(option_to_steelval).collect())
+        }
         OptionValue::Map(pairs) => {
-            let map: steel::HashMap<SteelVal, SteelVal> = pairs
+            #[allow(clippy::mutable_key_type)]
+            let map: std::collections::HashMap<SchemeValue, SchemeValue> = pairs
                 .iter()
                 .map(|(k, v)| (option_to_steelval(k), option_to_steelval(v)))
                 .collect();
-            SteelVal::HashMapV(steel::gc::Gc::new(map).into())
+            SchemeValue::HashMap(map)
         }
         // Nested references stay references; only a top-level `get-option`
         // resolves (see `get-option`).
-        OptionValue::Secret(r) => {
-            steel::rvals::IntoSteelVal::into_steelval(r.clone()).unwrap_or(SteelVal::BoolV(false))
-        }
+        OptionValue::Secret(r) => SchemeValue::custom(r.clone()),
     }
 }
 
-/// A number from Scheme as `f64`: ints, floats, and exact rationals alike.
-pub(crate) fn steel_f64(value: &SteelVal) -> Option<f64> {
-    match value {
-        SteelVal::IntV(n) => Some(*n as f64),
-        SteelVal::NumV(f) => Some(*f),
-        SteelVal::Rational(r) => Some(*r.numer() as f64 / *r.denom() as f64),
-        _ => None,
-    }
+/// A number from Scheme as `f64`: ints, floats, bigints, and exact rationals alike.
+pub(crate) fn steel_f64(value: &SchemeValue) -> Option<f64> {
+    value.as_f64()
 }
 
-/// Zero-allocation borrowing iterator over a Steel list value. Prefer this over
-/// [`steel_list`] in hot paths so elements aren't cloned into a temporary `Vec`.
-pub(crate) fn steel_list_iter(value: &SteelVal) -> Option<impl Iterator<Item = &SteelVal>> {
-    match value {
-        SteelVal::ListV(list) => Some(list.iter()),
-        _ => None,
-    }
+/// Zero-allocation borrowing iterator over a Scheme list value (`Nil` or `List`).
+pub(crate) fn steel_list_iter(value: &SchemeValue) -> Option<std::slice::Iter<'_, SchemeValue>> {
+    value.as_list().map(|s| s.iter())
 }
 
-pub(crate) fn steel_list(value: &SteelVal) -> Option<Vec<SteelVal>> {
-    steel_list_iter(value).map(|it| it.cloned().collect())
+pub(crate) fn steel_list(value: &SchemeValue) -> Option<Vec<SchemeValue>> {
+    value.as_list().map(|s| s.to_vec())
 }
 
 /// Rank `candidates` against `pattern` with nucleo (best first), dropping
@@ -361,29 +350,26 @@ pub(crate) fn fuzzy_rank(pattern: &str, candidates: &[String]) -> Vec<String> {
 }
 
 /// A list of strings (anything that isn't a string is dropped).
-pub(crate) fn steel_string_list(value: &SteelVal) -> Vec<String> {
+pub(crate) fn steel_string_list(value: &SchemeValue) -> Vec<String> {
     steel_list_iter(value)
         .map(|items| items.filter_map(steel_string).collect())
         .unwrap_or_default()
 }
 
-/// A buffer position from Scheme. Position primitives take `isize`, not
-/// `usize`: Steel converts a negative int to `usize` by wrapping (`-1` →
-/// `usize::MAX`), which the editor would then clamp to the END of the buffer —
-/// so `(delete-region -5 2)` deleted from 2 to the end. Negative clamps to 0
-/// (the high side is clamped against the live buffer by the editor).
+/// A buffer position from Scheme. Negative clamps to 0 (the high side is
+/// clamped against the live buffer by the editor).
 pub(crate) fn scheme_pos(n: isize) -> usize {
     n.max(0) as usize
 }
 
 /// A list of non-negative integers (anything else dropped). Used by
 /// `(set-selections …)` to read its flat anchor/head offset list.
-pub(crate) fn steel_usize_list(value: &SteelVal) -> Vec<usize> {
+pub(crate) fn steel_usize_list(value: &SchemeValue) -> Vec<usize> {
     steel_list_iter(value)
         .map(|items| {
             items
                 .filter_map(|v| match v {
-                    SteelVal::IntV(i) if *i >= 0 => Some(*i as usize),
+                    SchemeValue::Int(i) if *i >= 0 => Some(*i as usize),
                     _ => None,
                 })
                 .collect()
@@ -394,7 +380,7 @@ pub(crate) fn steel_usize_list(value: &SteelVal) -> Vec<usize> {
 /// A list of completion candidates, each either a bare string or a
 /// `(candidate annotation)` pair (the marginalia form). Non-conforming entries
 /// are dropped.
-pub(crate) fn steel_candidate_list(value: &SteelVal) -> Vec<(String, Option<String>)> {
+pub(crate) fn steel_candidate_list(value: &SchemeValue) -> Vec<(String, Option<String>)> {
     steel_list_iter(value)
         .map(|items| items.filter_map(steel_candidate).collect())
         .unwrap_or_default()
@@ -405,16 +391,16 @@ pub(crate) fn steel_candidate_list(value: &SteelVal) -> Vec<(String, Option<Stri
 /// tag a self-filtered dynamic Helm source; anything else parses as static
 /// candidates. The head must be a *symbol* so a candidate list whose first entry
 /// happens to be the string `"raw"` is not misread.
-pub(crate) fn steel_raw_dynamic(value: &SteelVal) -> Option<String> {
+pub(crate) fn steel_raw_dynamic(value: &SchemeValue) -> Option<String> {
     let mut items = steel_list_iter(value)?;
     match items.next()? {
-        SteelVal::SymbolV(s) if s.as_str() == "raw" => steel_string(items.next()?),
+        SchemeValue::Symbol(s) if s.as_str() == "raw" => steel_string(items.next()?),
         _ => None,
     }
 }
 
 /// One candidate: a string `"cand"`, or a `(cand)` / `(cand annotation)` list.
-pub(crate) fn steel_candidate(value: &SteelVal) -> Option<(String, Option<String>)> {
+pub(crate) fn steel_candidate(value: &SchemeValue) -> Option<(String, Option<String>)> {
     if let Some(s) = steel_string(value) {
         return Some((s, None));
     }
@@ -428,13 +414,13 @@ pub(crate) fn steel_candidate(value: &SteelVal) -> Option<(String, Option<String
 /// shapes: a flat candidate list `((cand …))` (keeping the default range), or
 /// `(start end candidate-list)` to also override the replaced byte range.
 pub(crate) fn parse_capf_result(
-    value: &SteelVal,
+    value: &SchemeValue,
     default_start: usize,
     default_end: usize,
 ) -> (usize, usize, Vec<(String, Option<String>)>) {
     // `(start end candidate-list)` — integers in the first two slots.
     if let Some(mut items) = steel_list_iter(value)
-        && let (Some(SteelVal::IntV(s)), Some(SteelVal::IntV(e)), Some(cands)) =
+        && let (Some(SchemeValue::Int(s)), Some(SchemeValue::Int(e)), Some(cands)) =
             (items.next(), items.next(), items.next())
     {
         return (
@@ -448,7 +434,7 @@ pub(crate) fn parse_capf_result(
 }
 
 /// Parse `(helm …)` / `(helm-from …)`'s sources argument: a list of specs.
-pub(crate) fn parse_helm_sources(sources: &SteelVal) -> Vec<HelmSourceSpec> {
+pub(crate) fn parse_helm_sources(sources: &SchemeValue) -> Vec<HelmSourceSpec> {
     steel_list_iter(sources)
         .map(|items| items.filter_map(parse_helm_source).collect())
         .unwrap_or_default()
@@ -457,14 +443,14 @@ pub(crate) fn parse_helm_sources(sources: &SteelVal) -> Vec<HelmSourceSpec> {
 /// Parse one `(name candidates actions)` source spec.
 ///   * `candidates` — a list (static) or a string/symbol (a dynamic fn name).
 ///   * `actions` — a string/symbol (single action) or a list of `(label fn)`.
-pub(crate) fn parse_helm_source(value: &SteelVal) -> Option<HelmSourceSpec> {
+pub(crate) fn parse_helm_source(value: &SchemeValue) -> Option<HelmSourceSpec> {
     let items = steel_list(value)?;
     let name = steel_string(items.first()?)?;
 
     let candidates = match items.get(1)? {
         // `(raw "fn")` — a self-filtered dynamic source (leading `raw` symbol);
         // otherwise a plain list is static candidates.
-        list @ SteelVal::ListV(_) => match steel_raw_dynamic(list) {
+        list @ (SchemeValue::Nil | SchemeValue::List(_)) => match steel_raw_dynamic(list) {
             Some(function) => HelmCandidates::DynamicRaw(function),
             None => HelmCandidates::Static(steel_candidate_list(list)),
         },
@@ -472,7 +458,7 @@ pub(crate) fn parse_helm_source(value: &SteelVal) -> Option<HelmSourceSpec> {
     };
 
     let actions = match items.get(2)? {
-        SteelVal::ListV(_) => steel_list(items.get(2)?)?
+        SchemeValue::Nil | SchemeValue::List(_) => steel_list(items.get(2)?)?
             .iter()
             .filter_map(|pair| {
                 let pair = steel_list(pair)?;
@@ -499,10 +485,10 @@ pub(crate) fn parse_helm_source(value: &SteelVal) -> Option<HelmSourceSpec> {
     })
 }
 
-/// Format a Steel value for the echo area, treating void as "no value".
-pub(crate) fn format_value(value: &SteelVal) -> Option<String> {
+/// Format a Scheme value for the echo area, treating void as "no value".
+pub(crate) fn format_value(value: &SchemeValue) -> Option<String> {
     match value {
-        SteelVal::Void => None,
+        SchemeValue::Void => None,
         other => Some(other.to_string()),
     }
 }
@@ -555,23 +541,21 @@ mod option_roundtrip_tests {
     // A list of hashes with symbol keys — the email-accounts shape — survives
     // option_from_steelval → option_to_steelval byte-for-byte.
     #[test]
+    #[allow(clippy::mutable_key_type)]
     fn list_of_hashes_roundtrips() {
-        let mut hm: steel::HashMap<SteelVal, SteelVal> = steel::HashMap::new();
+        let mut hm: std::collections::HashMap<SchemeValue, SchemeValue> =
+            std::collections::HashMap::new();
         hm.insert(
-            SteelVal::SymbolV("name".into()),
-            SteelVal::StringV("kyle@x".into()),
+            SchemeValue::Symbol("name".into()),
+            SchemeValue::String("kyle@x".into()),
         );
         hm.insert(
-            SteelVal::SymbolV("method".into()),
-            SteelVal::StringV("oauth".into()),
+            SchemeValue::Symbol("method".into()),
+            SchemeValue::String("oauth".into()),
         );
-        let original = SteelVal::ListV(
-            [SteelVal::HashMapV(steel::gc::Gc::new(hm).into())]
-                .into_iter()
-                .collect(),
-        );
+        let original = SchemeValue::List(vec![SchemeValue::HashMap(hm)]);
 
-        // → OptionValue (what set-option stores) → SteelVal (what get-option returns)
+        // → OptionValue (what set-option stores) → SchemeValue (what get-option returns)
         let stored = option_from_steelval(&original);
         assert!(
             matches!(stored, OptionValue::List(_)),
@@ -581,34 +565,34 @@ mod option_roundtrip_tests {
 
         // The element is still a hash with the SYMBOL keys intact (not decayed
         // to strings) and the right values.
-        let SteelVal::ListV(items) = back else {
+        let SchemeValue::List(items) = back else {
             panic!("not a list")
         };
-        let Some(SteelVal::HashMapV(h)) = items.iter().next() else {
+        let Some(SchemeValue::HashMap(h)) = items.first() else {
             panic!("no hash")
         };
-        let name = h.get(&SteelVal::SymbolV("name".into()));
+        let name = h.get(&SchemeValue::Symbol("name".into()));
         assert!(
-            matches!(name, Some(SteelVal::StringV(s)) if s.as_str() == "kyle@x"),
+            matches!(name, Some(SchemeValue::String(s)) if s.as_str() == "kyle@x"),
             "name key lost: {name:?}"
         );
-        let method = h.get(&SteelVal::SymbolV("method".into()));
-        assert!(matches!(method, Some(SteelVal::StringV(s)) if s.as_str() == "oauth"));
+        let method = h.get(&SchemeValue::Symbol("method".into()));
+        assert!(matches!(method, Some(SchemeValue::String(s)) if s.as_str() == "oauth"));
     }
 
     #[test]
     fn scalars_unchanged() {
         // Existing scalar options behave exactly as before.
         assert!(matches!(
-            option_from_steelval(&SteelVal::BoolV(true)),
+            option_from_steelval(&SchemeValue::Bool(true)),
             OptionValue::Bool(true)
         ));
         assert!(matches!(
-            option_from_steelval(&SteelVal::StringV("x".into())),
+            option_from_steelval(&SchemeValue::String("x".into())),
             OptionValue::Str(s) if s == "x"
         ));
         // A bare symbol now round-trips as a symbol (was: coerced to string).
-        let sym = option_from_steelval(&SteelVal::SymbolV("foo".into()));
-        assert!(matches!(option_to_steelval(&sym), SteelVal::SymbolV(s) if s.as_str() == "foo"));
+        let sym = option_from_steelval(&SchemeValue::Symbol("foo".into()));
+        assert!(matches!(option_to_steelval(&sym), SchemeValue::Symbol(s) if s.as_str() == "foo"));
     }
 }

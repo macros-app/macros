@@ -2,7 +2,7 @@
 //! rendered to text plus faces. Pure functions: no editor state, no command
 //! queue.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -23,9 +23,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             "textplot-render",
             |NonNeg(width): NonNeg,
              NonNeg(height): NonNeg,
-             mode: SteelVal,
-             ops: SteelVal|
-             -> SteelVal {
+             mode: SchemeValue,
+             ops: SchemeValue|
+             -> SchemeValue {
                 let mode = steel_string(&mode)
                     .and_then(|m| m.parse::<crate::textplot::Mode>().ok())
                     .unwrap_or(crate::textplot::Mode::Braille);
@@ -35,7 +35,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
                 for op in steel_list(&ops).unwrap_or_default() {
                     textplot_op(&mut canvas, &op);
                 }
-                SteelVal::ListV(
+                SchemeValue::List(
                     canvas
                         .render()
                         .into_iter()
@@ -44,20 +44,17 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
                                 .spans
                                 .into_iter()
                                 .map(|(s, e, f)| {
-                                    SteelVal::ListV(
-                                        vec![
-                                            SteelVal::IntV(s as isize),
-                                            SteelVal::IntV(e as isize),
-                                            SteelVal::StringV(f.into()),
-                                        ]
-                                        .into(),
-                                    )
+                                    SchemeValue::List(vec![
+                                        SchemeValue::Int(s as i64),
+                                        SchemeValue::Int(e as i64),
+                                        SchemeValue::String(f),
+                                    ])
                                 })
                                 .collect();
-                            SteelVal::ListV(
-                                vec![SteelVal::StringV(row.text.into()), SteelVal::ListV(spans)]
-                                    .into(),
-                            )
+                            SchemeValue::List(vec![
+                                SchemeValue::String(row.text),
+                                SchemeValue::List(spans),
+                            ])
                         })
                         .collect(),
                 )
@@ -66,7 +63,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         // `(textplot-sparkline values lo hi)` → one `▁…█` glyph per value.
         reg.register_fn(
             "textplot-sparkline",
-            |values: SteelVal, OptNum(lo): OptNum, OptNum(hi): OptNum| -> String {
+            |values: SchemeValue, OptNum(lo): OptNum, OptNum(hi): OptNum| -> String {
                 let values: Vec<f64> = steel_list(&values)
                     .unwrap_or_default()
                     .iter()
@@ -89,17 +86,18 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         // `(textplot-ticks lo hi n)` → `((value label) …)`, ~n nice ticks.
         reg.register_fn(
             "textplot-ticks",
-            |OptNum(lo): OptNum, OptNum(hi): OptNum, NonNeg(n): NonNeg| -> SteelVal {
+            |OptNum(lo): OptNum, OptNum(hi): OptNum, NonNeg(n): NonNeg| -> SchemeValue {
                 let (Some(lo), Some(hi)) = (lo, hi) else {
-                    return SteelVal::ListV(Vec::<SteelVal>::new().into());
+                    return SchemeValue::List(Vec::new());
                 };
-                SteelVal::ListV(
+                SchemeValue::List(
                     crate::textplot::ticks(lo, hi, n.clamp(1, 100))
                         .into_iter()
                         .map(|(v, label)| {
-                            SteelVal::ListV(
-                                vec![SteelVal::NumV(v), SteelVal::StringV(label.into())].into(),
-                            )
+                            SchemeValue::List(vec![
+                                SchemeValue::Float(v),
+                                SchemeValue::String(label),
+                            ])
                         })
                         .collect(),
                 )
@@ -108,10 +106,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         // `(textplot-nice-range lo hi n)` → `(lo hi)` widened to the tick step.
         reg.register_fn(
             "textplot-nice-range",
-            |OptNum(lo): OptNum, OptNum(hi): OptNum, NonNeg(n): NonNeg| -> SteelVal {
+            |OptNum(lo): OptNum, OptNum(hi): OptNum, NonNeg(n): NonNeg| -> SchemeValue {
                 let (a, b) =
                     crate::textplot::nice_range(lo.unwrap_or(0.0), hi.unwrap_or(0.0), n.clamp(1, 100));
-                SteelVal::ListV(vec![SteelVal::NumV(a), SteelVal::NumV(b)].into())
+                SchemeValue::List(vec![SchemeValue::Float(a), SchemeValue::Float(b)])
             },
         );
         // `(textplot-format v)` → compact label: 950, 12.3k, 3.4M, 0.25.
@@ -124,7 +122,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
 /// Apply one `textplot-render` drawing op to `canvas`. Coordinates may be ints
 /// or floats (rounded); a face of `#f` (or any non-string) draws uncolored.
 /// Malformed ops are skipped rather than failing the whole render.
-fn textplot_op(canvas: &mut crate::textplot::Canvas, op: &SteelVal) {
+fn textplot_op(canvas: &mut crate::textplot::Canvas, op: &SchemeValue) {
     let Some(items) = steel_list(op) else { return };
     let Some(kind) = items.first().and_then(steel_string) else {
         return;

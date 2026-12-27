@@ -69,107 +69,83 @@
 ;; (define-derived-mode CHILD PARENT DOC
 ;;                        [:keymap ((CHORD CMD) …)] [:LANGUAGE SYM-OR-STRING]
 ;;                        BODY …)
+;; Runtime helper invoked by `define-derived-mode` after keyword peeling.
+(define (derived-mode--define! child-sym parent-sym doc-str keymap language-raw raw-body body-thunk)
+  (for-each (lambda (item)
+              (when (and (symbol? item)
+                         (starts-with? (symbol->string item) ":"))
+                (error "define-derived-mode: unsupported keyword:" item)))
+            raw-body)
+  (unless (string? doc-str)
+    (error "define-derived-mode: DOC must be a string:" doc-str))
+  (unless (or (not language-raw)
+              (symbol? language-raw)
+              (string? language-raw))
+    (error "define-derived-mode: :language must be a symbol or string:"
+           language-raw))
+  (let* ((child-name (symbol->string child-sym))
+         (parent-name (symbol->string parent-sym))
+         ;; BARE naming: strip a trailing "-mode" from both child and
+         ;; parent; the command is <bare>-mode.
+         (strip (lambda (n)
+                  (if (and (>= (string-length n) 5)
+                           (string=? (substring n (- (string-length n) 5)
+                                              (string-length n))
+                                     "-mode"))
+                      (substring n 0 (- (string-length n) 5))
+                      n)))
+         (bare (strip child-name))
+         (parent-bare (strip parent-name))
+         (cmd-name (if (string=? bare child-name)
+                       (string-append bare "-mode")
+                       child-name))
+         (cmd-sym (string->symbol cmd-name))
+         (bare-sym (string->symbol bare))
+         (language (cond ((not language-raw) "")
+                         ((symbol? language-raw) (symbol->string language-raw))
+                         (else language-raw)))
+         ;; "" = no parent on the wire (the Rust side also normalizes
+         ;; "fundamental", but keep the wire value clean).
+         (parent-wire (if (string=? parent-bare "fundamental") "" parent-bare))
+         (parent-for-setup (if (string=? parent-bare "fundamental") #f parent-bare)))
+    (when (and (member cmd-name *interactive-commands*)
+               (not (member cmd-name *derived-mode-commands*)))
+      (error "define-derived-mode: command already defined:" cmd-name))
+    (derived-mode--register-command! cmd-name)
+    (register-mode bare parent-wire language)
+    (eval (list 'define
+                (string->symbol (string-append cmd-name "-map"))
+                (list 'quote keymap)))
+    (minor-mode--install-scoped-keys bare-sym keymap)
+    (derived-mode--register-setup! bare parent-for-setup body-thunk)
+    (eval (list 'define cmd-sym
+                (list 'lambda 'arg
+                      (list 'begin
+                            (list 'derived-mode--run-setup bare)
+                            (list 'set-major-mode bare)
+                            #f))))
+    (register-command cmd-sym)))
+
+(define-syntax define-derived-mode--parse
+  (syntax-rules (:keymap :language)
+    [(_ child parent doc keymap language (body ...) ())
+     (derived-mode--define! 'child 'parent doc 'keymap 'language
+                            '(body ...) (lambda () body ... #f))]
+    [(_ child parent doc _ language (body ...) (:keymap v rest ...))
+     (define-derived-mode--parse child parent doc v language (body ...) (rest ...))]
+    [(_ child parent doc keymap _ (body ...) (:language v rest ...))
+     (define-derived-mode--parse child parent doc keymap v (body ...) (rest ...))]
+    [(_ child parent doc keymap language (body ...) (:keymap))
+     (error "define-derived-mode: keyword needs a value:" ':keymap)]
+    [(_ child parent doc keymap language (body ...) (:language))
+     (error "define-derived-mode: keyword needs a value:" ':language)]
+    [(_ child parent doc keymap language (body ...) (item rest ...))
+     (define-derived-mode--parse child parent doc keymap language (body ... item) (rest ...))]))
+
 (define-syntax define-derived-mode
-  (lambda (stx)
-    (syntax-case stx ()
-      [(_ child parent doc rest ...)
-       (let* ((child-name (symbol->string (syntax->datum #'child)))
-              (parent-name (symbol->string (syntax->datum #'parent)))
-              ;; BARE naming: strip a trailing "-mode" from both child and
-              ;; parent; the command is <bare>-mode.
-              (strip (lambda (n)
-                       (if (and (>= (string-length n) 5)
-                                (string=? (substring n (- (string-length n) 5)
-                                                   (string-length n))
-                                          "-mode"))
-                           (substring n 0 (- (string-length n) 5))
-                           n)))
-              (bare (strip child-name))
-              (parent-bare (strip parent-name))
-              (cmd-name (if (string=? bare child-name)
-                            (string-append bare "-mode")
-                            child-name))
-              (cmd-sym (string->symbol cmd-name))
-              (items (syntax->datum #'(rest ...)))
-              (items (let deep ((x items))
-                       (cond ((syntax? x) (deep (syntax->datum x)))
-                             ((null? x) '())
-                             ((pair? x) (cons (deep (car x)) (deep (cdr x))))
-                             (else x))))
-              (parsed (let peel ((items items) (kws '()) (body '()))
-                        (cond ((null? items)
-                               (cons (reverse body) (reverse kws)))
-                              ((and (pair? items)
-                                    (memq (car items) '(:keymap :language))
-                                    (pair? (cdr items)))
-                               (peel (cddr items)
-                                     (cons (list (car items) (cadr items)) kws)
-                                     body))
-                              ((memq (car items) '(:keymap :language))
-                               (error "define-derived-mode: keyword needs a value:"
-                                      (car items)))
-                              ((and (pair? items)
-                                    (symbol? (car items))
-                                    (starts-with? (symbol->string (car items)) ":"))
-                               ;; Keeps scanning THROUGH the body, so a stray
-                               ;; keyword after the first body form still errors
-                               ;; loudly instead of being absorbed as body.
-                               (error "define-derived-mode: unsupported keyword:"
-                                      (car items)))
-                              (else (peel (cdr items) kws (cons (car items) body))))))
-              (body (car parsed))
-              (kws (cdr parsed))
-              (doc-str (syntax->datum #'doc)))
-         (unless (string? doc-str)
-           (error "define-derived-mode: DOC must be a string:" doc-str))
-         (define (kwval kws key default)
-           (cond ((null? kws) default)
-                 ((eq? (caar kws) key) (cadar kws))
-                 (else (kwval (cdr kws) key default))))
-         (let ((keymap (kwval kws ':keymap '()))
-               (language-raw (kwval kws ':language #f))
-               (bare-sym (string->symbol bare)))
-           (unless (or (not language-raw)
-                       (symbol? language-raw)
-                       (string? language-raw))
-             (error "define-derived-mode: :language must be a symbol or string:"
-                    language-raw))
-           (let ((language (cond ((not language-raw) "")
-                                 ((symbol? language-raw)
-                                  (symbol->string language-raw))
-                                 (else language-raw)))
-                 ;; "" = no parent on the wire (the Rust side also normalizes
-                 ;; "fundamental", but keep the wire value clean).
-                 (parent-wire (if (string=? parent-bare "fundamental")
-                                  ""
-                                  parent-bare))
-                 (parent-for-setup (if (string=? parent-bare "fundamental")
-                                       #f
-                                       parent-bare)))
-             (list 'begin
-                   (list 'if
-                         (list 'and
-                               (list 'member cmd-name '*interactive-commands*)
-                               (list 'not (list 'member cmd-name
-                                                '*derived-mode-commands*)))
-                         (list 'error "define-derived-mode: command already defined:"
-                               cmd-name))
-                   (list 'derived-mode--register-command! cmd-name)
-                   (list 'register-mode bare parent-wire language)
-                   (list 'define (string->symbol (string-append cmd-name "-map"))
-                         (list 'quote keymap))
-                   (list 'minor-mode--install-scoped-keys (list 'quote bare-sym)
-                         (list 'quote keymap))
-                   (list 'derived-mode--register-setup! bare
-                         parent-for-setup
-                         (cons 'lambda (cons '() (append body (list #f)))))
-                   (list 'define cmd-sym
-                         (list 'lambda 'arg
-                               (list 'begin
-                                     (list 'derived-mode--run-setup bare)
-                                     (list 'set-major-mode bare)
-                                     #f)))
-                   (list 'register-command (list 'quote cmd-sym))))))])))
+  (syntax-rules ()
+    [(_ child parent doc rest ...)
+     (define-derived-mode--parse child parent doc () #f () (rest ...))]))
 
 ;; --- auto-mode-alist -----------------------------------------------------------
 ;; Scheme-level file association (Emacs's `auto-mode-alist`): entries are

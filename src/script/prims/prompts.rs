@@ -1,7 +1,7 @@
 //! Prompt primitives: messages, minibuffer reads, Helm pickers, y-or-n-p and
 //! key capture.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -13,9 +13,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // rather than raising a ConversionError.
     {
         let q = queue.clone();
-        reg.register_fn("message", move |arg: SteelVal| {
+        reg.register_fn("message", move |arg: SchemeValue| {
             let text = match arg {
-                SteelVal::StringV(s) => s.to_string(),
+                SchemeValue::String(s) => s,
                 other => other.to_string(),
             };
             q.push(EditorCommand::Message(text));
@@ -24,12 +24,12 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         // `(helm sources)` where sources is a list of `(name candidates action)`.
         let q = queue.clone();
-        reg.register_fn("helm", move |sources: SteelVal| {
+        reg.register_fn("helm", move |sources: SchemeValue| {
             q.push(EditorCommand::Helm(parse_helm_sources(&sources)));
         });
         // `(helm-from initial sources)` — Helm with a pre-filled input.
         let q = queue.clone();
-        reg.register_fn("helm-from", move |initial: String, sources: SteelVal| {
+        reg.register_fn("helm-from", move |initial: String, sources: SchemeValue| {
             q.push(EditorCommand::HelmFrom(
                 initial,
                 parse_helm_sources(&sources),
@@ -44,7 +44,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         let q = queue.clone();
         reg.register_fn(
             "completing-read-impl",
-            move |prompt: String, candidates: SteelVal, callback: Callback, initial: String| {
+            move |prompt: String, candidates: SchemeValue, callback: Callback, initial: String| {
                 let callback = callback.0;
                 let (candidates, dynamic) = match steel_string(&candidates) {
                     Some(func) => (Vec::new(), Some(func)),

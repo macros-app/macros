@@ -1,0 +1,189 @@
+use macros_scheme::{Engine, SchemeValue};
+
+#[test]
+fn exact_numeric_tower_bigint_and_rational() {
+    let mut engine = Engine::new();
+
+    // Exact rational arithmetic
+    assert_eq!(engine.eval("(+ 1/3 1/6)").unwrap().to_string(), "1/2");
+    assert_eq!(engine.eval("(* 2/3 3/4)").unwrap().to_string(), "1/2");
+    assert_eq!(engine.eval("(+ 1/2 1/2)").unwrap(), SchemeValue::Int(1));
+    assert_eq!(
+        engine.eval("(numerator -6/9)").unwrap(),
+        SchemeValue::Int(-2)
+    );
+    assert_eq!(
+        engine.eval("(denominator -6/9)").unwrap(),
+        SchemeValue::Int(3)
+    );
+
+    // Exact BigInt factorial 50!
+    let fact50 = engine
+        .eval(
+            r#"
+            (define (fact n)
+              (let loop ((k n) (acc 1))
+                (if (<= k 1) acc (loop (- k 1) (* acc k)))))
+            (fact 50)
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        fact50.to_string(),
+        "30414093201713378043612608166064768844377641568960512000000000000"
+    );
+
+    // gcd, lcm, exact-integer-sqrt, truncate/, floor/, inexact->exact
+    let multi: Vec<i64> = engine
+        .eval_as(
+            r#"
+            (let-values (((q r) (floor/ -7 3))
+                         ((s rem) (exact-integer-sqrt 50)))
+              (list q r s rem (gcd 48 18) (lcm 12 18)))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(multi, vec![-3, 2, 7, 1, 6, 36]);
+
+    assert_eq!(
+        engine.eval("(inexact->exact 0.25)").unwrap().to_string(),
+        "1/4"
+    );
+    assert_eq!(engine.eval("(round 5/2)").unwrap(), SchemeValue::Int(2));
+    assert_eq!(engine.eval("(round 7/2)").unwrap(), SchemeValue::Int(4));
+}
+
+#[test]
+fn proper_tail_call_optimization() {
+    let mut engine = Engine::new();
+    let res: i64 = engine
+        .eval_as(
+            r#"
+            (define (even-tail? n)
+              (if (= n 0) #t (odd-tail? (- n 1))))
+            (define (odd-tail? n)
+              (if (= n 0) #f (even-tail? (- n 1))))
+            (if (even-tail? 200000) 1 0)
+            "#,
+        )
+        .unwrap();
+    assert_eq!(res, 1);
+}
+
+#[test]
+fn continuations_dynamic_wind_and_delimited_shift_reset() {
+    let mut engine = Engine::new();
+
+    // Escaping call/cc + dynamic-wind
+    let log = engine
+        .eval(
+            r#"
+            (let ((events '()))
+              (define (log! x) (set! events (cons x events)))
+              (let ((val (call/cc
+                           (lambda (exit)
+                             (dynamic-wind
+                               (lambda () (log! 'before))
+                               (lambda () (log! 'body) (exit 42) (log! 'unreachable))
+                               (lambda () (log! 'after)))))))
+                (list val (reverse events))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(log.to_string(), "(42 (before body after))");
+
+    // Delimited continuations (reset / shift)
+    let delim: i64 = engine
+        .eval_as(
+            r#"
+            (+ 1 (reset (+ 10 (shift k (+ (k 1) (k 2))))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(delim, 1 + (11 + 12));
+}
+
+#[test]
+fn dynamic_parameters_and_guard_exceptions() {
+    let mut engine = Engine::new();
+    let res: Vec<i64> = engine
+        .eval_as(
+            r#"
+            (define p (make-parameter 10 (lambda (x) (* x 2))))
+            (define before (p))
+            (define caught
+              (guard (ex
+                      ((equal? ex 'boom) (p)))
+                (parameterize ((p 50))
+                  (raise 'boom))))
+            (list before caught (p))
+            "#,
+        )
+        .unwrap();
+    // Converter doubles initial 10 -> 20; guard unwinds parameterize so (p) is back to 20!
+    assert_eq!(res, vec![20, 20, 20]);
+}
+
+#[test]
+fn multiple_values_and_define_values() {
+    let mut engine = Engine::new();
+    let res: Vec<i64> = engine
+        .eval_as(
+            r#"
+            (define-values (a b c) (values 10 20 30))
+            (let*-values (((x y) (values (+ a 1) (+ b 2)))
+                          ((z) (+ x y c)))
+              (list a b c x y z))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(res, vec![10, 20, 30, 11, 22, 63]);
+}
+
+#[test]
+fn streaming_textual_and_binary_ports() {
+    let mut engine = Engine::new();
+    let out: String = engine
+        .eval_as(
+            r#"
+            (let ((out (open-output-string)))
+              (write-string "hello " out)
+              (write-char #\λ out)
+              (newline out)
+              (write '(1 2 3) out)
+              (get-output-string out))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(out, "hello λ\n(1 2 3)");
+
+    let read_res = engine
+        .eval(
+            r#"
+            (let ((in (open-input-string "line1\n(a b 42)")))
+              (let* ((l1 (read-line in))
+                     (c (peek-char in))
+                     (datum (read in))
+                     (eof (read in)))
+                (list l1 c datum (eof-object? eof))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(read_res.to_string(), "(\"line1\" #\\( (a b 42) #t)");
+
+    let bin_res: Vec<i64> = engine
+        .eval_as(
+            r#"
+            (let ((out (open-output-bytevector)))
+              (write-u8 65 out)
+              (write-bytevector #u8(66 67 68) out 1 3)
+              (let ((in (open-input-bytevector (get-output-bytevector out))))
+                (let* ((p (peek-u8 in))
+                       (b1 (read-u8 in))
+                       (rest (read-bytevector 10 in)))
+                  (list p b1 (bytevector-length rest) (bytevector-u8-ref rest 0) (bytevector-u8-ref rest 1)))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(bin_res, vec![65, 65, 2, 67, 68]);
+}

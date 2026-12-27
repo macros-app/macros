@@ -154,7 +154,7 @@ fn replace_skips_rows_a_filter_hides(cx: &mut TestAppContext) {
         cx,
         "(grid-filter-rows \"B\" \"matches\" \"(?i)paris\")",
     );
-    assert_eq!(eval(&ed, cx, "(grid-row-visible? 3)"), "#false");
+    assert_eq!(eval(&ed, cx, "(grid-row-visible? 3)"), "#f");
     scheme(&ed, cx, "(grid-replace-all \"a\" \"4\" 'literal 'sheet)");
     assert_eq!(cell(&ed, cx, 1, 0), "4nn");
     assert_eq!(cell(&ed, cx, 4, 0), "d4n");

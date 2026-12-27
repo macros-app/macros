@@ -20,9 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use steel::rvals::SteelVal;
-use steel::steel_vm::ThreadStateController;
-use steel::steel_vm::engine::Engine;
+use macros_scheme::{CancellationToken, Engine, SchemeValue};
 
 use crate::script::steel_error_string;
 use sheets::formula::value::{ErrorKind, Value};
@@ -87,7 +85,7 @@ impl GridFnEngine {
         let (jobs, jobs_rx) = channel::<Job>();
         let (outcomes, outcomes_rx) = unbounded::<GridFnOutcome>();
         let timeout_secs = Arc::new(AtomicU64::new(DEFAULT_TIMEOUT_SECS));
-        let controller = Arc::new(Mutex::new(ThreadStateController::default()));
+        let controller = Arc::new(Mutex::new(CancellationToken::new()));
         let watch = Arc::new(Watch::default());
         let (ready_tx, ready_rx) = channel::<()>();
         {
@@ -113,7 +111,7 @@ impl GridFnEngine {
                         && call.started.elapsed() > limit
                     {
                         call.stopped = true;
-                        controller.lock().unwrap().interrupt();
+                        controller.lock().unwrap().cancel();
                     }
                 }
             });
@@ -175,17 +173,32 @@ use crate::script::steel_quote as quote;
 
 /// A Scheme result as a cell value. A list (or anything else structured)
 /// is `#VALUE!`: a cell holds one value (no spilling).
-fn to_value(v: &SteelVal) -> Value {
+fn to_value(v: &SchemeValue) -> Value {
     match v {
-        SteelVal::IntV(i) => Value::Number(*i as f64),
-        SteelVal::NumV(n) if n.is_finite() => Value::Number(*n),
-        SteelVal::NumV(_) => Value::Error(ErrorKind::Num),
-        SteelVal::Rational(r) => Value::Number(*r.numer() as f64 / *r.denom() as f64),
-        SteelVal::StringV(s) => Value::text(s),
-        SteelVal::SymbolV(s) => Value::text(s),
-        SteelVal::CharV(c) => Value::text(&c.to_string()),
-        SteelVal::BoolV(b) => Value::Bool(*b),
-        SteelVal::Void => Value::Empty,
+        SchemeValue::Int(i) => Value::Number(*i as f64),
+        SchemeValue::BigInt(b) => {
+            let f = b.to_f64();
+            if f.is_finite() {
+                Value::Number(f)
+            } else {
+                Value::Error(ErrorKind::Num)
+            }
+        }
+        SchemeValue::Float(n) if n.is_finite() => Value::Number(*n),
+        SchemeValue::Float(_) => Value::Error(ErrorKind::Num),
+        SchemeValue::Rational(r) => {
+            let f = r.to_f64();
+            if f.is_finite() {
+                Value::Number(f)
+            } else {
+                Value::Error(ErrorKind::Num)
+            }
+        }
+        SchemeValue::String(s) => Value::text(s),
+        SchemeValue::Symbol(s) => Value::text(s),
+        SchemeValue::Char(c) => Value::text(&c.to_string()),
+        SchemeValue::Bool(b) => Value::Bool(*b),
+        SchemeValue::Void => Value::Empty,
         _ => Value::Error(ErrorKind::Value),
     }
 }
@@ -193,40 +206,40 @@ fn to_value(v: &SteelVal) -> Value {
 fn run(
     jobs: Receiver<Job>,
     outcomes: UnboundedSender<GridFnOutcome>,
-    controller: Arc<Mutex<ThreadStateController>>,
+    controller: Arc<Mutex<CancellationToken>>,
     watch: Arc<Watch>,
     ready: Sender<()>,
 ) {
     let _shutdown = ShutdownOnDrop(watch.clone());
     let mut engine = Engine::new();
-    *controller.lock().unwrap() = engine.get_thread_state_controller();
+    *controller.lock().unwrap() = engine.cancellation_token();
     let _ = ready.send(());
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Define { source } => {
-                controller.lock().unwrap().resume();
-                if let Err(e) = engine.run(source) {
+                controller.lock().unwrap().reset();
+                if let Err(e) = engine.eval_preserving_cancel(&source, "<grid-fn-define>") {
                     let _ = outcomes.unbounded_send(GridFnOutcome::DefineFailed {
                         error: steel_error_string(&e),
                     });
                 }
             }
             Job::Call { id, expr } => {
-                controller.lock().unwrap().resume();
+                controller.lock().unwrap().reset();
                 *watch.running.lock().unwrap() = Some(RunningCall {
                     started: Instant::now(),
                     stopped: false,
                 });
-                let result = engine.run(expr);
+                let result = engine.eval_preserving_cancel(&expr, "<grid-fn-call>");
                 let timed_out = watch
                     .running
                     .lock()
                     .unwrap()
                     .take()
                     .is_some_and(|call| call.stopped);
-                controller.lock().unwrap().resume();
+                controller.lock().unwrap().reset();
                 let result = match result {
-                    Ok(vals) => Ok(vals.last().map_or(Value::Empty, to_value)),
+                    Ok(val) => Ok(to_value(&val)),
                     Err(e) => Err(steel_error_string(&e)),
                 };
                 let _ = outcomes.unbounded_send(GridFnOutcome::Called {
@@ -239,22 +252,28 @@ fn run(
     }
 }
 
-/// Print a Steel datum back as source text (`write` style: strings quoted),
+/// Print a Scheme datum back as source text (`write` style: strings quoted),
 /// so a definition read by the config engine can be shared with this one.
-pub fn write_datum(v: &SteelVal) -> String {
+pub fn write_datum(v: &SchemeValue) -> String {
     match v {
-        SteelVal::StringV(s) => quote(s),
-        SteelVal::BoolV(b) => (if *b { "#t" } else { "#f" }).to_string(),
-        SteelVal::CharV(c) => match c {
+        SchemeValue::String(s) => quote(s),
+        SchemeValue::Float(n) if n.is_finite() => format!("{n:?}"),
+        SchemeValue::Bool(b) => (if *b { "#t" } else { "#f" }).to_string(),
+        SchemeValue::Char(c) => match c {
             ' ' => "#\\space".into(),
             '\n' => "#\\newline".into(),
             c => format!("#\\{c}"),
         },
-        SteelVal::ListV(items) => {
+        SchemeValue::Nil => "()".into(),
+        SchemeValue::List(items) => {
             let parts: Vec<String> = items.iter().map(write_datum).collect();
             format!("({})", parts.join(" "))
         }
-        SteelVal::VectorV(items) => {
+        SchemeValue::DottedList(head, tail) => {
+            let parts: Vec<String> = head.iter().map(write_datum).collect();
+            format!("({} . {})", parts.join(" "), write_datum(tail))
+        }
+        SchemeValue::Vector(items) => {
             let parts: Vec<String> = items.iter().map(write_datum).collect();
             format!("#({})", parts.join(" "))
         }

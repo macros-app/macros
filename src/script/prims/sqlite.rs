@@ -12,20 +12,19 @@ static SQLITE: Handles<rusqlite::Connection> = Handles::new();
 /// Accepts strings, symbols, integers, finite floats, and booleans; rejects
 /// unsupported values instead of silently dropping them (which previously made
 /// `sqlite-exec` fall through to `execute_batch` and bind `NULL`s).
-fn sql_params(val: &steel::rvals::SteelVal) -> Result<Vec<rusqlite::types::Value>, String> {
+fn sql_params(val: &macros_scheme::SchemeValue) -> Result<Vec<rusqlite::types::Value>, String> {
+    use macros_scheme::SchemeValue;
     use rusqlite::types::Value as SqlVal;
-    use steel::rvals::SteelVal;
-    let SteelVal::ListV(list) = val else {
+    let Some(list) = val.as_list() else {
         return Err("expected a list of bind parameters".into());
     };
     let mut out = Vec::with_capacity(list.len());
-    for item in list.iter() {
+    for item in list {
         let v = match item {
-            SteelVal::StringV(s) => SqlVal::Text(s.to_string()),
-            SteelVal::SymbolV(s) => SqlVal::Text(s.to_string()),
-            SteelVal::IntV(i) => SqlVal::Integer(*i as i64),
-            SteelVal::NumV(f) if f.is_finite() => SqlVal::Real(*f),
-            SteelVal::BoolV(b) => SqlVal::Integer(i64::from(*b)),
+            SchemeValue::String(s) | SchemeValue::Symbol(s) => SqlVal::Text(s.clone()),
+            SchemeValue::Int(i) => SqlVal::Integer(*i),
+            SchemeValue::Float(f) if f.is_finite() => SqlVal::Real(*f),
+            SchemeValue::Bool(b) => SqlVal::Integer(i64::from(*b)),
             other => {
                 return Err(format!(
                     "unsupported SQL bind parameter (expected string, number, or boolean): {other:?}"
@@ -71,7 +70,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     // symbols, ints, finite floats, booleans), binds ?1, ?2, … in order.
     reg.register_fn(
         "sqlite-exec",
-        |NonNeg(id): NonNeg, sql: String, params: steel::rvals::SteelVal| -> bool {
+        |NonNeg(id): NonNeg, sql: String, params: macros_scheme::SchemeValue| -> bool {
             let ps = match sql_params(&params) {
                 Ok(ps) => ps,
                 Err(e) => {
@@ -103,7 +102,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
     // joined by ASCII US (0x1f), NULLs as "". Binds `params` like `sqlite-exec`.
     reg.register_fn(
         "sqlite-query",
-        |NonNeg(id): NonNeg, sql: String, params: steel::rvals::SteelVal| -> Vec<String> {
+        |NonNeg(id): NonNeg, sql: String, params: macros_scheme::SchemeValue| -> Vec<String> {
             let ps = match sql_params(&params) {
                 Ok(ps) => ps,
                 Err(e) => {

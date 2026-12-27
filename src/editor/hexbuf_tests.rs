@@ -272,7 +272,7 @@ fn scheme_reads_the_hex_state(cx: &mut TestAppContext) {
             e.script.eval(src).expect("eval").value.unwrap_or_default()
         })
     };
-    assert_eq!(eval(&ed, cx, "(hex-buffer?)"), "#true");
+    assert_eq!(eval(&ed, cx, "(hex-buffer?)"), "#t");
     assert_eq!(eval(&ed, cx, "(hex-offset)"), "1");
     assert_eq!(eval(&ed, cx, "(hex-size)"), "3");
     assert_eq!(eval(&ed, cx, "(hex-byte)"), "65");

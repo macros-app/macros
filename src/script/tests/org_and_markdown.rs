@@ -420,10 +420,7 @@ fn org_visible_heading_navigation_skips_folded() {
     });
     // Nothing folded: every heading visible, all intervals empty.
     assert_eq!(v(r#"(org--hidden-intervals)"#), "()");
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#),
-        "#false"
-    );
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#), "#f");
 
     // Fold the level-1 subtree (line 0): its body (lines 1-6) is hidden, so
     // the child headlines at 2 and 4 are invisible.
@@ -431,18 +428,9 @@ fn org_visible_heading_navigation_skips_folded() {
         .eval(r#"(org--fold-state-set (list (cons 0 'folded)))"#)
         .unwrap();
     assert_eq!(v(r#"(org--hidden-intervals)"#), "((1 . 6))");
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 2)"#),
-        "#true"
-    );
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#),
-        "#true"
-    );
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 0)"#),
-        "#false"
-    );
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 2)"#), "#t");
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#), "#t");
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 0)"#), "#f");
 
     // `children` on the same heading hides only the grandchildren bodies —
     // the direct child's headline line (2) stays visible, its body and the
@@ -450,18 +438,9 @@ fn org_visible_heading_navigation_skips_folded() {
     engine
         .eval(r#"(org--fold-state-set (list (cons 0 'children) (cons 2 'subtree)))"#)
         .unwrap();
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 2)"#),
-        "#false"
-    );
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 3)"#),
-        "#true"
-    );
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#),
-        "#true"
-    );
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 2)"#), "#f");
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 3)"#), "#t");
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#), "#t");
 
     // A folded drawer hides its body and :END:, but not the opener.
     engine.set_snapshot(EditorSnapshot {
@@ -472,14 +451,8 @@ fn org_visible_heading_navigation_skips_folded() {
         .eval(r#"(org--fold-state-set (list (cons 1 'folded)))"#)
         .unwrap();
     assert_eq!(v(r#"(org--hidden-intervals)"#), "((2 . 3))");
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 1)"#),
-        "#false"
-    );
-    assert_eq!(
-        v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#),
-        "#false"
-    );
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 1)"#), "#f");
+    assert_eq!(v(r#"(org--line-hidden? (org--hidden-intervals) 4)"#), "#f");
 
     // The COMMANDS run end to end: with the level-1 subtree folded, C-c C-n
     // from the top skips the folded children to the next top-level heading —
@@ -863,11 +836,8 @@ fn markdown_lib_heading_helpers() {
     );
 
     // Scale tapers from h1 down, and every heading is larger than body text.
-    assert_eq!(
-        v("(> (md--heading-scale 1) (md--heading-scale 2))"),
-        "#true"
-    );
-    assert_eq!(v("(> (md--heading-scale 4) 1)"), "#true");
+    assert_eq!(v("(> (md--heading-scale 1) (md--heading-scale 2))"), "#t");
+    assert_eq!(v("(> (md--heading-scale 4) 1)"), "#t");
 
     // The structure signature (which gates re-fontify, fixing the per-key
     // blink) is stable when only title text changes, but differs when a
@@ -875,19 +845,19 @@ fn markdown_lib_heading_helpers() {
     assert_eq!(
         v("(equal? (md--heading-signature (list \"# A\" \"body\")) \
                    (md--heading-signature (list \"# Z\" \"text\")))"),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v("(equal? (md--heading-signature (list \"# A\")) \
                    (md--heading-signature (list \"## A\")))"),
-        "#false"
+        "#f"
     );
     // Inserting a (non-heading) line — pressing Enter — leaves the signature
     // unchanged, so no repaint fires and the headers don't blink.
     assert_eq!(
         v("(equal? (md--heading-signature (list \"# A\" \"body\")) \
                    (md--heading-signature (list \"# A\" \"\" \"body\")))"),
-        "#true"
+        "#t"
     );
 
     // Section extent + folding. Lines: 0 "# A", 1 body, 2 body, 3 "# B", 4 body.

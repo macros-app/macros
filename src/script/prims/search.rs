@@ -2,7 +2,7 @@
 //! `SearchConfig`).
 
 use std::sync::{Arc, Mutex};
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -89,7 +89,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
         }
         {
             let s = search.clone();
-            reg.register_fn("set-search-option", move |key: String, value: SteelVal| {
+            reg.register_fn("set-search-option", move |key: String, value: SchemeValue| {
                 let v = option_from_steelval(&value);
                 let mut c = lock_recover(&s);
                 match key.as_str() {

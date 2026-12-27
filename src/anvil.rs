@@ -29,9 +29,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use steel::rvals::SteelVal;
-use steel::steel_vm::ThreadStateController;
-use steel::steel_vm::engine::Engine;
+use macros_scheme::{CancellationToken, Engine, SchemeValue};
 
 use crate::script::{format_value, steel_error_string};
 
@@ -119,10 +117,10 @@ struct Worker {
 /// State shared between the UI thread and one engine thread.
 #[derive(Default)]
 struct WorkerShared {
-    /// The live engine's interrupt controller — `None` until the thread has
+    /// The live engine's cancellation token — `None` until the thread has
     /// built its engine. Nothing can be running before then, so an interrupt
     /// arriving early has nothing to cancel.
-    controller: Mutex<Option<ThreadStateController>>,
+    controller: Mutex<Option<CancellationToken>>,
     /// Set while a job runs, so callers can skip work that would only queue
     /// behind a long evaluation (eldoc lookups).
     busy: AtomicBool,
@@ -139,14 +137,14 @@ struct WorkerShared {
 impl WorkerShared {
     fn interrupt(&self) {
         if let Some(c) = self.controller.lock().unwrap().as_ref() {
-            c.interrupt();
+            c.cancel();
         }
     }
 
     /// Clear the VM's interrupt flag so the next run starts cleanly.
     fn resume(&self) {
         if let Some(c) = self.controller.lock().unwrap().as_ref() {
-            c.resume();
+            c.reset();
         }
     }
 }
@@ -280,10 +278,10 @@ fn spawn_worker(outcomes: UnboundedSender<AnvilOutcome>) -> std::io::Result<Work
     Ok(Worker { jobs, shared })
 }
 
-/// Build a fresh interpreter and publish its interrupt controller.
+/// Build a fresh interpreter and publish its cancellation token.
 fn fresh_engine(shared: &WorkerShared) -> Engine {
     let engine = Engine::new();
-    *shared.controller.lock().unwrap() = Some(engine.get_thread_state_controller());
+    *shared.controller.lock().unwrap() = Some(engine.cancellation_token());
     engine
 }
 
@@ -360,13 +358,16 @@ fn run_job(engine: &mut Engine, shared: &WorkerShared, job: AnvilJob) -> Option<
             // `(display …)` lands in the REPL, not the process stdout. Run as its
             // own top-level form *before* the user's source so the user's
             // `define`s stay top-level (wrapping them in a `let` wouldn't).
-            let _ = engine.run("(current-output-port (open-output-string))");
+            let _ = engine.eval_preserving_cancel(
+                "(current-output-port (open-output-string))",
+                "<anvil-setup>",
+            );
             let result = engine
-                .run(source)
-                .map(|values| values.last().and_then(format_value))
+                .eval_preserving_cancel(&source, "<anvil>")
+                .map(|val| format_value(&val))
                 .map_err(|e| steel_error_string(&e));
             // The run may have ended via interrupt, which leaves the VM in the
-            // Interrupted state — reset it so the drain below (and the next
+            // Cancelled state — reset it so the drain below (and the next
             // eval) isn't immediately poisoned.
             shared.resume();
             let output = drain_output(engine);
@@ -396,11 +397,11 @@ fn run_job(engine: &mut Engine, shared: &WorkerShared, job: AnvilJob) -> Option<
 /// `current-output-port`. `None` when nothing was printed or the port couldn't
 /// be read (e.g. a user who reassigned `current-output-port`).
 fn drain_output(engine: &mut Engine) -> Option<String> {
-    let vals = engine
-        .run("(get-output-string (current-output-port))")
+    let val = engine
+        .eval("(get-output-string (current-output-port))")
         .ok()?;
-    match vals.into_iter().next_back()? {
-        SteelVal::StringV(s) if !s.is_empty() => Some(truncate_output(&s)),
+    match val {
+        SchemeValue::String(s) if !s.is_empty() => Some(truncate_output(&s)),
         _ => None,
     }
 }
@@ -424,9 +425,8 @@ fn truncate_output(s: &str) -> String {
 /// defined this session, immediately.
 fn matching_globals(engine: &Engine, keep: impl Fn(&str) -> bool) -> Vec<String> {
     let mut names: Vec<String> = engine
-        .readable_globals(0)
-        .iter()
-        .map(|sym| sym.resolve().to_string())
+        .global_names()
+        .into_iter()
         .filter(|name| keep(name))
         .collect();
     names.sort();
@@ -452,34 +452,21 @@ fn run_query(engine: &mut Engine, kind: AnvilQuery) -> String {
             }
         }
         AnvilQuery::Doc(name) => engine
-            .get_doc_for_identifier(&name)
+            .get_doc(&name)
             .unwrap_or_else(|| format!(";; {name}: no documentation in the image")),
-        AnvilQuery::Macroexpand(form) => {
-            // Without optimizations: show the *macro* expansion, not the
-            // optimizer's constant-folded output (`(when #t 1)` should reveal the
-            // `if`, not fold to `1`).
-            match engine.emit_expanded_ast_without_optimizations(&form, None) {
-                Ok(exprs) => exprs
-                    .into_iter()
-                    .map(|expr| expr.to_pretty(60))
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-                Err(e) => format!(";; macroexpand error: {}", steel_error_string(&e)),
-            }
-        }
+        AnvilQuery::Macroexpand(form) => match engine.macroexpand(&form) {
+            Ok(expanded) => expanded,
+            Err(e) => format!(";; macroexpand error: {}", steel_error_string(&e)),
+        },
         AnvilQuery::Signature(name) => {
-            if let Some(doc) = engine.get_doc_for_identifier(&name) {
+            if let Some(doc) = engine.get_doc(&name) {
                 // eldoc wants one line: the docstring's first non-empty line.
                 doc.lines()
                     .map(str::trim)
                     .find(|line| !line.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("{name}: documented but empty"))
-            } else if engine
-                .readable_globals(0)
-                .iter()
-                .any(|sym| sym.resolve() == name)
-            {
+            } else if engine.has_global(&name) {
                 format!("{name}: bound (no documentation in the image)")
             } else {
                 format!("{name}: not bound in the image")

@@ -130,16 +130,10 @@ fn remote_directories_list_and_dired_operates_on_the_host(cx: &mut TestAppContex
         let listed = eval(e, &format!(r#"(list-directory "{root}/")"#));
         assert!(listed.contains(&format!("{root}/a.txt")), "{listed}");
         assert!(listed.contains(&format!("{root}/sub/")), "{listed}");
-        assert_eq!(
-            eval(e, &format!(r#"(file-directory? "{root}/sub")"#)),
-            "#true"
-        );
-        assert_eq!(
-            eval(e, &format!(r#"(file-exists? "{root}/nope")"#)),
-            "#false"
-        );
-        assert_eq!(eval(e, &format!(r#"(file-remote? "{root}")"#)), "#true");
-        assert_eq!(eval(e, r#"(file-remote? "/etc/hosts")"#), "#false");
+        assert_eq!(eval(e, &format!(r#"(file-directory? "{root}/sub")"#)), "#t");
+        assert_eq!(eval(e, &format!(r#"(file-exists? "{root}/nope")"#)), "#f");
+        assert_eq!(eval(e, &format!(r#"(file-remote? "{root}")"#)), "#t");
+        assert_eq!(eval(e, r#"(file-remote? "/etc/hosts")"#), "#f");
         // dired's copy / rename run on the host.
         eval(
             e,

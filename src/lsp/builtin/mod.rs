@@ -14,10 +14,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use macros_scheme::{Engine, SchemeError};
 use serde_json::Value;
+
 #[cfg(test)]
 use serde_json::json;
-use steel::steel_vm::engine::Engine;
 
 use super::LanguageServer;
 #[cfg(test)]
@@ -209,7 +210,7 @@ struct SteelServer {
 /// Outcome of a sandboxed diagnostic compile.
 enum CompileResult {
     Ok,
-    Error(steel::rerrs::SteelErr),
+    Error(SchemeError),
     Panicked,
 }
 

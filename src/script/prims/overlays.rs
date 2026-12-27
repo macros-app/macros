@@ -1,6 +1,6 @@
 //! Overlays, text properties, folds and line suffixes.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -19,7 +19,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // magit render carries thousands of accents; the per-call dispatch of
         // the unary form dominated it. Malformed entries are skipped.
         let q = queue.clone();
-        reg.register_fn("overlay-set-faces", move |triples: SteelVal| {
+        reg.register_fn("overlay-set-faces", move |triples: SchemeValue| {
             let Some(faces) = steel_list_iter(&triples) else {
                 return;
             };

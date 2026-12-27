@@ -1,4 +1,4 @@
-//! Lightweight static analysis of Steel/Scheme source over Steel's own AST.
+//! Lightweight static analysis of Scheme source over `macros-scheme`'s own `Datum` AST.
 //!
 //! Two products, both built on one scope model:
 //!   * [`bindings_in_scope_at`] — local bindings visible at a byte offset, used
@@ -15,14 +15,16 @@
 
 use std::collections::HashSet;
 
-use steel::parser::ast::ExprKind;
-use steel::parser::parser::Parser;
+use macros_scheme::frontend::datum::{Datum, DatumKind};
+use macros_scheme::frontend::parser::Parser;
 
 /// List heads whose presence means the file uses syntax we can't model without
 /// macro expansion; the unbound pass bails rather than risk false positives.
 const BAIL_HEADS: &[&str] = &[
     "define-syntax",
     "syntax-rules",
+    "defmacro",
+    "require",
     "quasiquote",
     "case",
     "do",
@@ -30,10 +32,13 @@ const BAIL_HEADS: &[&str] = &[
     "match-define",
     "define-values",
     "let-values",
+    "let*-values",
     "letrec-values",
     "struct",
     "define-struct",
+    "define-record-type",
     "parameterize",
+    "guard",
     // Clause lists `((a b) body)` read as calls of `a`.
     "case-lambda",
 ];
@@ -42,28 +47,60 @@ const BAIL_HEADS: &[&str] = &[
 /// calls (e.g. `(cond (else …))`).
 const CLAUSE_KEYWORDS: &[&str] = &["else"];
 
-fn parse(text: &str) -> Option<Vec<ExprKind>> {
-    let mut exprs = Vec::new();
-    for result in Parser::new(text, None) {
-        exprs.push(result.ok()?);
-    }
-    Some(exprs)
+fn parse(text: &str) -> Option<Vec<Datum>> {
+    Parser::parse(text, "<analyze>").ok()
 }
 
-fn ident(expr: &ExprKind) -> Option<&str> {
-    expr.atom_identifier().map(|i| i.resolve())
+fn ident(datum: &Datum) -> Option<&str> {
+    datum.symbol_name()
 }
 
 /// Byte `(start, end)` of an expression.
-fn byte_span(expr: &ExprKind) -> (usize, usize) {
-    let span = expr.span();
-    (span.start as usize, span.end as usize)
+fn byte_span(datum: &Datum) -> (usize, usize) {
+    (datum.span.start.offset, datum.span.end.offset)
 }
 
 /// Only alphabetic-leading names are flaggable, so symbolic operators (`+`, `=>`,
 /// `->foo`) and literals are never reported.
 fn is_word(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_alphabetic)
+}
+
+fn insert_formals(formals: &Datum, set: &mut HashSet<String>) {
+    match &formals.kind {
+        DatumKind::Symbol(s) => {
+            set.insert(s.name.clone());
+        }
+        DatumKind::List(items) => {
+            for item in items {
+                insert_ident(item, set);
+            }
+        }
+        DatumKind::DottedList(head, tail) => {
+            for item in head {
+                insert_ident(item, set);
+            }
+            insert_ident(tail, set);
+        }
+        _ => {}
+    }
+}
+
+fn insert_define_params(target: &Datum, set: &mut HashSet<String>) {
+    match &target.kind {
+        DatumKind::List(sig) => {
+            for param in sig.iter().skip(1) {
+                insert_ident(param, set);
+            }
+        }
+        DatumKind::DottedList(sig, tail) => {
+            for param in sig.iter().skip(1) {
+                insert_ident(param, set);
+            }
+            insert_ident(tail, set);
+        }
+        _ => {}
+    }
 }
 
 // --- Unbound operator detection --------------------------------------------
@@ -89,20 +126,23 @@ pub fn unbound_operators(text: &str, known: &HashSet<String>) -> Vec<(String, us
     out
 }
 
-/// True if the tree uses a bail-listed head or a macro/require form.
-fn should_bail(expr: &ExprKind) -> bool {
-    match expr {
-        ExprKind::Quote(_) => false,
-        ExprKind::Macro(_) | ExprKind::SyntaxRules(_) | ExprKind::Require(_) => true,
-        ExprKind::List(list) => {
-            let head_bails = list
-                .args
-                .first()
-                .and_then(ident)
-                .is_some_and(|h| BAIL_HEADS.contains(&h));
-            head_bails || list.args.iter().any(should_bail)
+/// True if the tree uses a bail-listed head.
+fn should_bail(expr: &Datum) -> bool {
+    match &expr.kind {
+        DatumKind::List(items) => {
+            if let Some(head) = items.first().and_then(ident) {
+                if head == "quote" {
+                    return false;
+                }
+                if BAIL_HEADS.contains(&head) {
+                    return true;
+                }
+            }
+            items.iter().any(should_bail)
         }
-        _ => children(expr).iter().any(|c| should_bail(c)),
+        DatumKind::DottedList(head, tail) => head.iter().any(should_bail) || should_bail(tail),
+        DatumKind::Vector(items) => items.iter().any(should_bail),
+        _ => false,
     }
 }
 
@@ -110,70 +150,64 @@ fn should_bail(expr: &ExprKind) -> bool {
 /// Intentionally flat and permissive: a name bound in one scope suppresses
 /// warnings everywhere, trading recall for a guarantee of no scope-based false
 /// positives.
-fn collect_bound(expr: &ExprKind, set: &mut HashSet<String>) {
-    match expr {
-        ExprKind::Quote(_) => {}
-        ExprKind::Define(define) => {
-            match &define.name {
-                // (define (f a b) …) binds f and the params.
-                ExprKind::List(sig) => {
-                    for arg in &sig.args {
-                        insert_ident(arg, set);
+fn collect_bound(expr: &Datum, set: &mut HashSet<String>) {
+    match &expr.kind {
+        DatumKind::List(items) => {
+            let Some(head) = items.first().and_then(ident) else {
+                for item in items {
+                    collect_bound(item, set);
+                }
+                return;
+            };
+            match head {
+                "quote" => {}
+                "define" | "define-command" | "define/contract" => {
+                    if let Some(target) = items.get(1) {
+                        insert_formals(target, set);
+                    }
+                    for body in items.iter().skip(2) {
+                        collect_bound(body, set);
                     }
                 }
-                other => insert_ident(other, set),
-            }
-            collect_bound(&define.body, set);
-        }
-        ExprKind::LambdaFunction(lambda) => {
-            for arg in &lambda.args {
-                insert_ident(arg, set);
-            }
-            collect_bound(&lambda.body, set);
-        }
-        ExprKind::Let(let_expr) => {
-            for (name, value) in &let_expr.bindings {
-                insert_ident(name, set);
-                collect_bound(value, set);
-            }
-            collect_bound(&let_expr.body_expr, set);
-        }
-        ExprKind::List(list) => {
-            // let* / letrec / named let, and the `define-command` macro, are parsed
-            // as plain lists pre-expansion (macros aren't expanded at parse time).
-            if let Some(head) = list.args.first().and_then(ident) {
-                if matches!(head, "let" | "let*" | "letrec" | "letrec*") {
-                    collect_let_like_bindings(&list.args[1..], set);
-                } else if matches!(head, "define-command" | "define/contract") {
-                    // (define-command (name a b) …) binds name + params;
-                    // (define-command name value) binds name. `define/contract`
-                    // (Steel's contracted define) has the same shape.
-                    match list.args.get(1) {
-                        Some(ExprKind::List(sig)) => {
-                            for arg in &sig.args {
-                                insert_ident(arg, set);
-                            }
-                        }
-                        Some(other) => insert_ident(other, set),
-                        None => {}
+                "lambda" | "λ" => {
+                    if let Some(formals) = items.get(1) {
+                        insert_formals(formals, set);
+                    }
+                    for body in items.iter().skip(2) {
+                        collect_bound(body, set);
+                    }
+                }
+                "let" | "let*" | "letrec" | "letrec*" => {
+                    collect_let_like_bindings(&items[1..], set);
+                    for item in &items[1..] {
+                        collect_bound(item, set);
+                    }
+                }
+                _ => {
+                    for item in items {
+                        collect_bound(item, set);
                     }
                 }
             }
-            for arg in &list.args {
-                collect_bound(arg, set);
+        }
+        DatumKind::DottedList(head, tail) => {
+            for item in head {
+                collect_bound(item, set);
+            }
+            collect_bound(tail, set);
+        }
+        DatumKind::Vector(items) => {
+            for item in items {
+                collect_bound(item, set);
             }
         }
-        _ => {
-            for child in children(expr) {
-                collect_bound(child, set);
-            }
-        }
+        _ => {}
     }
 }
 
 /// Extract the binding names of a `let`-family form's arguments (after the head),
 /// handling the optional leading name of a named `let`.
-fn collect_let_like_bindings(args: &[ExprKind], set: &mut HashSet<String>) {
+fn collect_let_like_bindings(args: &[Datum], set: &mut HashSet<String>) {
     let mut index = 0;
     // Named let: `(let loop (bindings) body)`.
     if let Some(first) = args.first()
@@ -182,10 +216,14 @@ fn collect_let_like_bindings(args: &[ExprKind], set: &mut HashSet<String>) {
         set.insert(name.to_string());
         index = 1;
     }
-    if let Some(ExprKind::List(bindings)) = args.get(index) {
-        for pair in &bindings.args {
-            if let ExprKind::List(pair) = pair
-                && let Some(name) = pair.args.first()
+    if let Some(Datum {
+        kind: DatumKind::List(bindings),
+        ..
+    }) = args.get(index)
+    {
+        for pair in bindings {
+            if let DatumKind::List(pair_items) = &pair.kind
+                && let Some(name) = pair_items.first()
             {
                 insert_ident(name, set);
             }
@@ -194,33 +232,109 @@ fn collect_let_like_bindings(args: &[ExprKind], set: &mut HashSet<String>) {
 }
 
 fn check_operators(
-    expr: &ExprKind,
+    expr: &Datum,
     known: &HashSet<String>,
     bound: &HashSet<String>,
     out: &mut Vec<(String, usize, usize)>,
 ) {
-    match expr {
-        ExprKind::Quote(_) => {}
-        ExprKind::List(list) => {
-            if let Some(head) = list.args.first()
-                && let Some(name) = ident(head)
-                && is_word(name)
-                && !known.contains(name)
-                && !bound.contains(name)
-                && !CLAUSE_KEYWORDS.contains(&name)
-            {
-                let (start, end) = byte_span(head);
-                out.push((name.to_string(), start, end));
-            }
-            for arg in &list.args {
-                check_operators(arg, known, bound, out);
+    match &expr.kind {
+        DatumKind::List(items) => {
+            let Some(first) = items.first() else {
+                return;
+            };
+            if let Some(head) = ident(first) {
+                match head {
+                    "quote" => return,
+                    "define" | "define-command" | "define/contract" => {
+                        for body in items.iter().skip(2) {
+                            check_operators(body, known, bound, out);
+                        }
+                        return;
+                    }
+                    "lambda" | "λ" => {
+                        for body in items.iter().skip(2) {
+                            check_operators(body, known, bound, out);
+                        }
+                        return;
+                    }
+                    "let" | "let*" | "letrec" | "letrec*" => {
+                        let mut idx = 1;
+                        if items.get(idx).and_then(ident).is_some() {
+                            idx += 1;
+                        }
+                        if let Some(Datum {
+                            kind: DatumKind::List(bindings),
+                            ..
+                        }) = items.get(idx)
+                        {
+                            for pair in bindings {
+                                if let DatumKind::List(pair_items) = &pair.kind {
+                                    for val in pair_items.iter().skip(1) {
+                                        check_operators(val, known, bound, out);
+                                    }
+                                }
+                            }
+                            idx += 1;
+                        }
+                        for body in items.iter().skip(idx) {
+                            check_operators(body, known, bound, out);
+                        }
+                        return;
+                    }
+                    "cond" => {
+                        for clause in items.iter().skip(1) {
+                            if let DatumKind::List(parts) = &clause.kind {
+                                for (i, part) in parts.iter().enumerate() {
+                                    if i == 0 && ident(part) == Some("else") {
+                                        continue;
+                                    }
+                                    if i == 1 && ident(part) == Some("=>") {
+                                        continue;
+                                    }
+                                    check_operators(part, known, bound, out);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    "set!" => {
+                        for arg in items.iter().skip(2) {
+                            check_operators(arg, known, bound, out);
+                        }
+                        return;
+                    }
+                    _ => {
+                        if is_word(head)
+                            && !known.contains(head)
+                            && !bound.contains(head)
+                            && !CLAUSE_KEYWORDS.contains(&head)
+                        {
+                            let (start, end) = byte_span(first);
+                            out.push((head.to_string(), start, end));
+                        }
+                    }
+                }
+                for arg in items.iter().skip(1) {
+                    check_operators(arg, known, bound, out);
+                }
+            } else {
+                for item in items {
+                    check_operators(item, known, bound, out);
+                }
             }
         }
-        _ => {
-            for child in children(expr) {
-                check_operators(child, known, bound, out);
+        DatumKind::DottedList(head, tail) => {
+            for item in head {
+                check_operators(item, known, bound, out);
+            }
+            check_operators(tail, known, bound, out);
+        }
+        DatumKind::Vector(items) => {
+            for item in items {
+                check_operators(item, known, bound, out);
             }
         }
+        _ => {}
     }
 }
 
@@ -244,7 +358,7 @@ pub fn bindings_in_scope_at(text: &str, cursor: usize) -> HashSet<String> {
 
 /// A file parsed once for repeated scope queries (find-references / rename
 /// ask about every occurrence; re-parsing per question was O(n × size)).
-pub struct Parsed(Vec<ExprKind>);
+pub struct Parsed(Vec<Datum>);
 
 impl Parsed {
     /// `None` when `text` doesn't parse (callers then skip scope checks).
@@ -261,189 +375,178 @@ impl Parsed {
     }
 }
 
-/// Full byte `(start, end)` enclosing `expr` and all of its descendants.
-/// Steel's `ExprKind::span()` returns only the keyword token for `Define`,
-/// `Begin`, `LambdaFunction`, etc., so scope checks must take the hull.
-fn tree_span(expr: &ExprKind) -> (usize, usize) {
-    let mut best: Option<(usize, usize)> = None;
-    let mut fold = |(s, e): (usize, usize)| {
-        if s == 0 && e == 0 {
-            return;
-        }
-        best = Some(match best {
-            None => (s, e),
-            Some((bs, be)) => (bs.min(s), be.max(e)),
-        });
-    };
-    fold(byte_span(expr));
-    for child in children(expr) {
-        fold(tree_span(child));
-    }
-    best.unwrap_or((0, 0))
-}
-
-fn local_bindings_in(exprs: &[ExprKind], cursor: usize) -> HashSet<String> {
+fn local_bindings_in(exprs: &[Datum], cursor: usize) -> HashSet<String> {
     let mut out = HashSet::new();
     for expr in exprs {
-        if !covers(tree_span(expr), cursor) {
+        if !covers(byte_span(expr), cursor) {
             continue;
         }
-        match expr {
+        if let DatumKind::List(items) = &expr.kind
+            && let Some(head) = items.first().and_then(ident)
+            && matches!(head, "define" | "define-command" | "define/contract")
+        {
             // A top-level define's own name is global; only its params and
             // body bindings are local.
-            ExprKind::Define(define) => {
-                if covers(tree_span(&define.body), cursor) {
-                    if let ExprKind::List(sig) = &define.name {
-                        for param in sig.args.iter().skip(1) {
-                            insert_ident(param, &mut out);
-                        }
-                    }
-                    scope_at(&define.body, cursor, &mut out);
-                }
+            if let Some(target) = items.get(1)
+                && items.iter().skip(2).any(|b| covers(byte_span(b), cursor))
+            {
+                insert_define_params(target, &mut out);
+                scope_in_body(&items[2..], cursor, &mut out);
             }
-            _ => scope_at(expr, cursor, &mut out),
+            continue;
         }
+        scope_at(expr, cursor, &mut out);
     }
     out
 }
 
-fn top_define_name(expr: &ExprKind) -> Option<String> {
-    if let ExprKind::Define(define) = expr {
-        return match &define.name {
-            ExprKind::List(sig) => sig.args.first().and_then(ident).map(str::to_string),
-            other => ident(other).map(str::to_string),
-        };
+fn top_define_name(expr: &Datum) -> Option<String> {
+    let DatumKind::List(items) = &expr.kind else {
+        return None;
+    };
+    let head = items.first().and_then(ident)?;
+    if !matches!(head, "define" | "define-command" | "define/contract") {
+        return None;
     }
-    // `(define-command (name …) …)` / `(define-command name value)` — a macro, so
-    // it parses as a plain list; surface its name for scope-aware completion.
-    if let ExprKind::List(list) = expr
-        && list.args.first().and_then(ident) == Some("define-command")
-    {
-        return match list.args.get(1) {
-            Some(ExprKind::List(sig)) => sig.args.first().and_then(ident).map(str::to_string),
-            other => other.and_then(ident).map(str::to_string),
-        };
+    match &items.get(1)?.kind {
+        DatumKind::Symbol(s) => Some(s.name.clone()),
+        DatumKind::List(sig) => sig.first().and_then(ident).map(str::to_string),
+        DatumKind::DottedList(sig, _) => sig.first().and_then(ident).map(str::to_string),
+        _ => None,
     }
-    None
 }
 
 fn covers((start, end): (usize, usize), cursor: usize) -> bool {
     cursor >= start && cursor <= end
 }
 
-fn scope_at(expr: &ExprKind, cursor: usize, out: &mut HashSet<String>) {
-    match expr {
-        ExprKind::Quote(_) => {}
-        ExprKind::LambdaFunction(lambda) => {
-            if covers(tree_span(&lambda.body), cursor) {
-                for arg in &lambda.args {
-                    insert_ident(arg, out);
-                }
-                scope_at(&lambda.body, cursor, out);
+fn scope_in_body(body: &[Datum], cursor: usize, out: &mut HashSet<String>) {
+    for child in body {
+        if let Some(name) = top_define_name(child) {
+            out.insert(name);
+        }
+        if covers(byte_span(child), cursor) {
+            scope_at(child, cursor, out);
+        }
+    }
+}
+
+fn scope_at(expr: &Datum, cursor: usize, out: &mut HashSet<String>) {
+    if !covers(byte_span(expr), cursor) {
+        return;
+    }
+    let DatumKind::List(items) = &expr.kind else {
+        if let DatumKind::DottedList(head, tail) = &expr.kind {
+            for item in head {
+                scope_at(item, cursor, out);
+            }
+            scope_at(tail, cursor, out);
+        } else if let DatumKind::Vector(items) = &expr.kind {
+            for item in items {
+                scope_at(item, cursor, out);
             }
         }
-        ExprKind::Define(define) => {
-            // A nested define is visible to its siblings within the enclosing
-            // body (which already covers `cursor`); only descend into its own
-            // body when `cursor` lies inside it.
+        return;
+    };
+    let Some(head) = items.first().and_then(ident) else {
+        for item in items {
+            scope_at(item, cursor, out);
+        }
+        return;
+    };
+    match head {
+        "quote" => {}
+        "lambda" | "λ" => {
+            if items.iter().skip(2).any(|b| covers(byte_span(b), cursor)) {
+                if let Some(formals) = items.get(1) {
+                    insert_formals(formals, out);
+                }
+                scope_in_body(&items[2..], cursor, out);
+            }
+        }
+        "define" | "define-command" | "define/contract" => {
             if let Some(name) = top_define_name(expr) {
                 out.insert(name);
             }
-            if covers(tree_span(&define.body), cursor) {
-                if let ExprKind::List(sig) = &define.name {
-                    for param in sig.args.iter().skip(1) {
-                        insert_ident(param, out);
+            if items.iter().skip(2).any(|b| covers(byte_span(b), cursor)) {
+                if let Some(target) = items.get(1) {
+                    insert_define_params(target, out);
+                }
+                scope_in_body(&items[2..], cursor, out);
+            }
+        }
+        "begin" => {
+            scope_in_body(&items[1..], cursor, out);
+        }
+        "let" | "let*" | "letrec" | "letrec*" => {
+            let mut idx = 1;
+            let mut loop_name = None;
+            if head == "let"
+                && let Some(name) = items.get(idx).and_then(ident)
+            {
+                loop_name = Some(name.to_string());
+                idx += 1;
+            }
+            let bindings = match items.get(idx).map(|d| &d.kind) {
+                Some(DatumKind::List(b)) => {
+                    idx += 1;
+                    b.as_slice()
+                }
+                _ => &[],
+            };
+            // Check if cursor is inside a binding value expression.
+            let in_bindings = bindings.iter().any(|b| covers(byte_span(b), cursor));
+            if in_bindings {
+                if matches!(head, "letrec" | "letrec*") {
+                    for pair in bindings {
+                        if let DatumKind::List(pair_items) = &pair.kind
+                            && let Some(name) = pair_items.first()
+                        {
+                            insert_ident(name, out);
+                        }
                     }
                 }
-                scope_at(&define.body, cursor, out);
-            }
-        }
-        ExprKind::Begin(begin) => {
-            if !covers(tree_span(expr), cursor) {
-                return;
-            }
-            for child in &begin.exprs {
-                if matches!(child, ExprKind::Define(_)) || covers(tree_span(child), cursor) {
-                    scope_at(child, cursor, out);
+                for pair in bindings {
+                    if let DatumKind::List(pair_items) = &pair.kind {
+                        if let Some(val) = pair_items.get(1)
+                            && covers(byte_span(val), cursor)
+                        {
+                            scope_at(val, cursor, out);
+                        }
+                        if head == "let*"
+                            && let Some(name) = pair_items.first()
+                        {
+                            insert_ident(name, out);
+                        }
+                    }
                 }
             }
-        }
-        ExprKind::Let(let_expr) => {
-            for (_, value) in &let_expr.bindings {
-                if covers(tree_span(value), cursor) {
-                    scope_at(value, cursor, out);
+            // If cursor is inside the body, all bindings (and loop name) are in scope.
+            if items.iter().skip(idx).any(|b| covers(byte_span(b), cursor)) {
+                if let Some(ln) = loop_name {
+                    out.insert(ln);
                 }
-            }
-            if covers(tree_span(&let_expr.body_expr), cursor) {
-                for (name, _) in &let_expr.bindings {
-                    insert_ident(name, out);
+                for pair in bindings {
+                    if let DatumKind::List(pair_items) = &pair.kind
+                        && let Some(name) = pair_items.first()
+                    {
+                        insert_ident(name, out);
+                    }
                 }
-                scope_at(&let_expr.body_expr, cursor, out);
-            }
-        }
-        ExprKind::List(list) => {
-            if !covers(tree_span(expr), cursor) {
-                return;
-            }
-            if let Some(head) = list.args.first().and_then(ident)
-                && matches!(head, "let" | "let*" | "letrec" | "letrec*")
-            {
-                collect_let_like_bindings(&list.args[1..], out);
-            }
-            for arg in &list.args {
-                if matches!(arg, ExprKind::Define(_)) || covers(tree_span(arg), cursor) {
-                    scope_at(arg, cursor, out);
-                }
+                scope_in_body(&items[idx..], cursor, out);
             }
         }
         _ => {
-            if !covers(tree_span(expr), cursor) {
-                return;
-            }
-            for child in children(expr) {
-                if matches!(child, ExprKind::Define(_)) || covers(tree_span(child), cursor) {
-                    scope_at(child, cursor, out);
-                }
+            for item in items {
+                scope_at(item, cursor, out);
             }
         }
     }
 }
 
-// --- Shared helpers ---------------------------------------------------------
-
-fn insert_ident(expr: &ExprKind, set: &mut HashSet<String>) {
-    if let Some(name) = ident(expr) {
+fn insert_ident(datum: &Datum, set: &mut HashSet<String>) {
+    if let Some(name) = ident(datum) {
         set.insert(name.to_string());
-    }
-}
-
-/// Direct sub-expressions of `expr` (Quote intentionally excluded).
-fn children(expr: &ExprKind) -> Vec<&ExprKind> {
-    match expr {
-        ExprKind::If(x) => vec![&x.test_expr, &x.then_expr, &x.else_expr],
-        ExprKind::Begin(x) => x.exprs.iter().collect(),
-        ExprKind::Return(x) => vec![&x.expr],
-        ExprKind::Set(x) => vec![&x.variable, &x.expr],
-        ExprKind::Vector(x) => x.args.iter().collect(),
-        ExprKind::Define(x) => vec![&x.name, &x.body],
-        ExprKind::LambdaFunction(x) => {
-            let mut c: Vec<&ExprKind> = x.args.iter().collect();
-            c.push(&x.body);
-            c
-        }
-        ExprKind::Let(x) => {
-            let mut c = Vec::new();
-            for (n, v) in &x.bindings {
-                c.push(n);
-                c.push(v);
-            }
-            c.push(&x.body_expr);
-            c
-        }
-        ExprKind::List(x) => x.args.iter().collect(),
-        // Atom (leaf), Quote (skipped), Macro/SyntaxRules/Require (bailed): no
-        // children to descend for our purposes.
-        _ => Vec::new(),
     }
 }
 

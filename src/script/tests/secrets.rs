@@ -363,7 +363,7 @@ mod secrets_store {
         assert_eq!(prompt, "Confirm passphrase: ");
         assert!(!has_prompt(&e.call_action(&cb2, Some("master"))));
         assert_eq!(val(&e, "got"), r#"("pw one")"#);
-        assert_eq!(val(&e, "(file-exists? (secrets-file))"), "#true");
+        assert_eq!(val(&e, "(file-exists? (secrets-file))"), "#t");
 
         // 2. Unlocked: a hit answers with no prompt at all.
         assert!(!has_prompt(&e.eval(get).unwrap().commands));
@@ -388,14 +388,14 @@ mod secrets_store {
         //    prompts. Declining to save still delivers, and the password is
         //    remembered for the session — but not past `authinfo-lock`.
         e.eval(r#"(secret-forget "db" "kyle" "5432")"#).unwrap();
-        assert_eq!(val(&e, r#"(secret-lookup "db" "kyle" "5432")"#), "#false");
+        assert_eq!(val(&e, r#"(secret-lookup "db" "kyle" "5432")"#), "#f");
         let (_, cb, _) = passwd(&e.eval(get).unwrap().commands);
         let (_, no) = yes_no(&e.call_action(&cb, Some("pw two")));
         assert!(!has_prompt(&e.call_action(&no, Some("no"))));
         assert_eq!(val(&e, "(car got)"), r#""pw two""#);
         assert!(!has_prompt(&e.eval(get).unwrap().commands), "session hit");
         e.eval("(authinfo-lock)").unwrap();
-        assert_eq!(val(&e, r#"(secret-lookup "db" "kyle" "5432")"#), "#false");
+        assert_eq!(val(&e, r#"(secret-lookup "db" "kyle" "5432")"#), "#f");
         // Re-unlock: the forgotten entry is gone from the file, so it prompts.
         let (_, cb, _) = passwd(&e.eval(get).unwrap().commands);
         let (prompt, _, cancel) = passwd(&e.call_action(&cb, Some("master")));
@@ -472,9 +472,9 @@ mod secret_options {
         // 'port rides along; the reference is its own opaque type.
         assert_eq!(
             val(&e, r#"(secret-ref? (secret-get "h" "u" 'port "5432"))"#),
-            "#true"
+            "#t"
         );
-        assert_eq!(val(&e, r#"(secret-ref? "postgres://x")"#), "#false");
+        assert_eq!(val(&e, r#"(secret-ref? "postgres://x")"#), "#f");
         assert_eq!(
             val(&e, r#"(secret-get "h" "u" 'port "5432")"#),
             "#<secret u@h:5432>"
@@ -485,11 +485,7 @@ mod secret_options {
     fn get_option_resolves_only_when_known() {
         let e = engine();
         with_ref(&e);
-        assert_eq!(
-            val(&e, r#"(get-option "psql-url")"#),
-            "#false",
-            "unknown → #f"
-        );
+        assert_eq!(val(&e, r#"(get-option "psql-url")"#), "#f", "unknown → #f");
         assert_eq!(
             val(&e, r#"(option-secret-ref "psql-url")"#),
             r#"("psql-url-1" "kyle" "")"#
@@ -498,10 +494,7 @@ mod secret_options {
             val(&e, r#"(option-secret-label "psql-url")"#),
             r#""kyle@psql-url-1""#
         );
-        assert_eq!(
-            val(&e, r#"(option-secret-label "authinfo-file")"#),
-            "#false"
-        );
+        assert_eq!(val(&e, r#"(option-secret-label "authinfo-file")"#), "#f");
         e.eval(r#"(authinfo-remember "psql-url-1" "kyle" "" "postgres://kyle:pw@db/app")"#)
             .unwrap();
         assert_eq!(
@@ -509,12 +502,9 @@ mod secret_options {
             r#""postgres://kyle:pw@db/app""#
         );
         // Forgetting it (the server rejected it) makes it unknown again.
-        assert_eq!(val(&e, r#"(option-secret-forget "psql-url")"#), "#true");
-        assert_eq!(val(&e, r#"(get-option "psql-url")"#), "#false");
-        assert_eq!(
-            val(&e, r#"(option-secret-forget "authinfo-file")"#),
-            "#false"
-        );
+        assert_eq!(val(&e, r#"(option-secret-forget "psql-url")"#), "#t");
+        assert_eq!(val(&e, r#"(get-option "psql-url")"#), "#f");
+        assert_eq!(val(&e, r#"(option-secret-forget "authinfo-file")"#), "#f");
     }
 
     /// A miss prompts (masked) for the value, naming the option; declining to
@@ -651,7 +641,7 @@ mod secret_options {
         // 2. Cancelling the new-passphrase prompt: also kept for the session.
         e.eval(r#"(authinfo-lock) (option-secret-forget "psql-url")"#)
             .unwrap();
-        assert_eq!(val(&e, r#"(get-option "psql-url")"#), "#false");
+        assert_eq!(val(&e, r#"(get-option "psql-url")"#), "#f");
         let (_, cb, _) = passwd(&e.eval(ensure).unwrap().commands);
         let yes = yes_no(&e.call_action(&cb, Some("postgres://two")));
         let (_, _, cancel) = passwd(&e.call_action(&yes, Some("yes")));

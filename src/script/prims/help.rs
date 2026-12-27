@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -71,11 +71,11 @@ pub(in crate::script) fn register(
         // the name is unknown or carries no location. The jump action opens
         // `file` at `line`, or falls back to the doc when the file is absent.
         let d = docs.clone();
-        reg.register_fn("function-source", move |name: String| -> Vec<SteelVal> {
+        reg.register_fn("function-source", move |name: String| -> Vec<SchemeValue> {
             match d.read().unwrap().get(&name) {
                 Some((_, file, line)) if !file.is_empty() => vec![
-                    SteelVal::StringV(file.clone().into()),
-                    SteelVal::IntV(*line as isize),
+                    SchemeValue::String(file.clone()),
+                    SchemeValue::Int(*line as i64),
                 ],
                 _ => vec![],
             }

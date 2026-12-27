@@ -129,7 +129,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         let q = queue.clone();
         reg.register_fn(
             "set-line-scale",
-            move |NonNeg(line): NonNeg, scale: steel::rvals::SteelVal| {
+            move |NonNeg(line): NonNeg, scale: macros_scheme::SchemeValue| {
                 // Any real (an integer `2` too); a non-finite or absurd scale would
                 // make the line's font size meaningless, so clamp to 1–8×.
                 let scale = steel_f64(&scale).filter(|s| s.is_finite()).unwrap_or(1.0);

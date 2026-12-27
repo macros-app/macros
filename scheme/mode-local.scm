@@ -155,12 +155,10 @@
 ;; evaluating to its command), values are evaluated. MODE may also be a
 ;; string literal. Multiple bindings per form.
 (define-syntax setq-mode-local
-  (lambda (stx)
-    (syntax-case stx ()
-      [(_ mode (var val) rest ...)
-       #'(begin (mode-local-set 'mode 'var val)
-                (setq-mode-local mode rest ...))]
-      [(_ mode) #'(begin)]
-      [(_ mode bad ...)
-       (error "setq-mode-local: bindings must be (VAR VALUE) pairs:"
-              (syntax->datum #'(bad ...)))])))
+  (syntax-rules ()
+    [(_ mode) (begin)]
+    [(_ mode (var val) rest ...)
+     (begin (mode-local-set 'mode 'var val)
+            (setq-mode-local mode rest ...))]
+    [(_ mode bad ...)
+     (error "setq-mode-local: bindings must be (VAR VALUE) pairs:" '(bad ...))]))

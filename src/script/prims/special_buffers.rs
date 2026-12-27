@@ -1,7 +1,7 @@
 //! Special (read-only, program-generated) buffers, the magit primitives:
 //! rendering, copying and highlighting lines across buffers, and transients.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -103,7 +103,7 @@ pub(crate) fn register_render_buffer(
     let q = queue.clone();
     reg.register_fn(
         fn_name,
-        move |name: String, mode: String, text: String, faces: SteelVal| {
+        move |name: String, mode: String, text: String, faces: SchemeValue| {
             let line_faces = parse_line_faces(&faces);
             q.push(EditorCommand::RenderBuffer {
                 name,
@@ -125,7 +125,7 @@ pub(crate) fn register_transient(
     sticky: bool,
 ) {
     let q = queue.clone();
-    reg.register_fn(name, move |title: String, rows: SteelVal| {
+    reg.register_fn(name, move |title: String, rows: SchemeValue| {
         q.push(EditorCommand::Transient {
             title,
             columns: parse_transient_columns(&rows),

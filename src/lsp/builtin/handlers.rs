@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 use futures::channel::mpsc::UnboundedSender;
 #[cfg(test)]
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use macros_scheme::{Engine, SchemeError, SchemeValue};
 use serde_json::{Value, json};
-use steel::rvals::SteelVal;
-use steel::steel_vm::engine::Engine;
 
 use super::index::*;
 use super::{CompileResult, SteelServer};
@@ -34,13 +33,13 @@ impl SteelServer {
         let mut defs = HashMap::new();
         if seed_editor_api {
             for name in known_globals {
-                engine.register_value(name, SteelVal::Void);
+                let _ = engine.define(name, SchemeValue::Void);
             }
             // Also seed the names the bundled Scheme library defines (lsp-language,
             // evil-define-key, register-command, …) so user configs that call them
             // aren't flagged "unknown function".
             for name in crate::runtime::defined_names() {
-                engine.register_value(&name, SteelVal::Void);
+                let _ = engine.define(&name, SchemeValue::Void);
             }
             // …and their docs + source locations, so go-to-definition can jump to
             // the bundled implementation of an editor command referenced by name,
@@ -175,28 +174,21 @@ impl SteelServer {
     }
 
     /// Every name the environment knows: special forms, the engine's globals,
-    /// and its macros (`while`, `case-lambda`, `define/contract`, `->`, … are
-    /// prelude macros, not globals).
+    /// and its macros (`while`, `case-lambda`, `when`, `match`, …).
     fn known_names(&self) -> HashSet<String> {
         let mut set: HashSet<String> = SPECIAL_FORMS.iter().map(|s| s.to_string()).collect();
-        for global in self.engine.readable_globals(0) {
-            set.insert(global.resolve().to_string());
-        }
-        for name in self.engine.in_scope_macros().keys() {
-            set.insert(name.resolve().to_string());
-        }
+        set.extend(self.engine.global_names());
+        set.extend(self.engine.macro_names());
         set
     }
 
     /// Compile `text` for diagnostics only, sandboxed: a compiler panic is caught
     /// (it would otherwise take down the editor, since this runs in-process). The
     /// engine stays usable afterwards. The panic hook is silenced for the call so
-    /// half-typed forms don't spam stderr. With a `path`, relative `require`s
-    /// resolve against the file's directory.
+    /// half-typed forms don't spam stderr.
     ///
-    /// The compiler's macro table is restored afterwards: a `define-syntax` in
-    /// one document (or a since-deleted one) must not keep expanding in later
-    /// compiles of this or any other document.
+    /// `Engine::check_compile` snapshots and restores the top-level macro table so
+    /// a `define-syntax` in one document never leaks into another.
     fn try_compile(&mut self, text: &str, path: Option<&Path>) -> CompileResult {
         use std::cell::Cell;
         use std::sync::Once;
@@ -220,50 +212,40 @@ impl SteelServer {
             }
         }
 
-        let macros = self.engine.in_scope_macros().clone();
+        let source_name = path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<buffer>".to_string());
         let prev = SUPPRESS_PANIC_HOOK.with(|c| c.replace(true));
         let _guard = SuppressGuard(prev);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match path {
-            Some(p) => self
-                .engine
-                .emit_raw_program(text.to_string(), p.to_path_buf()),
-            None => self.engine.emit_raw_program_no_path(text.to_string()),
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.engine.check_compile(text, &source_name)
         }));
         drop(_guard);
-        *self.engine.in_scope_macros_mut() = macros;
         match outcome {
-            Ok(Ok(_)) => CompileResult::Ok,
+            Ok(Ok(())) => CompileResult::Ok,
             Ok(Err(err)) => CompileResult::Error(err),
             Err(_) => CompileResult::Panicked,
         }
     }
 
     /// Turn a compiler error into an LSP diagnostic, using its span when it
-    /// points into this document. An error raised inside a required module
-    /// carries that module's span, which would be meaningless offsets here: it
-    /// is reported at the top of the file with the module named instead.
-    fn steel_error_diagnostic(
-        &self,
-        text: &str,
-        path: Option<&Path>,
-        err: &steel::rerrs::SteelErr,
-    ) -> Value {
+    /// points into this document.
+    fn steel_error_diagnostic(&self, text: &str, path: Option<&Path>, err: &SchemeError) -> Value {
         let message = crate::script::steel_error_string(err);
         let message = message.as_str();
         let buf = crate::buffer::Buffer::new(text);
-        let elsewhere = err.span().and_then(|span| {
-            let other = self.engine.get_path_for_source_id(&span.source_id?)?;
-            (Some(other.as_path()) != path).then_some(other)
-        });
-        match (err.span(), elsewhere) {
-            (_, Some(other)) => diagnostic(
+        let expected_source = path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<buffer>".to_string());
+        match err.span() {
+            Some(span) if span.source_name != expected_source => diagnostic(
                 (0, 0),
                 (0, 1),
-                &format!("in {}: {message}", other.display()),
+                &format!("in {}: {message}", span.source_name),
             ),
-            (Some(span), None) if (span.end as usize) <= text.len() => diagnostic(
-                buf.byte_to_position(span.start as usize),
-                buf.byte_to_position(span.end as usize),
+            Some(span) if span.end.offset <= text.len() => diagnostic(
+                buf.byte_to_position(span.start.offset),
+                buf.byte_to_position(span.end.offset),
                 message,
             ),
             _ => diagnostic((0, 0), (0, 1), message),
@@ -442,11 +424,7 @@ impl SteelServer {
                     .map(|(doc, _, _)| doc.clone())
                     .filter(|d| !d.is_empty())
             })
-            .or_else(|| {
-                self.engine
-                    .get_doc_for_identifier(sym)
-                    .filter(|d| !d.trim().is_empty())
-            })
+            .or_else(|| self.engine.get_doc(sym).filter(|d| !d.trim().is_empty()))
     }
 
     /// Signature help: the first line of the documentation of the function

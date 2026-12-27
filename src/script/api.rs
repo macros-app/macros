@@ -23,22 +23,22 @@ pub(crate) struct ApiEntry {
 }
 
 impl ApiEntry {
-    /// Build an entry from the `std::any::type_name`s of steel's `RegisterFn`
-    /// marker (`Wrapper<(A, B)>`) and the closure's return type.
-    pub(crate) fn new(name: &str, section: Section, args_ty: &str, ret_ty: &str) -> Self {
+    /// Build an entry from `macros_scheme::RegisterFn`'s marker tuple
+    /// `(Arg1, Arg2, ..., Ret)` — the last element is the return type and
+    /// every preceding element is an argument type.
+    pub(crate) fn from_marker(name: &str, section: Section, marker_ty: &str) -> Self {
+        let mut parts = tuple_elements(marker_ty);
+        let ret_ty = parts.pop().unwrap_or_else(|| "()".to_string());
         ApiEntry {
             name: name.to_string(),
             section,
-            args: wrapper_args(args_ty)
-                .iter()
-                .map(|t| friendly_type(t))
-                .collect(),
-            ret: friendly_type(ret_ty),
+            args: parts.iter().map(|t| friendly_type(t)).collect(),
+            ret: friendly_type(&ret_ty),
         }
     }
 
     /// An entry from explicit argument type names (a primitive whose closure
-    /// takes raw `SteelVal`s and converts them itself).
+    /// takes raw `SchemeValue`s and converts them itself).
     pub(crate) fn with_types(name: &str, section: Section, args: &[&str], ret_ty: &str) -> Self {
         ApiEntry {
             name: name.to_string(),
@@ -130,13 +130,9 @@ callback (a 'symbol or \"string\" naming a global function — not a lambda), \
 list<T>, T|#f (may return #f), void (called for effect). Byte offsets are \
 buffer bytes; positions are 0-based.";
 
-/// The arguments inside steel's marker `…::Wrapper<(A, B)>` (or `Wrapper<()>`).
-fn wrapper_args(ty: &str) -> Vec<String> {
-    let Some(open) = ty.find('<') else {
-        return Vec::new();
-    };
-    let inner = ty[open + 1..].strip_suffix('>').unwrap_or(&ty[open + 1..]);
-    let inner = inner.trim();
+/// The elements inside a Rust tuple type name `(A, B, R)` (or `(R,)`).
+fn tuple_elements(ty: &str) -> Vec<String> {
+    let inner = ty.trim();
     let inner = inner
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
@@ -199,14 +195,14 @@ fn friendly_type(ty: &str) -> String {
             .unwrap_or_default()
     };
     match base {
-        "String" | "str" | "SteelString" | "Cow" | "Name" => "string".into(),
+        "String" | "str" | "StrRef" | "Cow" | "Name" => "string".into(),
         "bool" => "bool".into(),
         "isize" | "usize" | "i64" | "u64" | "i32" | "u32" | "u16" | "u8" | "NonNeg"
         | "NonNeg64" | "Pos" => "int".into(),
         "Port" => "port".into(),
         "f64" | "f32" => "number".into(),
         "OptNum" => "number|#f".into(),
-        "SteelVal" => "any".into(),
+        "SchemeValue" => "any".into(),
         "Callback" => "callback".into(),
         "OptCallback" => "callback|#f".into(),
         "StringList" => "list<string>".into(),
@@ -478,28 +474,23 @@ pub(crate) fn wrap_words(text: &str, width: usize, indent: &str) -> String {
 mod tests {
     use super::*;
 
-    fn entry<A: 'static, R: 'static>(name: &str) -> ApiEntry {
-        ApiEntry::new(
-            name,
-            Section::Faces,
-            std::any::type_name::<steel::steel_vm::register_fn::Wrapper<A>>(),
-            std::any::type_name::<R>(),
-        )
+    fn entry<M: 'static>(name: &str) -> ApiEntry {
+        ApiEntry::from_marker(name, Section::Faces, std::any::type_name::<M>())
     }
 
     #[test]
     fn types_render_scheme_side() {
-        let e = entry::<(String, isize, crate::script::convert::Callback), Vec<String>>("f");
+        let e = entry::<(String, isize, crate::script::convert::Callback, Vec<String>)>("f");
         assert_eq!(e.args, ["string", "int", "callback"]);
         assert_eq!(e.ret, "list<string>");
         assert_eq!(rust_signature(&e), "(f string int callback) → list<string>");
-        let e = entry::<(), ()>("g");
+        let e = entry::<((),)>("g");
         assert!(e.args.is_empty());
         assert_eq!(rust_signature(&e), "(g)");
-        let e = entry::<(steel::rvals::SteelVal,), Option<(usize, usize)>>("h");
+        let e = entry::<(macros_scheme::SchemeValue, Option<(usize, usize)>)>("h");
         assert_eq!(e.args, ["any"]);
         assert_eq!(e.ret, "(int int)|#f");
-        let e = entry::<(f64, bool), Result<HashMap<String, i64>, String>>("k");
+        let e = entry::<(f64, bool, Result<HashMap<String, i64>, String>)>("k");
         assert_eq!(e.args, ["number", "bool"]);
         assert_eq!(e.ret, "hash<string int>");
     }
@@ -616,13 +607,8 @@ mod tests {
     #[test]
     fn render_index_category_and_search() {
         let entries = vec![
-            entry::<(String,), ()>("set-face-font"),
-            ApiEntry::new(
-                "tcp-connect",
-                Section::Sockets,
-                "Wrapper<(String, u16)>",
-                "usize",
-            ),
+            entry::<(String, ())>("set-face-font"),
+            ApiEntry::from_marker("tcp-connect", Section::Sockets, "(String, u16, usize)"),
         ];
         let idx = render(&entries, "", "");
         assert!(idx.contains("2 Rust primitives"));

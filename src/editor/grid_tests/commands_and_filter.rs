@@ -137,7 +137,7 @@ fn filters_narrowing_and_motion_over_hidden_rows(cx: &mut TestAppContext) {
     // Stacking a second filter, then copying copies only what's shown.
     scheme(&ed, cx, "(grid-filter-rows \"C\" \"matches\" \"^T\")");
     assert_eq!(eval(&ed, cx, "(grid-visible-row-count)"), "3");
-    assert_eq!(eval(&ed, cx, "(grid-row-visible? 3)"), "#false");
+    assert_eq!(eval(&ed, cx, "(grid-row-visible? 3)"), "#f");
     keys(&ed, cx, "shift-v shift-g y");
     ed.read_with(cx, |e, _| {
         assert_eq!(

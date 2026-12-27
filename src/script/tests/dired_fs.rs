@@ -193,7 +193,7 @@ mod dired_subtree_lib {
                 r#"(let ((ig (dired-subtree-ignored "." (list "./target/" "./src/"))))
                    (list (hash-contains? ig "./target") (hash-contains? ig "./src")))"#
             ),
-            "(#true #false)"
+            "(#t #f)"
         );
         // Outside any listed paths git isn't consulted at all.
         assert_eq!(v(r#"(hash-length (dired-subtree-ignored "." '()))"#), "0");
@@ -219,7 +219,7 @@ mod dired_subtree_lib {
                    (list (starts-with? row "     ")
                          (starts-with? row "      ")
                          (car (cdr (dired-subtree-entry-at (nth b 1) 0)))))"#),
-            "(#true #false #true)"
+            "(#t #f #t)"
         );
         // A top-level dir row carries a chevron at byte 0 and an accent folder
         // icon after it, with no line face (the name keeps the foreground);
@@ -237,13 +237,13 @@ mod dired_subtree_lib {
         };
         assert_eq!(
             row("./src/"),
-            r#"(((0 "chevron-right" "comment") (2 "folder" "keyword")) #false)"#
+            r#"(((0 "chevron-right" "comment") (2 "folder" "keyword")) #f)"#
         );
         assert_eq!(
             row("./target/"),
             r#"(((0 "chevron-right" "comment") (2 "folder" "")) "comment")"#
         );
-        assert_eq!(row("./Cargo.toml"), r#"(((2 "settings-2" "")) #false)"#);
+        assert_eq!(row("./Cargo.toml"), r#"(((2 "settings-2" "")) #f)"#);
         // Marking a row's path (taken from the entry map) re-renders that row
         // with the "D " gutter and gives every other row a blank one.
         assert_eq!(
@@ -252,7 +252,7 @@ mod dired_subtree_lib {
                         (m (dired-subtree-build "." '() (list p))))
                    (list (starts-with? (nth (nth m 0) 1) "D ")
                          (starts-with? (nth (nth m 0) 0) "       ")))"#),
-            "(#true #true)"
+            "(#t #t)"
         );
     }
 
@@ -493,7 +493,7 @@ mod dired_file_ops {
             r#"(let ((ig (dired-subtree-ignored "{d}" (list "{d}/ignored/" "{d}/link/" "{d}/link/deep/" "{d}/real/"))))
                  (list (hash-contains? ig "{d}/ignored") (hash-contains? ig "{d}/real")))"#
         );
-        assert_eq!(engine.eval(&q).unwrap().value.unwrap(), "(#true #false)");
+        assert_eq!(engine.eval(&q).unwrap().value.unwrap(), "(#t #f)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 //! the grid customization API (see `scheme/grid.scm` for the overview).
 
 use std::sync::Arc;
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -109,7 +109,7 @@ fn register_reads(reg: &mut Registrar, snapshot: &SharedSnapshot) {
     });
     {
         let shared = snapshot.clone();
-        reg.register_fn("grid-column-type", move |col: SteelVal| -> String {
+        reg.register_fn("grid-column-type", move |col: SchemeValue| -> String {
             let snap = shared.load();
             match (snap.grid.as_ref(), steel_col(&col)) {
                 (Some(g), Some(c)) => g.col_types.get(c).cloned().unwrap_or_else(|| "text".into()),
@@ -126,7 +126,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-set-cell",
-        move |row: SteelVal, col: SteelVal, value: SteelVal| {
+        move |row: SchemeValue, col: SchemeValue, value: SchemeValue| {
             p(GridOp::SetCells(vec![match steel_cell_text(&value) {
                 Some(text) => (steel_index(&row), steel_col(&col), text),
                 None => (None, None, String::new()),
@@ -134,7 +134,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
         },
     );
     let p = push(queue);
-    reg.register_fn("grid-set-cells", move |cells: SteelVal| {
+    reg.register_fn("grid-set-cells", move |cells: SchemeValue| {
         let triples = steel_list_iter(&cells)
             .map(|items| {
                 items
@@ -161,7 +161,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-insert-rows",
-        move |at: SteelVal, NonNeg(n): NonNeg| {
+        move |at: SchemeValue, NonNeg(n): NonNeg| {
             p(GridOp::InsertRows {
                 at: steel_index(&at),
                 n,
@@ -171,7 +171,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-delete-rows",
-        move |at: SteelVal, NonNeg(n): NonNeg| {
+        move |at: SchemeValue, NonNeg(n): NonNeg| {
             p(GridOp::DeleteRows {
                 at: steel_index(&at),
                 n,
@@ -181,7 +181,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-insert-columns",
-        move |at: SteelVal, NonNeg(n): NonNeg| {
+        move |at: SchemeValue, NonNeg(n): NonNeg| {
             p(GridOp::InsertCols {
                 at: steel_col(&at),
                 n,
@@ -191,7 +191,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-delete-columns",
-        move |at: SteelVal, NonNeg(n): NonNeg| {
+        move |at: SchemeValue, NonNeg(n): NonNeg| {
             p(GridOp::DeleteCols {
                 at: steel_col(&at),
                 n,
@@ -199,7 +199,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
         },
     );
     let p = push(queue);
-    reg.register_fn("grid-sort", move |col: SteelVal, descending: bool| {
+    reg.register_fn("grid-sort", move |col: SchemeValue, descending: bool| {
         p(GridOp::Sort {
             col: steel_col(&col),
             descending,
@@ -211,7 +211,7 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-sort-as",
-        move |col: SteelVal, descending: bool, kind: SteelVal| -> Result<(), String> {
+        move |col: SchemeValue, descending: bool, kind: SchemeValue| -> Result<(), String> {
             use sheets::grid::model::SortKind;
             let kind = match steel_name(&kind).as_str() {
                 "auto" | "" => SortKind::Auto,
@@ -245,11 +245,11 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-remove-duplicates-impl",
-        move |cols: SteelVal| -> Result<(), String> {
+        move |cols: SchemeValue| -> Result<(), String> {
             use sheets::grid::cmd::ColName;
-            let one = |v: &SteelVal| -> Result<Vec<ColName>, String> {
+            let one = |v: &SchemeValue| -> Result<Vec<ColName>, String> {
                 match v {
-                    SteelVal::StringV(s) | SteelVal::SymbolV(s) => Ok(s
+                    SchemeValue::String(s) | SchemeValue::Symbol(s) => Ok(s
                         .split(',')
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
@@ -261,10 +261,10 @@ fn register_data(reg: &mut Registrar, queue: &Queue) {
                 }
             };
             let names = match &cols {
-                SteelVal::BoolV(false) => Vec::new(),
-                SteelVal::ListV(items) => {
+                SchemeValue::Bool(false) | SchemeValue::Nil => Vec::new(),
+                SchemeValue::List(items) => {
                     let mut names = Vec::new();
-                    for item in items.iter() {
+                    for item in items {
                         names.extend(one(item)?);
                     }
                     names
@@ -284,7 +284,7 @@ fn register_view(reg: &mut Registrar, queue: &Queue) {
     let push = grid_push;
     // --- view -------------------------------------------------------------
     let p = push(queue);
-    reg.register_fn("grid-move-to", move |row: SteelVal, col: SteelVal| {
+    reg.register_fn("grid-move-to", move |row: SchemeValue, col: SchemeValue| {
         p(GridOp::MoveTo {
             row: steel_index(&row),
             col: steel_col(&col),
@@ -293,7 +293,7 @@ fn register_view(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-select-range",
-        move |r0: SteelVal, c0: SteelVal, r1: SteelVal, c1: SteelVal| {
+        move |r0: SchemeValue, c0: SchemeValue, r1: SchemeValue, c1: SchemeValue| {
             p(GridOp::Select {
                 r0: steel_index(&r0),
                 c0: steel_col(&c0),
@@ -305,7 +305,7 @@ fn register_view(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-set-column-width",
-        move |col: SteelVal, px: SteelVal| {
+        move |col: SchemeValue, px: SchemeValue| {
             p(GridOp::ColumnWidth {
                 col: steel_col(&col),
                 px: steel_f64(&px).unwrap_or(f64::NAN),
@@ -313,7 +313,7 @@ fn register_view(reg: &mut Registrar, queue: &Queue) {
         },
     );
     let p = push(queue);
-    reg.register_fn("grid-set-row-height", move |row: SteelVal, px: SteelVal| {
+    reg.register_fn("grid-set-row-height", move |row: SchemeValue, px: SchemeValue| {
         p(GridOp::RowHeight {
             row: steel_index(&row),
             px: steel_f64(&px).unwrap_or(f64::NAN),
@@ -330,7 +330,7 @@ fn register_view(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn("grid-set-header", move |on: bool| p(GridOp::SetHeader(on)));
     let p = push(queue);
-    reg.register_fn("grid-set-zoom", move |percent: SteelVal| {
+    reg.register_fn("grid-set-zoom", move |percent: SchemeValue| {
         p(GridOp::Zoom(steel_f64(&percent).unwrap_or(f64::NAN)))
     });
 }
@@ -340,7 +340,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     let push = grid_push;
     // --- styling ----------------------------------------------------------
     let p = push(queue);
-    reg.register_fn("grid-column-face", move |col: SteelVal, face: SteelVal| {
+    reg.register_fn("grid-column-face", move |col: SchemeValue, face: SchemeValue| {
         p(GridOp::ColumnFace {
             col: steel_col(&col),
             face: steel_name(&face),
@@ -349,7 +349,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-format-column",
-        move |col: SteelVal, format: String| {
+        move |col: SchemeValue, format: String| {
             p(GridOp::FormatColumn {
                 col: steel_col(&col),
                 format,
@@ -363,7 +363,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
         let p = push(queue);
         reg.register_fn(
             name,
-            move |col: SteelVal, op: SteelVal, value: SteelVal, face: SteelVal| {
+            move |col: SchemeValue, op: SchemeValue, value: SchemeValue, face: SchemeValue| {
                 p(GridOp::HighlightRule {
                     col: steel_col(&col),
                     op: steel_name(&op),
@@ -379,7 +379,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-set-cell-face",
-        move |row: SteelVal, col: SteelVal, face: SteelVal| {
+        move |row: SchemeValue, col: SchemeValue, face: SchemeValue| {
             p(GridOp::CellFace {
                 row: steel_index(&row),
                 col: steel_col(&col),
@@ -389,7 +389,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     );
     let p = push(queue);
     reg.register_fn("grid-clear-cell-faces", move || p(GridOp::ClearCellFaces));
-    let cell_fmt = |row: &SteelVal, col: &SteelVal| GridOp::CellFormat {
+    let cell_fmt = |row: &SchemeValue, col: &SchemeValue| GridOp::CellFormat {
         row: steel_index(row),
         col: steel_col(col),
         bold: None,
@@ -406,7 +406,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-set-cell-bold",
-        move |row: SteelVal, col: SteelVal, on: bool| {
+        move |row: SchemeValue, col: SchemeValue, on: bool| {
             let mut op = cell_fmt(&row, &col);
             if let GridOp::CellFormat { bold, .. } = &mut op {
                 *bold = Some(on);
@@ -420,7 +420,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-set-cell-wrap",
-        move |row: SteelVal, col: SteelVal, on: bool| {
+        move |row: SchemeValue, col: SchemeValue, on: bool| {
             let mut op = cell_fmt(&row, &col);
             if let GridOp::CellFormat { wrap, .. } = &mut op {
                 *wrap = Some(on);
@@ -439,7 +439,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
         let p = push(queue);
         reg.register_fn(
             name,
-            move |row: SteelVal, col: SteelVal, color: SteelVal| {
+            move |row: SchemeValue, col: SchemeValue, color: SchemeValue| {
                 let (c, bad) = steel_palette_color(&color);
                 let mut op = cell_fmt(&row, &col);
                 if let GridOp::CellFormat {
@@ -464,7 +464,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-set-cell-number-format",
-        move |row: SteelVal, col: SteelVal, code: SteelVal| {
+        move |row: SchemeValue, col: SchemeValue, code: SchemeValue| {
             let mut op = cell_fmt(&row, &col);
             if let GridOp::CellFormat { num, .. } = &mut op {
                 *num = Some(steel_name(&code));
@@ -475,7 +475,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     // `(grid-set-number-format "currency")`: the same on the selection (or
     // the cursor cell), as one undo step — what `grid-number-format` calls.
     let p = push(queue);
-    reg.register_fn("grid-set-number-format", move |code: SteelVal| {
+    reg.register_fn("grid-set-number-format", move |code: SchemeValue| {
         p(GridOp::NumberFormat(steel_name(&code)))
     });
     // `(grid-open-sheet "Costs")`: show another sheet of this grid's .xlsx
@@ -519,21 +519,21 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     // `(grid-stripe-rows 'face)`, `(grid-stripe-rows #t)` (the `grid-stripe`
     // face), `(grid-stripe-rows #f)` (off).
     let p = push(queue);
-    reg.register_fn("grid-stripe-rows", move |face: SteelVal| {
+    reg.register_fn("grid-stripe-rows", move |face: SchemeValue| {
         p(GridOp::Stripe(match &face {
-            SteelVal::BoolV(false) => None,
-            SteelVal::BoolV(true) => Some("grid-stripe".into()),
+            SchemeValue::Bool(false) => None,
+            SchemeValue::Bool(true) => Some("grid-stripe".into()),
             other => Some(steel_name(other)),
         }))
     });
     let p = push(queue);
-    reg.register_fn("grid-header-face", move |face: SteelVal| {
+    reg.register_fn("grid-header-face", move |face: SchemeValue| {
         p(GridOp::HeaderFace(steel_name(&face)))
     });
     let p = push(queue);
     reg.register_fn(
         "grid-column-align",
-        move |col: SteelVal, align: SteelVal| {
+        move |col: SchemeValue, align: SchemeValue| {
             p(GridOp::Align {
                 col: steel_col(&col),
                 align: steel_name(&align),
@@ -545,7 +545,7 @@ fn register_styling(reg: &mut Registrar, queue: &Queue) {
     let p = push(queue);
     reg.register_fn(
         "grid-set-column-hidden",
-        move |col: SteelVal, hidden: bool| {
+        move |col: SchemeValue, hidden: bool| {
             p(GridOp::HideColumn {
                 col: steel_col(&col),
                 hidden,
@@ -561,7 +561,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
     let p = push(queue);
     reg.register_fn(
         "grid-filter-rows",
-        move |col: SteelVal, op: SteelVal, value: SteelVal| {
+        move |col: SchemeValue, op: SchemeValue, value: SchemeValue| {
             p(GridOp::Filter {
                 col: steel_col(&col),
                 op: steel_name(&op),
@@ -577,7 +577,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
     });
     {
         let shared = snapshot.clone();
-        reg.register_fn("grid-row-visible?", move |row: SteelVal| -> bool {
+        reg.register_fn("grid-row-visible?", move |row: SchemeValue| -> bool {
             let snap = shared.load();
             let (Some(g), Some(r)) = (snap.grid.as_ref(), steel_index(&row)) else {
                 return false;
@@ -589,7 +589,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
     let p = push(queue);
     reg.register_fn(
         "grid-column-choices",
-        move |col: SteelVal, StringList(values): StringList| {
+        move |col: SchemeValue, StringList(values): StringList| {
             p(GridOp::Choices {
                 col: steel_col(&col),
                 values,
@@ -613,7 +613,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
         let shared = snapshot.clone();
         reg.register_fn(
             "grid-cell",
-            move |row: SteelVal, col: SteelVal| -> Result<String, String> {
+            move |row: SchemeValue, col: SchemeValue| -> Result<String, String> {
                 let cells = cells_of(&shared.load())?;
                 match (steel_index(&row), steel_col(&col)) {
                     (Some(r), Some(c)) => Ok(cells.cell(r, c).to_string()),
@@ -627,7 +627,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
         // Column values below the header (all rows when there is none).
         reg.register_fn(
             "grid-column-values",
-            move |col: SteelVal| -> Result<Vec<String>, String> {
+            move |col: SchemeValue| -> Result<Vec<String>, String> {
                 let snap = shared.load();
                 let cells = cells_of(&snap)?;
                 let header = snap.grid.as_ref().is_some_and(|g| g.header);
@@ -642,7 +642,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
         let shared = snapshot.clone();
         reg.register_fn(
             "grid-row-values",
-            move |row: SteelVal| -> Result<Vec<String>, String> {
+            move |row: SchemeValue| -> Result<Vec<String>, String> {
                 let cells = cells_of(&shared.load())?;
                 let r = steel_index(&row).ok_or("grid-row-values: invalid row")?;
                 Ok((0..cells.cols())
@@ -662,9 +662,9 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
         let shared = snapshot.clone();
         reg.register_fn(
             "grid-replace-matches",
-            move |from: String, to: String, mode: SteelVal, range: SteelVal| -> SteelVal {
+            move |from: String, to: String, mode: SchemeValue, range: SchemeValue| -> SchemeValue {
                 use sheets::grid::replace::{Mode, Replacer};
-                let err = |m: String| SteelVal::StringV(m.into());
+                let err = SchemeValue::String;
                 let snap = shared.load();
                 let cells = match cells_of(&snap) {
                     Ok(c) => c,
@@ -691,7 +691,7 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
                 let filter = snap.grid.as_ref().and_then(|g| g.filter.clone());
                 let shown = |r: usize| filter.as_ref().is_none_or(|o| o.contains(r));
                 if cells.rows() == 0 || cells.cols() == 0 {
-                    return SteelVal::ListV(Vec::new().into());
+                    return SchemeValue::List(Vec::new());
                 }
                 let r1 = r1.min(cells.rows() - 1);
                 let c1 = c1.min(cells.cols() - 1);
@@ -700,19 +700,16 @@ fn register_filter_and_sync(reg: &mut Registrar, queue: &Queue, snapshot: &Share
                     for c in c0..=c1 {
                         let old = cells.cell(r, c);
                         if let Some(new) = replacer.apply(&old) {
-                            hits.push(SteelVal::ListV(
-                                vec![
-                                    SteelVal::IntV(r as isize),
-                                    SteelVal::IntV(c as isize),
-                                    SteelVal::StringV(old.as_ref().into()),
-                                    SteelVal::StringV(new.into()),
-                                ]
-                                .into(),
-                            ));
+                            hits.push(SchemeValue::List(vec![
+                                SchemeValue::Int(r as i64),
+                                SchemeValue::Int(c as i64),
+                                SchemeValue::String(old.into_owned()),
+                                SchemeValue::String(new),
+                            ]));
                         }
                     }
                 }
-                SteelVal::ListV(hits.into())
+                SchemeValue::List(hits)
             },
         );
     }
@@ -726,7 +723,7 @@ fn register_options(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsho
     };
     use sheets::grid::cmd::GridOption as O;
     let o = option(queue);
-    reg.register_fn("grid-function-timeout", move |secs: SteelVal| {
+    reg.register_fn("grid-function-timeout", move |secs: SchemeValue| {
         o(O::FunctionTimeout(steel_f64(&secs).unwrap_or(f64::NAN)))
     });
     // `define-grid-function` / `define-grid-helper` (scheme/grid.scm) hand
@@ -736,7 +733,7 @@ fn register_options(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsho
         let q = queue.clone();
         reg.register_fn(
             "grid-register-function",
-            move |kind: String, name: String, datum: SteelVal| {
+            move |kind: String, name: String, datum: SchemeValue| {
                 q.push(EditorCommand::GridRegisterFunction {
                     name,
                     source: crate::grid_fn::write_datum(&datum),
@@ -749,21 +746,21 @@ fn register_options(reg: &mut Registrar, queue: &Queue, snapshot: &SharedSnapsho
         s.grid
             .as_ref()
             .and_then(|g| g.formula.clone())
-            .map_or(SteelVal::BoolV(false), |f| SteelVal::StringV(f.into()))
+            .map_or(SchemeValue::Bool(false), SchemeValue::String)
     });
     let o = option(queue);
-    reg.register_fn("grid-default-column-width", move |px: SteelVal| {
+    reg.register_fn("grid-default-column-width", move |px: SchemeValue| {
         o(O::DefaultColumnWidth(steel_f64(&px).unwrap_or(f64::NAN)))
     });
     let o = option(queue);
-    reg.register_fn("grid-max-autofit-width", move |px: SteelVal| {
+    reg.register_fn("grid-max-autofit-width", move |px: SchemeValue| {
         o(O::MaxAutofitWidth(steel_f64(&px).unwrap_or(f64::NAN)))
     });
     // `(grid-auto-header 'detect)` sniffs row 1; #t / #f force it.
     let o = option(queue);
-    reg.register_fn("grid-auto-header", move |v: SteelVal| {
+    reg.register_fn("grid-auto-header", move |v: SchemeValue| {
         o(O::AutoHeader(match v {
-            SteelVal::BoolV(b) => Some(b),
+            SchemeValue::Bool(b) => Some(b),
             _ => None,
         }))
     });

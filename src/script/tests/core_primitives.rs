@@ -93,7 +93,7 @@ fn out_of_range_ports_and_sizes_raise_instead_of_wrapping() {
     let ok = engine
         .eval(r#"(tcp-listener-close (tcp-listen "127.0.0.1" 0))"#)
         .unwrap();
-    assert_eq!(ok.value.as_deref(), Some("#true"));
+    assert_eq!(ok.value.as_deref(), Some("#t"));
 }
 
 #[test]
@@ -1081,8 +1081,8 @@ fn spell_error_navigation_walks_cached_ranges() {
     assert_eq!(val("(car (spell--error-after 10))"), "20");
     assert_eq!(val("(car (spell--error-before 15))"), "5");
     assert_eq!(val("(car (spell--error-at 7))"), "5");
-    assert_eq!(val("(spell--error-after 20)"), "#false");
-    assert_eq!(val("(spell--error-at 12)"), "#false");
+    assert_eq!(val("(spell--error-after 20)"), "#f");
+    assert_eq!(val("(spell--error-at 12)"), "#f");
 }
 
 #[test]
@@ -1792,14 +1792,14 @@ fn get_option_reads_published_values() {
     assert_eq!(v(r#"(get-option "font-size")"#).as_deref(), Some("13"));
     assert_eq!(
         v(r#"(get-option "completion-auto")"#).as_deref(),
-        Some("#false")
+        Some("#f")
     );
     assert_eq!(
         v(r#"(get-option "cursor-style")"#).as_deref(),
         Some("\"bar\"")
     );
     // An unset option reads as #f.
-    assert_eq!(v(r#"(get-option "nope")"#).as_deref(), Some("#false"));
+    assert_eq!(v(r#"(get-option "nope")"#).as_deref(), Some("#f"));
 }
 
 #[test]
@@ -1845,10 +1845,7 @@ fn bind_key_accepts_string_and_procedure() {
 
     // Firing the stub (as key dispatch does) runs the procedure.
     engine.eval(&format!("({stub})")).unwrap();
-    assert_eq!(
-        engine.eval("*fired*").unwrap().value.as_deref(),
-        Some("#true")
-    );
+    assert_eq!(engine.eval("*fired*").unwrap().value.as_deref(), Some("#t"));
 }
 
 /// `position->byte` maps an LSP (line, UTF-16 column) position to a byte
@@ -2759,7 +2756,7 @@ fn lsp_config_wrapper_registers_languages_and_formatters() {
             .unwrap()
             .value
             .as_deref(),
-        Some("#false")
+        Some("#f")
     );
 }
 
@@ -2921,7 +2918,7 @@ fn scheme_libs_load_and_helpers_work() {
             .unwrap()
             .value
             .as_deref(),
-        Some("#true")
+        Some("#t")
     );
     engine
         .eval(r#"(transient-toggle-arg "--force" (lambda () #f))"#)
@@ -2932,7 +2929,7 @@ fn scheme_libs_load_and_helpers_work() {
             .unwrap()
             .value
             .as_deref(),
-        Some("#false")
+        Some("#f")
     );
 }
 
@@ -3018,11 +3015,11 @@ fn structural_diff_grouping() {
 
     // The view is a live global (so a toggle takes effect on the next
     // render), line view by default.
-    assert_eq!(v("(magit-structural?)"), "#false");
+    assert_eq!(v("(magit-structural?)"), "#f");
     engine
         .eval(r#"(set! *magit-diff-view* "structural")"#)
         .unwrap();
-    assert_eq!(v("(magit-structural?)"), "#true");
+    assert_eq!(v("(magit-structural?)"), "#t");
 }
 
 /// Within-line word diff: common prefix/suffix trimming locates the changed
@@ -3217,7 +3214,7 @@ mod audit_scheme_fix_tests {
         assert_eq!(value(&e, "(lsp--file-ext (lsp--buffer-path))"), r#""rs""#);
         assert_eq!(value(&e, "(magit-blame-file)"), r#""/src/parser/mod.rs""#);
         let e = engine_with("", 0, "/notes/a.md", (0, 1));
-        assert_eq!(value(&e, "(rainbow--skip?)"), "#true");
+        assert_eq!(value(&e, "(rainbow--skip?)"), "#t");
         // Fileless buffers fall back to the name.
         let e = engine_with("", 0, "", (0, 1));
         assert_eq!(value(&e, "(lsp--buffer-path)"), r#""mod.rs<parser>""#);
@@ -3321,12 +3318,12 @@ mod audit_fixes {
             .unwrap();
         assert_eq!(
             val(r#"(sqlite-exec db "CREATE TABLE t (n INTEGER, ok INTEGER);" (list))"#),
-            "#true"
+            "#t"
         );
         // Numbers and booleans bind cleanly instead of being silently dropped into NULL.
         assert_eq!(
             val(r#"(sqlite-exec db "INSERT INTO t VALUES (?, ?)" (list 42 #t))"#),
-            "#true"
+            "#t"
         );
         assert_eq!(
             val(r#"(sqlite-query db "SELECT n, ok FROM t" (list))"#),
@@ -3335,7 +3332,7 @@ mod audit_fixes {
         // An unsupported bind parameter fails cleanly instead of inserting NULL.
         assert_eq!(
             val(r#"(sqlite-exec db "INSERT INTO t VALUES (?, ?)" (list (hash) 1))"#),
-            "#false"
+            "#f"
         );
         assert!(
             val("(sqlite-last-error)").contains("unsupported SQL bind parameter"),
@@ -3345,7 +3342,7 @@ mod audit_fixes {
             val(r#"(sqlite-query db "SELECT COUNT(*) FROM t" (list))"#),
             "(\"1\")"
         );
-        assert_eq!(val("(sqlite-close db)"), "#true");
+        assert_eq!(val("(sqlite-close db)"), "#t");
     }
 
     #[test]
@@ -3381,11 +3378,11 @@ mod audit_fixes {
             .commands;
         assert!(cmds.is_empty(), "NaN split ratio must be rejected");
         assert_eq!(
-            crate::script::convert::steel_value_text(&steel::rvals::SteelVal::BoolV(true)),
+            crate::script::convert::steel_value_text(&macros_scheme::SchemeValue::Bool(true)),
             "TRUE"
         );
         assert_eq!(
-            crate::script::convert::steel_value_text(&steel::rvals::SteelVal::BoolV(false)),
+            crate::script::convert::steel_value_text(&macros_scheme::SchemeValue::Bool(false)),
             "FALSE"
         );
     }
@@ -3415,7 +3412,7 @@ mod audit_fixes {
             .unwrap()
             .value
             .unwrap();
-        assert_eq!(v, "#false");
+        assert_eq!(v, "#f");
         // `html-decode-entities` honors nbsp override for `&nbsp;`.
         let nbsp = engine
             .eval(r#"(html-decode-entities "a&nbsp;b&#160;c" "_")"#)

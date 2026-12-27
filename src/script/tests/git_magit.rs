@@ -389,26 +389,26 @@ fn magit_blame_porcelain() {
         v(
             "(equal? (magit-blame-rec-sha (list-ref blame-recs 0)) (magit-blame-rec-sha (list-ref blame-recs 1)))"
         ),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v(
             "(equal? (magit-blame-rec-sha (list-ref blame-recs 1)) (magit-blame-rec-sha (list-ref blame-recs 2)))"
         ),
-        "#false"
+        "#f"
     );
 
     // Header detection: a 40-hex SHA header is recognized; a key line is not.
     assert_eq!(
         v(r#"(magit-blame-hex40? "abc1234500000000000000000000000000000000 1 1 2")"#),
-        "#true"
+        "#t"
     );
-    assert_eq!(v(r#"(magit-blame-hex40? "author Alice")"#), "#false");
+    assert_eq!(v(r#"(magit-blame-hex40? "author Alice")"#), "#f");
 
     // Ancient epochs (1970) humanize to "years ago" and tint old.
     assert_eq!(
         v(r#"(ends-with? (magit-blame-humanize 100) "years ago")"#),
-        "#true"
+        "#t"
     );
     assert_eq!(v("(magit-blame-age-face 100)"), "\"magit-blame-old\"");
 
@@ -417,7 +417,7 @@ fn magit_blame_porcelain() {
         v(
             r#"(magit-blame-uncommitted? (list 1 "0000000000000000000000000000000000000000" "Not Committed Yet" 0 ""))"#
         ),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v(
@@ -428,13 +428,13 @@ fn magit_blame_porcelain() {
     // A committed record's suffix carries short-hash, author, and summary.
     assert_eq!(
         v(r#"(string-contains? (magit-blame-rec-suffix (list-ref blame-recs 0)) "abc12345")"#),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v(
             r#"(string-contains? (magit-blame-rec-suffix (list-ref blame-recs 0)) "First commit subject")"#
         ),
-        "#true"
+        "#t"
     );
 }
 
@@ -543,7 +543,7 @@ mod magit_hunk_e2e {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#true"),
+            Some("#t"),
             "hunk carries the file header"
         );
 
@@ -554,7 +554,7 @@ mod magit_hunk_e2e {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#true"),
+            Some("#t"),
             "git apply --cached succeeded"
         );
         assert_eq!(
@@ -563,7 +563,7 @@ mod magit_hunk_e2e {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#true"),
+            Some("#t"),
             "the hunk is now staged"
         );
         assert_eq!(
@@ -572,7 +572,7 @@ mod magit_hunk_e2e {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#true"),
+            Some("#t"),
             "nothing left unstaged"
         );
 
@@ -661,7 +661,7 @@ mod magit_hunk_e2e {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#true"),
+            Some("#t"),
             "no untracked files remain after staging the section"
         );
         for f in ["u1.txt", "u2.txt"] {
@@ -673,7 +673,7 @@ mod magit_hunk_e2e {
                     .unwrap()
                     .value
                     .as_deref(),
-                Some("#true"),
+                Some("#t"),
                 "{f} is now staged"
             );
         }
@@ -687,7 +687,7 @@ mod magit_hunk_e2e {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#true"),
+            Some("#t"),
             "nothing left unstaged after staging the section"
         );
 
@@ -700,7 +700,7 @@ mod magit_hunk_e2e {
                 .unwrap()
                 .value
                 .as_deref(),
-            Some("#true"),
+            Some("#t"),
             "nothing left staged after unstaging the section"
         );
 
@@ -735,24 +735,24 @@ mod gix_e2e {
         // gix-toplevel resolves the work-tree root; "" for a non-repo path.
         assert_eq!(
             v(&format!("(ends-with? (gix-toplevel {d:?}) {name:?})")),
-            "#true",
+            "#t",
             "toplevel points at the repo root"
         );
         assert_eq!(
             v(r#"(equal? (gix-toplevel "/no/such/repo/xyz") "")"#),
-            "#true",
+            "#t",
             "non-repo path yields empty string"
         );
 
         // gix-branch returns the short checked-out branch; "" outside a repo.
         assert_eq!(
             v(&format!(r#"(equal? (gix-branch {d:?}) "main")"#)),
-            "#true",
+            "#t",
             "branch reports the checked-out branch name"
         );
         assert_eq!(
             v(r#"(equal? (gix-branch "/no/such/repo/xyz") "")"#),
-            "#true",
+            "#t",
             "non-repo path yields empty branch"
         );
 
@@ -762,14 +762,14 @@ mod gix_e2e {
             v(&format!(
                 r#"(string-contains? (list-ref (gix-log {d:?} 10) 0) "second")"#
             )),
-            "#true",
+            "#t",
             "newest commit first"
         );
         assert_eq!(
             v(&format!(
                 r#"(string-contains? (list-ref (gix-log {d:?} 10) 1) "init")"#
             )),
-            "#true",
+            "#t",
             "oldest commit last"
         );
         // The count caps at `n`.
@@ -784,7 +784,7 @@ mod gix_e2e {
             v(&format!(
                 r#"(string-contains? (list-ref (gix-log-oneline {d:?} 10) 0) "second")"#
             )),
-            "#true",
+            "#t",
             "oneline newest first"
         );
 
@@ -794,32 +794,32 @@ mod gix_e2e {
         // Line 1 ("one") is unchanged since "init".
         assert_eq!(
             v(&format!(r#"(starts-with? (list-ref {blame} 0) "1\t")"#)),
-            "#true"
+            "#t"
         );
         assert_eq!(
             v(&format!(
                 r#"(string-contains? (list-ref {blame} 0) "init")"#
             )),
-            "#true",
+            "#t",
             "line 1 came from the init commit"
         );
         // Lines 2 and 3 were introduced by "second".
         assert_eq!(
             v(&format!(r#"(starts-with? (list-ref {blame} 1) "2\t")"#)),
-            "#true"
+            "#t"
         );
         assert_eq!(
             v(&format!(
                 r#"(string-contains? (list-ref {blame} 1) "second")"#
             )),
-            "#true",
+            "#t",
             "line 2 was rewritten by the second commit"
         );
         assert_eq!(
             v(&format!(
                 r#"(string-contains? (list-ref {blame} 2) "second")"#
             )),
-            "#true",
+            "#t",
             "line 3 was added by the second commit"
         );
         // Rich row shape: LINE \t SHA \t AUTHOR \t EPOCH \t SUMMARY (5 fields),
@@ -834,7 +834,7 @@ mod gix_e2e {
             v(&format!(
                 r#"(if (string->number (list-ref (split-many (list-ref {blame} 0) "\t") 3)) #t #f)"#
             )),
-            "#true",
+            "#t",
             "field 3 is a Unix epoch"
         );
         // Alignment guard: a working-tree edit makes gix bail (magit then falls
@@ -858,17 +858,17 @@ mod gix_e2e {
         git(&["remote", "add", "origin", "https://example.com/r.git"]);
         assert_ne!(
             v(&format!(r#"(member "feature" (gix-branches {d:?}))"#)),
-            "#false",
+            "#f",
             "feature branch listed"
         );
         assert_ne!(
             v(&format!(r#"(member "v1" (gix-tags {d:?}))"#)),
-            "#false",
+            "#f",
             "tag listed"
         );
         assert_ne!(
             v(&format!(r#"(member "origin" (gix-remotes {d:?}))"#)),
-            "#false",
+            "#f",
             "remote listed"
         );
         // Clean repo: no in-progress merge or rebase.
@@ -1517,7 +1517,7 @@ mod magit_blame_gix {
             v(&format!(
                 r#"(magit-blame-uncommitted? (car (magit-blame-fetch {d:?} "f.txt")))"#
             )),
-            "#false",
+            "#f",
             "clean file blamed via gix → committed sha, not 0000000"
         );
 
@@ -1528,7 +1528,7 @@ mod magit_blame_gix {
             v(&format!(
                 r#"(magit-blame-uncommitted? (list-ref (magit-blame-fetch {d:?} "f.txt") 1))"#
             )),
-            "#true",
+            "#t",
             "modified line → git fallback flags it 0000000"
         );
 

@@ -409,7 +409,7 @@ mod dap_lib {
             r#"(dap--on-message
                  "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"breakpoint\",\"threadId\":7}}")"#,
         );
-        assert_eq!(v("(eq? *dap-state* 'stopped)"), "#true");
+        assert_eq!(v("(eq? *dap-state* 'stopped)"), "#t");
         assert_eq!(v("*dap-thread*"), "7");
         // Answer the stackTrace request (the most recent seq). The frame's
         // source doesn't exist, so the jump is skipped but the selection isn't.
@@ -440,7 +440,7 @@ mod dap_lib {
         assert_eq!(v(r#"(length (dap--bps-for "/a.py"))"#), "2");
         assert_eq!(v(r#"(length (dap--breakpoint-files))"#), "2");
         assert_eq!(v(r#"(nth (dap--bp-at "/a.py" 9) 2)"#), "\"n > 2\"");
-        assert_eq!(v(r#"(dap--bp-at "/a.py" 4)"#), "#false");
+        assert_eq!(v(r#"(dap--bp-at "/a.py" 4)"#), "#f");
         // The adapter verifies the first /a.py breakpoint but not the second.
         engine
             .eval(
@@ -450,11 +450,11 @@ mod dap_lib {
             .unwrap();
         assert_eq!(
             v(r#"(if (member (cons "/a.py" 9) *dap-bp-unverified*) #t #f)"#),
-            "#true"
+            "#t"
         );
         assert_eq!(
             v(r#"(if (member (cons "/a.py" 3) *dap-bp-unverified*) #t #f)"#),
-            "#false"
+            "#f"
         );
         // Setting a condition on an existing line replaces, not duplicates.
         engine
@@ -471,7 +471,7 @@ mod dap_lib {
         let v = |q: &str| engine.eval(q).unwrap().value.unwrap();
         assert_eq!(v(r#"(car (dap--adapter-for "/x/app.py"))"#), "\"debugpy\"");
         assert_eq!(v(r#"(car (dap--adapter-for "/x/main.go"))"#), "\"delve\"");
-        assert_eq!(v(r#"(dap--adapter-for "/x/lib.rs")"#), "#false");
+        assert_eq!(v(r#"(dap--adapter-for "/x/lib.rs")"#), "#f");
     }
 
     /// The panel build renders threads/stack/scopes/breakpoints from seeded
@@ -523,10 +523,7 @@ mod dap_lib {
             v(r#"(dap--delve-port "DAP server listening at: 127.0.0.1:53211")"#),
             "53211"
         );
-        assert_eq!(
-            v(r#"(dap--delve-port "Type 'dlv help' for list")"#),
-            "#false"
-        );
+        assert_eq!(v(r#"(dap--delve-port "Type 'dlv help' for list")"#), "#f");
     }
 
     /// Output for a console that isn't on screen is held in a capped backlog
@@ -578,7 +575,7 @@ mod dap_lib {
         engine
             .eval("(begin (set! *dap-session* -1) (set! *dap-state* 'starting) (dap-quit))")
             .unwrap();
-        assert_eq!(v("(eq? *dap-state* 'dead)"), "#true");
+        assert_eq!(v("(eq? *dap-state* 'dead)"), "#t");
     }
 
     /// Jumping to a file that isn't open parks the goto (open-file is async)
@@ -677,12 +674,12 @@ mod test_runner_lib {
                 &engine,
                 r#"(test-command 'file "steel" "tests/util.scm" "" 0)"#
             ),
-            r#"("steel 'tests/util.scm'" . #false)"#
+            r#"("steel 'tests/util.scm'" . #f)"#
         );
         // No suite command: the steel CLI runs one file at a time.
         assert_eq!(
             v(&engine, r#"(car (test-command 'project "steel" "" "" 0))"#),
-            "#false"
+            "#f"
         );
         // `executable-find` answers "" for something that isn't installed.
         assert_eq!(
@@ -747,9 +744,9 @@ mod tests {
             r#"(("tests" "nested") "deep_one")"#
         );
         // A non-test fn, the space between tests, and non-test code: none.
-        assert_eq!(at(&engine, "test-rust-point", RUST, 25), "#false");
-        assert_eq!(at(&engine, "test-rust-point", RUST, 13), "#false");
-        assert_eq!(at(&engine, "test-rust-point", RUST, 2), "#false");
+        assert_eq!(at(&engine, "test-rust-point", RUST, 25), "#f");
+        assert_eq!(at(&engine, "test-rust-point", RUST, 13), "#f");
+        assert_eq!(at(&engine, "test-rust-point", RUST, 2), "#f");
     }
 
     #[test]
@@ -774,21 +771,21 @@ mod tests {
                 &engine,
                 r#"(test-command 'point "rust" "src/calc.rs" src 19)"#
             ),
-            r#"("cargo test calc::tests::nested::deep_one" . #false)"#
+            r#"("cargo test calc::tests::nested::deep_one" . #f)"#
         );
         assert_eq!(
             v(
                 &engine,
                 r#"(test-command 'file "rust" "tests/it.rs" src 0)"#
             ),
-            r#"("cargo test --test it " . #false)"#
+            r#"("cargo test --test it " . #f)"#
         );
         assert_eq!(
             v(
                 &engine,
                 r#"(test-command 'file "rust" "src/calc.rs" src 0)"#
             ),
-            r#"("cargo test calc::" . #false)"#
+            r#"("cargo test calc::" . #f)"#
         );
         assert_eq!(
             v(
@@ -817,7 +814,7 @@ mod tests {
         assert_eq!(at(&engine, "test-python-point", PY, 4), r#""TestMath""#);
         // A nested helper inside a top-level test → the test.
         assert_eq!(at(&engine, "test-python-point", PY, 14), r#""test_top""#);
-        assert_eq!(at(&engine, "test-python-point", PY, 0), "#false");
+        assert_eq!(at(&engine, "test-python-point", PY, 0), "#f");
         engine.eval(&format!("(define src {PY:?})")).unwrap();
         assert_eq!(
             v(
@@ -834,8 +831,8 @@ mod tests {
     fn go_test_names() {
         let (engine, _rx) = engine();
         assert_eq!(at(&engine, "test-go-point", GO, 6), r#""TestAdd""#);
-        assert_eq!(at(&engine, "test-go-point", GO, 10), "#false");
-        assert_eq!(at(&engine, "test-go-point", GO, 2), "#false");
+        assert_eq!(at(&engine, "test-go-point", GO, 10), "#f");
+        assert_eq!(at(&engine, "test-go-point", GO, 2), "#f");
         engine.eval(&format!("(define src {GO:?})")).unwrap();
         assert_eq!(
             v(&engine, "(test-go-file-names src)"),
@@ -865,7 +862,7 @@ mod tests {
         assert_eq!(at(&engine, "test-js-point", JS, 4), r#""adds (1+2)""#);
         assert_eq!(at(&engine, "test-js-point", JS, 7), r#""it's fine""#);
         assert_eq!(at(&engine, "test-js-point", JS, 2), r#""sum""#);
-        assert_eq!(at(&engine, "test-js-point", JS, 0), "#false");
+        assert_eq!(at(&engine, "test-js-point", JS, 0), "#f");
         assert_eq!(
             v(
                 &engine,

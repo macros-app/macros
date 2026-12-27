@@ -560,10 +560,10 @@ fn minor_mode_toggles_in_one_script_see_each_other(cx: &mut gpui::TestAppContext
             "{:?}",
             e.active.modes.names()
         );
-        assert_eq!(e.script.eval("*seen*").unwrap().value.unwrap(), "#true");
+        assert_eq!(e.script.eval("*seen*").unwrap().value.unwrap(), "#t");
         e.publish_point();
         let fresh = e.script.eval("(minor-mode-enabled? 'dbl-mode)").unwrap();
-        assert_eq!(fresh.value.unwrap(), "#true");
+        assert_eq!(fresh.value.unwrap(), "#t");
         assert_eq!(e.script.eval("*flips*").unwrap().value.unwrap(), "3");
     });
 }

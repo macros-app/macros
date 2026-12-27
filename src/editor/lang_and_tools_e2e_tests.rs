@@ -1314,7 +1314,7 @@ fn process_on_exit_sees_current_buffer(cx: &mut TestAppContext) {
     for _ in 0..400 {
         settle(&ed, cx);
         let got = ed.read_with(cx, |e, _| e.script.eval("exit-buffer").unwrap().value);
-        if got.as_deref() != Some("#false") {
+        if got.as_deref() != Some("#f") {
             assert_eq!(got.as_deref(), Some("\"after.txt\""));
             return;
         }

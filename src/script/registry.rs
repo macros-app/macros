@@ -1,9 +1,9 @@
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use macros_scheme::{
+    Engine, FromSchemeVal, IntoSchemeVal, RegisterFn, SchemeError, SchemeResult, SchemeValue,
+};
 use ropey::Rope;
-use steel::rvals::{IntoSteelVal, SteelVal};
-use steel::steel_vm::engine::Engine;
-use steel::steel_vm::register_fn::RegisterFn;
 
 use crate::editor::StructuralOp;
 
@@ -302,26 +302,26 @@ pub(crate) struct Registrar<'a> {
 }
 
 impl Registrar<'_> {
-    pub(crate) fn register_fn<FN, ARGS, RET>(&mut self, name: &'static str, func: FN)
+    pub(crate) fn register_fn<M, F>(&mut self, name: &'static str, func: F)
     where
-        Engine: RegisterFn<FN, ARGS, RET>,
+        F: RegisterFn<M>,
+        M: 'static,
     {
         self.names.push(name.to_string());
-        self.api.push(ApiEntry::new(
+        self.api.push(ApiEntry::from_marker(
             name,
             self.section,
-            std::any::type_name::<ARGS>(),
-            std::any::type_name::<RET>(),
+            std::any::type_name::<M>(),
         ));
         self.engine.register_fn(name, func);
     }
 
-    /// [`Self::register_fn`] for a closure that takes raw `SteelVal`s and
+    /// [`Self::register_fn`] for a closure that takes raw `SchemeValue`s and
     /// converts them itself: the API reference records `arg_types` (the types
-    /// it converts to) rather than `SteelVal`.
-    fn register_fn_typed<FN, ARGS, RET>(&mut self, name: &'static str, func: FN, arg_types: &[&str])
+    /// it converts to) rather than `SchemeValue`.
+    fn register_fn_typed<M, F>(&mut self, name: &'static str, func: F, arg_types: &[&str])
     where
-        Engine: RegisterFn<FN, ARGS, RET>,
+        F: RegisterFn<M>,
     {
         self.names.push(name.to_string());
         self.api
@@ -335,7 +335,7 @@ impl Registrar<'_> {
     }
 }
 
-/// Register a Steel function `name` that, when called, enqueues a clone of `cmd`.
+/// Register a Scheme function `name` that, when called, enqueues a clone of `cmd`.
 pub(crate) fn register_nullary(
     reg: &mut Registrar,
     queue: &Queue,
@@ -346,11 +346,9 @@ pub(crate) fn register_nullary(
     reg.register_fn(name, move || q.push(cmd.clone()));
 }
 
-/// Convert one argument of a command primitive. Steel converts an integer to
-/// `usize` / `u64` / `u32` with a bare `as` cast, so a Scheme `-1` silently
-/// becomes `usize::MAX` (a line, count or timeout of 2^64); a negative integer
-/// for an unsigned parameter is rejected with a conversion error instead.
-fn command_arg<T: steel::rvals::FromSteelVal + 'static>(val: &SteelVal) -> steel::rvals::Result<T> {
+/// Convert one argument of a command primitive, rejecting negative integers
+/// when an unsigned integer type is expected.
+fn command_arg<T: FromSchemeVal + 'static>(val: &SchemeValue) -> SchemeResult<T> {
     use std::any::TypeId;
     let unsigned = [
         TypeId::of::<usize>(),
@@ -359,19 +357,18 @@ fn command_arg<T: steel::rvals::FromSteelVal + 'static>(val: &SteelVal) -> steel
         TypeId::of::<u16>(),
         TypeId::of::<u8>(),
     ];
-    if let SteelVal::IntV(n) = val
+    if let SchemeValue::Int(n) = val
         && *n < 0
         && unsigned.contains(&TypeId::of::<T>())
     {
-        return Err(steel::SteelErr::new(
-            steel::rerrs::ErrorKind::ConversionError,
-            format!("expected a non-negative integer, found: {n}"),
-        ));
+        return Err(SchemeError::ffi(format!(
+            "expected a non-negative integer, found: {n}"
+        )));
     }
-    T::from_steelval(val)
+    T::from_scheme_val(val)
 }
 
-/// Register a one-argument Steel command: `name` enqueues the command built by
+/// Register a one-argument Scheme command: `name` enqueues the command built by
 /// `make` from its argument. Collapses the `{ let q = queue.clone(); ... push }`
 /// boilerplate for the many single-payload commands.
 pub(crate) fn register_unary<T>(
@@ -380,12 +377,12 @@ pub(crate) fn register_unary<T>(
     name: &'static str,
     make: impl Fn(T) -> EditorCommand + Send + Sync + 'static,
 ) where
-    T: steel::rvals::FromSteelVal + 'static,
+    T: FromSchemeVal + 'static,
 {
     let q = queue.clone();
     reg.register_fn_typed(
         name,
-        move |a: SteelVal| -> steel::rvals::Result<()> {
+        move |a: SchemeValue| -> SchemeResult<()> {
             q.push(make(command_arg(&a)?));
             Ok(())
         },
@@ -393,20 +390,20 @@ pub(crate) fn register_unary<T>(
     );
 }
 
-/// Register a two-argument Steel command (see [`register_unary`]).
+/// Register a two-argument Scheme command (see [`register_unary`]).
 pub(crate) fn register_binary<T, U>(
     reg: &mut Registrar,
     queue: &Queue,
     name: &'static str,
     make: impl Fn(T, U) -> EditorCommand + Send + Sync + 'static,
 ) where
-    T: steel::rvals::FromSteelVal + 'static,
-    U: steel::rvals::FromSteelVal + 'static,
+    T: FromSchemeVal + 'static,
+    U: FromSchemeVal + 'static,
 {
     let q = queue.clone();
     reg.register_fn_typed(
         name,
-        move |a: SteelVal, b: SteelVal| -> steel::rvals::Result<()> {
+        move |a: SchemeValue, b: SchemeValue| -> SchemeResult<()> {
             q.push(make(command_arg(&a)?, command_arg(&b)?));
             Ok(())
         },
@@ -414,21 +411,21 @@ pub(crate) fn register_binary<T, U>(
     );
 }
 
-/// Register a three-argument Steel command (see [`register_unary`]).
+/// Register a three-argument Scheme command (see [`register_unary`]).
 pub(crate) fn register_ternary<T, U, V>(
     reg: &mut Registrar,
     queue: &Queue,
     name: &'static str,
     make: impl Fn(T, U, V) -> EditorCommand + Send + Sync + 'static,
 ) where
-    T: steel::rvals::FromSteelVal + 'static,
-    U: steel::rvals::FromSteelVal + 'static,
-    V: steel::rvals::FromSteelVal + 'static,
+    T: FromSchemeVal + 'static,
+    U: FromSchemeVal + 'static,
+    V: FromSchemeVal + 'static,
 {
     let q = queue.clone();
     reg.register_fn_typed(
         name,
-        move |a: SteelVal, b: SteelVal, c: SteelVal| -> steel::rvals::Result<()> {
+        move |a: SchemeValue, b: SchemeValue, c: SchemeValue| -> SchemeResult<()> {
             q.push(make(command_arg(&a)?, command_arg(&b)?, command_arg(&c)?));
             Ok(())
         },
@@ -440,12 +437,12 @@ pub(crate) fn register_ternary<T, U, V>(
     );
 }
 
-/// Register a nullary Steel *read* bridge: `name` returns a value derived from
+/// Register a nullary Scheme *read* bridge: `name` returns a value derived from
 /// the editor's published snapshot. Collapses the repeated
 /// `{ let shared = snapshot.clone(); engine.register_fn(name, move || …) }`
 /// boilerplate for the many single-snapshot readers. `get` reads from the
 /// lock-free `ArcSwap` snapshot guard and produces an owned value.
-pub(crate) fn register_snapshot_read<T: IntoSteelVal + 'static>(
+pub(crate) fn register_snapshot_read<T: IntoSchemeVal + 'static>(
     reg: &mut Registrar,
     snapshot: &SharedSnapshot,
     name: &'static str,

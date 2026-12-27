@@ -200,17 +200,17 @@ fn doc_index_locates_builtins_and_indexes_packages() {
     let v = |e: &str| engine.eval(e).unwrap().value.unwrap_or_default();
 
     // A built-in resolves to its source file + a 1-based line.
-    assert_eq!(v(r#"(null? (function-source "save-excursion"))"#), "#false");
+    assert_eq!(v(r#"(null? (function-source "save-excursion"))"#), "#f");
     assert_eq!(
         v(r#"(ends-with? (car (function-source "save-excursion")) ".scm")"#),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v(r#"(> (cadr (function-source "save-excursion")) 0)"#),
-        "#true"
+        "#t"
     );
     // An unknown name has no location.
-    assert_eq!(v(r#"(null? (function-source "no-such-fn-xyz"))"#), "#true");
+    assert_eq!(v(r#"(null? (function-source "no-such-fn-xyz"))"#), "#t");
 
     // A package file on disk: index it, then its commented define is both
     // documented and locatable — exactly what pkg--load does at load time.
@@ -241,7 +241,7 @@ fn doc_index_locates_builtins_and_indexes_packages() {
         v(&format!(
             r#"(equal? (car (function-source "pkg-font-size")) "{path}")"#
         )),
-        "#true"
+        "#t"
     );
 
     // The live picker filters on doc text: searching "font size" surfaces the
@@ -252,7 +252,7 @@ fn doc_index_locates_builtins_and_indexes_packages() {
                         (map (lambda (c) (if (list? c) (car c) c))
                              (helm-apropos-candidates "font size")))
                  #t #f)"#),
-        "#true"
+        "#t"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -288,15 +288,15 @@ fn helm_apropos_matching_is_multiword_and_covers_options() {
             .unwrap()
             .value
             .unwrap(),
-        "#true"
+        "#t"
     );
-    assert_eq!(finds("font size", "font-size"), "#true");
+    assert_eq!(finds("font size", "font-size"), "#t");
     // Word order doesn't matter.
-    assert_eq!(finds("size font", "font-size"), "#true");
+    assert_eq!(finds("size font", "font-size"), "#t");
     // A plural query word still finds the singular in the key.
-    assert_eq!(finds("font sizes", "font-size"), "#true");
+    assert_eq!(finds("font sizes", "font-size"), "#t");
     // A word that appears in neither name nor doc excludes the candidate.
-    assert_eq!(finds("font orange", "font-size"), "#false");
+    assert_eq!(finds("font orange", "font-size"), "#f");
 }
 
 /// describe-function / describe-variable scopes: `function-list` is every
@@ -315,39 +315,39 @@ fn help_pick_scope_functions_exclude_variables_and_options() {
     // (options are NOT in the index — they only join via `option-list`).
     assert_eq!(
         v(r#"(if (member "*recentf*" (function-list)) #t #f)"#),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v(r#"(if (member "sort-strings" (function-list)) #t #f)"#),
-        "#true"
+        "#t"
     );
 
     // The function picker: no star-variables, no options, but real fns stay.
     assert_eq!(
         v(r#"(if (member "*recentf*" (function-candidates)) #t #f)"#),
-        "#false"
+        "#f"
     );
     assert_eq!(
         v(r#"(if (member "font-size" (function-candidates)) #t #f)"#),
-        "#false"
+        "#f"
     );
     assert_eq!(
         v(r#"(if (member "sort-strings" (function-candidates)) #t #f)"#),
-        "#true"
+        "#t"
     );
 
     // The variable picker: star-globals and options in, functions out.
     assert_eq!(
         v(r#"(if (member "*recentf*" (variable-list)) #t #f)"#),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v(r#"(if (member "font-size" (variable-list)) #t #f)"#),
-        "#true"
+        "#t"
     );
     assert_eq!(
         v(r#"(if (member "sort-strings" (variable-list)) #t #f)"#),
-        "#false"
+        "#f"
     );
 
     // Belt and braces: the two scopes are disjoint.
@@ -355,7 +355,7 @@ fn help_pick_scope_functions_exclude_variables_and_options() {
         v(
             r#"(if (null? (filter (lambda (n) (member n (variable-list))) (function-candidates))) #t #f)"#
         ),
-        "#true"
+        "#t"
     );
 }
 
@@ -535,16 +535,16 @@ mod section_lib {
         assert_eq!(v("(if (section-at-line 0) \"hit\" \"miss\")"), "\"miss\""); // the Head line
 
         // Default-expanded: nothing folded until toggled.
-        assert_eq!(v("(section-folded? 'files)"), "#false");
+        assert_eq!(v("(section-folded? 'files)"), "#f");
         engine
             .eval("(set! *section-toggled* (list 'files))")
             .unwrap();
-        assert_eq!(v("(section-folded? 'files)"), "#true");
+        assert_eq!(v("(section-folded? 'files)"), "#t");
 
         // With default-collapsed, the meaning of a toggle flips.
         engine.eval("(section-default-collapsed! #t)").unwrap();
         engine.eval("(set! *section-toggled* '())").unwrap();
-        assert_eq!(v("(section-folded? 'files)"), "#true");
+        assert_eq!(v("(section-folded? 'files)"), "#t");
     }
 }
 

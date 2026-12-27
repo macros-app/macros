@@ -7,8 +7,12 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         queue, snapshot, ..
     } = ctx;
     reg.section(Section::HooksTimers);
-    register_binary(reg, queue, "add-hook", EditorCommand::AddHook);
-    register_binary(reg, queue, "remove-hook", EditorCommand::RemoveHook);
+    register_binary(reg, queue, "add-hook", |Name(hook), Callback(func)| {
+        EditorCommand::AddHook(hook, func)
+    });
+    register_binary(reg, queue, "remove-hook", |Name(hook), Callback(func)| {
+        EditorCommand::RemoveHook(hook, func)
+    });
     // Fire a named hook from Scheme (the editor runs its own lifecycle hooks;
     // Scheme-side triggers — e.g. bookmarks.scm — go through this).
     register_unary(reg, queue, "run-hook", EditorCommand::RunHook);

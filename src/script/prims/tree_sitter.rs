@@ -1,7 +1,7 @@
 //! Tree-sitter primitives: synchronous syntax-tree reads over the published
 //! snapshot, and async queries.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -19,7 +19,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         let shared = snapshot.clone();
         reg.register_fn(
             "ts-ancestors",
-            move |NonNeg(pos): NonNeg| -> Vec<SteelVal> {
+            move |NonNeg(pos): NonNeg| -> Vec<SchemeValue> {
                 let snap = shared.load();
                 let Some(tree) = snap.tree.as_ref() else {
                     return Vec::new();
@@ -28,9 +28,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     .into_iter()
                     .flat_map(|(k, s, e)| {
                         [
-                            SteelVal::StringV(k.into()),
-                            SteelVal::IntV(s as isize),
-                            SteelVal::IntV(e as isize),
+                            SchemeValue::String(k),
+                            SchemeValue::Int(s as i64),
+                            SchemeValue::Int(e as i64),
                         ]
                     })
                     .collect()
@@ -43,7 +43,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         let shared = snapshot.clone();
         reg.register_fn(
             "ts-children",
-            move |NonNeg(start): NonNeg, NonNeg(end): NonNeg| -> Vec<SteelVal> {
+            move |NonNeg(start): NonNeg, NonNeg(end): NonNeg| -> Vec<SchemeValue> {
                 let snap = shared.load();
                 let Some(tree) = snap.tree.as_ref() else {
                     return Vec::new();
@@ -52,10 +52,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     .into_iter()
                     .flat_map(|(k, s, e, named)| {
                         [
-                            SteelVal::StringV(k.into()),
-                            SteelVal::IntV(s as isize),
-                            SteelVal::IntV(e as isize),
-                            SteelVal::BoolV(named),
+                            SchemeValue::String(k),
+                            SchemeValue::Int(s as i64),
+                            SchemeValue::Int(e as i64),
+                            SchemeValue::Bool(named),
                         ]
                     })
                     .collect()

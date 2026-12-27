@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -13,71 +13,65 @@ use super::*;
 /// desktop, so `cmd-n` doesn't reopen every file in the new window.
 static PRIMARY_CLAIMED: AtomicBool = AtomicBool::new(false);
 
-fn sym(s: &str) -> SteelVal {
-    SteelVal::SymbolV(s.to_string().into())
+fn sym(s: &str) -> SchemeValue {
+    SchemeValue::Symbol(s.to_string())
 }
 
-fn string(s: &str) -> SteelVal {
-    SteelVal::StringV(s.to_string().into())
+fn string(s: &str) -> SchemeValue {
+    SchemeValue::String(s.to_string())
 }
 
 /// Render a [`LayoutSpec`] as the nested-list form Scheme sees:
 /// `(leaf name path point selected?)` / `(split vertical? ratio a b)`.
-fn layout_to_steel(spec: &LayoutSpec) -> SteelVal {
+fn layout_to_steel(spec: &LayoutSpec) -> SchemeValue {
     match spec {
         LayoutSpec::Leaf {
             buffer,
             path,
             point,
             selected,
-        } => SteelVal::ListV(
-            vec![
-                sym("leaf"),
-                string(buffer),
-                string(path),
-                SteelVal::IntV(*point as isize),
-                SteelVal::BoolV(*selected),
-            ]
-            .into(),
-        ),
+        } => SchemeValue::List(vec![
+            sym("leaf"),
+            string(buffer),
+            string(path),
+            SchemeValue::Int(*point as i64),
+            SchemeValue::Bool(*selected),
+        ]),
         LayoutSpec::Split {
             vertical,
             ratio,
             a,
             b,
-        } => SteelVal::ListV(
-            vec![
-                sym("split"),
-                SteelVal::BoolV(*vertical),
-                // Round through the f32's shortest decimal so 0.3 reads back as
-                // 0.3, not 0.30000001192092896.
-                SteelVal::NumV(ratio.to_string().parse::<f64>().unwrap_or(0.5)),
-                layout_to_steel(a),
-                layout_to_steel(b),
-            ]
-            .into(),
-        ),
+        } => SchemeValue::List(vec![
+            sym("split"),
+            SchemeValue::Bool(*vertical),
+            // Round through the f32's shortest decimal so 0.3 reads back as
+            // 0.3, not 0.30000001192092896.
+            SchemeValue::Float(ratio.to_string().parse::<f64>().unwrap_or(0.5)),
+            layout_to_steel(a),
+            layout_to_steel(b),
+        ]),
     }
 }
 
-/// A non-negative integer from a Steel number (ints, or finite floats truncated).
-fn steel_usize(v: &SteelVal) -> Option<usize> {
+/// A non-negative integer from a Scheme number (ints, or finite floats truncated).
+fn steel_usize(v: &SchemeValue) -> Option<usize> {
     steel_index(v).or(match v {
-        SteelVal::NumV(f) if f.is_finite() && *f >= 0.0 => Some(*f as usize),
+        SchemeValue::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as usize),
         _ => None,
     })
 }
 
 /// Truthiness the Scheme way: only `#f` is false.
-fn truthy(v: &SteelVal) -> bool {
-    !matches!(v, SteelVal::BoolV(false))
+fn truthy(v: &SchemeValue) -> bool {
+    !matches!(v, SchemeValue::Bool(false))
 }
 
 /// Parse the nested-list layout form back into a [`LayoutSpec`] (the inverse of
 /// [`layout_to_steel`]). The head may be a symbol or a string. `None` on any
 /// malformed node, so a corrupt desktop file restores nothing rather than half
 /// a tree.
-fn steel_to_layout(value: &SteelVal) -> Option<LayoutSpec> {
+fn steel_to_layout(value: &SchemeValue) -> Option<LayoutSpec> {
     let items = steel_list(value)?;
     match steel_string(items.first()?)?.as_str() {
         "leaf" => Some(LayoutSpec::Leaf {
@@ -103,14 +97,14 @@ fn steel_to_layout(value: &SteelVal) -> Option<LayoutSpec> {
 }
 
 /// `((path point) …)` (or dotted `(path . point)` pairs) → `(path, point)`s.
-fn steel_path_points(value: &SteelVal) -> Vec<(String, usize)> {
+fn steel_path_points(value: &SchemeValue) -> Vec<(String, usize)> {
     steel_list(value)
         .unwrap_or_default()
         .iter()
         .filter_map(|entry| match entry {
-            SteelVal::Pair(pair) => Some((
-                steel_string(pair.car_ref())?,
-                steel_usize(pair.cdr_ref()).unwrap_or(0),
+            SchemeValue::DottedList(head, tail) if head.len() == 1 => Some((
+                steel_string(&head[0])?,
+                steel_usize(tail).unwrap_or(0),
             )),
             other => {
                 let parts = steel_list(other)?;
@@ -144,7 +138,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (session-ring "kill") → the ring's entries, oldest first. Rings:
         // "minibuffer", "kill", "search", "command"; anything else is '().
         let shared = session.clone();
-        reg.register_fn("session-ring", move |ring: SteelVal| -> Vec<String> {
+        reg.register_fn("session-ring", move |ring: SchemeValue| -> Vec<String> {
             let state = shared.lock().unwrap();
             match steel_string(&ring).unwrap_or_default().as_str() {
                 "minibuffer" => state.minibuffer_history.clone(),
@@ -161,7 +155,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             reg,
             queue,
             "set-session-ring!",
-            (ring: SteelVal, StringList(items): StringList) => EditorCommand::SetSessionRing {
+            (ring: SchemeValue, StringList(items): StringList) => EditorCommand::SetSessionRing {
                 ring: steel_string(&ring).unwrap_or_default(),
                 items,
             }
@@ -171,14 +165,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (session-file-buffers) → ((path point) …), buffer-ring order with the
         // active buffer last.
         let shared = session.clone();
-        reg.register_fn("session-file-buffers", move || -> SteelVal {
+        reg.register_fn("session-file-buffers", move || -> SchemeValue {
             let state = shared.lock().unwrap();
-            SteelVal::ListV(
+            SchemeValue::List(
                 state
                     .file_buffers
                     .iter()
                     .map(|(path, point)| {
-                        SteelVal::ListV(vec![string(path), SteelVal::IntV(*point as isize)].into())
+                        SchemeValue::List(vec![string(path), SchemeValue::Int(*point as i64)])
                     })
                     .collect(),
             )
@@ -187,17 +181,17 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         // (window-layout) → the split tree, or #f if never published.
         let shared = session.clone();
-        reg.register_fn("window-layout", move || -> SteelVal {
+        reg.register_fn("window-layout", move || -> SchemeValue {
             match &shared.lock().unwrap().layout {
                 Some(spec) => layout_to_steel(spec),
-                None => SteelVal::BoolV(false),
+                None => SchemeValue::Bool(false),
             }
         });
     }
     {
         // (set-window-layout tree) → #t if the tree parsed (and was queued).
         let q = queue.clone();
-        reg.register_fn("set-window-layout", move |tree: SteelVal| -> bool {
+        reg.register_fn("set-window-layout", move |tree: SchemeValue| -> bool {
             match steel_to_layout(&tree) {
                 Some(spec) => {
                     q.push(EditorCommand::SetWindowLayout(spec));
@@ -210,14 +204,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         // (tab-group-layouts) → ((active? layout) …) for all workspace tab groups.
         let shared = session.clone();
-        reg.register_fn("tab-group-layouts", move || -> SteelVal {
+        reg.register_fn("tab-group-layouts", move || -> SchemeValue {
             let state = shared.lock().unwrap();
-            SteelVal::ListV(
+            SchemeValue::List(
                 state
                     .tab_group_layouts
                     .iter()
                     .map(|(active, spec)| {
-                        SteelVal::ListV(vec![SteelVal::BoolV(*active), layout_to_steel(spec)].into())
+                        SchemeValue::List(vec![SchemeValue::Bool(*active), layout_to_steel(spec)])
                     })
                     .collect(),
             )
@@ -226,7 +220,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         // (set-tab-group-layouts '((active? layout) …)) → #t if parsed and queued.
         let q = queue.clone();
-        reg.register_fn("set-tab-group-layouts", move |groups: SteelVal| -> bool {
+        reg.register_fn("set-tab-group-layouts", move |groups: SchemeValue| -> bool {
             let Some(items) = steel_list(&groups) else {
                 return false;
             };
@@ -254,7 +248,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         // (restore-file-buffers '((path point) …)): visit files in the
         // background without switching; missing files are skipped.
-        register_cmd!(reg, queue, "restore-file-buffers", (entries: SteelVal) => {
+        register_cmd!(reg, queue, "restore-file-buffers", (entries: SchemeValue) => {
             EditorCommand::RestoreFileBuffers(steel_path_points(&entries))
         });
     }
@@ -306,23 +300,23 @@ mod tests {
     #[test]
     fn malformed_layout_is_rejected_and_ratio_clamped() {
         // Unknown head.
-        assert!(steel_to_layout(&SteelVal::ListV(vec![sym("tree")].into())).is_none());
+        assert!(steel_to_layout(&SchemeValue::List(vec![sym("tree")])).is_none());
         // Split missing a child.
-        let half =
-            SteelVal::ListV(vec![sym("split"), SteelVal::BoolV(true), SteelVal::NumV(0.5)].into());
+        let half = SchemeValue::List(vec![
+            sym("split"),
+            SchemeValue::Bool(true),
+            SchemeValue::Float(0.5),
+        ]);
         assert!(steel_to_layout(&half).is_none());
         // Out-of-range ratio clamps; a string head works too.
-        let leaf = SteelVal::ListV(vec![string("leaf"), string("a")].into());
-        let wide = SteelVal::ListV(
-            vec![
-                sym("split"),
-                SteelVal::BoolV(false),
-                SteelVal::NumV(5.0),
-                leaf.clone(),
-                leaf,
-            ]
-            .into(),
-        );
+        let leaf = SchemeValue::List(vec![string("leaf"), string("a")]);
+        let wide = SchemeValue::List(vec![
+            sym("split"),
+            SchemeValue::Bool(false),
+            SchemeValue::Float(5.0),
+            leaf.clone(),
+            leaf,
+        ]);
         match steel_to_layout(&wide) {
             Some(LayoutSpec::Split { ratio, .. }) => assert!((ratio - 0.9).abs() < 1e-6),
             other => panic!("expected split, got {other:?}"),

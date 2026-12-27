@@ -2,7 +2,7 @@
 //! jumps and the search query.
 
 use super::*;
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     let EngineShared {
@@ -90,7 +90,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // (`(prefix-count)` holds it too), never repeating its queued effects.
     register_snapshot_read(reg, snapshot, "current-prefix-arg", |s| {
         s.prefix_arg
-            .map_or(SteelVal::BoolV(false), |n| SteelVal::IntV(n as isize))
+            .map_or(SchemeValue::Bool(false), SchemeValue::Int)
     });
     // `(rectangle-mark-mode?)` → #t while `rectangle-mark-mode` (`C-x SPC`) is
     // on: the region is a rectangle.

@@ -1,7 +1,7 @@
 //! Buffer and window primitives: names, files, buffer-locals and window
 //! layout.
 
-use steel::rvals::SteelVal;
+use macros_scheme::SchemeValue;
 
 use super::*;
 
@@ -47,52 +47,46 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(tab-groups)` → ordered list of workspace tab groups:
         // `((id label active? (buf1 buf2 …)) …)`.
         let shared = tab_groups.clone();
-        let to_steel = |g: &TabGroupSnap| -> SteelVal {
-            let bufs: Vec<SteelVal> = g
+        let to_steel = |g: &TabGroupSnap| -> SchemeValue {
+            let bufs: Vec<SchemeValue> = g
                 .buffers
                 .iter()
-                .map(|b| SteelVal::StringV(b.clone().into()))
+                .map(|b| SchemeValue::String(b.clone()))
                 .collect();
-            SteelVal::ListV(
-                vec![
-                    SteelVal::IntV(g.id as isize),
-                    SteelVal::StringV(g.label.clone().into()),
-                    SteelVal::BoolV(g.active),
-                    SteelVal::ListV(bufs.into()),
-                ]
-                .into(),
-            )
+            SchemeValue::List(vec![
+                SchemeValue::Int(g.id as i64),
+                SchemeValue::String(g.label.clone()),
+                SchemeValue::Bool(g.active),
+                SchemeValue::List(bufs),
+            ])
         };
-        reg.register_fn("tab-groups", move || -> SteelVal {
+        reg.register_fn("tab-groups", move || -> SchemeValue {
             let groups = shared.lock().unwrap();
-            let list: Vec<SteelVal> = groups.iter().map(to_steel).collect();
-            SteelVal::ListV(list.into())
+            let list: Vec<SchemeValue> = groups.iter().map(to_steel).collect();
+            SchemeValue::List(list)
         });
     }
     {
         // `(current-tab-group)` → `(id label active? (buf1 buf2 …))` for the
         // currently focused tab group, or `#f` when none is published.
         let shared = tab_groups.clone();
-        reg.register_fn("current-tab-group", move || -> SteelVal {
+        reg.register_fn("current-tab-group", move || -> SchemeValue {
             let groups = shared.lock().unwrap();
             match groups.iter().find(|g| g.active).or_else(|| groups.first()) {
                 Some(g) => {
-                    let bufs: Vec<SteelVal> = g
+                    let bufs: Vec<SchemeValue> = g
                         .buffers
                         .iter()
-                        .map(|b| SteelVal::StringV(b.clone().into()))
+                        .map(|b| SchemeValue::String(b.clone()))
                         .collect();
-                    SteelVal::ListV(
-                        vec![
-                            SteelVal::IntV(g.id as isize),
-                            SteelVal::StringV(g.label.clone().into()),
-                            SteelVal::BoolV(g.active),
-                            SteelVal::ListV(bufs.into()),
-                        ]
-                        .into(),
-                    )
+                    SchemeValue::List(vec![
+                        SchemeValue::Int(g.id as i64),
+                        SchemeValue::String(g.label.clone()),
+                        SchemeValue::Bool(g.active),
+                        SchemeValue::List(bufs),
+                    ])
                 }
-                None => SteelVal::BoolV(false),
+                None => SchemeValue::Bool(false),
             }
         });
     }
@@ -100,7 +94,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(buffer-tab-group name)` → workspace tab group id containing `name`
         // (preferring the active tab group when shown in multiple), or `#f`.
         let shared = tab_groups.clone();
-        reg.register_fn("buffer-tab-group", move |name: String| -> SteelVal {
+        reg.register_fn("buffer-tab-group", move |name: String| -> SchemeValue {
             let groups = shared.lock().unwrap();
             let hit = groups
                 .iter()
@@ -111,8 +105,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                         .find(|g| g.buffers.iter().any(|b| b == &name))
                 });
             match hit {
-                Some(g) => SteelVal::IntV(g.id as isize),
-                None => SteelVal::BoolV(false),
+                Some(g) => SchemeValue::Int(g.id as i64),
+                None => SchemeValue::Bool(false),
             }
         });
     }
@@ -202,14 +196,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // sits on the fundamental base), #f for fundamental itself or a mode
         // never registered. mode-local.scm's explicit form walks this chain.
         let parents = mode_parents.clone();
-        reg.register_fn("mode-parent", move |name: String| -> SteelVal {
+        reg.register_fn("mode-parent", move |name: String| -> SchemeValue {
             if name == "fundamental" {
-                return SteelVal::BoolV(false);
+                return SchemeValue::Bool(false);
             }
             match parents.lock().unwrap().get(&name) {
-                None => SteelVal::BoolV(false),
+                None => SchemeValue::Bool(false),
                 Some(parent) => {
-                    SteelVal::StringV(parent.as_deref().unwrap_or("fundamental").into())
+                    SchemeValue::String(parent.as_deref().unwrap_or("fundamental").to_string())
                 }
             }
         });
@@ -315,7 +309,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         reg,
         queue,
         "split-window-right-ratio",
-        |ratio: steel::rvals::SteelVal| {
+        |ratio: SchemeValue| {
             let r = steel_f64(&ratio).filter(|v| v.is_finite()).unwrap_or(0.5);
             EditorCommand::SplitWindowRightRatio(r)
         },

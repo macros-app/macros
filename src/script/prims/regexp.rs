@@ -1,9 +1,9 @@
 //! Regexp primitives over strings and over the buffer, with a small per-
 //! thread compile cache.
 
+use macros_scheme::SchemeValue;
 use regex::Regex;
 use ropey::Rope;
-use steel::rvals::SteelVal;
 
 use super::*;
 
@@ -69,10 +69,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         let shared = snapshot.clone();
         reg.register_fn(
             "buffer-search-all",
-            move |pattern: String, NonNeg(start): NonNeg, NonNeg(end): NonNeg| -> SteelVal {
+            move |pattern: String, NonNeg(start): NonNeg, NonNeg(end): NonNeg| -> SchemeValue {
                 let re = match ml_regex(&pattern) {
                     Ok(re) => re,
-                    Err(err) => return SteelVal::StringV(err.to_string().into()),
+                    Err(err) => return SchemeValue::String(err.to_string()),
                 };
                 let rope = shared.load().text.clone();
                 buffer_search_all(&rope, &re, start, end)
@@ -85,29 +85,26 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // an invalid regex yields `()` for every line.
     reg.register_fn(
         "regexp-search-lines",
-        |pattern: String, StringList(lines): StringList| -> SteelVal {
+        |pattern: String, StringList(lines): StringList| -> SchemeValue {
             let re = ml_regex(&pattern).ok();
-            let per_line: Vec<SteelVal> = lines
+            let per_line: Vec<SchemeValue> = lines
                 .iter()
                 .map(|line| {
-                    let spans: Vec<SteelVal> = re
+                    let spans: Vec<SchemeValue> = re
                         .iter()
                         .flat_map(|re| re.find_iter(line))
                         .filter(|m| m.end() > m.start())
                         .map(|m| {
-                            SteelVal::ListV(
-                                vec![
-                                    SteelVal::IntV(m.start() as isize),
-                                    SteelVal::IntV(m.end() as isize),
-                                ]
-                                .into(),
-                            )
+                            SchemeValue::List(vec![
+                                SchemeValue::Int(m.start() as i64),
+                                SchemeValue::Int(m.end() as i64),
+                            ])
                         })
                         .collect();
-                    SteelVal::ListV(spans.into())
+                    SchemeValue::List(spans)
                 })
                 .collect();
-            SteelVal::ListV(per_line.into())
+            SchemeValue::List(per_line)
         },
     );
     // True when the pattern compiles under the Rust `regex` dialect. Scheme
@@ -247,10 +244,10 @@ pub(crate) fn ml_regex(pattern: &str) -> Result<Regex, regex::Error> {
 /// Matches of `re` inside bytes `[start, end)` of `rope` — the worker behind
 /// `buffer-search-all`. Searches the enclosing whole lines so `^`/`$`/`\b`
 /// see real context, then keeps only matches fully inside the window.
-fn buffer_search_all(rope: &Rope, re: &Regex, start: usize, end: usize) -> SteelVal {
+fn buffer_search_all(rope: &Rope, re: &Regex, start: usize, end: usize) -> SchemeValue {
     let (s, e) = (snap_byte(rope, start), snap_byte(rope, end));
     if s > e {
-        return SteelVal::ListV(Vec::<SteelVal>::new().into());
+        return SchemeValue::List(Vec::new());
     }
     let from = rope.line_to_byte(rope.byte_to_line(s));
     let to = {
@@ -261,7 +258,7 @@ fn buffer_search_all(rope: &Rope, re: &Regex, start: usize, end: usize) -> Steel
     }
     .max(e);
     let text = rope.byte_slice(from..to).to_string();
-    let out: Vec<SteelVal> = re
+    let out: Vec<SchemeValue> = re
         .captures_iter(&text)
         .filter_map(|caps| {
             let m = caps.get(0)?;
@@ -269,15 +266,15 @@ fn buffer_search_all(rope: &Rope, re: &Regex, start: usize, end: usize) -> Steel
             if ms < s || me > e {
                 return None;
             }
-            let mut rec = vec![SteelVal::IntV(ms as isize), SteelVal::IntV(me as isize)];
+            let mut rec = vec![SchemeValue::Int(ms as i64), SchemeValue::Int(me as i64)];
             rec.extend(
                 caps.iter()
-                    .map(|g| SteelVal::StringV(g.map_or("", |g| g.as_str()).into())),
+                    .map(|g| SchemeValue::String(g.map_or("", |g| g.as_str()).to_string())),
             );
-            Some(SteelVal::ListV(rec.into()))
+            Some(SchemeValue::List(rec))
         })
         .collect();
-    SteelVal::ListV(out.into())
+    SchemeValue::List(out)
 }
 
 #[cfg(test)]

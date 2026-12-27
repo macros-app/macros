@@ -401,7 +401,7 @@ const NUMS: &str = "item,n,day\na,1,Mon\nb,5,Tue\nc,3,Wed\nd,8,Thu\n";
 fn regression_paste_over_filtered_range_writes_hidden_rows(cx: &mut TestAppContext) {
     let (ed, _f) = setup(cx, NUMS, false);
     scheme(&ed, cx, "(grid-filter-rows \"B\" \">\" 2)");
-    assert_eq!(eval(&ed, cx, "(grid-row-visible? 1)"), "#false");
+    assert_eq!(eval(&ed, cx, "(grid-row-visible? 1)"), "#f");
     scheme(&ed, cx, "(grid-select-range 1 0 4 0)");
     ed.update(cx, |_, cx| {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("X".into()))
@@ -418,7 +418,7 @@ fn regression_paste_over_filtered_range_writes_hidden_rows(cx: &mut TestAppConte
 fn regression_paste_block_over_filtered_range_writes_hidden_rows(cx: &mut TestAppContext) {
     let (ed, _f) = setup(cx, NUMS, false);
     scheme(&ed, cx, "(grid-filter-rows \"B\" \">\" 4)");
-    assert_eq!(eval(&ed, cx, "(grid-row-visible? 3)"), "#false");
+    assert_eq!(eval(&ed, cx, "(grid-row-visible? 3)"), "#f");
     scheme(&ed, cx, "(grid-move-to 2 2)");
     ed.update(cx, |_, cx| {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("P\nQ\nR\n".into()))
@@ -613,7 +613,7 @@ fn regression_grid_fn_char_literal() {
     let (e, mut rx) = GridFnEngine::new();
     let src = format!(
         "(define (TABS) (string {}))",
-        crate::grid_fn::write_datum(&steel::rvals::SteelVal::CharV('\t'))
+        crate::grid_fn::write_datum(&macros_scheme::SchemeValue::Char('\t'))
     );
     e.define(src);
     e.call(1, "TABS", &[]);
@@ -635,13 +635,13 @@ fn regression_grid_fn_char_literal() {
 
 #[test]
 fn regression_write_datum_round_trip() {
-    use steel::rvals::SteelVal;
+    use macros_scheme::SchemeValue;
     for (v, expected) in [
-        (SteelVal::CharV('\t'), "#\\\t"),
-        (SteelVal::NumV(1.0), "1.0"),
-        (SteelVal::NumV(1e21), "1e21"),
-        (SteelVal::NumV(0.1), "0.1"),
-        (SteelVal::CharV('('), "#\\("),
+        (SchemeValue::Char('\t'), "#\\\t"),
+        (SchemeValue::Float(1.0), "1.0"),
+        (SchemeValue::Float(1e21), "1e21"),
+        (SchemeValue::Float(0.1), "0.1"),
+        (SchemeValue::Char('('), "#\\("),
     ] {
         assert_eq!(crate::grid_fn::write_datum(&v), expected);
     }

@@ -40,7 +40,6 @@ allow = [
     "0BSD",
     "Unlicense",
     "BSL-1.0",
-    "BlueOak-1.0.0",
     "NCSA",
     "CC0-1.0",
     "Unicode-3.0",
@@ -63,7 +62,7 @@ exceptions = []
 yanked = "deny"
 # Unmaintained notices fail only for crates we depend on directly. The
 # transitive ones (async-std, bincode, im-rc, paste, rustybuzz, ttf-parser, …)
-# arrive via gpui, steel and ureq and can only be dropped upstream; flagging
+# arrive via gpui and ureq and can only be dropped upstream; flagging
 # them would make every run red with nothing for us to act on.
 unmaintained = "workspace"
 ignore = [
@@ -71,7 +70,7 @@ ignore = [
 ]
 
 [bans]
-# gpui, steel, gix and the tree-sitter grammars each pin their own versions of
+# gpui, gix and the tree-sitter grammars each pin their own versions of
 # common crates, so duplicates are expected and mostly outside our control.
 # Warn so they stay visible without blocking CI.
 multiple-versions = "warn"
