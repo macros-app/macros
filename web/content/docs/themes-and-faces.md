@@ -55,8 +55,7 @@ The display chrome is controlled with options (see [Configuration](/docs/configu
 (set-option "diagnostics-gutter" #t)     ; LSP severity dots in the gutter
 (set-option "magit-gutter"       #t)     ; git diff bars in the gutter
 (set-option "scroll-bar"         #t)
-(set-option "buffer-header"      #t)     ; per-buffer header bar with mode line + split/collapse/close buttons
-(set-option "mode-line"          #f)     ; classic bottom mode line
+(set-option "mode-line-position" "top")  ; "top" (per-pane header bar with split/collapse/close buttons) or "bottom" (classic mode line)
 (set-option "buffer-bevel"       #t)     ; rounded, beveled buffer & minibuffer cards (on by default)
 (set-option "liquid-glass"       #t)     ; macOS translucent glass chrome styling
 (set-option "hl-line"            #f)     ; highlight the current line (per major mode)
@@ -72,7 +71,7 @@ Line numbers are a per-mode option — toggle the current mode live with <kbd>M-
 (set-option "line-numbers:dired-sidebar-mode" #f)
 ```
 
-`scroll-bar-mode` toggles the scroll bar live, and `buffer-bevel-mode` (also **View › Toggle Buffer Bevels**) toggles beveled buffer cards. For the mode line, `buffer-header-mode` and `mode-line-mode` toggle the per-buffer header bar and classic bottom mode line independently, and `toggle-mode-line-position` swaps between them in one step. Most of these toggles are also available in **Settings › Appearance**.
+`scroll-bar-mode` toggles the scroll bar live, and `buffer-bevel-mode` (also **View › Toggle Buffer Bevels**) toggles beveled buffer cards. For the mode line, `toggle-mode-line-position` (also **View › Toggle Mode Line Position**) switches between each pane's top header bar (default) and the classic bottom mode line. Most of these controls are also available in **Settings › Appearance**.
 
 Themes can also style the outer window chrome, title-bar hover pills, split dividers, and beveled buffer cards with `title-bar-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `window-divider`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks).
 

@@ -47,13 +47,11 @@
 ;; Scroll bar on each pane's right edge (Emacs scroll-bar-mode). On by default.
 ;; Toggle live with M-x scroll-bar-mode.
 (set-option "scroll-bar" #t)
-;; Mode line location: by default each buffer card has a title header bar
-;; carrying its mode-line info plus split/collapse/close buttons (`buffer-header`),
-;; and the classic bottom mode line (`mode-line`) is hidden. Toggle either
-;; independently with M-x buffer-header-mode / M-x mode-line-mode, or swap
-;; between them with M-x toggle-mode-line-position.
-(set-option "buffer-header" #t)
-(set-option "mode-line" #f)
+;; Mode line location: always shown in one position — either "top" (default,
+;; each pane's top title bar carrying mode-line info plus split/collapse/close
+;; buttons) or "bottom" (classic Emacs-style status bar at the bottom of the
+;; frame). Swap between them live with M-x toggle-mode-line-position.
+(set-option "mode-line-position" "top")
 ;; What clicking a buffer header's split icon opens in the new pane. Per major
 ;; mode (`split-action:<mode>`): "term" (default: new terminal), "same" (same
 ;; buffer), "new" (empty buffer), "scratch", or any command name (e.g.

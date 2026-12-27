@@ -451,37 +451,36 @@ impl Editor {
                 let on = cx.global::<crate::settings::Settings>().scroll_bar();
                 self.toggle_setting("scroll-bar", on, "Scroll bar", cx);
             }
-            ToggleModeLine => {
-                let on = cx.global::<crate::settings::Settings>().mode_line();
-                self.toggle_setting("mode-line", on, "Mode line", cx);
-            }
-            ToggleBufferHeader => {
-                let on = cx.global::<crate::settings::Settings>().buffer_header();
-                self.toggle_setting("buffer-header", on, "Buffer header", cx);
-            }
             ToggleBufferBevel => {
                 let on = cx.global::<crate::settings::Settings>().buffer_bevel();
                 self.toggle_setting("buffer-bevel", on, "Buffer bevels", cx);
             }
-            ToggleModeLinePosition => {
-                let in_header = cx.global::<crate::settings::Settings>().buffer_header();
+            ToggleModeLine | ToggleBufferHeader | ToggleModeLinePosition => {
+                let next = match cx
+                    .global::<crate::settings::Settings>()
+                    .mode_line_position()
+                {
+                    crate::settings::ModeLinePosition::Top => {
+                        crate::settings::ModeLinePosition::Bottom
+                    }
+                    crate::settings::ModeLinePosition::Bottom => {
+                        crate::settings::ModeLinePosition::Top
+                    }
+                };
                 cx.update_global::<crate::settings::Settings, _>(|s, _| {
                     s.set(
-                        "buffer-header".to_string(),
-                        crate::settings::OptionValue::Bool(!in_header),
-                    );
-                    s.set(
-                        "mode-line".to_string(),
-                        crate::settings::OptionValue::Bool(in_header),
+                        "mode-line-position".to_string(),
+                        crate::settings::OptionValue::Str(next.as_str().to_string()),
                     );
                 });
                 self.script
                     .set_options(cx.global::<crate::settings::Settings>().snapshot());
                 self.echo(
-                    if in_header {
-                        "Mode line moved to bottom"
-                    } else {
-                        "Mode line moved to buffer header"
+                    match next {
+                        crate::settings::ModeLinePosition::Bottom => "Mode line moved to bottom",
+                        crate::settings::ModeLinePosition::Top => {
+                            "Mode line moved to buffer header"
+                        }
                     },
                     cx,
                 );
@@ -1538,7 +1537,10 @@ impl Editor {
                 if self.evaluating_user_config
                     && cx.has_global::<crate::gui_settings::GuiSettingsState>()
                 {
-                    let overridden = key.clone();
+                    let overridden = match key.as_str() {
+                        "buffer-header" | "mode-line" => "mode-line-position".to_string(),
+                        _ => key.clone(),
+                    };
                     cx.update_global::<crate::gui_settings::GuiSettingsState, _>(|s, _| {
                         s.user_overrides.options.insert(overridden);
                     });

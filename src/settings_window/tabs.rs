@@ -295,9 +295,8 @@ impl SettingsWindow {
         let cursor_blink = settings.cursor_blink();
         let line_numbers = settings.line_numbers_for(None);
         let scroll_bar = settings.scroll_bar();
-        let buffer_header = settings.buffer_header();
+        let mode_line_position = settings.mode_line_position();
         let buffer_bevel = settings.buffer_bevel();
-        let mode_line = settings.mode_line();
         let hl_line = settings.hl_line_for(None);
         let magit_gutter = settings.magit_gutter();
         let diagnostics_gutter = settings.diagnostics_gutter();
@@ -672,13 +671,31 @@ impl SettingsWindow {
                 scroll_bar,
                 cx,
             ),
-            self.bool_row(
+            setting_row(
                 p,
-                "buffer-header",
-                "Buffer Header Bar",
-                "Show each pane's top title bar with mode info and split buttons",
-                buffer_header,
-                cx,
+                "Mode Line Position",
+                "Show the status bar on each pane's top title bar or at the bottom of the frame",
+                self.is_overridden("mode-line-position", cx),
+                self.opt_reset_btn(p, "mode-line-position", cx),
+                segmented_control(
+                    p,
+                    "mode-line-position",
+                    mode_line_position.as_str(),
+                    vec![
+                        DropdownItem {
+                            value: "top".into(),
+                            label: "Top".into(),
+                        },
+                        DropdownItem {
+                            value: "bottom".into(),
+                            label: "Bottom".into(),
+                        },
+                    ],
+                    |_, val, cx| {
+                        apply_option_all_windows("mode-line-position", OptionValue::Str(val), cx);
+                    },
+                    cx,
+                ),
             ),
             self.bool_row(
                 p,
@@ -686,14 +703,6 @@ impl SettingsWindow {
                 "Buffer Bevels",
                 "Frame buffer panes, Helm, and minibuffer panels as rounded, beveled cards over the window chrome",
                 buffer_bevel,
-                cx,
-            ),
-            self.bool_row(
-                p,
-                "mode-line",
-                "Bottom Mode Line",
-                "Show the classic Emacs-style status bar at the bottom of the frame",
-                mode_line,
                 cx,
             ),
             self.bool_row(

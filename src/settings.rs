@@ -126,6 +126,26 @@ pub enum LineNumbersStyle {
     Hybrid,
 }
 
+/// The `mode-line-position` option: where the buffer status/mode bar sits.
+/// Always shown in exactly one position (`Top` by default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModeLinePosition {
+    /// Per-pane top title bar carrying mode-line info and split buttons (default).
+    #[default]
+    Top,
+    /// Classic Emacs-style status bar at the bottom of the frame.
+    Bottom,
+}
+
+impl ModeLinePosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
 /// The declared type of an option (the family it belongs to). Per-mode options
 /// like `line-numbers:dired-sidebar-mode` take their type from the base name.
 #[derive(Clone, Copy)]
@@ -252,8 +272,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("completion-capf", true),
     flag("cursor-blink", true),
     flag("scroll-bar", true),
-    flag("mode-line", false),
-    flag("buffer-header", true),
+    text("mode-line-position", "top"),
     flag("buffer-bevel", false),
     flag("liquid-glass", true),
     flag("diagnostics-gutter", true),
@@ -470,6 +489,31 @@ impl Settings {
     /// value that can't be coerced is dropped (the option keeps its default); an
     /// unknown option name is stored as-is.
     pub fn set(&mut self, key: String, value: OptionValue) {
+        // Legacy boolean aliases mapped onto `mode-line-position` so the bar
+        // is always shown in exactly one position (`"top"` or `"bottom"`).
+        match key.as_str() {
+            "buffer-header" => {
+                if let Some(OptionValue::Bool(on)) = coerce(Kind::Bool, None, None, &value) {
+                    let pos = if on { "top" } else { "bottom" };
+                    self.values.insert(
+                        "mode-line-position".to_string(),
+                        OptionValue::Str(pos.into()),
+                    );
+                }
+                return;
+            }
+            "mode-line" => {
+                if let Some(OptionValue::Bool(on)) = coerce(Kind::Bool, None, None, &value) {
+                    let pos = if on { "bottom" } else { "top" };
+                    self.values.insert(
+                        "mode-line-position".to_string(),
+                        OptionValue::Str(pos.into()),
+                    );
+                }
+                return;
+            }
+            _ => {}
+        }
         let stored = match option_kind(&key) {
             Some((kind, min, max)) => match coerce(kind, min, max, &value) {
                 Some(v) => v,
@@ -687,12 +731,6 @@ impl Settings {
         cursor_visible_for: bool_per_mode("cursor-visible");
         /// Show a scroll bar on the right edge of each pane.
         scroll_bar: bool("scroll-bar");
-        /// Show the classic bottom mode-line strip (off by default while
-        /// `buffer-header` displays the mode line in each buffer's header).
-        mode_line: bool("mode-line");
-        /// Show each buffer card's title header bar (carrying mode-line info
-        /// and split/collapse/close action icons). On by default.
-        buffer_header: bool("buffer-header");
         /// Frame buffer panes, Helm, and minibuffer panels as rounded,
         /// beveled cards over the window chrome. Off by default (flat panes
         /// and panels with a 1px hairline divider).
@@ -910,6 +948,31 @@ impl Settings {
         self.str_of(SPLIT_ACTION).to_string()
     }
 
+    /// Where the buffer status/mode bar is displayed: `"top"` (default, inside
+    /// each pane's top title bar) or `"bottom"` (classic Emacs-style status bar
+    /// at the bottom of the frame). Always shown in exactly one position.
+    pub fn mode_line_position(&self) -> ModeLinePosition {
+        match self
+            .str_of(const { spec("mode-line-position") })
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "bottom" => ModeLinePosition::Bottom,
+            _ => ModeLinePosition::Top,
+        }
+    }
+
+    /// Show each pane's top title header bar (`mode-line-position == "top"`).
+    pub fn buffer_header(&self) -> bool {
+        self.mode_line_position() == ModeLinePosition::Top
+    }
+
+    /// Show the classic bottom mode-line strip (`mode-line-position == "bottom"`).
+    pub fn mode_line(&self) -> bool {
+        self.mode_line_position() == ModeLinePosition::Bottom
+    }
+
     /// How completion candidates are presented: `"popup"` (default) or `"minibuffer"`.
     pub fn completion_style(&self) -> CompletionStyle {
         match self.str_of(const { spec("completion-style") }) {
@@ -956,7 +1019,10 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompletionStyle, CursorStyle, KNOWN_OPTIONS, OptionValue, Settings, option_kind};
+    use super::{
+        CompletionStyle, CursorStyle, KNOWN_OPTIONS, ModeLinePosition, OptionValue, Settings,
+        option_kind,
+    };
 
     /// Every getter's default comes from `OPTIONS` with the type the getter
     /// expects (a mismatch would panic here), and the defaults are unchanged.
@@ -1000,6 +1066,8 @@ mod tests {
         assert!(s.line_numbers_for(None));
         assert!(!s.hl_line_for(None));
         assert!(s.scroll_bar());
+        assert!(KNOWN_OPTIONS.contains(&"mode-line-position"));
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
         assert!(!s.mode_line());
         assert!(s.buffer_header());
         assert!(!s.buffer_bevel());
@@ -1048,6 +1116,35 @@ mod tests {
         assert_eq!(s.completion_style(), CompletionStyle::Minibuffer);
         s.set("completion-style".into(), OptionValue::Str("bogus".into()));
         assert_eq!(s.completion_style(), CompletionStyle::Popup);
+        s.set(
+            "mode-line-position".into(),
+            OptionValue::Str("bottom".into()),
+        );
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Bottom);
+        assert!(s.mode_line());
+        assert!(!s.buffer_header());
+        s.set("mode-line-position".into(), OptionValue::Str("TOP".into()));
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+        assert!(!s.mode_line());
+        assert!(s.buffer_header());
+        s.set(
+            "mode-line-position".into(),
+            OptionValue::Str("bogus".into()),
+        );
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+        // Legacy boolean aliases always keep exactly one bar active.
+        s.set("mode-line".into(), OptionValue::Bool(true));
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Bottom);
+        assert!(s.mode_line() && !s.buffer_header());
+        s.set("buffer-header".into(), OptionValue::Bool(true));
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+        assert!(s.buffer_header() && !s.mode_line());
+        s.set("buffer-header".into(), OptionValue::Bool(false));
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Bottom);
+        assert!(s.mode_line() && !s.buffer_header());
+        s.set("mode-line".into(), OptionValue::Bool(false));
+        assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+        assert!(s.buffer_header() && !s.mode_line());
     }
 
     /// Every advertised option must actually be a known Rust option — guards the

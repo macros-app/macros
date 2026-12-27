@@ -374,15 +374,16 @@ pub enum EditorCommand {
     RevertBuffer,
     ToggleLineNumbers,
     ToggleScrollBar,
-    /// Toggle the classic bottom mode line (`mode-line` option).
+    /// Legacy alias for [`Self::ToggleModeLinePosition`]: swaps `mode-line-position`
+    /// between `"top"` and `"bottom"`.
     ToggleModeLine,
-    /// Toggle the per-buffer title header bar (`buffer-header` option).
+    /// Legacy alias for [`Self::ToggleModeLinePosition`]: swaps `mode-line-position`
+    /// between `"top"` and `"bottom"`.
     ToggleBufferHeader,
     /// Toggle rounded, double-beveled buffer cards (`buffer-bevel` option).
     ToggleBufferBevel,
-    /// Swap between per-buffer header mode lines (`buffer-header` on, bottom
-    /// `mode-line` off) and the classic bottom mode line (`mode-line` on,
-    /// `buffer-header` off).
+    /// Swap `mode-line-position` between `"top"` (each pane's top title bar)
+    /// and `"bottom"` (classic bottom mode line).
     ToggleModeLinePosition,
     ToggleWordWrap,
     /// Toggle the git-gutter / diff-hl change bars (`magit-gutter` option) and

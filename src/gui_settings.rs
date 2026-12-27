@@ -165,13 +165,47 @@ pub struct GuiSettings {
 
 impl GuiSettings {
     pub fn set_option(&mut self, key: impl Into<String>, value: &OptionValue) {
+        let key = key.into();
+        if key == "mode-line-position" {
+            self.options.remove("mode-line");
+            self.options.remove("buffer-header");
+        }
         if let Some(json) = option_to_json(value) {
-            self.options.insert(key.into(), json);
+            self.options.insert(key, json);
         }
     }
 
     pub fn remove_option(&mut self, key: &str) -> bool {
         self.options.remove(key).is_some()
+    }
+
+    /// Fold legacy `buffer-header` / `mode-line` boolean options into the
+    /// unified `mode-line-position` option (`"top"` or `"bottom"`).
+    pub fn migrate_legacy_options(&mut self) {
+        let legacy_mode_line = self
+            .options
+            .remove("mode-line")
+            .and_then(|v| json_to_option(&v))
+            .map(|v| v.truthy());
+        let legacy_buffer_header = self
+            .options
+            .remove("buffer-header")
+            .and_then(|v| json_to_option(&v))
+            .map(|v| v.truthy());
+        if self.options.contains_key("mode-line-position") {
+            return;
+        }
+        let pos = match (legacy_mode_line, legacy_buffer_header) {
+            (Some(true), _) | (None, Some(false)) => Some("bottom"),
+            (Some(false), _) | (None, Some(true)) => Some("top"),
+            (None, None) => None,
+        };
+        if let Some(pos) = pos {
+            self.options.insert(
+                "mode-line-position".to_string(),
+                serde_json::Value::String(pos.to_string()),
+            );
+        }
     }
 
     pub fn has_theme_settings(&self) -> bool {
@@ -353,10 +387,12 @@ pub fn settings_path(config_dir: &Path) -> PathBuf {
 
 pub fn load_from(config_dir: &Path) -> GuiSettings {
     let path = settings_path(config_dir);
-    std::fs::read_to_string(path)
+    let mut cfg: GuiSettings = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.migrate_legacy_options();
+    cfg
 }
 
 pub fn load() -> GuiSettings {
@@ -619,5 +655,57 @@ mod tests {
         let json = serde_json::to_string(&system).unwrap();
         let decoded: GuiSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, system);
+    }
+
+    #[test]
+    fn migrates_legacy_mode_line_and_buffer_header_options() {
+        let mut cfg = GuiSettings::default();
+        cfg.options
+            .insert("buffer-header".into(), serde_json::Value::Bool(false));
+        cfg.options
+            .insert("mode-line".into(), serde_json::Value::Bool(true));
+        cfg.migrate_legacy_options();
+        assert!(!cfg.options.contains_key("buffer-header"));
+        assert!(!cfg.options.contains_key("mode-line"));
+        assert_eq!(
+            cfg.options.get("mode-line-position"),
+            Some(&serde_json::Value::String("bottom".into()))
+        );
+
+        let mut header_off_only = GuiSettings::default();
+        header_off_only
+            .options
+            .insert("buffer-header".into(), serde_json::Value::Bool(false));
+        header_off_only.migrate_legacy_options();
+        assert_eq!(
+            header_off_only.options.get("mode-line-position"),
+            Some(&serde_json::Value::String("bottom".into()))
+        );
+
+        let mut mode_line_off_only = GuiSettings::default();
+        mode_line_off_only
+            .options
+            .insert("mode-line".into(), serde_json::Value::Bool(false));
+        mode_line_off_only.migrate_legacy_options();
+        assert_eq!(
+            mode_line_off_only.options.get("mode-line-position"),
+            Some(&serde_json::Value::String("top".into()))
+        );
+
+        // Existing `mode-line-position` wins and strips legacy keys.
+        let mut explicit = GuiSettings::default();
+        explicit.options.insert(
+            "mode-line-position".into(),
+            serde_json::Value::String("top".into()),
+        );
+        explicit
+            .options
+            .insert("mode-line".into(), serde_json::Value::Bool(true));
+        explicit.migrate_legacy_options();
+        assert!(!explicit.options.contains_key("mode-line"));
+        assert_eq!(
+            explicit.options.get("mode-line-position"),
+            Some(&serde_json::Value::String("top".into()))
+        );
     }
 }

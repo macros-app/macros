@@ -3303,4 +3303,121 @@ mod tests {
             &crate::runtime::config_directory(),
         ));
     }
+
+    #[gpui::test]
+    fn mode_line_position_is_always_top_or_bottom_and_syncs_settings(cx: &mut TestAppContext) {
+        use crate::settings::ModeLinePosition;
+
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        ws.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("init") {
+                w.eval(src, cx);
+            }
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let opts = cx.global::<Settings>().snapshot();
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.builtin_options = opts;
+            });
+        });
+
+        // Default is Top (buffer header shown, bottom mode line hidden).
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+            assert!(s.buffer_header());
+            assert!(!s.mode_line());
+        });
+
+        // Switching to Bottom via Settings updates Settings and persists modification.
+        cx.update(|cx| {
+            apply_option_all_windows("mode-line-position", OptionValue::Str("bottom".into()), cx);
+        });
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.mode_line_position(), ModeLinePosition::Bottom);
+            assert!(!s.buffer_header());
+            assert!(s.mode_line());
+            assert!(
+                cx.global::<GuiSettingsState>()
+                    .is_option_modified("mode-line-position")
+            );
+        });
+
+        // Opening Appearance settings renders cleanly in Bottom state.
+        cx.update(|cx| open_settings_window_tab(SettingsTab::Appearance, cx));
+        cx.run_until_parked();
+
+        // Reset restores Top and clears the GUI modification.
+        cx.update(|cx| reset_option_all_windows("mode-line-position", cx));
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+            assert!(s.buffer_header());
+            assert!(!s.mode_line());
+            assert!(
+                !cx.global::<GuiSettingsState>()
+                    .is_option_modified("mode-line-position")
+            );
+        });
+
+        // Toggle commands always flip between Top and Bottom, never hiding both.
+        ws.update(cx, |w, _, cx| {
+            w.eval("(toggle-mode-line-position)", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.mode_line_position(), ModeLinePosition::Bottom);
+            assert_ne!(s.buffer_header(), s.mode_line());
+        });
+        ws.update(cx, |w, _, cx| {
+            w.eval("(buffer-header-mode)", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+            assert_ne!(s.buffer_header(), s.mode_line());
+        });
+        ws.update(cx, |w, _, cx| {
+            w.eval("(mode-line-mode)", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.mode_line_position(), ModeLinePosition::Bottom);
+            assert_ne!(s.buffer_header(), s.mode_line());
+        });
+
+        // Legacy user init.scm setting marks `mode-line-position` as overridden.
+        ws.update(cx, |w, _, cx| {
+            w.eval_user_config(r#"(set-option "mode-line" #t)"#, Duration::from_secs(5), cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let s = cx.global::<Settings>();
+            assert_eq!(s.mode_line_position(), ModeLinePosition::Bottom);
+            assert!(
+                cx.global::<GuiSettingsState>()
+                    .is_option_overridden("mode-line-position")
+            );
+        });
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
 }

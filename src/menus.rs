@@ -48,9 +48,8 @@ actions!(
         ZoomIn,
         ZoomOut,
         ResetZoom,
-        ToggleBufferHeaderAction,
+        ToggleModeLinePositionAction,
         ToggleBufferBevelAction,
-        ToggleModeLineAction,
         ToggleLineNumbersAction,
         ToggleWordWrapAction,
         ToggleFullScreen,
@@ -134,9 +133,8 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Reset Zoom", ResetZoom),
                 MenuItem::separator(),
-                MenuItem::action("Toggle Buffer Header", ToggleBufferHeaderAction),
+                MenuItem::action("Toggle Mode Line Position", ToggleModeLinePositionAction),
                 MenuItem::action("Toggle Buffer Bevels", ToggleBufferBevelAction),
-                MenuItem::action("Toggle Mode Line", ToggleModeLineAction),
                 MenuItem::action("Toggle Line Numbers", ToggleLineNumbersAction),
                 MenuItem::action("Toggle Word Wrap", ToggleWordWrapAction),
                 MenuItem::separator(),
@@ -614,14 +612,11 @@ pub fn register_menu_actions(
     cx.on_action::<ResetZoom>(move |_, cx| {
         dispatch_scheme_command(cx, open_window, "global-text-scale-reset");
     });
-    cx.on_action::<ToggleBufferHeaderAction>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ToggleBufferHeader);
+    cx.on_action::<ToggleModeLinePositionAction>(move |_, cx| {
+        dispatch_editor_command(cx, open_window, EditorCommand::ToggleModeLinePosition);
     });
     cx.on_action::<ToggleBufferBevelAction>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::ToggleBufferBevel);
-    });
-    cx.on_action::<ToggleModeLineAction>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ToggleModeLine);
     });
     cx.on_action::<ToggleLineNumbersAction>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::ToggleLineNumbers);
