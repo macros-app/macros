@@ -296,6 +296,7 @@ impl SettingsWindow {
         let line_numbers = settings.line_numbers_for(None);
         let scroll_bar = settings.scroll_bar();
         let mode_line_position = settings.mode_line_position();
+        let menu_bar_style = settings.menu_bar_style();
         let buffer_bevel = settings.buffer_bevel();
         let hl_line = settings.hl_line_for(None);
         let magit_gutter = settings.magit_gutter();
@@ -654,7 +655,7 @@ impl SettingsWindow {
             );
         }
 
-        let chrome_rows = vec![
+        let mut chrome_rows = vec![
             self.bool_row(
                 p,
                 "line-numbers",
@@ -697,6 +698,36 @@ impl SettingsWindow {
                     cx,
                 ),
             ),
+        ];
+        if !cfg!(target_os = "macos") {
+            chrome_rows.push(setting_row(
+                p,
+                "Menu Bar",
+                "Show a compact hamburger button in the title bar or a classic menu bar below it",
+                self.is_overridden("menu-bar-style", cx),
+                self.opt_reset_btn(p, "menu-bar-style", cx),
+                segmented_control(
+                    p,
+                    "menu-bar-style",
+                    menu_bar_style.as_str(),
+                    vec![
+                        DropdownItem {
+                            value: "compact".into(),
+                            label: "Compact".into(),
+                        },
+                        DropdownItem {
+                            value: "classic".into(),
+                            label: "Classic".into(),
+                        },
+                    ],
+                    |_, val, cx| {
+                        apply_option_all_windows("menu-bar-style", OptionValue::Str(val), cx);
+                    },
+                    cx,
+                ),
+            ));
+        }
+        chrome_rows.extend([
             self.bool_row(
                 p,
                 "buffer-bevel",
@@ -729,7 +760,7 @@ impl SettingsWindow {
                 diagnostics_gutter,
                 cx,
             ),
-        ];
+        ]);
 
         let liquid_glass_row = self.bool_row(
             p,

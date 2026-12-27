@@ -177,6 +177,10 @@ pub fn frame_fill(base: Hsla, glass: bool) -> Background {
     let dark = is_dark(base);
     let alpha = if cfg!(target_os = "macos") {
         if dark { 0.62 } else { 0.66 }
+    } else if cfg!(target_os = "windows") {
+        // Windows 11 Mica is subtler than macOS vibrancy; lower alpha lets
+        // the desktop wallpaper tint read through the title bar and chrome.
+        if dark { 0.56 } else { 0.62 }
     } else if has_native_window_backdrop() {
         if dark { 0.72 } else { 0.76 }
     } else {
@@ -214,6 +218,8 @@ pub fn frame_bg(base: Hsla, glass: bool) -> Hsla {
     }
     if cfg!(target_os = "macos") {
         c.opacity(if dark { 0.62 } else { 0.66 })
+    } else if cfg!(target_os = "windows") {
+        c.opacity(if dark { 0.56 } else { 0.62 })
     } else if has_native_window_backdrop() {
         c.opacity(if dark { 0.72 } else { 0.76 })
     } else {
@@ -235,6 +241,8 @@ pub fn sidebar_bg(base: Hsla, glass: bool) -> Hsla {
     }
     if cfg!(target_os = "macos") {
         c.opacity(if dark { 0.56 } else { 0.62 })
+    } else if cfg!(target_os = "windows") {
+        c.opacity(if dark { 0.50 } else { 0.56 })
     } else if has_native_window_backdrop() {
         c.opacity(if dark { 0.68 } else { 0.72 })
     } else {

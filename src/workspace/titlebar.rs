@@ -27,7 +27,9 @@ const TITLEBAR_TAB_STRIP_PAD_X: f32 = 2.0;
 
 impl Workspace {
     /// Shared glass capsule Oklab gradient and shadows for title-bar pill controls.
-    fn titlebar_pill_style(theme: &Theme) -> (gpui::Background, gpui::Hsla, Vec<gpui::BoxShadow>) {
+    pub(super) fn titlebar_pill_style(
+        theme: &Theme,
+    ) -> (gpui::Background, gpui::Hsla, Vec<gpui::BoxShadow>) {
         let pill_bg = theme.title_bar_pill_bg();
         let pill_border = theme.title_bar_pill_border();
         let dark = pill_bg.lightness < 0.5;
@@ -194,7 +196,7 @@ impl Workspace {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {
-                        this.open_app_menu = None;
+                        this.dismiss_app_menu();
                         this.dismiss_tab_hover_popover();
                         this.editor
                             .update(cx, |editor, cx| editor.buffer_switcher_toggle(cx));
@@ -229,7 +231,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
-                    this.open_app_menu = None;
+                    this.dismiss_app_menu();
                     this.dismiss_tab_hover_popover();
                     this.editor
                         .update(cx, |editor, cx| editor.buffer_switcher_toggle(cx));
@@ -344,7 +346,7 @@ impl Workspace {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {
-                        this.open_app_menu = None;
+                        this.dismiss_app_menu();
                         this.dismiss_tab_hover_popover();
                         this.editor
                             .update(cx, |editor, cx| editor.new_workspace_tab(cx));
@@ -390,7 +392,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
-                    this.open_app_menu = None;
+                    this.dismiss_app_menu();
                     this.dismiss_tab_hover_popover();
                     this.editor
                         .update(cx, |editor, cx| editor.new_workspace_tab(cx));
@@ -505,7 +507,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
-                    this.open_app_menu = None;
+                    this.dismiss_app_menu();
                     this.dismiss_tab_hover_popover();
                     this.editor.update(cx, |editor, cx| {
                         editor.titlebar_tab_close(&target_close, cx)
@@ -630,7 +632,7 @@ impl Workspace {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _ev, _window, cx| {
-                        this.open_app_menu = None;
+                        this.dismiss_app_menu();
                         this.dismiss_tab_hover_popover();
                         this.editor.update(cx, |editor, cx| {
                             editor.titlebar_tab_activate(&target_left, cx)
@@ -641,7 +643,7 @@ impl Workspace {
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
-                        this.open_app_menu = None;
+                        this.dismiss_app_menu();
                         this.dismiss_tab_hover_popover();
                         let pos = ev.position;
                         this.editor.update(cx, |editor, cx| {
@@ -653,7 +655,7 @@ impl Workspace {
                 .on_mouse_down(
                     gpui::MouseButton::Middle,
                     cx.listener(move |this, _ev, _window, cx| {
-                        this.open_app_menu = None;
+                        this.dismiss_app_menu();
                         this.dismiss_tab_hover_popover();
                         this.editor
                             .update(cx, |editor, cx| editor.titlebar_tab_close(&target_mid, cx));
@@ -702,7 +704,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _ev, _window, cx| {
-                    this.open_app_menu = None;
+                    this.dismiss_app_menu();
                     this.dismiss_tab_hover_popover();
                     this.editor.update(cx, |editor, cx| {
                         editor.titlebar_tab_activate(&target_left, cx)
@@ -713,7 +715,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
-                    this.open_app_menu = None;
+                    this.dismiss_app_menu();
                     this.dismiss_tab_hover_popover();
                     let pos = ev.position;
                     this.editor.update(cx, |editor, cx| {
@@ -725,7 +727,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Middle,
                 cx.listener(move |this, _ev, _window, cx| {
-                    this.open_app_menu = None;
+                    this.dismiss_app_menu();
                     this.dismiss_tab_hover_popover();
                     this.editor
                         .update(cx, |editor, cx| editor.titlebar_tab_close(&target_mid, cx));
@@ -882,7 +884,7 @@ impl Workspace {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _ev, _window, cx| {
-                        this.open_app_menu = None;
+                        this.dismiss_app_menu();
                         this.dismiss_tab_hover_popover();
                         this.editor
                             .update(cx, |editor, cx| match (&target, pane_id) {

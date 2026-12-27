@@ -69,12 +69,75 @@ actions!(
     ]
 );
 
-/// Build the application menu bar shared across macOS, Windows, and Linux.
+/// Build the platform-idiomatic application menu tree.
 ///
-/// macOS always displays the first menu as the bold application menu (replacing
-/// its title with the bundle name). On Windows and Linux, the in-window title
-/// bar renders the exact same menus from `cx.get_menus()`.
+/// - On **macOS**, installs the six-menu macOS layout (`Macros`, `File`,
+///   `Edit`, `View`, `Window`, `Help`) in the native OS menu bar.
+/// - On **Windows** and **Linux**, omits the macOS-only `Macros` top-level
+///   menu, folds Preferences and Exit under `File`, moves About / Check for
+///   Updates under `Help`, and uses native window terminology (`Maximize /
+///   Restore`, `Exit`).
 pub fn app_menus() -> Vec<Menu> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_app_menus()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        desktop_app_menus()
+    }
+}
+
+/// Optional keyboard shortcut hint displayed right-aligned in the Windows /
+/// Linux in-window application menus for actions with global bindings.
+pub fn menu_action_shortcut(action: &dyn gpui::Action) -> Option<&'static str> {
+    match action.name() {
+        "macros::OpenSettings" => Some("Ctrl+,"),
+        "macros::OpenCommandPalette" => Some("M-x"),
+        _ => None,
+    }
+}
+
+fn edit_menu() -> Menu {
+    Menu {
+        name: "Edit".into(),
+        items: vec![
+            MenuItem::action("Undo", MenuUndo),
+            MenuItem::action("Redo", MenuRedo),
+            MenuItem::separator(),
+            MenuItem::action("Cut", MenuCut),
+            MenuItem::action("Copy", MenuCopy),
+            MenuItem::action("Paste", MenuPaste),
+            MenuItem::action("Select All", MenuSelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", MenuFind),
+            MenuItem::action("Replace…", MenuReplace),
+        ],
+        disabled: false,
+    }
+}
+
+fn view_menu() -> Menu {
+    Menu {
+        name: "View".into(),
+        items: vec![
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Reset Zoom", ResetZoom),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Mode Line Position", ToggleModeLinePositionAction),
+            MenuItem::action("Toggle Buffer Bevels", ToggleBufferBevelAction),
+            MenuItem::action("Toggle Line Numbers", ToggleLineNumbersAction),
+            MenuItem::action("Toggle Word Wrap", ToggleWordWrapAction),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+        ],
+        disabled: false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_app_menus() -> Vec<Menu> {
     vec![
         Menu {
             name: "Macros".into(),
@@ -110,38 +173,8 @@ pub fn app_menus() -> Vec<Menu> {
             ],
             disabled: false,
         },
-        Menu {
-            name: "Edit".into(),
-            items: vec![
-                MenuItem::action("Undo", MenuUndo),
-                MenuItem::action("Redo", MenuRedo),
-                MenuItem::separator(),
-                MenuItem::action("Cut", MenuCut),
-                MenuItem::action("Copy", MenuCopy),
-                MenuItem::action("Paste", MenuPaste),
-                MenuItem::action("Select All", MenuSelectAll),
-                MenuItem::separator(),
-                MenuItem::action("Find…", MenuFind),
-                MenuItem::action("Replace…", MenuReplace),
-            ],
-            disabled: false,
-        },
-        Menu {
-            name: "View".into(),
-            items: vec![
-                MenuItem::action("Zoom In", ZoomIn),
-                MenuItem::action("Zoom Out", ZoomOut),
-                MenuItem::action("Reset Zoom", ResetZoom),
-                MenuItem::separator(),
-                MenuItem::action("Toggle Mode Line Position", ToggleModeLinePositionAction),
-                MenuItem::action("Toggle Buffer Bevels", ToggleBufferBevelAction),
-                MenuItem::action("Toggle Line Numbers", ToggleLineNumbersAction),
-                MenuItem::action("Toggle Word Wrap", ToggleWordWrapAction),
-                MenuItem::separator(),
-                MenuItem::action("Toggle Full Screen", ToggleFullScreen),
-            ],
-            disabled: false,
-        },
+        edit_menu(),
+        view_menu(),
         Menu {
             name: "Window".into(),
             items: vec![
@@ -168,6 +201,78 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action("Third-Party Licenses", OpenLicenses),
                 MenuItem::separator(),
                 MenuItem::action("Documentation (macros.dev)", OpenDocs),
+            ],
+            disabled: false,
+        },
+    ]
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn desktop_app_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Window", NewWindow),
+                MenuItem::action("New Buffer", NewBuffer),
+                MenuItem::separator(),
+                MenuItem::action("Open…", OpenFileDialog),
+                MenuItem::separator(),
+                MenuItem::action("Save", SaveFile),
+                MenuItem::action("Save As…", SaveFileAs),
+                MenuItem::action("Save All", SaveAllFiles),
+                MenuItem::action("Revert Buffer", RevertFile),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "Preferences".into(),
+                    items: vec![
+                        MenuItem::action("Settings…", OpenSettings),
+                        MenuItem::action("Languages & LSP…", OpenLanguagesSettings),
+                        MenuItem::action("Plugins…", OpenPluginsSettings),
+                        MenuItem::action("Secrets…", OpenSecretsSettings),
+                        MenuItem::separator(),
+                        MenuItem::action("Open init.scm", OpenInitScm),
+                    ],
+                    disabled: false,
+                }),
+                MenuItem::separator(),
+                MenuItem::action("Close Split", CloseSplit),
+                MenuItem::action("Close Window", CloseWindow),
+                MenuItem::action("Exit", Quit),
+            ],
+            disabled: false,
+        },
+        edit_menu(),
+        view_menu(),
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Split Right", SplitRightAction),
+                MenuItem::action("Split Down", SplitDownAction),
+                MenuItem::action("Balance Windows", BalanceWindowsAction),
+                MenuItem::action("Close Other Splits", CloseOtherSplits),
+                MenuItem::separator(),
+                MenuItem::action("Buffer Multiplexer…", OpenMultiplexerSettings),
+                MenuItem::separator(),
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Maximize / Restore", ZoomWindow),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Help".into(),
+            items: vec![
+                MenuItem::action("Macros Tutorial", OpenTutorial),
+                MenuItem::action("Command Palette", OpenCommandPalette),
+                MenuItem::separator(),
+                MenuItem::action("Messages (*Messages*)", OpenMessages),
+                MenuItem::action("LSP Log (*lsp-log*)", OpenLspLog),
+                MenuItem::action("Third-Party Licenses", OpenLicenses),
+                MenuItem::separator(),
+                MenuItem::action("Documentation (macros.dev)", OpenDocs),
+                MenuItem::separator(),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::action("About Macros", AboutMacros),
             ],
             disabled: false,
         },
@@ -683,8 +788,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_menus_contains_all_top_level_menus_and_key_items() {
-        let menus = app_menus();
+    fn macos_app_menus_contains_all_top_level_menus_and_key_items() {
+        let menus = macos_app_menus();
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
         assert_eq!(names, ["Macros", "File", "Edit", "View", "Window", "Help"]);
 
@@ -726,6 +831,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn desktop_app_menus_follow_windows_linux_conventions() {
+        let menus = desktop_app_menus();
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, ["File", "Edit", "View", "Window", "Help"]);
+
+        fn contains_label(items: &[MenuItem], label: &str) -> bool {
+            items.iter().any(|item| match item {
+                MenuItem::Action { name, .. } => name.as_ref() == label,
+                MenuItem::Submenu(sub) => {
+                    sub.name.as_ref() == label || contains_label(&sub.items, label)
+                }
+                _ => false,
+            })
+        }
+
+        let has_item = |menu_name: &str, item_label: &str| {
+            menus
+                .iter()
+                .find(|m| m.name.as_ref() == menu_name)
+                .is_some_and(|m| contains_label(&m.items, item_label))
+        };
+
+        assert!(has_item("File", "Preferences"));
+        assert!(has_item("File", "Settings…"));
+        assert!(has_item("File", "Languages & LSP…"));
+        assert!(has_item("File", "Plugins…"));
+        assert!(has_item("File", "Secrets…"));
+        assert!(has_item("File", "Open init.scm"));
+        assert!(has_item("File", "Exit"));
+        assert!(has_item("Window", "Maximize / Restore"));
+        assert!(has_item("Help", "Command Palette"));
+        assert!(has_item("Help", "Check for Updates…"));
+        assert!(has_item("Help", "About Macros"));
+
+        assert_eq!(menu_action_shortcut(&OpenSettings), Some("Ctrl+,"));
+        assert_eq!(menu_action_shortcut(&OpenCommandPalette), Some("M-x"));
+        assert_eq!(menu_action_shortcut(&SaveFile), None);
     }
 
     #[test]

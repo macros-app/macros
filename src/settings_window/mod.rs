@@ -2313,6 +2313,7 @@ impl Render for SettingsWindow {
 
         let custom_title_bar = cfg!(any(target_os = "macos", target_os = "windows"));
         let title_bar = if custom_title_bar {
+            let align_left = cfg!(target_os = "windows");
             #[allow(unused_mut)]
             let mut bar = div()
                 .w_full()
@@ -2327,7 +2328,8 @@ impl Render for SettingsWindow {
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_center()
+                .when(align_left, |d| d.justify_start().pl(px(14.)))
+                .when(!align_left, |d| d.justify_center())
                 .child(
                     div()
                         .absolute()
@@ -2351,7 +2353,11 @@ impl Render for SettingsWindow {
                 );
             #[cfg(target_os = "windows")]
             {
-                bar = bar.child(crate::workspace::caption_buttons(window, title_bar_fg));
+                bar = bar.child(crate::workspace::caption_buttons(
+                    window,
+                    title_bar_fg,
+                    window.is_window_active(),
+                ));
             }
             let _ = window;
             Some(bar)

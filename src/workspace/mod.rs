@@ -81,8 +81,13 @@ pub struct Workspace {
     /// Set by the launch-time update check; rendered as a pill on the right of
     /// the title bar that the user clicks to download, then restart.
     update_status: Option<UpdateStatus>,
-    /// Open top-level menu index for the Windows/Linux in-window menu bar.
+    /// Whether the compact hamburger app menu (Windows/Linux default) is open.
+    compact_menu_open: bool,
+    /// Open top-level menu index for the Windows/Linux in-window app menu
+    /// (active dropdown in classic mode, or expanded category flyout in compact mode).
     open_app_menu: Option<usize>,
+    /// Open nested `Submenu` item index inside the currently open level-1 app menu.
+    open_app_submenu: Option<usize>,
     /// Linux client decorations: the left button went down on the title bar
     /// and hasn't moved yet. The window move starts on the first drag motion
     /// rather than the press, since handing the pointer to the compositor
@@ -127,7 +132,9 @@ impl Workspace {
         Self {
             editor,
             update_status: None,
+            compact_menu_open: false,
             open_app_menu: None,
+            open_app_submenu: None,
             title_drag_pending: Default::default(),
             last_glass: None,
             window_activation_observer: None,
@@ -353,6 +360,7 @@ impl Render for Workspace {
         let font = settings.font();
         let glass = settings.liquid_glass();
         let buffer_bevel = settings.buffer_bevel();
+        let menu_bar_style = settings.menu_bar_style();
         let theme = cx.global::<Theme>();
         let background = theme.background();
         let unfocused_title_bar_bg = theme.title_bar_bg();
@@ -450,7 +458,7 @@ impl Render for Workspace {
         let caption = if cfg!(target_os = "windows") {
             Some((
                 CAPTION_BUTTONS_WIDTH,
-                caption_buttons(window, title_bar_fg).into_any_element(),
+                caption_buttons(window, title_bar_fg, window_active).into_any_element(),
             ))
         } else if client_tiling.is_some() {
             Some(linux_caption_buttons(window, title_bar_fg, cx))
@@ -517,47 +525,48 @@ impl Render for Workspace {
             Vec::new()
         };
         let has_in_window_menubar = !app_menus.is_empty();
+        let show_compact_menu =
+            has_in_window_menubar && menu_bar_style == crate::settings::MenuBarStyle::Compact;
+        let classic_menubar = (has_in_window_menubar
+            && menu_bar_style == crate::settings::MenuBarStyle::Classic)
+            .then(|| self.render_classic_menubar(&app_menus, colors, title_bar_bg, cx));
         // The default workspace switcher pill always lives in the title bar.
         let title_bar_has_content = true;
         let caption_width = caption.as_ref().map_or(px(0.), |(w, _)| *w);
         if let Some((_, buttons)) = caption {
             title_bar = title_bar.child(buttons);
         }
-        // Title-bar strip: on Windows and Linux, the in-window menu bar sits
-        // leftmost (from `cx.get_menus()`), followed by a hairline divider,
-        // the main local/remote workspace switcher pill, and pill tabs for the
-        // active host's buffers. On macOS the workspace switcher sits first
-        // past the traffic lights. The outer row does NOT `.occlude()` so empty
-        // space between the tabs and the right edge passes clicks straight
-        // through to `drag_layer` for window dragging.
+        // Title-bar strip: on Windows and Linux in compact mode (default), a
+        // single hamburger icon button sits leftmost next to the workspace
+        // switcher pill and buffer tabs (classic mode places the menu bar in a
+        // slim row directly below the title bar so tabs keep full width). On
+        // macOS the workspace switcher sits first past the traffic lights. The
+        // outer row does NOT `.occlude()` so empty space between the tabs and
+        // the right edge passes clicks straight through to `drag_layer` for
+        // window dragging.
         {
+            let row_left = if cfg!(target_os = "macos") {
+                TITLE_LEFT_INSET + px(4.)
+            } else {
+                TITLE_LEFT_INSET
+            };
+            let row_right = if cfg!(target_os = "windows") {
+                caption_width + px(6.)
+            } else {
+                caption_width + px(8.)
+            };
             let mut row = div()
                 .absolute()
-                .left(TITLE_LEFT_INSET + px(4.))
-                .right(caption_width + px(8.))
+                .left(row_left)
+                .right(row_right)
                 .top_0()
                 .h_full()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(6.));
-            if has_in_window_menubar {
-                row = row.child(
-                    div()
-                        .occlude()
-                        .flex_none()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .child(self.render_app_menubar(&app_menus, colors, cx)),
-                );
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .w(px(1.))
-                        .h(px(16.))
-                        .bg(colors.dim.opacity(0.35)),
-                );
+            if show_compact_menu {
+                row = row.child(self.render_compact_menu_trigger(&app_menus, colors, cx));
             }
             let mut switcher_slot = div()
                 .occlude()
@@ -595,6 +604,15 @@ impl Render for Workspace {
             if !buffer_switcher.trigger_remote {
                 row = row.child(self.render_new_workspace_tab_button(colors, cx));
             }
+            if cfg!(target_os = "windows") {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .bg(colors.dim.opacity(0.25)),
+                );
+            }
             title_bar = title_bar.child(row);
         }
 
@@ -605,6 +623,7 @@ impl Render for Workspace {
         // title bar.
         let has_docked_bottom = bottom.is_some() && !is_floating_modal;
         let show_title_bar = !system_title_bar || title_bar_has_content;
+        let has_classic_menubar = classic_menubar.is_some();
         let flat_top_border = {
             let theme = cx.global::<Theme>();
             theme.color("window-divider", theme.buffer_bevel_outer())
@@ -620,7 +639,7 @@ impl Render for Workspace {
             editor_area = editor_area
                 .px(px(6.))
                 .pb(px(if has_docked_bottom { 3. } else { 6. }));
-        } else if show_title_bar {
+        } else if show_title_bar && !has_classic_menubar {
             editor_area = editor_area.border_t_1().border_color(flat_top_border);
         }
 
@@ -631,12 +650,13 @@ impl Render for Workspace {
             .relative()
             .bg(frame_fill)
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
-                if this.open_app_menu.is_some() && ev.keystroke.key == "escape" {
+                if this.has_open_app_menu() && ev.keystroke.key == "escape" {
                     this.close_app_menu(cx);
                     cx.stop_propagation();
                 }
             }))
             .when(show_title_bar, |root| root.child(title_bar))
+            .when_some(classic_menubar, |root, bar| root.child(bar))
             .child(editor_area)
             .when_some(bottom, |root, bottom| {
                 if is_floating_modal {
@@ -663,7 +683,7 @@ impl Render for Workspace {
             root = root
                 .child(self.render_context_menu_backdrop(cx))
                 .child(self.render_context_menu(menu, window.viewport_size(), colors, cx));
-        } else if self.open_app_menu.is_some() {
+        } else if self.has_open_app_menu() {
             root = root.child(self.render_app_menubar_backdrop(cx));
         } else if buffer_switcher.open {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));

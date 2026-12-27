@@ -146,6 +146,26 @@ impl ModeLinePosition {
     }
 }
 
+/// The `menu-bar-style` option: how the in-window application menu is presented
+/// on Windows and Linux (macOS always uses the OS global menu bar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MenuBarStyle {
+    /// Compact hamburger menu button in the title bar with cascading submenus (default).
+    #[default]
+    Compact,
+    /// Traditional horizontal menu bar in a dedicated slim strip below the title bar.
+    Classic,
+}
+
+impl MenuBarStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Classic => "classic",
+        }
+    }
+}
+
 /// The declared type of an option (the family it belongs to). Per-mode options
 /// like `line-numbers:dired-sidebar-mode` take their type from the base name.
 #[derive(Clone, Copy)]
@@ -273,6 +293,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("cursor-blink", true),
     flag("scroll-bar", true),
     text("mode-line-position", "top"),
+    text("menu-bar-style", "compact"),
     flag("buffer-bevel", false),
     flag("liquid-glass", true),
     flag("diagnostics-gutter", true),
@@ -977,6 +998,21 @@ impl Settings {
         self.mode_line_position() == ModeLinePosition::Bottom
     }
 
+    /// How the in-window application menu is presented on Windows and Linux:
+    /// `"compact"` (default, single hamburger button in the title bar) or
+    /// `"classic"` (traditional horizontal menu bar below the title bar).
+    pub fn menu_bar_style(&self) -> MenuBarStyle {
+        match self
+            .str_of(const { spec("menu-bar-style") })
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "classic" => MenuBarStyle::Classic,
+            _ => MenuBarStyle::Compact,
+        }
+    }
+
     /// How completion candidates are presented: `"popup"` (default) or `"minibuffer"`.
     pub fn completion_style(&self) -> CompletionStyle {
         match self.str_of(const { spec("completion-style") }) {
@@ -1024,8 +1060,8 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompletionStyle, CursorStyle, KNOWN_OPTIONS, ModeLinePosition, OptionValue, Settings,
-        option_kind,
+        CompletionStyle, CursorStyle, KNOWN_OPTIONS, MenuBarStyle, ModeLinePosition, OptionValue,
+        Settings, option_kind,
     };
 
     /// Every getter's default comes from `OPTIONS` with the type the getter
@@ -1072,6 +1108,8 @@ mod tests {
         assert!(s.scroll_bar());
         assert!(KNOWN_OPTIONS.contains(&"mode-line-position"));
         assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
+        assert!(KNOWN_OPTIONS.contains(&"menu-bar-style"));
+        assert_eq!(s.menu_bar_style(), MenuBarStyle::Compact);
         assert!(!s.mode_line());
         assert!(s.buffer_header());
         assert!(!s.buffer_bevel());
@@ -1149,6 +1187,12 @@ mod tests {
         s.set("mode-line".into(), OptionValue::Bool(false));
         assert_eq!(s.mode_line_position(), ModeLinePosition::Top);
         assert!(s.buffer_header() && !s.mode_line());
+        s.set("menu-bar-style".into(), OptionValue::Str("classic".into()));
+        assert_eq!(s.menu_bar_style(), MenuBarStyle::Classic);
+        s.set("menu-bar-style".into(), OptionValue::Str("COMPACT".into()));
+        assert_eq!(s.menu_bar_style(), MenuBarStyle::Compact);
+        s.set("menu-bar-style".into(), OptionValue::Str("bogus".into()));
+        assert_eq!(s.menu_bar_style(), MenuBarStyle::Compact);
     }
 
     /// Every advertised option must actually be a known Rust option — guards the

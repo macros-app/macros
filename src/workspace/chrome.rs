@@ -13,33 +13,41 @@ pub(super) const CAPTION_BUTTONS_WIDTH: gpui::Pixels = px(if cfg!(target_os = "w
 
 /// Minimize / maximize-restore / close for Windows. The transparent title bar
 /// (see `main.rs`) drops the system-drawn caption buttons there, so we paint
-/// them; each tags a `WindowControlArea`, and gpui answers `WM_NCHITTEST`
-/// with the matching `HT*BUTTON`, so the OS handles the click itself.
-pub(crate) fn caption_buttons(window: &Window, fg: gpui::Hsla) -> impl IntoElement {
-    // Segoe Fluent Icons (Windows 11) / MDL2 Assets (Windows 10) glyphs.
-    let max_glyph = if window.is_maximized() {
-        "\u{e923}"
+/// them with crisp geometric SVGs (rendering cleanly on both Windows 10 and
+/// Windows 11 without relying on `Segoe Fluent Icons`). Each tags a
+/// `WindowControlArea`, and gpui answers `WM_NCHITTEST` with the matching
+/// `HT*BUTTON`, so the OS handles clicks and Windows 11 Snap Layouts natively.
+pub(crate) fn caption_buttons(window: &Window, fg: gpui::Hsla, active: bool) -> impl IntoElement {
+    let max_icon = if window.is_maximized() {
+        "icons/win-restore.svg"
     } else {
-        "\u{e922}"
+        "icons/win-maximize.svg"
     };
-    let button = |glyph: &'static str,
+    let resting_fg = if active { fg } else { fg.opacity(0.45) };
+    let button = |id: &'static str,
+                  icon: &'static str,
                   area: gpui::WindowControlArea,
                   hover_bg: gpui::Hsla,
                   hover_fg: gpui::Hsla| {
         div()
-            .id(glyph)
+            .id(id)
+            .group(id)
             .w(px(46.))
             .h_full()
             .flex()
             .items_center()
             .justify_center()
-            .font_family("Segoe Fluent Icons")
-            .text_size(px(10.))
             .window_control_area(area)
-            .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
-            .child(glyph)
+            .hover(move |style| style.bg(hover_bg))
+            .child(
+                gpui::svg()
+                    .path(icon)
+                    .size(px(10.))
+                    .text_color(resting_fg)
+                    .group_hover(id, move |style| style.text_color(hover_fg)),
+            )
     };
-    let hover = fg.opacity(0.12);
+    let hover = fg.opacity(0.10);
     let close_red: gpui::Hsla = crate::theme::rgb(0xc42b1c);
     div()
         .occlude()
@@ -49,19 +57,37 @@ pub(crate) fn caption_buttons(window: &Window, fg: gpui::Hsla) -> impl IntoEleme
         .h_full()
         .flex()
         .flex_row()
-        .child(button("\u{e921}", gpui::WindowControlArea::Min, hover, fg))
-        .child(button(max_glyph, gpui::WindowControlArea::Max, hover, fg))
         .child(button(
-            "\u{e8bb}",
+            "win-caption-minimize",
+            "icons/win-minimize.svg",
+            gpui::WindowControlArea::Min,
+            hover,
+            fg,
+        ))
+        .child(button(
+            "win-caption-maximize",
+            max_icon,
+            gpui::WindowControlArea::Max,
+            hover,
+            fg,
+        ))
+        .child(button(
+            "win-caption-close",
+            "icons/win-close.svg",
             gpui::WindowControlArea::Close,
             close_red,
             gpui::white(),
         ))
 }
 
-/// Height of the custom title bar strip (gives room for centered macOS traffic
-/// lights and pill-shaped workspace switcher + buffer tabs).
-pub(super) const TITLE_BAR_HEIGHT: gpui::Pixels = px(46.);
+/// Height of the custom title bar strip: 42px on Windows (matching modern
+/// Windows 11 tabbed title bars and proportional caption buttons), 46px on
+/// macOS and Linux (room for centered traffic lights and pill tabs).
+pub(super) const TITLE_BAR_HEIGHT: gpui::Pixels = px(if cfg!(target_os = "windows") {
+    42.
+} else {
+    46.
+});
 
 /// Room on the title bar's left for the macOS traffic lights; a plain margin
 /// on platforms whose window buttons sit at the right.

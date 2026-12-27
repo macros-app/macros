@@ -229,7 +229,7 @@ impl Render for AboutWindow {
                 .window_control_area(gpui::WindowControlArea::Drag),
         );
         if cfg!(target_os = "windows") {
-            title_bar = title_bar.child(caption_buttons(window, fg));
+            title_bar = title_bar.child(caption_buttons(window, fg, window.is_window_active()));
         } else if !cfg!(target_os = "macos") {
             title_bar = title_bar.child(
                 div()
