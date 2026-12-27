@@ -187,3 +187,71 @@ fn streaming_textual_and_binary_ports() {
         .unwrap();
     assert_eq!(bin_res, vec![65, 65, 2, 67, 68]);
 }
+
+#[test]
+fn equal_handles_long_and_cyclic_structures_and_eval_rejects_cycles() {
+    let mut engine = Engine::new();
+
+    // Long lists (well beyond the old 256-step recursion cap).
+    let long_eq: Vec<bool> = engine
+        .eval_as(
+            r#"
+            (define (make-seq n tail)
+              (let loop ((k n) (acc tail))
+                (if (= k 0) acc (loop (- k 1) (cons k acc)))))
+            (list
+              (equal? (make-seq 1000 '()) (make-seq 1000 '()))
+              (equal? (make-seq 1000 '(1)) (make-seq 1000 '(2))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(long_eq, vec![true, false]);
+
+    // R7RS 6.1 coinductive equality on cyclic lists and vectors.
+    let cyclic_eq: Vec<bool> = engine
+        .eval_as(
+            r#"
+            (define a (list 1 2))
+            (set-cdr! (cdr a) a)
+            (define b (list 1 2 1 2))
+            (set-cdr! (cdr (cdr (cdr b))) b)
+            (define c (list 1 3))
+            (set-cdr! (cdr c) c)
+            (define v1 (vector #f 10))
+            (vector-set! v1 0 v1)
+            (define v2 (vector #f 10))
+            (vector-set! v2 0 v2)
+            (define v3 (vector #f 99))
+            (vector-set! v3 0 v3)
+            (list (equal? a b) (equal? a c) (equal? v1 v2) (equal? v1 v3))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(cyclic_eq, vec![true, false, true, false]);
+
+    // Evaluating a cyclic datum returns a clean runtime error instead of looping forever.
+    let err = engine
+        .eval(
+            r#"
+            (let ((cyc (list '+ 1)))
+              (set-cdr! (cdr cyc) cyc)
+              (eval cyc))
+            "#,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("cyclic"),
+        "expected cyclic datum error, got: {err}"
+    );
+
+    // Shared (acyclic) DAG datums still evaluate cleanly.
+    let shared: i64 = engine
+        .eval_as(
+            r#"
+            (let ((sub (list '+ 1 2)))
+              (eval (list '+ sub sub)))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(shared, 6);
+}

@@ -432,7 +432,73 @@
                  (whole (car c)) (col (string->number (nth c 1)))
                  (before (byte-take s m)) (after (byte-drop s (+ m (utf8-length whole)))))
             (loop after (string-append acc before "(" (org--fmt-num (org--cell-num grid curr col)) ")")))))))
-(define (org--subst-refs expr grid curr) (org--subst-dollar grid curr (org--subst-at grid expr)))
+;; Aggregate a list of numeric cell values for Calc vector functions.
+(define (org--agg-values fn vals)
+  (cond ((null? vals) 0)
+        ((equal? fn "vsum") (apply + vals))
+        ((equal? fn "vmean") (/ (* 1.0 (apply + vals)) (length vals)))
+        ((equal? fn "vmin") (apply min vals))
+        ((equal? fn "vmax") (apply max vals))
+        (else 0)))
+;; Collect numeric values across rectangular cell range [r1..r2] x [c1..c2].
+(define (org--range-nums grid r1 c1 r2 c2)
+  (let ((ra (min r1 r2)) (rb (max r1 r2))
+        (ca (min c1 c2)) (cb (max c1 c2)))
+    (let row-loop ((r ra) (acc '()))
+      (if (> r rb) (reverse acc)
+          (let col-loop ((c ca) (acc acc))
+            (if (> c cb) (row-loop (+ r 1) acc)
+                (col-loop (+ c 1) (cons (org--cell-num grid r c) acc))))))))
+;; Resolve hline-relative `@I..@II` row bounds (1-based grid rows): between the
+;; 1st and 2nd hlines when two exist, else from after the 1st hline through the
+;; row immediately above `curr`.
+(define (org--hline-bounds slice curr)
+  (let loop ((ls slice) (rows 0) (h1 #f) (h2 #f))
+    (cond ((null? ls)
+           (let ((r1 (if h1 (+ h1 1) 1))
+                 (r2 (if h2 h2 (- curr 1))))
+             (cons r1 r2)))
+          ((org--table-sep? (car ls))
+           (cond ((not h1) (loop (cdr ls) rows rows #f))
+                 ((not h2) (loop (cdr ls) rows h1 rows))
+                 (else (loop (cdr ls) rows h1 h2))))
+          (else (loop (cdr ls) (+ rows 1) h1 h2)))))
+;; Substitute Calc vector aggregates `vsum(...)`, `vmean(...)`, `vmin(...)`,
+;; `vmax(...)` over `@R1$C1..@R2$C2`, `$C1..$C2`, or `@I..@II` ranges.
+(define (org--subst-ranges grid curr col slice expr)
+  (let ((pat "(vsum|vmean|vmin|vmax)\\([ \t]*([^)]*)[ \t]*\\)"))
+    (let loop ((s expr) (acc ""))
+      (let ((m (string-match pat s)))
+        (if (< m 0) (string-append acc s)
+            (let* ((c (regexp-captures pat s))
+                   (whole (car c)) (fn (nth c 1)) (arg (string-trim (nth c 2)))
+                   (before (byte-take s m)) (after (byte-drop s (+ m (utf8-length whole))))
+                   (rc (regexp-captures "^@([0-9]+)\\$([0-9]+)\\.\\.@([0-9]+)\\$([0-9]+)$" arg))
+                   (cc (regexp-captures "^\\$([0-9]+)\\.\\.\\$([0-9]+)$" arg))
+                   (hc (regexp-captures "^@I\\.\\.@II$" arg))
+                   (vals (cond ((not (null? rc))
+                                (org--range-nums grid
+                                                 (string->number (nth rc 1))
+                                                 (string->number (nth rc 2))
+                                                 (string->number (nth rc 3))
+                                                 (string->number (nth rc 4))))
+                               ((not (null? cc))
+                                (org--range-nums grid curr (string->number (nth cc 1))
+                                                 curr (string->number (nth cc 2))))
+                               ((and (not (null? hc)) col)
+                                (let ((hb (org--hline-bounds slice curr)))
+                                  (if (> (car hb) (cdr hb))
+                                      '()
+                                      (org--range-nums grid (car hb) col (cdr hb) col))))
+                               (else #f))))
+              (if vals
+                  (loop after (string-append acc before "(" (org--fmt-num (org--agg-values fn vals)) ")"))
+                  (loop after (string-append acc before whole)))))))))
+(define (org--subst-refs expr grid curr . extra)
+  (let* ((col (if (pair? extra) (car extra) #f))
+         (slice (if (and (pair? extra) (pair? (cdr extra))) (cadr extra) '()))
+         (e0 (org--subst-ranges grid curr col slice expr)))
+    (org--subst-dollar grid curr (org--subst-at grid e0))))
 
 (define (org--row-set cells col val)
   (let ((n (max col (length cells))))
@@ -448,19 +514,22 @@
 ;; Like org--apply-formula, but a column formula ($C=...) only fills rows
 ;; `first`.. — the rows above a table's first hline are its header, which Org
 ;; never overwrites. Field formulas (@R$C=...) still address any row.
-(define (org--apply-formula-from grid fstr first)
-  (let ((c (regexp-captures "^[ \t]*(@?[0-9]*\\$[0-9]+)[ \t]*=[ \t]*(.*)$" fstr)))
+(define (org--apply-formula-from grid fstr first . extra)
+  (let ((slice (if (pair? extra) (car extra) '()))
+        (c (regexp-captures "^[ \t]*(@?[0-9]*\\$[0-9]+)[ \t]*=[ \t]*(.*)$" fstr)))
     (if (null? c) grid
         (let* ((lhs (nth c 1)) (rhs (nth c 2)) (atc (regexp-captures "@([0-9]+)\\$([0-9]+)" lhs)))
           (if (not (null? atc))
-              (org--grid-set grid (string->number (nth atc 1)) (string->number (nth atc 2))
-                             (org--fmt-num (org--eval-arith (org--subst-refs rhs grid (string->number (nth atc 1))))))
+              (let ((tr (string->number (nth atc 1)))
+                    (tc (string->number (nth atc 2))))
+                (org--grid-set grid tr tc
+                               (org--fmt-num (org--eval-arith (org--subst-refs rhs grid tr tc slice)))))
               (let ((col (string->number (nth (regexp-captures "\\$([0-9]+)" lhs) 1))))
                 (let loop ((r first) (g grid))
                   (if (> r (length grid)) g
                       (loop (+ r 1)
                             (org--grid-set g r col
-                                           (org--fmt-num (org--eval-arith (org--subst-refs rhs g r)))))))))))))
+                                           (org--fmt-num (org--eval-arith (org--subst-refs rhs g r col slice)))))))))))))
 
 ;; (slice-index . cells) for each non-separator row of a table slice.
 (define (org--table-grid slice)
@@ -510,7 +579,7 @@
                      (first (org--table-first-data-row slice))
                      (grid2 (let loop ((fs formulas) (g grid))
                               (if (null? fs) g
-                                  (loop (cdr fs) (org--apply-formula-from g (car fs) first))))))
+                                  (loop (cdr fs) (org--apply-formula-from g (car fs) first slice))))))
                 (org--replace-line-range start end (org--format-table (org--grid->slice slice rows grid2)))
                 (message "Table recalculated")))))))
 

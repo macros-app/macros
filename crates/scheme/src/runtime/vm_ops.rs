@@ -182,67 +182,134 @@ impl VM {
     }
 
     pub fn equal(&self, a: Value, b: Value) -> bool {
-        self.equal_depth(a, b, 0)
-    }
+        use std::collections::HashSet;
 
-    fn equal_depth(&self, a: Value, b: Value, depth: usize) -> bool {
-        if a.raw_bits == b.raw_bits {
-            return true;
-        }
-        if depth > 256 {
+        let mut worklist = vec![(a, b)];
+        let mut visited: Option<HashSet<(u64, u64)>> = None;
+        let mut steps: usize = 0;
+
+        while let Some((lhs, rhs)) = worklist.pop() {
+            if lhs.raw_bits == rhs.raw_bits || self.eqv(lhs, rhs) {
+                continue;
+            }
+            if let (Some(sa), Some(sb)) = (self.heap.as_string(lhs), self.heap.as_string(rhs)) {
+                if sa != sb {
+                    return false;
+                }
+                continue;
+            }
+            if let (Some(ba), Some(bb)) =
+                (self.heap.as_bytevector(lhs), self.heap.as_bytevector(rhs))
+            {
+                if ba != bb {
+                    return false;
+                }
+                continue;
+            }
+            if lhs.is_pair() && rhs.is_pair() {
+                // Walk the cdr spine iteratively so arbitrarily long lists use
+                // O(1) worklist space, and track visited pair pointers once a
+                // small fast-path threshold is crossed so cyclic lists terminate
+                // with R7RS coinductive equality.
+                let mut ca = lhs;
+                let mut cb = rhs;
+                while ca.is_pair() && cb.is_pair() {
+                    if ca.raw_bits == cb.raw_bits {
+                        break;
+                    }
+                    steps += 1;
+                    if steps > 64 {
+                        let set = visited.get_or_insert_with(HashSet::new);
+                        if !set.insert((ca.raw_bits, cb.raw_bits)) {
+                            break;
+                        }
+                    }
+                    let car_a = self.heap.pair_car(ca);
+                    let car_b = self.heap.pair_car(cb);
+                    if car_a.raw_bits != car_b.raw_bits {
+                        worklist.push((car_a, car_b));
+                    }
+                    ca = self.heap.pair_cdr(ca);
+                    cb = self.heap.pair_cdr(cb);
+                }
+                if ca.raw_bits != cb.raw_bits && !(ca.is_pair() && cb.is_pair()) {
+                    worklist.push((ca, cb));
+                }
+                continue;
+            }
+            if let (Some(va), Some(vb)) = (self.heap.as_vector(lhs), self.heap.as_vector(rhs)) {
+                if va.len() != vb.len() {
+                    return false;
+                }
+                steps += 1;
+                if steps > 64
+                    && !visited
+                        .get_or_insert_with(HashSet::new)
+                        .insert((lhs.raw_bits, rhs.raw_bits))
+                {
+                    continue;
+                }
+                for (&x, &y) in va.iter().zip(vb.iter()) {
+                    if x.raw_bits != y.raw_bits {
+                        worklist.push((x, y));
+                    }
+                }
+                continue;
+            }
+            if let (Some(ha), Some(hb)) = (self.heap.as_hash_map(lhs), self.heap.as_hash_map(rhs)) {
+                if ha.entries.len() != hb.entries.len() {
+                    return false;
+                }
+                steps += 1;
+                if steps > 64
+                    && !visited
+                        .get_or_insert_with(HashSet::new)
+                        .insert((lhs.raw_bits, rhs.raw_bits))
+                {
+                    continue;
+                }
+                for (k, (_, va)) in &ha.entries {
+                    let Some((_, vb)) = hb.entries.get(k) else {
+                        return false;
+                    };
+                    if va.raw_bits != vb.raw_bits {
+                        worklist.push((*va, *vb));
+                    }
+                }
+                continue;
+            }
+            if let (Some(ia), Some(ib)) = (
+                self.heap.as_struct_instance(lhs),
+                self.heap.as_struct_instance(rhs),
+            ) {
+                if ia.type_id != ib.type_id || ia.fields.len() != ib.fields.len() {
+                    return false;
+                }
+                let is_transparent = self
+                    .heap
+                    .as_struct_type(ia.struct_type)
+                    .is_some_and(|st| st.is_transparent);
+                if !is_transparent {
+                    return false;
+                }
+                steps += 1;
+                if steps > 64
+                    && !visited
+                        .get_or_insert_with(HashSet::new)
+                        .insert((lhs.raw_bits, rhs.raw_bits))
+                {
+                    continue;
+                }
+                for (&x, &y) in ia.fields.iter().zip(ib.fields.iter()) {
+                    if x.raw_bits != y.raw_bits {
+                        worklist.push((x, y));
+                    }
+                }
+                continue;
+            }
             return false;
         }
-        if self.eqv(a, b) {
-            return true;
-        }
-        if let (Some(sa), Some(sb)) = (self.heap.as_string(a), self.heap.as_string(b)) {
-            return sa == sb;
-        }
-        if a.is_pair() && b.is_pair() {
-            return self.equal_depth(self.heap.pair_car(a), self.heap.pair_car(b), depth + 1)
-                && self.equal_depth(self.heap.pair_cdr(a), self.heap.pair_cdr(b), depth + 1);
-        }
-        if let (Some(va), Some(vb)) = (self.heap.as_vector(a), self.heap.as_vector(b)) {
-            return va.len() == vb.len()
-                && va
-                    .iter()
-                    .zip(vb.iter())
-                    .all(|(&x, &y)| self.equal_depth(x, y, depth + 1));
-        }
-        if let (Some(ba), Some(bb)) = (self.heap.as_bytevector(a), self.heap.as_bytevector(b)) {
-            return ba == bb;
-        }
-        if let (Some(ha), Some(hb)) = (self.heap.as_hash_map(a), self.heap.as_hash_map(b)) {
-            if ha.entries.len() != hb.entries.len() {
-                return false;
-            }
-            return ha.entries.iter().all(|(k, (_, va))| {
-                hb.entries
-                    .get(k)
-                    .is_some_and(|(_, vb)| self.equal_depth(*va, *vb, depth + 1))
-            });
-        }
-        if let (Some(ia), Some(ib)) = (
-            self.heap.as_struct_instance(a),
-            self.heap.as_struct_instance(b),
-        ) {
-            if ia.type_id != ib.type_id || ia.fields.len() != ib.fields.len() {
-                return false;
-            }
-            let is_transparent = self
-                .heap
-                .as_struct_type(ia.struct_type)
-                .is_some_and(|st| st.is_transparent);
-            if !is_transparent {
-                return false;
-            }
-            return ia
-                .fields
-                .iter()
-                .zip(ib.fields.iter())
-                .all(|(&x, &y)| self.equal_depth(x, y, depth + 1));
-        }
-        false
+        true
     }
 
     // --- Type Inspection & Formatting ---

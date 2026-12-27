@@ -186,17 +186,22 @@
       (set-fill-column! n)
       (message (string-append "Fill column set to " (number->string n))))))
 
-;; M-; — toggle a line comment on the current line (at its indentation). A
-;; blank line gets a fresh comment leader.
+;; M-; — when the region is active, toggle line comments across every line in
+;; the region; otherwise toggle a line comment on the current line (a blank
+;; line gets a fresh comment leader).
 (define (comment-dwim)
-  (let* ((b (line-bounds))
-         (s (car b))
-         (e (cadr b))
-         (line (buffer-substring s e)))
-    (if (equal? (string-trim line) "")
-        (let ((cs (comment-string)))
-          (replace-region s e (string-append line cs (comment-closer cs))))
-        (comment-lines s e))))
+  (if (and (region-active?) (< (region-beginning) (region-end)))
+      (begin
+        (comment-lines (region-beginning) (region-end))
+        (deactivate-mark))
+      (let* ((b (line-bounds))
+             (s (car b))
+             (e (cadr b))
+             (line (buffer-substring s e)))
+        (if (equal? (string-trim line) "")
+            (let ((cs (comment-string)))
+              (replace-region s e (string-append line cs (comment-closer cs))))
+            (comment-lines s e)))))
 
 ;; --- keymap + M-x registration ----------------------------------------------
 (define-key "fundamental" "alt-;" 'comment-dwim)

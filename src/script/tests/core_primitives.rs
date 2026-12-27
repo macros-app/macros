@@ -2542,6 +2542,80 @@ fn comment_dwim_uses_language_leader() {
     assert_eq!(replaced(&c), (0, 1, "; x".to_string()));
 }
 
+/// M-; (comment-dwim) comments/uncomments every line in an active region and
+/// deactivates the mark, including regions ending at a trailing newline (C-x h).
+#[test]
+fn comment_dwim_operates_on_active_region() {
+    use EditorCommand as C;
+    let (engine, _rx) = ScriptEngine::new();
+    engine
+        .eval(include_str!("../../../scheme/core.scm"))
+        .unwrap();
+    engine
+        .eval(include_str!("../../../scheme/editing.scm"))
+        .unwrap();
+    let replaced = |cmds: &[C]| {
+        cmds.iter()
+            .find_map(|c| match c {
+                C::ReplaceRegion { start, end, text } => Some((*start, *end, text.clone())),
+                _ => None,
+            })
+            .expect("a ReplaceRegion")
+    };
+
+    // Active multi-line region spanning two Rust lines with trailing newline.
+    let text = "fn a() {}\nfn b() {}\n";
+    engine.set_snapshot(EditorSnapshot {
+        text: Rope::from_str(text),
+        point: text.len(),
+        region: Some((0, text.len())),
+        selections: vec![(0, text.len())],
+        language: "rust".into(),
+        major_mode: "rust".into(),
+        ..Default::default()
+    });
+    let c = engine.eval("(comment-dwim)").unwrap().commands;
+    assert_eq!(
+        replaced(&c),
+        (0, text.len() - 1, "// fn a() {}\n// fn b() {}".to_string())
+    );
+    assert!(
+        c.iter().any(|cmd| matches!(cmd, C::DeactivateMark)),
+        "expected DeactivateMark, got {c:?}"
+    );
+
+    // Calling comment-dwim again on the commented region uncomments all lines.
+    let commented = "// fn a() {}\n// fn b() {}\n";
+    engine.set_snapshot(EditorSnapshot {
+        text: Rope::from_str(commented),
+        point: commented.len(),
+        region: Some((0, commented.len())),
+        selections: vec![(0, commented.len())],
+        language: "rust".into(),
+        major_mode: "rust".into(),
+        ..Default::default()
+    });
+    let c = engine.eval("(comment-dwim)").unwrap().commands;
+    assert_eq!(
+        replaced(&c),
+        (0, commented.len() - 1, "fn a() {}\nfn b() {}".to_string())
+    );
+    assert!(c.iter().any(|cmd| matches!(cmd, C::DeactivateMark)));
+
+    // An empty active region falls back to commenting the current line.
+    engine.set_snapshot(EditorSnapshot {
+        text: Rope::from_str("fn a() {}\nfn b() {}\n"),
+        point: 2,
+        region: Some((2, 2)),
+        selections: vec![(2, 2)],
+        language: "rust".into(),
+        major_mode: "rust".into(),
+        ..Default::default()
+    });
+    let c = engine.eval("(comment-dwim)").unwrap().commands;
+    assert_eq!(replaced(&c), (0, 9, "// fn a() {}".to_string()));
+}
+
 /// Async primitives parse to their commands.
 #[test]
 fn async_primitives_parse() {

@@ -1420,4 +1420,153 @@ mod scheme_audit_fixes {
             }
         }
     }
+
+    #[test]
+    fn org_table_vector_aggregates_recalculate() {
+        let text = "| Item  | Cost |\n\
+                    |-------+------|\n\
+                    | Apple |   10 |\n\
+                    | Pear  |   25 |\n\
+                    |-------+------|\n\
+                    | Total |    0 |\n\
+                    #+TBLFM: @4$2=vsum(@2$2..@3$2)\n";
+        let tblfm = text.find("#+TBLFM:").unwrap();
+        let e = engine_at("calc.org", "/tmp/calc.org", text, tblfm, 6);
+        let cmds = e.eval("(org-ctrl-c-ctrl-c)").unwrap().commands;
+        let replaced = cmds.iter().find_map(|c| match c {
+            EditorCommand::ReplaceRegion { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        assert!(
+            replaced.is_some_and(|t| t.contains("| Total | 35")),
+            "expected vsum(@2$2..@3$2) = 35, got {replaced:?}"
+        );
+
+        // Also cover vsum(@I..@II), vmean, vmin, vmax, and horizontal $C1..$C2 ranges.
+        let hline_text = "| Item  | Cost |\n\
+                          |-------+------|\n\
+                          | Apple |   10 |\n\
+                          | Pear  |   25 |\n\
+                          |-------+------|\n\
+                          | Total |    0 |\n\
+                          #+TBLFM: @4$2=vsum(@I..@II)\n";
+        set_text(
+            &e,
+            "calc.org",
+            "/tmp/calc.org",
+            hline_text,
+            hline_text.find("#+TBLFM:").unwrap(),
+            6,
+        );
+        let cmds = e.eval("(org-ctrl-c-ctrl-c)").unwrap().commands;
+        let replaced = cmds.iter().find_map(|c| match c {
+            EditorCommand::ReplaceRegion { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        assert!(
+            replaced.is_some_and(|t| t.contains("| Total | 35")),
+            "expected vsum(@I..@II) = 35, got {replaced:?}"
+        );
+
+        let g =
+            r#"(list (list "Item" "A" "B" "Out") (list "x" "10" "20" "") (list "y" "30" "40" ""))"#;
+        assert_eq!(
+            v(
+                &e,
+                &format!(r#"(nth (cadr (org--apply-formula-from {g} "$4=vsum($2..$3)" 2)) 3)"#)
+            ),
+            r#""30""#
+        );
+        assert_eq!(
+            v(
+                &e,
+                &format!(
+                    r#"(nth (nth (org--apply-formula-from {g} "@3$4=vmean(@2$2..@3$3)" 2) 2) 3)"#
+                )
+            ),
+            r#""25""#
+        );
+        assert_eq!(
+            v(
+                &e,
+                &format!(
+                    r#"(nth (nth (org--apply-formula-from {g} "@3$4=vmin(@2$2..@3$3)" 2) 2) 3)"#
+                )
+            ),
+            r#""10""#
+        );
+        assert_eq!(
+            v(
+                &e,
+                &format!(
+                    r#"(nth (nth (org--apply-formula-from {g} "@3$4=vmax(@2$2..@3$3)" 2) 2) 3)"#
+                )
+            ),
+            r#""40""#
+        );
+    }
+
+    #[test]
+    fn org_agenda_redo_preserves_root_and_expands_directory_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "macros_org_agenda_redo_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let org_path = dir.join("todo.org");
+        std::fs::write(
+            &org_path,
+            "* TODO Ship agenda fix\n  SCHEDULED: <2026-06-01 Mon>\n",
+        )
+        .unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+        let org_str = org_path.to_string_lossy().to_string();
+
+        // Open *Org Agenda* from the .org buffer so *org--agenda-root* is captured.
+        let e = engine_at("todo.org", &org_str, "* TODO Ship agenda fix\n", 0, 0);
+        e.set_snapshot(EditorSnapshot {
+            name: "todo.org".into(),
+            path: org_str.clone(),
+            directory: dir_str.clone(),
+            text: Rope::from_str("* TODO Ship agenda fix\n"),
+            ..Default::default()
+        });
+        let initial = e.eval("(org-todo-list)").unwrap().commands;
+        let has_item = |cmds: &[EditorCommand]| {
+            cmds.iter().any(|c| match c {
+                EditorCommand::RenderBuffer { text, .. } => text.contains("Ship agenda fix"),
+                _ => false,
+            })
+        };
+        assert!(
+            has_item(&initial),
+            "initial agenda missing item: {initial:?}"
+        );
+
+        // Switch to *Org Agenda* (no visited file or directory) and press `g` (redo).
+        e.set_snapshot(EditorSnapshot {
+            name: "*Org Agenda*".into(),
+            path: String::new(),
+            directory: String::new(),
+            text: Rope::from_str("TODO Ship agenda fix\n"),
+            ..Default::default()
+        });
+        let redo = e.eval("(org-agenda-redo)").unwrap().commands;
+        assert!(
+            has_item(&redo),
+            "org-agenda-redo wiped *Org Agenda*: {redo:?}"
+        );
+
+        // Directory entries in *org-agenda-files* expand to their .org files.
+        e.eval(&format!("(org-set-agenda-files (list {dir_str:?}))"))
+            .unwrap();
+        let listed = v(&e, "(org--agenda-file-list)");
+        assert!(
+            listed.contains("todo.org"),
+            "expected directory entry to expand to todo.org, got {listed}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

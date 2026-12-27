@@ -29,6 +29,16 @@ impl UserData for SchemeErrorObject {
 }
 
 fn value_to_datum(vm: &VM, value: Value, depth: usize) -> SchemeResult<Datum> {
+    let mut active = std::collections::HashSet::new();
+    value_to_datum_inner(vm, value, depth, &mut active)
+}
+
+fn value_to_datum_inner(
+    vm: &VM,
+    value: Value,
+    depth: usize,
+    active: &mut std::collections::HashSet<u64>,
+) -> SchemeResult<Datum> {
     if depth > 256 {
         return Err(vm.runtime_error("eval: maximum nesting depth exceeded"));
     }
@@ -68,25 +78,53 @@ fn value_to_datum(vm: &VM, value: Value, depth: usize) -> SchemeResult<Datum> {
     }
     if value.is_pair() {
         let mut elems = Vec::new();
+        let mut spine_nodes = Vec::new();
         let mut cur = value;
         while cur.is_pair() {
-            elems.push(value_to_datum(vm, vm.heap.pair_car(cur), depth + 1)?);
+            if !active.insert(cur.raw_bits) {
+                for node in spine_nodes {
+                    active.remove(&node);
+                }
+                return Err(vm.runtime_error("eval: cyclic datum cannot be evaluated"));
+            }
+            spine_nodes.push(cur.raw_bits);
+            match value_to_datum_inner(vm, vm.heap.pair_car(cur), depth + 1, active) {
+                Ok(elem) => elems.push(elem),
+                Err(e) => {
+                    for node in spine_nodes {
+                        active.remove(&node);
+                    }
+                    return Err(e);
+                }
+            }
             cur = vm.heap.pair_cdr(cur);
         }
-        if cur.is_nil() {
-            return Ok(Datum::list(elems, span));
+        let result = if cur.is_nil() {
+            Ok(Datum::list(elems, span))
+        } else {
+            value_to_datum_inner(vm, cur, depth + 1, active)
+                .map(|tail| Datum::new(DatumKind::DottedList(elems, Box::new(tail)), span))
+        };
+        for node in spine_nodes {
+            active.remove(&node);
         }
-        let tail = value_to_datum(vm, cur, depth + 1)?;
-        return Ok(Datum::new(
-            DatumKind::DottedList(elems, Box::new(tail)),
-            span,
-        ));
+        return result;
     }
     if let Some(vec) = vm.heap.as_vector(value) {
+        if !active.insert(value.raw_bits) {
+            return Err(vm.runtime_error("eval: cyclic datum cannot be evaluated"));
+        }
         let mut elems = Vec::with_capacity(vec.len());
         for &e in vec {
-            elems.push(value_to_datum(vm, e, depth + 1)?);
+            match value_to_datum_inner(vm, e, depth + 1, active) {
+                Ok(elem) => elems.push(elem),
+                Err(err) => {
+                    active.remove(&value.raw_bits);
+                    return Err(err);
+                }
+            }
         }
+        active.remove(&value.raw_bits);
         return Ok(Datum::new(DatumKind::Vector(elems), span));
     }
     if let Some(bv) = vm.heap.as_bytevector(value) {

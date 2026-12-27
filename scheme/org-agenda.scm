@@ -409,15 +409,32 @@
 ;; ===========================================================================
 ;; Layer 4 — agenda + capture
 ;; ===========================================================================
-;; The set of files the agenda scans. If unset, every .org file under the
-;; current project (or buffer directory).
+;; The set of files (or directories) the agenda scans. If unset, every .org
+;; file under the current project (or buffer directory). `*org--agenda-root*`
+;; remembers the directory that opened `*Org Agenda*` so refreshing with `g`
+;; (`org-agenda-redo`) inside `*Org Agenda*` does not lose the root.
 (define *org-agenda-files* '())
+(define *org--agenda-root* "")
 (define (org-set-agenda-files lst) (set! *org-agenda-files* lst))
+(define (org--expand-agenda-entry entry)
+  (if (file-directory? entry)
+      (filter (lambda (p) (ends-with? p ".org")) (walk-files entry))
+      (list entry)))
 (define (org--agenda-file-list)
   (if (not (null? *org-agenda-files*))
-      *org-agenda-files*
-      (let ((root (or (project-root (buffer-directory)) (buffer-directory))))
-        (filter (lambda (p) (ends-with? p ".org")) (walk-files root)))))
+      (let loop ((xs *org-agenda-files*) (acc '()))
+        (if (null? xs) acc
+            (loop (cdr xs) (append acc (org--expand-agenda-entry (car xs))))))
+      (let* ((cur-dir (if (equal? (current-buffer) "*Org Agenda*")
+                          ""
+                          (buffer-directory)))
+             (dir (if (not (equal? cur-dir "")) cur-dir *org--agenda-root*))
+             (root (if (equal? dir "") "" (or (project-root dir) dir))))
+        (if (equal? root "")
+            '()
+            (begin
+              (set! *org--agenda-root* root)
+              (filter (lambda (p) (ends-with? p ".org")) (walk-files root)))))))
 
 ;; Every (date . kind) on a planning line, for SCHEDULED then DEADLINE — one
 ;; line may carry both (`DEADLINE: <…> SCHEDULED: <…>`), and the agenda lists
