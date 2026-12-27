@@ -695,6 +695,8 @@ impl VM {
     pub fn list_to_vec(&self, list: Value, context: &str) -> SchemeResult<Vec<Value>> {
         let mut out = Vec::new();
         let mut cur = list;
+        let mut slow = list;
+        let mut step = false;
         while !cur.is_nil() {
             if !cur.is_pair() {
                 return Err(SchemeError::type_err(
@@ -706,6 +708,18 @@ impl VM {
             }
             out.push(self.heap.pair_car(cur));
             cur = self.heap.pair_cdr(cur);
+            if step {
+                slow = self.heap.pair_cdr(slow);
+                if cur.raw_bits == slow.raw_bits {
+                    return Err(SchemeError::type_err(
+                        "proper (acyclic) list",
+                        "cyclic list",
+                        Some(context),
+                        self.current_span(),
+                    ));
+                }
+            }
+            step = !step;
         }
         Ok(out)
     }

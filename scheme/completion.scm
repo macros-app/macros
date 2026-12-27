@@ -34,13 +34,17 @@
 ;; path entirely (strictly LSP-driven completion), set
 ;;   (set-option "completion-capf" "false")
 
-;; A word character for completion purposes: [A-Za-z0-9_-] (by codepoint, so we
-;; don't depend on locale char predicates).
+;; A word character for completion purposes: ASCII [A-Za-z0-9_-] plus Unicode
+;; letters and digits so non-ASCII identifiers (e.g. `café_fn`, `日本語`) stay
+;; intact instead of splitting at accented characters.
 (define (capf-word-char? cp)
   (or (and (>= cp 48) (<= cp 57))     ; 0-9
       (and (>= cp 65) (<= cp 90))     ; A-Z
       (and (>= cp 97) (<= cp 122))    ; a-z
-      (= cp 95) (= cp 45)))           ; _ -
+      (= cp 95) (= cp 45)             ; _ -
+      (and (>= cp 128)
+           (let ((ch (integer->char cp)))
+             (or (char-alphabetic? ch) (char-numeric? ch))))))
 
 ;; Every maximal word token in `text`, in order of appearance.
 (define (capf-buffer-words text)

@@ -78,6 +78,8 @@ fn install_pairs_and_lists(vm: &mut VM) {
         None,
         |vm, args| {
             let mut cur = args[0];
+            let mut slow = args[0];
+            let mut step = false;
             let mut count: i64 = 0;
             while !cur.is_nil() {
                 if !cur.is_pair() {
@@ -90,6 +92,18 @@ fn install_pairs_and_lists(vm: &mut VM) {
                 }
                 cur = vm.heap.pair_cdr(cur);
                 count += 1;
+                if step {
+                    slow = vm.heap.pair_cdr(slow);
+                    if cur.raw_bits == slow.raw_bits {
+                        return Err(SchemeError::type_err(
+                            "proper (acyclic) list",
+                            "cyclic list",
+                            Some("length"),
+                            vm.current_span(),
+                        ));
+                    }
+                }
+                step = !step;
             }
             vm.alloc_with_gc(|h| h.make_int(count))
         },
@@ -186,11 +200,20 @@ fn install_pairs_and_lists(vm: &mut VM) {
             None,
             move |vm, args| {
                 let mut cur = args[1];
+                let mut slow = args[1];
+                let mut step = false;
                 while cur.is_pair() {
                     if eq(vm, args[0], vm.heap.pair_car(cur)) {
                         return Ok(cur);
                     }
                     cur = vm.heap.pair_cdr(cur);
+                    if step {
+                        slow = vm.heap.pair_cdr(slow);
+                        if cur.raw_bits == slow.raw_bits {
+                            return Ok(Value::FALSE);
+                        }
+                    }
+                    step = !step;
                 }
                 Ok(Value::FALSE)
             },
@@ -210,12 +233,21 @@ fn install_pairs_and_lists(vm: &mut VM) {
             None,
             move |vm, args| {
                 let mut cur = args[1];
+                let mut slow = args[1];
+                let mut step = false;
                 while cur.is_pair() {
                     let item = vm.heap.pair_car(cur);
                     if item.is_pair() && eq(vm, args[0], vm.heap.pair_car(item)) {
                         return Ok(item);
                     }
                     cur = vm.heap.pair_cdr(cur);
+                    if step {
+                        slow = vm.heap.pair_cdr(slow);
+                        if cur.raw_bits == slow.raw_bits {
+                            return Ok(Value::FALSE);
+                        }
+                    }
+                    step = !step;
                 }
                 Ok(Value::FALSE)
             },

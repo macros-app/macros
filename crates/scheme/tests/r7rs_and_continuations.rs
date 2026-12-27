@@ -446,3 +446,51 @@ fn number_to_string_preserves_inexact_and_r7rs_special_reals() {
     // Non-decimal radix on an inexact float returns a runtime error (R7RS 6.2.7).
     assert!(engine.eval("(number->string 1.5 16)").is_err());
 }
+
+#[test]
+fn cyclic_lists_terminate_cleanly_in_list_ops_json_and_ffi() {
+    let mut engine = Engine::new();
+
+    // Every list-consuming primitive must reject cyclic lists cleanly instead of OOMing.
+    for expr in [
+        "(let ((c (list 1 2))) (set-cdr! (cdr c) c) (json-stringify c))",
+        "(let ((c (list 1 2))) (set-cdr! (cdr c) c) (length c))",
+        "(let ((c (list 1 2))) (set-cdr! (cdr c) c) (reverse c))",
+        "(let ((c (list 1 2))) (set-cdr! (cdr c) c) (append c '(3)))",
+        "(let ((c (list 1 2))) (set-cdr! (cdr c) c) (apply + c))",
+        "(let ((c (list 1 2))) (set-cdr! (cdr c) c) (list->vector c))",
+    ] {
+        let err = engine.eval(expr).unwrap_err();
+        assert!(
+            err.to_string().contains("cyclic"),
+            "expected cyclic error for {expr}, got: {err}"
+        );
+    }
+
+    // Passing a cyclic list across the Rust FFI Vec<T> boundary returns an error cleanly.
+    let ffi_err: Result<Vec<i64>, _> =
+        engine.eval_as("(let ((c (list 1 2))) (set-cdr! (cdr c) c) c)");
+    assert!(ffi_err.is_err(), "expected FFI error on cyclic list");
+
+    // member/memq/memv and assoc/assq/assv terminate on cyclic lists (found & missing).
+    let search: Vec<bool> = engine
+        .eval_as(
+            r#"
+            (let ((c (list 1 2 3))
+                  (a (list '(x . 10) '(y . 20))))
+              (set-cdr! (cddr c) (cdr c))
+              (set-cdr! (cdr a) a)
+              (list
+                (pair? (member 3 c))
+                (not (member 99 c))
+                (not (memq 99 c))
+                (not (memv 99 c))
+                (equal? (assoc 'y a) '(y . 20))
+                (not (assoc 'missing a))
+                (not (assq 'missing a))
+                (not (assv 'missing a))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(search, vec![true; 8]);
+}

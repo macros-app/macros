@@ -374,6 +374,26 @@ mod helm_lib {
         assert_eq!(v(r#"(imenu-name "def baz(self):")"#), "\"baz\"");
         assert_eq!(v(r#"(imenu-name "class Qux:")"#), "\"Qux\"");
         assert_eq!(
+            v(r#"(imenu-name "pub async fn café_handler() {")"#),
+            "\"café_handler\""
+        );
+        assert_eq!(
+            v(r#"(imenu-name "pub(crate) struct CaféStruct {")"#),
+            "\"CaféStruct\""
+        );
+        assert_eq!(
+            v(r#"(imenu-name "export async function handleItem() {")"#),
+            "\"handleItem\""
+        );
+        assert_eq!(
+            v(r#"(imenu-name "async def fetch_data():")"#),
+            "\"fetch_data\""
+        );
+        assert_eq!(
+            v(r#"(imenu-name "(define-command (my-cmd) ...)")"#),
+            "\"my-cmd\""
+        );
+        assert_eq!(
             v(r#"(if (imenu-name "   x = 1") "hit" "none")"#),
             "\"none\""
         );
@@ -629,6 +649,10 @@ mod capf_lib {
         assert_eq!(
             v(r#"(capf-buffer-words "foo bar, foo_baz qux-1")"#),
             "(\"foo\" \"bar\" \"foo_baz\" \"qux-1\")"
+        );
+        assert_eq!(
+            v(r#"(capf-buffer-words "fn café_fn() { let naïve_var = 1; }")"#),
+            "(\"fn\" \"café_fn\" \"let\" \"naïve_var\" \"1\")"
         );
         // Dedup preserves first-seen order.
         assert_eq!(

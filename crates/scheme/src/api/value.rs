@@ -814,18 +814,12 @@ impl<T: FromSchemeVal> FromSchemeVal for Vec<T> {
             return Ok(Vec::new());
         }
         if val.is_pair() {
-            let mut raw = Vec::new();
-            let mut cur = val;
-            while cur.is_pair() {
-                raw.push(vm.heap.pair_car(cur));
-                cur = vm.heap.pair_cdr(cur);
-            }
-            if !cur.is_nil() {
-                return Err(SchemeError::ffi(format!(
+            let raw = vm.list_to_vec(val, "ffi list").map_err(|_| {
+                SchemeError::ffi(format!(
                     "Expected proper list or vector, got {}",
                     vm.format_value(val, true)
-                )));
-            }
+                ))
+            })?;
             return raw.into_iter().map(|v| T::from_vm_val(vm, v)).collect();
         }
         if let Some(elems) = vm.heap.as_vector(val).cloned() {

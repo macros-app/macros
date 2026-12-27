@@ -235,7 +235,7 @@
 ;; A language-agnostic scan for common definition forms; reuses helm-occur-goto.
 (define (imenu-name line)
   (let ((m (regexp-captures
-             "^\\s*\\(?(?:define|defun|fn|def|function|func|fun|class|struct|type|impl|trait|enum|interface|module|package)\\s+\\(?([A-Za-z0-9_*!?<>=.+-]+)"
+             "^\\s*\\(?(?:(?:pub(?:\\([^)]*\\))?|export|default|async|unsafe|const|static|public|private|protected|abstract|override|extern(?:\\s+\"[^\"]*\")?)\\s+)*(?:define-command|define-syntax|define|defun|defmacro|fn|def|function|func|fun|class|struct|type|impl|trait|enum|interface|module|package)\\s+\\(?([\\p{L}\\p{N}_*!?<>=.+-]+)"
              line)))
     (if (null? m) #f (nth m 1))))
 (define (imenu-candidates)
