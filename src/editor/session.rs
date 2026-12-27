@@ -499,6 +499,7 @@ impl Editor {
             .unwrap_or_default();
         self.layout = layout;
         self.panes = panes;
+        self.zoomed_pane = None;
         self.pane_bounds.clear();
         self.pane_card_bounds.borrow_mut().clear();
         self.selected_pane = target;
@@ -548,6 +549,7 @@ impl Editor {
                     panes: Vec::new(),
                     layout: WindowLayout::Leaf(0),
                     selected_pane: 0,
+                    zoomed_pane: None,
                     last_pane: None,
                     next_pane_id: 1,
                     winner: winner::Winner::default(),
@@ -558,6 +560,7 @@ impl Editor {
                     panes,
                     layout,
                     selected_pane: target,
+                    zoomed_pane: None,
                     last_pane: None,
                     next_pane_id,
                     winner: winner::Winner::default(),
@@ -579,6 +582,7 @@ impl Editor {
         self.layout = layout;
         self.panes = panes;
         self.selected_pane = target;
+        self.zoomed_pane = None;
         self.last_pane = None;
         self.next_pane_id = next_pane_id;
         self.winner = winner::Winner::default();

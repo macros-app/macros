@@ -1013,6 +1013,9 @@ pub struct Editor {
     layout: WindowLayout,
     /// The selected pane's id — where editing and the cursor live.
     selected_pane: usize,
+    /// If set, this pane is zoomed to fill the entire frame of the active tab
+    /// group while preserving the underlying split `layout` and `panes`.
+    zoomed_pane: Option<usize>,
     /// The previously selected pane, for `C-w p`.
     last_pane: Option<usize>,
     /// Monotonic id source for new panes.
@@ -1219,6 +1222,7 @@ struct WorkspaceTab {
     panes: Vec<Pane>,
     layout: WindowLayout,
     selected_pane: usize,
+    zoomed_pane: Option<usize>,
     last_pane: Option<usize>,
     next_pane_id: usize,
     winner: winner::Winner,
@@ -1853,6 +1857,7 @@ impl Editor {
                 panes: Vec::new(),
                 layout: WindowLayout::Leaf(0),
                 selected_pane: 0,
+                zoomed_pane: None,
                 last_pane: None,
                 next_pane_id: 1,
                 winner: winner::Winner::default(),
@@ -1862,6 +1867,7 @@ impl Editor {
             panes: vec![Pane::new(0, "*scratch*".to_string(), 0, px(0.))],
             layout: WindowLayout::Leaf(0),
             selected_pane: 0,
+            zoomed_pane: None,
             last_pane: None,
             next_pane_id: 1,
             pane_bounds: Vec::new(),

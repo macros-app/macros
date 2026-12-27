@@ -103,7 +103,7 @@ impl Render for Editor {
             .when(self.pane_drag.as_ref().is_some_and(|d| d.active), |d| {
                 d.cursor(CursorStyle::ClosedHand)
             })
-            .child(self.render_layout(&self.layout, &[], cx))
+            .child(self.render_active_layout(cx))
             .when_some(self.render_pane_drag_ghost(cx), |d, ghost| d.child(ghost))
     }
 }

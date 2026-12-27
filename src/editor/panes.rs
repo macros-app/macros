@@ -36,6 +36,72 @@ pub(super) fn is_dired_file_tree_doc(doc: &Document) -> bool {
     bare.eq_ignore_ascii_case("*dired-sidebar*")
 }
 
+/// Delay before showing a hover tooltip on a buffer-title icon button.
+const PANE_ICON_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
+
+/// Theme-aware tooltip pill shown when hovering a buffer-title icon.
+struct IconTooltip {
+    text: SharedString,
+}
+
+impl gpui::Render for IconTooltip {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let theme = cx.global::<Theme>();
+        let fg = theme.foreground();
+        let bg = theme.color("mode-line-bg", theme.title_bar_pill_bg());
+        let dim = theme.color("dim", fg);
+        let mut hairline = dim;
+        hairline.alpha *= 0.4;
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let dark = crate::glass::is_dark(bg);
+
+        let mut pill = div()
+            .px(px(8.))
+            .py(px(4.))
+            .whitespace_nowrap()
+            .text_size(px(11.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(fg)
+            .child(self.text.clone());
+
+        if glass {
+            pill = pill
+                .backdrop_blur(crate::glass::OVERLAY_BLUR)
+                .bg(crate::glass::floating_fill(bg, true))
+                .border_1()
+                .border_color(crate::glass::floating_border(dark, hairline, true))
+                .rounded(px(6.))
+                .rounded_smoothing_ios()
+                .shadow(crate::glass::floating_shadows(dark));
+        } else {
+            pill = pill
+                .bg(bg)
+                .border_1()
+                .border_color(hairline)
+                .rounded(px(6.))
+                .shadow_sm();
+        }
+
+        // Offset slightly below the cursor so the pointer does not obscure the label.
+        div().pt(px(16.)).px(px(4.)).child(pill)
+    }
+}
+
+fn pane_icon_tooltip(
+    label: &'static str,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    move |_window, cx| {
+        cx.new(|_| IconTooltip {
+            text: SharedString::from(label),
+        })
+        .into()
+    }
+}
+
 /// The axis a split divides its area along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SplitAxis {
@@ -696,12 +762,14 @@ impl Editor {
         let saved_panes = std::mem::take(&mut self.panes);
         let saved_layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
         let saved_selected = self.selected_pane;
+        let saved_zoomed = self.zoomed_pane;
         let saved_last = self.last_pane;
         let saved_next = self.next_pane_id;
         let saved_winner = std::mem::take(&mut self.winner);
         self.workspace_tabs[cur].panes = saved_panes;
         self.workspace_tabs[cur].layout = saved_layout;
         self.workspace_tabs[cur].selected_pane = saved_selected;
+        self.workspace_tabs[cur].zoomed_pane = saved_zoomed;
         self.workspace_tabs[cur].last_pane = saved_last;
         self.workspace_tabs[cur].next_pane_id = saved_next;
         self.workspace_tabs[cur].winner = saved_winner;
@@ -712,6 +780,7 @@ impl Editor {
             WindowLayout::Leaf(0),
         );
         self.selected_pane = self.workspace_tabs[target_idx].selected_pane;
+        self.zoomed_pane = self.workspace_tabs[target_idx].zoomed_pane;
         self.last_pane = self.workspace_tabs[target_idx].last_pane;
         self.next_pane_id = self.workspace_tabs[target_idx].next_pane_id;
         self.winner = std::mem::take(&mut self.workspace_tabs[target_idx].winner);
@@ -792,6 +861,9 @@ impl Editor {
         };
         self.swap_workspace_tab_state(ws_idx);
         self.selected_pane = pane_id;
+        if self.zoomed_pane.is_some_and(|z| z != pane_id) {
+            self.clear_zoom();
+        }
         self.sync_active_buffer_to_selected_pane_ex(deliberate, cx);
         self.sync_tab_groups();
         cx.notify();
@@ -823,6 +895,9 @@ impl Editor {
             self.swap_workspace_tab_state(target_idx);
             if let Some(pane_id) = self.pane_showing_buffer(name) {
                 self.selected_pane = pane_id;
+                if self.zoomed_pane.is_some_and(|z| z != pane_id) {
+                    self.clear_zoom();
+                }
                 self.sync_active_buffer_to_selected_pane_ex(true, cx);
                 self.sync_tab_groups();
                 cx.notify();
@@ -839,6 +914,9 @@ impl Editor {
                 self.save_selected_pane();
                 self.last_pane = Some(self.selected_pane);
                 self.selected_pane = pane_id;
+                if self.zoomed_pane.is_some_and(|z| z != pane_id) {
+                    self.clear_zoom();
+                }
                 self.sync_active_buffer_to_selected_pane_ex(true, cx);
                 self.sync_tab_groups();
             }
@@ -891,6 +969,7 @@ impl Editor {
         self.workspace_tabs[cur].layout =
             std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
         self.workspace_tabs[cur].selected_pane = self.selected_pane;
+        self.workspace_tabs[cur].zoomed_pane = self.zoomed_pane;
         self.workspace_tabs[cur].last_pane = self.last_pane;
         self.workspace_tabs[cur].next_pane_id = self.next_pane_id;
         self.workspace_tabs[cur].winner = std::mem::take(&mut self.winner);
@@ -902,6 +981,7 @@ impl Editor {
             panes: Vec::new(),
             layout: WindowLayout::Leaf(0),
             selected_pane: 0,
+            zoomed_pane: None,
             last_pane: None,
             next_pane_id: 1,
             winner: winner::Winner::default(),
@@ -911,6 +991,7 @@ impl Editor {
         self.mark_pane_ephemeral(0);
         self.layout = WindowLayout::Leaf(0);
         self.selected_pane = 0;
+        self.zoomed_pane = None;
         self.last_pane = None;
         self.next_pane_id = 1;
         self.pane_bounds.clear();
@@ -1257,9 +1338,14 @@ impl Editor {
 
     /// The pane whose painted bounds contain `pos` (existing panes only).
     pub(super) fn pane_at_position(&self, pos: Point<Pixels>) -> Option<usize> {
+        let zoomed = self.zoomed_pane();
         self.pane_bounds
             .iter()
-            .find(|(id, b)| b.contains(&pos) && self.panes.iter().any(|p| p.id == *id))
+            .find(|(id, b)| {
+                zoomed.is_none_or(|z| *id == z)
+                    && b.contains(&pos)
+                    && self.panes.iter().any(|p| p.id == *id)
+            })
             .map(|(id, _)| *id)
     }
 
@@ -1270,6 +1356,9 @@ impl Editor {
         source_pane: usize,
         pos: Point<Pixels>,
     ) -> Option<(usize, DropZone)> {
+        if self.zoomed_pane().is_some() {
+            return None;
+        }
         let card_bounds = self.pane_card_bounds.borrow();
         if let Some((&id, &bounds)) = card_bounds.iter().find(|&(&id, b)| {
             id != source_pane && b.contains(&pos) && self.panes.iter().any(|p| p.id == id)
@@ -1301,6 +1390,7 @@ impl Editor {
         {
             return;
         }
+        self.clear_zoom();
         let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(source_pane));
         self.layout = layout.move_to_split(source_pane, target_pane, zone);
         self.select_pane(source_pane, cx);
@@ -1349,6 +1439,7 @@ impl Editor {
             self.cursor_offset(),
             self.active.scroll_offset,
         ));
+        self.clear_zoom();
         let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(self.selected_pane));
         self.layout = layout.split(self.selected_pane, axis, new_id, ratio);
         self.sync_tab_groups();
@@ -1385,6 +1476,9 @@ impl Editor {
         }
         self.save_selected_pane();
         self.last_pane = Some(self.selected_pane);
+        if self.zoomed_pane.is_some_and(|z| z != id) {
+            self.clear_zoom();
+        }
         let target_buffer = self.pane(id).map(|p| p.buffer.clone()).unwrap_or_default();
         let restore = self.pane(id).map(|p| (p.point, p.scroll));
         self.selected_pane = id;
@@ -1444,18 +1538,21 @@ impl Editor {
 
     /// `C-w =` / `balance-windows`.
     pub(super) fn balance_windows(&mut self, cx: &mut Context<Self>) {
+        self.clear_zoom();
         self.layout.balance();
         cx.notify();
     }
 
     /// `C-w _` (height) / `C-w |` (width).
     pub(super) fn maximize_window(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+        self.clear_zoom();
         self.layout.maximize(self.selected_pane, axis);
         cx.notify();
     }
 
     /// `C-w H/J/K/L`: move the window to the far left/bottom/top/right.
     pub(super) fn move_window_far(&mut self, dir: Dir, cx: &mut Context<Self>) {
+        self.clear_zoom();
         let cur = self.selected_pane;
         let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(cur));
         self.layout = layout.move_far(cur, dir);
@@ -1469,6 +1566,7 @@ impl Editor {
         if leaves.len() < 2 {
             return;
         }
+        self.clear_zoom();
         let cur = self.selected_pane;
         let pos = leaves.iter().position(|&id| id == cur).unwrap_or(0);
         let other = leaves[(pos + 1) % leaves.len()];
@@ -1484,6 +1582,7 @@ impl Editor {
         if n < 2 {
             return;
         }
+        self.clear_zoom();
         // The window at place i moves to place i+1 (downward) or i-1.
         let map: HashMap<usize, usize> = (0..n)
             .map(|i| {
@@ -1574,6 +1673,9 @@ impl Editor {
             self.layout = l;
         }
         self.panes.retain(|p| p.id != removed);
+        if self.zoomed_pane == Some(removed) || self.layout.leaves().len() < 2 {
+            self.clear_zoom();
+        }
         self.pane_bounds.retain(|(id, _)| *id != removed);
         self.pane_card_bounds.borrow_mut().remove(&removed);
         if self.hovered_pane_title == Some(removed) {
@@ -1593,6 +1695,7 @@ impl Editor {
     pub(super) fn delete_other_windows(&mut self, cx: &mut Context<Self>) {
         self.save_selected_pane();
         let keep = self.selected_pane;
+        self.zoomed_pane = None;
         self.panes.retain(|p| p.id == keep);
         self.pane_card_bounds
             .borrow_mut()
@@ -1609,7 +1712,9 @@ impl Editor {
     /// Enlarge/shrink the selected window along an axis (Emacs `enlarge-window`
     /// etc.): nudge the nearest matching split's ratio toward/away from this pane.
     pub(super) fn resize_window(&mut self, axis: SplitAxis, delta: f32, cx: &mut Context<Self>) {
-        if self.layout.resize(self.selected_pane, axis, delta) {
+        let was_zoomed = self.zoomed_pane.is_some();
+        self.clear_zoom();
+        if self.layout.resize(self.selected_pane, axis, delta) || was_zoomed {
             cx.notify();
         }
     }
@@ -1689,11 +1794,49 @@ impl Editor {
         }
     }
 
-    /// Collapse all other panes, leaving only `pane_id` (invoked from its
-    /// header button — same as `C-x 1` / `delete-other-windows`).
-    fn pane_header_collapse(&mut self, pane_id: usize, cx: &mut Context<Self>) {
+    /// The currently zoomed pane in the active tab group, if zoom is active
+    /// and still valid (more than one pane exists and the zoomed pane is in
+    /// the layout).
+    pub(super) fn zoomed_pane(&self) -> Option<usize> {
+        let id = self.zoomed_pane?;
+        (self.layout.leaves().len() > 1 && self.layout.contains(id) && self.pane(id).is_some())
+            .then_some(id)
+    }
+
+    /// Exit pane zoom for the active tab group and reset stale painted bounds.
+    fn clear_zoom(&mut self) {
+        if self.zoomed_pane.take().is_some() {
+            self.pane_bounds.clear();
+            self.pane_card_bounds.borrow_mut().clear();
+        }
+    }
+
+    /// Toggle full-frame zoom for `pane_id` within the active tab group
+    /// (invoked from the pane header's zoom button). Zooming expands `pane_id`
+    /// to fill the frame for this tab group while preserving the split layout;
+    /// clicking it again restores the split layout.
+    pub(super) fn pane_header_toggle_zoom(&mut self, pane_id: usize, cx: &mut Context<Self>) {
+        if self.pane(pane_id).is_none() {
+            return;
+        }
+        if self.zoomed_pane() == Some(pane_id) {
+            self.clear_zoom();
+            cx.notify();
+            return;
+        }
         self.select_pane(pane_id, cx);
-        self.delete_other_windows(cx);
+        if self.layout.leaves().len() < 2 {
+            self.clear_zoom();
+            return;
+        }
+        self.zoomed_pane = Some(pane_id);
+        self.resizing = None;
+        self.pane_drag = None;
+        self.pane_bounds.retain(|(id, _)| *id == pane_id);
+        self.pane_card_bounds
+            .borrow_mut()
+            .retain(|&id, _| id == pane_id);
+        cx.notify();
     }
 
     /// Close `pane_id`'s current buffer (always killing the buffer, never just
@@ -1725,10 +1868,10 @@ impl Editor {
     }
 
     /// Per-buffer title header bar inside a beveled buffer card: displays that
-    /// pane's mode-line segments on the left and split-right / split-down /
-    /// collapse / close icon buttons on the right. The dired file-tree view
-    /// buffer (`*dired-sidebar*`) gets a special icon-only header with no
-    /// title text and no right-side action icons.
+    /// pane's mode-line segments on the left and grid-toggle / split-right /
+    /// split-down / zoom / close icon buttons (with hover tooltips) on the right.
+    /// The dired file-tree view buffer (`*dired-sidebar*`) gets a special
+    /// icon-only header with no title text and no right-side action icons.
     fn render_pane_header(
         &self,
         pane_id: usize,
@@ -1739,6 +1882,7 @@ impl Editor {
         let foreground = theme.foreground();
         let mode_line_fg = theme.color("mode-line-fg", foreground);
         let dark = theme.background().lightness < 0.5;
+        let is_zoomed = self.zoomed_pane() == Some(pane_id);
         let pane_doc = self.pane_doc(pane_id);
         let minimal_header = self.pane_has_minimal_icon_only_header(pane_id);
         let pane_icon = self.pane_tab_icon(pane_id);
@@ -1757,13 +1901,19 @@ impl Editor {
         let pill_bg = foreground.opacity(if dark { 0.13 } else { 0.08 });
         let pill_border = foreground.opacity(if dark { 0.09 } else { 0.10 });
         let move_icon_fg = foreground.opacity(0.88);
+        let can_drag_move = pane_count > 1 && !is_zoomed && self.pane_drag.is_none();
 
         let icon_slot = div()
+            .id(("pane-move-icon", pane_id))
             .size(px(22.))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
+            .when(can_drag_move, |d| {
+                d.tooltip(pane_icon_tooltip("Drag to Move"))
+                    .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+            })
             .child(if show_move_pill {
                 gpui::svg()
                     .path("icons/move.svg")
@@ -1898,30 +2048,46 @@ impl Editor {
 
         if !minimal_header {
             let icon_fg = foreground.opacity(0.55);
-            let collapse_fg = if pane_count > 1 {
+            let can_zoom = pane_count > 1 || is_zoomed;
+            let icon_hover_fg = foreground.opacity(0.95);
+            let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
+            let active_btn_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
+            let zoom_fg = if is_zoomed {
+                icon_hover_fg
+            } else if can_zoom {
                 icon_fg
             } else {
                 foreground.opacity(0.22)
             };
-            let icon_hover_fg = foreground.opacity(0.95);
-            let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
 
             let icon_btn =
                 |id_tag: &'static str,
                  icon: &'static str,
+                 tooltip_label: &'static str,
                  color: gpui::Hsla,
+                 active: bool,
+                 enabled: bool,
                  action: fn(&mut Editor, usize, &mut Context<Editor>)| {
                     let group: SharedString = format!("pane-hdr-{pane_id}-{id_tag}").into();
-                    div()
+                    let mut svg = gpui::svg().path(icon).size(px(13.)).text_color(color);
+                    if enabled {
+                        svg = svg.group_hover(group.clone(), move |s| s.text_color(icon_hover_fg));
+                    }
+                    let mut btn = div()
                         .id((id_tag, pane_id))
-                        .group(group.clone())
+                        .group(group)
                         .size(px(22.))
                         .rounded(px(5.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.bg(icon_hover_bg))
+                        .cursor(if enabled {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::Arrow
+                        })
+                        .tooltip(pane_icon_tooltip(tooltip_label))
+                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _window, cx| {
@@ -1929,19 +2095,19 @@ impl Editor {
                                 cx.stop_propagation();
                             }),
                         )
-                        .child(
-                            gpui::svg()
-                                .path(icon)
-                                .size(px(13.))
-                                .text_color(color)
-                                .group_hover(group, move |s| s.text_color(icon_hover_fg)),
-                        )
+                        .child(svg);
+                    if enabled {
+                        btn = btn.hover(move |s| s.bg(icon_hover_bg));
+                    }
+                    if active {
+                        btn = btn.bg(active_btn_bg);
+                    }
+                    btn
                 };
 
             let show_grid_toggle =
                 self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
             let is_grid_active = pane_doc.grid.is_some();
-            let grid_active_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
 
             let mut actions = div()
                 .flex_none()
@@ -1950,64 +2116,63 @@ impl Editor {
                 .items_center()
                 .gap(px(2.));
             if show_grid_toggle {
-                let group: SharedString = format!("pane-hdr-{pane_id}-pane-grid-toggle").into();
-                let fg = if is_grid_active {
-                    icon_hover_fg
-                } else {
-                    icon_fg
-                };
-                let mut btn = div()
-                    .id(("pane-grid-toggle", pane_id))
-                    .group(group.clone())
-                    .size(px(22.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(icon_hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _window, cx| {
-                            this.pane_header_toggle_grid(pane_id, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        gpui::svg()
-                            .path("icons/grid.svg")
-                            .size(px(13.))
-                            .text_color(fg)
-                            .group_hover(group, move |s| s.text_color(icon_hover_fg)),
-                    );
-                if is_grid_active {
-                    btn = btn.bg(grid_active_bg);
-                }
-                actions = actions.child(btn);
+                actions = actions.child(icon_btn(
+                    "pane-grid-toggle",
+                    "icons/grid.svg",
+                    if is_grid_active {
+                        "View as Text"
+                    } else {
+                        "View as Grid"
+                    },
+                    if is_grid_active {
+                        icon_hover_fg
+                    } else {
+                        icon_fg
+                    },
+                    is_grid_active,
+                    true,
+                    Self::pane_header_toggle_grid,
+                ));
             }
             let actions = actions
                 .child(icon_btn(
                     "pane-split-right",
                     "icons/split-right.svg",
+                    "Split Right",
                     icon_fg,
+                    false,
+                    true,
                     |this, id, cx| this.pane_header_split(id, SplitAxis::Horizontal, cx),
                 ))
                 .child(icon_btn(
                     "pane-split-down",
                     "icons/split-down.svg",
+                    "Split Down",
                     icon_fg,
+                    false,
+                    true,
                     |this, id, cx| this.pane_header_split(id, SplitAxis::Vertical, cx),
                 ))
                 .child(icon_btn(
-                    "pane-collapse",
-                    "icons/maximize-2.svg",
-                    collapse_fg,
-                    Self::pane_header_collapse,
+                    "pane-zoom",
+                    if is_zoomed {
+                        "icons/minimize-2.svg"
+                    } else {
+                        "icons/maximize-2.svg"
+                    },
+                    if is_zoomed { "Unzoom" } else { "Zoom" },
+                    zoom_fg,
+                    is_zoomed,
+                    can_zoom,
+                    Self::pane_header_toggle_zoom,
                 ))
                 .child(icon_btn(
                     "pane-close",
                     "icons/x.svg",
+                    "Close",
                     icon_fg,
+                    false,
+                    true,
                     Self::pane_header_close,
                 ));
             header = header.child(actions);
@@ -2076,6 +2241,17 @@ impl Editor {
             .priority(10)
             .into_any_element(),
         )
+    }
+
+    /// Render the active tab group's layout — either the single zoomed pane
+    /// filling the full frame or the full split-pane tree.
+    pub(super) fn render_active_layout(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if let Some(zoomed) = self.zoomed_pane() {
+            let leaf = WindowLayout::Leaf(zoomed);
+            self.render_layout(&leaf, &[], cx)
+        } else {
+            self.render_layout(&self.layout, &[], cx)
+        }
     }
 
     /// Recursively render the split layout into nested flex containers. `path`
@@ -3712,7 +3888,7 @@ mod tests {
             assert_eq!(
                 e.layout.leaves().len(),
                 2,
-                "*dired-sidebar* header must not render right-side split/collapse/close buttons"
+                "*dired-sidebar* header must not render right-side split/zoom/close buttons"
             );
             assert!(e.doc("*dired-sidebar*").is_some());
         });
@@ -3727,6 +3903,284 @@ mod tests {
             assert_eq!(e.layout.leaves().len(), 1);
             assert!(e.doc("main.rs").is_none());
             assert_eq!(e.active.name, "*dired-sidebar*");
+        });
+    }
+
+    #[gpui::test]
+    fn pane_header_zoom_expands_full_frame_and_toggles_back(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+
+        // Single pane: toggling zoom is a no-op.
+        ed.update(vcx, |e, cx| {
+            e.switch_to_doc(make_document("left.rs".into(), None, "left\n"));
+            let solo = e.selected_pane;
+            e.pane_header_toggle_zoom(solo, cx);
+            assert_eq!(e.zoomed_pane(), None);
+        });
+
+        // Split horizontally with a custom ratio (0.35 / 0.65).
+        let (left_id, right_id) = ed.update(vcx, |e, cx| {
+            e.split_window_ratio(SplitAxis::Horizontal, 0.35, cx);
+            let leaves = e.layout.leaves();
+            let left = leaves[0];
+            let right = leaves[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("right.rs".into(), None, "right\n"));
+            e.select_pane(left, cx);
+            (left, right)
+        });
+        vcx.update(|window, _| window.refresh());
+
+        let (initial_left, initial_right, full_width) = ed.read_with(vcx, |e, _| {
+            let cards = e.pane_card_bounds.borrow();
+            let b_left = *cards.get(&left_id).expect("left card painted");
+            let b_right = *cards.get(&right_id).expect("right card painted");
+            let total = f32::from(b_right.right()) - f32::from(b_left.left());
+            (b_left, b_right, total)
+        });
+        assert!(f32::from(initial_right.size.width) < full_width - 20.0);
+
+        // Zoom the right pane (even though left was selected).
+        ed.update(vcx, |e, cx| {
+            e.pane_header_toggle_zoom(right_id, cx);
+        });
+        vcx.update(|window, _| window.refresh());
+
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(e.zoomed_pane(), Some(right_id));
+            assert_eq!(e.selected_pane, right_id);
+            assert_eq!(e.active.name, "right.rs");
+            // Underlying split tree and panes remain intact.
+            assert_eq!(e.layout.leaves(), vec![left_id, right_id]);
+            assert_eq!(e.panes.len(), 2);
+
+            let cards = e.pane_card_bounds.borrow();
+            assert!(!cards.contains_key(&left_id), "hidden pane cleared");
+            let zoomed_bounds = *cards.get(&right_id).expect("zoomed card painted");
+            assert!(
+                (f32::from(zoomed_bounds.size.width) - full_width).abs() < 2.0,
+                "zoomed width {:?} should fill frame width {full_width}",
+                zoomed_bounds.size.width
+            );
+            // Clicks in the left half of the frame hit the zoomed pane, not hidden left_id.
+            let left_center = point(
+                px((f32::from(initial_left.left()) + f32::from(initial_left.right())) * 0.5),
+                px((f32::from(initial_left.top()) + f32::from(initial_left.bottom())) * 0.5),
+            );
+            assert_eq!(e.pane_at_position(left_center), Some(right_id));
+            assert_eq!(e.pane_drag_target_at(right_id, left_center), None);
+        });
+
+        // Clicking zoom again restores the original split layout and ratio.
+        ed.update(vcx, |e, cx| {
+            e.pane_header_toggle_zoom(right_id, cx);
+        });
+        vcx.update(|window, _| window.refresh());
+
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(e.zoomed_pane(), None);
+            assert_eq!(e.selected_pane, right_id);
+            assert!(
+                matches!(e.layout, WindowLayout::Split { ratio, .. } if (ratio - 0.35).abs() < 1e-6),
+                "split ratio preserved across zoom/unzoom"
+            );
+            let cards = e.pane_card_bounds.borrow();
+            let restored_left = *cards.get(&left_id).expect("left card restored");
+            let restored_right = *cards.get(&right_id).expect("right card restored");
+            assert!(
+                (f32::from(restored_left.size.width) - f32::from(initial_left.size.width)).abs()
+                    < 2.0
+            );
+            assert!(
+                (f32::from(restored_right.size.width) - f32::from(initial_right.size.width)).abs()
+                    < 2.0
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn pane_zoom_is_scoped_per_tab_group_and_clears_on_layout_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+
+        ed.update(cx, |e, cx| {
+            // Tab Group 1: split `a.rs` | `b.rs`, zoom `b.rs`.
+            e.switch_to_doc(make_document("a.rs".into(), None, "a\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let pane_a = e.layout.leaves()[0];
+            let pane_b = e.layout.leaves()[1];
+            e.select_pane(pane_b, cx);
+            e.switch_to_doc(make_document("b.rs".into(), None, "b\n"));
+            let ws1_id = e.workspace_tabs[e.active_workspace_idx].id;
+
+            e.pane_header_toggle_zoom(pane_b, cx);
+            assert_eq!(e.zoomed_pane(), Some(pane_b));
+
+            // Tab Group 2: fresh splits start unzoomed without affecting Tab Group 1.
+            e.new_workspace_tab(cx);
+            e.switch_to_doc(make_document("c.rs".into(), None, "c\n"));
+            e.split_window(SplitAxis::Vertical, cx);
+            let pane_c = e.layout.leaves()[0];
+            let pane_d = e.layout.leaves()[1];
+            e.select_pane(pane_d, cx);
+            e.switch_to_doc(make_document("d.rs".into(), None, "d\n"));
+            let ws2_id = e.workspace_tabs[e.active_workspace_idx].id;
+            assert_eq!(e.zoomed_pane(), None);
+
+            // Switching back to Tab Group 1 preserves its zoomed pane.
+            e.switch_workspace_tab(ws1_id, cx);
+            assert_eq!(e.zoomed_pane(), Some(pane_b));
+            assert_eq!(e.selected_pane, pane_b);
+
+            // Tab Group 2 can independently zoom `c.rs`.
+            e.switch_workspace_tab(ws2_id, cx);
+            e.pane_header_toggle_zoom(pane_c, cx);
+            assert_eq!(e.zoomed_pane(), Some(pane_c));
+
+            // Switching back to Tab Group 1 still shows `pane_b` zoomed.
+            e.switch_workspace_tab(ws1_id, cx);
+            assert_eq!(e.zoomed_pane(), Some(pane_b));
+
+            // Focusing another pane in Tab Group 1 unzooms so the focused pane is visible.
+            e.select_pane(pane_a, cx);
+            assert_eq!(e.zoomed_pane(), None);
+            assert_eq!(e.selected_pane, pane_a);
+
+            // Splitting while zoomed unzooms so the new split is immediately visible.
+            e.pane_header_toggle_zoom(pane_a, cx);
+            assert_eq!(e.zoomed_pane(), Some(pane_a));
+            e.split_window(SplitAxis::Vertical, cx);
+            assert_eq!(e.zoomed_pane(), None);
+            assert_eq!(e.layout.leaves().len(), 3);
+
+            // Deleting the zoomed pane clears zoom cleanly.
+            e.pane_header_toggle_zoom(pane_a, cx);
+            assert_eq!(e.zoomed_pane(), Some(pane_a));
+            e.delete_window(cx);
+            assert_eq!(e.zoomed_pane(), None);
+            assert_eq!(e.layout.leaves().len(), 2);
+
+            // Tab Group 2's zoom state remained untouched throughout.
+            e.switch_workspace_tab(ws2_id, cx);
+            assert_eq!(e.zoomed_pane(), Some(pane_c));
+        });
+    }
+
+    #[gpui::test]
+    fn pane_header_zoom_button_click_and_tooltip_render_cleanly(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, make_document};
+        use crate::settings::{OptionValue, Settings};
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+        };
+
+        crate::editor::test_context(cx);
+        let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+
+        let (left_id, right_id) = ed.update(vcx, |e, cx| {
+            e.switch_to_doc(make_document("left.rs".into(), None, "left\n"));
+            e.split_window(SplitAxis::Horizontal, cx);
+            let leaves = e.layout.leaves();
+            let left = leaves[0];
+            let right = leaves[1];
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("right.rs".into(), None, "right\n"));
+            (left, right)
+        });
+        vcx.update(|window, _| window.refresh());
+
+        // Locate the zoom button in `right_id`'s header:
+        // Header has pr(10), actions has 4x 22px buttons with 2px gaps:
+        // [split-right][gap 2][split-down][gap 2][zoom][gap 2][close]
+        // Close button center is ~21px from right edge; zoom button center is ~45px from right edge.
+        let zoom_btn_pos = ed.read_with(vcx, |e, _| {
+            let b = *e.pane_card_bounds.borrow().get(&right_id).unwrap();
+            point(b.right() - px(45.), b.top() + px(17.))
+        });
+
+        // Hover over the zoom button and advance past tooltip delay to exercise IconTooltip render.
+        vcx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: zoom_btn_pos,
+                    modifiers: Modifiers::default(),
+                    pressed_button: None,
+                }),
+                cx,
+            );
+        });
+        vcx.background_executor
+            .advance_clock(super::PANE_ICON_TOOLTIP_DELAY + std::time::Duration::from_millis(50));
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+
+        // Click the zoom button -> zooms `right_id`.
+        let click = |vcx: &mut gpui::VisualTestContext, pos: gpui::Point<gpui::Pixels>| {
+            vcx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+        };
+
+        click(vcx, zoom_btn_pos);
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(e.zoomed_pane(), Some(right_id));
+            assert!(!e.pane_card_bounds.borrow().contains_key(&left_id));
+        });
+
+        // Exercise non-glass tooltip rendering on the zoomed button ("Unzoom").
+        vcx.update(|_window, cx| {
+            cx.global_mut::<Settings>()
+                .set("liquid-glass".into(), OptionValue::Bool(false));
+        });
+        vcx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: zoom_btn_pos,
+                    modifiers: Modifiers::default(),
+                    pressed_button: None,
+                }),
+                cx,
+            );
+        });
+        vcx.background_executor
+            .advance_clock(super::PANE_ICON_TOOLTIP_DELAY + std::time::Duration::from_millis(50));
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+
+        // Click the zoom button again -> unzooms back to both panes.
+        click(vcx, zoom_btn_pos);
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(e.zoomed_pane(), None);
+            let cards = e.pane_card_bounds.borrow();
+            assert!(cards.contains_key(&left_id));
+            assert!(cards.contains_key(&right_id));
         });
     }
 }
