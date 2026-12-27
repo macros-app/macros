@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::bytecode::{Compiler, OpCode, Prototype, PrototypeJitState};
 use crate::frontend::parser::Parser;
 use crate::frontend::{SchemeError, SchemeResult, SourceSpan, StackFrameInfo};
-use crate::jit::{ARM64BaselineJIT, JITStatistics, JITTieringConfig};
+use crate::jit::{ARM64BaselineJIT, JITStatistics, JITTieringConfig, MAX_NATIVE_JIT_DEPTH};
 use crate::macros::MacroExpander;
 use crate::stdlib::StandardLibrary;
 #[cfg(feature = "network")]
@@ -93,6 +93,10 @@ pub struct VM {
     pub jit_states: Vec<PrototypeJitState>,
     pub active_jit_prototypes: Vec<u32>,
     pub jit_global_dependents: HashMap<u32, Vec<u32>>,
+    /// When a recursive JIT call hits `MAX_NATIVE_JIT_DEPTH` while the VM still
+    /// has remaining `sandbox.max_call_depth` headroom, defer JIT re-entry until
+    /// `frames.len()` unwinds below this depth so the heap VM stack finishes cleanly.
+    jit_depth_fallback_until_frame: Option<usize>,
     gc_roots_buf: Vec<Value>,
 }
 
@@ -180,6 +184,7 @@ impl VM {
             jit_states: Vec::new(),
             active_jit_prototypes: Vec::new(),
             jit_global_dependents: HashMap::new(),
+            jit_depth_fallback_until_frame: None,
             gc_roots_buf: Vec::with_capacity(256),
         };
 
@@ -1048,11 +1053,27 @@ impl VM {
             }
         }
 
+        if let Some(limit_frame) = self.jit_depth_fallback_until_frame {
+            if self.frames.len() >= limit_frame {
+                return Ok(None);
+            }
+            self.jit_depth_fallback_until_frame = None;
+        }
+
         let Some(compiled) = state.compiled_entry.as_ref() else {
             return Ok(None);
         };
 
-        let mut control_block: [u64; 2] = [0, self.cancel_token.flag_ptr() as u64];
+        let vm_remaining = self
+            .sandbox
+            .max_call_depth
+            .saturating_sub(self.frames.len());
+        if vm_remaining == 0 {
+            return Ok(None);
+        }
+        let native_budget = vm_remaining.min(MAX_NATIVE_JIT_DEPTH);
+        let mut control_block: [u64; 3] =
+            [0, self.cancel_token.flag_ptr() as u64, native_budget as u64];
         match compiled.invoke(
             &self.stack[args_start..args_start + arg_count],
             self.heap.pair_cells.as_ptr(),
@@ -1063,10 +1084,18 @@ impl VM {
                 Ok(Some(val))
             }
             Some(Err(())) => {
-                // Deoptimized (overflow or cancellation or type guard miss)
+                // Deoptimized (overflow, cancellation, call-depth limit, or type guard miss)
                 self.jit_backend.deoptimizations += 1;
                 if self.cancel_token.is_cancelled() {
                     return Err(SchemeError::Cancelled);
+                }
+                if control_block[2] == 0 {
+                    if native_budget == vm_remaining {
+                        return Err(SchemeError::StackOverflow {
+                            max_depth: self.sandbox.max_call_depth,
+                        });
+                    }
+                    self.jit_depth_fallback_until_frame = Some(self.frames.len());
                 }
                 Ok(None)
             }

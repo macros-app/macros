@@ -221,6 +221,7 @@ impl ARM64BaselineJIT {
             for i in 0..arity {
                 asm.mov(saved_param_regs[i], arg_in_regs[i]);
             }
+            Self::emit_depth_enter_arm64(&mut asm, deopt_ptr_reg, &mut deopt_patches);
             asm.current_word_index()
         } else {
             for i in (0..arity).rev() {
@@ -233,9 +234,12 @@ impl ARM64BaselineJIT {
         let mut ip_to_word: HashMap<usize, usize> = HashMap::new();
         let mut pending_patches: Vec<(usize, usize)> = Vec::new();
 
-        let emit_epilogue = |asm: &mut ARM64Assembler, reg: Reg| {
+        let emit_epilogue = |asm: &mut ARM64Assembler, reg: Reg, restore_depth: bool| {
             asm.mov(Reg::X0, reg);
             if has_non_tail_recursive_call {
+                if restore_depth {
+                    Self::emit_depth_leave_arm64(asm, deopt_ptr_reg);
+                }
                 asm.ldp_offset(Reg::X21, Reg::X22, Reg::SpOrZr, 32);
                 asm.ldp_offset(Reg::X19, Reg::X20, Reg::SpOrZr, 16);
                 asm.ldp_post_index(Reg::X29, Reg::X30, Reg::SpOrZr, 96);
@@ -359,6 +363,7 @@ impl ARM64BaselineJIT {
                     let delta =
                         (internal_entry_word as isize - asm.current_word_index() as isize) as i32;
                     asm.bl(delta);
+                    Self::emit_deopt_check_arm64(&mut asm, deopt_ptr_reg, &mut deopt_patches);
                     for (i, &reg) in expr_regs.iter().enumerate().take(live_below) {
                         asm.ldr(reg, Reg::SpOrZr, (48 + i * 8) as u16);
                     }
@@ -369,7 +374,7 @@ impl ARM64BaselineJIT {
                     ip += 1;
                 }
                 OpCode::ReturnVal => {
-                    emit_epilogue(&mut asm, expr_regs[0]);
+                    emit_epilogue(&mut asm, expr_regs[0], true);
                     reachable = false;
                     ip += 1;
                 }
@@ -384,7 +389,7 @@ impl ARM64BaselineJIT {
             }
             asm.movz(Reg::X16, 1, 0);
             asm.str(Reg::X16, deopt_ptr_reg, 0);
-            emit_epilogue(&mut asm, Reg::X16);
+            emit_epilogue(&mut asm, Reg::X16, false);
         }
 
         self.finalize_compiled_code(

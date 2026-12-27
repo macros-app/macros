@@ -57,6 +57,44 @@ fn org_byte_safe_split_at_match() {
     );
 }
 
+/// Pressing C-c C-c directly on a `#+TBLFM:` line recalculates the table
+/// immediately above it (standard Org-mode workflow).
+#[test]
+fn org_ctrl_c_ctrl_c_on_tblfm_line_recalculates_table() {
+    let (engine, _rx) = ScriptEngine::new();
+    engine
+        .eval(include_str!("../../../scheme/core.scm"))
+        .expect("core.scm");
+    for src in crate::runtime::script_with_deps("org") {
+        engine.eval(src).expect("org.scm and its deps");
+    }
+    let text = "| Item | Price | Qty | Total |\n\
+                |------+-------+-----+-------|\n\
+                | Apple | 2 | 3 | 0 |\n\
+                | Pear | 5 | 4 | 0 |\n\
+                #+TBLFM: $4=$2*$3\n";
+    let tblfm_offset = text.find("#+TBLFM:").unwrap();
+    engine.set_snapshot(EditorSnapshot {
+        text: Rope::from_str(text),
+        point: tblfm_offset,
+        ..Default::default()
+    });
+    let (cmds, err) = engine.eval_collecting("(org-ctrl-c-ctrl-c)");
+    assert!(err.is_none(), "unexpected error: {err:?}");
+    let replaced = cmds.iter().find_map(|c| match c {
+        EditorCommand::ReplaceRegion { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    let replaced = replaced.expect("org-ctrl-c-ctrl-c on #+TBLFM: should replace table");
+    assert!(replaced.contains("| 6"), "{replaced}");
+    assert!(replaced.contains("| 20"), "{replaced}");
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, EditorCommand::Message(m) if m == "Table recalculated")),
+        "expected 'Table recalculated' echo, got: {cmds:?}"
+    );
+}
+
 /// The Org library loads (top-level set-face/define-key/hooks all resolve)
 /// and its pure parser / exporter / table helpers behave.
 #[test]

@@ -46,6 +46,14 @@ pub struct JITStatistics {
     pub jit_memory_available: bool,
 }
 
+/// Maximum native stack depth a JIT-compiled recursive function may consume
+/// before deoptimizing to the heap-backed VM call stack (or raising
+/// `StackOverflow` when `sandbox.max_call_depth` is reached).
+///
+/// Each recursive JIT frame is 96 bytes, so 2048 frames use at most ~196 KiB
+/// of native stack — safe even on constrained worker threads.
+pub const MAX_NATIVE_JIT_DEPTH: usize = 2048;
+
 pub type FixnumEntry = extern "C" fn(*const i64, *mut u64) -> i64;
 pub type Float64Entry = extern "C" fn(*const f64, *mut u64) -> f64;
 pub type GuardedValueEntry = extern "C" fn(*const u64, *const PairCell, *mut u64) -> u64;
@@ -83,7 +91,7 @@ impl JITCompiledFunction {
         &self,
         args: &[Value],
         pair_cells_ptr: *const PairCell,
-        control_block: &mut [u64; 2],
+        control_block: &mut [u64; 3],
     ) -> Option<Result<Value, ()>> {
         if args.len() != self.arity {
             return None;
@@ -351,6 +359,96 @@ impl ARM64BaselineJIT {
     ) {
         asm.mov_rm(scratch, control_ptr, 8);
         asm.mov_rm(scratch, scratch, 0);
+        asm.test_rr(scratch, scratch);
+        deopt_patches.push(asm.jcc_rel32(X86Cond::Ne));
+    }
+
+    /// Emits an AArch64 recursion-depth guard against `control_block[2]`
+    /// (`remaining_call_depth`): deoptimizes when 0, else decrements by 1.
+    #[cfg(feature = "jit")]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(crate) fn emit_depth_enter_arm64(
+        asm: &mut ARM64Assembler,
+        control_ptr: Reg,
+        deopt_patches: &mut Vec<usize>,
+    ) {
+        asm.ldr(Reg::X16, control_ptr, 16);
+        deopt_patches.push(asm.cbz(Reg::X16, 0));
+        asm.movz(Reg::X17, 1, 0);
+        asm.sub(Reg::X16, Reg::X16, Reg::X17);
+        asm.str(Reg::X16, control_ptr, 16);
+    }
+
+    /// Restores `control_block[2]` by +1 on normal return from a recursive
+    /// AArch64 JIT frame so tree recursion tracks live stack depth.
+    #[cfg(feature = "jit")]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(crate) fn emit_depth_leave_arm64(asm: &mut ARM64Assembler, control_ptr: Reg) {
+        asm.ldr(Reg::X16, control_ptr, 16);
+        asm.movz(Reg::X17, 1, 0);
+        asm.add(Reg::X16, Reg::X16, Reg::X17);
+        asm.str(Reg::X16, control_ptr, 16);
+    }
+
+    /// Checks `control_block[0]` after a recursive AArch64 call so a callee
+    /// deopt/overflow unwinds immediately without executing sibling branches.
+    #[cfg(feature = "jit")]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(crate) fn emit_deopt_check_arm64(
+        asm: &mut ARM64Assembler,
+        control_ptr: Reg,
+        deopt_patches: &mut Vec<usize>,
+    ) {
+        asm.ldr(Reg::X16, control_ptr, 0);
+        deopt_patches.push(asm.cbnz(Reg::X16, 0));
+    }
+
+    /// Emits an x86-64 recursion-depth guard against `control_block[2]`
+    /// (`remaining_call_depth`): deoptimizes when 0, else decrements by 1.
+    #[cfg(feature = "jit")]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn emit_depth_enter_x86(
+        asm: &mut X86Assembler,
+        control_ptr: Gpr,
+        scratch: Gpr,
+        scratch2: Gpr,
+        deopt_patches: &mut Vec<usize>,
+    ) {
+        asm.mov_rm(scratch, control_ptr, 16);
+        asm.test_rr(scratch, scratch);
+        deopt_patches.push(asm.jcc_rel32(X86Cond::Eq));
+        asm.mov_imm64(scratch2, 1);
+        asm.sub_rr(scratch, scratch2);
+        asm.mov_mr(control_ptr, 16, scratch);
+    }
+
+    /// Restores `control_block[2]` by +1 on normal return from a recursive
+    /// x86-64 JIT frame so tree recursion tracks live stack depth.
+    #[cfg(feature = "jit")]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn emit_depth_leave_x86(
+        asm: &mut X86Assembler,
+        control_ptr: Gpr,
+        scratch: Gpr,
+        scratch2: Gpr,
+    ) {
+        asm.mov_rm(scratch, control_ptr, 16);
+        asm.mov_imm64(scratch2, 1);
+        asm.add_rr(scratch, scratch2);
+        asm.mov_mr(control_ptr, 16, scratch);
+    }
+
+    /// Checks `control_block[0]` after a recursive x86-64 call so a callee
+    /// deopt/overflow unwinds immediately without executing sibling branches.
+    #[cfg(feature = "jit")]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn emit_deopt_check_x86(
+        asm: &mut X86Assembler,
+        control_ptr: Gpr,
+        scratch: Gpr,
+        deopt_patches: &mut Vec<usize>,
+    ) {
+        asm.mov_rm(scratch, control_ptr, 0);
         asm.test_rr(scratch, scratch);
         deopt_patches.push(asm.jcc_rel32(X86Cond::Ne));
     }

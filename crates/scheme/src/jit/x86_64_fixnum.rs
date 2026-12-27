@@ -226,6 +226,13 @@ impl ARM64BaselineJIT {
             for i in 0..arity {
                 asm.mov_rr(param_regs[i], internal_arg_regs[i]);
             }
+            Self::emit_depth_enter_x86(
+                &mut asm,
+                deopt_ptr_reg,
+                scratch,
+                Gpr::R10,
+                &mut deopt_patches,
+            );
             asm.current_offset()
         } else {
             // Non-recursive leaf/loop frame: 5 pushes (40B) + 8B ret = 48B (16B aligned).
@@ -246,9 +253,12 @@ impl ARM64BaselineJIT {
         let mut ip_to_offset: HashMap<usize, usize> = HashMap::new();
         let mut pending_patches: Vec<(usize, usize)> = Vec::new();
 
-        let emit_epilogue = |asm: &mut X86Assembler, ret_reg: Gpr| {
+        let emit_epilogue = |asm: &mut X86Assembler, ret_reg: Gpr, restore_depth: bool| {
             asm.mov_rr(Gpr::Rax, ret_reg);
             if has_non_tail_recursive_call {
+                if restore_depth {
+                    Self::emit_depth_leave_x86(asm, deopt_ptr_reg, scratch, Gpr::R10);
+                }
                 asm.add_rsp_imm(56);
                 asm.pop(Gpr::R14);
                 asm.pop(Gpr::R13);
@@ -376,6 +386,12 @@ impl ARM64BaselineJIT {
                     }
                     let call_patch = asm.call_rel32();
                     asm.patch_rel32(call_patch, internal_entry_offset);
+                    Self::emit_deopt_check_x86(
+                        &mut asm,
+                        deopt_ptr_reg,
+                        scratch,
+                        &mut deopt_patches,
+                    );
                     // Preserve return value (`Rax`) in `scratch` before restoring `expr_regs[0]` (`Rax`).
                     asm.mov_rr(scratch, Gpr::Rax);
                     for (i, &reg) in expr_regs.iter().enumerate().take(live_below) {
@@ -388,7 +404,7 @@ impl ARM64BaselineJIT {
                     ip += 1;
                 }
                 OpCode::ReturnVal => {
-                    emit_epilogue(&mut asm, expr_regs[0]);
+                    emit_epilogue(&mut asm, expr_regs[0], true);
                     reachable = false;
                     ip += 1;
                 }
@@ -403,7 +419,7 @@ impl ARM64BaselineJIT {
             }
             asm.mov_imm64(scratch, 1);
             asm.mov_mr(deopt_ptr_reg, 0, scratch);
-            emit_epilogue(&mut asm, scratch);
+            emit_epilogue(&mut asm, scratch, false);
         }
 
         self.finalize_compiled_code_x86(

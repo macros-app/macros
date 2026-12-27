@@ -683,3 +683,71 @@ fn prop_x86_64_and_arm64_assembler_encoding_invariants() {
         assert_eq!(back_bl as isize + bl_off as isize, back_word as isize);
     }
 }
+
+#[test]
+fn jit_recursive_stack_overflow_is_catchable_and_tree_recursion_restores_depth() {
+    let mut engine = Engine::with_config(
+        SandboxConfig::default(),
+        JITTieringConfig {
+            enabled: true,
+            compile_threshold: 2,
+        },
+    );
+
+    // Fixnum infinite non-tail recursion must raise catchable StackOverflow
+    // rather than overflowing the native OS thread stack.
+    let res = engine
+        .eval(
+            r#"
+            (with-handler (lambda (e) "fixnum-overflow-caught")
+              (let f ((n 0)) (+ 1 (f (+ n 1)))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(res, SchemeValue::String("fixnum-overflow-caught".into()));
+
+    // Float64 infinite non-tail recursion must also raise catchable StackOverflow.
+    let res = engine
+        .eval(
+            r#"
+            (with-handler (lambda (e) "float-overflow-caught")
+              (let f ((x 0.0)) (+ 1.0 (f (+ x 1.0)))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(res, SchemeValue::String("float-overflow-caught".into()));
+
+    // Binary tree recursion (many total calls, shallow max depth) must still
+    // run cleanly in the JIT without tripping the depth guard.
+    engine
+        .eval(
+            r#"
+            (define (fib-fix n)
+              (if (<= n 1) n (+ (fib-fix (- n 1)) (fib-fix (- n 2)))))
+            (define (fib-flt x)
+              (if (<= x 1.0) x (+ (fib-flt (- x 1.0)) (fib-flt (- x 2.0)))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(engine.eval("(fib-fix 18)").unwrap(), SchemeValue::Int(2584));
+    assert_eq!(
+        engine.eval("(fib-flt 16.0)").unwrap(),
+        SchemeValue::Float(987.0)
+    );
+
+    // Deep finite non-tail recursion deeper than MAX_NATIVE_JIT_DEPTH (2048)
+    // but within sandbox.max_call_depth (4096) must fall back to the heap VM
+    // call stack and return the exact result without overflowing the native stack.
+    engine
+        .eval(
+            r#"
+            (define (sum-down n)
+              (if (<= n 0) 0 (+ 1 (sum-down (- n 1)))))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.eval("(sum-down 2500)").unwrap(),
+        SchemeValue::Int(2500)
+    );
+}

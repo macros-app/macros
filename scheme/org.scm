@@ -7,7 +7,7 @@
 (define (org-ctrl-c-ctrl-c)
   (let* ((L (buffer-line)) (line (org--line-text L)))
     (cond ((org--src-block-bounds L) (org-babel-execute))
-          ((org--table-line? line) (org-table-recalculate))
+          ((or (org--table-line? line) (org--tblfm-line? line)) (org-table-recalculate))
           ((>= (string-match "src_[A-Za-z0-9]+(\\[[^]]*\\])?\\{" line) 0) (org-babel-execute-inline))
           ((org--heading-level line) (org-set-tags))
           ((org-toggle-checkbox) #t)

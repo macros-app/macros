@@ -248,9 +248,11 @@ impl Editor {
         // semantics) — a typo late in `init.scm` must not discard the
         // `(evil-mode)` / keymaps that ran before it.
         let (commands, error) = self.script.eval_collecting(source);
-        for command in commands {
-            self.apply_command(command, cx);
-        }
+        self.with_deferred_mcp_reconcile(cx, |this, cx| {
+            for command in commands {
+                this.apply_command(command, cx);
+            }
+        });
         if let Some(err) = error {
             self.echo(format!("error: {err}"), cx);
         }
@@ -282,9 +284,11 @@ impl Editor {
         }
         let (commands, error) = self.script.eval_collecting_within(source, timeout);
         self.evaluating_user_config = true;
-        for command in commands {
-            self.apply_command(command, cx);
-        }
+        self.with_deferred_mcp_reconcile(cx, |this, cx| {
+            for command in commands {
+                this.apply_command(command, cx);
+            }
+        });
         self.evaluating_user_config = false;
         if let Some(err) = error {
             self.echo(format!("error in init.scm: {err}"), cx);
@@ -374,9 +378,11 @@ impl Editor {
         if let Some(theme) = gui.resolve_startup_theme(system_is_dark, &builtin_theme) {
             self.load_theme_blocking(theme, cx);
         }
-        for (key, value) in gui.option_entries() {
-            self.apply_command(EditorCommand::SetOption(key, value), cx);
-        }
+        self.with_deferred_mcp_reconcile(cx, |this, cx| {
+            for (key, value) in gui.option_entries() {
+                this.apply_command(EditorCommand::SetOption(key, value), cx);
+            }
+        });
         if let Some(mode) = gui.editing_mode {
             self.set_editing_mode(mode, true, cx);
         }

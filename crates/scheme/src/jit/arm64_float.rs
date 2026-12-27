@@ -226,6 +226,7 @@ impl ARM64BaselineJIT {
             for i in 0..arity {
                 asm.fmov(saved_fp_regs[i], arg_fp_regs[i]);
             }
+            Self::emit_depth_enter_arm64(&mut asm, control_ptr_reg, &mut deopt_patches);
             asm.current_word_index()
         } else {
             for (i, &reg) in arg_fp_regs.iter().enumerate().take(arity) {
@@ -385,6 +386,7 @@ impl ARM64BaselineJIT {
                     let delta =
                         (internal_entry_word as isize - asm.current_word_index() as isize) as i32;
                     asm.bl(delta);
+                    Self::emit_deopt_check_arm64(&mut asm, control_ptr_reg, &mut deopt_patches);
                     for (i, &reg) in expr_fp_regs.iter().enumerate().take(live_below) {
                         asm.ldr_d(reg, Reg::SpOrZr, (48 + i * 8) as u16);
                     }
@@ -397,6 +399,7 @@ impl ARM64BaselineJIT {
                 OpCode::ReturnVal => {
                     asm.fmov(FPReg::D0, expr_fp_regs[0]);
                     if has_non_tail_recursive_call {
+                        Self::emit_depth_leave_arm64(&mut asm, control_ptr_reg);
                         asm.ldp_d_offset(FPReg::D10, FPReg::D11, Reg::SpOrZr, 32);
                         asm.ldp_d_offset(FPReg::D8, FPReg::D9, Reg::SpOrZr, 16);
                         asm.ldp_post_index(Reg::X29, Reg::X30, Reg::SpOrZr, 96);

@@ -709,6 +709,13 @@ pub struct Editor {
     echo_count: usize,
     /// The MCP server (src/mcp.rs), when the `mcp-server` option is on.
     mcp: Option<mcp::McpState>,
+    /// While applying a batch of Scheme commands (`init.scm`, `eval`, etc.),
+    /// defer `reconcile_mcp_server` until the batch completes so setting
+    /// `mcp-server`, `mcp-server-port`, and `mcp-server-token` together starts
+    /// the server once on the final port/token instead of binding default port
+    /// 7811 first.
+    mcp_reconcile_deferred: bool,
+    mcp_reconcile_pending: bool,
     multiplexer_host: Option<multiplexer_host::MultiplexerHostState>,
     multiplexer_clients: multiplexer_client::MultiplexerClientManager,
     /// The window this editor renders in, recorded on first render: the MCP
@@ -1748,6 +1755,8 @@ impl Editor {
             messages: BoundedRing::new(MESSAGES_CAP),
             echo_count: 0,
             mcp: None,
+            mcp_reconcile_deferred: false,
+            mcp_reconcile_pending: false,
             multiplexer_host: None,
             multiplexer_clients: multiplexer_client::MultiplexerClientManager::default(),
             window_handle: None,
@@ -2059,12 +2068,14 @@ impl Editor {
                     .any(|c| matches!(c, EditorCommand::CountRepeatStep));
                 self.kill_append =
                     self.count_repeat.as_ref().is_some_and(|r| r.done > 0) && has_step;
-                for command in commands {
-                    if self.script_batch_stale {
-                        break;
+                self.with_deferred_mcp_reconcile(cx, |this, cx| {
+                    for command in commands {
+                        if this.script_batch_stale {
+                            break;
+                        }
+                        this.apply_command(command, cx);
                     }
-                    self.apply_command(command, cx);
-                }
+                });
                 self.kill_append = false;
                 self.sync_appended_kill(cx);
                 self.evil_clamp_cursor();

@@ -18,4 +18,5 @@ pub mod x86_64_guarded;
 
 pub use interface::{
     ARM64BaselineJIT, BaselineJIT, JITCompiledFunction, JITStatistics, JITTieringConfig,
+    MAX_NATIVE_JIT_DEPTH,
 };

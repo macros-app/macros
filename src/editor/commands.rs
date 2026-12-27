@@ -730,7 +730,10 @@ impl Editor {
             DisplayBuffer(name) => self.display_buffer(&name, cx),
             ToggleReadOnly => self.toggle_read_only(cx),
             KillBuffer => self.kill_buffer(cx),
-            McpServerInfo => self.show_mcp_server_info(cx),
+            McpServerInfo => {
+                self.flush_mcp_reconcile(cx);
+                self.show_mcp_server_info(cx);
+            }
             ServerEdit => self.server_edit(cx),
             KillBufferAndWindow => self.kill_buffer_and_window(cx),
             Quit => self.quit(cx),
@@ -1595,7 +1598,11 @@ impl Editor {
                     self.reconcile_watches(cx);
                 }
                 if touched_mcp {
-                    self.reconcile_mcp_server(cx);
+                    if self.mcp_reconcile_deferred {
+                        self.mcp_reconcile_pending = true;
+                    } else {
+                        self.reconcile_mcp_server(cx);
+                    }
                 }
                 self.sync_file_options(cx);
                 if touched_server {

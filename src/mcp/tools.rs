@@ -178,7 +178,8 @@ const TOOLS: &[Tool] = &[
         face spans (byte offsets) that color it. A grid (CSV/TSV/.xlsx) buffer shows its \
         cells instead: tab-separated rows under column letters (the line range picks \
         rows; 1000 by default; a row a filter hides is marked `(hidden)`), the cursor and \
-        sheet, then its formulas, and with `faces` its hand-set formatting.",
+        sheet, then its formulas, and with `faces` its hand-set formatting. A hex buffer \
+        shows byte length, cursor offset, and hex+ASCII dump rows (the line range picks rows).",
         annotations: READ_ONLY,
         input_schema: || {
             json!({

@@ -270,6 +270,13 @@ impl ARM64BaselineJIT {
                 asm.movsd_mr(Gpr::Rsp, (i * 8) as i32, x);
                 asm.movsd_rr(x, arg_fp_regs[i]);
             }
+            Self::emit_depth_enter_x86(
+                &mut asm,
+                control_ptr_reg,
+                scratch,
+                Gpr::R10,
+                &mut deopt_patches,
+            );
             asm.current_offset()
         } else {
             for (i, &reg) in arg_fp_regs.iter().enumerate().take(arity) {
@@ -435,6 +442,12 @@ impl ARM64BaselineJIT {
                     }
                     let call_patch = asm.call_rel32();
                     asm.patch_rel32(call_patch, internal_entry_offset);
+                    Self::emit_deopt_check_x86(
+                        &mut asm,
+                        control_ptr_reg,
+                        scratch,
+                        &mut deopt_patches,
+                    );
                     for (i, &reg) in expr_fp_regs.iter().enumerate().take(live_below) {
                         asm.movsd_rm(reg, Gpr::Rsp, (32 + i * 8) as i32);
                     }
@@ -447,6 +460,7 @@ impl ARM64BaselineJIT {
                 OpCode::ReturnVal => {
                     asm.movsd_rr(Xmm::Xmm0, expr_fp_regs[0]);
                     if has_non_tail_recursive_call {
+                        Self::emit_depth_leave_x86(&mut asm, control_ptr_reg, scratch, Gpr::R10);
                         emit_internal_epilogue(&mut asm);
                     } else {
                         emit_outer_epilogue(&mut asm);

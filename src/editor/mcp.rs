@@ -531,6 +531,30 @@ fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> 
 }
 
 impl Editor {
+    /// Apply any deferred `reconcile_mcp_server` queued during a Scheme command
+    /// batch (e.g. `init.scm` setting `mcp-server`, `mcp-server-port`, and
+    /// `mcp-server-token` in sequence).
+    pub(super) fn flush_mcp_reconcile(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.mcp_reconcile_pending) {
+            self.reconcile_mcp_server(cx);
+        }
+    }
+
+    /// Run `f` while deferring `reconcile_mcp_server` until the outermost
+    /// batch finishes, so multiple `mcp-server*` options start the server once.
+    pub(super) fn with_deferred_mcp_reconcile(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let prev = std::mem::replace(&mut self.mcp_reconcile_deferred, true);
+        f(self, cx);
+        self.mcp_reconcile_deferred = prev;
+        if !prev {
+            self.flush_mcp_reconcile(cx);
+        }
+    }
+
     /// Start, stop, or restart the MCP server to match the `mcp-server`,
     /// `mcp-server-port`, and `mcp-server-token` options. Idempotent.
     pub(super) fn reconcile_mcp_server(&mut self, cx: &mut Context<Self>) {
@@ -749,16 +773,21 @@ impl Editor {
         };
         let buffer = &doc.buffer;
         let total = buffer.line_count();
+        let byte_len = doc.hex.as_deref().map_or(buffer.len(), |h| h.data.len());
         let mut out = format!(
-            "buffer: {}\nmode: {}\nfile: {}\nlines: {total}  bytes: {}  modified: {}\n",
+            "buffer: {}\nmode: {}\nfile: {}\nlines: {total}  bytes: {byte_len}  modified: {}\n",
             doc.name,
             doc.modes.names().join(" "),
             doc.path
                 .as_deref()
                 .map_or("(none)".into(), |p| p.display().to_string()),
-            buffer.len(),
             doc.modified,
         );
+        if let Some(h) = doc.hex.as_deref() {
+            // A hex buffer holds binary bytes in `HexDoc`, not the text rope.
+            out.push_str(&hex_text(h, lines));
+            return Ok(out);
+        }
         if let Some(g) = doc.grid.as_deref() {
             // A grid holds its data in cells, not text.
             out.push_str(&grid_text(g, lines, faces));
@@ -897,6 +926,78 @@ impl Editor {
 
 /// Rows `buffer_text` shows of a grid when no line range is given.
 const GRID_TEXT_ROWS: usize = 1000;
+
+/// Rows `buffer_text` shows of a hex buffer when no line range is given.
+const HEX_TEXT_ROWS: usize = 1000;
+
+/// A hex buffer as `buffer_text` shows it: byte length, layout/mode metadata,
+/// cursor offset and optional selection, then classic hex + ASCII rows
+/// (`lines` picks 0-based rows, capped at [`HEX_TEXT_ROWS`] by default).
+fn hex_text(h: &super::hexbuf::HexDoc, lines: Option<(usize, usize)>) -> String {
+    let bytes = h.data.bytes();
+    let len = bytes.len();
+    let width = h.view.row_width();
+    let group = h.view.group.max(1);
+    let total_rows = if len == 0 { 0 } else { len.div_ceil(width) };
+    let digits = super::hexbuf::offset_digits(len);
+    let mut out = format!(
+        "hex: {len} bytes  row_width: {width}  group: {group}  insert: {}  endian: {}\n",
+        h.view.insert,
+        if h.view.big_endian { "big" } else { "little" },
+    );
+    let cursor = h.view.cursor.min(len);
+    out.push_str(&format!("point: 0x{cursor:0digits$x} ({cursor})"));
+    if let Some(sel) = h.view.selection(len) {
+        out.push_str(&format!(
+            "  selection: 0x{:0digits$x}..0x{:0digits$x} ({} bytes)",
+            sel.start,
+            sel.end,
+            sel.len()
+        ));
+    }
+    out.push('\n');
+    let (from, to) = match lines {
+        Some((s, e)) => (s.min(total_rows), e.min(total_rows).max(s.min(total_rows))),
+        None => (0, total_rows.min(HEX_TEXT_ROWS)),
+    };
+    if lines.is_some() || to < total_rows {
+        out.push_str(&format!(
+            "showing rows {from}..{to} of {total_rows} (start_line/end_line pick rows)\n"
+        ));
+    }
+    out.push_str("---\n");
+    let sep = super::hexbuf::sep_every(group);
+    let hex_col_w = super::hexbuf::hex_chars(width, group);
+    for row in from..to {
+        let start = row * width;
+        let end = (start + width).min(len);
+        out.push_str(&format!("{start:0digits$x}  "));
+        let mut hex_col = String::with_capacity(hex_col_w);
+        let mut ascii_col = String::with_capacity(width);
+        for (i, &b) in bytes[start..end].iter().enumerate() {
+            if i > 0 {
+                hex_col.push(' ');
+                if i % sep == 0 {
+                    hex_col.push(' ');
+                }
+            }
+            hex_col.push_str(&format!("{b:02x}"));
+            ascii_col.push(if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            });
+        }
+        while hex_col.len() < hex_col_w {
+            hex_col.push(' ');
+        }
+        out.push_str(&hex_col);
+        out.push_str("  |");
+        out.push_str(&ascii_col);
+        out.push_str("|\n");
+    }
+    out
+}
 
 /// A grid as `buffer_text` shows it: what it is and where the cursor is,
 /// then its cells as tab-separated rows (`lines` picks rows, 0-based), each
@@ -1358,6 +1459,71 @@ mod tests {
             assert!(text.contains("Status: off (the default)"), "{text}");
             assert!(text.contains("(set-option \"mcp-server\" #t)"), "{text}");
             assert!(text.ends_with("Log:\n12:00:00 server stopped\n"), "{text}");
+        });
+    }
+
+    #[gpui::test]
+    fn buffer_text_renders_hex_buffers_with_metadata_and_row_slice(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        ed.update(cx, |e, _| {
+            let mut bytes: Vec<u8> = (0u8..32).collect();
+            bytes.extend_from_slice(b"HELLO_HEX!");
+            open_active(e, "sample.bin", None, "");
+            e.active.hex = Some(Box::new(super::super::hexbuf::HexDoc::new(bytes)));
+
+            let full = e.mcp_buffer_text(None, None, false).unwrap();
+            assert!(full.contains("bytes: 42"), "{full}");
+            assert!(full.contains("hex: 42 bytes  row_width: 16"), "{full}");
+            assert!(
+                full.contains(
+                    "00000000  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  |................|"
+                ),
+                "{full}"
+            );
+            assert!(
+                full.contains("00000020  48 45 4c 4c 4f 5f 48 45  58 21"),
+                "{full}"
+            );
+            assert!(full.contains("|HELLO_HEX!|"), "{full}");
+
+            let slice = e.mcp_buffer_text(None, Some((2, 3)), false).unwrap();
+            assert!(slice.contains("showing rows 2..3 of 3"), "{slice}");
+            let body = slice.split_once("---\n").unwrap().1;
+            assert!(body.contains("00000020"), "{body}");
+            assert!(!body.contains("00000000"), "{body}");
+        });
+    }
+
+    #[gpui::test]
+    fn batched_mcp_options_reconcile_once_on_final_port_and_token(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        // Grab an ephemeral free port so the test never collides with 7811.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        ed.update(cx, |e, cx| {
+            // Order matches M-x mcp-server-info docs: enable first, then port + token.
+            e.run_script_blocking(
+                &format!(
+                    r#"(set-option "mcp-server" #t)
+                       (set-option "mcp-server-port" {port})
+                       (set-option "mcp-server-token" "batched-test-token-1234567890")"#
+                ),
+                cx,
+            );
+            let state = e.mcp.as_ref().expect("mcp server started");
+            assert_eq!(state.server.port, port);
+            assert_eq!(state.token, "batched-test-token-1234567890");
+            // Must have started exactly once (no transient bind on default port 7811).
+            let log = e.mcp_log.join("\n");
+            let listening_count = log.matches("listening on ").count();
+            assert_eq!(listening_count, 1, "expected 1 start in log:\n{log}");
+            assert!(log.contains(&format!("127.0.0.1:{port}")), "{log}");
+            assert!(!log.contains("127.0.0.1:7811"), "{log}");
+
+            e.run_script_blocking(r#"(set-option "mcp-server" #f)"#, cx);
+            assert!(e.mcp.is_none());
         });
     }
 }
