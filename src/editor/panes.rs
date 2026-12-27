@@ -5,6 +5,37 @@ use gpui::ColorExt;
 
 use super::*;
 
+/// Whether `mode` names the dired file-tree sidebar mode (`dired-sidebar` or
+/// `dired-sidebar-mode`, case-insensitive).
+fn is_dired_sidebar_mode(mode: &str) -> bool {
+    let trimmed = mode.trim();
+    trimmed.eq_ignore_ascii_case("dired-sidebar")
+        || trimmed.eq_ignore_ascii_case("dired-sidebar-mode")
+}
+
+/// Whether `doc` is the dired file-tree view buffer (`*dired-sidebar*` /
+/// `dired-sidebar-mode`), which uses a special icon-only buffer title bar with
+/// no title text and no right-side action buttons.
+pub(super) fn is_dired_file_tree_doc(doc: &Document) -> bool {
+    if doc.special.as_deref().is_some_and(is_dired_sidebar_mode)
+        || is_dired_sidebar_mode(doc.modes.major())
+    {
+        return true;
+    }
+    let display_name = doc
+        .remote
+        .as_deref()
+        .map_or(doc.name.as_str(), |r| r.remote_name.as_str());
+    let bare = display_name
+        .split_once(':')
+        .map_or(display_name, |(_, rest)| rest);
+    let bare = bare
+        .rsplit_once('<')
+        .filter(|(_, suffix)| suffix.ends_with('>') && suffix.len() > 1)
+        .map_or(bare, |(prefix, _)| prefix);
+    bare.eq_ignore_ascii_case("*dired-sidebar*")
+}
+
 /// The axis a split divides its area along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SplitAxis {
@@ -1684,9 +1715,18 @@ impl Editor {
         }
     }
 
+    /// Whether `pane_id` displays the dired file-tree sidebar buffer, whose
+    /// buffer title bar renders only its icon (no title text and no right-side
+    /// action buttons).
+    pub(super) fn pane_has_minimal_icon_only_header(&self, pane_id: usize) -> bool {
+        is_dired_file_tree_doc(self.pane_doc(pane_id))
+    }
+
     /// Per-buffer title header bar inside a beveled buffer card: displays that
     /// pane's mode-line segments on the left and split-right / split-down /
-    /// collapse / close icon buttons on the right.
+    /// collapse / close icon buttons on the right. The dired file-tree view
+    /// buffer (`*dired-sidebar*`) gets a special icon-only header with no
+    /// title text and no right-side action icons.
     fn render_pane_header(
         &self,
         pane_id: usize,
@@ -1697,142 +1737,10 @@ impl Editor {
         let foreground = theme.foreground();
         let mode_line_fg = theme.color("mode-line-fg", foreground);
         let dark = theme.background().lightness < 0.5;
-        let base_fg = mode_line_fg;
-        let icon_fg = foreground.opacity(0.55);
-        let collapse_fg = if pane_count > 1 {
-            icon_fg
-        } else {
-            foreground.opacity(0.22)
-        };
-        let icon_hover_fg = foreground.opacity(0.95);
-        let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
-
-        let segments = self.pane_mode_line_segments(pane_id);
-        let mut title_row = div()
-            .flex_initial()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_size(px(12.))
-            .text_color(base_fg);
-        for (text, face) in segments {
-            let color = face
-                .as_ref()
-                .map(|f| theme.color(f, base_fg))
-                .unwrap_or(base_fg);
-            title_row = title_row.child(div().flex().flex_none().text_color(color).child(text));
-        }
-
-        let icon_btn =
-            |id_tag: &'static str,
-             icon: &'static str,
-             color: gpui::Hsla,
-             action: fn(&mut Editor, usize, &mut Context<Editor>)| {
-                let group: SharedString = format!("pane-hdr-{pane_id}-{id_tag}").into();
-                div()
-                    .id((id_tag, pane_id))
-                    .group(group.clone())
-                    .size(px(22.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |s| s.bg(icon_hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _ev, _window, cx| {
-                            action(this, pane_id, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        gpui::svg()
-                            .path(icon)
-                            .size(px(13.))
-                            .text_color(color)
-                            .group_hover(group, move |s| s.text_color(icon_hover_fg)),
-                    )
-            };
-
         let pane_doc = self.pane_doc(pane_id);
+        let minimal_header = self.pane_has_minimal_icon_only_header(pane_id);
         let pane_icon = self.pane_tab_icon(pane_id);
         let pane_dimmed = pane_doc.remote.as_deref().is_some_and(|r| r.disconnected);
-        let show_grid_toggle =
-            self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
-        let is_grid_active = pane_doc.grid.is_some();
-        let grid_active_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
-
-        let mut actions = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.));
-        if show_grid_toggle {
-            let group: SharedString = format!("pane-hdr-{pane_id}-pane-grid-toggle").into();
-            let fg = if is_grid_active {
-                icon_hover_fg
-            } else {
-                icon_fg
-            };
-            let mut btn = div()
-                .id(("pane-grid-toggle", pane_id))
-                .group(group.clone())
-                .size(px(22.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |s| s.bg(icon_hover_bg))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        this.pane_header_toggle_grid(pane_id, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    gpui::svg()
-                        .path("icons/grid.svg")
-                        .size(px(13.))
-                        .text_color(fg)
-                        .group_hover(group, move |s| s.text_color(icon_hover_fg)),
-                );
-            if is_grid_active {
-                btn = btn.bg(grid_active_bg);
-            }
-            actions = actions.child(btn);
-        }
-        let actions = actions
-            .child(icon_btn(
-                "pane-split-right",
-                "icons/split-right.svg",
-                icon_fg,
-                |this, id, cx| this.pane_header_split(id, SplitAxis::Horizontal, cx),
-            ))
-            .child(icon_btn(
-                "pane-split-down",
-                "icons/split-down.svg",
-                icon_fg,
-                |this, id, cx| this.pane_header_split(id, SplitAxis::Vertical, cx),
-            ))
-            .child(icon_btn(
-                "pane-collapse",
-                "icons/maximize-2.svg",
-                collapse_fg,
-                Self::pane_header_collapse,
-            ))
-            .child(icon_btn(
-                "pane-close",
-                "icons/x.svg",
-                icon_fg,
-                Self::pane_header_close,
-            ));
 
         let is_dragging_this = self
             .pane_drag
@@ -1866,12 +1774,6 @@ impl Editor {
 
         let mut title_pill = div()
             .id(("pane-title-drag", pane_id))
-            .flex_initial()
-            .min_w_0()
-            .max_w_full()
-            .h(px(24.))
-            .pl(px(2.))
-            .pr(px(8.))
             .rounded_full()
             .border_1()
             .border_color(if show_move_pill {
@@ -1882,7 +1784,6 @@ impl Editor {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(5.))
             .cursor(if is_active_drag_this {
                 CursorStyle::ClosedHand
             } else {
@@ -1916,8 +1817,44 @@ impl Editor {
                     cx.stop_propagation();
                 }),
             )
-            .child(icon_slot)
-            .child(title_row);
+            .child(icon_slot);
+
+        if minimal_header {
+            title_pill = title_pill
+                .flex_none()
+                .size(px(24.))
+                .ml(px(2.))
+                .justify_center();
+        } else {
+            let base_fg = mode_line_fg;
+            let segments = self.pane_mode_line_segments(pane_id);
+            let mut title_row = div()
+                .flex_initial()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(12.))
+                .text_color(base_fg);
+            for (text, face) in segments {
+                let color = face
+                    .as_ref()
+                    .map(|f| theme.color(f, base_fg))
+                    .unwrap_or(base_fg);
+                title_row = title_row.child(div().flex().flex_none().text_color(color).child(text));
+            }
+            title_pill = title_pill
+                .flex_initial()
+                .min_w_0()
+                .max_w_full()
+                .h(px(24.))
+                .pl(px(2.))
+                .pr(px(8.))
+                .gap(px(5.))
+                .child(title_row);
+        }
         if show_move_pill {
             title_pill = title_pill.bg(pill_bg);
         }
@@ -1932,7 +1869,7 @@ impl Editor {
 
         let is_any_dragging = self.pane_drag.as_ref().is_some_and(|d| d.active);
 
-        div()
+        let mut header = div()
             .h(px(34.))
             .w_full()
             .flex_none()
@@ -1955,9 +1892,126 @@ impl Editor {
                     cx.stop_propagation();
                 }),
             )
-            .child(left_group)
-            .child(actions)
-            .into_any_element()
+            .child(left_group);
+
+        if !minimal_header {
+            let icon_fg = foreground.opacity(0.55);
+            let collapse_fg = if pane_count > 1 {
+                icon_fg
+            } else {
+                foreground.opacity(0.22)
+            };
+            let icon_hover_fg = foreground.opacity(0.95);
+            let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
+
+            let icon_btn =
+                |id_tag: &'static str,
+                 icon: &'static str,
+                 color: gpui::Hsla,
+                 action: fn(&mut Editor, usize, &mut Context<Editor>)| {
+                    let group: SharedString = format!("pane-hdr-{pane_id}-{id_tag}").into();
+                    div()
+                        .id((id_tag, pane_id))
+                        .group(group.clone())
+                        .size(px(22.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.bg(icon_hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                action(this, pane_id, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            gpui::svg()
+                                .path(icon)
+                                .size(px(13.))
+                                .text_color(color)
+                                .group_hover(group, move |s| s.text_color(icon_hover_fg)),
+                        )
+                };
+
+            let show_grid_toggle =
+                self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
+            let is_grid_active = pane_doc.grid.is_some();
+            let grid_active_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
+
+            let mut actions = div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.));
+            if show_grid_toggle {
+                let group: SharedString = format!("pane-hdr-{pane_id}-pane-grid-toggle").into();
+                let fg = if is_grid_active {
+                    icon_hover_fg
+                } else {
+                    icon_fg
+                };
+                let mut btn = div()
+                    .id(("pane-grid-toggle", pane_id))
+                    .group(group.clone())
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(icon_hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.pane_header_toggle_grid(pane_id, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        gpui::svg()
+                            .path("icons/grid.svg")
+                            .size(px(13.))
+                            .text_color(fg)
+                            .group_hover(group, move |s| s.text_color(icon_hover_fg)),
+                    );
+                if is_grid_active {
+                    btn = btn.bg(grid_active_bg);
+                }
+                actions = actions.child(btn);
+            }
+            let actions = actions
+                .child(icon_btn(
+                    "pane-split-right",
+                    "icons/split-right.svg",
+                    icon_fg,
+                    |this, id, cx| this.pane_header_split(id, SplitAxis::Horizontal, cx),
+                ))
+                .child(icon_btn(
+                    "pane-split-down",
+                    "icons/split-down.svg",
+                    icon_fg,
+                    |this, id, cx| this.pane_header_split(id, SplitAxis::Vertical, cx),
+                ))
+                .child(icon_btn(
+                    "pane-collapse",
+                    "icons/maximize-2.svg",
+                    collapse_fg,
+                    Self::pane_header_collapse,
+                ))
+                .child(icon_btn(
+                    "pane-close",
+                    "icons/x.svg",
+                    icon_fg,
+                    Self::pane_header_close,
+                ));
+            header = header.child(actions);
+        }
+
+        header.into_any_element()
     }
 
     /// Floating ghost pill following the cursor while dragging a buffer title
@@ -3476,6 +3530,197 @@ mod tests {
             assert!(!restored[0].active);
             assert_eq!(restored[1].buffers, vec!["c.rs", "d.rs"]);
             assert!(restored[1].active);
+        });
+    }
+
+    #[gpui::test]
+    fn dired_file_tree_buffer_detection_matches_only_dired_sidebar(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, make_document, make_special_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+
+        ed.update(cx, |e, _cx| {
+            // Standard dired file-tree view buffer (`*dired-sidebar*` / `dired-sidebar-mode`).
+            let sidebar = make_special_document("*dired-sidebar*".into(), "dired-sidebar-mode", "");
+            assert!(super::is_dired_file_tree_doc(&sidebar));
+            e.switch_to_doc(sidebar);
+            assert!(e.pane_has_minimal_icon_only_header(e.selected_pane));
+            assert_eq!(
+                e.pane_tab_icon(e.selected_pane),
+                crate::tab_icons::TabIcon::Folder
+            );
+
+            // Uniquified and host-prefixed variants also match.
+            let uniquified = make_document("*dired-sidebar*<2>".into(), None, "");
+            assert!(super::is_dired_file_tree_doc(&uniquified));
+            let remote_named = make_document("devbox:*dired-sidebar*".into(), None, "");
+            assert!(super::is_dired_file_tree_doc(&remote_named));
+
+            // Flat dired (`*dired*`), ordinary source files, and other special buffers do NOT match.
+            let flat_dired = make_special_document("*dired*".into(), "dired-mode", "");
+            assert!(!super::is_dired_file_tree_doc(&flat_dired));
+            let source_file = make_document("dired-sidebar.scm".into(), None, "");
+            assert!(!super::is_dired_file_tree_doc(&source_file));
+            let magit = make_special_document("*magit*".into(), "magit-status", "");
+            assert!(!super::is_dired_file_tree_doc(&magit));
+            let scratch = make_document("*scratch*".into(), None, "");
+            assert!(!super::is_dired_file_tree_doc(&scratch));
+
+            e.switch_to_doc(flat_dired);
+            assert!(!e.pane_has_minimal_icon_only_header(e.selected_pane));
+        });
+    }
+
+    #[gpui::test]
+    fn dired_file_tree_pane_header_renders_icon_only_without_text_or_right_icons(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor::{Editor, make_document, make_special_document};
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+
+        crate::editor::test_context(cx);
+        let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+
+        let (sidebar_pane, main_pane) = ed.update(vcx, |e, cx| {
+            e.switch_to_doc(make_special_document(
+                "*dired-sidebar*".into(),
+                "dired-sidebar-mode",
+                "src\n",
+            ));
+            let left = e.selected_pane;
+            e.split_window_ratio(SplitAxis::Horizontal, 0.35, cx);
+            let right = e
+                .layout
+                .leaves()
+                .into_iter()
+                .find(|&id| id != left)
+                .unwrap();
+            e.select_pane(right, cx);
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            cx.notify();
+            (left, right)
+        });
+        vcx.update(|window, _| window.refresh());
+
+        let (sidebar_card, main_card) = ed.read_with(vcx, |e, _| {
+            let bounds = e.pane_card_bounds.borrow();
+            (
+                *bounds.get(&sidebar_pane).expect("sidebar card bounds"),
+                *bounds.get(&main_pane).expect("main card bounds"),
+            )
+        });
+        let click = |vcx: &mut gpui::VisualTestContext, pos| {
+            vcx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            vcx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            });
+        };
+
+        let header_y = sidebar_card.top() + px(17.);
+
+        // 1. Clicking the icon slot of `*dired-sidebar*` hits `pane-title-drag`
+        //    (starts a pane drag candidate on `sidebar_pane`).
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(sidebar_card.left() + px(20.), header_y),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(e.selected_pane, sidebar_pane);
+            assert_eq!(
+                e.pane_drag.as_ref().map(|d| d.source_pane),
+                Some(sidebar_pane),
+                "icon-only title pill must still be present on the left of *dired-sidebar* header"
+            );
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(sidebar_card.left() + px(20.), header_y),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+
+        // 2. Clicking where title text would normally sit on `*dired-sidebar*`
+        //    (e.g. +70px from left) does NOT hit `pane-title-drag` because there
+        //    is no title text — whereas on `main.rs` it DOES hit `pane-title-drag`.
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(sidebar_card.left() + px(70.), header_y),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        ed.read_with(vcx, |e, _| {
+            assert!(
+                e.pane_drag.is_none(),
+                "*dired-sidebar* header must not render title bar text next to the icon"
+            );
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(sidebar_card.left() + px(70.), header_y),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(main_card.left() + px(70.), main_card.top() + px(17.)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(
+                e.pane_drag.as_ref().map(|d| d.source_pane),
+                Some(main_pane),
+                "normal buffer header still renders title bar text inside its title pill"
+            );
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(main_card.left() + px(70.), main_card.top() + px(17.)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+
+        // 3. Clicking the right edge of `*dired-sidebar*`'s header (where the close
+        //    and split icons normally live) must NOT close or split the sidebar.
+        click(vcx, point(sidebar_card.right() - px(20.), header_y));
+        click(vcx, point(sidebar_card.right() - px(45.), header_y));
+        click(vcx, point(sidebar_card.right() - px(70.), header_y));
+        click(vcx, point(sidebar_card.right() - px(95.), header_y));
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(
+                e.layout.leaves().len(),
+                2,
+                "*dired-sidebar* header must not render right-side split/collapse/close buttons"
+            );
+            assert!(e.doc("*dired-sidebar*").is_some());
+        });
+
+        // 4. By contrast, clicking the right edge of `main.rs`'s header still
+        //    activates its close button and collapses the split.
+        click(
+            vcx,
+            point(main_card.right() - px(20.), main_card.top() + px(17.)),
+        );
+        ed.read_with(vcx, |e, _| {
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.doc("main.rs").is_none());
+            assert_eq!(e.active.name, "*dired-sidebar*");
         });
     }
 }
