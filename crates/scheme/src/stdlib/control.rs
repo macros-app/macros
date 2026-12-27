@@ -744,7 +744,8 @@ fn install_continuations_and_exceptions(vm: &mut VM) {
                     .iter()
                     .map(|&v| vm.format_value(v, true))
                     .collect();
-                Err(vm.runtime_error(format!("{msg}: {}", irritants.join(" "))))
+                let sep = if msg.ends_with(':') { " " } else { ": " };
+                Err(vm.runtime_error(format!("{msg}{sep}{}", irritants.join(" "))))
             }
         },
     );

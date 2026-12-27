@@ -365,7 +365,10 @@ fn run_job(engine: &mut Engine, shared: &WorkerShared, job: AnvilJob) -> Option<
             let result = engine
                 .eval_preserving_cancel(&source, "<anvil>")
                 .map(|val| format_value(&val))
-                .map_err(|e| steel_error_string(&e));
+                .map_err(|e| match e {
+                    macros_scheme::SchemeError::Cancelled => "Interrupted by user".into(),
+                    other => steel_error_string(&other),
+                });
             // The run may have ended via interrupt, which leaves the VM in the
             // Cancelled state — reset it so the drain below (and the next
             // eval) isn't immediately poisoned.

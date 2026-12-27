@@ -161,11 +161,38 @@ fn collect_bound(expr: &Datum, set: &mut HashSet<String>) {
             };
             match head {
                 "quote" => {}
-                "define" | "define-command" | "define/contract" => {
+                "define"
+                | "define-command"
+                | "define/contract"
+                | "define-grid-function"
+                | "define-grid-helper" => {
                     if let Some(target) = items.get(1) {
                         insert_formals(target, set);
                     }
                     for body in items.iter().skip(2) {
+                        collect_bound(body, set);
+                    }
+                }
+                "define-minor-mode" | "define-globalized-minor-mode" => {
+                    if let Some(name) = items.get(1).and_then(ident) {
+                        set.insert(name.to_string());
+                        set.insert(format!("{name}-map"));
+                    }
+                    for body in items.iter().skip(2) {
+                        collect_bound(body, set);
+                    }
+                }
+                "define-derived-mode" => {
+                    if let Some(child) = items.get(1).and_then(ident) {
+                        let cmd = if child.ends_with("-mode") {
+                            child.to_string()
+                        } else {
+                            format!("{child}-mode")
+                        };
+                        set.insert(format!("{cmd}-map"));
+                        set.insert(cmd);
+                    }
+                    for body in items.iter().skip(3) {
                         collect_bound(body, set);
                     }
                 }
@@ -245,9 +272,33 @@ fn check_operators(
             if let Some(head) = ident(first) {
                 match head {
                     "quote" => return,
-                    "define" | "define-command" | "define/contract" => {
+                    "define"
+                    | "define-command"
+                    | "define/contract"
+                    | "define-grid-function"
+                    | "define-grid-helper" => {
                         for body in items.iter().skip(2) {
                             check_operators(body, known, bound, out);
+                        }
+                        return;
+                    }
+                    "define-minor-mode" | "define-globalized-minor-mode" => {
+                        check_mode_macro_body(&items[2..], known, bound, out);
+                        return;
+                    }
+                    "define-derived-mode" => {
+                        if items.len() > 3 {
+                            check_mode_macro_body(&items[3..], known, bound, out);
+                        }
+                        return;
+                    }
+                    "setq-mode-local" => {
+                        for pair in items.iter().skip(2) {
+                            if let DatumKind::List(pair_items) = &pair.kind {
+                                for val in pair_items.iter().skip(1) {
+                                    check_operators(val, known, bound, out);
+                                }
+                            }
                         }
                         return;
                     }
@@ -338,6 +389,33 @@ fn check_operators(
     }
 }
 
+fn check_mode_macro_body(
+    rest: &[Datum],
+    known: &HashSet<String>,
+    bound: &HashSet<String>,
+    out: &mut Vec<(String, usize, usize)>,
+) {
+    let mut i = 0;
+    while i < rest.len() {
+        if let Some(kw) = ident(&rest[i])
+            && kw.starts_with(':')
+        {
+            // `:keymap` takes an unevaluated literal alist; other keywords take an expression.
+            if kw == ":keymap" || kw == ":language" {
+                i += 2;
+                continue;
+            }
+            if let Some(val) = rest.get(i + 1) {
+                check_operators(val, known, bound, out);
+            }
+            i += 2;
+            continue;
+        }
+        check_operators(&rest[i], known, bound, out);
+        i += 1;
+    }
+}
+
 // --- Scope-aware completion -------------------------------------------------
 
 /// Names bound and visible at byte offset `cursor`: every top-level define, plus
@@ -405,13 +483,28 @@ fn top_define_name(expr: &Datum) -> Option<String> {
         return None;
     };
     let head = items.first().and_then(ident)?;
-    if !matches!(head, "define" | "define-command" | "define/contract") {
-        return None;
-    }
-    match &items.get(1)?.kind {
-        DatumKind::Symbol(s) => Some(s.name.clone()),
-        DatumKind::List(sig) => sig.first().and_then(ident).map(str::to_string),
-        DatumKind::DottedList(sig, _) => sig.first().and_then(ident).map(str::to_string),
+    match head {
+        "define"
+        | "define-command"
+        | "define/contract"
+        | "define-grid-function"
+        | "define-grid-helper" => match &items.get(1)?.kind {
+            DatumKind::Symbol(s) => Some(s.name.clone()),
+            DatumKind::List(sig) => sig.first().and_then(ident).map(str::to_string),
+            DatumKind::DottedList(sig, _) => sig.first().and_then(ident).map(str::to_string),
+            _ => None,
+        },
+        "define-minor-mode" | "define-globalized-minor-mode" => {
+            items.get(1).and_then(ident).map(str::to_string)
+        }
+        "define-derived-mode" => {
+            let child = items.get(1).and_then(ident)?;
+            Some(if child.ends_with("-mode") {
+                child.to_string()
+            } else {
+                format!("{child}-mode")
+            })
+        }
         _ => None,
     }
 }
@@ -632,5 +725,37 @@ mod tests {
             parsed.local_bindings_at(cursor_in_f).contains("x"),
             "internal define inside `f` must remain local inside `f`"
         );
+    }
+
+    #[test]
+    fn mode_macros_setq_mode_local_and_grid_helpers_produce_no_false_positives() {
+        let known = known(&[
+            "define-minor-mode",
+            "define-derived-mode",
+            "setq-mode-local",
+            "define-grid-helper",
+            "define-grid-function",
+            "*",
+        ]);
+        let src = r#"
+(define-minor-mode my-minor "Doc" :lighter " M" :keymap (("C-c m" some-cmd)))
+(my-minor 1)
+(define-derived-mode my-lang fundamental-mode "Doc" :language scheme :keymap (("C-c l" some-cmd)))
+(my-lang-mode)
+(setq-mode-local my-lang (custom-opt 42))
+(define-grid-helper (dbl x) (* x 2))
+(define-grid-function (QUAD x) (dbl (dbl x)))
+(dbl 3)
+"#;
+        assert!(
+            unbound_operators(src, &known).is_empty(),
+            "unexpected warnings: {:?}",
+            unbound_operators(src, &known)
+        );
+        let scope = bindings_in_scope_at(src, src.len());
+        assert!(scope.contains("my-minor"));
+        assert!(scope.contains("my-lang-mode"));
+        assert!(scope.contains("dbl"));
+        assert!(scope.contains("QUAD"));
     }
 }
