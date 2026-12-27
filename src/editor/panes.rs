@@ -14,8 +14,8 @@ fn is_dired_sidebar_mode(mode: &str) -> bool {
 }
 
 /// Whether `doc` is the dired file-tree view buffer (`*dired-sidebar*` /
-/// `dired-sidebar-mode`), which uses a special icon-only buffer title bar with
-/// no title text and no right-side action buttons.
+/// `dired-sidebar-mode`), which uses a minimal buffer title bar with only its
+/// left icon (no title text) and a single top-right close (`x`) button.
 pub(super) fn is_dired_file_tree_doc(doc: &Document) -> bool {
     if doc.special.as_deref().is_some_and(is_dired_sidebar_mode)
         || is_dired_sidebar_mode(doc.modes.major())
@@ -1853,7 +1853,7 @@ impl Editor {
             self.kill_buffer(cx);
             return;
         }
-        if self.pane_previous_buffer(pane_id).is_some() {
+        if !is_dired_file_tree_doc(&self.active) && self.pane_previous_buffer(pane_id).is_some() {
             self.kill_buffer(cx);
         } else {
             self.kill_buffer_and_window(cx);
@@ -1861,8 +1861,8 @@ impl Editor {
     }
 
     /// Whether `pane_id` displays the dired file-tree sidebar buffer, whose
-    /// buffer title bar renders only its icon (no title text and no right-side
-    /// action buttons).
+    /// buffer title bar renders only its left icon (no title text) and a single
+    /// top-right close (`x`) button.
     pub(super) fn pane_has_minimal_icon_only_header(&self, pane_id: usize) -> bool {
         is_dired_file_tree_doc(self.pane_doc(pane_id))
     }
@@ -1870,8 +1870,9 @@ impl Editor {
     /// Per-buffer title header bar inside a beveled buffer card: displays that
     /// pane's mode-line segments on the left and grid-toggle / split-right /
     /// split-down / zoom / close icon buttons (with hover tooltips) on the right.
-    /// The dired file-tree view buffer (`*dired-sidebar*`) gets a special
-    /// icon-only header with no title text and no right-side action icons.
+    /// The dired file-tree view buffer (`*dired-sidebar*`) gets a minimal header
+    /// with only its left icon (no title text) and a single top-right close
+    /// (`x`) button.
     fn render_pane_header(
         &self,
         pane_id: usize,
@@ -2047,12 +2048,64 @@ impl Editor {
             )
             .child(left_group);
 
+        let icon_fg = foreground.opacity(0.55);
+        let icon_hover_fg = foreground.opacity(0.95);
+        let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
+        let active_btn_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
+
+        let icon_btn =
+            |id_tag: &'static str,
+             icon: &'static str,
+             tooltip_label: &'static str,
+             color: gpui::Hsla,
+             active: bool,
+             enabled: bool,
+             action: fn(&mut Editor, usize, &mut Context<Editor>)| {
+                let group: SharedString = format!("pane-hdr-{pane_id}-{id_tag}").into();
+                let mut svg = gpui::svg().path(icon).size(px(13.)).text_color(color);
+                if enabled {
+                    svg = svg.group_hover(group.clone(), move |s| s.text_color(icon_hover_fg));
+                }
+                let mut btn = div()
+                    .id((id_tag, pane_id))
+                    .group(group)
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(if enabled {
+                        CursorStyle::PointingHand
+                    } else {
+                        CursorStyle::Arrow
+                    })
+                    .tooltip(pane_icon_tooltip(tooltip_label))
+                    .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            action(this, pane_id, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(svg);
+                if enabled {
+                    btn = btn.hover(move |s| s.bg(icon_hover_bg));
+                }
+                if active {
+                    btn = btn.bg(active_btn_bg);
+                }
+                btn
+            };
+
+        let mut actions = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.));
         if !minimal_header {
-            let icon_fg = foreground.opacity(0.55);
             let can_zoom = pane_count > 1 || is_zoomed;
-            let icon_hover_fg = foreground.opacity(0.95);
-            let icon_hover_bg = foreground.opacity(if dark { 0.10 } else { 0.08 });
-            let active_btn_bg = foreground.opacity(if dark { 0.14 } else { 0.10 });
             let zoom_fg = if is_zoomed {
                 icon_hover_fg
             } else if can_zoom {
@@ -2060,62 +2113,10 @@ impl Editor {
             } else {
                 foreground.opacity(0.22)
             };
-
-            let icon_btn =
-                |id_tag: &'static str,
-                 icon: &'static str,
-                 tooltip_label: &'static str,
-                 color: gpui::Hsla,
-                 active: bool,
-                 enabled: bool,
-                 action: fn(&mut Editor, usize, &mut Context<Editor>)| {
-                    let group: SharedString = format!("pane-hdr-{pane_id}-{id_tag}").into();
-                    let mut svg = gpui::svg().path(icon).size(px(13.)).text_color(color);
-                    if enabled {
-                        svg = svg.group_hover(group.clone(), move |s| s.text_color(icon_hover_fg));
-                    }
-                    let mut btn = div()
-                        .id((id_tag, pane_id))
-                        .group(group)
-                        .size(px(22.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor(if enabled {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::Arrow
-                        })
-                        .tooltip(pane_icon_tooltip(tooltip_label))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _window, cx| {
-                                action(this, pane_id, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(svg);
-                    if enabled {
-                        btn = btn.hover(move |s| s.bg(icon_hover_bg));
-                    }
-                    if active {
-                        btn = btn.bg(active_btn_bg);
-                    }
-                    btn
-                };
-
             let show_grid_toggle =
                 self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
             let is_grid_active = pane_doc.grid.is_some();
 
-            let mut actions = div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.));
             if show_grid_toggle {
                 actions = actions.child(icon_btn(
                     "pane-grid-toggle",
@@ -2135,7 +2136,7 @@ impl Editor {
                     Self::pane_header_toggle_grid,
                 ));
             }
-            let actions = actions
+            actions = actions
                 .child(icon_btn(
                     "pane-split-right",
                     "icons/split-right.svg",
@@ -2166,18 +2167,18 @@ impl Editor {
                     is_zoomed,
                     can_zoom,
                     Self::pane_header_toggle_zoom,
-                ))
-                .child(icon_btn(
-                    "pane-close",
-                    "icons/x.svg",
-                    "Close",
-                    icon_fg,
-                    false,
-                    true,
-                    Self::pane_header_close,
                 ));
-            header = header.child(actions);
         }
+        actions = actions.child(icon_btn(
+            "pane-close",
+            "icons/x.svg",
+            "Close",
+            icon_fg,
+            false,
+            true,
+            Self::pane_header_close,
+        ));
+        header = header.child(actions);
 
         header.into_any_element()
     }
@@ -3757,7 +3758,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dired_file_tree_pane_header_renders_icon_only_without_text_or_right_icons(
+    fn dired_file_tree_pane_header_renders_icon_and_close_button_only(
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::editor::{Editor, make_document, make_special_document};
@@ -3767,6 +3768,11 @@ mod tests {
         let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
 
         let (sidebar_pane, main_pane) = ed.update(vcx, |e, cx| {
+            // Seed a prior buffer in the left pane's history to mirror real
+            // `dired-sidebar` splits and verify clicking `x` still collapses
+            // the sidebar instead of restoring an old buffer into the narrow
+            // file-tree column.
+            e.switch_to_doc(make_document("notes.md".into(), None, "notes\n"));
             e.switch_to_doc(make_special_document(
                 "*dired-sidebar*".into(),
                 "dired-sidebar-mode",
@@ -3880,9 +3886,8 @@ mod tests {
             click_count: 1,
         });
 
-        // 3. Clicking the right edge of `*dired-sidebar*`'s header (where the close
-        //    and split icons normally live) must NOT close or split the sidebar.
-        click(vcx, point(sidebar_card.right() - px(20.), header_y));
+        // 3. Clicking where the zoom / split-down / split-right icons would
+        //    normally sit on `*dired-sidebar*`'s header must NOT zoom or split it.
         click(vcx, point(sidebar_card.right() - px(45.), header_y));
         click(vcx, point(sidebar_card.right() - px(70.), header_y));
         click(vcx, point(sidebar_card.right() - px(95.), header_y));
@@ -3890,21 +3895,28 @@ mod tests {
             assert_eq!(
                 e.layout.leaves().len(),
                 2,
-                "*dired-sidebar* header must not render right-side split/zoom/close buttons"
+                "*dired-sidebar* header must not render split buttons"
+            );
+            assert_eq!(
+                e.zoomed_pane(),
+                None,
+                "*dired-sidebar* header must not render a zoom button"
             );
             assert!(e.doc("*dired-sidebar*").is_some());
         });
 
-        // 4. By contrast, clicking the right edge of `main.rs`'s header still
-        //    activates its close button and collapses the split.
-        click(
-            vcx,
-            point(main_card.right() - px(20.), main_card.top() + px(17.)),
-        );
+        // 4. Clicking the top-right `x` close button on `*dired-sidebar*` closes
+        //    the file tree buffer and collapses its pane, leaving `main.rs`.
+        click(vcx, point(sidebar_card.right() - px(20.), header_y));
         ed.read_with(vcx, |e, _| {
-            assert_eq!(e.layout.leaves().len(), 1);
-            assert!(e.doc("main.rs").is_none());
-            assert_eq!(e.active.name, "*dired-sidebar*");
+            assert_eq!(
+                e.layout.leaves(),
+                vec![main_pane],
+                "clicking the top-right x must collapse the *dired-sidebar* pane"
+            );
+            assert!(e.doc("*dired-sidebar*").is_none());
+            assert_eq!(e.active.name, "main.rs");
+            assert!(e.doc("notes.md").is_some());
         });
     }
 
