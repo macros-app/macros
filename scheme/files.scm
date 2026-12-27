@@ -1,4 +1,4 @@
-;; requires: core helm
+;; requires: core
 ;; Emacs file and buffer commands: rename-buffer, insert-file,
 ;; find-file-at-point (ffap), the C-x 4 other-window family and
 ;; read-only-mode's key. `write-file` (C-x C-w) lives in core.scm, since

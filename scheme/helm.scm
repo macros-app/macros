@@ -17,16 +17,12 @@
 ;; action. A dynamic source's function may return the same pair form. Example:
 ;;   (list (list "ada" "engineer") "alan" (list "grace" "admiral"))
 
-;; A buffer picker — a Helm application written entirely in Scheme on top of two
-;; Rust primitives: `(buffer-names)` queries the open buffers, and
-;; `switch-to-buffer` is the action. A second action (M-a → Kill) lets you close
-;; buffers from the list, like Emacs `helm-buffers-list`. Special buffers (names
-;; like *scratch*) carry a dimmed "special" annotation — a marginalia-style hint.
-(define (helm-buffer-candidate b)
-  (let ((host (multiplexer-remote-buffer-host b)))
-    (cond ((not (equal? host "")) (list b (string-append "remote:" host)))
-          ((starts-with? b "*")   (list b "special"))
-          (else b))))
+;; A buffer picker — a Helm application written in Scheme on top of
+;; `(tab-groups)` / `(buffer-names)` and `switch-to-buffer` (the shared
+;; `helm-buffer-candidate` and `helm-local-buffer-sources` helpers live in
+;; core.scm so files.scm / ediff.scm / multiplexer.scm share them too). A second
+;; action (M-a → Kill) lets you close buffers from the list, like Emacs
+;; `helm-buffers-list`.
 
 ;; Open a `host:name` remote buffer candidate from `helm-buffers`.
 (define (helm-open-remote-buffer sel)
@@ -62,46 +58,6 @@
 ;; Open Helm scoped strictly to remote buffers on host `alias`.
 (define (helm-remote-buffers-for alias)
   (helm (list (helm-remote-source-for alias (multiplexer-remote-buffers)))))
-
-;; Build Helm sources for local buffers grouped by workspace tab group. Each
-;; tab group becomes a source header with its buffers indented underneath; any
-;; remaining live buffers not shown in a tab group pane appear under
-;; "Other Buffers". The 5th source element passes the tab group id so selecting
-;; a buffer shifts to that tab group instead of moving it into the current pane.
-(define (helm-local-buffer-sources actions)
-  (let ((all-names (buffer-names))
-        (groups (tab-groups)))
-    (if (null? groups)
-        (list (list "Default" (map helm-buffer-candidate all-names) actions))
-        (let* ((multi? (> (length groups) 1))
-               (group-sources
-                 (let loop ((gs groups) (acc '()))
-                   (if (null? gs)
-                       (reverse acc)
-                       (let* ((g (car gs))
-                              (id (nth g 0))
-                              (label (nth g 1))
-                              (active? (nth g 2))
-                              (bufs (filter (lambda (b) (member b all-names)) (nth g 3)))
-                              (title (if (and multi? active?)
-                                         (string-append label " (active)")
-                                         label)))
-                         (loop (cdr gs)
-                               (if (null? bufs)
-                                   acc
-                                   (cons (list title (map helm-buffer-candidate bufs) actions #f id)
-                                         acc)))))))
-               (grouped-names
-                 (let loop ((gs groups) (acc '()))
-                   (if (null? gs)
-                       acc
-                       (loop (cdr gs) (append acc (nth (car gs) 3))))))
-               (others (filter (lambda (b) (not (member b grouped-names))) all-names))
-               (other-sources
-                 (if (null? others)
-                     '()
-                     (list (list "Other Buffers" (map helm-buffer-candidate others) actions)))))
-          (append group-sources other-sources)))))
 
 (define (helm-buffers)
   (let* ((focused (multiplexer-focused-host))

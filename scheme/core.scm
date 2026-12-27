@@ -1117,6 +1117,55 @@
 ;; The current buffer's text as a list of lines (split on "\n").
 (define (buffer-lines) (split-many (buffer-string) "\n"))
 
+;; Annotate a buffer candidate for Helm pickers (marginalia hint for remote or
+;; `*special*` buffers). Lives in core.scm so `files.scm`, `ediff.scm`,
+;; `helm.scm`, and `multiplexer.scm` can all share tab-group-aware pickers.
+(define (helm-buffer-candidate b)
+  (let ((host (multiplexer-remote-buffer-host b)))
+    (cond ((not (equal? host "")) (list b (string-append "remote:" host)))
+          ((starts-with? b "*")   (list b "special"))
+          (else b))))
+
+;; Build Helm sources for local buffers grouped by workspace tab group. Each
+;; tab group becomes a source header with its buffers indented underneath; any
+;; remaining live buffers not shown in a tab group pane appear under
+;; "Other Buffers". The 5th source element passes the tab group id so selecting
+;; a buffer shifts to that tab group instead of moving it into the current pane.
+(define (helm-local-buffer-sources actions)
+  (let ((all-names (buffer-names))
+        (groups (tab-groups)))
+    (if (null? groups)
+        (list (list "Default" (map helm-buffer-candidate all-names) actions))
+        (let* ((multi? (> (length groups) 1))
+               (group-sources
+                 (let loop ((gs groups) (acc '()))
+                   (if (null? gs)
+                       (reverse acc)
+                       (let* ((g (car gs))
+                              (id (nth g 0))
+                              (label (nth g 1))
+                              (active? (nth g 2))
+                              (bufs (filter (lambda (b) (member b all-names)) (nth g 3)))
+                              (title (if (and multi? active?)
+                                         (string-append label " (active)")
+                                         label)))
+                         (loop (cdr gs)
+                               (if (null? bufs)
+                                   acc
+                                   (cons (list title (map helm-buffer-candidate bufs) actions #f id)
+                                         acc)))))))
+               (grouped-names
+                 (let loop ((gs groups) (acc '()))
+                   (if (null? gs)
+                       acc
+                       (loop (cdr gs) (append acc (nth (car gs) 3))))))
+               (others (filter (lambda (b) (not (member b grouped-names))) all-names))
+               (other-sources
+                 (if (null? others)
+                     '()
+                     (list (list "Other Buffers" (map helm-buffer-candidate others) actions)))))
+          (append group-sources other-sources)))))
+
 ;; Put point on 0-based `line0`, byte column `col`, once buffer `bufname` (or
 ;; the buffer visiting `path`; either may be "") is current.
 (define (goto-when-visiting bufname path line0 col)
