@@ -903,26 +903,30 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
         (id, t.buffer_name.clone())
     });
 
-    // Normalize into an idle shell prompt.
+    // Put the terminal into an idle AI-agent state (`Command("agy")` + `Title`
+    // identify the agent deterministically across macOS and Linux regardless of
+    // `/proc` foreground-arg polling).
     ed.update(cx, |e, cx| {
-        if let Some(t) = e.terminals.get_mut(&id) {
-            t.is_shell_launch = true;
-            t.foreground_args = vec!["-sh".into()];
-            t.command_running = false;
-            t.sync_active_agent();
-        }
+        e.on_terminal_event(id, TermEvent::Command("agy".into()), cx);
+        e.on_terminal_event(id, TermEvent::Title("Antigravity — macros".into()), cx);
         e.sync_terminal_activity_timer(id, cx);
     });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.terminals.get(&id).unwrap().active_agent(),
+            Some(crate::terminal_name::AiAgent::Antigravity)
+        );
+    });
 
-    // 1. Focused terminal in a focused window: finishing a command must NOT
+    // 1. Focused terminal in a focused window: finishing a request must NOT
     //    set an unread dot or emit an OS notification banner.
     ed.update(cx, |e, cx| {
-        e.on_terminal_event(id, TermEvent::Command("cargo check".into()), cx);
         e.on_terminal_event(
             id,
-            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
             cx,
         );
+        e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
     });
     ed.read_with(cx, |e, _| {
         let tabs = e.titlebar_tabs();
@@ -948,14 +952,14 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
         e.sync_tab_groups();
     });
 
-    // Finish a command in the background terminal tab group.
+    // Finish a request in the background terminal tab group.
     ed.update(cx, |e, cx| {
-        e.on_terminal_event(id, TermEvent::Command("cargo test".into()), cx);
         e.on_terminal_event(
             id,
-            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
             cx,
         );
+        e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
     });
     let current_term_name = ed.read_with(cx, |e, _| {
         e.terminals
@@ -1042,16 +1046,12 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
         assert!(!e.buffer_switcher_view(300.0).trigger_unread);
     });
 
-    // 4. When the Macros window itself is unfocused, completion sets the
-    //    unread dot AND sends an OS notification banner.
+    // 4. When the Macros window itself is unfocused, completion (e.g. title
+    //    spinner ended by BEL) sets the unread dot AND sends an OS banner.
     ed.update(cx, |e, cx| {
         e.set_window_active(false, cx);
-        e.on_terminal_event(id, TermEvent::Command("cargo build".into()), cx);
-        e.on_terminal_event(
-            id,
-            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
-            cx,
-        );
+        e.on_terminal_event(id, TermEvent::Title("⠋ Antigravity — macros".into()), cx);
+        e.on_terminal_event(id, TermEvent::Bell, cx);
     });
     let notes = crate::notify::take_test_notifications();
     assert_eq!(
@@ -1091,12 +1091,12 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
             );
         });
         e.set_window_active(false, cx);
-        e.on_terminal_event(id, TermEvent::Command("make".into()), cx);
         e.on_terminal_event(
             id,
-            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
             cx,
         );
+        e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
     });
     assert!(
         crate::notify::take_test_notifications().is_empty(),
