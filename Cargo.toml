@@ -3,9 +3,9 @@ members = [".", "crates/byte-ot", "crates/highlights", "crates/multiplexer-proto
 
 [package]
 name = "macros"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
-description = "Macros — an Emacs-style GPUI editor scripted in Steel"
+description = "Macros — an Emacs-style GPUI editor scripted in R7RS Scheme"
 repository = "https://github.com/macros-app/macros"
 authors = ["Kyle Gwinnup"]
 license = "MIT"
