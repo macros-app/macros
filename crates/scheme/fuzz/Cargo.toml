@@ -1,0 +1,57 @@
+[package]
+name = "macros-scheme-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+macros-scheme = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "lexer_parser"
+path = "fuzz_targets/lexer_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "macro_expander"
+path = "fuzz_targets/macro_expander.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "eval_sandbox"
+path = "fuzz_targets/eval_sandbox.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "eval_jit"
+path = "fuzz_targets/eval_jit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_roundtrip"
+path = "fuzz_targets/json_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "regex_engine"
+path = "fuzz_targets/regex_engine.rs"
+test = false
+doc = false
+bench = false

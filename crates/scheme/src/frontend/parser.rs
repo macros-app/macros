@@ -3,15 +3,22 @@ use super::error::{SchemeError, SchemeResult};
 use super::lexer::{Lexer, Token, TokenKind};
 use super::source_location::SourceSpan;
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 /// Recursive-descent S-expression reader producing `Vec<Datum>` with exact `SourceSpan`s.
 pub struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    depth: usize,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, index: 0 }
+        Self {
+            tokens,
+            index: 0,
+            depth: 0,
+        }
     }
 
     pub fn parse(source: &str, source_name: &str) -> SchemeResult<Vec<Datum>> {
@@ -77,6 +84,19 @@ impl Parser {
     fn parse_datum(&mut self) -> SchemeResult<Datum> {
         self.skip_datum_comments()?;
         let tok = self.current().clone();
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(SchemeError::parse(
+                "Maximum S-expression nesting depth exceeded",
+                tok.span,
+            ));
+        }
+        self.depth += 1;
+        let res = self.parse_datum_inner(tok);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_datum_inner(&mut self, tok: Token) -> SchemeResult<Datum> {
         match tok.kind {
             TokenKind::Bool(b) => {
                 self.advance();

@@ -401,3 +401,63 @@ fn numeric_tower_algebraic_properties() {
         ])
     );
 }
+
+#[test]
+fn regression_json_rejects_non_finite_overflow_and_stringifies_safely() {
+    use macros_scheme::stdlib::json::{JsonValue, parse_json, stringify_json};
+
+    assert!(parse_json("1E3332").is_err());
+    assert!(parse_json("-1e9999").is_err());
+    assert_eq!(
+        stringify_json(&JsonValue::Float(f64::INFINITY), false),
+        "null"
+    );
+    assert_eq!(
+        stringify_json(&JsonValue::Float(f64::NEG_INFINITY), false),
+        "null"
+    );
+    assert_eq!(stringify_json(&JsonValue::Float(f64::NAN), false), "null");
+}
+
+#[test]
+fn regression_regex_rejects_stacked_quantifiers_and_bounds_depth_and_backtracking() {
+    use macros_scheme::stdlib::regex::Regex;
+
+    // Stacked quantifiers discovered by regex_engine fuzzer must fail at compile time.
+    assert!(Regex::compile(".*.**x***?*?*x{z").is_err());
+    assert!(Regex::compile("a**").is_err());
+    assert!(Regex::compile("a+?+").is_err());
+
+    // Excessive nesting and repetition bounds must fail cleanly instead of overflowing stack.
+    let deep_groups = format!("{}a{}", "(".repeat(128), ")".repeat(128));
+    assert!(Regex::compile(&deep_groups).is_err());
+    assert!(Regex::compile("a{1000000}").is_err());
+
+    // Classic ReDoS pattern must terminate quickly under the shared step cap.
+    let redos = Regex::compile("(a+)+b").unwrap();
+    assert!(!redos.is_match(&"a".repeat(35)));
+}
+
+#[test]
+fn regression_deep_nesting_and_infinite_macro_recursion_return_errors() {
+    let mut engine = Engine::new();
+
+    // Deeply nested quotes/quasiquotes discovered by eval_sandbox fuzzer must not stack-overflow.
+    let deep_qq = format!("`{}x", "'".repeat(300));
+    assert!(engine.eval_named(&deep_qq, "deep_qq.scm").is_err());
+
+    let deep_parens = format!("{}1{}", "(".repeat(300), ")".repeat(300));
+    assert!(engine.eval_named(&deep_parens, "deep_parens.scm").is_err());
+
+    // Infinite syntax-rules recursion must error cleanly instead of overflowing the stack.
+    let inf_macro = r#"
+        (define-syntax loop-m
+          (syntax-rules ()
+            ((loop-m x) (loop-m x))))
+        (loop-m 1)
+    "#;
+    assert!(engine.eval_named(inf_macro, "inf_macro.scm").is_err());
+
+    // Engine remains usable afterward.
+    assert_eq!(engine.eval_as::<i64>("(+ 40 2)").unwrap(), 42);
+}

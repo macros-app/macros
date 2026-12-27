@@ -82,3 +82,34 @@ cargo run --bin macros-scheme-repl -- --sandbox policy.json script.scm
 ```bash
 cargo test
 ```
+
+## Fuzz Testing
+
+Coverage-guided `cargo-fuzz` (libFuzzer + ASan) targets live in `crates/scheme/fuzz/`:
+
+- `lexer_parser` — tokenizer and S-expression parser on arbitrary UTF-8
+- `macro_expander` — hygienic `syntax-rules` expansion and compile checking (raw + structured)
+- `eval_sandbox` — full sandboxed interpreter, GC, stdlib, and error diagnostics
+- `eval_jit` — structured differential fuzzing (interpreter vs. JIT) plus arbitrary sandboxed JIT eval
+- `json_roundtrip` — RFC 8259 JSON parser/serializer round-trip and `SandboxConfig::from_json`
+- `regex_engine` — regex compiler, matcher, replace, and split
+
+### Prerequisites
+
+```bash
+rustup toolchain install nightly
+cargo install cargo-fuzz
+```
+
+### Running
+
+```bash
+# Run a single target directly with cargo-fuzz for 60 seconds
+cd crates/scheme
+cargo +nightly fuzz run eval_sandbox -- -max_total_time=60
+
+# Or use the repo helper script from the repository root
+./scripts/fuzz-scheme.sh 600               # split 600s across all targets
+./scripts/fuzz-scheme.sh eval_jit 120      # fuzz one target for 120s
+./scripts/fuzz-scheme.sh list              # list targets
+```

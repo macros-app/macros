@@ -5,6 +5,9 @@ use crate::frontend::{SchemeError, SchemeResult, SourceSpan};
 
 use super::syntax_rules::SyntaxRulesMacro;
 
+const MAX_EXPAND_DEPTH: usize = 128;
+const MAX_EXPAND_STEPS: usize = 25_000;
+
 /// Core hygienic macro expander and form dispatcher.
 pub struct MacroExpander {
     next_mark: u64,
@@ -12,6 +15,8 @@ pub struct MacroExpander {
     pub top_level_macros: HashMap<String, SyntaxRulesMacro>,
     local_macro_scopes: Vec<HashMap<SyntaxSymbol, SyntaxRulesMacro>>,
     bound_local_scopes: Vec<HashSet<SyntaxSymbol>>,
+    expand_depth: usize,
+    expand_steps: usize,
 }
 
 impl Default for MacroExpander {
@@ -28,6 +33,8 @@ impl MacroExpander {
             top_level_macros: HashMap::new(),
             local_macro_scopes: Vec::new(),
             bound_local_scopes: Vec::new(),
+            expand_depth: 0,
+            expand_steps: 0,
         }
     }
 
@@ -84,10 +91,32 @@ impl MacroExpander {
     pub fn expand_all(&mut self, forms: &[Datum]) -> SchemeResult<Vec<Datum>> {
         self.local_macro_scopes.clear();
         self.bound_local_scopes.clear();
+        self.expand_depth = 0;
+        self.expand_steps = 0;
         forms.iter().map(|d| self.expand(d)).collect()
     }
 
     pub fn expand(&mut self, datum: &Datum) -> SchemeResult<Datum> {
+        self.expand_steps += 1;
+        if self.expand_steps > MAX_EXPAND_STEPS {
+            return Err(SchemeError::macro_err(
+                "Maximum macro expansion steps exceeded (possible infinite macro recursion)",
+                datum.span.clone(),
+            ));
+        }
+        if self.expand_depth >= MAX_EXPAND_DEPTH {
+            return Err(SchemeError::macro_err(
+                "Maximum macro expansion nesting depth exceeded",
+                datum.span.clone(),
+            ));
+        }
+        self.expand_depth += 1;
+        let res = self.expand_inner(datum);
+        self.expand_depth -= 1;
+        res
+    }
+
+    fn expand_inner(&mut self, datum: &Datum) -> SchemeResult<Datum> {
         let DatumKind::List(items) = &datum.kind else {
             return Ok(datum.clone());
         };

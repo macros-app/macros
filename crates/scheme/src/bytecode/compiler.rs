@@ -54,12 +54,16 @@ impl FunctionContext {
     }
 }
 
+const MAX_COMPILE_DEPTH: usize = 128;
+const MAX_DATUM_VALUE_DEPTH: usize = 256;
+
 /// Compiles macro-expanded Scheme datums into bytecode `Prototype`s.
 pub struct Compiler<'a> {
     heap: &'a mut Heap,
     interner: &'a mut SymbolInterner,
     next_prototype_id: &'a mut u32,
     scopes: Vec<FunctionContext>,
+    compile_depth: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -81,6 +85,7 @@ impl<'a> Compiler<'a> {
             interner,
             next_prototype_id,
             scopes: vec![FunctionContext::new(name.to_string(), 0, false, None, None)],
+            compile_depth: 0,
         };
 
         if forms.is_empty() {
@@ -126,7 +131,7 @@ impl<'a> Compiler<'a> {
         datum: &Datum,
     ) -> SchemeResult<Value> {
         heap.disable_gc();
-        let res = Self::datum_to_value_inner(heap, interner, datum);
+        let res = Self::datum_to_value_inner(heap, interner, datum, 0);
         heap.enable_gc();
         res
     }
@@ -135,7 +140,14 @@ impl<'a> Compiler<'a> {
         heap: &mut Heap,
         interner: &mut SymbolInterner,
         datum: &Datum,
+        depth: usize,
     ) -> SchemeResult<Value> {
+        if depth >= MAX_DATUM_VALUE_DEPTH {
+            return Err(SchemeError::compile(
+                "Maximum quoted datum nesting depth exceeded",
+                datum.span.clone(),
+            ));
+        }
         match &datum.kind {
             DatumKind::Bool(b) => Ok(Value::from_bool(*b)),
             DatumKind::Int(i) => heap.make_int(*i),
@@ -149,15 +161,15 @@ impl<'a> Compiler<'a> {
             DatumKind::List(items) => {
                 let mut cur = Value::NIL;
                 for item in items.iter().rev() {
-                    let v = Self::datum_to_value_inner(heap, interner, item)?;
+                    let v = Self::datum_to_value_inner(heap, interner, item, depth + 1)?;
                     cur = heap.make_pair(v, cur)?;
                 }
                 Ok(cur)
             }
             DatumKind::DottedList(head, tail) => {
-                let mut cur = Self::datum_to_value_inner(heap, interner, tail)?;
+                let mut cur = Self::datum_to_value_inner(heap, interner, tail, depth + 1)?;
                 for item in head.iter().rev() {
-                    let v = Self::datum_to_value_inner(heap, interner, item)?;
+                    let v = Self::datum_to_value_inner(heap, interner, item, depth + 1)?;
                     cur = heap.make_pair(v, cur)?;
                 }
                 Ok(cur)
@@ -165,7 +177,7 @@ impl<'a> Compiler<'a> {
             DatumKind::Vector(items) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
-                    vals.push(Self::datum_to_value_inner(heap, interner, item)?);
+                    vals.push(Self::datum_to_value_inner(heap, interner, item, depth + 1)?);
                 }
                 heap.allocate(HeapObject::Vector(vals))
             }
@@ -236,6 +248,19 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_expr(&mut self, datum: &Datum, tail_position: bool) -> SchemeResult<()> {
+        if self.compile_depth >= MAX_COMPILE_DEPTH {
+            return Err(SchemeError::compile(
+                "Maximum expression nesting depth exceeded",
+                datum.span.clone(),
+            ));
+        }
+        self.compile_depth += 1;
+        let res = self.compile_expr_inner(datum, tail_position);
+        self.compile_depth -= 1;
+        res
+    }
+
+    fn compile_expr_inner(&mut self, datum: &Datum, tail_position: bool) -> SchemeResult<()> {
         match &datum.kind {
             DatumKind::Bool(b) => {
                 let op = if *b {

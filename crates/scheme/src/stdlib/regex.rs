@@ -92,14 +92,33 @@ enum Node {
     },
 }
 
-type CaptureSlots = Vec<Option<(usize, usize)>>;
-type CandidateList = Vec<(usize, CaptureSlots)>;
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Node(&'a Node),
+    CloseGroup {
+        idx: usize,
+        start: usize,
+    },
+    Repeat {
+        inner: &'a Node,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        count: usize,
+        prev_pos: Option<usize>,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct Match {
     /// Char index spans `(start, end)` for group 0 (whole match) and capturing groups 1..=N.
     pub groups: Vec<Option<(usize, usize)>>,
 }
+
+const MAX_REGEX_PARSE_DEPTH: usize = 64;
+const MAX_REGEX_EXEC_DEPTH: usize = 256;
+const MAX_REGEX_STEPS: usize = 50_000;
+const MAX_REPEAT_BOUND: usize = 10_000;
 
 impl Regex {
     pub fn compile(pattern: &str) -> Result<Self, String> {
@@ -109,6 +128,7 @@ impl Regex {
             pos: 0,
             group_count: 0,
             case_insensitive: false,
+            depth: 0,
         };
         let ast = p.parse_alt()?;
         if p.pos < p.chars.len() {
@@ -130,15 +150,17 @@ impl Regex {
 
     pub fn find(&self, text: &str) -> Option<Match> {
         let chars: Vec<char> = text.chars().collect();
-        self.find_at(&chars, 0)
+        let mut steps = 0usize;
+        self.find_at(&chars, 0, &mut steps)
     }
 
     pub fn find_all(&self, text: &str) -> Vec<Match> {
         let chars: Vec<char> = text.chars().collect();
         let mut out = Vec::new();
         let mut pos = 0;
-        while pos <= chars.len() {
-            let Some(m) = self.find_at(&chars, pos) else {
+        let mut steps = 0usize;
+        while pos <= chars.len() && steps <= MAX_REGEX_STEPS {
+            let Some(m) = self.find_at(&chars, pos, &mut steps) else {
                 break;
             };
             let (start, end) = m.groups[0].unwrap();
@@ -154,7 +176,8 @@ impl Regex {
 
     pub fn replace_first(&self, text: &str, replacement: &str) -> String {
         let chars: Vec<char> = text.chars().collect();
-        let Some(m) = self.find_at(&chars, 0) else {
+        let mut steps = 0usize;
+        let Some(m) = self.find_at(&chars, 0, &mut steps) else {
             return text.to_string();
         };
         let (start, end) = m.groups[0].unwrap();
@@ -197,11 +220,17 @@ impl Regex {
         out
     }
 
-    fn find_at(&self, chars: &[char], from: usize) -> Option<Match> {
+    fn find_at(&self, chars: &[char], from: usize, steps: &mut usize) -> Option<Match> {
+        let mut groups = vec![None; self.group_count + 1];
+        let mut stack = Vec::with_capacity(32);
         for start in from..=chars.len() {
-            let mut groups = vec![None; self.group_count + 1];
-            let mut steps = 0usize;
-            if let Some(end) = self.exec_node(&self.ast, chars, start, &mut groups, &mut steps) {
+            if *steps > MAX_REGEX_STEPS {
+                return None;
+            }
+            groups.fill(None);
+            stack.clear();
+            stack.push(Step::Node(&self.ast));
+            if let Some(end) = self.exec_stack(&mut stack, chars, start, &mut groups, steps, 0) {
                 groups[0] = Some((start, end));
                 return Some(Match { groups });
             }
@@ -209,372 +238,236 @@ impl Regex {
         None
     }
 
-    fn exec_node(
-        &self,
-        node: &Node,
-        chars: &[char],
-        pos: usize,
-        groups: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        self.exec_seq(std::slice::from_ref(node), chars, pos, groups, steps)
+    #[inline]
+    fn match_single_char_node(&self, node: &Node, ch: char) -> Option<bool> {
+        match node {
+            Node::Literal(c) => Some(chars_eq(ch, *c, self.case_insensitive)),
+            Node::Any => Some(ch != '\n'),
+            Node::Class(cc) => Some(cc.matches(ch, self.case_insensitive)),
+            _ => None,
+        }
     }
 
-    fn exec_seq(
+    fn exec_stack<'a>(
         &self,
-        nodes: &[Node],
+        stack: &mut Vec<Step<'a>>,
         chars: &[char],
         pos: usize,
-        groups: &mut Vec<Option<(usize, usize)>>,
+        groups: &mut [Option<(usize, usize)>],
         steps: &mut usize,
+        depth: usize,
     ) -> Option<usize> {
         *steps += 1;
-        if *steps > 2_000_000 {
+        if *steps > MAX_REGEX_STEPS || depth > MAX_REGEX_EXEC_DEPTH {
             return None;
         }
-        let Some((first, rest)) = nodes.split_first() else {
+        let Some(top) = stack.pop() else {
             return Some(pos);
         };
-
-        match first {
-            Node::Empty => self.exec_seq(rest, chars, pos, groups, steps),
-            Node::Literal(c) => {
-                if pos < chars.len() && chars_eq(chars[pos], *c, self.case_insensitive) {
-                    self.exec_seq(rest, chars, pos + 1, groups, steps)
-                } else {
-                    None
+        let base_len = stack.len();
+        let res = match top {
+            Step::CloseGroup { idx, start } => {
+                let prev = groups[idx];
+                groups[idx] = Some((start, pos));
+                let r = self.exec_stack(stack, chars, pos, groups, steps, depth + 1);
+                if r.is_none() {
+                    groups[idx] = prev;
                 }
+                r
             }
-            Node::Any => {
-                if pos < chars.len() && chars[pos] != '\n' {
-                    self.exec_seq(rest, chars, pos + 1, groups, steps)
-                } else {
-                    None
-                }
-            }
-            Node::Class(cc) => {
-                if pos < chars.len() && cc.matches(chars[pos], self.case_insensitive) {
-                    self.exec_seq(rest, chars, pos + 1, groups, steps)
-                } else {
-                    None
-                }
-            }
-            Node::AnchorStart => {
-                if pos == 0 {
-                    self.exec_seq(rest, chars, pos, groups, steps)
-                } else {
-                    None
-                }
-            }
-            Node::AnchorEnd => {
-                if pos == chars.len() {
-                    self.exec_seq(rest, chars, pos, groups, steps)
-                } else {
-                    None
-                }
-            }
-            Node::WordBoundary(is_boundary) => {
-                let left = pos > 0 && is_word_char(chars[pos - 1]);
-                let right = pos < chars.len() && is_word_char(chars[pos]);
-                if (left != right) == *is_boundary {
-                    self.exec_seq(rest, chars, pos, groups, steps)
-                } else {
-                    None
-                }
-            }
-            Node::Seq(sub) => {
-                let mut combined = Vec::with_capacity(sub.len() + rest.len());
-                combined.extend(sub.iter().cloned());
-                combined.extend(rest.iter().cloned());
-                self.exec_seq(&combined, chars, pos, groups, steps)
-            }
-            Node::Alt(branches) => {
-                let saved = groups.clone();
-                for branch in branches {
-                    let mut combined = Vec::with_capacity(1 + rest.len());
-                    combined.push(branch.clone());
-                    combined.extend(rest.iter().cloned());
-                    if let Some(end) = self.exec_seq(&combined, chars, pos, groups, steps) {
-                        return Some(end);
-                    }
-                    *groups = saved.clone();
-                }
-                None
-            }
-            Node::Group { index, inner } => {
-                if let Some(idx) = index {
-                    // Use an end-marker helper by matching inner with continuation
-                    self.exec_group(*idx, inner, rest, chars, pos, groups, steps)
-                } else {
-                    let mut combined = Vec::with_capacity(1 + rest.len());
-                    combined.push((**inner).clone());
-                    combined.extend(rest.iter().cloned());
-                    self.exec_seq(&combined, chars, pos, groups, steps)
-                }
-            }
-            Node::Repeat {
+            Step::Repeat {
                 inner,
                 min,
                 max,
                 greedy,
-            } => self.exec_repeat(
-                inner, *min, *max, *greedy, 0, rest, chars, pos, groups, steps,
-            ),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_group(
-        &self,
-        idx: usize,
-        inner: &Node,
-        rest: &[Node],
-        chars: &[char],
-        start: usize,
-        groups: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        // Collect candidate end positions of `inner` (ordered by preference)
-        let saved = groups.clone();
-        let mut candidates = Vec::new();
-        self.collect_matches(inner, chars, start, groups, steps, &mut candidates);
-        for (end_pos, mut cand_groups) in candidates {
-            cand_groups[idx] = Some((start, end_pos));
-            if let Some(final_end) = self.exec_seq(rest, chars, end_pos, &mut cand_groups, steps) {
-                *groups = cand_groups;
-                return Some(final_end);
-            }
-        }
-        *groups = saved;
-        None
-    }
-
-    fn collect_matches(
-        &self,
-        node: &Node,
-        chars: &[char],
-        pos: usize,
-        groups: &mut CaptureSlots,
-        steps: &mut usize,
-        out: &mut CandidateList,
-    ) {
-        self.collect_seq(std::slice::from_ref(node), chars, pos, groups, steps, out);
-    }
-
-    fn collect_seq(
-        &self,
-        nodes: &[Node],
-        chars: &[char],
-        pos: usize,
-        groups: &mut CaptureSlots,
-        steps: &mut usize,
-        out: &mut CandidateList,
-    ) {
-        *steps += 1;
-        if *steps > 2_000_000 || out.len() >= 256 {
-            return;
-        }
-        let Some((first, rest)) = nodes.split_first() else {
-            out.push((pos, groups.clone()));
-            return;
-        };
-        match first {
-            Node::Empty => self.collect_seq(rest, chars, pos, groups, steps, out),
-            Node::Literal(c) => {
-                if pos < chars.len() && chars_eq(chars[pos], *c, self.case_insensitive) {
-                    self.collect_seq(rest, chars, pos + 1, groups, steps, out);
-                }
-            }
-            Node::Any => {
-                if pos < chars.len() && chars[pos] != '\n' {
-                    self.collect_seq(rest, chars, pos + 1, groups, steps, out);
-                }
-            }
-            Node::Class(cc) => {
-                if pos < chars.len() && cc.matches(chars[pos], self.case_insensitive) {
-                    self.collect_seq(rest, chars, pos + 1, groups, steps, out);
-                }
-            }
-            Node::AnchorStart => {
-                if pos == 0 {
-                    self.collect_seq(rest, chars, pos, groups, steps, out);
-                }
-            }
-            Node::AnchorEnd => {
-                if pos == chars.len() {
-                    self.collect_seq(rest, chars, pos, groups, steps, out);
-                }
-            }
-            Node::WordBoundary(is_boundary) => {
-                let left = pos > 0 && is_word_char(chars[pos - 1]);
-                let right = pos < chars.len() && is_word_char(chars[pos]);
-                if (left != right) == *is_boundary {
-                    self.collect_seq(rest, chars, pos, groups, steps, out);
-                }
-            }
-            Node::Seq(sub) => {
-                let mut combined = Vec::with_capacity(sub.len() + rest.len());
-                combined.extend(sub.iter().cloned());
-                combined.extend(rest.iter().cloned());
-                self.collect_seq(&combined, chars, pos, groups, steps, out);
-            }
-            Node::Alt(branches) => {
-                let saved = groups.clone();
-                for branch in branches {
-                    let mut combined = Vec::with_capacity(1 + rest.len());
-                    combined.push(branch.clone());
-                    combined.extend(rest.iter().cloned());
-                    self.collect_seq(&combined, chars, pos, groups, steps, out);
-                    *groups = saved.clone();
-                }
-            }
-            Node::Group { index, inner } => {
-                let saved = groups.clone();
-                let mut inner_matches = Vec::new();
-                self.collect_matches(inner, chars, pos, groups, steps, &mut inner_matches);
-                for (end_pos, mut cand) in inner_matches {
-                    if let Some(idx) = index {
-                        cand[*idx] = Some((pos, end_pos));
-                    }
-                    self.collect_seq(rest, chars, end_pos, &mut cand, steps, out);
-                }
-                *groups = saved;
-            }
-            Node::Repeat {
-                inner,
-                min,
-                max,
-                greedy,
+                count,
+                prev_pos,
             } => {
-                self.collect_repeat(
-                    inner, *min, *max, *greedy, 0, rest, chars, pos, groups, steps, out,
-                );
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn collect_repeat(
-        &self,
-        inner: &Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        count: usize,
-        rest: &[Node],
-        chars: &[char],
-        pos: usize,
-        groups: &mut CaptureSlots,
-        steps: &mut usize,
-        out: &mut CandidateList,
-    ) {
-        if *steps > 2_000_000 || out.len() >= 256 {
-            return;
-        }
-        let can_stop = count >= min;
-        let can_more = max.is_none_or(|m| count < m);
-
-        if !greedy && can_stop {
-            let saved = groups.clone();
-            self.collect_seq(rest, chars, pos, groups, steps, out);
-            *groups = saved;
-        }
-        if can_more {
-            let saved = groups.clone();
-            let mut one = Vec::new();
-            self.collect_matches(inner, chars, pos, groups, steps, &mut one);
-            for (next_pos, mut cand) in one {
-                if next_pos == pos && count >= min {
-                    continue; // Prevent zero-width infinite loop
+                if prev_pos == Some(pos) && count > min {
+                    None
+                } else {
+                    let can_stop = count >= min;
+                    let can_more = max.is_none_or(|m| count < m);
+                    let mut found = None;
+                    if !greedy && can_stop {
+                        found = self.exec_stack(stack, chars, pos, groups, steps, depth + 1);
+                    }
+                    if found.is_none() && can_more && *steps <= MAX_REGEX_STEPS {
+                        stack.push(Step::Repeat {
+                            inner,
+                            min,
+                            max,
+                            greedy,
+                            count: count + 1,
+                            prev_pos: Some(pos),
+                        });
+                        stack.push(Step::Node(inner));
+                        found = self.exec_stack(stack, chars, pos, groups, steps, depth + 1);
+                        if found.is_none() {
+                            stack.truncate(base_len);
+                        }
+                    }
+                    if found.is_none() && greedy && can_stop && *steps <= MAX_REGEX_STEPS {
+                        found = self.exec_stack(stack, chars, pos, groups, steps, depth + 1);
+                    }
+                    found
                 }
-                self.collect_repeat(
+            }
+            Step::Node(node) => match node {
+                Node::Empty => self.exec_stack(stack, chars, pos, groups, steps, depth + 1),
+                Node::Literal(c) => {
+                    if pos < chars.len() && chars_eq(chars[pos], *c, self.case_insensitive) {
+                        self.exec_stack(stack, chars, pos + 1, groups, steps, depth + 1)
+                    } else {
+                        None
+                    }
+                }
+                Node::Any => {
+                    if pos < chars.len() && chars[pos] != '\n' {
+                        self.exec_stack(stack, chars, pos + 1, groups, steps, depth + 1)
+                    } else {
+                        None
+                    }
+                }
+                Node::Class(cc) => {
+                    if pos < chars.len() && cc.matches(chars[pos], self.case_insensitive) {
+                        self.exec_stack(stack, chars, pos + 1, groups, steps, depth + 1)
+                    } else {
+                        None
+                    }
+                }
+                Node::AnchorStart => {
+                    if pos == 0 {
+                        self.exec_stack(stack, chars, pos, groups, steps, depth + 1)
+                    } else {
+                        None
+                    }
+                }
+                Node::AnchorEnd => {
+                    if pos == chars.len() {
+                        self.exec_stack(stack, chars, pos, groups, steps, depth + 1)
+                    } else {
+                        None
+                    }
+                }
+                Node::WordBoundary(is_boundary) => {
+                    let left = pos > 0 && is_word_char(chars[pos - 1]);
+                    let right = pos < chars.len() && is_word_char(chars[pos]);
+                    if (left != right) == *is_boundary {
+                        self.exec_stack(stack, chars, pos, groups, steps, depth + 1)
+                    } else {
+                        None
+                    }
+                }
+                Node::Seq(sub) => {
+                    for n in sub.iter().rev() {
+                        stack.push(Step::Node(n));
+                    }
+                    self.exec_stack(stack, chars, pos, groups, steps, depth + 1)
+                }
+                Node::Alt(branches) => {
+                    let mut found = None;
+                    for branch in branches {
+                        if *steps > MAX_REGEX_STEPS {
+                            break;
+                        }
+                        stack.push(Step::Node(branch));
+                        found = self.exec_stack(stack, chars, pos, groups, steps, depth + 1);
+                        if found.is_some() {
+                            break;
+                        }
+                        stack.truncate(base_len);
+                    }
+                    found
+                }
+                Node::Group { index, inner } => {
+                    if let Some(idx) = *index {
+                        stack.push(Step::CloseGroup { idx, start: pos });
+                    }
+                    stack.push(Step::Node(inner));
+                    self.exec_stack(stack, chars, pos, groups, steps, depth + 1)
+                }
+                Node::Repeat {
                     inner,
                     min,
                     max,
                     greedy,
-                    count + 1,
-                    rest,
-                    chars,
-                    next_pos,
-                    &mut cand,
-                    steps,
-                    out,
-                );
-            }
-            *groups = saved;
-        }
-        if greedy && can_stop {
-            let saved = groups.clone();
-            self.collect_seq(rest, chars, pos, groups, steps, out);
-            *groups = saved;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_repeat(
-        &self,
-        inner: &Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        count: usize,
-        rest: &[Node],
-        chars: &[char],
-        pos: usize,
-        groups: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        *steps += 1;
-        if *steps > 2_000_000 {
-            return None;
-        }
-        let can_stop = count >= min;
-        let can_more = max.is_none_or(|m| count < m);
-
-        if !greedy && can_stop {
-            let saved = groups.clone();
-            if let Some(end) = self.exec_seq(rest, chars, pos, groups, steps) {
-                return Some(end);
-            }
-            *groups = saved;
-        }
-
-        if can_more {
-            let saved = groups.clone();
-            let mut one = Vec::new();
-            self.collect_matches(inner, chars, pos, groups, steps, &mut one);
-            for (next_pos, mut cand) in one {
-                if next_pos == pos && count >= min {
-                    continue;
+                } => {
+                    if matches!(
+                        inner.as_ref(),
+                        Node::Literal(_) | Node::Any | Node::Class(_)
+                    ) {
+                        let max_rep = max.unwrap_or(usize::MAX).min(chars.len() - pos);
+                        let mut matched = 0usize;
+                        while matched < max_rep {
+                            if self.match_single_char_node(inner, chars[pos + matched])
+                                == Some(true)
+                            {
+                                matched += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if matched < *min {
+                            None
+                        } else if *greedy {
+                            let mut found = None;
+                            for n in (*min..=matched).rev() {
+                                if *steps > MAX_REGEX_STEPS {
+                                    break;
+                                }
+                                found = self.exec_stack(
+                                    stack,
+                                    chars,
+                                    pos + n,
+                                    groups,
+                                    steps,
+                                    depth + 1,
+                                );
+                                if found.is_some() {
+                                    break;
+                                }
+                            }
+                            found
+                        } else {
+                            let mut found = None;
+                            for n in *min..=matched {
+                                if *steps > MAX_REGEX_STEPS {
+                                    break;
+                                }
+                                found = self.exec_stack(
+                                    stack,
+                                    chars,
+                                    pos + n,
+                                    groups,
+                                    steps,
+                                    depth + 1,
+                                );
+                                if found.is_some() {
+                                    break;
+                                }
+                            }
+                            found
+                        }
+                    } else {
+                        stack.push(Step::Repeat {
+                            inner,
+                            min: *min,
+                            max: *max,
+                            greedy: *greedy,
+                            count: 0,
+                            prev_pos: None,
+                        });
+                        self.exec_stack(stack, chars, pos, groups, steps, depth + 1)
+                    }
                 }
-                if let Some(end) = self.exec_repeat(
-                    inner,
-                    min,
-                    max,
-                    greedy,
-                    count + 1,
-                    rest,
-                    chars,
-                    next_pos,
-                    &mut cand,
-                    steps,
-                ) {
-                    *groups = cand;
-                    return Some(end);
-                }
-            }
-            *groups = saved;
+            },
+        };
+        if res.is_none() {
+            stack.truncate(base_len);
+            stack.push(top);
         }
-
-        if greedy && can_stop {
-            let saved = groups.clone();
-            if let Some(end) = self.exec_seq(rest, chars, pos, groups, steps) {
-                return Some(end);
-            }
-            *groups = saved;
-        }
-
-        None
+        res
     }
 }
 
@@ -616,6 +509,7 @@ struct RegexParser<'a> {
     pos: usize,
     group_count: usize,
     case_insensitive: bool,
+    depth: usize,
 }
 
 impl<'a> RegexParser<'a> {
@@ -624,16 +518,24 @@ impl<'a> RegexParser<'a> {
     }
 
     fn parse_alt(&mut self) -> Result<Node, String> {
-        let mut branches = vec![self.parse_seq()?];
-        while self.peek() == Some('|') {
-            self.pos += 1;
-            branches.push(self.parse_seq()?);
+        if self.depth >= MAX_REGEX_PARSE_DEPTH {
+            return Err("regex nesting depth limit exceeded".to_string());
         }
-        if branches.len() == 1 {
-            Ok(branches.pop().unwrap())
-        } else {
-            Ok(Node::Alt(branches))
-        }
+        self.depth += 1;
+        let result = (|| {
+            let mut branches = vec![self.parse_seq()?];
+            while self.peek() == Some('|') {
+                self.pos += 1;
+                branches.push(self.parse_seq()?);
+            }
+            if branches.len() == 1 {
+                Ok(branches.pop().unwrap())
+            } else {
+                Ok(Node::Alt(branches))
+            }
+        })();
+        self.depth -= 1;
+        result
     }
 
     fn parse_seq(&mut self) -> Result<Node, String> {
@@ -656,50 +558,55 @@ impl<'a> RegexParser<'a> {
 
     fn parse_quantified(&mut self) -> Result<Node, String> {
         let mut node = self.parse_atom()?;
-        while let Some(c) = self.peek() {
-            let (min, max) = match c {
+        if let Some(c) = self.peek() {
+            let bounds = match c {
                 '*' => {
                     self.pos += 1;
-                    (0, None)
+                    Some((0, None))
                 }
                 '+' => {
                     self.pos += 1;
-                    (1, None)
+                    Some((1, None))
                 }
                 '?' => {
                     self.pos += 1;
-                    (0, Some(1))
+                    Some((0, Some(1)))
                 }
-                '{' => {
-                    if let Some(bounds) = self.try_parse_brace_quantifier() {
-                        bounds
-                    } else {
-                        break;
-                    }
+                '{' => self.try_parse_brace_quantifier()?,
+                _ => None,
+            };
+            if let Some((min, max)) = bounds {
+                let greedy = if self.peek() == Some('?') {
+                    self.pos += 1;
+                    false
+                } else {
+                    true
+                };
+                if matches!(self.peek(), Some('*' | '+' | '?')) {
+                    return Err(format!(
+                        "nested quantifier '{}' is not allowed",
+                        self.peek().unwrap()
+                    ));
                 }
-                _ => break,
-            };
-            let greedy = if self.peek() == Some('?') {
-                self.pos += 1;
-                false
-            } else {
-                true
-            };
-            node = Node::Repeat {
-                inner: Box::new(node),
-                min,
-                max,
-                greedy,
-            };
+                node = Node::Repeat {
+                    inner: Box::new(node),
+                    min,
+                    max,
+                    greedy,
+                };
+            }
         }
         Ok(node)
     }
 
-    fn try_parse_brace_quantifier(&mut self) -> Option<(usize, Option<usize>)> {
+    fn try_parse_brace_quantifier(&mut self) -> Result<Option<(usize, Option<usize>)>, String> {
         let saved = self.pos;
         self.pos += 1; // '{'
-        let min = self.parse_uint()?;
-        match self.peek() {
+        let Some(min) = self.parse_uint() else {
+            self.pos = saved;
+            return Ok(None);
+        };
+        let parsed = match self.peek() {
             Some('}') => {
                 self.pos += 1;
                 Some((min, Some(min)))
@@ -724,7 +631,13 @@ impl<'a> RegexParser<'a> {
                 self.pos = saved;
                 None
             }
+        };
+        if let Some((lo, hi)) = parsed
+            && (lo > MAX_REPEAT_BOUND || hi.is_some_and(|m| m > MAX_REPEAT_BOUND))
+        {
+            return Err("regex repetition count exceeds maximum limit".to_string());
         }
+        Ok(parsed)
     }
 
     fn parse_uint(&mut self) -> Option<usize> {

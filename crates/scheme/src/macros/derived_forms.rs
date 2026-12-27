@@ -855,6 +855,23 @@ impl MacroExpander {
         depth: usize,
         span: &SourceSpan,
     ) -> SchemeResult<Datum> {
+        self.expand_quasiquote_nested(datum, depth, 0, span)
+    }
+
+    fn expand_quasiquote_nested(
+        &self,
+        datum: &Datum,
+        depth: usize,
+        nesting: usize,
+        span: &SourceSpan,
+    ) -> SchemeResult<Datum> {
+        const MAX_QQ_NESTING: usize = 128;
+        if nesting >= MAX_QQ_NESTING {
+            return Err(SchemeError::macro_err(
+                "Maximum quasiquote nesting depth exceeded",
+                datum.span.clone(),
+            ));
+        }
         match &datum.kind {
             DatumKind::List(items) => {
                 if items.len() == 2
@@ -864,7 +881,12 @@ impl MacroExpander {
                         if depth == 1 {
                             return Ok(items[1].clone());
                         }
-                        let inner = self.expand_quasiquote(&items[1], depth - 1, &datum.span)?;
+                        let inner = self.expand_quasiquote_nested(
+                            &items[1],
+                            depth - 1,
+                            nesting + 1,
+                            &datum.span,
+                        )?;
                         return Ok(Datum::list(
                             vec![
                                 Datum::symbol("list", datum.span.clone()),
@@ -881,7 +903,12 @@ impl MacroExpander {
                         ));
                     }
                     if head == "quasiquote" {
-                        let inner = self.expand_quasiquote(&items[1], depth + 1, &datum.span)?;
+                        let inner = self.expand_quasiquote_nested(
+                            &items[1],
+                            depth + 1,
+                            nesting + 1,
+                            &datum.span,
+                        )?;
                         return Ok(Datum::list(
                             vec![
                                 Datum::symbol("list", datum.span.clone()),
@@ -898,13 +925,18 @@ impl MacroExpander {
                         ));
                     }
                 }
-                self.expand_quasiquote_list(items, None, depth, &datum.span)
+                self.expand_quasiquote_list(items, None, depth, nesting + 1, &datum.span)
             }
-            DatumKind::DottedList(head, tail) => {
-                self.expand_quasiquote_list(head, Some(tail.as_ref()), depth, &datum.span)
-            }
+            DatumKind::DottedList(head, tail) => self.expand_quasiquote_list(
+                head,
+                Some(tail.as_ref()),
+                depth,
+                nesting + 1,
+                &datum.span,
+            ),
             DatumKind::Vector(items) => {
-                let as_list = self.expand_quasiquote_list(items, None, depth, &datum.span)?;
+                let as_list =
+                    self.expand_quasiquote_list(items, None, depth, nesting + 1, &datum.span)?;
                 Ok(Datum::list(
                     vec![Datum::symbol("list->vector", datum.span.clone()), as_list],
                     datum.span.clone(),
@@ -922,10 +954,11 @@ impl MacroExpander {
         items: &[Datum],
         tail: Option<&Datum>,
         depth: usize,
+        nesting: usize,
         span: &SourceSpan,
     ) -> SchemeResult<Datum> {
         let mut result = if let Some(t) = tail {
-            self.expand_quasiquote(t, depth, &t.span)?
+            self.expand_quasiquote_nested(t, depth, nesting + 1, &t.span)?
         } else {
             Datum::list(
                 vec![
@@ -951,7 +984,8 @@ impl MacroExpander {
                     item.span.clone(),
                 );
             } else {
-                let expanded_item = self.expand_quasiquote(item, depth, &item.span)?;
+                let expanded_item =
+                    self.expand_quasiquote_nested(item, depth, nesting + 1, &item.span)?;
                 result = Datum::list(
                     vec![
                         Datum::symbol("cons", item.span.clone()),

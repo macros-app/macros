@@ -61,7 +61,13 @@ fn write_json(value: &JsonValue, out: &mut String, pretty: bool, indent: usize) 
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         JsonValue::Int(i) => out.push_str(&i.to_string()),
-        JsonValue::Float(f) => out.push_str(&f.to_string()),
+        JsonValue::Float(f) => {
+            if f.is_finite() {
+                out.push_str(&f.to_string());
+            } else {
+                out.push_str("null");
+            }
+        }
         JsonValue::String(s) => escape_json_string(s, out),
         JsonValue::Array(items) => {
             if items.is_empty() {
@@ -299,6 +305,9 @@ impl<'a> JsonParser<'a> {
         let f = slice
             .parse::<f64>()
             .map_err(|_| format!("invalid float '{slice}'"))?;
+        if !f.is_finite() {
+            return Err(format!("number out of finite f64 range '{slice}'"));
+        }
         Ok(JsonValue::Float(f))
     }
 
