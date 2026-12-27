@@ -2076,28 +2076,14 @@ mod startup_buffer {
     fn startup_buffer_honors_option_and_skips_when_files_or_restored_buffer_present() {
         let (engine, _rx) = engine();
 
-        // Default ("terminal") opens an auto-named terminal in the project/buffer directory.
-        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
-        assert!(
-            out.commands
-                .iter()
-                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name.is_empty())),
-            "expected default startup-buffer to open an auto-named terminal: {:?}",
-            out.commands
-        );
-
-        // Explicit "welcome" renders `*welcome*` instead of a terminal.
-        engine.set_options(std::collections::HashMap::from([(
-            "startup-buffer".to_string(),
-            OptionValue::Str("welcome".to_string()),
-        )]));
+        // Default ("welcome") renders `*welcome*` without spawning a terminal.
         let out = engine.eval("(startup-open-initial-buffer)").unwrap();
         assert!(
             out.commands.iter().any(|c| matches!(
                 c,
                 EditorCommand::RenderBuffer { name, .. } if name == "*welcome*"
             )),
-            "expected startup-buffer=\"welcome\" to render *welcome*: {:?}",
+            "expected default startup-buffer to render *welcome*: {:?}",
             out.commands
         );
         assert!(
@@ -2105,6 +2091,20 @@ mod startup_buffer {
                 .iter()
                 .any(|c| matches!(c, EditorCommand::MakeTerminal(_))),
             "welcome mode should not spawn a terminal"
+        );
+
+        // Explicit "terminal" opens an auto-named terminal in the project/buffer directory.
+        engine.set_options(std::collections::HashMap::from([(
+            "startup-buffer".to_string(),
+            OptionValue::Str("terminal".to_string()),
+        )]));
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name.is_empty())),
+            "expected startup-buffer=\"terminal\" to open an auto-named terminal: {:?}",
+            out.commands
         );
 
         // Explicit "scratch" leaves `*scratch*` untouched.
@@ -2119,10 +2119,10 @@ mod startup_buffer {
             out.commands
         );
 
-        // Back to default "terminal": launching with explicit CLI files skips it.
+        // Back to default "welcome": launching with explicit CLI files skips it.
         engine.set_options(std::collections::HashMap::from([(
             "startup-buffer".to_string(),
-            OptionValue::Str("terminal".to_string()),
+            OptionValue::Str("welcome".to_string()),
         )]));
         engine
             .eval(r#"(session-set-launch-files! (list "README.md"))"#)
@@ -2148,6 +2148,217 @@ mod startup_buffer {
             "restored/active file buffer should not be replaced by startup buffer: {:?}",
             out.commands
         );
+    }
+
+    #[test]
+    fn welcome_renders_centered_gradient_logo_and_icon_cards() {
+        let (engine, _rx) = engine();
+        engine.set_snapshot(EditorSnapshot {
+            name: "*scratch*".to_string(),
+            directory: "/tmp/proj".to_string(),
+            viewport_cols: 120,
+            viewport_rows: 46,
+            ..EditorSnapshot::default()
+        });
+
+        let out = engine.eval("(welcome)").expect("(welcome) should succeed");
+        let text = out
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::RenderBuffer { name, text, .. } if name == "*welcome*" => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .expect("(welcome) must render *welcome*");
+
+        // Old figlet "MACROS" text is gone; new quadrant-block `()` emblem is present.
+        assert!(
+            !text.contains("|  \\/  |"),
+            "old MACROS figlet should be removed"
+        );
+        assert!(text.contains("▟████▘"), "expected Macros () block logo");
+        assert!(
+            text.contains("Getting Started"),
+            "expected Getting Started card"
+        );
+        assert!(
+            text.contains("Recent Projects"),
+            "expected Recent Projects card"
+        );
+
+        // Viridis gradient faces and Macros Plot font bindings are installed.
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SetFace(f, col) if f == "welcome-logo-m-0" && col == "#fde725")),
+            "expected top solar-yellow viridis stop"
+        );
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SetFace(f, col) if f == "welcome-logo-m-14" && col == "#365c8d")),
+            "expected bottom indigo-blue viridis stop"
+        );
+        assert!(
+            out.commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SetFaceFont(f, fam) if f == "welcome-logo-m-0" && fam == "Macros Plot")),
+            "logo faces must bind the Macros Plot font"
+        );
+
+        // Sub-line gradient overlays and Lucide SVG icons are emitted.
+        let logo_overlays = out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, EditorCommand::OverlayFace { face, .. } if face.starts_with("welcome-logo-")))
+            .count();
+        assert!(
+            logo_overlays >= 60,
+            "expected multi-segment 2D gradient overlays across 15 logo rows, got {logo_overlays}"
+        );
+        let rule_overlays = out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, EditorCommand::OverlayFace { face, .. } if face.starts_with("welcome-rule-")))
+            .count();
+        assert_eq!(rule_overlays, 9, "expected 9-stop gradient accent rule");
+
+        let icon_count = out
+            .commands
+            .iter()
+            .filter(|c| matches!(c, EditorCommand::AddLineIcon(_, _, _, _)))
+            .count();
+        assert!(
+            icon_count >= 4,
+            "expected bundled SVG icons on Getting Started card rows, got {icon_count}"
+        );
+
+        // In a 120-column pane, the logo sits to the LEFT of the two stacked
+        // cards: lines containing `╭`/`│`/`╰` start with logo/gutter prefix
+        // (`(120 - 90) / 2 + 27 + 5 = 47` chars before the card's `╭`/`│`/`╰`),
+        // and the tutorial row shares its line with the gradient logo.
+        let card_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains('╭') || l.contains('│') || l.contains('╰'))
+            .collect();
+        assert!(!card_lines.is_empty());
+        let expected_card_col = (120 - (27 + 5 + 58)) / 2 + 27 + 5;
+        for line in &card_lines {
+            let card_start_byte = line
+                .find(['╭', '│', '╰'])
+                .expect("card border char must exist");
+            let card_col = line[..card_start_byte].chars().count();
+            assert_eq!(
+                card_col, expected_card_col,
+                "misaligned card line: {line:?}"
+            );
+            let card_width = line[card_start_byte..].chars().count();
+            assert_eq!(card_width, 58, "broken card width ({card_width}): {line:?}");
+        }
+        let tut_wide_idx = text
+            .lines()
+            .position(|l| l.contains("[emacs]") && l.contains("[vim]") && l.contains("[helix]"))
+            .expect("tutorial row must be present in wide layout");
+        let tut_wide_line = text.lines().nth(tut_wide_idx).unwrap();
+        assert!(
+            tut_wide_line.contains('█'),
+            "logo should sit on the left of the Getting Started card in wide layout: {tut_wide_line:?}"
+        );
+        // Clicking [emacs]/[vim]/[helix] in the side-by-side layout must account
+        // for the multi-byte quadrant-block logo prefix on the same line.
+        for (needle, expected_heading) in
+            [("[emacs]", "EMACS"), ("[vim]", "VIM"), ("[helix]", "HELIX")]
+        {
+            let byte_col = tut_wide_line.find(needle).unwrap();
+            let act_out = engine
+                .eval(&format!(
+                    "(let ((a (welcome-action-at {tut_wide_idx} {byte_col}))) (if a (begin (a) \"ran\") \"none\"))"
+                ))
+                .expect("welcome-action-at eval (wide)");
+            assert_eq!(
+                act_out.value.as_deref(),
+                Some("\"ran\""),
+                "expected clickable action for {needle} in wide layout"
+            );
+            assert!(
+                act_out.commands.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::AppendToBuffer { name, text }
+                        if name.contains("TUTORIAL") && text.contains(expected_heading)
+                )),
+                "clicking {needle} in wide layout should open {expected_heading} tutorial: {:?}",
+                act_out.commands
+            );
+        }
+
+        // Narrow pane fallback (< 94 cols): logo stacks cleanly centered ABOVE
+        // the two cards on resize.
+        engine.set_snapshot(EditorSnapshot {
+            name: "*welcome*".to_string(),
+            directory: "/tmp/proj".to_string(),
+            viewport_cols: 80,
+            viewport_rows: 36,
+            ..EditorSnapshot::default()
+        });
+        let resized = engine
+            .eval("(welcome-on-resize)")
+            .expect("welcome-on-resize should succeed");
+        let resized_text = resized
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::RenderBuffer { name, text, .. } if name == "*welcome*" => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .expect("welcome-on-resize must re-render *welcome*");
+        let first_card = resized_text
+            .lines()
+            .find(|l| l.trim_start().starts_with('╭'))
+            .unwrap();
+        assert_eq!(
+            first_card.chars().take_while(|&c| c == ' ').count(),
+            (80 - 58) / 2
+        );
+        assert!(
+            !first_card.contains('█'),
+            "narrow fallback should stack logo above cards: {first_card:?}"
+        );
+
+        // Tutorial [emacs] / [vim] / [helix] click targets also resolve cleanly
+        // in the stacked narrow layout.
+        let tut_line_idx = resized_text
+            .lines()
+            .position(|l| l.contains("[emacs]") && l.contains("[vim]") && l.contains("[helix]"))
+            .expect("tutorial row must be present");
+        let tut_line = resized_text.lines().nth(tut_line_idx).unwrap();
+        for (needle, expected_heading) in
+            [("[emacs]", "EMACS"), ("[vim]", "VIM"), ("[helix]", "HELIX")]
+        {
+            let byte_col = tut_line.find(needle).unwrap();
+            let act_out = engine
+                .eval(&format!(
+                    "(let ((a (welcome-action-at {tut_line_idx} {byte_col}))) (if a (begin (a) \"ran\") \"none\"))"
+                ))
+                .expect("welcome-action-at eval");
+            assert_eq!(
+                act_out.value.as_deref(),
+                Some("\"ran\""),
+                "expected clickable action for {needle}"
+            );
+            assert!(
+                act_out.commands.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::AppendToBuffer { name, text }
+                        if name.contains("TUTORIAL") && text.contains(expected_heading)
+                )),
+                "clicking {needle} should open {expected_heading} tutorial: {:?}",
+                act_out.commands
+            );
+        }
     }
 
     #[test]

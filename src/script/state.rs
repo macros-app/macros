@@ -187,6 +187,12 @@ pub struct EditorSnapshot {
     /// Approximate first/last buffer line currently on screen, for `(visible-lines)`
     /// — avy scopes its jump hints to what the user can see.
     pub visible_lines: (usize, usize),
+    /// Selected pane's visible text-area width in monospace character columns
+    /// (`0` before the first frame lays out), for `(window-columns)`.
+    pub viewport_cols: usize,
+    /// Selected pane's visible text-area height in lines (`0` before the first
+    /// frame lays out), for `(window-rows)`.
+    pub viewport_rows: usize,
     /// The cursor's row within the viewport (display rows, folds collapsed), for
     /// `(window-cursor-row)` — magit captures it before a refresh and restores it
     /// after so the buffer doesn't visually jump.

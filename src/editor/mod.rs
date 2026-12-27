@@ -815,6 +815,10 @@ pub struct Editor {
     /// One monospace character's advance, reported by the renderer — used to
     /// follow the cursor horizontally when word-wrap is off.
     char_width: Pixels,
+    /// Last measured `(cols, rows)` of the selected pane's text area, used to
+    /// publish `(window-columns)` / `(window-rows)` and fire
+    /// `window-resize-hook` only when cell dimensions actually change.
+    last_viewport_cells: (usize, usize),
     /// Mirror of the `word-wrap` setting, cached from the renderer so the
     /// (cx-less) scroll helpers can branch on it.
     word_wrap: bool,
@@ -1785,6 +1789,7 @@ impl Editor {
             h_scroll_offset: px(0.),
             viewport_width: px(0.),
             char_width: px(8.),
+            last_viewport_cells: (0, 0),
             word_wrap: true,
             scroll_margin: 0,
             hscroll_margin: 1,
@@ -2180,6 +2185,23 @@ impl Editor {
         self.viewport_width = bounds.size.width;
         self.char_width = char_width;
         self.word_wrap = word_wrap;
+
+        let cw = f32::from(char_width);
+        let lh = f32::from(line_height);
+        let cols = if cw > 0.0 {
+            (f32::from(bounds.size.width) / cw).floor().max(0.0) as usize
+        } else {
+            0
+        };
+        let rows = if lh > 0.0 {
+            (f32::from(bounds.size.height) / lh).floor().max(0.0) as usize
+        } else {
+            0
+        };
+        if cols > 0 && rows > 0 && (cols, rows) != self.last_viewport_cells {
+            self.last_viewport_cells = (cols, rows);
+            self.run_hook("window-resize-hook");
+        }
     }
 
     /// Record (or clear) the completion popup's painted geometry, so a click can
@@ -2584,6 +2606,8 @@ impl Editor {
             selected_window: self.selected_pane,
             lsp_ready: self.active_lsp_ready(),
             visible_lines: self.visible_line_range(),
+            viewport_cols: self.last_viewport_cells.0,
+            viewport_rows: self.last_viewport_cells.1,
             cursor_screen_row: self.cursor_screen_row(),
             evil_enabled: self.evil != EvilState::Disabled,
             helix_enabled: self.modal_helix,

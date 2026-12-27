@@ -78,6 +78,11 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // `(line-count)` → total buffer lines. O(1) on the rope. Lets Scheme fold
     // logic walk lines by index without materializing the whole buffer.
     register_snapshot_read(reg, snapshot, "line-count", |s| s.text.len_lines());
+    // `(window-columns)` / `(window-rows)` → selected pane's visible text-area
+    // size in monospace cells (0 before the first paint), letting dashboards
+    // like `*welcome*` center themselves dynamically inside the pane.
+    register_snapshot_read(reg, snapshot, "window-columns", |s| s.viewport_cols);
+    register_snapshot_read(reg, snapshot, "window-rows", |s| s.viewport_rows);
     {
         // `(line-indentation line)` → leading-whitespace width (spaces, tabs count
         // as one column each) of buffer `line`, or -1 for a blank/whitespace-only
