@@ -919,6 +919,34 @@ impl Editor {
         self.switch_to_buffer_in_current_pane(name, true, cx);
     }
 
+    /// Focus `name` in response to clicking an OS completion notification,
+    /// returning `true` if this editor owns that buffer.
+    pub fn focus_notification_buffer(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        if !self.has_buffer(name) {
+            return false;
+        }
+        if name != self.active.name {
+            if let Some(pane_id) = self.pane_showing_buffer(name) {
+                if pane_id != self.selected_pane {
+                    self.save_selected_pane();
+                    self.last_pane = Some(self.selected_pane);
+                    self.selected_pane = pane_id;
+                    if self.zoomed_pane.is_some_and(|z| z != pane_id) {
+                        self.clear_zoom();
+                    }
+                    self.sync_active_buffer_to_selected_pane_ex(true, cx);
+                    self.sync_tab_groups();
+                }
+            } else {
+                self.switch_to_buffer(name, cx);
+            }
+        }
+        self.active.has_unread_completion = false;
+        crate::notify::dismiss_completion_banner(cx, name);
+        cx.notify();
+        true
+    }
+
     /// Restore `self.active` to match the currently selected pane's buffer,
     /// point, and scroll after switching workspace tabs.
     fn sync_active_buffer_to_selected_pane(&mut self, cx: &mut Context<Self>) {

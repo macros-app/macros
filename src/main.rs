@@ -531,6 +531,17 @@ fn start_app(
     cx.set_dock_menu(vec![MenuItem::action("New Window", menus::NewWindow)]);
     menus::register_menu_actions(cx, open_workspace_window);
 
+    // Register app identity and notification click handler before opening
+    // windows so Windows picks up the AppUserModelID cleanly and macOS/Linux
+    // notification clicks activate Macros and jump to the finished buffer.
+    notify::init(cx, |response, cx| {
+        if let Some(buffer_name) = notify::parse_completion_tag(&response.tag) {
+            activate_notification_buffer(buffer_name, cx);
+        } else {
+            cx.activate(true);
+        }
+    });
+
     open_workspace_window(cx, true);
 
     // Open-file events: queued until the first window's startup drains
@@ -588,6 +599,34 @@ fn with_active_workspace(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Conte
             window.activate();
         })
         .ok();
+    cx.activate(true);
+}
+
+/// Bring forward the Macros window containing `buffer_name` (and focus that
+/// buffer), or the active window if the buffer was already closed.
+fn activate_notification_buffer(buffer_name: &str, cx: &mut App) {
+    let focused = cx.windows().into_iter().any(|w| {
+        let Some(ws) = w.downcast::<Workspace>() else {
+            return false;
+        };
+        ws.update(cx, |workspace, window, cx| {
+            if workspace.focus_buffer_by_name(buffer_name, cx) {
+                window.activate();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    });
+    if !focused
+        && let Some(ws) = cx
+            .active_window()
+            .and_then(|w| w.downcast::<Workspace>())
+            .or_else(|| cx.windows().iter().find_map(|w| w.downcast::<Workspace>()))
+    {
+        ws.update(cx, |_, window, _| window.activate()).ok();
+    }
     cx.activate(true);
 }
 

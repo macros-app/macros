@@ -889,7 +889,6 @@ fn titlebar_running_dots_reflect_agent_chat_processing_only(cx: &mut TestAppCont
 #[cfg(unix)]
 #[gpui::test]
 fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
-    let _ = crate::notify::take_test_notifications();
     let ed = setup(cx, "");
     ed.update(cx, |e, cx| {
         e.run_script_blocking(
@@ -940,7 +939,7 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
         );
     });
     assert!(
-        crate::notify::take_test_notifications().is_empty(),
+        cx.shown_system_notifications().is_empty(),
         "focused window must not send OS notification banner"
     );
 
@@ -1020,7 +1019,7 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
         e.buffer_switcher.open = false;
     });
     assert!(
-        crate::notify::take_test_notifications().is_empty(),
+        cx.shown_system_notifications().is_empty(),
         "in-app unfocused completion while window is active must not send OS banner"
     );
 
@@ -1047,24 +1046,30 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
     });
 
     // 4. When the Macros window itself is unfocused, completion (e.g. title
-    //    spinner ended by BEL) sets the unread dot AND sends an OS banner.
+    //    spinner ended by BEL) sets the unread dot AND sends a native GPUI OS
+    //    notification banner tagged with the buffer name.
     ed.update(cx, |e, cx| {
         e.set_window_active(false, cx);
         e.on_terminal_event(id, TermEvent::Title("⠋ Antigravity — macros".into()), cx);
         e.on_terminal_event(id, TermEvent::Bell, cx);
     });
-    let notes = crate::notify::take_test_notifications();
+    let notes = cx.shown_system_notifications();
     assert_eq!(
         notes.len(),
         1,
         "unfocused window completion must send exactly one OS notification banner: {notes:?}"
     );
-    assert_eq!(notes[0].0, "Macros");
+    assert_eq!(notes[0].title.as_ref(), crate::notify::APP_NAME);
+    assert_eq!(
+        crate::notify::parse_completion_tag(notes[0].tag.as_ref()),
+        Some(current_term_name.as_str())
+    );
     assert!(
-        notes[0].1.ends_with(" finished"),
+        notes[0].body.ends_with(" finished"),
         "banner body should describe the finished buffer: {:?}",
         notes[0]
     );
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
     ed.read_with(cx, |e, _| {
         assert!(
             e.titlebar_tabs().iter().any(|t| t.unread),
@@ -1072,7 +1077,8 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
         );
     });
 
-    // Returning focus to the Macros window clears the active buffer's dot.
+    // Returning focus to the Macros window clears the active buffer's dot and
+    // dismisses its delivered OS notification.
     ed.update(cx, |e, cx| e.set_window_active(true, cx));
     ed.read_with(cx, |e, _| {
         assert!(
@@ -1080,9 +1086,58 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
             "refocusing the window must clear the active buffer's unread dot"
         );
     });
+    assert!(
+        cx.delivered_system_notifications().is_empty(),
+        "refocusing the window should dismiss the active buffer's banner"
+    );
+
+    // 4b. Clicking an OS notification for a terminal in another workspace tab
+    //     switches back to that tab/buffer and clears its unread state.
+    let ed_for_click = ed.clone();
+    cx.update(|cx| {
+        crate::notify::init(cx, move |response, cx| {
+            if let Some(buffer_name) = crate::notify::parse_completion_tag(&response.tag) {
+                ed_for_click.update(cx, |e, cx| {
+                    e.focus_notification_buffer(buffer_name, cx);
+                });
+            }
+        });
+    });
+    ed.update(cx, |e, cx| {
+        e.switch_to_buffer("notes.rs", cx);
+        e.set_window_active(false, cx);
+        e.on_terminal_event(
+            id,
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
+            cx,
+        );
+        e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
+    });
+    let notes_after_bg = cx.shown_system_notifications();
+    assert_eq!(notes_after_bg.len(), 2);
+    let bg_tag = notes_after_bg[1].tag.clone();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: bg_tag,
+        action_id: None,
+    });
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.active.name, current_term_name,
+            "clicking notification must focus the finished buffer"
+        );
+        assert!(
+            e.titlebar_tabs().iter().all(|t| !t.unread),
+            "clicking notification must clear the buffer's unread dot"
+        );
+    });
+    assert!(
+        cx.delivered_system_notifications().is_empty(),
+        "clicking notification must dismiss the delivered banner"
+    );
 
     // 5. Setting `notify-on-finish` to false suppresses OS banners while
     //    preserving the in-app unread dot.
+    let shown_before_disable = cx.shown_system_notifications().len();
     ed.update(cx, |e, cx| {
         cx.update_global::<crate::settings::Settings, _>(|s, _| {
             s.set(
@@ -1098,8 +1153,9 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
         );
         e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
     });
-    assert!(
-        crate::notify::take_test_notifications().is_empty(),
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        shown_before_disable,
         "notify-on-finish = false must suppress OS notification banners"
     );
     ed.read_with(cx, |e, _| {

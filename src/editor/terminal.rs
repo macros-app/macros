@@ -1049,7 +1049,12 @@ impl Editor {
             && !window_active
             && cx.global::<crate::settings::Settings>().notify_on_finish()
         {
-            crate::notify::send_completion_banner("Macros", &format!("{display_name} finished"));
+            crate::notify::send_completion_banner(
+                cx,
+                buffer_name,
+                crate::notify::APP_NAME,
+                &format!("{display_name} finished"),
+            );
         }
         cx.notify();
     }
@@ -1068,8 +1073,11 @@ impl Editor {
         };
         match transition {
             Some(true) => {
-                if let Some(doc) = self.doc_mut(&buf_name) {
-                    doc.has_unread_completion = false;
+                let was_unread = self
+                    .doc_mut(&buf_name)
+                    .is_some_and(|doc| std::mem::replace(&mut doc.has_unread_completion, false));
+                if was_unread {
+                    crate::notify::dismiss_completion_banner(cx, &buf_name);
                 }
             }
             Some(false) => {

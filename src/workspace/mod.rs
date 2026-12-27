@@ -163,6 +163,14 @@ impl Workspace {
         window.focus(&handle, cx);
     }
 
+    /// If this workspace owns a buffer named `buffer_name`, switch to it (and
+    /// clear its unread completion state) and return `true`.
+    pub fn focus_buffer_by_name(&self, buffer_name: &str, cx: &mut Context<Self>) -> bool {
+        self.editor.update(cx, |editor, cx| {
+            editor.focus_notification_buffer(buffer_name, cx)
+        })
+    }
+
     /// Run a Steel snippet against the editor synchronously (startup config:
     /// keymaps, theme, options must apply in order before the UI is driven).
     pub fn eval(&self, source: &str, cx: &mut Context<Self>) {

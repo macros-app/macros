@@ -2953,6 +2953,7 @@ pub(crate) fn test_context(cx: &mut gpui::TestAppContext) {
     cx.background_executor.allow_parking();
     set_fs_watcher_suppressed(true);
     cx.update(|cx| {
+        cx.set_app_identity(crate::notify::APP_IDENTIFIER, crate::notify::APP_NAME);
         cx.set_global(crate::theme::Theme::default());
         cx.set_global(crate::settings::Settings::default());
     });
