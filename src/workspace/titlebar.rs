@@ -19,7 +19,7 @@ use super::*;
 /// Uniform width (px) for each title-bar buffer pill tab so every tab is the
 /// same size and closing a tab slides the next tab's close button directly
 /// under the cursor.
-const TITLEBAR_TAB_WIDTH: f32 = 144.0;
+const TITLEBAR_TAB_WIDTH: f32 = 216.0;
 /// Horizontal gap (px) between adjacent title-bar buffer pill tabs.
 const TITLEBAR_TAB_GAP: f32 = 4.0;
 /// Horizontal padding (px) at the edges of the title-bar buffer tab strip.
