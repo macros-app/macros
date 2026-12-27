@@ -383,7 +383,7 @@ impl SettingsWindow {
                                 gpui::svg()
                                     .path("icons/lock.svg")
                                     .size(px(13.))
-                                    .text_color(if is_unlocked { p.fg } else { p.fg_muted }),
+                                    .text_color(if is_unlocked { p.success } else { p.fg_muted }),
                             )
                             .child(
                                 div()

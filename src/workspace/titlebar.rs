@@ -302,11 +302,11 @@ impl Workspace {
 
     /// One workspace / buffer pill tab in the title bar. Active tab gets the
     /// elevated glass capsule style; inactive tabs render as softer recessed
-    /// pills that brighten on hover. Multi-panel workspaces display collapsed
-    /// stacked tilted icons (first opened on top), and hovering any tab reveals
-    /// a popover listing all buffers inside it. Left-click activates,
-    /// right-click opens the context menu, and middle-click or the hover close
-    /// "×" button closes the tab.
+    /// pills that brighten on hover. Multi-panel workspaces display a receding
+    /// stack of up to 3 upright icons (focused buffer in front), and hovering
+    /// any tab reveals a popover listing all buffers inside it. Left-click
+    /// activates, right-click opens the context menu, and middle-click or the
+    /// hover close "×" button closes the tab.
     fn render_titlebar_buffer_tab(
         &self,
         index: usize,

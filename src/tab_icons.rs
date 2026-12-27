@@ -1,55 +1,19 @@
-//! Adaptive monochrome squircle tab icons for title-bar tabs, the workspace
-//! buffer switcher, and per-buffer title headers.
+//! Solid-background squircle tab icons for title-bar tabs, the workspace buffer
+//! switcher, and per-buffer title headers.
 //!
-//! Each [`TabIcon`] resolves to a bundled 256×256 monochrome glyph mask PNG
-//! under `assets/icons/tabs/` and is composited at runtime onto a dark or light
-//! monochrome squircle tile matching the active [`Theme`], automatically
-//! switching whenever the dark/light theme changes.
+//! Each [`TabIcon`] resolves to a full-color 256×256 squircle PNG bundled under
+//! `assets/icons/tabs/` and rendered via `gpui::img`.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, App, AssetSource, ImageSource, IntoElement, ObjectFit, RenderImage, Styled,
-    StyledImage, Window, px,
+    AnyElement, AssetSource, ImageSource, IntoElement, ObjectFit, RenderImage, Styled, StyledImage,
+    px,
 };
 
 use crate::terminal_name::{AiAgent, detect_agent_from_buffer_name};
-use crate::theme::Theme;
-
-/// Visual polarity for monochrome tab icons, matching the active theme.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IconAppearance {
-    Dark,
-    Light,
-}
-
-impl IconAppearance {
-    /// Resolve the icon appearance from a [`Theme`].
-    pub fn from_theme(theme: &Theme) -> Self {
-        if crate::glass::is_dark(theme.title_bar_bg()) {
-            Self::Dark
-        } else {
-            Self::Light
-        }
-    }
-
-    /// Resolve the active icon appearance from the live [`Theme`] global,
-    /// falling back to the window's OS appearance before the theme loads.
-    pub fn from_context(window: &Window, cx: &App) -> Self {
-        cx.try_global::<Theme>().map_or_else(
-            || {
-                if crate::gui_settings::is_dark_appearance(window.appearance()) {
-                    Self::Dark
-                } else {
-                    Self::Light
-                }
-            },
-            Self::from_theme,
-        )
-    }
-}
 
 /// Visual icon displayed to the left of a tab label and on the left side of
 /// each buffer's title header bar.
@@ -211,21 +175,14 @@ impl TabIcon {
     }
 }
 
-type ScaledIconCache = HashMap<(TabIcon, u32, IconAppearance), Arc<RenderImage>>;
-type StackedIconCache = HashMap<([Option<TabIcon>; 3], u32, IconAppearance), Arc<RenderImage>>;
+type ScaledIconCache = HashMap<(TabIcon, u32), Arc<RenderImage>>;
+type StackedIconCache = HashMap<([Option<TabIcon>; 3], u32), Arc<RenderImage>>;
 
 const ICON_SRC_DIM: u32 = 256;
 
-/// Precomputed 256×256 monochrome squircle surface (neutral luma + anti-aliased
-/// superellipse alpha) for either dark or light mode.
-struct SquircleBase {
-    bg_luma: Vec<u8>,
-    alpha: Vec<u8>,
-    ink_luma: f32,
-}
-
 /// Analytic superellipse signed distance in pixels from the 256×256 squircle
-/// boundary (positive inside, negative outside).
+/// boundary (positive inside, negative outside), used for the crisp curved
+/// cutout gap between stacked tab icons.
 fn squircle_sdf(x: f32, y: f32) -> f32 {
     const RADIUS: f32 = 123.4;
     const EXPONENT: f32 = 3.5;
@@ -241,91 +198,22 @@ fn squircle_sdf(x: f32, y: f32) -> f32 {
     (1.0 - f) * RADIUS / gmag
 }
 
-fn build_squircle_base(appearance: IconAppearance) -> SquircleBase {
-    let dark = appearance == IconAppearance::Dark;
-    let len = (ICON_SRC_DIM * ICON_SRC_DIM) as usize;
-    let mut bg_luma = vec![0u8; len];
-    let mut alpha = vec![0u8; len];
-
-    for y in 0..ICON_SRC_DIM {
-        let t = y as f32 / (ICON_SRC_DIM - 1) as f32;
-        let bg = if dark {
-            50.0 + (29.0 - 50.0) * t
-        } else {
-            252.0 + (230.0 - 252.0) * t
-        };
-        for x in 0..ICON_SRC_DIM {
-            let sd = squircle_sdf(x as f32, y as f32);
-            let cov = (sd + 0.5).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
-            }
-            let mut luma = bg;
-            if sd < 4.5 {
-                if dark {
-                    let rim_t = (1.0 - sd.max(0.0) / 4.2).max(0.0);
-                    luma = (bg + (40.0 - 16.0 * t) * rim_t).min(255.0);
-                } else {
-                    let rim_t = (1.0 - sd.max(0.0) / 4.0).max(0.0);
-                    luma = (bg - (34.0 + 10.0 * t) * rim_t).max(0.0);
-                }
-            }
-            let idx = (y * ICON_SRC_DIM + x) as usize;
-            bg_luma[idx] = luma.round().clamp(0.0, 255.0) as u8;
-            alpha[idx] = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-
-    SquircleBase {
-        bg_luma,
-        alpha,
-        ink_luma: if dark { 242.0 } else { 26.0 },
-    }
-}
-
-fn squircle_base(appearance: IconAppearance) -> &'static SquircleBase {
-    static DARK: OnceLock<SquircleBase> = OnceLock::new();
-    static LIGHT: OnceLock<SquircleBase> = OnceLock::new();
-    match appearance {
-        IconAppearance::Dark => DARK.get_or_init(|| build_squircle_base(IconAppearance::Dark)),
-        IconAppearance::Light => LIGHT.get_or_init(|| build_squircle_base(IconAppearance::Light)),
-    }
-}
-
-/// Load a bundled 256×256 monochrome glyph PNG, composite it onto the dark or
-/// light monochrome squircle tile, and return premultiplied RGBA8 scaled to
+/// Load a bundled 256×256 full-color PNG icon as premultiplied RGBA8 scaled to
 /// `px_size`.
-fn load_premultiplied_rgba(
-    icon: TabIcon,
-    px_size: u32,
-    appearance: IconAppearance,
-) -> Option<image::RgbaImage> {
+fn load_premultiplied_rgba(icon: TabIcon, px_size: u32) -> Option<image::RgbaImage> {
     let bytes = crate::assets::Assets
         .load(icon.asset_path())
         .ok()
         .flatten()?;
-    let mask = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    let mut rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .ok()?
         .into_rgba8();
-    if mask.width() != ICON_SRC_DIM || mask.height() != ICON_SRC_DIM {
-        return None;
+    for p in rgba.pixels_mut() {
+        let a = p[3] as u32;
+        p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+        p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+        p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
     }
-
-    let base = squircle_base(appearance);
-    let mut rgba = image::RgbaImage::new(ICON_SRC_DIM, ICON_SRC_DIM);
-    for (idx, (out_px, mask_px)) in rgba.pixels_mut().zip(mask.pixels()).enumerate() {
-        let sa = base.alpha[idx];
-        if sa == 0 {
-            *out_px = image::Rgba([0, 0, 0, 0]);
-            continue;
-        }
-        let g = mask_px[3] as f32 / 255.0;
-        let c = base.bg_luma[idx] as f32 * (1.0 - g) + base.ink_luma * g;
-        let straight = c.round().clamp(0.0, 255.0) as u32;
-        let premul = ((straight * sa as u32 + 127) / 255) as u8;
-        *out_px = image::Rgba([premul, premul, premul, sa]);
-    }
-
     if rgba.width() != px_size || rgba.height() != px_size {
         rgba = image::imageops::resize(
             &rgba,
@@ -389,14 +277,19 @@ struct LayerPlacement {
     cx: f32,
     cy: f32,
     target_size: f32,
-    angle_deg: f32,
-    shadow_strength: f32,
+    opacity: f32,
+    cutout_gap_px: f32,
 }
 
-/// Composite `src` rotated by `placement.angle_deg` (counter-clockwise when
-/// negative) centered at `(placement.cx, placement.cy)` onto premultiplied
-/// `dst`, with an optional soft drop shadow behind it to separate stacked icons.
-fn composite_rotated_layer(
+/// Composite an upright receding stack layer (`src`) centered at
+/// `(placement.cx, placement.cy)` scaled to `placement.target_size` onto
+/// premultiplied `dst`:
+/// - knocks out a crisp anti-aliased superellipse cutout gap (`cutout_gap_px`)
+///   from deeper layers so adjacent icons separate cleanly, even when two
+///   stacked buffers share the same icon, and
+/// - applies per-layer opacity recession with full card-on-card occlusion so
+///   deeper icons never bleed through front icons.
+fn composite_stack_layer(
     dst: &mut [[f32; 4]],
     dst_size: (u32, u32),
     src: &image::RgbaImage,
@@ -407,25 +300,23 @@ fn composite_rotated_layer(
         cx,
         cy,
         target_size,
-        angle_deg,
-        shadow_strength,
+        opacity,
+        cutout_gap_px,
     } = placement;
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
     let src_size = src.width() as f32;
     let inv_scale = src_size / target_size.max(1.0);
     let half_src = (src_size - 1.0) * 0.5;
+    let sdf_scale = ICON_SRC_DIM as f32 / target_size.max(1.0);
+    let dev_per_sdf = target_size.max(1.0) / ICON_SRC_DIM as f32;
+    let half_sdf = (ICON_SRC_DIM as f32 - 1.0) * 0.5;
 
-    // 2×2 supersampling inside each output pixel eliminates diagonal edge jaggies.
+    // 2×2 supersampling keeps scaled edges and glyphs crisp at non-integer sizes.
     let sample_at = |px: f32, py: f32| -> [f32; 4] {
         let mut acc = [0.0f32; 4];
         for oy in [-0.25f32, 0.25] {
             for ox in [-0.25f32, 0.25] {
-                let dx = (px + ox) - cx;
-                let dy = (py + oy) - cy;
-                let rx = (dx * cos_a + dy * sin_a) * inv_scale + half_src;
-                let ry = (-dx * sin_a + dy * cos_a) * inv_scale + half_src;
+                let rx = ((px + ox) - cx) * inv_scale + half_src;
+                let ry = ((py + oy) - cy) * inv_scale + half_src;
                 let s = sample_premul_bilinear(src, rx, ry);
                 acc[0] += s[0];
                 acc[1] += s[1];
@@ -436,67 +327,71 @@ fn composite_rotated_layer(
         [acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25, acc[3] * 0.25]
     };
 
-    let mut layer = vec![[0.0f32; 4]; (dst_w * dst_h) as usize];
     for y in 0..dst_h {
+        let py = y as f32 + 0.5;
         for x in 0..dst_w {
-            layer[(y * dst_w + x) as usize] = sample_at(x as f32 + 0.5, y as f32 + 0.5);
-        }
-    }
+            let px = x as f32 + 0.5;
+            let idx = (y * dst_w + x) as usize;
 
-    if shadow_strength > 0.0 {
-        let sx_off = (target_size * 0.065).round() as i32;
-        let sy_off = (target_size * 0.03).round() as i32;
-        for y in 0..dst_h as i32 {
-            for x in 0..dst_w as i32 {
-                // Soft 3×3 blur of the shifted layer alpha for a subtle card separation shadow.
-                let mut alpha_sum = 0.0f32;
-                for ky in -1..=1 {
-                    for kx in -1..=1 {
-                        let sx = x - sx_off + kx;
-                        let sy = y - sy_off + ky;
-                        if sx >= 0 && sy >= 0 && sx < dst_w as i32 && sy < dst_h as i32 {
-                            alpha_sum += layer[(sy as u32 * dst_w + sx as u32) as usize][3];
-                        }
-                    }
-                }
-                let sa = (alpha_sum / 9.0) * shadow_strength / 255.0;
-                if sa > 0.001 {
-                    let idx = (y as u32 * dst_w + x as u32) as usize;
-                    let d = dst[idx];
-                    let inv = 1.0 - sa;
-                    dst[idx] = [
-                        d[0] * inv,
-                        d[1] * inv,
-                        d[2] * inv,
-                        (sa * 255.0 + d[3] * inv).min(255.0),
-                    ];
+            // Analytic signed distance from this card's squircle edge in device px
+            // (positive inside, negative outside).
+            let sx = (px - cx) * sdf_scale + half_sdf;
+            let sy = (py - cy) * sdf_scale + half_sdf;
+            let sd_dev = squircle_sdf(sx, sy) * dev_per_sdf;
+
+            // 1. Knock out a clean curved gap from deeper icons behind this one.
+            if cutout_gap_px > 0.0 && dst[idx][3] > 0.001 {
+                let keep_dst = ((-sd_dev - cutout_gap_px) + 0.5).clamp(0.0, 1.0);
+                if keep_dst < 1.0 {
+                    dst[idx][0] *= keep_dst;
+                    dst[idx][1] *= keep_dst;
+                    dst[idx][2] *= keep_dst;
+                    dst[idx][3] *= keep_dst;
                 }
             }
-        }
-    }
 
-    // Porter-Duff SrcOver in premultiplied RGBA.
-    for (d, s) in dst.iter_mut().zip(layer.iter()) {
-        let sa = s[3] / 255.0;
-        if sa > 0.001 {
-            let inv = 1.0 - sa;
-            d[0] = (s[0] + d[0] * inv).min(255.0);
-            d[1] = (s[1] + d[1] * inv).min(255.0);
-            d[2] = (s[2] + d[2] * inv).min(255.0);
-            d[3] = (s[3] + d[3] * inv).min(255.0);
+            // Early exit when well outside this icon's silhouette.
+            if sd_dev < -1.5 {
+                continue;
+            }
+
+            let s = sample_at(px, py);
+            let cov = s[3] / 255.0;
+            if cov <= 0.001 {
+                continue;
+            }
+
+            // 2. Occluded premultiplied composite: wherever this card covers a pixel
+            //    (`cov`), it replaces deeper layers instead of letting them bleed through.
+            let inv_cov = 1.0 - cov;
+            let d = &mut dst[idx];
+            d[0] = (s[0] * opacity + d[0] * inv_cov).min(255.0);
+            d[1] = (s[1] * opacity + d[1] * inv_cov).min(255.0);
+            d[2] = (s[2] * opacity + d[2] * inv_cov).min(255.0);
+            d[3] = (s[3] * opacity + d[3] * inv_cov).min(255.0);
         }
     }
 }
 
+/// Shared canvas dimensions `(width, height)` for a receding stack of `count`
+/// icons (`1..=3`), scaled from `base_px`. Keeps logical and device aspect
+/// ratios identical, with uniform width so tab labels don't shift and clean
+/// top/bottom breathing room inside the 32px tab pill.
+fn stacked_canvas_dims(base_px: f32, count: usize) -> (f32, f32) {
+    match count {
+        0 | 1 => (base_px, base_px),
+        2 => (base_px.ceil(), (base_px * 1.13).ceil()),
+        _ => (base_px.ceil(), (base_px * 1.21).ceil()),
+    }
+}
+
 /// Composite up to 3 stacked workspace tab icons into one exact 1:1 device-pixel
-/// `RenderImage`: the top icon (first buffer opened) is tilted `-9°`, the second
-/// icon behind it is slightly less tilted (`-3°`), and any 3rd+ icon sits flat
-/// (`0°`) stacked behind.
-fn load_stacked_tab_icons(
-    icons: &[TabIcon],
-    device_px: u32,
-    appearance: IconAppearance,
-) -> Option<Arc<RenderImage>> {
+/// `RenderImage` styled like a macOS Dock receding stack: upright and centered,
+/// with the focused icon (`icons[0]`) in front and up to 2 background icons
+/// receding behind it — progressively smaller, raised above the front edge,
+/// separated by a crisp ~0.9pt cutout gap, and gently receding in opacity with
+/// full card-on-card occlusion.
+fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
     let key_icons: [Option<TabIcon>; 3] = [
         icons.first().copied(),
@@ -506,7 +401,7 @@ fn load_stacked_tab_icons(
     static STACK_CACHE: OnceLock<Mutex<StackedIconCache>> = OnceLock::new();
     let cache = STACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&(key_icons, device_px, appearance))
+        && let Some(hit) = guard.get(&(key_icons, device_px))
     {
         return Some(hit.clone());
     }
@@ -516,51 +411,56 @@ fn load_stacked_tab_icons(
         return None;
     }
     if count == 1 {
-        return load_scaled_tab_icon(icons[0], device_px, appearance);
+        return load_scaled_tab_icon(icons[0], device_px);
     }
 
     let icon_f = device_px as f32;
-    let step_x = icon_f * 0.25;
-    let canvas_h = (icon_f * 1.18).ceil() as u32;
-    let canvas_w = (icon_f * 1.18 + step_x * (count - 1) as f32).ceil() as u32;
-    let base_cx = icon_f * 0.59;
-    let base_cy = canvas_h as f32 * 0.5;
-    // Supersample source PNGs at 2× device_px (clamped to 256) for crisp rotation.
+    let (cw_f, ch_f) = stacked_canvas_dims(icon_f, count);
+    let canvas_w = cw_f as u32;
+    let canvas_h = ch_f as u32;
+    let cx = cw_f * 0.5;
+    let bottom_y = ch_f - icon_f * 0.02;
+    // Supersample source PNGs at 2× device_px (clamped to 256) for crisp downscaling.
     let src_px = (device_px * 2).min(256);
-    let base_shadow = match appearance {
-        IconAppearance::Dark => 0.40,
-        IconAppearance::Light => 0.22,
-    };
+    let cutout_gap_px = (icon_f * 0.042).clamp(1.0, 2.0);
 
     let mut dst = vec![[0.0f32; 4]; (canvas_w * canvas_h) as usize];
 
-    // Paint back-to-front so `icons[0]` (first buffer opened) sits on top.
+    // Precompute per-layer `(scale, top_y, opacity)` from front (0) to back (count-1).
+    let front_scale = if count == 2 { 0.86f32 } else { 0.82f32 };
+    let front_top = bottom_y - icon_f * front_scale;
+    let layer_spec = |layer_idx: usize| -> (f32, f32, f32) {
+        match (count, layer_idx) {
+            (2, 0) => (0.86, front_top, 1.0),
+            (2, _) => (0.72, front_top - icon_f * 0.20, 0.88),
+            (_, 0) => (0.82, front_top, 1.0),
+            (_, 1) => (0.68, front_top - icon_f * 0.18, 0.90),
+            _ => (0.54, front_top - icon_f * 0.35, 0.76),
+        }
+    };
+
+    // Paint back-to-front so `icons[0]` (focused buffer) sits in front and each
+    // receding buffer shows its own full-color squircle peeking above.
     for layer_idx in (0..count).rev() {
-        let src = load_premultiplied_rgba(icons[layer_idx], src_px, appearance)?;
-        let (angle, scale, y_shift) = match (count, layer_idx) {
-            (2, 0) => (-9.0f32, 0.96f32, 0.0f32),
-            (2, _) => (-3.0f32, 0.92f32, icon_f * 0.02),
-            (_, 0) => (-9.0f32, 0.95f32, 0.0f32),
-            (_, 1) => (-3.5f32, 0.91f32, icon_f * 0.015),
-            _ => (0.0f32, 0.87f32, icon_f * 0.03),
-        };
-        let cx = base_cx + step_x * layer_idx as f32;
-        let cy = base_cy + y_shift;
-        let shadow_strength = if layer_idx + 1 < count {
-            base_shadow
+        let src = load_premultiplied_rgba(icons[layer_idx], src_px)?;
+        let (scale, top_y, opacity) = layer_spec(layer_idx);
+        let target_size = icon_f * scale;
+        let cy = top_y + target_size * 0.5;
+        let layer_gap = if layer_idx + 1 < count {
+            cutout_gap_px
         } else {
             0.0
         };
-        composite_rotated_layer(
+        composite_stack_layer(
             &mut dst,
             (canvas_w, canvas_h),
             &src,
             LayerPlacement {
                 cx,
                 cy,
-                target_size: icon_f * scale,
-                angle_deg: angle,
-                shadow_strength,
+                target_size,
+                opacity,
+                cutout_gap_px: layer_gap,
             },
         );
     }
@@ -576,53 +476,45 @@ fn load_stacked_tab_icons(
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(out)]));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert((key_icons, device_px, appearance), render_img.clone());
+        guard.insert((key_icons, device_px), render_img.clone());
     }
     Some(render_img)
 }
 
-/// Decode a bundled 256×256 monochrome glyph PNG, composite it onto the dark or
-/// light squircle tile, and high-quality downsample in premultiplied alpha to
-/// exact `device_px × device_px` device pixels, cached per
-/// `(TabIcon, device_px, IconAppearance)`.
+/// Decode a bundled 256×256 PNG icon and high-quality downsample in
+/// premultiplied alpha to exact `device_px × device_px` device pixels, cached
+/// per `(TabIcon, device_px)`.
 ///
 /// GPUI's GPU image atlas samples textures with single-level bilinear filtering
 /// (no mipmaps), so painting a 256×256 PNG directly into a 44×44 Retina rect
-/// produces severe minification aliasing. Prescaling once per DPI and theme
-/// polarity to exact 1:1 device pixels gives razor-sharp, smooth edges with
-/// zero GPU aliasing and instant dark/light switching.
-fn load_scaled_tab_icon(
-    icon: TabIcon,
-    device_px: u32,
-    appearance: IconAppearance,
-) -> Option<Arc<RenderImage>> {
+/// produces severe minification aliasing. Prescaling once per DPI to exact 1:1
+/// device pixels gives razor-sharp, smooth edges with zero GPU aliasing.
+fn load_scaled_tab_icon(icon: TabIcon, device_px: u32) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
     static CACHE: OnceLock<Mutex<ScaledIconCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&(icon, device_px, appearance))
+        && let Some(hit) = guard.get(&(icon, device_px))
     {
         return Some(hit.clone());
     }
 
-    let mut rgba = load_premultiplied_rgba(icon, device_px, appearance)?;
+    let mut rgba = load_premultiplied_rgba(icon, device_px)?;
     premul_rgba_to_straight_bgra(&mut rgba);
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert((icon, device_px, appearance), render_img.clone());
+        guard.insert((icon, device_px), render_img.clone());
     }
     Some(render_img)
 }
 
-/// Render a monochrome squircle tab icon as a fixed-size GPUI image element,
-/// rasterized at exact 1:1 device pixels for the window's live scale factor and
-/// automatically matching the active dark or light theme.
+/// Render a full-color squircle tab icon as a fixed-size GPUI image element,
+/// rasterized at exact 1:1 device pixels for the window's live scale factor.
 pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement {
-    let source = ImageSource::Custom(Arc::new(move |window, cx| {
+    let source = ImageSource::Custom(Arc::new(move |window, _cx| {
         let device_px = (size_px * window.scale_factor()).round().max(8.0) as u32;
-        let appearance = IconAppearance::from_context(window, cx);
-        load_scaled_tab_icon(icon, device_px, appearance).map(Ok)
+        load_scaled_tab_icon(icon, device_px).map(Ok)
     }));
     let mut el = gpui::img(source)
         .size(px(size_px))
@@ -634,10 +526,10 @@ pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement 
     el.into_any_element()
 }
 
-/// Render a single monochrome squircle icon (when `icons.len() <= 1`) or a
-/// collapsed tilted stack (when a workspace tab has 2+ panels: top icon tilted
-/// most, second icon slightly less tilted, and 3rd+ stacked flat behind),
-/// automatically matching the active dark or light theme.
+/// Render a single full-color squircle icon (when `icons.len() <= 1`) or a
+/// receding stack of up to 3 upright icons (styled like a macOS Dock stack,
+/// with the focused buffer's icon in front and receding icons raised and
+/// progressively smaller behind it).
 pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -> AnyElement {
     if icons.len() <= 1 {
         return render_tab_icon(
@@ -648,12 +540,10 @@ pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -
     }
     let stack: Vec<TabIcon> = icons.iter().copied().take(3).collect();
     let count = stack.len();
-    let logical_h = (size_px * 1.18).ceil();
-    let logical_w = (size_px * 1.18 + size_px * 0.25 * (count - 1) as f32).ceil();
-    let source = ImageSource::Custom(Arc::new(move |window, cx| {
+    let (logical_w, logical_h) = stacked_canvas_dims(size_px, count);
+    let source = ImageSource::Custom(Arc::new(move |window, _cx| {
         let device_px = (size_px * window.scale_factor()).round().max(8.0) as u32;
-        let appearance = IconAppearance::from_context(window, cx);
-        load_stacked_tab_icons(&stack, device_px, appearance).map(Ok)
+        load_stacked_tab_icons(&stack, device_px).map(Ok)
     }));
     let mut el = gpui::img(source)
         .w(px(logical_w))
@@ -975,66 +865,61 @@ mod tests {
                 (256, 256),
                 "unexpected resolution for {path}: {size:?}"
             );
-            // Verify 1:1 Retina prescaling succeeds in both dark and light modes,
-            // stays strictly monochrome (R == G == B), and adapts contrast polarity.
-            for appearance in [IconAppearance::Dark, IconAppearance::Light] {
-                let scaled = load_scaled_tab_icon(icon, 44, appearance)
-                    .unwrap_or_else(|| panic!("failed to prescale {path} for {appearance:?}"));
-                assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
-                let rgba = load_premultiplied_rgba(icon, 44, appearance).unwrap();
-                for p in rgba.pixels() {
-                    assert_eq!(
-                        (p[0], p[1]),
-                        (p[1], p[2]),
-                        "non-monochrome pixel {p:?} in {path} ({appearance:?})"
-                    );
-                }
-            }
-
-            // Dark mode uses a dark squircle surface; light mode uses a light one.
-            let dark_px = load_premultiplied_rgba(icon, 44, IconAppearance::Dark).unwrap();
-            let light_px = load_premultiplied_rgba(icon, 44, IconAppearance::Light).unwrap();
-            // Sample a clean background pixel inside the top squircle margin.
-            let dark_bg = dark_px.get_pixel(22, 4)[0];
-            let light_bg = light_px.get_pixel(22, 4)[0];
-            assert!(
-                dark_bg < 90 && light_bg > 180,
-                "expected dark squircle < 90 and light squircle > 180 for {path}, got dark={dark_bg} light={light_bg}"
-            );
+            // Verify 1:1 Retina prescaling succeeds and returns exact device pixels.
+            let scaled = load_scaled_tab_icon(icon, 44)
+                .unwrap_or_else(|| panic!("failed to prescale {path} to 44px"));
+            assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
         }
 
-        // Verify stacked tilted icon compositing for 2-panel and 3-panel workspaces
-        // in both dark and light modes.
-        for appearance in [IconAppearance::Dark, IconAppearance::Light] {
-            let two =
-                load_stacked_tab_icons(&[TabIcon::Terminal, TabIcon::Antigravity], 44, appearance)
-                    .unwrap();
-            assert!(two.size(0).width.0 > 44 && two.size(0).height.0 > 44);
-            let three = load_stacked_tab_icons(
-                &[TabIcon::Terminal, TabIcon::Antigravity, TabIcon::Rust],
-                44,
-                appearance,
-            )
-            .unwrap();
-            assert!(three.size(0).width.0 > two.size(0).width.0);
-        }
-    }
+        // Verify full-color icons preserve color channels (non-monochrome).
+        let rust_px = load_premultiplied_rgba(TabIcon::Rust, 44).unwrap();
+        assert!(
+            rust_px.pixels().any(|p| p[3] > 200 && p[0] != p[2]),
+            "expected full-color non-monochrome pixels in rust icon"
+        );
 
-    #[test]
-    fn icon_appearance_tracks_theme_dark_and_light_changes() {
-        let mut theme = Theme::default();
-        theme.set("title-bar-bg", crate::theme::rgb(0x242426));
-        assert_eq!(IconAppearance::from_theme(&theme), IconAppearance::Dark);
-
-        theme.set("title-bar-bg", crate::theme::rgb(0xececee));
-        assert_eq!(IconAppearance::from_theme(&theme), IconAppearance::Light);
-
-        // Falls back to `background` when `title-bar-bg` is absent.
-        let mut bg_only = Theme::default();
-        bg_only.set("background", crate::theme::rgb(0xfcfcfc));
-        assert_eq!(IconAppearance::from_theme(&bg_only), IconAppearance::Light);
-        bg_only.set("background", crate::theme::rgb(0x18181a));
-        assert_eq!(IconAppearance::from_theme(&bg_only), IconAppearance::Dark);
+        // Verify receding stack icon compositing for 2-panel, 3-panel, and 4-panel
+        // (capped at 3) workspaces.
+        let two = load_stacked_tab_icons(&[TabIcon::Terminal, TabIcon::Antigravity], 44).unwrap();
+        assert_eq!(two.size(0).width.0, 44);
+        assert!(two.size(0).height.0 > 44);
+        let three = load_stacked_tab_icons(
+            &[TabIcon::Terminal, TabIcon::Antigravity, TabIcon::Rust],
+            44,
+        )
+        .unwrap();
+        assert_eq!(three.size(0).width.0, 44);
+        assert!(three.size(0).height.0 > two.size(0).height.0);
+        // 4+ icons cap to the first 3 icons.
+        let four = load_stacked_tab_icons(
+            &[
+                TabIcon::Terminal,
+                TabIcon::Antigravity,
+                TabIcon::Rust,
+                TabIcon::Python,
+            ],
+            44,
+        )
+        .unwrap();
+        assert_eq!(four.size(0), three.size(0));
+        // Receding icons show raised top pixels, step down in opacity
+        // back -> mid -> front == 255 without bleed-through, and have a crisp
+        // transparent cutout gap separating each centered layer.
+        let bytes = three.as_bytes(0).unwrap();
+        let alpha_at = |x: u32, y: u32| -> u8 { bytes[((y * 44 + x) * 4 + 3) as usize] };
+        let back_a = alpha_at(22, 4);
+        let back_gap_a = alpha_at(22, 8);
+        let mid_a = alpha_at(22, 12);
+        let front_gap_a = alpha_at(22, 16);
+        let front_a = alpha_at(22, 35);
+        assert!(
+            back_a > 170 && back_a < mid_a && mid_a < 245 && front_a == 255,
+            "expected receding occluded alpha back < mid < front == 255, got back={back_a} mid={mid_a} front={front_a}"
+        );
+        assert!(
+            back_gap_a == 0 && front_gap_a == 0,
+            "expected crisp transparent cutout gaps between layers, got back_gap={back_gap_a} front_gap={front_gap_a}"
+        );
     }
 
     #[test]

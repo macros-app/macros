@@ -1357,15 +1357,21 @@ impl Editor {
                     ));
                 }
 
-                // Stacked icons, lead label, and directory prioritize Primary
-                // panes ahead of Companion/Internal panes so auxiliary splits
-                // (`*dired-sidebar*`, `*Help*`, `*compilation*`) never hijack
-                // the tab's front icon or title.
+                // Lead label and directory prioritize Primary panes ahead of
+                // Companion/Internal panes so auxiliary splits (`*dired-sidebar*`,
+                // `*Help*`, `*compilation*`) never hijack the tab's title.
                 let mut prioritized = visible_panes.clone();
                 prioritized.sort_by_key(|(p, _, tier)| (*tier, p.id));
 
-                let icons: Vec<TabIcon> = prioritized
+                // Stacked icons show at most 3 icons with the currently focused
+                // pane's icon always in front, followed by remaining panes in
+                // priority/creation order so the stack rearranges live as focus
+                // moves between panes in the tab group.
+                let mut icon_order = visible_panes.clone();
+                icon_order.sort_by_key(|(p, _, tier)| (p.id != selected_pane, *tier, p.id));
+                let icons: Vec<TabIcon> = icon_order
                     .iter()
+                    .take(3)
                     .map(|(_, doc, _)| self.tab_icon_for_doc(doc))
                     .collect();
                 let first_dir = prioritized
@@ -2805,12 +2811,13 @@ mod tests {
             agy.special = Some("term".into());
             e.switch_to_doc(agy);
 
-            // Both panels collapse into ONE workspace tab with stacked icons
-            // ordered by panel creation (first opened on top: Terminal, then Antigravity).
+            // Both panels collapse into ONE workspace tab with receding stacked
+            // icons placing the currently focused pane (`Antigravity`) in front
+            // and `Terminal` receding behind it.
             let tabs = e.titlebar_tabs();
             assert_eq!(tabs.len(), 1);
             assert!(tabs[0].active);
-            assert_eq!(tabs[0].icons, vec![TabIcon::Terminal, TabIcon::Antigravity]);
+            assert_eq!(tabs[0].icons, vec![TabIcon::Antigravity, TabIcon::Terminal]);
             assert_eq!(tabs[0].buffers.len(), 2);
             assert_eq!(tabs[0].buffers[0].title.as_ref(), "zsh · macros");
             assert_eq!(
@@ -2823,6 +2830,21 @@ mod tests {
                 other => panic!("expected Workspace tab target, got {other:?}"),
             };
 
+            // Shifting focus back to pane 0 (`zsh · macros`) moves `Terminal` to
+            // the front of the stack; shifting back to pane 1 puts `Antigravity`
+            // in front again.
+            let left_pane = e.layout.leaves()[0];
+            e.select_pane(left_pane, cx);
+            assert_eq!(
+                e.titlebar_tabs()[0].icons,
+                vec![TabIcon::Terminal, TabIcon::Antigravity]
+            );
+            e.select_pane(right_pane, cx);
+            assert_eq!(
+                e.titlebar_tabs()[0].icons,
+                vec![TabIcon::Antigravity, TabIcon::Terminal]
+            );
+
             // Clicking "+" adds a second independent workspace tab with 1 fresh panel.
             e.new_workspace_tab(cx);
             assert_eq!(e.layout.leaves().len(), 1);
@@ -2833,19 +2855,44 @@ mod tests {
             assert!(!two_tabs[0].active);
             assert_eq!(
                 two_tabs[0].icons,
-                vec![TabIcon::Terminal, TabIcon::Antigravity]
+                vec![TabIcon::Antigravity, TabIcon::Terminal]
             );
             assert!(two_tabs[1].active);
             assert_eq!(two_tabs[1].label.as_ref(), "main.rs");
             assert_eq!(two_tabs[1].icons, vec![TabIcon::Rust]);
 
             // Clicking the first buffer inside Workspace 1's hover popover restores
-            // Workspace 1's 2-panel layout AND focuses pane 0 (`zsh · macros`).
+            // Workspace 1's 2-panel layout AND focuses pane 0 (`zsh · macros`),
+            // moving `Terminal` to the front of Workspace 1's icon stack.
             let first_pane_id = two_tabs[0].buffers[0].pane_id.unwrap();
             e.activate_workspace_pane(ws1_id, first_pane_id, cx);
             assert_eq!(e.layout.leaves().len(), 2);
             assert_eq!(e.selected_pane, first_pane_id);
             assert_eq!(e.active.name, "zsh · macros");
+            assert_eq!(
+                e.titlebar_tabs()[0].icons,
+                vec![TabIcon::Terminal, TabIcon::Antigravity]
+            );
+
+            // Adding a 3rd and 4th pane caps the stack at 3 icons, always keeping
+            // the focused pane's icon in front.
+            e.split_window(SplitAxis::Vertical, cx);
+            let third_pane = *e.layout.leaves().iter().max().unwrap();
+            e.select_pane(third_pane, cx);
+            e.switch_to_doc(make_document("lib.rs".into(), None, ""));
+            e.split_window(SplitAxis::Vertical, cx);
+            let fourth_pane = *e.layout.leaves().iter().max().unwrap();
+            e.select_pane(fourth_pane, cx);
+            e.switch_to_doc(make_document("app.py".into(), None, ""));
+            assert_eq!(
+                e.titlebar_tabs()[0].icons,
+                vec![TabIcon::Python, TabIcon::Terminal, TabIcon::Antigravity]
+            );
+            e.select_pane(third_pane, cx);
+            assert_eq!(
+                e.titlebar_tabs()[0].icons,
+                vec![TabIcon::Rust, TabIcon::Terminal, TabIcon::Antigravity]
+            );
 
             // Closing Workspace 1 switches cleanly to Workspace 2 (`main.rs`).
             e.close_workspace_tab(ws1_id, cx);
