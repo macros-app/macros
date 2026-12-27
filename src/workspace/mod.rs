@@ -422,7 +422,8 @@ impl Render for Workspace {
         // The bottom region is, in priority order: a transient popup, the Helm
         // selection panel, the minibuffer, or the status / mode line (absent
         // when `mode-line` is off and nothing is in the echo area).
-        let is_floating_modal = glass && (transient.is_some() || helm.is_some());
+        let is_floating_modal = Self::floats_modal_over_editor(glass, buffer_bevel)
+            && (transient.is_some() || helm.is_some());
         let bottom = if let Some(transient) = transient {
             Some(self.render_transient(transient, colors, window_active, cx))
         } else if let Some(helm) = helm {

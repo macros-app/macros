@@ -7,6 +7,14 @@ use gpui::{
 use super::*;
 
 impl Workspace {
+    /// Whether Helm and transient panels float over the live editor as frosted
+    /// beveled cards. Only enabled when both `liquid-glass` and `buffer-bevel`
+    /// are on; when `buffer-bevel` is off, both panels dock flush edge-to-edge
+    /// with a flat 1px top hairline matching flat buffer panes.
+    pub(super) fn floats_modal_over_editor(glass: bool, buffer_bevel: bool) -> bool {
+        glass && buffer_bevel
+    }
+
     /// The transient popup (magit-style command menu): a titled grid of
     /// key/label rows laid out as columns. Each row is clickable and dispatches
     /// the bound command via `Editor::transient_click`.
@@ -102,18 +110,6 @@ impl Workspace {
                 )
             };
             card.mx(px(6.)).mt(px(3.)).mb(px(6.)).into_any_element()
-        } else if glass {
-            div()
-                .relative()
-                .w_full()
-                .border_t_1()
-                .border_color(crate::glass::floating_border(dark, divider_color, true))
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(panel_bg, true))
-                .shadow(crate::glass::floating_shadows(dark))
-                .child(crate::glass::noise_overlay(dark, px(0.)))
-                .child(box_el.px_2().py_1())
-                .into_any_element()
         } else {
             box_el
                 .w_full()
@@ -333,24 +329,6 @@ impl Workspace {
                 .mt(px(3.))
                 .mb(px(6.))
                 .into_any_element()
-        } else if glass {
-            let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
-            div()
-                .relative()
-                .w_full()
-                .h(px(box_h))
-                .overflow_hidden()
-                .border_t_1()
-                .border_color(crate::glass::floating_border(dark, divider_color, true))
-                .backdrop_blur(crate::glass::OVERLAY_BLUR)
-                .bg(crate::glass::floating_fill(panel_bg, true))
-                .shadow(crate::glass::floating_shadows(dark))
-                .flex()
-                .flex_row()
-                .child(crate::glass::noise_overlay(dark, px(0.)))
-                .child(content)
-                .children(preview_pane)
-                .into_any_element()
         } else {
             let box_h = panel_px.max(HELM_PROMPT_HEIGHT);
             div()
@@ -565,5 +543,64 @@ mod tests {
 
         s.set("liquid-glass".to_string(), OptionValue::Bool(false));
         assert_eq!(Workspace::helm_max_lines(800.0, &s), expected);
+    }
+
+    #[test]
+    fn modal_panels_only_float_when_both_glass_and_bevel_are_enabled() {
+        assert!(!Workspace::floats_modal_over_editor(false, false));
+        assert!(!Workspace::floats_modal_over_editor(true, false));
+        assert!(!Workspace::floats_modal_over_editor(false, true));
+        assert!(Workspace::floats_modal_over_editor(true, true));
+    }
+
+    #[gpui::test]
+    fn helm_and_transient_render_across_bevel_and_glass_combinations(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        crate::editor::test_context(cx);
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(crate::editor::Editor::new);
+            Workspace::new(editor, cx)
+        });
+        vcx.run_until_parked();
+        let editor = ws.read_with(vcx, |w, _| w.editor());
+
+        // Open Helm and cycle through all (liquid-glass, buffer-bevel) combinations.
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking(
+                r#"(helm (list (list "M-x" (list "alpha" "beta") 'keyboard-quit)))"#,
+                cx,
+            );
+        });
+        assert!(editor.read_with(vcx, |ed, _| ed.helm_view(10).is_some()));
+        for (glass, bevel) in [(true, false), (false, false), (true, true), (false, true)] {
+            vcx.update(|_, cx| {
+                let s = cx.global_mut::<crate::settings::Settings>();
+                s.set("liquid-glass".into(), OptionValue::Bool(glass));
+                s.set("buffer-bevel".into(), OptionValue::Bool(bevel));
+            });
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+        }
+
+        // Switch to a transient popup and cycle through all combinations too.
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking(
+                r#"(transient "Test" (list (list "Actions" (list "a" "Do thing" 'keyboard-quit))))"#,
+                cx,
+            );
+        });
+        assert!(editor.read_with(vcx, |ed, _| ed.transient_view().is_some()));
+        for (glass, bevel) in [(true, false), (false, false), (true, true), (false, true)] {
+            vcx.update(|_, cx| {
+                let s = cx.global_mut::<crate::settings::Settings>();
+                s.set("liquid-glass".into(), OptionValue::Bool(glass));
+                s.set("buffer-bevel".into(), OptionValue::Bool(bevel));
+            });
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+        }
     }
 }

@@ -398,19 +398,6 @@ pub fn interactive_row_hover_bg(dim: Hsla, dark: bool) -> Background {
     }
 }
 
-/// Specular glass border fallback color for elements that cannot use a 1px
-/// gradient-rimmed wrapper.
-pub fn floating_border(dark: bool, fallback: Hsla, glass: bool) -> Hsla {
-    if !glass {
-        return fallback;
-    }
-    if dark {
-        gpui::white().opacity(0.24)
-    } else {
-        gpui::black().opacity(0.13)
-    }
-}
-
 /// Multi-layer Liquid Glass elevation, top specular catchlight, and soft
 /// bottom bounce-light shadow stack for floating overlays.
 pub fn floating_shadows(dark: bool) -> Vec<BoxShadow> {
