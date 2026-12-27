@@ -1322,7 +1322,7 @@ mod session_lib {
         std::fs::write(&desktop_path, &saved_desktop).unwrap();
 
         // Off by default: startup neither restores the saved desktop nor arms autosave.
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#f");
         let out = engine.eval("(session-startup)").unwrap();
         assert!(
             !out.commands
@@ -1331,7 +1331,7 @@ mod session_lib {
             "desktop should not restore by default: {:?}",
             out.commands
         );
-        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#f");
         engine.set_session(SessionState::default());
         engine.eval("(session-save-all)").unwrap();
         assert_eq!(
@@ -1345,7 +1345,7 @@ mod session_lib {
             "restore-last-opened-files".to_string(),
             crate::settings::OptionValue::Bool(true),
         )]));
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#true");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#t");
         let out = engine.eval("(session-startup)").unwrap();
         assert!(
             out.commands
@@ -1355,7 +1355,7 @@ mod session_lib {
             "expected saved file to restore when option is on: {:?}",
             out.commands
         );
-        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#true");
+        assert_eq!(v(&engine, "(desktop-auto-save?)"), "#t");
 
         // `(desktop-save-mode #f)` overrides and queues `set-option`; a live
         // option watcher notification clears the override so Settings wins live.
@@ -1365,11 +1365,11 @@ mod session_lib {
             EditorCommand::SetOption(k, crate::settings::OptionValue::Bool(false))
                 if k == "restore-last-opened-files"
         )));
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#false");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#f");
         engine
             .eval(r#"(run-option-watchers "restore-last-opened-files")"#)
             .unwrap();
-        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#true");
+        assert_eq!(v(&engine, "(desktop-save-enabled?)"), "#t");
     }
 
     /// The after-init entry point and the autosave tick run cleanly and keep

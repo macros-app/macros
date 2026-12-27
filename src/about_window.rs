@@ -317,7 +317,7 @@ impl Render for AboutWindow {
                             .mt(px(4.))
                             .text_size(px(12.5))
                             .text_color(fg.opacity(0.85))
-                            .child("An Emacs-style GPUI editor scripted in Steel"),
+                            .child("An Emacs-style GPUI editor scripted in R7RS Scheme"),
                     ),
             );
 
