@@ -98,23 +98,19 @@ Themes can style `terminal-foreground`, `terminal-background`, `terminal-selecti
 
 ## When the shell exits
 
-By default, exiting the shell (`exit`, <kbd>C-d</kbd>) kills the terminal's buffer. To keep the dead terminal's scrollback around instead, remove the default hook:
+By default, exiting the shell (`exit`, <kbd>C-d</kbd>) kills the terminal's buffer and closes any split panel showing it (when another panel remains in that tab group). To keep the dead terminal's scrollback around instead, remove the default hook:
 
 ```scheme
 (remove-hook "terminal-exit-hook" "term-kill-on-exit")
 ```
 
-A terminal whose program has exited releases the keyboard, so normal editor keys work in the leftover buffer. `terminal-exit-hook` runs with the terminal's buffer name, so you can customize the cleanup — for example, also closing the terminal's window:
+A terminal whose program has exited releases the keyboard, so normal editor keys work in the leftover buffer. `terminal-exit-hook` runs with the terminal's buffer name, so you can customize the cleanup — for example, killing the buffer while keeping its split panel open:
 
 ```scheme
-(define (my-close-dead-terminal name)
-  (let ((w (get-buffer-window name)))
-    (when (and (>= w 0) (> (length (window-list)) 1))
-      (select-window w)
-      (delete-window))
-    (kill-buffer-named name)))
+(define (my-kill-dead-terminal name)
+  (kill-buffer-named name))
 (remove-hook "terminal-exit-hook" "term-kill-on-exit")
-(add-hook "terminal-exit-hook" 'my-close-dead-terminal)
+(add-hook "terminal-exit-hook" 'my-kill-dead-terminal)
 ```
 
 ## Multiple terminals

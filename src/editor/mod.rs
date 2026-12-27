@@ -193,6 +193,7 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
 enum PendingAction {
     KillBuffer(String),
     KillBufferAndWindow(String),
+    KillBufferAndWindowNamed(String),
     /// Kill a modified remote multiplexer buffer on its host after confirmation.
     KillRemoteBuffer {
         alias: String,

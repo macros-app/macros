@@ -1327,6 +1327,40 @@ impl Editor {
         }
     }
 
+    /// `(kill-buffer-and-window-named name)` from Scheme: kill `name` (confirming
+    /// first if it has unsaved file/grid changes) and close any split pane(s)
+    /// displaying it (when another pane remains in that workspace tab).
+    pub(in crate::editor) fn kill_buffer_and_window_named_confirming(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc(name).is_some_and(doc_needs_kill_confirm) {
+            self.open_confirm(
+                &format!("Buffer {name} modified; kill anyway?"),
+                PendingAction::KillBufferAndWindowNamed(name.to_string()),
+                cx,
+            );
+        } else {
+            self.kill_buffer_and_window_named(name, cx);
+        }
+    }
+
+    /// Kill `name` outright and close any split pane(s) displaying it (leaving
+    /// at least one pane per workspace tab). Closing split panes first avoids
+    /// putting a replacement buffer into the pane before removing it.
+    pub(in crate::editor) fn kill_buffer_and_window_named(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_buffer(name) {
+            return;
+        }
+        self.close_panes_showing_buffer(name, cx);
+        self.kill_buffer_named(name, cx);
+    }
+
     /// `C-x k`: kill the active buffer (confirming first if it's a modified
     /// file buffer), then show the most-recent other buffer (or a fresh scratch).
     pub(in crate::editor) fn kill_buffer(&mut self, cx: &mut Context<Self>) {

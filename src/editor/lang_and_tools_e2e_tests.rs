@@ -313,6 +313,299 @@ fn terminal_exit_kills_its_buffer(cx: &mut TestAppContext) {
             e.buffer_names()
         );
         assert!(e.terminals.is_empty());
+        assert_eq!(e.layout.leaves().len(), 1);
+        assert_ne!(e.status.as_ref(), "Can't delete the sole window");
+    });
+}
+
+/// When a terminal exits inside a split panel (even when the panel has other
+/// buffers in its history), the default `terminal-exit-hook` kills the buffer
+/// and closes that panel rather than leaving the panel open with another buffer.
+#[gpui::test]
+fn terminal_exit_closes_split_panel_instead_of_replacing_buffer(cx: &mut TestAppContext) {
+    let ed = setup(cx, "fn main() {}\n");
+    ed.update(cx, |e, cx| {
+        e.rename_buffer("main.rs", cx);
+        e.split_window(SplitAxis::Horizontal, cx);
+        let right = e.layout.leaves()[1];
+        e.select_pane(right, cx);
+        // Put another buffer in this pane's history so we verify `exit` closes
+        // the panel instead of restoring `notes.md` into it.
+        e.switch_to_doc(make_document("notes.md".into(), None, "notes\n"));
+        e.run_script_blocking(
+            r#"(make-terminal "*terminal*" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let (left, id) = ed.read_with(cx, |e, _| {
+        assert_eq!(e.layout.leaves().len(), 2);
+        let left = e.layout.leaves()[0];
+        let right = e.layout.leaves()[1];
+        assert_eq!(e.selected_pane, right);
+        assert_eq!(e.pane(right).unwrap().buffer, "*terminal*");
+        let id = e
+            .terminals
+            .values()
+            .find(|t| t.buffer_name == "*terminal*")
+            .map(|t| t.id)
+            .expect("terminal spawned");
+        (left, id)
+    });
+
+    ed.update(cx, |e, cx| e.on_terminal_event(id, TermEvent::Exit, cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(
+            !e.has_buffer("*terminal*"),
+            "terminal buffer must be killed"
+        );
+        assert!(e.terminals.is_empty());
+        assert_eq!(
+            e.layout.leaves(),
+            vec![left],
+            "exiting terminal must close its split panel"
+        );
+        assert_eq!(e.selected_pane, left);
+        assert_eq!(e.active.name, "main.rs");
+        assert!(
+            e.has_buffer("notes.md"),
+            "other buffers must remain open in the background"
+        );
+    });
+}
+
+/// When a terminal exits in an unselected split pane, that pane closes cleanly
+/// without stealing focus from the user's selected pane.
+#[gpui::test]
+fn terminal_exit_in_unselected_split_closes_panel_without_moving_focus(cx: &mut TestAppContext) {
+    let ed = setup(cx, "fn main() {}\n");
+    ed.update(cx, |e, cx| {
+        e.rename_buffer("main.rs", cx);
+        e.split_window(SplitAxis::Horizontal, cx);
+        let mid = e.layout.leaves()[1];
+        e.select_pane(mid, cx);
+        e.switch_to_doc(make_document("notes.md".into(), None, "notes\n"));
+        e.split_window(SplitAxis::Horizontal, cx);
+        let right = e.layout.leaves()[2];
+        e.select_pane(right, cx);
+        e.run_script_blocking(
+            r#"(make-terminal "*terminal*" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let (left, mid, id) = ed.read_with(cx, |e, _| {
+        let leaves = e.layout.leaves();
+        assert_eq!(leaves.len(), 3);
+        let id = e
+            .terminals
+            .values()
+            .find(|t| t.buffer_name == "*terminal*")
+            .map(|t| t.id)
+            .expect("terminal spawned");
+        (leaves[0], leaves[1], id)
+    });
+
+    ed.update(cx, |e, cx| {
+        e.select_pane(left, cx);
+        e.on_terminal_event(id, TermEvent::Exit, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(!e.has_buffer("*terminal*"));
+        assert!(e.terminals.is_empty());
+        assert_eq!(e.layout.leaves(), vec![left, mid]);
+        assert_eq!(e.selected_pane, left);
+        assert_eq!(e.active.name, "main.rs");
+        assert_eq!(e.pane(mid).unwrap().buffer, "notes.md");
+    });
+}
+
+/// When a terminal exits inside a split panel of an inactive workspace tab
+/// group, that split panel closes without disturbing the active workspace tab.
+#[gpui::test]
+fn terminal_exit_in_inactive_tab_group_closes_its_split_panel(cx: &mut TestAppContext) {
+    let ed = setup(cx, "fn main() {}\n");
+    cx.update(|cx| {
+        cx.global_mut::<crate::settings::Settings>().set(
+            "startup-buffer".into(),
+            crate::settings::OptionValue::Str("scratch".into()),
+        );
+    });
+    ed.update(cx, |e, cx| {
+        e.rename_buffer("main.rs", cx);
+        e.new_workspace_tab(cx);
+        e.switch_to_doc(make_document("README.md".into(), None, "# Readme\n"));
+        e.split_window(SplitAxis::Horizontal, cx);
+        let right = e.layout.leaves()[1];
+        e.select_pane(right, cx);
+        e.run_script_blocking(
+            r#"(make-terminal "*terminal*" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let (tab0_id, tab1_id, id) = ed.read_with(cx, |e, _| {
+        assert_eq!(e.workspace_tabs.len(), 2);
+        assert_eq!(e.layout.leaves().len(), 2);
+        let id = e
+            .terminals
+            .values()
+            .find(|t| t.buffer_name == "*terminal*")
+            .map(|t| t.id)
+            .expect("terminal spawned");
+        (e.workspace_tabs[0].id, e.workspace_tabs[1].id, id)
+    });
+
+    ed.update(cx, |e, cx| {
+        e.switch_workspace_tab(tab0_id, cx);
+        e.on_terminal_event(id, TermEvent::Exit, cx);
+    });
+    settle(&ed, cx);
+    ed.update(cx, |e, cx| {
+        assert!(!e.has_buffer("*terminal*"));
+        assert!(e.terminals.is_empty());
+        assert_eq!(e.active.name, "main.rs");
+        assert_eq!(e.layout.leaves().len(), 1);
+
+        e.switch_workspace_tab(tab1_id, cx);
+        assert_eq!(
+            e.layout.leaves().len(),
+            1,
+            "inactive tab group's terminal split panel must be closed"
+        );
+        assert_eq!(e.active.name, "README.md");
+    });
+}
+
+/// When the same terminal buffer is mirrored across multiple split panes,
+/// exiting the shell closes every split displaying it and lands focus on the
+/// remaining pane without putting a replacement buffer into the closed splits.
+#[gpui::test]
+fn terminal_exit_when_mirrored_in_multiple_splits_closes_all_its_panels(cx: &mut TestAppContext) {
+    let ed = setup(cx, "fn main() {}\n");
+    ed.update(cx, |e, cx| {
+        e.rename_buffer("main.rs", cx);
+        e.split_window(SplitAxis::Horizontal, cx);
+        let right = e.layout.leaves()[1];
+        e.select_pane(right, cx);
+        e.run_script_blocking(
+            r#"(make-terminal "*terminal*" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let (left, id) = ed.update(cx, |e, cx| {
+        // Mirror `*terminal*` into a third pane and focus it.
+        e.split_window(SplitAxis::Vertical, cx);
+        let leaves = e.layout.leaves();
+        assert_eq!(leaves.len(), 3);
+        e.select_pane(leaves[2], cx);
+        let id = e
+            .terminals
+            .values()
+            .find(|t| t.buffer_name == "*terminal*")
+            .map(|t| t.id)
+            .expect("terminal spawned");
+        (leaves[0], id)
+    });
+
+    ed.update(cx, |e, cx| e.on_terminal_event(id, TermEvent::Exit, cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(!e.has_buffer("*terminal*"));
+        assert!(e.terminals.is_empty());
+        assert_eq!(e.layout.leaves(), vec![left]);
+        assert_eq!(e.selected_pane, left);
+        assert_eq!(e.active.name, "main.rs");
+    });
+}
+
+/// When a remote multiplexed terminal exits (`ServerMsg::TermOutput { exited: true }`),
+/// `terminal-exit-hook` fires and closes both the remote terminal buffer and its
+/// split panel.
+#[gpui::test]
+fn remote_terminal_exit_closes_buffer_and_split_panel(cx: &mut TestAppContext) {
+    use crate::multiplexer::protocol::{BufferKind, ServerMsg, WireTermDelta, WireTermSnapshot};
+
+    let ed = setup(cx, "fn main() {}\n");
+    let left = ed.update(cx, |e, cx| {
+        e.rename_buffer("main.rs", cx);
+        let left = e.layout.leaves()[0];
+        e.split_window(SplitAxis::Horizontal, cx);
+        let right = e.layout.leaves()[1];
+        e.select_pane(right, cx);
+
+        let mut doc = make_document("box:zsh".into(), None, "");
+        doc.remote = Some(Box::new(super::multiplexer_client::RemoteDocHandle {
+            host_alias: "box".into(),
+            remote_buf_id: 42,
+            remote_name: "zsh".into(),
+            kind: BufferKind::Terminal,
+            rev: 1,
+            inflight: None,
+            pending: vec![],
+            remote_peers: vec![],
+            disconnected: false,
+            suppress_send: false,
+        }));
+        let tid = super::multiplexer_client::REMOTE_TERM_ID_BIT | doc.id;
+        e.multiplexer_clients.remote_terminals.insert(
+            tid,
+            super::multiplexer_client::RemoteTerminalState::new(
+                tid,
+                "box:zsh".into(),
+                "box".into(),
+                42,
+                WireTermSnapshot {
+                    cols: 80,
+                    rows: 24,
+                    cursor_visible: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        e.switch_to_doc(doc);
+        left
+    });
+    settle(&ed, cx);
+
+    ed.update(cx, |e, cx| {
+        assert_eq!(e.layout.leaves().len(), 2);
+        e.handle_remote_server_msg(
+            "box",
+            ServerMsg::TermOutput {
+                buf_id: 42,
+                rev: 2,
+                title: None,
+                exited: true,
+                delta: WireTermDelta {
+                    cols: 80,
+                    rows: 24,
+                    cursor_col: 0,
+                    cursor_row: 0,
+                    cursor_visible: true,
+                    cursor_shape: 0,
+                    dirty_rows: vec![],
+                    modes: Default::default(),
+                    cwd: None,
+                    scrollback_count: 0,
+                    prompt_marks: None,
+                    images: None,
+                },
+            },
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    ed.read_with(cx, |e, _| {
+        assert!(!e.has_buffer("box:zsh"));
+        assert!(e.multiplexer_clients.remote_terminals.is_empty());
+        assert_eq!(e.layout.leaves(), vec![left]);
+        assert_eq!(e.selected_pane, left);
+        assert_eq!(e.active.name, "main.rs");
     });
 }
 

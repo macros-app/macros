@@ -2486,6 +2486,7 @@ impl Editor {
                 });
                 let mut images_to_fetch = Vec::new();
                 let mut cwd_changed = false;
+                let mut newly_exited_name: Option<String> = None;
                 if let Some(doc_id) = doc_id {
                     let term_id = REMOTE_TERM_ID_BIT | doc_id;
                     if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) {
@@ -2525,8 +2526,9 @@ impl Editor {
                         if let Some(t) = title {
                             rt.title = t;
                         }
-                        if exited {
+                        if exited && !rt.exited {
                             rt.exited = true;
+                            newly_exited_name = Some(rt.buffer_name.clone());
                         }
                     }
                 }
@@ -2535,6 +2537,10 @@ impl Editor {
                 }
                 if cwd_changed {
                     self.publish_multiplexer_ui_snapshot();
+                }
+                if let Some(name) = newly_exited_name {
+                    self.echo(format!("Terminal {name} exited"), cx);
+                    self.run_hook_arg("terminal-exit-hook", &name);
                 }
                 cx.notify();
             }

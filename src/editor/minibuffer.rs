@@ -792,6 +792,9 @@ impl Editor {
                     self.delete_window(cx);
                 }
             }
+            PendingAction::KillBufferAndWindowNamed(name) => {
+                self.kill_buffer_and_window_named(&name, cx);
+            }
             PendingAction::KillRemoteBuffer {
                 alias,
                 buf_id,

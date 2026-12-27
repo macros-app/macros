@@ -553,6 +553,9 @@ impl Editor {
             NextTabGroup => self.next_workspace_tab(cx),
             PreviousTabGroup => self.previous_workspace_tab(cx),
             KillBufferNamed(name) => self.kill_buffer_named_confirming(&name, cx),
+            KillBufferAndWindowNamed(name) => {
+                self.kill_buffer_and_window_named_confirming(&name, cx);
+            }
             RetargetFileBuffers(old, new) => self.retarget_file_buffers(&old, &new, cx),
             SetMajorMode(mode) => {
                 // Buffer-local minor modes SURVIVE a major-mode switch (Emacs

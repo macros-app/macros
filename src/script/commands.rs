@@ -309,6 +309,9 @@ pub enum EditorCommand {
     PreviousTabGroup,
     /// Kill a buffer by name (active or inactive).
     KillBufferNamed(String),
+    /// Kill a buffer by name (active or inactive) and close any split pane
+    /// displaying it (when another pane remains in that workspace tab).
+    KillBufferAndWindowNamed(String),
     /// A file or directory moved on disk from `.0` to `.1` (a dired rename):
     /// buffers visiting it, or a file under it, now visit the new path.
     RetargetFileBuffers(String, String),
@@ -1387,6 +1390,7 @@ impl EditorCommand {
                 | NextTabGroup
                 | PreviousTabGroup
                 | KillBufferNamed(_)
+                | KillBufferAndWindowNamed(_)
                 | MultiplexerOpenRemoteBuffer { .. }
                 | MultiplexerOpenRemoteFile { .. }
                 | MultiplexerSpawnTerminal { .. }

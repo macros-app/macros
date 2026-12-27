@@ -1658,37 +1658,144 @@ impl Editor {
         }
     }
 
-    /// `C-x 0`: delete the selected window, selecting a neighbor.
-    pub(super) fn delete_window(&mut self, cx: &mut Context<Self>) {
+    /// Remove pane `pane_id` from the active workspace tab when at least one
+    /// other pane remains. If `pane_id` is the selected pane, selects a
+    /// neighbor; otherwise keeps the current selection untouched. Returns
+    /// `true` when the pane was removed.
+    pub(in crate::editor) fn close_pane_if_not_sole(
+        &mut self,
+        pane_id: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let leaves = self.layout.leaves();
         if leaves.len() < 2 {
-            self.echo("Can't delete the sole window", cx);
-            return;
+            return false;
         }
-        let removed = self.selected_pane;
-        let pos = leaves.iter().position(|&id| id == removed).unwrap_or(0);
+        let Some(pos) = leaves.iter().position(|&id| id == pane_id) else {
+            return false;
+        };
         let neighbor = leaves[if pos == 0 { 1 } else { pos - 1 }];
         let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(neighbor));
-        if let Some(l) = layout.remove(removed) {
+        if let Some(l) = layout.remove(pane_id) {
             self.layout = l;
         }
-        self.panes.retain(|p| p.id != removed);
-        if self.zoomed_pane == Some(removed) || self.layout.leaves().len() < 2 {
+        self.panes.retain(|p| p.id != pane_id);
+        if self.zoomed_pane == Some(pane_id) || self.layout.leaves().len() < 2 {
             self.clear_zoom();
         }
-        self.pane_bounds.retain(|(id, _)| *id != removed);
-        self.pane_card_bounds.borrow_mut().remove(&removed);
-        if self.hovered_pane_title == Some(removed) {
+        self.pane_bounds.retain(|(id, _)| *id != pane_id);
+        self.pane_card_bounds.borrow_mut().remove(&pane_id);
+        if self.hovered_pane_title == Some(pane_id) {
             self.hovered_pane_title = None;
         }
         if self
             .pane_drag
             .as_ref()
-            .is_some_and(|d| d.source_pane == removed)
+            .is_some_and(|d| d.source_pane == pane_id)
         {
             self.pane_drag = None;
         }
-        self.select_pane(neighbor, cx);
+        if self.selected_pane == pane_id {
+            self.select_pane(neighbor, cx);
+        } else {
+            cx.notify();
+        }
+        if self.last_pane == Some(pane_id) {
+            self.last_pane = None;
+        }
+        self.sync_tab_groups();
+        true
+    }
+
+    /// Close every split pane displaying buffer `name` across both the active
+    /// workspace tab and any inactive workspace tabs, leaving at least one pane
+    /// in each workspace tab. Non-selected panes are closed before the selected
+    /// pane so focus lands directly on a remaining pane displaying a different
+    /// buffer (and never moves if the closed pane was not selected).
+    pub(in crate::editor) fn close_panes_showing_buffer(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let non_selected: Vec<usize> = self
+            .layout
+            .leaves()
+            .into_iter()
+            .filter(|&id| {
+                id != self.selected_pane && self.pane(id).is_some_and(|p| p.buffer == name)
+            })
+            .collect();
+        for id in non_selected {
+            self.close_pane_if_not_sole(id, cx);
+        }
+        if self
+            .pane(self.selected_pane)
+            .is_some_and(|p| p.buffer == name)
+        {
+            self.close_pane_if_not_sole(self.selected_pane, cx);
+        }
+
+        let mut inactive_changed = false;
+        for (idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
+            if idx == self.active_workspace_idx {
+                continue;
+            }
+            let matching: Vec<usize> = {
+                let leaves = ws.layout.leaves();
+                let mut ids: Vec<usize> = leaves
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        id != ws.selected_pane
+                            && ws.panes.iter().any(|p| p.id == id && p.buffer == name)
+                    })
+                    .collect();
+                if ws
+                    .panes
+                    .iter()
+                    .any(|p| p.id == ws.selected_pane && p.buffer == name)
+                {
+                    ids.push(ws.selected_pane);
+                }
+                ids
+            };
+            for pane_id in matching {
+                let leaves = ws.layout.leaves();
+                if leaves.len() < 2 {
+                    break;
+                }
+                let Some(pos) = leaves.iter().position(|&id| id == pane_id) else {
+                    continue;
+                };
+                let neighbor = leaves[if pos == 0 { 1 } else { pos - 1 }];
+                let layout = std::mem::replace(&mut ws.layout, WindowLayout::Leaf(neighbor));
+                if let Some(l) = layout.remove(pane_id) {
+                    ws.layout = l;
+                }
+                ws.panes.retain(|p| p.id != pane_id);
+                if ws.zoomed_pane == Some(pane_id) || ws.layout.leaves().len() < 2 {
+                    ws.zoomed_pane = None;
+                }
+                if ws.selected_pane == pane_id {
+                    ws.selected_pane = neighbor;
+                }
+                if ws.last_pane == Some(pane_id) {
+                    ws.last_pane = None;
+                }
+                inactive_changed = true;
+            }
+        }
+        if inactive_changed {
+            self.sync_tab_groups();
+            cx.notify();
+        }
+    }
+
+    /// `C-x 0`: delete the selected window, selecting a neighbor.
+    pub(super) fn delete_window(&mut self, cx: &mut Context<Self>) {
+        if !self.close_pane_if_not_sole(self.selected_pane, cx) {
+            self.echo("Can't delete the sole window", cx);
+        }
     }
 
     /// `C-x 1`: delete all other windows, keeping the selected one.

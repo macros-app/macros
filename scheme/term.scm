@@ -62,10 +62,11 @@
 (define-key "term" "cmd-f" 'term-search)
 (define-key "term" "shift-cmd-c" 'term-copy-last-output)
 
-;; When the shell exits (`exit`, C-d), kill its buffer rather than leave a dead
-;; terminal behind. Opt out in init.scm with
+;; When the shell exits (`exit`, C-d), kill its buffer and close any split pane
+;; showing it rather than leave a dead terminal (or a replacement buffer) behind.
+;; Opt out in init.scm with
 ;; (remove-hook "terminal-exit-hook" "term-kill-on-exit").
-(define (term-kill-on-exit name) (kill-buffer-named name))
+(define (term-kill-on-exit name) (kill-buffer-and-window-named name))
 (add-hook "terminal-exit-hook" "term-kill-on-exit")
 
 ;; When clicking a terminal header's split icon, spawn a fresh terminal in the
