@@ -1897,7 +1897,7 @@ impl SettingsWindow {
         .detach();
     }
 
-    pub(super) fn blur_active_field(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn blur_active_field(&mut self, cx: &mut Context<Self>) {
         self.stop_field_drag();
         self.stop_caret_blink();
         if let Some(id) = self.active_field.take() {

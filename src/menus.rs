@@ -47,10 +47,6 @@ actions!(
         ZoomIn,
         ZoomOut,
         ResetZoom,
-        ToggleModeLinePositionAction,
-        ToggleBufferBevelAction,
-        ToggleLineNumbersAction,
-        ToggleWordWrapAction,
         ToggleFullScreen,
         SplitRightAction,
         SplitDownAction,
@@ -123,11 +119,6 @@ fn view_menu() -> Menu {
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
             MenuItem::action("Reset Zoom", ResetZoom),
-            MenuItem::separator(),
-            MenuItem::action("Toggle Mode Line Position", ToggleModeLinePositionAction),
-            MenuItem::action("Toggle Buffer Bevels", ToggleBufferBevelAction),
-            MenuItem::action("Toggle Line Numbers", ToggleLineNumbersAction),
-            MenuItem::action("Toggle Word Wrap", ToggleWordWrapAction),
             MenuItem::separator(),
             MenuItem::action("Toggle Full Screen", ToggleFullScreen),
         ],
@@ -499,7 +490,11 @@ pub fn bind_app_keys(cx: &mut App) {
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-o", OpenFileDialog, None),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", SaveFile, None),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-s", SaveFileAs, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-w", CloseWindow, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         #[cfg(target_os = "macos")]
@@ -516,36 +511,52 @@ fn active_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
 
 /// Run an [`EditorCommand`] against the active workspace's editor (opening a
 /// window on macOS if none is open).
+///
+/// Deferred via [`App::defer`] because GPUI invokes global `on_action` handlers
+/// while the active window is borrowed on the stack (`update_window_erased`);
+/// calling `window.update` synchronously from inside an action handler fails
+/// with `"window not found"`.
 fn dispatch_editor_command(
     cx: &mut App,
     open_window: fn(&mut App, bool) -> WindowHandle<Workspace>,
     cmd: EditorCommand,
 ) {
-    let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
-    let _ = window.update(cx, |workspace, window, cx| {
-        workspace
-            .editor()
-            .update(cx, |editor, cx| editor.run_menu_command(cmd, cx));
-        window.activate();
+    cx.defer(move |cx| {
+        let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
+        let _ = window.update(cx, |workspace, window, cx| {
+            workspace
+                .editor()
+                .update(cx, |editor, cx| editor.run_menu_command(cmd, cx));
+            window.activate();
+        });
     });
 }
 
 /// Run a named Scheme command against the active workspace's editor.
+///
+/// Deferred via [`App::defer`] for the same window-on-stack reason as
+/// [`dispatch_editor_command`].
 fn dispatch_scheme_command(
     cx: &mut App,
     open_window: fn(&mut App, bool) -> WindowHandle<Workspace>,
     name: &'static str,
 ) {
-    let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
-    let _ = window.update(cx, |workspace, window, cx| {
-        workspace
-            .editor()
-            .update(cx, |editor, cx| editor.run_scheme_command(name, cx));
-        window.activate();
+    cx.defer(move |cx| {
+        let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
+        let _ = window.update(cx, |workspace, window, cx| {
+            workspace
+                .editor()
+                .update(cx, |editor, cx| editor.run_scheme_command(name, cx));
+            window.activate();
+        });
     });
 }
 
 /// Register handlers for every action referenced by [`app_menus`].
+///
+/// Every handler that reads or updates a window defers that work with
+/// [`App::defer`] so it runs after GPUI unwinds the active window's event/action
+/// borrow frame and returns it to `cx.windows`.
 pub fn register_menu_actions(
     cx: &mut App,
     open_window: fn(&mut App, bool) -> WindowHandle<Workspace>,
@@ -555,9 +566,11 @@ pub fn register_menu_actions(
         crate::about_window::open_about_window_async(cx);
     });
     cx.on_action::<CheckForUpdates>(move |_, cx| {
-        let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
-        let _ = window.update(cx, |workspace, _window, cx| {
-            workspace.check_for_updates_now(cx);
+        cx.defer(move |cx| {
+            let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
+            let _ = window.update(cx, |workspace, _window, cx| {
+                workspace.check_for_updates_now(cx);
+            });
         });
     });
     cx.on_action::<OpenSettings>(|_, cx| {
@@ -573,78 +586,89 @@ pub fn register_menu_actions(
         open_settings_window_tab_async(SettingsTab::Secrets, cx);
     });
     cx.on_action::<OpenInitScm>(move |_, cx| {
-        if active_workspace_window(cx).is_none() {
-            open_window(cx, false);
-        }
-        open_init_scm_in_workspace(cx);
+        cx.defer(move |cx| {
+            if active_workspace_window(cx).is_none() {
+                open_window(cx, false);
+            }
+            open_init_scm_in_workspace(cx);
+        });
     });
     cx.on_action::<Quit>(|_, cx| {
-        if let Some(window) = cx.active_window().and_then(|w| w.downcast::<Workspace>()) {
-            let _ = window.update(cx, |workspace, _window, cx| workspace.confirm_quit(cx));
-        } else {
-            crate::workspace::begin_app_quit(false, cx);
-            crate::workspace::continue_app_quit(cx);
-        }
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window().and_then(|w| w.downcast::<Workspace>()) {
+                let _ = window.update(cx, |workspace, _window, cx| workspace.confirm_quit(cx));
+            } else {
+                crate::workspace::begin_app_quit(false, cx);
+                crate::workspace::continue_app_quit(cx);
+            }
+        });
     });
 
     // --- File ---
     cx.on_action::<NewWindow>(move |_, cx| {
-        open_window(cx, false);
+        cx.defer(move |cx| {
+            open_window(cx, false);
+        });
     });
     cx.on_action::<OpenFileDialog>(move |_, cx| {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some("Open File or Folder".into()),
-        });
-        cx.spawn(async move |cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            cx.update(move |cx| {
-                let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
-                let _ = window.update(cx, |workspace, window, cx| {
-                    workspace.visit_files(&paths, cx);
-                    window.activate();
-                });
+        cx.defer(move |cx| {
+            let rx = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: true,
+                multiple: true,
+                prompt: Some("Open File or Folder".into()),
             });
-        })
-        .detach();
+            cx.spawn(async move |cx| {
+                let Ok(Ok(Some(paths))) = rx.await else {
+                    return;
+                };
+                if paths.is_empty() {
+                    return;
+                }
+                cx.update(move |cx| {
+                    let window =
+                        active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
+                    let _ = window.update(cx, |workspace, window, cx| {
+                        workspace.visit_files(&paths, cx);
+                        window.activate();
+                    });
+                });
+            })
+            .detach();
+        });
     });
     cx.on_action::<SaveFile>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::SaveBuffer);
     });
     cx.on_action::<SaveFileAs>(move |_, cx| {
-        let Some(window) = active_workspace_window(cx) else {
-            return;
-        };
-        let dir_and_name: Option<(PathBuf, Option<String>)> = window
-            .read_with(cx, |workspace, cx| {
-                workspace.editor().read(cx).active_directory_and_name()
-            })
-            .ok();
-        let Some((dir, suggested)) = dir_and_name else {
-            return;
-        };
-        let rx = cx.prompt_for_new_path(&dir, suggested.as_deref());
-        cx.spawn(async move |cx| {
-            let Ok(Ok(Some(path))) = rx.await else {
+        cx.defer(|cx| {
+            let Some(window) = active_workspace_window(cx) else {
                 return;
             };
-            cx.update(move |cx| {
-                let _ = window.update(cx, |workspace, window, cx| {
-                    workspace
-                        .editor()
-                        .update(cx, |editor, cx| editor.write_active_to_path(path, cx));
-                    window.activate();
+            let dir_and_name: Option<(PathBuf, Option<String>)> = window
+                .read_with(cx, |workspace, cx| {
+                    workspace.editor().read(cx).active_directory_and_name()
+                })
+                .ok();
+            let Some((dir, suggested)) = dir_and_name else {
+                return;
+            };
+            let rx = cx.prompt_for_new_path(&dir, suggested.as_deref());
+            cx.spawn(async move |cx| {
+                let Ok(Ok(Some(path))) = rx.await else {
+                    return;
+                };
+                cx.update(move |cx| {
+                    let _ = window.update(cx, |workspace, window, cx| {
+                        workspace
+                            .editor()
+                            .update(cx, |editor, cx| editor.write_active_to_path(path, cx));
+                        window.activate();
+                    });
                 });
-            });
-        })
-        .detach();
+            })
+            .detach();
+        });
     });
     cx.on_action::<SaveAllFiles>(move |_, cx| {
         dispatch_editor_command(cx, open_window, EditorCommand::SaveSomeBuffers);
@@ -656,17 +680,26 @@ pub fn register_menu_actions(
         dispatch_editor_command(cx, open_window, EditorCommand::DeleteWindow);
     });
     cx.on_action::<CloseWindow>(|_, cx| {
-        if let Some(window) = cx.active_window() {
-            if let Some(ws) = window.downcast::<Workspace>() {
-                let _ = ws.update(cx, |workspace, window, cx| {
-                    if workspace.should_close_window(cx) {
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                if let Some(ws) = window.downcast::<Workspace>() {
+                    let _ = ws.update(cx, |workspace, window, cx| {
+                        if workspace.should_close_window(cx) {
+                            window.remove_window();
+                        }
+                    });
+                } else if let Some(settings) =
+                    window.downcast::<crate::settings_window::SettingsWindow>()
+                {
+                    let _ = settings.update(cx, |settings, window, cx| {
+                        settings.blur_active_field(cx);
                         window.remove_window();
-                    }
-                });
-            } else {
-                let _ = window.update(cx, |_, window, _| window.remove_window());
+                    });
+                } else {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
             }
-        }
+        });
     });
 
     // --- Edit ---
@@ -705,22 +738,12 @@ pub fn register_menu_actions(
     cx.on_action::<ResetZoom>(move |_, cx| {
         dispatch_scheme_command(cx, open_window, "global-text-scale-reset");
     });
-    cx.on_action::<ToggleModeLinePositionAction>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ToggleModeLinePosition);
-    });
-    cx.on_action::<ToggleBufferBevelAction>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ToggleBufferBevel);
-    });
-    cx.on_action::<ToggleLineNumbersAction>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ToggleLineNumbers);
-    });
-    cx.on_action::<ToggleWordWrapAction>(move |_, cx| {
-        dispatch_editor_command(cx, open_window, EditorCommand::ToggleWordWrap);
-    });
     cx.on_action::<ToggleFullScreen>(|_, cx| {
-        if let Some(window) = cx.active_window() {
-            let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
-        }
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
+        });
     });
 
     // --- Window ---
@@ -740,14 +763,18 @@ pub fn register_menu_actions(
         open_settings_window_tab_async(SettingsTab::Multiplexer, cx);
     });
     cx.on_action::<MinimizeWindow>(|_, cx| {
-        if let Some(window) = cx.active_window() {
-            let _ = window.update(cx, |_, window, _| window.minimize_window());
-        }
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.minimize_window());
+            }
+        });
     });
     cx.on_action::<ZoomWindow>(|_, cx| {
-        if let Some(window) = cx.active_window() {
-            let _ = window.update(cx, |_, window, _| window.zoom_window());
-        }
+        cx.defer(|cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, _| window.zoom_window());
+            }
+        });
     });
 
     // --- Help ---
@@ -806,7 +833,11 @@ mod tests {
         assert!(has_item("File", "Save As…"));
         assert!(has_item("Edit", "Undo"));
         assert!(has_item("Edit", "Find…"));
-        assert!(has_item("View", "Toggle Buffer Bevels"));
+        assert!(has_item("View", "Toggle Full Screen"));
+        assert!(!has_item("View", "Toggle Mode Line Position"));
+        assert!(!has_item("View", "Toggle Buffer Bevels"));
+        assert!(!has_item("View", "Toggle Line Numbers"));
+        assert!(!has_item("View", "Toggle Word Wrap"));
         assert!(has_item("Window", "Buffer Multiplexer…"));
         assert!(has_item("Help", "Third-Party Licenses"));
 
@@ -853,6 +884,11 @@ mod tests {
         assert!(has_item("File", "Secrets…"));
         assert!(has_item("File", "Open init.scm"));
         assert!(has_item("File", "Exit"));
+        assert!(has_item("View", "Toggle Full Screen"));
+        assert!(!has_item("View", "Toggle Mode Line Position"));
+        assert!(!has_item("View", "Toggle Buffer Bevels"));
+        assert!(!has_item("View", "Toggle Line Numbers"));
+        assert!(!has_item("View", "Toggle Word Wrap"));
         assert!(has_item("Window", "Maximize / Restore"));
         assert!(has_item("Help", "Command Palette"));
         assert!(has_item("Help", "Check for Updates…"));
@@ -966,5 +1002,190 @@ mod tests {
             .map(|i| i.title().to_string())
             .collect();
         assert_eq!(titles, vec!["Copy"]);
+    }
+
+    fn open_test_workspace(cx: &mut App, _run_update_check: bool) -> WindowHandle<Workspace> {
+        use gpui::AppContext as _;
+        cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+            let editor = cx.new(crate::editor::Editor::new);
+            cx.new(|cx| Workspace::new(editor, cx))
+        })
+        .expect("test workspace window should open")
+    }
+
+    #[gpui::test]
+    fn menu_actions_and_shortcuts_work_while_workspace_window_is_on_stack(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        crate::editor::test_context(cx);
+        cx.update(|cx| {
+            bind_app_keys(cx);
+            register_menu_actions(cx, open_test_workspace);
+        });
+
+        let ws1 = cx.add_window(|_, cx| {
+            let editor = cx.new(crate::editor::Editor::new);
+            Workspace::new(editor, cx)
+        });
+        let ws2 = cx.add_window(|_, cx| {
+            let editor = cx.new(crate::editor::Editor::new);
+            Workspace::new(editor, cx)
+        });
+        cx.run_until_parked();
+
+        // Activate ws2, draw once so dispatch tree is populated, and close it
+        // via Cmd-W (macOS) or CloseWindow action (all platforms).
+        ws2.update(cx, |ws, window, cx| {
+            ws.focus_editor(window, cx);
+            window.activate();
+            window.refresh();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 2);
+
+        cx.update_window(ws2.into(), |_, window, cx| {
+            #[cfg(target_os = "macos")]
+            window.dispatch_keystroke(gpui::Keystroke::parse("cmd-w").unwrap(), cx);
+            #[cfg(not(target_os = "macos"))]
+            window.dispatch_action(Box::new(CloseWindow), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.windows().len(),
+            1,
+            "CloseWindow / Cmd-W should close the active secondary window"
+        );
+
+        // Activate ws1 and verify menu actions that update or read the active
+        // window work without failing or panicking while ws1 is on the stack.
+        ws1.update(cx, |ws, window, cx| {
+            ws.focus_editor(window, cx);
+            window.activate();
+            window.refresh();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Dispatch MenuFind from inside update_window (window on stack): must open isearch minibuffer.
+        cx.update_window(ws1.into(), |_, window, cx| {
+            window.dispatch_action(Box::new(MenuFind), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let has_find_mb = ws1
+            .read_with(cx, |ws, cx| {
+                ws.editor().read(cx).minibuffer_view().is_some()
+            })
+            .unwrap();
+        assert!(
+            has_find_mb,
+            "MenuFind dispatched while window is on stack should open isearch minibuffer"
+        );
+
+        // Cancel isearch and verify SaveFileAs does not panic and ToggleFullScreen
+        // actually toggles fullscreen when dispatched while ws1 is on the stack.
+        let was_fullscreen = ws1
+            .update(cx, |ws, window, cx| {
+                ws.editor().update(cx, |ed, cx| {
+                    ed.run_menu_command(EditorCommand::KeyboardQuit, cx);
+                });
+                window.is_fullscreen()
+            })
+            .unwrap();
+        cx.update_window(ws1.into(), |_, window, cx| {
+            #[cfg(target_os = "macos")]
+            {
+                window.dispatch_keystroke(gpui::Keystroke::parse("cmd-shift-s").unwrap(), cx);
+                window.dispatch_keystroke(gpui::Keystroke::parse("ctrl-cmd-f").unwrap(), cx);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                window.dispatch_action(Box::new(SaveFileAs), cx);
+                window.dispatch_action(Box::new(ToggleFullScreen), cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let now_fullscreen = ws1
+            .update(cx, |_, window, _| window.is_fullscreen())
+            .unwrap();
+        assert_ne!(
+            was_fullscreen, now_fullscreen,
+            "ToggleFullScreen / Ctrl-Cmd-F should toggle fullscreen on the active window"
+        );
+
+        // Open a temp file, modify it, save via Cmd-S (macOS) / SaveFile action,
+        // and verify the file on disk is updated and the buffer is clean.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("macros-menu-shortcut-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let file_path = tmp_dir.join("sample.txt");
+        std::fs::write(&file_path, "initial\n").unwrap();
+
+        ws1.update(cx, |ws, _, cx| {
+            ws.visit_files(std::slice::from_ref(&file_path), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        ws1.update(cx, |ws, _, cx| {
+            ws.editor().update(cx, |ed, cx| {
+                ed.run_menu_command(EditorCommand::Insert("!".into()), cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            ws1.read_with(cx, |ws, cx| ws.has_unsaved_buffers(cx))
+                .unwrap(),
+            "buffer should be modified before Save"
+        );
+
+        cx.update_window(ws1.into(), |_, window, cx| {
+            #[cfg(target_os = "macos")]
+            window.dispatch_keystroke(gpui::Keystroke::parse("cmd-s").unwrap(), cx);
+            #[cfg(not(target_os = "macos"))]
+            window.dispatch_action(Box::new(SaveFile), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !ws1.read_with(cx, |ws, cx| ws.has_unsaved_buffers(cx))
+                .unwrap(),
+            "SaveFile / Cmd-S should save the active buffer"
+        );
+
+        // Modify again and press Cmd-Q: must open the quit-save confirmation prompt
+        // instead of silently failing while ws1 is on the stack.
+        ws1.update(cx, |ws, _, cx| {
+            ws.editor().update(cx, |ed, cx| {
+                ed.run_menu_command(EditorCommand::Insert("?".into()), cx);
+            });
+        })
+        .unwrap();
+        cx.update_window(ws1.into(), |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("cmd-q").unwrap(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let quit_prompt = ws1
+            .read_with(cx, |ws, cx| {
+                ws.editor()
+                    .read(cx)
+                    .minibuffer_view()
+                    .map(|mb| mb.prompt.to_string())
+            })
+            .unwrap();
+        assert!(
+            quit_prompt
+                .as_deref()
+                .is_some_and(|p| p.contains("Save modified buffers before quitting")),
+            "Cmd-Q should trigger confirm_quit prompt, got: {quit_prompt:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

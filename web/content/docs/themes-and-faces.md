@@ -71,7 +71,7 @@ Line numbers are a per-mode option — toggle the current mode live with <kbd>M-
 (set-option "line-numbers:dired-sidebar-mode" #f)
 ```
 
-`scroll-bar-mode` toggles the scroll bar live, and `buffer-bevel-mode` (also **View › Toggle Buffer Bevels**) toggles beveled buffer cards. For the mode line, `toggle-mode-line-position` (also **View › Toggle Mode Line Position**) switches between each pane's top header bar (default) and the classic bottom mode line. Most of these controls are also available in **Settings › Appearance**.
+`scroll-bar-mode` toggles the scroll bar live, and `buffer-bevel-mode` toggles beveled buffer cards. For the mode line, `toggle-mode-line-position` switches between each pane's top header bar (default) and the classic bottom mode line. Most of these controls are also available in **Settings › Appearance**.
 
 Themes can also style the outer window chrome, title-bar hover pills, split dividers, and beveled buffer cards with `title-bar-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `window-divider`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks).
 
