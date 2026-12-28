@@ -470,16 +470,16 @@ impl Render for Workspace {
         let context_menu = self.editor.read(cx).context_menu_view();
 
         // The bottom region is, in priority order: a transient popup, the Helm
-        // selection panel, the minibuffer, or the status / mode line (absent
-        // when `mode-line` is off and nothing is in the echo area).
+        // selection panel, the minibuffer, or the status / mode line (always
+        // reserving at least the echo row so the editor viewport never shifts).
         let is_floating_modal = Self::floats_modal_over_editor(glass, buffer_bevel)
             && (transient.is_some() || helm.is_some());
         let bottom = if let Some(transient) = transient {
-            Some(self.render_transient(transient, colors, window_active, cx))
+            self.render_transient(transient, colors, window_active, cx)
         } else if let Some(helm) = helm {
-            Some(self.render_helm(helm, viewport_height, colors, window_active, cx))
+            self.render_helm(helm, viewport_height, colors, window_active, cx)
         } else if let Some(mb) = minibuffer {
-            Some(self.render_minibuffer(mb, colors, cx))
+            self.render_minibuffer(mb, colors, cx)
         } else {
             self.render_status_line(colors, cx)
         };
@@ -687,7 +687,7 @@ impl Render for Workspace {
         // rounded, beveled card floats cleanly over the frame. When disabled,
         // panes sit flush edge-to-edge with a subtle top hairline below the
         // title bar.
-        let has_docked_bottom = bottom.is_some() && !is_floating_modal;
+        let has_docked_bottom = !is_floating_modal;
         let show_title_bar = !system_title_bar || title_bar_has_content;
         let has_classic_menubar = classic_menubar.is_some();
         let flat_top_border = {
@@ -740,23 +740,19 @@ impl Render for Workspace {
             .when(show_title_bar, |root| root.child(title_bar))
             .when_some(classic_menubar, |root, bar| root.child(bar))
             .child(editor_area)
-            .when_some(bottom, |root, bottom| {
-                if is_floating_modal {
-                    // Float Helm & Transient directly over the editor so the
-                    // live syntax-highlighted buffer blurs softly through them.
-                    root.child(
-                        div()
-                            .occlude()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .font(font)
-                            .child(bottom),
-                    )
-                } else {
-                    root.child(div().w_full().font(font).child(bottom))
-                }
+            .child(if is_floating_modal {
+                // Float Helm & Transient directly over the editor so the
+                // live syntax-highlighted buffer blurs softly through them.
+                div()
+                    .occlude()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .font(font)
+                    .child(bottom)
+            } else {
+                div().w_full().font(font).child(bottom)
             });
         // Behind an unfolded title-bar menu, in-window app menu, or right-click
         // context menu (each deferred above everything), a backdrop folds it on

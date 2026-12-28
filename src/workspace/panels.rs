@@ -416,13 +416,14 @@ impl Workspace {
     /// The default bottom region: when `mode-line` is enabled, a fixed-height
     /// mode line carrying the buffer/mode/diagnostic summary with the echo row
     /// below it; when `mode-line` is off (the default, since the mode line
-    /// lives in each buffer's header), only the echo row is shown when there is
-    /// a live status message or Evil mode indicator to display.
+    /// lives in each buffer's header), the echo row is still reserved at the
+    /// bottom so the editor viewport never shifts or clips the bottom line when
+    /// an Evil mode banner or status message appears.
     pub(super) fn render_status_line(
         &self,
         colors: Colors,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    ) -> gpui::AnyElement {
         let settings = cx.global::<crate::settings::Settings>();
         let show_mode_line = settings.mode_line();
         let glass = settings.liquid_glass();
@@ -439,17 +440,26 @@ impl Workspace {
         let message = editor.status.clone();
         let evil_mode = editor.evil_mode_name();
 
+        // The echo row is always present so the layout never shifts when a
+        // pending-chord hint, status message, or Evil mode banner appears and
+        // clears. A live status message wins; otherwise we fall back to the
+        // evil mode name (Insert/Visual/...) so the bar doubles as the modal
+        // indicator. With nothing to show we feed it a single space, which
+        // reserves exactly one line of height instead of collapsing.
+        let echo_text = if !message.is_empty() {
+            message
+        } else if let Some(name) = evil_mode {
+            SharedString::from(name)
+        } else {
+            SharedString::from(" ")
+        };
+
         if !show_mode_line {
-            let echo_text = if !message.is_empty() {
-                message
-            } else {
-                SharedString::from(evil_mode?)
-            };
             let mut row = echo_row(echo_text, foreground, chrome_bg);
             if !buffer_bevel {
                 row = row.border_t_1().border_color(divider_color);
             }
-            return Some(row.into_any_element());
+            return row.into_any_element();
         }
 
         // The mode-line content is defined in Scheme (`scheme/modeline.scm`) as an
@@ -481,19 +491,6 @@ impl Workspace {
                 .unwrap_or(colors.mode_line_fg);
             mode_line = mode_line.child(div().flex().flex_none().text_color(color).child(text));
         }
-        // The echo row is always present so the layout never shifts when a
-        // pending-chord hint (or any status message) appears and clears. A live
-        // status message wins; otherwise we fall back to the evil mode name
-        // (Normal/Visual/Insert...) so the bar doubles as the modal indicator.
-        // With evil disabled and nothing pending we feed it a single space,
-        // which reserves exactly one line of height instead of collapsing.
-        let echo_text = if !message.is_empty() {
-            message
-        } else if let Some(name) = evil_mode {
-            SharedString::from(name)
-        } else {
-            SharedString::from(" ")
-        };
         let mut col = div()
             .w_full()
             .flex()
@@ -503,7 +500,7 @@ impl Workspace {
         if !buffer_bevel {
             col = col.border_t_1().border_color(divider_color);
         }
-        Some(col.into_any_element())
+        col.into_any_element()
     }
 }
 
@@ -601,6 +598,74 @@ mod tests {
             });
             vcx.refresh().unwrap();
             vcx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn echo_row_is_reserved_without_shifting_viewport_when_mode_line_is_on_top(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        crate::editor::test_context(cx);
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(crate::editor::Editor::new);
+            Workspace::new(editor, cx)
+        });
+        vcx.run_until_parked();
+        let editor = ws.read_with(vcx, |w, _| w.editor());
+
+        for bevel in [false, true] {
+            vcx.update(|_, cx| {
+                let s = cx.global_mut::<crate::settings::Settings>();
+                s.set("mode-line-position".into(), OptionValue::Str("top".into()));
+                s.set("buffer-bevel".into(), OptionValue::Bool(bevel));
+            });
+            // Enable Evil in Normal mode with an empty echo area.
+            editor.update(vcx, |ed, cx| {
+                ed.run_script_blocking("(evil-mode)", cx);
+                ed.status = SharedString::default();
+                cx.notify();
+            });
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+            assert_eq!(editor.read_with(vcx, |ed, _| ed.evil_mode_name()), None);
+            let normal_h = editor.read_with(vcx, |ed, _| ed.viewport_height());
+            assert!(
+                f32::from(normal_h) > 0.0,
+                "expected painted viewport height (bevel={bevel})"
+            );
+
+            // Entering Insert mode shows `-- Insert --` in the echo row and
+            // must not shrink the editor viewport.
+            editor.update(vcx, |ed, cx| {
+                ed.run_script_blocking("(evil-insert-state)", cx);
+            });
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+            assert_eq!(
+                editor.read_with(vcx, |ed, _| ed.evil_mode_name()),
+                Some("-- Insert --")
+            );
+            let insert_h = editor.read_with(vcx, |ed, _| ed.viewport_height());
+            assert_eq!(
+                insert_h, normal_h,
+                "entering insert mode must not shift viewport height (bevel={bevel})"
+            );
+
+            // Returning to Normal mode and displaying a single-line status
+            // message must also keep the exact same viewport height.
+            editor.update(vcx, |ed, cx| {
+                ed.run_script_blocking("(evil-normal-state)", cx);
+                ed.message("Wrote file", cx);
+            });
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+            let message_h = editor.read_with(vcx, |ed, _| ed.viewport_height());
+            assert_eq!(
+                message_h, normal_h,
+                "single-line echo message must not shift viewport height (bevel={bevel})"
+            );
         }
     }
 }

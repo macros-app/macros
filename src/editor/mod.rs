@@ -2264,6 +2264,11 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn viewport_height(&self) -> Pixels {
+        self.viewport_height
+    }
+
     /// Record (or clear) the completion popup's painted geometry, so a click can
     /// be hit-tested to a candidate row in `on_mouse_down`.
     pub fn report_completion_popup(&mut self, hit: Option<PopupHit>) {
