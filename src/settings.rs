@@ -2,8 +2,15 @@ use std::collections::HashMap;
 
 use gpui::Global;
 
-/// Platform default symbol fallback families tried after the editor font for
-/// characters it lacks.
+/// Bundled Nerd Fonts symbols-only fallback family (see
+/// `assets/fonts/SymbolsNerdFont-LICENSE.txt`). Placed after user-configured
+/// `font-fallbacks` and ahead of [`platform_symbol_fallback_names`] so Private
+/// Use Area icons (Starship, Powerlevel10k, eza, LazyVim, …) resolve cleanly
+/// for every primary font instead of being hijacked by system PUA glyphs.
+pub const BUNDLED_SYMBOL_FALLBACK_FONT: &str = "Symbols Nerd Font Mono";
+
+/// Platform default symbol fallback families tried after the editor font and
+/// bundled Nerd Font symbols for characters they lack.
 ///
 /// gpui-ce 0.3's Parley text stack picks a last-resort face for many symbols
 /// the bundled Lilex doesn't cover (`▾ ▸ ✕ ❯ ↵ ␟ ⇒` render as boxes) and an
@@ -902,8 +909,9 @@ impl Settings {
 
 impl Settings {
     /// Ordered fallback font family names: any user-configured `font-fallbacks`
-    /// (comma-separated, trimmed, non-empty) prepended ahead of the platform
-    /// symbol fallbacks, deduplicated while preserving order.
+    /// (comma-separated, trimmed, non-empty) prepended ahead of the bundled
+    /// [`BUNDLED_SYMBOL_FALLBACK_FONT`] and platform symbol fallbacks,
+    /// deduplicated while preserving order.
     pub fn font_fallback_families(&self) -> Vec<String> {
         let mut out = Vec::new();
         for family in self.font_fallbacks_raw().split(',') {
@@ -911,6 +919,12 @@ impl Settings {
             if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
                 out.push(trimmed.to_string());
             }
+        }
+        if !out
+            .iter()
+            .any(|existing| existing == BUNDLED_SYMBOL_FALLBACK_FONT)
+        {
+            out.push(BUNDLED_SYMBOL_FALLBACK_FONT.to_string());
         }
         for &platform in platform_symbol_fallback_names() {
             if !out.iter().any(|existing| existing == platform) {
@@ -1102,8 +1116,8 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{
-        CompletionStyle, CursorStyle, KNOWN_OPTIONS, MenuBarStyle, ModeLinePosition, OptionValue,
-        Settings, option_kind,
+        BUNDLED_SYMBOL_FALLBACK_FONT, CompletionStyle, CursorStyle, KNOWN_OPTIONS, MenuBarStyle,
+        ModeLinePosition, OptionValue, Settings, option_kind,
     };
 
     /// Every getter's default comes from `OPTIONS` with the type the getter
@@ -1479,7 +1493,23 @@ mod tests {
         s.set("lsp-live-debounce-ms".into(), OptionValue::Int(50_000));
         assert_eq!(s.lsp_live_debounce_ms(), 10_000);
 
-        // Font fallbacks prepend user families ahead of platform defaults and dedupe.
+        // Default fallbacks put the bundled Nerd Font symbols ahead of platform
+        // symbol fonts so PUA icons never collide with system symbol glyphs.
+        let default_fbs = s.font_fallback_families();
+        assert_eq!(default_fbs[0], BUNDLED_SYMBOL_FALLBACK_FONT);
+        assert!(default_fbs.len() > 1);
+
+        // User-configured fallbacks prepend ahead of bundled + platform defaults.
+        s.set(
+            "font-fallbacks".into(),
+            OptionValue::Str("PingFang SC, Menlo".into()),
+        );
+        let custom_fbs = s.font_fallback_families();
+        assert_eq!(custom_fbs[0], "PingFang SC");
+        assert_eq!(custom_fbs[1], "Menlo");
+        assert_eq!(custom_fbs[2], BUNDLED_SYMBOL_FALLBACK_FONT);
+
+        // Font fallbacks deduplicate repeated user, bundled, and platform families.
         s.set(
             "font-fallbacks".into(),
             OptionValue::Str("Symbols Nerd Font Mono, , Menlo, PingFang SC".into()),
@@ -1488,6 +1518,12 @@ mod tests {
         assert_eq!(fbs[0], "Symbols Nerd Font Mono");
         assert_eq!(fbs[1], "Menlo");
         assert_eq!(fbs[2], "PingFang SC");
+        assert_eq!(
+            fbs.iter()
+                .filter(|f| f.as_str() == BUNDLED_SYMBOL_FALLBACK_FONT)
+                .count(),
+            1
+        );
         assert_eq!(fbs.iter().filter(|f| f.as_str() == "Menlo").count(), 1);
 
         // Independent terminal typography overrides editor defaults when set.

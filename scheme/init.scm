@@ -20,7 +20,7 @@
 ;; pass a number, a boolean (#t / #f), or a string — a "string" works too and is
 ;; coerced to the option's declared type.
 (set-option "font-family" "Lilex")           ; single family name; must be installed
-;; (set-option "font-fallbacks" "")          ; comma-separated fallback font families tried before platform symbol fallbacks
+;; (set-option "font-fallbacks" "")          ; comma-separated fallback font families tried before bundled Symbols Nerd Font Mono and platform symbol fallbacks
 (set-option "font-size" 13)
 (set-option "line-height" 20)
 (set-option "tab-width" 4)            ; spaces per auto-indent step, all languages (Lisp body offset too)

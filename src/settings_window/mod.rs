@@ -1473,7 +1473,12 @@ impl SettingsWindow {
         let mut fonts = window.text_system().all_font_names();
         fonts.sort_by_key(|f| f.to_ascii_lowercase());
         fonts.dedup();
-        fonts.retain(|f| f != "Lilex" && f != "Macros Plot" && !f.starts_with('.'));
+        fonts.retain(|f| {
+            f != "Lilex"
+                && f != "Macros Plot"
+                && f != crate::settings::BUNDLED_SYMBOL_FALLBACK_FONT
+                && !f.starts_with('.')
+        });
         fonts.insert(0, "Lilex".to_string());
 
         let mut this = Self {

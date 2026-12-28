@@ -166,6 +166,7 @@ mkdir -p "$LICENSES_DIR"
 declare -a LICENSE_PAIRS=(
     "LICENSE|COPYING"
     "assets/fonts/Lilex-OFL.txt|OFL-Lilex.txt"
+    "assets/fonts/SymbolsNerdFont-LICENSE.txt|LICENSE-SymbolsNerdFont.txt"
 )
 for pair in "${LICENSE_PAIRS[@]}"; do
     src="${pair%%|*}"

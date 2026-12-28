@@ -24,6 +24,27 @@ Authors), licensed under the **SIL Open Font License, Version 1.1**. The full
 license text ships in the repository at
 [`assets/fonts/Lilex-OFL.txt`](assets/fonts/Lilex-OFL.txt).
 
+## Symbols Nerd Font Mono
+
+Macros bundles **Symbols Nerd Font Mono** (Nerd Fonts v3.5.1, unmodified,
+stored compressed at `assets/fonts/SymbolsNerdFontMono-Regular.ttf.gz`) as a
+built-in symbol fallback font. Nerd Fonts (Copyright (c) 2014 Ryan L McIntyre,
+<https://github.com/ryanoasis/nerd-fonts>) is licensed under the **MIT
+License**, and aggregates upstream icon sets under permissive licenses:
+
+- **MIT**: Powerline Symbols, Powerline Extra, Octicons, Devicons, Seti-UI,
+  Font Awesome Extension, Hack extraglyphs, IEC Power Symbols
+- **Apache-2.0**: Material Design Icons
+- **SIL OFL 1.1**: Weather Icons, Pomicons
+- **CC BY 4.0** (<https://creativecommons.org/licenses/by/4.0/>): Microsoft
+  Codicons (<https://github.com/microsoft/vscode-codicons>), Font Awesome Free
+  (<https://github.com/FortAwesome/Font-Awesome>)
+- **Unlicense**: Font Logos (<https://github.com/lukas-w/font-logos>; depicted
+  OS/brand logos remain trademarks of their respective owners)
+
+Full license texts and upstream attributions ship at
+[`assets/fonts/SymbolsNerdFont-LICENSE.txt`](assets/fonts/SymbolsNerdFont-LICENSE.txt).
+
 ## Macros Plot font
 
 [`assets/fonts/MacrosPlot-Regular.ttf`](assets/fonts/MacrosPlot-Regular.ttf)

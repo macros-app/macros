@@ -1,11 +1,13 @@
-//! Procedural GPU rendering for Unicode Block Elements (`U+2580..=U+259F`) and
-//! Box Drawing (`U+2500..=U+257F`) characters in [`super::TerminalElement`].
+//! Procedural GPU rendering for Unicode Block Elements (`U+2580..=U+259F`),
+//! Box Drawing (`U+2500..=U+257F`), and Powerline / Powerline Extra separators
+//! (`U+E0B0..=U+E0BF`) in [`super::TerminalElement`].
 //!
-//! Font-shaped block and box glyphs are sized to the font's ascent/descent box,
-//! which is shorter than `window.line_height()`. Painting cell backgrounds at
-//! full `line_height` while shaping `▀`/`▄`/`█`/`│` as font glyphs causes
-//! background color bleed above `▀`, dark horizontal gaps between rows, broken
-//! vertical bars, and jagged bottom edges. Drawing these characters directly as
+//! Font-shaped block, box, and Powerline glyphs are sized to the font's
+//! ascent/descent box, which is shorter than `window.line_height()`. Painting
+//! cell backgrounds at full `line_height` while shaping `▀`/`▄`/`█`/`│`/``/``
+//! as font glyphs causes background color bleed above `▀`, dark horizontal gaps
+//! between rows, broken vertical bars, and Powerline triangles/caps shorter
+//! than their segment background. Drawing these characters directly as
 //! pixel-snapped quads and paths aligned to the terminal cell grid eliminates
 //! all metric mismatches and subpixel seams.
 
@@ -52,11 +54,11 @@ impl CellGrid {
 /// Returns `true` if `ch` is rendered procedurally instead of via font shaping.
 #[inline]
 pub(crate) fn is_procedural_glyph(ch: char) -> bool {
-    matches!(ch, '\u{2500}'..='\u{259F}')
+    matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0B0}'..='\u{E0BF}')
 }
 
 /// Emit procedural quads/paths for `ch` within `cell` (which should already be
-/// pixel-snapped via [`snapped_cell_bounds`]). Returns `true` if `ch` was
+/// pixel-snapped via [`CellGrid::cell_bounds`]). Returns `true` if `ch` was
 /// handled (the caller should emit `' '` in the text run instead of `ch`).
 pub(crate) fn emit_procedural_glyph(
     ch: char,
@@ -77,6 +79,9 @@ pub(crate) fn emit_procedural_glyph(
         '\u{2580}'..='\u{259F}' => emit_block_element(ch, cell, color, scale, quads),
         '\u{2500}'..='\u{257F}' => {
             emit_box_drawing(ch, cell, color, font_size, scale, quads, paths);
+        }
+        '\u{E0B0}'..='\u{E0BF}' => {
+            emit_powerline(ch, cell, color, font_size, scale, paths);
         }
         _ => return false,
     }
@@ -324,6 +329,144 @@ impl BoxMetrics {
             Line::Double => (self.dy_t0, self.dy_b1),
             Line::Light | Line::None => (self.ly0, self.ly1),
         }
+    }
+}
+
+/// Render Powerline and Powerline Extra separators (`U+E0B0..=U+E0BF`) aligned
+/// flush to the full pixel-snapped terminal cell height so colored prompt
+/// segments (Starship, Powerlevel10k, tmux, lualine) join without gaps.
+fn emit_powerline(
+    ch: char,
+    cell: Bounds<Pixels>,
+    color: Hsla,
+    font_size: Pixels,
+    scale: f32,
+    paths: &mut Vec<(Path<Pixels>, Hsla)>,
+) {
+    // Quarter-ellipse cubic Bezier constant: 4/3 * (sqrt(2) - 1) ≈ 0.5522848.
+    const KAPPA: f32 = 0.552_284_8;
+
+    let x0 = cell.left();
+    let x1 = cell.right();
+    let y0 = cell.top();
+    let y1 = cell.bottom();
+    let mid_y = (y0 + y1) * 0.5;
+    let rx = x1 - x0;
+    let ry = (y1 - y0) * 0.5;
+    let stroke_w = px((f32::from(font_size) * 0.075 * scale).round().max(1.0) / scale);
+
+    let filled_tri = |a: gpui::Point<Pixels>, b: gpui::Point<Pixels>, c: gpui::Point<Pixels>| {
+        let mut builder = PathBuilder::fill();
+        builder.move_to(a);
+        builder.line_to(b);
+        builder.line_to(c);
+        builder.close();
+        builder.build().ok()
+    };
+
+    let stroke_polyline = |pts: &[gpui::Point<Pixels>]| {
+        if pts.len() < 2 {
+            return None;
+        }
+        let mut builder = PathBuilder::stroke(stroke_w);
+        builder.move_to(pts[0]);
+        for &pt in &pts[1..] {
+            builder.line_to(pt);
+        }
+        builder.build().ok()
+    };
+
+    let path = match ch {
+        //  Right-pointing solid triangle
+        '\u{E0B0}' => filled_tri(point(x0, y0), point(x1, mid_y), point(x0, y1)),
+        //  Right-pointing thin chevron
+        '\u{E0B1}' => stroke_polyline(&[point(x0, y0), point(x1, mid_y), point(x0, y1)]),
+        //  Left-pointing solid triangle
+        '\u{E0B2}' => filled_tri(point(x1, y0), point(x0, mid_y), point(x1, y1)),
+        //  Left-pointing thin chevron
+        '\u{E0B3}' => stroke_polyline(&[point(x1, y0), point(x0, mid_y), point(x1, y1)]),
+        //  Right-pointing solid half-pill cap
+        '\u{E0B4}' => {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(x0, y0));
+            builder.cubic_bezier_to(
+                point(x1, mid_y),
+                point(x0 + rx * KAPPA, y0),
+                point(x1, mid_y - ry * KAPPA),
+            );
+            builder.cubic_bezier_to(
+                point(x0, y1),
+                point(x1, mid_y + ry * KAPPA),
+                point(x0 + rx * KAPPA, y1),
+            );
+            builder.close();
+            builder.build().ok()
+        }
+        //  Right-pointing thin rounded separator
+        '\u{E0B5}' => {
+            let mut builder = PathBuilder::stroke(stroke_w);
+            builder.move_to(point(x0, y0));
+            builder.cubic_bezier_to(
+                point(x1, mid_y),
+                point(x0 + rx * KAPPA, y0),
+                point(x1, mid_y - ry * KAPPA),
+            );
+            builder.cubic_bezier_to(
+                point(x0, y1),
+                point(x1, mid_y + ry * KAPPA),
+                point(x0 + rx * KAPPA, y1),
+            );
+            builder.build().ok()
+        }
+        //  Left-pointing solid half-pill cap
+        '\u{E0B6}' => {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(x1, y0));
+            builder.cubic_bezier_to(
+                point(x0, mid_y),
+                point(x1 - rx * KAPPA, y0),
+                point(x0, mid_y - ry * KAPPA),
+            );
+            builder.cubic_bezier_to(
+                point(x1, y1),
+                point(x0, mid_y + ry * KAPPA),
+                point(x1 - rx * KAPPA, y1),
+            );
+            builder.close();
+            builder.build().ok()
+        }
+        //  Left-pointing thin rounded separator
+        '\u{E0B7}' => {
+            let mut builder = PathBuilder::stroke(stroke_w);
+            builder.move_to(point(x1, y0));
+            builder.cubic_bezier_to(
+                point(x0, mid_y),
+                point(x1 - rx * KAPPA, y0),
+                point(x0, mid_y - ry * KAPPA),
+            );
+            builder.cubic_bezier_to(
+                point(x1, y1),
+                point(x0, mid_y + ry * KAPPA),
+                point(x1 - rx * KAPPA, y1),
+            );
+            builder.build().ok()
+        }
+        //  Lower-left solid triangle
+        '\u{E0B8}' => filled_tri(point(x0, y0), point(x1, y1), point(x0, y1)),
+        //  /  Backslash thin separator
+        '\u{E0B9}' | '\u{E0BF}' => stroke_polyline(&[point(x0, y0), point(x1, y1)]),
+        //  Lower-right solid triangle
+        '\u{E0BA}' => filled_tri(point(x1, y0), point(x1, y1), point(x0, y1)),
+        //  /  Forward-slash thin separator
+        '\u{E0BB}' | '\u{E0BD}' => stroke_polyline(&[point(x0, y1), point(x1, y0)]),
+        //  Upper-left solid triangle
+        '\u{E0BC}' => filled_tri(point(x0, y0), point(x1, y0), point(x0, y1)),
+        //  Upper-right solid triangle
+        '\u{E0BE}' => filled_tri(point(x0, y0), point(x1, y0), point(x1, y1)),
+        _ => None,
+    };
+    if let Some(path) = path {
+        paths.push((path, color));
     }
 }
 
@@ -1069,6 +1212,44 @@ mod tests {
                 center
             );
         }
+    }
+
+    #[test]
+    fn every_powerline_separator_emits_path() {
+        let cell = sample_cell();
+        let fg = hsla(0.1, 0.9, 0.5, 1.0);
+        for cp in 0xE0B0u32..=0xE0BFu32 {
+            let ch = char::from_u32(cp).unwrap();
+            let mut quads = Vec::new();
+            let mut paths = Vec::new();
+            assert!(
+                emit_procedural_glyph(ch, cell, fg, px(15.0), 2.0, &mut quads, &mut paths),
+                "U+{cp:04X} was not handled"
+            );
+            assert!(!paths.is_empty(), "U+{cp:04X} emitted no path geometry");
+        }
+    }
+
+    #[test]
+    fn non_separator_nerd_font_icons_pass_through_to_font_shaper() {
+        let cell = sample_cell();
+        let fg = hsla(0.0, 0.0, 1.0, 1.0);
+        let mut quads = Vec::new();
+        let mut paths = Vec::new();
+        // Git branch (U+E0A0 / U+F418), clock (U+F43A), Linux logo (U+F313), Material (U+F062C)
+        for ch in ['\u{E0A0}', '\u{F313}', '\u{F418}', '\u{F43A}', '\u{F062C}'] {
+            assert!(!emit_procedural_glyph(
+                ch,
+                cell,
+                fg,
+                px(15.0),
+                2.0,
+                &mut quads,
+                &mut paths
+            ));
+        }
+        assert!(quads.is_empty());
+        assert!(paths.is_empty());
     }
 
     #[test]

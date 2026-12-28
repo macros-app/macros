@@ -29,6 +29,24 @@ Macros bundles the Lilex typeface (Copyright 2019 The Lilex Project Authors),
 licensed under the SIL Open Font License, Version 1.1.
 
 
+Symbols Nerd Font Mono
+----------------------
+Macros bundles Symbols Nerd Font Mono (Nerd Fonts v3.5.1, unmodified) as a
+built-in symbol fallback font. Nerd Fonts (Copyright (c) 2014 Ryan L McIntyre,
+https://github.com/ryanoasis/nerd-fonts) is licensed under the MIT License and
+aggregates upstream icon sets under permissive licenses:
+- MIT: Powerline Symbols, Powerline Extra, Octicons, Devicons, Seti-UI,
+  Font Awesome Extension, Hack extraglyphs, IEC Power Symbols
+- Apache-2.0: Material Design Icons
+- SIL OFL 1.1: Weather Icons, Pomicons
+- CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/): Microsoft Codicons
+  (https://github.com/microsoft/vscode-codicons), Font Awesome Free
+  (https://github.com/FortAwesome/Font-Awesome)
+- Unlicense: Font Logos (https://github.com/lukas-w/font-logos; depicted
+  brand/OS logos remain trademarks of their respective owners)
+See SymbolsNerdFont-LICENSE.txt distributed with Macros for full license texts.
+
+
 Third-party Rust crates
 -----------------------
 Macros links many Rust crates — the tree-sitter grammars, the GPUI renderer,

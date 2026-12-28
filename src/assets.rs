@@ -4,13 +4,50 @@
 //! monochrome and tint with whatever color the element passes.
 
 use std::borrow::Cow;
+use std::io::Read;
 
+use flate2::read::GzDecoder;
 use gpui::{AssetSource, Result, SharedString};
 use include_dir::{Dir, include_dir};
 
 static ASSETS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/assets");
 
 pub struct Assets;
+
+/// Load the bundled fonts directly from [`ASSETS`] so each font file is
+/// embedded in the binary only once (avoiding a second copy via `include_bytes!`).
+///
+/// Ships:
+/// - `Lilex-Regular.ttf`: default monospace editor typeface (SIL OFL 1.1).
+/// - `MacrosPlot-Regular.ttf`: text-chart glyphs at Lilex's exact cell width (MIT).
+/// - `SymbolsNerdFontMono-Regular.ttf.gz`: Nerd Fonts v3 symbols-only monospace
+///   fallback for terminal prompts, icons, and PUA glyphs, stored gzipped to
+///   keep the binary compact and decompressed once at startup.
+pub fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
+    let lilex = ASSETS
+        .get_file("fonts/Lilex-Regular.ttf")
+        .expect("bundled Lilex-Regular.ttf missing")
+        .contents();
+    let plot = ASSETS
+        .get_file("fonts/MacrosPlot-Regular.ttf")
+        .expect("bundled MacrosPlot-Regular.ttf missing")
+        .contents();
+    let nerd_gz = ASSETS
+        .get_file("fonts/SymbolsNerdFontMono-Regular.ttf.gz")
+        .expect("bundled SymbolsNerdFontMono-Regular.ttf.gz missing")
+        .contents();
+
+    let mut nerd_ttf = Vec::with_capacity(nerd_gz.len() * 2);
+    GzDecoder::new(nerd_gz)
+        .read_to_end(&mut nerd_ttf)
+        .expect("bundled SymbolsNerdFontMono-Regular.ttf.gz should decompress");
+
+    vec![
+        Cow::Borrowed(lilex),
+        Cow::Borrowed(plot),
+        Cow::Owned(nerd_ttf),
+    ]
+}
 
 fn collect_files(dir: &include_dir::Dir<'static>, out: &mut Vec<SharedString>) {
     for file in dir.files() {
@@ -76,5 +113,26 @@ mod tests {
         assert!(registry.load("icons/tabs/codex.png").is_some());
         assert!(registry.load("icons/tabs/macros.png").is_some());
         assert!(registry.load("icons/tabs/macros-light.png").is_some());
+    }
+
+    #[test]
+    fn bundled_fonts_include_valid_lilex_plot_and_nerd_symbols() {
+        let fonts = bundled_fonts();
+        assert_eq!(fonts.len(), 3);
+        for (idx, bytes) in fonts.iter().enumerate() {
+            assert!(
+                bytes.len() > 1024,
+                "bundled font #{idx} unexpectedly small ({} bytes)",
+                bytes.len()
+            );
+            // TrueType sfnt header (`\0\x01\0\0`) or OpenType CFF (`OTTO`).
+            let sig = &bytes[..4];
+            assert!(
+                sig == b"\x00\x01\x00\x00" || sig == b"OTTO",
+                "bundled font #{idx} had invalid sfnt header {sig:?}"
+            );
+        }
+        // Decompressed SymbolsNerdFontMono-Regular.ttf is ~2.5 MB.
+        assert!(fonts[2].len() > 1_000_000);
     }
 }

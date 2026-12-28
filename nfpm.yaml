@@ -50,9 +50,11 @@ contents:
     dst: /usr/share/icons/hicolor/512x512/apps/macros.png
   - src: assets/brand/icon_1024x1024.png
     dst: /usr/share/icons/hicolor/1024x1024/apps/macros.png
-  # Bundled third-party license text (Lilex editor font, SIL OFL).
+  # Bundled third-party license texts (Lilex font, Symbols Nerd Font Mono).
   - src: assets/fonts/Lilex-OFL.txt
     dst: /usr/share/doc/macros/OFL-Lilex.txt
+  - src: assets/fonts/SymbolsNerdFont-LICENSE.txt
+    dst: /usr/share/doc/macros/LICENSE-SymbolsNerdFont.txt
 
 scripts:
   postinstall: scripts/linux/postinst.sh
