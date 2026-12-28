@@ -401,8 +401,8 @@ impl InputEncoder {
             cb |= 16;
         }
 
-        let x = col + 1;
-        let y = row + 1;
+        let x = col.saturating_add(1);
+        let y = row.saturating_add(1);
 
         match modes.mouse_encoding {
             MouseEncoding::Sgr => {
@@ -431,7 +431,12 @@ impl InputEncoder {
     /// is enabled (stripping any embedded end-marker to prevent escape injection).
     pub fn encode_paste(text: &str, modes: &TerminalModes) -> Vec<u8> {
         if modes.bracketed_paste {
-            let sanitized = text.replace("\x1b[201~", "");
+            // Strip repeatedly so nested patterns like `\x1b\x1b[201~[201~` cannot
+            // collapse into a fresh `\x1b[201~` end-marker after a single pass.
+            let mut sanitized = text.to_string();
+            while sanitized.contains("\x1b[201~") {
+                sanitized = sanitized.replace("\x1b[201~", "");
+            }
             format!("\x1b[200~{sanitized}\x1b[201~").into_bytes()
         } else {
             text.as_bytes().to_vec()

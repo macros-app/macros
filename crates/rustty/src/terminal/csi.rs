@@ -220,6 +220,19 @@ impl Terminal {
                 let right = if lr { scr.scroll_right } else { scr.cols() - 1 };
                 if col <= right {
                     let del = n.min(right - col + 1);
+                    // Repair any wide glyphs split by the deletion boundaries.
+                    if scr.lines[row].cells[col].is_wide_spacer() {
+                        if col > 0 && scr.lines[row].cells[col - 1].is_wide() {
+                            scr.lines[row].cells[col - 1] = Cell::EMPTY;
+                        }
+                        scr.lines[row].cells[col] = Cell::EMPTY;
+                    }
+                    if col + del <= right && scr.lines[row].cells[col + del].is_wide_spacer() {
+                        scr.lines[row].cells[col + del] = Cell::EMPTY;
+                    }
+                    if right + 1 < scr.cols() && scr.lines[row].cells[right + 1].is_wide_spacer() {
+                        scr.lines[row].cells[right + 1] = Cell::EMPTY;
+                    }
                     if col + del <= right {
                         for c in col..=(right - del) {
                             scr.lines[row].cells[c] = scr.lines[row].cells[c + del];
@@ -253,6 +266,10 @@ impl Terminal {
                 let start = scr.cursor.col;
                 let end = (start + n).saturating_sub(1).min(scr.cols() - 1);
                 if start <= end {
+                    Self::clear_wide_pair_if_split(scr, row, start);
+                    if end != start {
+                        Self::clear_wide_pair_if_split(scr, row, end);
+                    }
                     scr.lines[row].cells[start..=end].fill(fill);
                     scr.lines[row].dirty = true;
                 }
@@ -436,7 +453,9 @@ impl Terminal {
         match mode {
             0 => {
                 let r = scr.cursor.row;
-                scr.lines[r].cells[scr.cursor.col..cols].fill(fill);
+                let col = scr.cursor.col;
+                Self::clear_wide_pair_if_split(scr, r, col);
+                scr.lines[r].cells[col..cols].fill(fill);
                 scr.lines[r].is_wrapped = false;
                 scr.lines[r].dirty = true;
                 for row in &mut scr.lines[(r + 1)..rows] {
@@ -449,6 +468,7 @@ impl Terminal {
                     row.clear(fill);
                 }
                 let end = scr.cursor.col.min(cols - 1);
+                Self::clear_wide_pair_if_split(scr, r, end);
                 scr.lines[r].cells[..=end].fill(fill);
                 scr.lines[r].dirty = true;
             }
@@ -476,15 +496,15 @@ impl Terminal {
         let cols = scr.cols();
         match mode {
             0 => {
-                for c in scr.cursor.col..cols {
-                    scr.lines[r].cells[c] = fill;
-                }
+                let col = scr.cursor.col;
+                Self::clear_wide_pair_if_split(scr, r, col);
+                scr.lines[r].cells[col..cols].fill(fill);
                 scr.lines[r].is_wrapped = false;
             }
             1 => {
-                for c in 0..=scr.cursor.col.min(cols - 1) {
-                    scr.lines[r].cells[c] = fill;
-                }
+                let end = scr.cursor.col.min(cols - 1);
+                Self::clear_wide_pair_if_split(scr, r, end);
+                scr.lines[r].cells[..=end].fill(fill);
             }
             2 => scr.lines[r].clear(fill),
             _ => return,

@@ -1,6 +1,6 @@
 [workspace]
 members = [".", "crates/byte-ot", "crates/highlights", "crates/multiplexer-protocol", "crates/net", "crates/rustty", "crates/scheme", "crates/sheets", "crates/tailnet"]
-exclude = ["crates/scheme/fuzz"]
+exclude = ["crates/scheme/fuzz", "crates/rustty/fuzz"]
 
 [package]
 name = "macros"

@@ -714,3 +714,132 @@ fn mouse_tracking_decrst_does_not_clobber_different_active_mode() {
     term.feed_str("\x1b[?1002l");
     assert_eq!(term.modes.mouse_tracking, rustty::MouseTrackingMode::None);
 }
+
+fn assert_wide_pair_invariants(screen: &rustty::ScreenBuffer) {
+    let cols = screen.cols();
+    for (r, row) in screen.lines.iter().enumerate() {
+        assert_eq!(row.cells.len(), cols);
+        for (c, cell) in row.cells.iter().enumerate() {
+            if cell.is_wide() {
+                assert!(
+                    c + 1 < cols && row.cells[c + 1].is_wide_spacer(),
+                    "orphan WIDE lead cell at ({r}, {c}) with cols={cols}"
+                );
+            }
+            if cell.is_wide_spacer() {
+                assert!(
+                    c > 0 && row.cells[c - 1].is_wide(),
+                    "orphan WIDE_SPACER cell at ({r}, {c}) with cols={cols}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn encode_mouse_saturates_extreme_coordinates() {
+    let mut modes = rustty::TerminalModes {
+        mouse_tracking: rustty::MouseTrackingMode::AnyEvent,
+        mouse_encoding: rustty::MouseEncoding::Sgr,
+        ..Default::default()
+    };
+
+    let sgr = InputEncoder::encode_mouse(
+        MouseButton::Left,
+        MouseEventKind::Move,
+        usize::MAX,
+        usize::MAX,
+        KeyModifiers::EMPTY,
+        &modes,
+    );
+    assert!(!sgr.is_empty());
+
+    modes.mouse_encoding = rustty::MouseEncoding::X10;
+    let x10 = InputEncoder::encode_mouse(
+        MouseButton::Left,
+        MouseEventKind::Press,
+        usize::MAX,
+        usize::MAX,
+        KeyModifiers::EMPTY,
+        &modes,
+    );
+    assert!(x10.is_empty());
+}
+
+#[test]
+fn encode_paste_strips_nested_bracketed_paste_end_markers() {
+    let modes = rustty::TerminalModes {
+        bracketed_paste: true,
+        ..Default::default()
+    };
+
+    for payload in [
+        "\x1b\x1b[201~[201~",
+        "\x1b[\x1b[201~201~",
+        "\x1b[\x1b[\x1b[201~201~201~evil",
+    ] {
+        let encoded = InputEncoder::encode_paste(payload, &modes);
+        assert!(encoded.starts_with(b"\x1b[200~"));
+        assert!(encoded.ends_with(b"\x1b[201~"));
+        let inner = &encoded[6..encoded.len() - 6];
+        assert!(
+            !inner.windows(6).any(|w| w == b"\x1b[201~"),
+            "bracketed paste inner payload still contained end marker for {payload:?}"
+        );
+    }
+}
+
+#[test]
+fn wide_char_invariants_preserved_across_resize_to_one_col_and_alt_screen() {
+    let mut term = Terminal::new(10, 4, 32);
+    term.feed_str("$楿🚀ab");
+    assert_wide_pair_invariants(&term.primary_screen);
+
+    // Resizing primary screen to 1 column degrades wide glyphs cleanly without orphan spacers.
+    term.resize(1, 10, 0, 0);
+    assert_wide_pair_invariants(&term.primary_screen);
+    assert_wide_pair_invariants(&term.alternate_screen);
+
+    term.resize(8, 4, 0, 0);
+    assert_wide_pair_invariants(&term.primary_screen);
+
+    // Alternate screen clipping across a wide-char boundary must clear the truncated lead cell.
+    term.feed_str("\x1b[?1049h");
+    term.feed_str("a日b");
+    assert_wide_pair_invariants(&term.alternate_screen);
+    term.resize(2, 4, 0, 0);
+    assert_wide_pair_invariants(&term.alternate_screen);
+    assert!(term.alternate_screen.lines[0].cells[1].is_empty());
+}
+
+#[test]
+fn wide_char_invariants_preserved_across_insert_delete_erase_and_margins() {
+    // 1. Insert mode (`CSI 4 h`) + wide char + backspace onto spacer + insert.
+    let mut term = Terminal::new(16, 6, 32);
+    term.feed_str("\x1b[4h日\x08X");
+    assert_wide_pair_invariants(&term.primary_screen);
+
+    // 2. ICH (`@`) pushing a wide char onto the right margin.
+    let mut term = Terminal::new(6, 3, 16);
+    term.feed_str("abcd日");
+    term.feed_str("\x1b[1;1H\x1b[1@");
+    assert_wide_pair_invariants(&term.primary_screen);
+
+    // 3. DCH (`P`), ECH (`X`), EL (`K`), ED (`J`) landing on the spacer half of a wide char.
+    for seq in [
+        "\x1b[1P", "\x1b[1X", "\x1b[0K", "\x1b[1K", "\x1b[0J", "\x1b[1J",
+    ] {
+        let mut t = Terminal::new(8, 3, 16);
+        t.feed_str("a日b");
+        // Move cursor onto column 3 (1-based), which is the WIDE_SPACER of `日`.
+        t.feed_str("\x1b[1;3H");
+        t.feed_str(seq);
+        assert_wide_pair_invariants(&t.primary_screen);
+    }
+
+    // 4. Horizontal scroll margins (DECSLRM) scrolling rows that straddle margin edges.
+    let mut term = Terminal::new(8, 4, 16);
+    term.feed_str("a日日b\r\nc日日d");
+    term.feed_str("\x1b[?69h\x1b[3;6s\x1b[1S\x1b[1T");
+    assert_wide_pair_invariants(&term.primary_screen);
+}

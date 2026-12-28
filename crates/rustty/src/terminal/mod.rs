@@ -799,10 +799,27 @@ impl Terminal {
         if n == 0 {
             return;
         }
+        // If `col` lands on the trailing spacer of a wide glyph, clear both halves so we
+        // don't leave an orphan WIDE at `col - 1` or shift a detached WIDE_SPACER right.
+        if scr.lines[row].cells[col].is_wide_spacer() {
+            if col > 0 && scr.lines[row].cells[col - 1].is_wide() {
+                scr.lines[row].cells[col - 1] = Cell::EMPTY;
+            }
+            scr.lines[row].cells[col] = Cell::EMPTY;
+        }
+        // If a wide glyph straddled `right_edge .. right_edge + 1`, clear its trailing spacer
+        // outside the margin before shifting cells within `col..=right_edge`.
+        if right_edge + 1 < scr.cols() && scr.lines[row].cells[right_edge + 1].is_wide_spacer() {
+            scr.lines[row].cells[right_edge + 1] = Cell::EMPTY;
+        }
         for c in ((col + n)..=right_edge).rev() {
             scr.lines[row].cells[c] = scr.lines[row].cells[c - n];
         }
         scr.lines[row].cells[col..(col + n)].fill(fill);
+        // A wide lead cell shifted onto `right_edge` loses its trailing spacer past the margin.
+        if scr.lines[row].cells[right_edge].is_wide() {
+            scr.lines[row].cells[right_edge] = fill;
+        }
         scr.lines[row].dirty = true;
     }
 
@@ -987,6 +1004,7 @@ impl VtActionHandler for Terminal {
         if scr.cursor.pending_wrap || (width == 2 && scr.cursor.col == right_edge && auto_wrap) {
             if auto_wrap {
                 if width == 2 && scr.cursor.col == right_edge && !scr.cursor.pending_wrap {
+                    Self::clear_wide_pair_if_split(scr, scr.cursor.row, right_edge);
                     scr.lines[scr.cursor.row].cells[right_edge] = fill;
                 }
                 Self::advance_wrapped_line(scr, left_edge, fill);

@@ -1,0 +1,43 @@
+[package]
+name = "rustty-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+rustty = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "vt_stream"
+path = "fuzz_targets/vt_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "terminal_ops"
+path = "fuzz_targets/terminal_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kitty_graphics"
+path = "fuzz_targets/kitty_graphics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "input_and_urls"
+path = "fuzz_targets/input_and_urls.rs"
+test = false
+doc = false
+bench = false

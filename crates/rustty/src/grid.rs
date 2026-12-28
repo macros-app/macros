@@ -64,6 +64,23 @@ impl GridRow {
         self.command_executed = false;
     }
 
+    /// Repairs any wide-character pairs split across `[left..=right]` horizontal edit edges.
+    pub(crate) fn repair_wide_edges(&mut self, left: usize, right: usize, fill: Cell) {
+        let cols = self.cells.len();
+        if left > 0 && left < cols && self.cells[left - 1].is_wide() {
+            self.cells[left - 1] = fill;
+        }
+        if left < cols && self.cells[left].is_wide_spacer() {
+            self.cells[left] = fill;
+        }
+        if right < cols && self.cells[right].is_wide() {
+            self.cells[right] = fill;
+        }
+        if right + 1 < cols && self.cells[right + 1].is_wide_spacer() {
+            self.cells[right + 1] = fill;
+        }
+    }
+
     /// Returns the number of cells excluding trailing empty cells.
     pub fn trimmed_len(&self) -> usize {
         let mut end = self.cells.len();
@@ -495,11 +512,13 @@ impl ScreenBuffer {
                     for c in left..=right {
                         self.lines[r].cells[c] = self.lines[r + actual].cells[c];
                     }
+                    self.lines[r].repair_wide_edges(left, right, fill);
                     self.lines[r].dirty = true;
                 }
             }
             for row in &mut self.lines[(bottom + 1 - actual)..=bottom] {
                 row.cells[left..=right].fill(fill);
+                row.repair_wide_edges(left, right, fill);
                 row.dirty = true;
             }
         }
@@ -534,11 +553,13 @@ impl ScreenBuffer {
                     for c in left..=right {
                         self.lines[r].cells[c] = self.lines[r - actual].cells[c];
                     }
+                    self.lines[r].repair_wide_edges(left, right, fill);
                     self.lines[r].dirty = true;
                 }
             }
             for row in &mut self.lines[top..(top + actual)] {
                 row.cells[left..=right].fill(fill);
+                row.repair_wide_edges(left, right, fill);
                 row.dirty = true;
             }
         }
@@ -560,6 +581,11 @@ impl ScreenBuffer {
             for r in 0..target_rows {
                 if let Some(mut row) = self.lines.get(r).cloned() {
                     row.cells.resize(target_cols, Cell::EMPTY);
+                    if let Some(last) = row.cells.last_mut()
+                        && last.is_wide()
+                    {
+                        *last = Cell::EMPTY;
+                    }
                     row.dirty = true;
                     resized.push(row);
                 } else {
@@ -646,18 +672,53 @@ impl ScreenBuffer {
                     let chunk_start = pos;
 
                     while pos < logical_cells.len() && col < target_cols {
-                        let cell = logical_cells[pos];
-                        if cell.is_wide() && col + 1 == target_cols {
-                            // Wide char cannot split across line boundary; wrap to next row.
-                            break;
+                        let mut cell = logical_cells[pos];
+                        if cell.is_wide_spacer() {
+                            // Never emit an orphan WIDE_SPACER; paired spacers are pushed
+                            // atomically with their WIDE lead cell below.
+                            pos += 1;
+                            continue;
+                        }
+                        if cell.is_wide() {
+                            if target_cols == 1 {
+                                // A 1-column viewport cannot hold a 2-column glyph; degrade
+                                // the lead cell to single-width and skip its trailing spacer.
+                                cell.flags.remove(CellFlags::WIDE);
+                                chunk.push(cell);
+                                col += 1;
+                                pos += 1;
+                                if logical_cells.get(pos).is_some_and(|c| c.is_wide_spacer()) {
+                                    pos += 1;
+                                }
+                                continue;
+                            }
+                            if col + 1 == target_cols {
+                                // Wide char cannot split across line boundary; wrap to next row.
+                                break;
+                            }
+                            chunk.push(cell);
+                            col += 1;
+                            pos += 1;
+                            if let Some(&spacer) = logical_cells.get(pos)
+                                && spacer.is_wide_spacer()
+                            {
+                                chunk.push(spacer);
+                                col += 1;
+                                pos += 1;
+                            } else {
+                                // Synthesize matching spacer if the source row was truncated.
+                                chunk.push(Cell::new(
+                                    0,
+                                    cell.style_id,
+                                    CellFlags::WIDE_SPACER,
+                                    cell.hyperlink_id,
+                                ));
+                                col += 1;
+                            }
+                            continue;
                         }
                         chunk.push(cell);
                         col += 1;
-                        pos += 1;
-                    }
-                    if chunk.is_empty() && pos < logical_cells.len() {
-                        // Edge case: target_cols == 1 with a wide char.
-                        chunk.push(logical_cells[pos]);
                         pos += 1;
                     }
                     chunk.resize(target_cols, Cell::EMPTY);
