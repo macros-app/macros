@@ -112,6 +112,10 @@ pub struct Workspace {
     /// tab hover popover anchors directly beneath the hovered tab even when the
     /// strip is horizontally scrolled.
     tab_pill_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Last painted window bounds of the title-bar workspace/host ("Default")
+    /// switcher pill, captured in tests to verify its width matches the tabs.
+    #[cfg(test)]
+    switcher_trigger_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// Index of the title-bar tab whose hover popover is currently shown.
     hovered_tab_popover: Option<usize>,
     /// Whether the pointer is currently over the hovered tab pill itself.
@@ -142,6 +146,8 @@ impl Workspace {
             tabs_scroll_handle: gpui::ScrollHandle::new(),
             last_active_tab: None,
             tab_pill_bounds: Rc::new(RefCell::new(HashMap::new())),
+            #[cfg(test)]
+            switcher_trigger_bounds: Rc::new(RefCell::new(None)),
             hovered_tab_popover: None,
             tab_pill_hovered: None,
             tab_popover_hovered: false,

@@ -16,9 +16,9 @@ use crate::editor::{
 
 use super::*;
 
-/// Uniform width (px) for each title-bar buffer pill tab so every tab is the
-/// same size and closing a tab slides the next tab's close button directly
-/// under the cursor.
+/// Uniform width (px) for the title-bar workspace switcher ("Default") pill and
+/// each title-bar buffer/tab-group pill so every tab is the same size and
+/// closing a tab slides the next tab's close button directly under the cursor.
 const TITLEBAR_TAB_WIDTH: f32 = 216.0;
 /// Horizontal gap (px) between adjacent title-bar buffer pill tabs.
 const TITLEBAR_TAB_GAP: f32 = 4.0;
@@ -104,12 +104,24 @@ impl Workspace {
         };
         let has_subtitle = view.trigger_subtitle.is_some();
         let height = px(if has_subtitle { 34. } else { 32. });
+        #[cfg(test)]
+        let trigger_bounds_tracker = {
+            let bounds_slot = self.switcher_trigger_bounds.clone();
+            gpui::canvas(
+                move |bounds, _window, _cx| {
+                    *bounds_slot.borrow_mut() = Some(bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        };
         let label_block = if let Some(subtitle) = &view.trigger_subtitle {
             div()
+                .flex_1()
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .max_w(px(190.))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -132,8 +144,8 @@ impl Workspace {
                 )
         } else {
             div()
+                .flex_1()
                 .min_w_0()
-                .max_w(px(190.))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
@@ -171,7 +183,7 @@ impl Workspace {
         if glass {
             let group_name: SharedString = "titlebar-buffer-switcher-group".into();
             let mut inner = content_row()
-                .h_full()
+                .size_full()
                 .rounded(px(7.))
                 .rounded_smoothing_ios()
                 .group_hover(group_name.clone(), move |style| {
@@ -183,6 +195,9 @@ impl Workspace {
             let mut trigger = div()
                 .id("titlebar-buffer-switcher-trigger")
                 .group(group_name)
+                .relative()
+                .flex_none()
+                .w(px(TITLEBAR_TAB_WIDTH))
                 .p(px(1.))
                 .h(height)
                 .rounded(px(8.))
@@ -204,6 +219,10 @@ impl Workspace {
                     }),
                 )
                 .child(inner);
+            #[cfg(test)]
+            {
+                trigger = trigger.child(trigger_bounds_tracker);
+            }
             if view.open {
                 trigger = trigger.bg(active_rim).shadow(shadows);
             }
@@ -212,6 +231,9 @@ impl Workspace {
 
         let mut trigger = div()
             .id("titlebar-buffer-switcher-trigger")
+            .relative()
+            .flex_none()
+            .w(px(TITLEBAR_TAB_WIDTH))
             .border_1()
             .border_color(gpui::transparent_black())
             .hover(move |style| {
@@ -238,7 +260,11 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             )
-            .child(content_row().h_full());
+            .child(content_row().size_full());
+        #[cfg(test)]
+        {
+            trigger = trigger.child(trigger_bounds_tracker);
+        }
         if view.open {
             trigger = trigger
                 .bg(pill_fill)
@@ -1696,5 +1722,70 @@ mod tests {
             "modified tab should remain open until confirmed"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn titlebar_default_tab_matches_tab_width(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        // Open a regular buffer and a second workspace tab group so the title
+        // bar renders the Default switcher pill alongside workspace tab pills.
+        ws.update(vcx, |w, cx| {
+            w.editor.update(cx, |e, cx| {
+                e.new_empty_buffer(cx);
+                e.new_workspace_tab(cx);
+            });
+        });
+
+        for glass in [true, false] {
+            vcx.update(|_, cx| {
+                cx.global_mut::<crate::settings::Settings>().set(
+                    "liquid-glass".into(),
+                    crate::settings::OptionValue::Bool(glass),
+                );
+            });
+            vcx.run_until_parked();
+            let _ = vcx.refresh();
+            vcx.run_until_parked();
+
+            let (trigger_bounds, first_tab_bounds) = ws.read_with(vcx, |w, _| {
+                (
+                    *w.switcher_trigger_bounds.borrow(),
+                    w.tab_pill_bounds.borrow().get(&0).copied(),
+                )
+            });
+            let trigger_w = f32::from(
+                trigger_bounds
+                    .expect("Default switcher pill bounds recorded")
+                    .size
+                    .width,
+            );
+            let tab_w = f32::from(
+                first_tab_bounds
+                    .expect("titlebar tab pill bounds recorded")
+                    .size
+                    .width,
+            );
+            // `absolute().inset_0()` spans the element's padding box: full
+            // `TITLEBAR_TAB_WIDTH` under Liquid Glass (1px padding, no border)
+            // and `TITLEBAR_TAB_WIDTH - 2.0` inside `.border_1()` otherwise.
+            let expected_w = if glass {
+                TITLEBAR_TAB_WIDTH
+            } else {
+                TITLEBAR_TAB_WIDTH - 2.0
+            };
+            assert!(
+                (trigger_w - expected_w).abs() < 1.0,
+                "expected Default tab padding-box width ~{expected_w}px (glass={glass}), got {trigger_w}px"
+            );
+            assert!(
+                (trigger_w - tab_w).abs() < 1.0,
+                "expected Default tab width ({trigger_w}px) to match title-bar tab width ({tab_w}px) (glass={glass})"
+            );
+        }
     }
 }
