@@ -331,6 +331,16 @@
 ;; accent overlays, which target the *active* buffer — see magit-maybe-refresh.
 (define *magit-quiet* #f)
 (set! *magit-quiet* *magit-quiet*)  ; mutated in magit.scm; keep Steel from constant-folding
+;; Whether `magit-open` created a split panel for `*magit*` (vs reusing an
+;; existing pane). Used by `magit-quit` (`q`) to close the panel on exit when
+;; Magit created it. Accessed via helpers so `magit.scm` mutates this binding.
+(define *magit-created-window* #f)
+(set! *magit-created-window* *magit-created-window*)
+(define (magit-created-window?) *magit-created-window*)
+(define (set-magit-created-window! v) (set! *magit-created-window* v))
+;; Internal: #t while `magit-open` is switching/splitting into `*magit*` from
+;; another buffer, so `magit-render` doesn't apply the old buffer's cursor row.
+(define *magit-switched-window* #f)
 
 (define (magit-emit text face) (section-line text face))
 
@@ -874,8 +884,11 @@
           (magit-apply-overlays)
           (magit-restore-point cap)
           ;; Pin the cursor's line back to the same screen row it was on, so
-          ;; restoring point doesn't scroll the buffer under the user.
-          (scroll-cursor-to-row row)))
+          ;; restoring point doesn't scroll the buffer under the user. Skip
+          ;; when `magit-open` just switched from another buffer (its row
+          ;; belongs to the old buffer, not `*magit*`).
+          (when (not *magit-switched-window*)
+            (scroll-cursor-to-row row))))
     ;; Watch the whole repo so changes from anywhere — CLI git, other editors,
     ;; saves in other windows — refresh the status live (see magit-on-fs-change).
     ;; Replace-per-owner, so switching repos re-points the watch.
@@ -917,27 +930,92 @@
                (let ((top (gix-toplevel (buffer-directory))))
                  (and (not (equal? top "")) top))))))
 
+;; Where `magit-status` / `magit-status-in` displays `*magit*` when it isn't
+;; already visible in a panel of the current tab group:
+;;   "split-right"  (default) — open in a new right split panel
+;;   "split-below"            — open in a new bottom split panel
+;;   "other-window"           — reuse another panel if one exists, else split right
+;;   "same-window"            — replace the current buffer in the active panel
+(define (magit-display-mode)
+  (let ((m (get-option "magit-display-mode")))
+    (if (and (string? m) (not (equal? m ""))) m "split-right")))
+
+;; Ensure `*magit*` is displayed in the target panel (focusing an existing
+;; `*magit*` panel in the current tab group, or opening one per
+;; `magit-display-mode`), then render.
+(define (magit-open)
+  (let* ((existing (get-buffer-window "*magit*"))
+         (cur-win  (selected-window))
+         (cur-buf  (current-buffer))
+         (switched #f))
+    (cond
+      ;; Already shown in a panel in the current tab group: focus it (if not
+      ;; already focused) and refresh in place, preserving `*magit-created-window*`.
+      ((>= existing 0)
+       (when (not (= existing cur-win))
+         (select-window existing)
+         (set! switched #t)))
+      ;; Already inside a magit sub-buffer (e.g. `*magit-log*`, `*magit-commit*`):
+      ;; return to `*magit*` in the same panel instead of spawning another split.
+      ((starts-with? cur-buf "*magit")
+       (set! switched (not (equal? cur-buf "*magit*"))))
+      ;; Not visible in this tab group: honor `magit-display-mode`.
+      (else
+       (set! switched #t)
+       (let ((mode (magit-display-mode)))
+         (cond
+           ((equal? mode "same-window")
+            (set-magit-created-window! #f))
+           ((equal? mode "other-window")
+            (if (> (length (window-list)) 1)
+                (begin
+                  (set-magit-created-window! #f)
+                  (other-window))
+                (begin
+                  (set-magit-created-window! #t)
+                  (split-window-right)
+                  (other-window))))
+           ((equal? mode "split-below")
+            ;; Don't split a narrow left file-tree sidebar in half.
+            (when (and (equal? cur-buf "*dired-sidebar*")
+                       (> (length (window-list)) 1))
+              (other-window))
+            (set-magit-created-window! #t)
+            (split-window-below)
+            (other-window))
+           (else
+            ;; Default: "split-right"
+            (when (and (equal? cur-buf "*dired-sidebar*")
+                       (> (length (window-list)) 1))
+              (other-window))
+            (set-magit-created-window! #t)
+            (split-window-right)
+            (other-window))))))
+    (set! *magit-switched-window* switched)
+    (magit-render)
+    (set! *magit-switched-window* #f)))
+
 ;; Launch: when the active buffer is a remote multiplexed buffer (terminal or
 ;; file), open Magit on that remote host for its live directory. Otherwise
 ;; scope to the active terminal's git repo, the title-bar project, or the
-;; current file buffer's repo, then render. With none available, a refresh from
-;; inside a *magit…* buffer keeps the repo we're already viewing; any other
-;; buffer isn't part of a repo, so refuse (like projectile).
+;; current file buffer's repo, then display and render. With none available, a
+;; refresh from inside a *magit…* buffer keeps the repo we're already viewing;
+;; any other buffer isn't part of a repo, so refuse (like projectile).
 (define-command (magit-status)
   (let ((remote-host (multiplexer-remote-buffer-host (current-buffer))))
     (if (not (equal? remote-host ""))
         (multiplexer-open-magit remote-host "")
         (let ((repo (magit-current-repo)))
           (cond
-            (repo (set! *magit-dir* repo) (magit-render))
-            ((starts-with? (current-buffer) "*magit") (magit-render))
+            (repo (set! *magit-dir* repo) (magit-open))
+            ((starts-with? (current-buffer) "*magit") (magit-open))
             (else (message "Not inside a git repository")))))))
 
 ;; Open magit on an explicitly chosen directory (the override path — used by the
 ;; Helm picker below, or callable directly for any repo).
 (define (magit-status-in dir)
   (set! *magit-dir* (magit-toplevel dir))
-  (magit-render))
+  (magit-open))
 
 ;; Point *magit-dir* at the title-bar project (or the current buffer's repo when
 ;; no perspective is active); returns #t on success, #f when nothing resolves (so

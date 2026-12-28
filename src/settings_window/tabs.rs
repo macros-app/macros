@@ -72,6 +72,7 @@ impl SettingsWindow {
         let startup_buffer = settings.startup_buffer().to_string();
         let restore_last_opened_files = settings.restore_last_opened_files();
         let split_action = settings.split_action_for(None);
+        let magit_display_mode = settings.magit_display_mode().to_string();
         let auto_update = settings.auto_update();
         let server = settings.server();
         let auto_revert = settings.auto_revert();
@@ -218,6 +219,50 @@ impl SettingsWindow {
             ),
         );
 
+        let magit_display_label = match magit_display_mode.trim().to_ascii_lowercase().as_str() {
+            "split-below" => "New Split Below",
+            "other-window" => "Other Panel",
+            "same-window" => "Current Panel",
+            _ => "New Split Right",
+        };
+        let magit_display_row = setting_row(
+            p,
+            "Magit Display",
+            "Where Magit status opens when not already visible in the tab group",
+            self.is_overridden("magit-display-mode", cx),
+            self.opt_reset_btn(p, "magit-display-mode", cx),
+            dropdown(
+                self,
+                p,
+                DropdownId::MagitDisplayMode,
+                magit_display_label.to_string(),
+                vec![
+                    DropdownItem {
+                        value: "split-right".into(),
+                        label: "New Split Right".into(),
+                    },
+                    DropdownItem {
+                        value: "split-below".into(),
+                        label: "New Split Below".into(),
+                    },
+                    DropdownItem {
+                        value: "other-window".into(),
+                        label: "Other Panel".into(),
+                    },
+                    DropdownItem {
+                        value: "same-window".into(),
+                        label: "Current Panel".into(),
+                    },
+                ],
+                false,
+                168.,
+                |_, val, cx| {
+                    apply_option_all_windows("magit-display-mode", OptionValue::Str(val), cx);
+                },
+                cx,
+            ),
+        );
+
         let services_rows = vec![
             self.bool_row(
                 p,
@@ -251,7 +296,13 @@ impl SettingsWindow {
             .child(section_card(
                 p,
                 "WORKFLOW & STARTUP",
-                vec![editing_mode_row, startup_row, restore_files_row, split_row],
+                vec![
+                    editing_mode_row,
+                    startup_row,
+                    restore_files_row,
+                    split_row,
+                    magit_display_row,
+                ],
             ))
             .child(section_card(p, "SYSTEM & SERVICES", services_rows))
             .into_any_element()

@@ -9,7 +9,16 @@ Macros includes a **Magit-style** git porcelain: an interactive status buffer wh
 
 ## Opening the status buffer
 
-Run `magit-status` (or its alias `magit`) with <kbd>C-x g</kbd> (or <kbd>C-x M</kbd> for `helm-magit` to pick any repository). It targets the active project perspective and opens the familiar sectioned view: untracked, unstaged, staged, stashes, unpushed/unpulled, and recent commits, with colored diffs and per-file status labels.
+Run `magit-status` (or its alias `magit`) with <kbd>C-x g</kbd> (or <kbd>C-x M</kbd> for `helm-magit` to pick any repository). It targets the active project perspective and opens `*magit*` in a new right split panel within the current tab group (or focuses an already-visible `*magit*` panel) with the familiar sectioned view: untracked, unstaged, staged, stashes, unpushed/unpulled, and recent commits, with colored diffs and per-file status labels. Pressing <kbd>q</kbd> closes the panel again when Magit created it.
+
+Configure where `*magit*` opens with `magit-display-mode` (also available in **Settings → General → Magit Display**):
+
+```scheme
+(set-option "magit-display-mode" "split-right")   ; default: new right split panel
+;; (set-option "magit-display-mode" "split-below")  ; new bottom split panel
+;; (set-option "magit-display-mode" "other-window") ; reuse another panel if open, else split right
+;; (set-option "magit-display-mode" "same-window")  ; open over the current buffer
+```
 
 ## Status buffer keys
 
@@ -21,7 +30,7 @@ Run `magit-status` (or its alias `magit`) with <kbd>C-x g</kbd> (or <kbd>C-x M</
 | <kbd>M-n</kbd> / <kbd>M-p</kbd> | next / previous section (or function group in structural diff view) |
 | <kbd>Tab</kbd> | fold / unfold the section or function group at point |
 | <kbd>S-Tab</kbd> | cycle all sections |
-| <kbd>Enter</kbd> | on a diff hunk: open the file in a right split at that line; on a commit/stash: show it |
+| <kbd>Enter</kbd> | on a diff hunk: open the file at that line in an existing sibling panel (or a new right split if Magit is the sole panel); on a commit/stash: show it |
 | <kbd>v</kbd> | toggle line diff vs. **structural (function-grouped) diff view** (`(set! *magit-diff-view* "structural")` sets the default) |
 | <kbd>g</kbd> | refresh (evil/helix: <kbd>g r</kbd>) |
 | <kbd>C-g</kbd> | cancel an in-progress async push/pull/fetch (evil/helix: <kbd>Esc</kbd>) |

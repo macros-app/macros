@@ -1535,3 +1535,402 @@ mod magit_blame_gix {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod magit_panel_display {
+    use super::*;
+    use crate::settings::OptionValue;
+
+    fn init_repo(tag: &str) -> TestGitRepo {
+        let repo = TestGitRepo::new(tag);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-qm", "init"]);
+        repo
+    }
+
+    #[test]
+    fn default_split_right_focuses_existing_and_restores_on_quit() {
+        let repo = init_repo("panel-default");
+        let d = repo.str_path();
+
+        let (engine, _rx) = ScriptEngine::new();
+        load_with_deps(&engine, "magit");
+
+        // Single pane showing a source file: default `magit-display-mode`
+        // ("split-right") splits right, selects the new pane, renders *magit*,
+        // and skips scrolling with the old buffer's row.
+        engine.set_snapshot(EditorSnapshot {
+            name: "a.txt".into(),
+            windows: vec![0],
+            window_buffers: vec![(0, "a.txt".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        let split_pos = cmds
+            .iter()
+            .position(|c| matches!(c, EditorCommand::SplitWindowRight))
+            .expect("default magit-display-mode splits right");
+        let other_pos = cmds
+            .iter()
+            .position(|c| matches!(c, EditorCommand::OtherWindow))
+            .expect("switches into the fresh split");
+        let render_pos = cmds
+            .iter()
+            .position(|c| {
+                matches!(c, EditorCommand::RenderBuffer { name, quiet: false, .. } if name == "*magit*")
+            })
+            .expect("renders *magit*");
+        assert!(split_pos < other_pos && other_pos < render_pos);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::ScrollCursorToRow(_))),
+            "opening *magit* from another buffer must not apply the old buffer's row"
+        );
+        assert_eq!(
+            engine
+                .eval("(magit-created-window?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#t")
+        );
+
+        // Now *magit* is visible in pane 1 while the user is focused on pane 0:
+        // calling `magit-status-in` again selects pane 1 without splitting, and
+        // preserves *magit-created-window*.
+        engine.set_snapshot(EditorSnapshot {
+            name: "a.txt".into(),
+            windows: vec![0, 1],
+            window_buffers: vec![(0, "a.txt".into()), (1, "*magit*".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::SplitWindowRight | EditorCommand::SplitWindowBelow
+            )),
+            "must not split again when *magit* is already visible"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::SelectWindow(1))),
+            "focuses the existing *magit* panel"
+        );
+        assert_eq!(
+            engine
+                .eval("(magit-created-window?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#t")
+        );
+
+        // When *magit* is already focused in pane 1, refreshing keeps scroll
+        // pinned and emits neither split nor select-window.
+        engine.set_snapshot(EditorSnapshot {
+            name: "*magit*".into(),
+            windows: vec![0, 1],
+            window_buffers: vec![(0, "a.txt".into()), (1, "*magit*".into())],
+            selected_window: 1,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::SplitWindowRight
+                    | EditorCommand::SplitWindowBelow
+                    | EditorCommand::SelectWindow(_)
+            )),
+            "no window churn when *magit* is already focused"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::ScrollCursorToRow(_))),
+            "refreshing focused *magit* pins cursor row"
+        );
+
+        // Quitting *magit* when Magit created the split panel and another panel
+        // remains closes the panel via kill-buffer-and-window.
+        let cmds = engine.eval("(magit-quit)").unwrap().commands;
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::KillBufferAndWindow)),
+            "magit-quit closes the split panel it created: {cmds:?}"
+        );
+        assert_eq!(
+            engine
+                .eval("(magit-created-window?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#f")
+        );
+
+        // If Magit created a panel but it later became the sole window (e.g. C-x 1),
+        // magit-quit falls back to plain kill-buffer so delete-window doesn't complain.
+        engine.eval("(set-magit-created-window! #t)").unwrap();
+        engine.set_snapshot(EditorSnapshot {
+            name: "*magit*".into(),
+            windows: vec![1],
+            window_buffers: vec![(1, "*magit*".into())],
+            selected_window: 1,
+            ..Default::default()
+        });
+        let cmds = engine.eval("(magit-quit)").unwrap().commands;
+        assert!(cmds.iter().any(|c| matches!(c, EditorCommand::KillBuffer)));
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::KillBufferAndWindow)),
+            "sole window must use kill-buffer, not kill-buffer-and-window"
+        );
+    }
+
+    #[test]
+    fn display_mode_options_and_sidebar_guard() {
+        let repo = init_repo("panel-modes");
+        let d = repo.str_path();
+
+        let (engine, _rx) = ScriptEngine::new();
+        load_with_deps(&engine, "magit");
+
+        // "same-window": opens over current buffer, no split, quit uses kill-buffer.
+        engine.set_options(std::collections::HashMap::from([(
+            "magit-display-mode".into(),
+            OptionValue::Str("same-window".into()),
+        )]));
+        engine.set_snapshot(EditorSnapshot {
+            name: "a.txt".into(),
+            windows: vec![0, 1],
+            window_buffers: vec![(0, "a.txt".into()), (1, "b.txt".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        assert!(!cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::SplitWindowRight
+                | EditorCommand::SplitWindowBelow
+                | EditorCommand::OtherWindow
+        )));
+        assert_eq!(
+            engine
+                .eval("(magit-created-window?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#f")
+        );
+        let qcmds = engine.eval("(magit-quit)").unwrap().commands;
+        assert!(qcmds.iter().any(|c| matches!(c, EditorCommand::KillBuffer)));
+        assert!(
+            !qcmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::KillBufferAndWindow))
+        );
+
+        // "split-below": splits vertically.
+        engine.set_options(std::collections::HashMap::from([(
+            "magit-display-mode".into(),
+            OptionValue::Str("split-below".into()),
+        )]));
+        engine.set_snapshot(EditorSnapshot {
+            name: "a.txt".into(),
+            windows: vec![0],
+            window_buffers: vec![(0, "a.txt".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::SplitWindowBelow))
+        );
+        assert!(cmds.iter().any(|c| matches!(c, EditorCommand::OtherWindow)));
+        assert_eq!(
+            engine
+                .eval("(magit-created-window?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#t")
+        );
+
+        // "other-window" with 2 panes: reuses the other pane without splitting.
+        engine.set_options(std::collections::HashMap::from([(
+            "magit-display-mode".into(),
+            OptionValue::Str("other-window".into()),
+        )]));
+        engine.set_snapshot(EditorSnapshot {
+            name: "a.txt".into(),
+            windows: vec![0, 1],
+            window_buffers: vec![(0, "a.txt".into()), (1, "b.txt".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        assert!(!cmds.iter().any(|c| matches!(
+            c,
+            EditorCommand::SplitWindowRight | EditorCommand::SplitWindowBelow
+        )));
+        assert!(cmds.iter().any(|c| matches!(c, EditorCommand::OtherWindow)));
+        assert_eq!(
+            engine
+                .eval("(magit-created-window?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#f")
+        );
+
+        // "other-window" with 1 pane: splits right and marks created-window.
+        engine.set_snapshot(EditorSnapshot {
+            name: "a.txt".into(),
+            windows: vec![0],
+            window_buffers: vec![(0, "a.txt".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::SplitWindowRight))
+        );
+        assert_eq!(
+            engine
+                .eval("(magit-created-window?)")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("#t")
+        );
+
+        // Launching from `*dired-sidebar*` with another pane leaves the narrow
+        // sidebar first before splitting right.
+        engine.set_options(std::collections::HashMap::from([(
+            "magit-display-mode".into(),
+            OptionValue::Str("split-right".into()),
+        )]));
+        engine.set_snapshot(EditorSnapshot {
+            name: "*dired-sidebar*".into(),
+            windows: vec![0, 1],
+            window_buffers: vec![(0, "*dired-sidebar*".into()), (1, "a.txt".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine
+            .eval(&format!("(magit-status-in {d:?})"))
+            .unwrap()
+            .commands;
+        let first_other = cmds
+            .iter()
+            .position(|c| matches!(c, EditorCommand::OtherWindow))
+            .expect("moves off sidebar");
+        let split_pos = cmds
+            .iter()
+            .position(|c| matches!(c, EditorCommand::SplitWindowRight))
+            .expect("splits the main pane");
+        assert!(first_other < split_pos);
+    }
+
+    #[test]
+    fn visit_file_reuses_visible_or_sibling_panel_before_splitting() {
+        let repo = init_repo("panel-visit");
+        let d = repo.str_path();
+        let file_path = repo.join("a.txt").to_string_lossy().into_owned();
+
+        let (engine, _rx) = ScriptEngine::new();
+        load_with_deps(&engine, "magit");
+        engine.eval(&format!("(set! *magit-dir* {d:?})")).unwrap();
+        engine
+            .eval(r#"(set! *magit-sections* (list (list 0 "a.txt" "unstaged" 1 1)))"#)
+            .unwrap();
+
+        // 1. Target file is already shown in pane 0: select pane 0 directly.
+        engine.set_buffer_names(vec!["a.txt".into(), "*magit*".into()]);
+        engine.set_buffer_paths(std::collections::HashMap::from([(
+            "a.txt".into(),
+            file_path.clone(),
+        )]));
+        engine.set_snapshot(EditorSnapshot {
+            name: "*magit*".into(),
+            windows: vec![0, 1],
+            window_buffers: vec![(0, "a.txt".into()), (1, "*magit*".into())],
+            selected_window: 1,
+            ..Default::default()
+        });
+        let cmds = engine.eval("(magit-visit-file)").unwrap().commands;
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::SelectWindow(0)))
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SplitWindowRight))
+        );
+
+        // 2. Sibling pane exists showing a different buffer: switch to it via
+        //    other-window and open the file there without spawning a 3rd split.
+        engine.set_buffer_names(vec!["other.txt".into(), "*magit*".into()]);
+        engine.set_buffer_paths(std::collections::HashMap::new());
+        engine.set_snapshot(EditorSnapshot {
+            name: "*magit*".into(),
+            windows: vec![0, 1],
+            window_buffers: vec![(0, "other.txt".into()), (1, "*magit*".into())],
+            selected_window: 1,
+            ..Default::default()
+        });
+        let cmds = engine.eval("(magit-visit-file)").unwrap().commands;
+        assert!(cmds.iter().any(|c| matches!(c, EditorCommand::OtherWindow)));
+        assert!(cmds.iter().any(|c| matches!(c, EditorCommand::OpenFile(_))));
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SplitWindowRight))
+        );
+
+        // 3. Sole window: split right and open the file in the new pane.
+        engine.set_buffer_names(vec!["*magit*".into()]);
+        engine.set_snapshot(EditorSnapshot {
+            name: "*magit*".into(),
+            windows: vec![0],
+            window_buffers: vec![(0, "*magit*".into())],
+            selected_window: 0,
+            ..Default::default()
+        });
+        let cmds = engine.eval("(magit-visit-file)").unwrap().commands;
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, EditorCommand::SplitWindowRight))
+        );
+        assert!(cmds.iter().any(|c| matches!(c, EditorCommand::OtherWindow)));
+        assert!(cmds.iter().any(|c| matches!(c, EditorCommand::OpenFile(_))));
+    }
+}

@@ -1965,3 +1965,107 @@ fn pane_header_split_terminal_follows_directory_priority(cx: &mut TestAppContext
     });
     settle(&ed, cx);
 }
+
+#[gpui::test]
+fn magit_status_opens_in_split_panel_and_restores_layout_on_quit(cx: &mut TestAppContext) {
+    let ed = setup(cx, "");
+    let repo = TempDir::new("magit-panel-e2e");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.as_ref())
+            .args(args)
+            .output()
+            .expect("git invocation");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@t"]);
+    git(&["config", "user.name", "t"]);
+    let file = repo.write_file("hello.rs", "fn main() {}\n");
+    git(&["add", "hello.rs"]);
+    git(&["commit", "-qm", "init"]);
+
+    // Open the repo file in a single-pane tab group.
+    ed.update(cx, |e, cx| {
+        e.switch_to_doc(make_document(
+            "hello.rs".into(),
+            Some(file.clone()),
+            "fn main() {}\n",
+        ));
+        e.after_activation(true, cx);
+    });
+    settle(&ed, cx);
+    let orig_pane = ed.read_with(cx, |e, _| {
+        assert_eq!(e.panes.len(), 1);
+        assert_eq!(e.active.name, "hello.rs");
+        e.selected_pane
+    });
+
+    // Default `magit-display-mode` ("split-right") opens `*magit*` in a new
+    // panel beside `hello.rs` within the same tab group.
+    ed.update(cx, |e, cx| e.run_script_blocking("(magit-status)", cx));
+    settle(&ed, cx);
+    let magit_pane = ed.read_with(cx, |e, _| {
+        assert_eq!(e.panes.len(), 2, "magit should open in a new split panel");
+        assert_eq!(
+            e.active.name, "*magit*",
+            "new magit panel should be focused"
+        );
+        assert_ne!(e.selected_pane, orig_pane);
+        assert!(
+            e.panes
+                .iter()
+                .any(|p| p.id == orig_pane && p.buffer == "hello.rs"),
+            "original buffer stays visible in its pane"
+        );
+        e.selected_pane
+    });
+
+    // Focus back on `hello.rs` and run `magit-status` again: reuses and focuses
+    // the existing `*magit*` panel instead of creating a 3rd split.
+    ed.update(cx, |e, cx| {
+        e.select_pane(orig_pane, cx);
+        e.after_activation(true, cx);
+    });
+    settle(&ed, cx);
+    ed.update(cx, |e, cx| e.run_script_blocking("(magit-status)", cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.panes.len(), 2, "must reuse existing *magit* panel");
+        assert_eq!(e.selected_pane, magit_pane);
+        assert_eq!(e.active.name, "*magit*");
+    });
+
+    // Pressing `q` (`magit-quit`) kills `*magit*` and closes the split panel it
+    // created, restoring the original single-pane layout.
+    ed.update(cx, |e, cx| e.run_script_blocking("(magit-quit)", cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.panes.len(), 1, "magit-quit should close the split panel");
+        assert_eq!(e.active.name, "hello.rs");
+    });
+
+    // With `magit-display-mode` set to `"same-window"`, `*magit*` opens over the
+    // current buffer without splitting and `q` restores `hello.rs`.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(r#"(set-option "magit-display-mode" "same-window")"#, cx);
+    });
+    settle(&ed, cx);
+    ed.update(cx, |e, cx| e.run_script_blocking("(magit-status)", cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.panes.len(), 1, "same-window must not split");
+        assert_eq!(e.active.name, "*magit*");
+    });
+    ed.update(cx, |e, cx| e.run_script_blocking("(magit-quit)", cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.panes.len(), 1);
+        assert_eq!(e.active.name, "hello.rs");
+    });
+}

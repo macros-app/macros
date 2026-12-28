@@ -106,6 +106,7 @@
 ;; (set-option "require-final-newline" #f) ; append trailing newline on save for non-empty text files (per-mode)
 ;; (set-option "delete-trailing-whitespace-on-save" #f) ; strip trailing spaces/tabs before saving (per-mode)
 ;; (set-option "hl-line" #f)             ; highlight the cursor's line (off by default)
+;; (set-option "magit-display-mode" "split-right") ; "split-right", "split-below", "other-window", or "same-window"
 ;; (set-option "buffer-bevel" #f)        ; rounded, beveled buffer & minibuffer cards (off by default)
 ;; (set-option "liquid-glass" #t)        ; translucent glass chrome & frosted floating overlays
 ;; (set-option "diagnostics-gutter" #t)  ; colored dot in the gutter on lines with LSP diagnostics

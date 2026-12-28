@@ -2472,6 +2472,22 @@ impl Editor {
             if matches!(cmd, crate::script::EditorCommand::TransientQuit) {
                 saw_transient_quit = true;
             }
+            // Pane splits and window focus are client-local — never let a
+            // remote action (e.g. OpenMagit, RET, or q in *magit*) mutate the
+            // host's local split layout.
+            let cmd = match cmd {
+                crate::script::EditorCommand::SplitWindowBelow
+                | crate::script::EditorCommand::SplitWindowRight
+                | crate::script::EditorCommand::SplitWindowRightRatio(_)
+                | crate::script::EditorCommand::OtherWindow
+                | crate::script::EditorCommand::SelectWindow(_)
+                | crate::script::EditorCommand::DeleteWindow
+                | crate::script::EditorCommand::DeleteOtherWindows => continue,
+                crate::script::EditorCommand::KillBufferAndWindow => {
+                    crate::script::EditorCommand::KillBuffer
+                }
+                other => other,
+            };
             self.apply_command(cmd, cx);
         }
 

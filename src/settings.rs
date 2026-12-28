@@ -314,6 +314,7 @@ const OPTIONS: &[OptionSpec] = &[
     flag("magit-gutter", true),
     float("magit-gutter-width", 2.0, Some(1.0), Some(8.0)),
     flag("magit-gutter-deleted", true),
+    text("magit-display-mode", "split-right"),
     flag("lsp-log-on-start", false),
     flag("winner-mode", true),
     flag("auto-update", true),
@@ -800,6 +801,9 @@ impl Settings {
         magit_gutter_width: f32("magit-gutter-width");
         /// Whether the git-gutter draws a wedge for deleted lines.
         magit_gutter_deleted: bool("magit-gutter-deleted");
+        /// Where `magit-status` displays `*magit*` ("split-right", "split-below",
+        /// "other-window", or "same-window").
+        magit_display_mode: str("magit-display-mode");
         /// Pop open `*lsp-log*` when an external language server starts.
         lsp_log_on_start: bool("lsp-log-on-start");
         /// Initial buffer opened when launching with no files or restored session.
@@ -1159,6 +1163,8 @@ mod tests {
         assert!(s.diagnostics_gutter());
         assert!(s.magit_gutter());
         assert_eq!(s.magit_gutter_width(), 2.0);
+        assert!(KNOWN_OPTIONS.contains(&"magit-display-mode"));
+        assert_eq!(s.magit_display_mode(), "split-right");
         assert!(s.magit_gutter_deleted());
         assert!(!s.lsp_log_on_start());
         assert!(s.auto_update());

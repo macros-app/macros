@@ -81,8 +81,10 @@
             (loop (+ i 1)
                   (if (or (starts-with? l "+") (starts-with? l " ")) (+ k 1) k)))))))
 
-;; RET: on a commit/stash line, show it; otherwise visit the file at point in a
-;; split — landing on the exact line when point is inside a diff hunk.
+;; RET: on a commit/stash line, show it; otherwise visit the file at point in
+;; another panel (reusing a visible window showing that file, or an existing
+;; sibling panel, and splitting right only when Magit is the sole window) —
+;; landing on the exact line when point is inside a diff hunk.
 (define (magit-visit-file)
   (let ((ref (magit-commit-at-line (buffer-line))))
     (if ref
@@ -90,14 +92,27 @@
         (let ((s (magit-section-at-line (buffer-line))))
           (when s
             (let* ((h (magit-hunk-at-line (buffer-line)))
-                   (target (if h (magit-hunk-target-line h (buffer-line)) 0)))
-              (split-window-right)
-              (other-window)
+                   (target (if h (magit-hunk-target-line h (buffer-line)) 0))
+                   (path (path-join *magit-dir* (magit-newpath (sec-path s))))
+                   (live (find-buffer-visiting path))
+                   (win (if (and live (not (equal? live "")))
+                            (get-buffer-window live)
+                            -1)))
+              (cond
+                ((>= win 0)
+                 (select-window win))
+                ((> (length (window-list)) 1)
+                 (other-window)
+                 (open-file path))
+                (else
+                 (split-window-right)
+                 (other-window)
+                 (open-file path)))
               ;; open-file is async: goto-line here would land in the old
               ;; buffer, so defer the jump until the file is current.
-              (let ((path (path-join *magit-dir* (magit-newpath (sec-path s)))))
-                (open-file path)
-                (when (> target 0) (goto-when-visiting "" path (- target 1) 0)))))))))
+              (when (> target 0)
+                (goto-when-visiting (if (and live (not (equal? live ""))) live "")
+                                    path (- target 1) 0))))))))
 
 ;; --- inline blame (git-blame as virtual line suffixes) ----------------------
 ;; GitLens-style annotations on the END of each line, built on `set-line-suffix`.
@@ -386,10 +401,16 @@
         (begin (set! *magit-quiet* #t) (magit-render) (set! *magit-quiet* #f)))))
 (add-hook "directory-changed-hook" "magit-on-fs-change")
 
-;; Stop watching the repo when the status buffer is closed.
+;; Stop watching the repo when the status buffer is closed. If `magit-open`
+;; created a split panel for `*magit*` (and another panel remains in this tab
+;; group), close that panel as well so the layout returns to how it was before.
 (define (magit-quit)
-  (watch-tree "magit" '())
-  (kill-buffer))
+  (let ((close-win (and (magit-created-window?) (> (length (window-list)) 1))))
+    (set-magit-created-window! #f)
+    (watch-tree "magit" '())
+    (if close-win
+        (kill-buffer-and-window)
+        (kill-buffer))))
 
 ;; --- copy (y) + gitignore (i) -----------------------------------------------
 (define (magit-copy)
