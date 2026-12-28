@@ -414,6 +414,7 @@ fn uninstall_cli_windows(exe: &Path) -> Result<InstallOutcome, String> {
 
 /// Result of the launch-time CLI registration check (macOS `.app` bundles).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum StartupCliAction {
     /// Nothing to do: already installed, non-bundled dev build, non-macOS,
     /// occupied by an unrelated binary, or the user was already prompted once.
