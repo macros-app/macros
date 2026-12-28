@@ -14,6 +14,7 @@ use crate::modes::TerminalModes;
 use crate::notification::{DesktopNotification, NotificationStore};
 use crate::parser::{CsiParams, VtActionHandler, VtParser};
 use crate::selection::GridPoint;
+use crate::sixel::SixelPalette;
 use crate::snapshot::TerminalSnapshot;
 use crate::style::{CellStyle, ColorPalette, StyleTable, TerminalColor};
 use crate::unicode_width::{
@@ -87,6 +88,7 @@ pub struct Terminal {
     pub hyperlinks: HyperlinkTable,
     pub graphics: KittyGraphicsStore,
     pub(crate) iterm2_graphics: Iterm2GraphicsState,
+    pub(crate) sixel_palette: SixelPalette,
     pub notifications: NotificationStore,
 
     pub primary_kitty_keyboard: KittyKeyboardStack,
@@ -149,6 +151,7 @@ impl Terminal {
             hyperlinks: HyperlinkTable::new(),
             graphics,
             iterm2_graphics: Iterm2GraphicsState::new(),
+            sixel_palette: SixelPalette::new(),
             notifications: NotificationStore::new(),
             primary_kitty_keyboard: KittyKeyboardStack::new(),
             alternate_kitty_keyboard: KittyKeyboardStack::new(),
@@ -668,6 +671,7 @@ impl Terminal {
         self.hyperlinks = HyperlinkTable::new();
         self.graphics.clear();
         self.iterm2_graphics.clear();
+        self.sixel_palette = SixelPalette::new();
         self.notifications.clear();
         self.primary_kitty_keyboard.reset();
         self.alternate_kitty_keyboard.reset();

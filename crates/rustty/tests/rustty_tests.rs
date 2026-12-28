@@ -303,7 +303,7 @@ fn osc_protocols_and_kitty_graphics() {
     term.feed_str("\x1b[>q\x1b[c\x1b[?2026$p");
     let all = responses.lock().unwrap().join("");
     assert!(all.contains("\x1bP>|Rustty "));
-    assert!(all.contains("\x1b[?62;22c"));
+    assert!(all.contains("\x1b[?62;4;22c"));
     assert!(all.contains("\x1b[?2026;2$y"));
 }
 
@@ -1653,4 +1653,68 @@ fn simd_parser_bulk_matches_byte_by_byte_across_ascii_utf8_and_strings() {
             "full_text mismatch chunk={chunk_size}"
         );
     }
+}
+
+#[test]
+fn sixel_dcs_decodes_rgb_hls_rle_transparency_and_xtsmgraphics() {
+    let mut term = Terminal::new(80, 24, 10);
+    let replies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rcb = Arc::clone(&replies);
+    term.callbacks.on_response_bytes = Some(Box::new(move |b| {
+        rcb.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&b).into_owned());
+    }));
+
+    // Query XTSMGRAPHICS color registers (Pi=1, Pa=1) and geometry (Pi=2, Pa=1) + DA1.
+    term.feed_str("\x1b[?1;1;0S\x1b[?2;1;0S\x1b[c");
+    let out = replies.lock().unwrap().join("");
+    assert!(
+        out.contains("\x1b[?1;0;1024S"),
+        "color registers reply missing: {out:?}"
+    );
+    assert!(
+        out.contains("\x1b[?2;0;"),
+        "geometry reply missing: {out:?}"
+    );
+    assert!(
+        out.contains("\x1b[?62;4;22c"),
+        "DA1 should advertise Sixel (4): {out:?}"
+    );
+
+    // Transparent Sixel (P2=1): 4x12 image using RGB (#1;2;100;0;0 = red), RLE (!4~ = 4x6 solid),
+    // graphics newline (-), and HLS (#2;1;240;50;100 = green), single band of bottom pixel ('_').
+    term.feed_str("\x1bP0;1;0q\"1;1;4;12#1;2;100;0;0!4~-#2;1;240;50;100!4_\x1b\\");
+    assert_eq!(term.graphics.placements.len(), 1);
+    let pl = &term.graphics.placements[0];
+    let img = term
+        .graphics
+        .images
+        .get(&pl.image_id)
+        .expect("sixel stored");
+    assert_eq!(img.format, rustty::KittyImageFormat::Rgba32);
+    assert_eq!((img.pixel_width, img.pixel_height), (4, 12));
+    assert_eq!(img.data.len(), 4 * 12 * 4);
+    // Top-left pixel (0, 0) is red opaque (255, 0, 0, 255).
+    assert_eq!(&img.data[0..4], &[255, 0, 0, 255]);
+    // Pixel (0, 6) in second band had bit 0 unset (`_` = 0x5F - 0x3F = 0x20 = bit 5 only) -> transparent!
+    let px_0_6 = (6 * 4) * 4;
+    assert_eq!(&img.data[px_0_6..px_0_6 + 4], &[0, 0, 0, 0]);
+    // Pixel (0, 11) in second band has bit 5 set -> HLS(240°, 50%, 100%) = pure green (0, 255, 0, 255).
+    let px_0_11 = (11 * 4) * 4;
+    assert_eq!(&img.data[px_0_11..px_0_11 + 4], &[0, 255, 0, 255]);
+
+    // Cursor advanced below the Sixel image (row >= 1, col == 0).
+    assert!(term.active_screen().cursor.row >= 1);
+    assert_eq!(term.active_screen().cursor.col, 0);
+
+    // DECSET 1070l shares color registers across consecutive Sixel graphics.
+    term.feed_str("\x1b[?1070l\x1bP0;1;0q#5;2;0;0;100~\x1b\\\x1bP0;1;0q#5~\x1b\\");
+    assert_eq!(term.graphics.placements.len(), 3);
+    let shared_img = term
+        .graphics
+        .images
+        .get(&term.graphics.placements[2].image_id)
+        .unwrap();
+    assert_eq!(&shared_img.data[0..4], &[0, 0, 255, 255]);
 }

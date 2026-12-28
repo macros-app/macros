@@ -44,6 +44,8 @@ pub struct TerminalModes {
     pub cursor_visible: bool,
     /// DECSET 69 (`DECLRMM`): left/right margin mode (`DECSLRM`).
     pub left_right_margin_mode: bool,
+    /// DECSET 80 (`DECSDM`): Sixel display scrolling mode (`true` = scroll, `false` = home cursor).
+    pub sixel_scrolling: bool,
     /// DECSET 47 / 1047 / 1049: alternate screen buffer active.
     pub alternate_screen: bool,
     /// DECSET 1004: report focus in/out (`CSI I` / `CSI O`).
@@ -52,6 +54,8 @@ pub struct TerminalModes {
     pub alternate_scroll: bool,
     /// DECSET 1016: SGR-pixel mouse coordinate reporting.
     pub sgr_pixel_mouse: bool,
+    /// DECSET 1070: use private color registers for each Sixel graphic.
+    pub sixel_private_color_registers: bool,
     /// DECSET 2004: bracketed paste (`CSI 200~` ... `CSI 201~`).
     pub bracketed_paste: bool,
     /// DECSET 2026: Synchronized Output (BSU/ESU — renderer freezes frame updates until reset).
@@ -62,6 +66,8 @@ pub struct TerminalModes {
     pub color_scheme_updates: bool,
     /// DECSET 2048: In-band terminal resize notifications (`CSI 48 ; rows ; cols ; pxH ; pxW t`).
     pub in_band_resize: bool,
+    /// DECSET 8452: position cursor to the right of Sixel graphics instead of next line.
+    pub sixel_cursor_to_right: bool,
 
     /// Keypad application mode (`DECKPAM` / `DECKPNM`).
     pub application_keypad: bool,
@@ -85,15 +91,18 @@ impl Default for TerminalModes {
             cursor_blink: true,
             cursor_visible: true,
             left_right_margin_mode: false,
+            sixel_scrolling: true,
             alternate_screen: false,
             focus_events: false,
             alternate_scroll: false,
             sgr_pixel_mouse: false,
+            sixel_private_color_registers: true,
             bracketed_paste: false,
             synchronized_output: false,
             grapheme_cluster_mode: true,
             color_scheme_updates: false,
             in_band_resize: false,
+            sixel_cursor_to_right: false,
             application_keypad: false,
             modify_other_keys: 0,
             rect_attr_extent: false,

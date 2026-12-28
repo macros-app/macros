@@ -16,9 +16,10 @@ use crate::cell::Hyperlink;
 use crate::config::ClipboardPolicy;
 use crate::event::ProgressState;
 use crate::grid::{CursorShape, PromptMark};
-use crate::kitty_graphics::KittyGraphicsCommand;
+use crate::kitty_graphics::{KittyGraphicsCommand, KittyImageFormat};
 use crate::notification::NotificationAction;
 use crate::parser::CsiParams;
+use crate::sixel::{SixelPalette, decode_sixel};
 use crate::style::{CellStyle, StyleFlags, TerminalColor, TerminalRgb, UnderlineStyle};
 use crate::terminal::Terminal;
 
@@ -105,11 +106,17 @@ impl Terminal {
 
     pub(crate) fn handle_dcs(
         &mut self,
-        _params: &CsiParams,
+        params: &CsiParams,
         intermediates: &[u8],
         final_byte: u8,
         payload: &[u8],
     ) {
+        // DEC Sixel Graphics (`ESC P P1 ; P2 ; P3 q <sixel-data> ESC \`)
+        if intermediates.is_empty() && final_byte == b'q' {
+            self.handle_sixel_dcs(params, payload);
+            return;
+        }
+
         // XTGETTCAP (`ESC P + q <hex-cap-name> ESC \`)
         if intermediates == *b"+" && final_byte == b'q' {
             let req = String::from_utf8_lossy(payload);
@@ -195,6 +202,73 @@ impl Terminal {
         }
         if let Some(reply) = outcome.reply {
             self.emit_response(&reply);
+        }
+    }
+
+    fn handle_sixel_dcs(&mut self, params: &CsiParams, payload: &[u8]) {
+        let transparent = params.get(1) == 1;
+        let bg = self
+            .palette
+            .bg_override
+            .unwrap_or(self.palette.default_background);
+
+        let decoded = if self.modes.sixel_private_color_registers {
+            let mut private_pal = SixelPalette::new();
+            decode_sixel(payload, transparent, bg, &mut private_pal)
+        } else {
+            decode_sixel(payload, transparent, bg, &mut self.sixel_palette)
+        };
+        let Some(img) = decoded else {
+            return;
+        };
+
+        let is_alt = self.modes.alternate_screen;
+        let cell_px = self.cell_pixel_size();
+        let (cell_w, cell_h) = (cell_px.0.max(1), cell_px.1.max(1));
+        let cols_span = img.width.div_ceil(cell_w).max(1);
+        let rows_span = img.height.div_ceil(cell_h).max(1);
+
+        let (anchor_row, anchor_col, evicted_base) = {
+            let scr = self.active_screen();
+            let (r_view, c_view) = if self.modes.sixel_scrolling {
+                (scr.cursor.row, scr.cursor.col)
+            } else {
+                (0, 0)
+            };
+            let row = if is_alt {
+                r_view
+            } else {
+                scr.scrollback.len() + r_view
+            };
+            (row, c_view, scr.scrollback.total_evicted())
+        };
+
+        self.graphics.place_inline_image(
+            KittyImageFormat::Rgba32,
+            img.rgba,
+            img.width,
+            img.height,
+            anchor_row,
+            anchor_col,
+            Some(cols_span),
+            Some(rows_span),
+            is_alt,
+            evicted_base,
+        );
+
+        if self.modes.sixel_scrolling {
+            if self.modes.sixel_cursor_to_right {
+                self.advance_cursor_for_image(cols_span, rows_span);
+            } else {
+                let max_lines = self.rows().saturating_mul(2).max(1);
+                for _ in 0..rows_span.min(max_lines) {
+                    self.line_feed();
+                }
+                let lr = self.modes.left_right_margin_mode;
+                let scr = self.active_screen_mut();
+                scr.cursor.col = if lr { scr.scroll_left } else { 0 };
+                scr.cursor.pending_wrap = false;
+            }
         }
     }
 

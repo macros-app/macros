@@ -32,6 +32,7 @@ pub mod selection;
 pub mod session;
 pub mod shell_integration;
 mod simd;
+pub mod sixel;
 pub mod snapshot;
 pub mod style;
 pub mod terminal;
@@ -64,6 +65,10 @@ pub use pty::{PtyCallbacks, PtyError, PtyProcess, PtySize, PtySpawnConfig};
 pub use selection::{GridPoint, SelectionMode, Side, TerminalSelection};
 pub use session::TerminalSession;
 pub use shell_integration::{ShellIntegration, ShellKind};
+pub use sixel::{
+    DecodedSixel, MAX_SIXEL_HEIGHT, MAX_SIXEL_WIDTH, SIXEL_COLOR_REGISTERS, SixelPalette,
+    decode_sixel,
+};
 pub use snapshot::{ResolvedCell, StyledRun, TerminalSnapshot};
 pub use style::{
     CellStyle, ColorPalette, StyleFlags, StyleTable, TerminalColor, TerminalRgb, UnderlineStyle,

@@ -8,6 +8,7 @@ use crate::grid::{CharsetState, CursorShape, CursorState};
 use crate::input::KittyKeyboardFlags;
 use crate::modes::{MouseEncoding, MouseTrackingMode};
 use crate::parser::{CsiParams, VtActionHandler};
+use crate::sixel::{MAX_SIXEL_HEIGHT, MAX_SIXEL_WIDTH, SIXEL_COLOR_REGISTERS};
 use crate::style::{CellStyle, StyleFlags, TerminalColor, UnderlineStyle};
 use crate::terminal::{MAX_TITLE_STACK, Terminal};
 
@@ -29,6 +30,7 @@ impl Terminal {
                     b'h' | b'l' => self.handle_private_modes(params, final_byte == b'h'),
                     b'J' => self.selective_erase_in_display(params.get(0)),
                     b'K' => self.selective_erase_in_line(params.get(0)),
+                    b'S' => self.handle_xtsmgraphics(params),
                     b'n' if params.get(0) == 996 => {
                         let bg = self
                             .palette
@@ -373,9 +375,9 @@ impl Terminal {
             }
 
             b'c' => {
-                // DA1 (Primary Device Attributes)
+                // DA1 (Primary Device Attributes): VT220 (62) + Sixel (4) + ANSI color (22)
                 if params.get(0) == 0 {
-                    self.emit_response("\x1b[?62;22c");
+                    self.emit_response("\x1b[?62;4;22c");
                 }
             }
 
@@ -1044,6 +1046,7 @@ impl Terminal {
                         scr.scroll_right = scr.cols() - 1;
                     }
                 }
+                80 => self.modes.sixel_scrolling = !enabled,
                 1000 => {
                     if enabled {
                         self.modes.mouse_tracking = MouseTrackingMode::Normal;
@@ -1075,6 +1078,7 @@ impl Terminal {
                 }
                 1007 => self.modes.alternate_scroll = enabled,
                 1016 => self.modes.sgr_pixel_mouse = enabled,
+                1070 => self.modes.sixel_private_color_registers = enabled,
                 1048 => {
                     if enabled {
                         self.save_cursor();
@@ -1088,6 +1092,7 @@ impl Terminal {
                 2027 => self.modes.grapheme_cluster_mode = enabled,
                 2031 => self.modes.color_scheme_updates = enabled,
                 2048 => self.modes.in_band_resize = enabled,
+                8452 => self.modes.sixel_cursor_to_right = enabled,
                 _ => {}
             }
         }
@@ -1163,6 +1168,7 @@ impl Terminal {
             25 => Some(self.modes.cursor_visible),
             47 | 1047 | 1049 => Some(self.modes.alternate_screen),
             69 => Some(self.modes.left_right_margin_mode),
+            80 => Some(!self.modes.sixel_scrolling),
             1000 => Some(self.modes.mouse_tracking == MouseTrackingMode::Normal),
             1002 => Some(self.modes.mouse_tracking == MouseTrackingMode::ButtonEvent),
             1003 => Some(self.modes.mouse_tracking == MouseTrackingMode::AnyEvent),
@@ -1170,11 +1176,13 @@ impl Terminal {
             1006 => Some(self.modes.mouse_encoding == MouseEncoding::Sgr),
             1007 => Some(self.modes.alternate_scroll),
             1016 => Some(self.modes.sgr_pixel_mouse),
+            1070 => Some(self.modes.sixel_private_color_registers),
             2004 => Some(self.modes.bracketed_paste),
             2026 => Some(self.modes.synchronized_output),
             2027 => Some(self.modes.grapheme_cluster_mode),
             2031 => Some(self.modes.color_scheme_updates),
             2048 => Some(self.modes.in_band_resize),
+            8452 => Some(self.modes.sixel_cursor_to_right),
             _ => None,
         };
         let state = match enabled {
@@ -1183,6 +1191,47 @@ impl Terminal {
             None => 0,
         };
         self.emit_response(&format!("\x1b[?{mode};{state}$y"));
+    }
+
+    fn handle_xtsmgraphics(&mut self, params: &CsiParams) {
+        let pi = params.get(0);
+        let pa = params.get(1);
+        match pi {
+            1 => {
+                // Number of Sixel color registers
+                match pa {
+                    1..=4 => {
+                        self.emit_response(&format!("\x1b[?1;0;{SIXEL_COLOR_REGISTERS}S"));
+                    }
+                    _ => self.emit_response("\x1b[?1;2;0S"),
+                }
+            }
+            2 => {
+                // Sixel graphics geometry (width;height in pixels)
+                let (w, h) = match pa {
+                    1..=3 => {
+                        let pw = if self.pixel_width() > 0 {
+                            self.pixel_width().min(MAX_SIXEL_WIDTH)
+                        } else {
+                            (self.cols() * 8).min(MAX_SIXEL_WIDTH)
+                        };
+                        let ph = if self.pixel_height() > 0 {
+                            self.pixel_height().min(MAX_SIXEL_HEIGHT)
+                        } else {
+                            (self.rows() * 16).min(MAX_SIXEL_HEIGHT)
+                        };
+                        (pw, ph)
+                    }
+                    4 => (MAX_SIXEL_WIDTH, MAX_SIXEL_HEIGHT),
+                    _ => {
+                        self.emit_response("\x1b[?2;2;0S");
+                        return;
+                    }
+                };
+                self.emit_response(&format!("\x1b[?2;0;{w};{h}S"));
+            }
+            _ => self.emit_response(&format!("\x1b[?{pi};1;0S")),
+        }
     }
 
     fn handle_cursor_shape(&mut self, code: usize) {
