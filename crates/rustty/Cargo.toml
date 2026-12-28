@@ -9,6 +9,7 @@ license = "MIT"
 
 [dependencies]
 flate2 = "1"
+memchr = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

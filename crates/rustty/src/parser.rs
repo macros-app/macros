@@ -7,6 +7,7 @@
 //!   (`38:2::R:G:B`, `4:3` curly underlines, Kitty keyboard protocol).
 //! - Bounded OSC / DCS / APC string collectors (16 MiB cap accommodates Kitty Graphics payloads).
 
+use crate::simd::{find_osc_special, find_st_special, scan_non_control, scan_printable_ascii};
 use crate::unicode_width::Utf8StreamDecoder;
 
 /// Zero-allocation CSI parameter buffer supporting both `;`-separated parameters and
@@ -231,23 +232,78 @@ impl VtParser {
         let count = bytes.len();
         let mut i = 0;
         while i < count {
-            // Ultra-fast contiguous printable ASCII ground fast-path.
-            if self.state == State::Ground {
-                let first = bytes[i];
-                if (0x20..=0x7E).contains(&first) {
-                    let start = i;
-                    i += 1;
-                    while i < count {
-                        let b = bytes[i];
-                        if !(0x20..=0x7E).contains(&b) {
+            match self.state {
+                State::Ground => {
+                    let first = bytes[i];
+                    if (0x20..=0x7E).contains(&first) {
+                        // SIMD-accelerated contiguous printable ASCII fast-path.
+                        let run_len = scan_printable_ascii(&bytes[i..]);
+                        self.utf8.reset();
+                        handler.print_ascii(&bytes[i..i + run_len]);
+                        i += run_len;
+                        continue;
+                    }
+                    if first >= 0x80 && self.utf8.is_idle() {
+                        // SIMD non-control scan + bulk valid UTF-8 decoding fast-path.
+                        let span_len = scan_non_control(&bytes[i..]);
+                        let slice = &bytes[i..i + span_len];
+                        let valid_len = match std::str::from_utf8(slice) {
+                            Ok(s) => {
+                                for ch in s.chars() {
+                                    handler.print_char(ch);
+                                }
+                                span_len
+                            }
+                            Err(err) => {
+                                let valid_up_to = err.valid_up_to();
+                                if valid_up_to > 0 {
+                                    // SAFETY: `std::str::from_utf8` guarantees `slice[..valid_up_to]` is valid UTF-8.
+                                    let valid_str = unsafe {
+                                        std::str::from_utf8_unchecked(&slice[..valid_up_to])
+                                    };
+                                    for ch in valid_str.chars() {
+                                        handler.print_char(ch);
+                                    }
+                                }
+                                valid_up_to
+                            }
+                        };
+                        if valid_len > 0 {
+                            i += valid_len;
+                            continue;
+                        }
+                    }
+                }
+                State::OscString
+                | State::ApcString
+                | State::DcsPassthrough
+                | State::SosPmString
+                | State::DcsIgnore
+                    if !self.escape_pending_in_string =>
+                {
+                    // SIMD bulk scan to the next terminator/abort byte (`ESC`, `BEL`, `CAN`, `SUB`).
+                    let rest = &bytes[i..];
+                    let bulk_len = if self.state == State::OscString {
+                        find_osc_special(rest)
+                    } else {
+                        find_st_special(rest)
+                    };
+                    if bulk_len > 0 {
+                        if !matches!(self.state, State::SosPmString | State::DcsIgnore) {
+                            let avail =
+                                MAX_STRING_PAYLOAD_BYTES.saturating_sub(self.string_buffer.len());
+                            let copy_len = bulk_len.min(avail);
+                            if copy_len > 0 {
+                                self.string_buffer.extend_from_slice(&rest[..copy_len]);
+                            }
+                        }
+                        i += bulk_len;
+                        if i >= count {
                             break;
                         }
-                        i += 1;
                     }
-                    self.utf8.reset();
-                    handler.print_ascii(&bytes[start..i]);
-                    continue;
                 }
+                _ => {}
             }
 
             let byte = bytes[i];

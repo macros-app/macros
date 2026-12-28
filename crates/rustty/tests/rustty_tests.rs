@@ -1584,3 +1584,73 @@ fn iterm2_osc1337_inline_and_multipart_images_and_dimension_sniffing() {
     assert_eq!(term.active_screen().cursor.row, row_before);
     assert_eq!(term.active_screen().cursor.col, col_before);
 }
+
+#[test]
+fn simd_parser_bulk_matches_byte_by_byte_across_ascii_utf8_and_strings() {
+    let mut stream = Vec::new();
+    // Long printable ASCII runs (> 64 bytes to exercise AVX2/NEON/SSE2 loops + tails).
+    stream.extend_from_slice(
+        b"The quick brown fox jumps over the lazy dog 0123456789 !@#$%^&*()_+-=[]{}|;:',.<>?/\r\n",
+    );
+    // Mixed UTF-8 (CJK, emoji, ZWJ, flags, combining marks) + invalid UTF-8 bytes.
+    stream.extend_from_slice("Hello 世界 🚀 👨‍👩‍👧‍👦 🇺🇸 café ".as_bytes());
+    stream.extend_from_slice(&[0xFF, 0xFE, 0xC0, 0xAF, 0xE2, 0x28, 0xA1]);
+    stream.extend_from_slice(b"\r\n");
+    // Large OSC title + OSC 8 hyperlink + CAN-aborted OSC + large Kitty Graphics APC payload.
+    stream.extend_from_slice(b"\x1b]2;SIMD Parser Verification Title 0123456789abcdef\x07");
+    stream.extend_from_slice(b"\x1b]2;Aborted\x18VisibleAfterCan\r\n");
+    stream.extend_from_slice(
+        b"\x1b]8;id=simd;https://example.com/path/to/simd/test\x1b\\Link\x1b]8;;\x1b\\\r\n",
+    );
+    let big_pixels = vec![42u8; 4096];
+    let big_b64 = base64::encode(&big_pixels);
+    stream.extend_from_slice(format!("\x1b_Ga=t,f=32,s=32,v=32,i=99;{big_b64}\x1b\\").as_bytes());
+    // Dense CSI SGR & cursor movement.
+    for i in 0..30 {
+        stream.extend_from_slice(
+            format!(
+                "\x1b[38;5;{}mLine-{i:02} 日本語テスト\x1b[0m\r\n",
+                (i * 7) % 256
+            )
+            .as_bytes(),
+        );
+    }
+
+    let mut bulk = Terminal::new(40, 12, 100);
+    bulk.feed(&stream);
+
+    for chunk_size in [1usize, 3, 7, 17, 33] {
+        let mut chunked = Terminal::new(40, 12, 100);
+        for chunk in stream.chunks(chunk_size) {
+            chunked.feed(chunk);
+        }
+        assert_eq!(
+            bulk.modes, chunked.modes,
+            "modes mismatch chunk={chunk_size}"
+        );
+        assert_eq!(
+            bulk.active_screen().cursor,
+            chunked.active_screen().cursor,
+            "cursor mismatch chunk={chunk_size}"
+        );
+        assert_eq!(
+            bulk.visible_text_hash(),
+            chunked.visible_text_hash(),
+            "hash mismatch chunk={chunk_size}"
+        );
+        assert_eq!(
+            bulk.title, chunked.title,
+            "title mismatch chunk={chunk_size}"
+        );
+        assert_eq!(
+            bulk.graphics.images.get(&99).map(|i| i.data.as_slice()),
+            chunked.graphics.images.get(&99).map(|i| i.data.as_slice()),
+            "graphics payload mismatch chunk={chunk_size}"
+        );
+        assert_eq!(
+            bulk.full_text(),
+            chunked.full_text(),
+            "full_text mismatch chunk={chunk_size}"
+        );
+    }
+}

@@ -197,6 +197,11 @@ impl Utf8StreamDecoder {
     }
 
     #[inline(always)]
+    pub const fn is_idle(&self) -> bool {
+        self.remaining == 0
+    }
+
+    #[inline(always)]
     pub fn reset(&mut self) {
         self.codepoint = 0;
         self.remaining = 0;
