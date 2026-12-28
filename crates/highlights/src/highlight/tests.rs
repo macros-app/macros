@@ -1331,6 +1331,11 @@ fn bracket_match_pairs_and_skips_strings() {
     let call_open = s.find("g(").unwrap() + 1; // the call paren, not `f()`
     let real_close = s.rfind(')').unwrap(); // the call's closer, after the string
     assert_eq!(h.bracket_match(call_open), Some(real_close));
+
+    // Extreme byte offsets (including `usize::MAX`) must return `None` without
+    // overflowing `byte + 1`.
+    assert_eq!(h.bracket_match(s.len()), None);
+    assert_eq!(h.bracket_match(usize::MAX), None);
 }
 
 /// A non-Scheme grammar actually colors tokens (Rust here).

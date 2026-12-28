@@ -1,0 +1,36 @@
+[package]
+name = "highlights-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+highlights = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[[bin]]
+name = "parse_and_highlight"
+path = "fuzz_targets/parse_and_highlight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "incremental_and_indent"
+path = "fuzz_targets/incremental_and_indent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "injections_and_queries"
+path = "fuzz_targets/injections_and_queries.rs"
+test = false
+doc = false
+bench = false

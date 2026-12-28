@@ -52,7 +52,8 @@ impl Highlighter {
     /// partner can't be located. The editor falls back to a text scan.
     pub fn bracket_match(&self, byte: usize) -> Option<usize> {
         let tree = self.tree.as_ref()?;
-        let node = tree.root_node().descendant_for_byte_range(byte, byte + 1)?;
+        let next = byte.checked_add(1)?;
+        let node = tree.root_node().descendant_for_byte_range(byte, next)?;
         if node.start_byte() != byte {
             return None;
         }
