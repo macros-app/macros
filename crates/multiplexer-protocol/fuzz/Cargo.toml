@@ -1,0 +1,32 @@
+[package]
+name = "multiplexer-protocol-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+base64 = "0.23"
+flate2 = "1"
+libfuzzer-sys = "0.4"
+multiplexer-protocol = { path = ".." }
+serde_json = "1"
+
+[workspace]
+
+[[bin]]
+name = "wire_frames"
+path = "fuzz_targets/wire_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hex_and_pair"
+path = "fuzz_targets/hex_and_pair.rs"
+test = false
+doc = false
+bench = false

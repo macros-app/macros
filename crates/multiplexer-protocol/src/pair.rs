@@ -54,6 +54,11 @@ pub fn format_pair_uri(authority: &str, code: &str, fingerprint: Option<&str>) -
     }
 }
 
+fn has_invalid_query_value_char(v: &str) -> bool {
+    v.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '&'))
+}
+
 /// Parse a `macros+pair://<host[:port]>?code=<CODE>[&fp=<SHA256>]` URI.
 pub fn parse_pair_uri(input: &str) -> Result<PairUri, String> {
     let trimmed = input.trim();
@@ -64,7 +69,11 @@ pub fn parse_pair_uri(input: &str) -> Result<PairUri, String> {
         .split_once('?')
         .ok_or("pairing URI is missing query parameters (?code=...)")?;
     let authority = authority.trim_end_matches('/');
-    if authority.is_empty() || authority.contains('/') || authority.contains(char::is_whitespace) {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+    {
         return Err("invalid host authority in pairing URI".to_string());
     }
     let mut code = None;
@@ -72,8 +81,18 @@ pub fn parse_pair_uri(input: &str) -> Result<PairUri, String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
-                "code" if !v.is_empty() => code = Some(v.to_string()),
-                "fp" if !v.is_empty() => fingerprint = Some(v.to_ascii_lowercase()),
+                "code" if !v.is_empty() => {
+                    if has_invalid_query_value_char(v) {
+                        return Err("invalid `code` parameter in pairing URI".to_string());
+                    }
+                    code = Some(v.to_string());
+                }
+                "fp" if !v.is_empty() => {
+                    if has_invalid_query_value_char(v) {
+                        return Err("invalid `fp` parameter in pairing URI".to_string());
+                    }
+                    fingerprint = Some(v.to_ascii_lowercase());
+                }
                 _ => {}
             }
         }
@@ -113,5 +132,20 @@ mod tests {
 
         assert!(parse_pair_uri("https://example.com").is_err());
         assert!(parse_pair_uri("macros+pair://host?fp=abc").is_err());
+    }
+
+    #[test]
+    fn pair_uri_rejects_control_whitespace_and_injection_chars() {
+        // Control chars, userinfo `@`, and fragment `#` in authority.
+        assert!(parse_pair_uri("macros+pair://host\0?code=ABCD").is_err());
+        assert!(parse_pair_uri("macros+pair://user@host?code=ABCD").is_err());
+        assert!(parse_pair_uri("macros+pair://host#frag?code=ABCD").is_err());
+
+        // Whitespace and control chars inside `code` or `fp` (regression from fuzzing).
+        assert!(parse_pair_uri("macros+pair://host?code=ABCD &x=1").is_err());
+        assert!(parse_pair_uri("macros+pair://host?code=AB\r\nCD").is_err());
+        assert!(parse_pair_uri("macros+pair://host?code=ABCD&fp=dead beef").is_err());
+        assert!(parse_pair_uri("macros+pair://host?code=ABCD&fp=dead\0beef").is_err());
+        assert!(parse_pair_uri("macros+pair://host?code=ABCD#frag").is_err());
     }
 }
