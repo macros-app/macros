@@ -120,6 +120,20 @@ fn classify_buffer_tier(
         return BufferTabTier::Placeholder;
     }
 
+    // 1b. Plugin-registered custom tab tier (declared via `plugin.json` icons
+    //     or `(define-icon … 'tier …)`). Checked before the generic `*special*`
+    //     Internal fallback so plugin tool buffers can promote themselves to
+    //     Primary tabs or Companion panes.
+    if let Some(custom_tier) =
+        crate::tab_icons::resolve_custom_tab_tier(name, major_mode, special_mode)
+    {
+        return match custom_tier {
+            crate::tab_icons::PluginTabTier::Primary => BufferTabTier::Primary,
+            crate::tab_icons::PluginTabTier::Companion => BufferTabTier::Companion,
+            crate::tab_icons::PluginTabTier::Internal => BufferTabTier::Internal,
+        };
+    }
+
     let looks_special = is_special_kind || special_mode.is_some() || is_special_buffer_name(name);
     if !looks_special {
         return BufferTabTier::Primary;
@@ -252,6 +266,13 @@ fn classify_buffer_tier(
 
 /// Classify a local or remote-proxy [`Document`] into its [`BufferTabTier`].
 pub(crate) fn doc_tab_tier(doc: &Document) -> BufferTabTier {
+    if let Some(tier) = doc.tab_tier {
+        return match tier {
+            crate::tab_icons::PluginTabTier::Primary => BufferTabTier::Primary,
+            crate::tab_icons::PluginTabTier::Companion => BufferTabTier::Companion,
+            crate::tab_icons::PluginTabTier::Internal => BufferTabTier::Internal,
+        };
+    }
     if doc.grid.is_some() || doc.hex.is_some() {
         return BufferTabTier::Primary;
     }
@@ -948,6 +969,7 @@ impl Editor {
             is_grid,
             is_hex,
             active_agent,
+            explicit_icon: doc.tab_icon.as_deref(),
         })
     }
 
@@ -970,6 +992,7 @@ impl Editor {
             is_grid,
             is_hex,
             active_agent: None,
+            explicit_icon: None,
         })
     }
 
@@ -3807,6 +3830,122 @@ mod tests {
             e.titlebar_dropdown_close(cx);
             assert!(!e.new_buffer_menu_is_open());
             assert_eq!(e.workspace_tabs.len(), 4);
+        });
+    }
+
+    #[gpui::test]
+    fn plugin_custom_icons_drive_titlebar_tabs_pane_headers_and_new_buffer_menu(
+        cx: &mut TestAppContext,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("macros-e2e-plugin-icon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let icon_path = dir.join("psql.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([45, 110, 210, 255]))
+            .save_with_format(&icon_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let icon_name = "test-e2e-psql";
+        struct Cleanup(&'static str, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::tab_icons::unregister_custom_icon(self.0);
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(icon_name, dir.clone());
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.run_script_blocking(include_str!("../../scheme/core.scm"), cx);
+            e.run_script_blocking(include_str!("../../scheme/package.scm"), cx);
+
+            // Register a custom plugin icon with a Primary tab tier via Scheme `(define-icon …)`.
+            let script = format!(
+                r#"(define-icon "{icon_name}" {}
+                     'modes '("test-e2e-psql-mode")
+                     'buffers '("*test-e2e-psql*")
+                     'tier 'primary)"#,
+                crate::script::steel_quote(&icon_path.to_string_lossy()),
+            );
+            e.run_script_blocking(&script, cx);
+
+            let custom_icon = TabIcon::from_name(icon_name)
+                .expect("Scheme define-icon should register the custom icon");
+
+            // A plugin `*special*` buffer matching the registered mode gets the
+            // custom icon in BOTH its buffer title header (`pane_tab_icon`) AND
+            // the title-bar tab strip (`titlebar_tabs`), and is promoted to Primary.
+            let psql_doc = make_special_document(
+                "*test-e2e-psql*".into(),
+                "test-e2e-psql-mode",
+                "SELECT 1;\n",
+            );
+            assert_eq!(doc_tab_tier(&psql_doc), BufferTabTier::Primary);
+            e.switch_to_doc(psql_doc);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), custom_icon);
+
+            let tabs = e.titlebar_tabs();
+            assert!(
+                tabs.iter()
+                    .any(|t| t.label.as_ref() == "*test-e2e-psql*" && t.icons == vec![custom_icon]),
+                "expected custom icon on Primary titlebar tab, got {tabs:?}"
+            );
+
+            // `(set-buffer-icon ...)` overrides an arbitrary file buffer's icon
+            // in both pane header and tab bar, and `""` clears it back.
+            e.switch_to_doc(make_document("notes.txt".into(), None, "hello\n"));
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Text);
+
+            e.run_script_blocking(&format!(r#"(set-buffer-icon "{icon_name}")"#), cx);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), custom_icon);
+            assert!(
+                e.titlebar_tabs()
+                    .iter()
+                    .any(|t| t.label.as_ref() == "notes.txt" && t.icons == vec![custom_icon])
+            );
+
+            e.run_script_blocking(r#"(set-buffer-icon "git")"#, cx);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Git);
+
+            e.run_script_blocking(r#"(set-buffer-icon "")"#, cx);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Text);
+
+            // `(set-buffer-tab-tier ...)` promotes an unrecognized `*special*`
+            // buffer into the title bar and `""` reverts it to Internal.
+            let custom_special = make_special_document(
+                "*test-custom-tool*".into(),
+                "test-custom-tool-mode",
+                "output\n",
+            );
+            assert_eq!(doc_tab_tier(&custom_special), BufferTabTier::Internal);
+            e.switch_to_doc(custom_special);
+            e.run_script_blocking(r#"(set-buffer-tab-tier "primary")"#, cx);
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+            e.run_script_blocking(r#"(set-buffer-tab-tier "")"#, cx);
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Internal);
+
+            // `new-buffer-menu` resolves plugin-defined custom icon names too.
+            e.new_buffer_menu_set_detected_agents_for_test(vec![]);
+            e.run_script_blocking(
+                &format!(
+                    r#"(set-option "new-buffer-menu"
+                         (list (list "Postgres" "{icon_name}" 'psql-open)))"#
+                ),
+                cx,
+            );
+            assert!(e.new_buffer_menu_open(cx));
+            let menu = e.new_buffer_menu_view(cx);
+            assert!(matches!(
+                menu.rows.first(),
+                Some(NewBufferMenuRow::Item { label, icon, .. })
+                if label.as_ref() == "Postgres" && *icon == custom_icon
+            ));
+
+            // `(undefine-icon ...)` removes the custom icon from the registry.
+            e.run_script_blocking(&format!(r#"(undefine-icon "{icon_name}")"#), cx);
+            assert!(TabIcon::from_name(icon_name).is_none());
         });
     }
 }

@@ -409,6 +409,10 @@ struct Document {
     narrow: Option<Range<usize>>,
     /// Remote multiplexer buffer handle when this buffer proxies a remote host.
     remote: Option<Box<multiplexer_client::RemoteDocHandle>>,
+    /// Explicit tab/header icon name override set via `(set-buffer-icon …)`.
+    tab_icon: Option<String>,
+    /// Explicit title-bar visibility tier override set via `(set-buffer-tab-tier …)`.
+    tab_tier: Option<crate::tab_icons::PluginTabTier>,
 }
 
 impl Document {
@@ -2958,6 +2962,8 @@ fn blank_document(
         repl_input: None,
         narrow: None,
         remote: None,
+        tab_icon: None,
+        tab_tier: None,
     }
 }
 

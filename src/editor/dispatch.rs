@@ -463,6 +463,9 @@ impl Editor {
         for plugin in plugins {
             let dir = crate::plugins::plugin_dir(plugin);
             let manifest = crate::plugins::load_manifest(&dir, &plugin.id);
+            if plugin.enabled && dir.is_dir() {
+                let _ = crate::plugins::register_manifest_icons(&plugin.id, &dir, &manifest);
+            }
             if cx.has_global::<crate::plugins::PluginRegistry>() {
                 cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
                     reg.register_manifest(plugin.id.clone(), manifest.clone());
@@ -503,6 +506,9 @@ impl Editor {
     ) -> Result<(), String> {
         let dir = crate::plugins::plugin_dir(plugin);
         let manifest = crate::plugins::load_manifest(&dir, &plugin.id);
+        if dir.is_dir() {
+            let _ = crate::plugins::register_manifest_icons(&plugin.id, &dir, &manifest);
+        }
         if cx.has_global::<crate::plugins::PluginRegistry>() {
             cx.update_global::<crate::plugins::PluginRegistry, _>(|reg, _| {
                 reg.register_manifest(plugin.id.clone(), manifest.clone());

@@ -45,6 +45,73 @@
 ;; command), where it will hold whichever package loaded last.
 (define *package-directory* "")
 
+;; Normalize a string/symbol or list of strings/symbols to a list of strings.
+(define (pkg--string-list v)
+  (let ((to-str (lambda (x)
+                  (cond ((string? x) x)
+                        ((symbol? x) (symbol->string x))
+                        (else "")))))
+    (cond ((not v) '())
+          ((null? v) '())
+          ((list? v) (filter (lambda (s) (not (equal? s ""))) (map to-str v)))
+          (else
+           (let ((s (to-str v)))
+             (if (equal? s "") '() (list s)))))))
+
+;; Resolve a plugin asset path: absolute paths and `~/...` expand directly;
+;; relative paths resolve against `*package-directory*` when loading a plugin.
+(define (pkg--resolve-asset-path path)
+  (cond
+    ((equal? path "") "")
+    ((or (starts-with? path "/")
+         (starts-with? path "~/")
+         (and (> (string-length path) 1)
+              (equal? (substring path 1 2) ":")))
+     (expand-file-name path))
+    ((not (equal? *package-directory* ""))
+     (path-join *package-directory* path))
+    (else (expand-file-name path))))
+
+;; (define-icon NAME PATH 'option value …) — register a custom raster icon
+;; (PNG, WebP, JPEG, or GIF) for title-bar tabs, buffer title headers, the
+;; buffer switcher, and `new-buffer-menu`.
+;;
+;; Options (all optional, quoted symbols):
+;;   'light           PATH        light-theme image variant
+;;   'squircle        BOOL        apply native superellipse squircle mask (default #t)
+;;   'modes           LIST        major/special mode names matched by this icon
+;;   'buffers         LIST        buffer names or `*prefix-*` patterns matched
+;;   'buffer-prefixes LIST        case-insensitive buffer name prefixes matched
+;;   'extensions      LIST        file extensions (e.g. '("kube" "k8s.yaml")) matched
+;;   'tier            SYMBOL|STR  tab visibility tier: 'primary, 'companion, or 'internal
+;;
+;; Relative paths resolve against `*package-directory*` while a plugin loads:
+;;   (define-icon "k8s" "assets/k8s.png"
+;;     'light   "assets/k8s-light.png"
+;;     'modes   '("k8s-mode")
+;;     'buffers '("*k8s*" "*k8s-*")
+;;     'tier    'primary)
+(define (define-icon name path . opts)
+  (let* ((icon-name  (cond ((symbol? name) (symbol->string name))
+                           ((string? name) name)
+                           (else "")))
+         (resolved   (pkg--resolve-asset-path path))
+         (light-raw  (or (plist-get opts 'light) ""))
+         (light-path (if (equal? light-raw "") "" (pkg--resolve-asset-path light-raw)))
+         (squircle   (if (plist-has? opts 'squircle)
+                         (if (plist-get opts 'squircle) #t #f)
+                         #t))
+         (modes      (pkg--string-list (plist-get opts 'modes)))
+         (buffers    (pkg--string-list (plist-get opts 'buffers)))
+         (prefixes   (pkg--string-list (plist-get opts 'buffer-prefixes)))
+         (extensions (pkg--string-list (plist-get opts 'extensions)))
+         (tier-raw   (plist-get opts 'tier))
+         (tier       (cond ((string? tier-raw) tier-raw)
+                           ((symbol? tier-raw) (symbol->string tier-raw))
+                           (else ""))))
+    (register-tab-icon icon-name resolved light-path squircle
+                       modes buffers prefixes extensions tier)))
+
 ;; A readable one-liner for an error raised during package load.
 (define (pkg--error->string err)
   (if (error-object? err) (error-object-message err) "unknown error"))

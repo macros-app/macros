@@ -1664,6 +1664,43 @@ impl Editor {
                 }
                 cx.notify();
             }
+            DefineTabIcon(spec) => {
+                let spec = *spec;
+                let name = spec.name.clone();
+                if let Err(err) = crate::tab_icons::register_custom_icon(spec) {
+                    self.message(format!("define-icon \"{name}\": {err}"), cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            UndefineTabIcon(name) => {
+                if crate::tab_icons::unregister_custom_icon(&name) {
+                    cx.notify();
+                }
+            }
+            SetBufferIcon(name) => {
+                let trimmed = name.trim();
+                self.redirect_target().tab_icon =
+                    (!trimmed.is_empty()).then(|| trimmed.to_string());
+                cx.notify();
+            }
+            SetBufferTabTier(tier_str) => {
+                let trimmed = tier_str.trim();
+                if trimmed.is_empty() {
+                    self.redirect_target().tab_tier = None;
+                    cx.notify();
+                } else if let Some(tier) = crate::tab_icons::PluginTabTier::parse(trimmed) {
+                    self.redirect_target().tab_tier = Some(tier);
+                    cx.notify();
+                } else {
+                    self.message(
+                        format!(
+                            "set-buffer-tab-tier: unknown tier \"{trimmed}\" (expected primary, companion, or internal)"
+                        ),
+                        cx,
+                    );
+                }
+            }
             AddHook(mode, function) => {
                 let list = self.hooks.entry(mode).or_default();
                 if !list.contains(&function) {

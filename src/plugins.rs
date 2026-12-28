@@ -111,6 +111,37 @@ pub struct DefinedOption {
     pub spec: PluginOptionSpec,
 }
 
+/// One declarative tab/buffer-header icon declared in `plugin.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginIconSpec {
+    /// Icon name (used by `new-buffer-menu`, `(set-buffer-icon …)`, and `manifest.icon`).
+    pub name: String,
+    /// Raster image path (PNG, WebP, JPEG, GIF) relative to the plugin directory.
+    pub path: String,
+    /// Optional light-theme image variant relative to the plugin directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+    /// Whether to apply the native 256×256 superellipse squircle mask (default: `true`).
+    #[serde(default = "default_true")]
+    pub squircle: bool,
+    /// Major or special mode names that automatically display this icon.
+    #[serde(default)]
+    pub modes: Vec<String>,
+    /// Buffer names or `*prefix-*` patterns that automatically display this icon.
+    #[serde(default)]
+    pub buffers: Vec<String>,
+    /// Case-insensitive buffer name prefixes that automatically display this icon.
+    #[serde(default)]
+    pub buffer_prefixes: Vec<String>,
+    /// File extensions (with or without leading `.`) that automatically display this icon.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Optional title-bar tab visibility tier (`"primary"`, `"companion"`, `"internal"`)
+    /// applied to buffers matching this icon's `modes`, `buffers`, or `buffer_prefixes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::tab_icons::PluginTabTier>,
+}
+
 /// Optional `plugin.json` manifest placed at the root of a Macros plugin repo.
 /// Plugins without a manifest still work via zero-manifest fallback
 /// (`entry = "<id>.scm"`).
@@ -125,8 +156,13 @@ pub struct PluginManifest {
     pub description: Option<String>,
     pub author: Option<String>,
     pub entry: Option<String>,
+    /// Optional primary icon name (built-in or from `icons`) or relative image
+    /// path representing this plugin in Settings → Plugins.
+    pub icon: Option<String>,
     pub depends: Vec<String>,
     pub options: Vec<PluginOptionSpec>,
+    /// Custom tab and buffer-header icons bundled with this plugin.
+    pub icons: Vec<PluginIconSpec>,
 }
 
 impl PluginManifest {
@@ -457,6 +493,192 @@ pub fn plugin_load_scheme(plugin: &SavedPlugin, dir: &Path, entry: &str) -> Stri
         steel_quote(entry)
     ));
     expr
+}
+
+/// Resolve a relative asset path inside a plugin directory, rejecting absolute
+/// paths, parent-directory traversal, and symlinks that escape `dir`.
+pub fn resolve_plugin_asset_path(dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("asset path cannot be empty".to_string());
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err(format!(
+            "plugin icon path must be relative to the plugin directory: {trimmed}"
+        ));
+    }
+    for comp in rel_path.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err(format!(
+                "plugin icon path cannot escape the plugin directory: {trimmed}"
+            ));
+        }
+    }
+    let canon_dir = std::fs::canonicalize(dir)
+        .map_err(|e| format!("cannot access plugin dir '{}': {e}", dir.display()))?;
+    let candidate = dir.join(rel_path);
+    let canon_target = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("cannot access plugin icon '{trimmed}': {e}"))?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err(format!(
+            "plugin icon path escapes plugin directory: {trimmed}"
+        ));
+    }
+    Ok(canon_target)
+}
+
+fn looks_like_image_path(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains('/')
+        || lower.contains('\\')
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+}
+
+/// Register all declarative icons declared in `manifest.icons` (and a path-based
+/// `manifest.icon` if provided) into the global tab icon registry.
+///
+/// Returns any non-fatal warning strings (e.g. a missing or invalid image file)
+/// so one bad icon never prevents the plugin itself from loading.
+pub fn register_manifest_icons(
+    plugin_id: &str,
+    dir: &Path,
+    manifest: &PluginManifest,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut registered_plugin_id = false;
+    let norm_plugin_id = plugin_id.trim().to_ascii_lowercase();
+
+    for spec in &manifest.icons {
+        let resolved_path = match resolve_plugin_asset_path(dir, &spec.path) {
+            Ok(p) => p,
+            Err(err) => {
+                warnings.push(format!("plugin '{plugin_id}' icon '{}': {err}", spec.name));
+                continue;
+            }
+        };
+        let resolved_light = match spec
+            .light
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(light_rel) => match resolve_plugin_asset_path(dir, light_rel) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    warnings.push(format!(
+                        "plugin '{plugin_id}' icon '{}' light variant: {err}",
+                        spec.name
+                    ));
+                    continue;
+                }
+            },
+            None => None,
+        };
+        if spec.name.trim().to_ascii_lowercase() == norm_plugin_id {
+            registered_plugin_id = true;
+        }
+        let custom_spec = crate::tab_icons::CustomIconSpec {
+            name: spec.name.clone(),
+            path: resolved_path,
+            light_path: resolved_light,
+            squircle: spec.squircle,
+            modes: spec.modes.clone(),
+            buffers: spec.buffers.clone(),
+            buffer_prefixes: spec.buffer_prefixes.clone(),
+            extensions: spec.extensions.clone(),
+            tier: spec.tier,
+        };
+        if let Err(err) = crate::tab_icons::register_custom_icon(custom_spec) {
+            warnings.push(format!("plugin '{plugin_id}' icon '{}': {err}", spec.name));
+        }
+    }
+
+    if let Some(icon_field) = manifest
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && looks_like_image_path(icon_field)
+        && !registered_plugin_id
+    {
+        match resolve_plugin_asset_path(dir, icon_field) {
+            Ok(path) => {
+                let custom_spec = crate::tab_icons::CustomIconSpec {
+                    name: plugin_id.to_string(),
+                    path,
+                    light_path: None,
+                    squircle: true,
+                    modes: Vec::new(),
+                    buffers: Vec::new(),
+                    buffer_prefixes: Vec::new(),
+                    extensions: Vec::new(),
+                    tier: None,
+                };
+                if let Err(err) = crate::tab_icons::register_custom_icon(custom_spec) {
+                    warnings.push(format!("plugin '{plugin_id}' icon: {err}"));
+                }
+            }
+            Err(err) => warnings.push(format!("plugin '{plugin_id}' icon: {err}")),
+        }
+    }
+
+    warnings
+}
+
+/// Unregister all declarative icons declared by `manifest` (called when a
+/// plugin is disabled or removed in Settings → Plugins).
+pub fn unregister_manifest_icons(plugin_id: &str, manifest: &PluginManifest) {
+    for spec in &manifest.icons {
+        crate::tab_icons::unregister_custom_icon(&spec.name);
+    }
+    if let Some(icon_field) = manifest
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && looks_like_image_path(icon_field)
+    {
+        crate::tab_icons::unregister_custom_icon(plugin_id);
+    }
+}
+
+/// Resolve the display [`TabIcon`](crate::tab_icons::TabIcon) for a plugin card
+/// in Settings → Plugins (from `manifest.icon`, an icon named after `plugin_id`,
+/// or the plugin's first declared `manifest.icons` entry).
+pub fn manifest_display_icon(
+    plugin_id: &str,
+    manifest: &PluginManifest,
+) -> Option<crate::tab_icons::TabIcon> {
+    if let Some(icon_field) = manifest
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if looks_like_image_path(icon_field) {
+            if let Some(icon) = crate::tab_icons::TabIcon::from_name(plugin_id) {
+                return Some(icon);
+            }
+        } else if let Some(icon) = crate::tab_icons::TabIcon::from_name(icon_field) {
+            return Some(icon);
+        }
+    }
+    if let Some(first) = manifest.icons.first()
+        && let Some(icon) = crate::tab_icons::TabIcon::from_name(&first.name)
+    {
+        return Some(icon);
+    }
+    None
 }
 
 /// Validate a plugin directory & entry file on disk before loading.
@@ -803,5 +1025,134 @@ mod tests {
         assert!(clone_git_plugin("https://example.com/a.git", "../escape", None).is_err());
         assert!(clone_git_plugin("https://example.com/a.git", "a/b", None).is_err());
         assert!(clone_git_plugin("https://example.com/a.git", "demo", Some("--detach")).is_err());
+    }
+
+    #[test]
+    fn manifest_icons_parse_register_and_block_path_traversal() {
+        let dir =
+            std::env::temp_dir().join(format!("macros-plugin-icons-test-{}", uuid::Uuid::new_v4()));
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let png = image::RgbaImage::from_pixel(32, 32, image::Rgba([240, 120, 40, 255]));
+        png.save_with_format(assets.join("mail.png"), image::ImageFormat::Png)
+            .unwrap();
+        png.save_with_format(assets.join("mail-light.png"), image::ImageFormat::Png)
+            .unwrap();
+
+        let icon_name = "test-manifest-mail";
+        std::fs::write(
+            dir.join("plugin.json"),
+            format!(
+                r#"{{
+                    "schema_version": 1,
+                    "id": "macros-test-mail",
+                    "name": "Test Mail",
+                    "icon": "{icon_name}",
+                    "icons": [
+                        {{
+                            "name": "{icon_name}",
+                            "path": "assets/mail.png",
+                            "light": "assets/mail-light.png",
+                            "modes": ["test-mail-mode"],
+                            "buffers": ["*test-mail*", "*test-mail-*"],
+                            "extensions": ["testeml"],
+                            "tier": "primary"
+                        }},
+                        {{
+                            "name": "test-manifest-escape",
+                            "path": "../outside.png"
+                        }}
+                    ]
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        let manifest = load_manifest(&dir, "macros-test-mail");
+        assert_eq!(manifest.icons.len(), 2);
+        assert_eq!(
+            manifest.icons[0].tier,
+            Some(crate::tab_icons::PluginTabTier::Primary)
+        );
+
+        let warnings = register_manifest_icons("macros-test-mail", &dir, &manifest);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected exactly one warning for path traversal, got {warnings:?}"
+        );
+        assert!(warnings[0].contains("escape"));
+
+        let registered = crate::tab_icons::TabIcon::from_name(icon_name)
+            .expect("manifest icon should be registered");
+        assert_eq!(
+            manifest_display_icon("macros-test-mail", &manifest),
+            Some(registered)
+        );
+        assert!(crate::tab_icons::TabIcon::from_name("test-manifest-escape").is_none());
+
+        crate::tab_icons::unregister_custom_icon(icon_name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheme_define_icon_resolves_package_directory_and_emits_commands() {
+        let (engine, _rx) = crate::script::ScriptEngine::new();
+        for (idx, src) in crate::runtime::startup_scripts().iter().enumerate() {
+            let (_, err) = engine.eval_collecting(src);
+            let head: String = src.lines().take(3).collect::<Vec<_>>().join(" | ");
+            assert!(
+                err.is_none(),
+                "startup script #{idx} ({head}) error: {err:?}"
+            );
+        }
+
+        let (cmds, err) = engine.eval_collecting(
+            r#"(set! *package-directory* "/tmp/my-k8s-plugin")
+               (define-icon "k8s-scheme" "assets/k8s.png"
+                 'light           "assets/k8s-light.png"
+                 'squircle        #f
+                 'modes           '("k8s-mode" "k8s-logs")
+                 'buffers         '("*k8s*" "*k8s-*")
+                 'buffer-prefixes '("*k8s:")
+                 'extensions      '("kube" "k8s.yaml")
+                 'tier            'primary)
+               (set-buffer-icon "k8s-scheme")
+               (set-buffer-tab-tier "companion")"#,
+        );
+        assert!(err.is_none(), "unexpected error: {err:?}");
+
+        let spec = cmds
+            .iter()
+            .find_map(|c| match c {
+                crate::script::EditorCommand::DefineTabIcon(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .expect("expected DefineTabIcon command");
+        assert_eq!(spec.name, "k8s-scheme");
+        assert_eq!(
+            spec.path,
+            PathBuf::from("/tmp/my-k8s-plugin/assets/k8s.png")
+        );
+        assert_eq!(
+            spec.light_path,
+            Some(PathBuf::from("/tmp/my-k8s-plugin/assets/k8s-light.png"))
+        );
+        assert!(!spec.squircle);
+        assert_eq!(spec.modes, vec!["k8s-mode", "k8s-logs"]);
+        assert_eq!(spec.buffers, vec!["*k8s*", "*k8s-*"]);
+        assert_eq!(spec.buffer_prefixes, vec!["*k8s:"]);
+        assert_eq!(spec.extensions, vec!["kube", "k8s.yaml"]);
+        assert_eq!(spec.tier, Some(crate::tab_icons::PluginTabTier::Primary));
+
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            crate::script::EditorCommand::SetBufferIcon(name) if name == "k8s-scheme"
+        )));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            crate::script::EditorCommand::SetBufferTabTier(t) if t == "companion"
+        )));
     }
 }

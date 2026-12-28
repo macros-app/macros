@@ -1,22 +1,95 @@
 //! Solid-background squircle tab icons for title-bar tabs, the workspace buffer
 //! switcher, and per-buffer title headers.
 //!
-//! Each [`TabIcon`] resolves to a full-color 256×256 squircle PNG bundled under
-//! `assets/icons/tabs/` and rendered via `gpui::img`. Theme-adaptive icons
-//! (such as [`TabIcon::Macros`]) automatically switch between their dark and
-//! light variants to match the active [`Theme`].
+//! Built-in [`TabIcon`] variants resolve to full-color 256×256 squircle PNGs
+//! bundled under `assets/icons/tabs/` and rendered via `gpui::img`. Theme-adaptive
+//! icons (such as [`TabIcon::Macros`]) automatically switch between their dark
+//! and light variants to match the active [`Theme`].
+//!
+//! Plugins and user configs can also register custom raster icons (PNG, WebP,
+//! JPEG, GIF) via `plugin.json` or `(define-icon …)` in Scheme. Custom icons
+//! are decoded and normalized into 256×256 premultiplied squircles on
+//! registration, addressed by cheap `Copy` [`CustomIconId`] handles, and work
+//! identically across single-icon headers, receding multi-pane tab stacks,
+//! switcher rows, and `new-buffer-menu`.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use gpui::{
     AnyElement, App, AssetSource, ImageSource, IntoElement, ObjectFit, RenderImage, Styled,
     StyledImage, Window, px,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::terminal_name::{AiAgent, detect_agent_from_buffer_name};
 use crate::theme::Theme;
+
+/// Maximum on-disk byte size accepted for a custom plugin icon (4 MiB).
+const MAX_CUSTOM_ICON_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum width or height accepted for a custom plugin icon before downscaling.
+const MAX_CUSTOM_ICON_DIM: u32 = 4096;
+
+/// Cheap `Copy` handle identifying a plugin- or user-registered custom icon in
+/// the process-wide registry. `rev` increments whenever the same icon name is
+/// re-registered (e.g. on live plugin reload) so GPU render caches refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CustomIconId {
+    pub id: u32,
+    pub rev: u32,
+}
+
+/// Optional title-bar tab visibility tier declared by a plugin for its custom
+/// buffers or modes (`"primary"`, `"companion"`, or `"internal"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginTabTier {
+    /// Shown directly as a standalone tab in the active tab group and switcher.
+    Primary,
+    /// Workspace companion / auxiliary pane (deprioritized behind `Primary`).
+    Companion,
+    /// Internal / system buffer hidden from standalone tabs and placed under
+    /// the collapsible "Special" switcher section.
+    Internal,
+}
+
+impl PluginTabTier {
+    pub fn parse(s: &str) -> Option<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        let norm = lower.trim_start_matches(':');
+        match norm {
+            "primary" => Some(Self::Primary),
+            "companion" | "auxiliary" => Some(Self::Companion),
+            "internal" | "special" | "hidden" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
+/// Registration specification for a custom plugin/user tab icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomIconSpec {
+    /// Icon name (case-insensitive, e.g. `"k8s"`, `"email"`).
+    pub name: String,
+    /// Primary (and dark-theme) raster image path (PNG, WebP, JPEG, GIF).
+    pub path: PathBuf,
+    /// Optional light-theme image variant path.
+    pub light_path: Option<PathBuf>,
+    /// Whether to apply the native 256×256 superellipse squircle mask on load.
+    pub squircle: bool,
+    /// Major or special mode names that automatically resolve to this icon.
+    pub modes: Vec<String>,
+    /// Buffer names or `*prefix-*` patterns that automatically resolve to this icon.
+    pub buffers: Vec<String>,
+    /// Case-insensitive buffer name prefixes that automatically resolve to this icon.
+    pub buffer_prefixes: Vec<String>,
+    /// File extensions (with or without leading `.`) that resolve to this icon.
+    pub extensions: Vec<String>,
+    /// Optional tab visibility tier applied to buffers matching this icon's
+    /// modes or buffer rules.
+    pub tier: Option<PluginTabTier>,
+}
 
 /// Visual polarity of the active theme, used to select dark or light variants
 /// of theme-adaptive tab icons (such as [`TabIcon::Macros`]).
@@ -100,6 +173,9 @@ pub enum TabIcon {
     Code,
     Text,
     File,
+
+    /// Plugin- or user-registered custom icon backed by the runtime icon registry.
+    Custom(CustomIconId),
 }
 
 impl TabIcon {
@@ -150,59 +226,71 @@ impl TabIcon {
         Self::File,
     ];
 
-    /// Embedded asset path inside `assets/` for GPUI's `AssetRegistry`.
-    pub const fn asset_path(self) -> &'static str {
+    /// Embedded asset path inside `assets/` for GPUI's `AssetRegistry`, or
+    /// `None` for runtime-registered custom plugin icons.
+    pub const fn asset_path(self) -> Option<&'static str> {
         match self {
-            Self::Antigravity => "icons/tabs/antigravity.png",
-            Self::Claude => "icons/tabs/claude.png",
-            Self::Cursor => "icons/tabs/cursor.png",
-            Self::Codex => "icons/tabs/codex.png",
-            Self::Gemini => "icons/tabs/gemini.png",
-            Self::Copilot => "icons/tabs/copilot.png",
-            Self::Aider => "icons/tabs/aider.png",
-            Self::OpenCode => "icons/tabs/opencode.png",
-            Self::Terminal => "icons/tabs/terminal.png",
-            Self::Macros => "icons/tabs/macros.png",
-            Self::Rust => "icons/tabs/rust.png",
-            Self::Python => "icons/tabs/python.png",
-            Self::TypeScript => "icons/tabs/typescript.png",
-            Self::JavaScript => "icons/tabs/javascript.png",
-            Self::Scheme => "icons/tabs/scheme.png",
-            Self::C => "icons/tabs/c.png",
-            Self::Cpp => "icons/tabs/cpp.png",
-            Self::Go => "icons/tabs/go.png",
-            Self::Zig => "icons/tabs/zig.png",
-            Self::Java => "icons/tabs/java.png",
-            Self::Ruby => "icons/tabs/ruby.png",
-            Self::Lua => "icons/tabs/lua.png",
-            Self::Html => "icons/tabs/html.png",
-            Self::Css => "icons/tabs/css.png",
-            Self::Json => "icons/tabs/json.png",
-            Self::Config => "icons/tabs/config.png",
-            Self::Sql => "icons/tabs/sql.png",
-            Self::Markdown => "icons/tabs/markdown.png",
-            Self::Org => "icons/tabs/org.png",
-            Self::Grid => "icons/tabs/grid.png",
-            Self::Hex => "icons/tabs/hex.png",
-            Self::Git => "icons/tabs/git.png",
-            Self::Folder => "icons/tabs/folder.png",
-            Self::Search => "icons/tabs/search.png",
-            Self::Web => "icons/tabs/web.png",
-            Self::Help => "icons/tabs/help.png",
-            Self::Debug => "icons/tabs/debug.png",
-            Self::Image => "icons/tabs/image.png",
-            Self::Code => "icons/tabs/code.png",
-            Self::Text => "icons/tabs/text.png",
-            Self::File => "icons/tabs/file.png",
+            Self::Antigravity => Some("icons/tabs/antigravity.png"),
+            Self::Claude => Some("icons/tabs/claude.png"),
+            Self::Cursor => Some("icons/tabs/cursor.png"),
+            Self::Codex => Some("icons/tabs/codex.png"),
+            Self::Gemini => Some("icons/tabs/gemini.png"),
+            Self::Copilot => Some("icons/tabs/copilot.png"),
+            Self::Aider => Some("icons/tabs/aider.png"),
+            Self::OpenCode => Some("icons/tabs/opencode.png"),
+            Self::Terminal => Some("icons/tabs/terminal.png"),
+            Self::Macros => Some("icons/tabs/macros.png"),
+            Self::Rust => Some("icons/tabs/rust.png"),
+            Self::Python => Some("icons/tabs/python.png"),
+            Self::TypeScript => Some("icons/tabs/typescript.png"),
+            Self::JavaScript => Some("icons/tabs/javascript.png"),
+            Self::Scheme => Some("icons/tabs/scheme.png"),
+            Self::C => Some("icons/tabs/c.png"),
+            Self::Cpp => Some("icons/tabs/cpp.png"),
+            Self::Go => Some("icons/tabs/go.png"),
+            Self::Zig => Some("icons/tabs/zig.png"),
+            Self::Java => Some("icons/tabs/java.png"),
+            Self::Ruby => Some("icons/tabs/ruby.png"),
+            Self::Lua => Some("icons/tabs/lua.png"),
+            Self::Html => Some("icons/tabs/html.png"),
+            Self::Css => Some("icons/tabs/css.png"),
+            Self::Json => Some("icons/tabs/json.png"),
+            Self::Config => Some("icons/tabs/config.png"),
+            Self::Sql => Some("icons/tabs/sql.png"),
+            Self::Markdown => Some("icons/tabs/markdown.png"),
+            Self::Org => Some("icons/tabs/org.png"),
+            Self::Grid => Some("icons/tabs/grid.png"),
+            Self::Hex => Some("icons/tabs/hex.png"),
+            Self::Git => Some("icons/tabs/git.png"),
+            Self::Folder => Some("icons/tabs/folder.png"),
+            Self::Search => Some("icons/tabs/search.png"),
+            Self::Web => Some("icons/tabs/web.png"),
+            Self::Help => Some("icons/tabs/help.png"),
+            Self::Debug => Some("icons/tabs/debug.png"),
+            Self::Image => Some("icons/tabs/image.png"),
+            Self::Code => Some("icons/tabs/code.png"),
+            Self::Text => Some("icons/tabs/text.png"),
+            Self::File => Some("icons/tabs/file.png"),
+            Self::Custom(_) => None,
         }
     }
 
     /// Embedded asset path inside `assets/` for GPUI's `AssetRegistry`,
     /// choosing a light-mode variant when one exists for this icon.
-    pub const fn asset_path_for(self, appearance: IconAppearance) -> &'static str {
+    pub const fn asset_path_for(self, appearance: IconAppearance) -> Option<&'static str> {
         match (self, appearance) {
-            (Self::Macros, IconAppearance::Light) => "icons/tabs/macros-light.png",
+            (Self::Macros, IconAppearance::Light) => Some("icons/tabs/macros-light.png"),
             _ => self.asset_path(),
+        }
+    }
+
+    const fn cache_key(self, appearance: IconAppearance) -> Option<IconCacheKey> {
+        match self {
+            Self::Custom(cid) => Some(IconCacheKey::Custom(cid, appearance)),
+            _ => match self.asset_path_for(appearance) {
+                Some(path) => Some(IconCacheKey::Builtin(path)),
+                None => None,
+            },
         }
     }
 
@@ -221,11 +309,67 @@ impl TabIcon {
     }
 
     /// Resolve an icon by name (case-insensitive, used by Scheme-configurable
-    /// menus such as `new-buffer-menu`). Accepts every [`TabIcon`] variant name
-    /// plus common buffer/mode aliases.
+    /// menus such as `new-buffer-menu`, `(set-buffer-icon …)`, and plugin
+    /// manifests). Checks custom registered plugin icons first, then every
+    /// built-in [`TabIcon`] variant name and common buffer/mode alias.
     pub fn from_name(name: &str) -> Option<Self> {
         let lower = name.trim().to_ascii_lowercase();
         let norm = lower.trim_start_matches(':');
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some(custom) = lookup_custom_icon_by_name(norm) {
+            return Some(custom);
+        }
+        Self::builtin_from_name(norm)
+    }
+
+    /// Canonical names of all built-in tab icons (in declaration order).
+    pub const BUILTIN_NAMES: &'static [&'static str] = &[
+        "antigravity",
+        "claude",
+        "cursor",
+        "codex",
+        "gemini",
+        "copilot",
+        "aider",
+        "opencode",
+        "terminal",
+        "macros",
+        "rust",
+        "python",
+        "typescript",
+        "javascript",
+        "scheme",
+        "c",
+        "cpp",
+        "go",
+        "zig",
+        "java",
+        "ruby",
+        "lua",
+        "html",
+        "css",
+        "json",
+        "config",
+        "sql",
+        "markdown",
+        "org",
+        "grid",
+        "hex",
+        "git",
+        "folder",
+        "search",
+        "web",
+        "help",
+        "debug",
+        "image",
+        "code",
+        "text",
+        "file",
+    ];
+
+    fn builtin_from_name(norm: &str) -> Option<Self> {
         match norm {
             "antigravity" | "agy" => Some(Self::Antigravity),
             "claude" | "claude-code" => Some(Self::Claude),
@@ -275,8 +419,460 @@ impl TabIcon {
     }
 }
 
-type ScaledIconCache = HashMap<(&'static str, u32), Arc<RenderImage>>;
-type StackedIconCache = HashMap<([Option<&'static str>; 2], u32), Arc<RenderImage>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IconCacheKey {
+    Builtin(&'static str),
+    Custom(CustomIconId, IconAppearance),
+}
+
+type ScaledIconCache = HashMap<(IconCacheKey, u32), Arc<RenderImage>>;
+type StackedIconCache = HashMap<([Option<IconCacheKey>; 2], u32), Arc<RenderImage>>;
+
+static SCALED_ICON_CACHE: OnceLock<Mutex<ScaledIconCache>> = OnceLock::new();
+static STACKED_ICON_CACHE: OnceLock<Mutex<StackedIconCache>> = OnceLock::new();
+
+fn scaled_icon_cache() -> &'static Mutex<ScaledIconCache> {
+    SCALED_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stacked_icon_cache() -> &'static Mutex<StackedIconCache> {
+    STACKED_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn evict_custom_icon_from_caches(id: u32) {
+    if let Ok(mut guard) = scaled_icon_cache().lock() {
+        guard.retain(|(key, _), _| !matches!(key, IconCacheKey::Custom(cid, _) if cid.id == id));
+    }
+    if let Ok(mut guard) = stacked_icon_cache().lock() {
+        guard.retain(|(keys, _), _| {
+            !keys
+                .iter()
+                .flatten()
+                .any(|key| matches!(key, IconCacheKey::Custom(cid, _) if cid.id == id))
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BufferNameRule {
+    /// Exact match against normalized lowercased buffer name (e.g. `"*k8s*"`).
+    Exact(String),
+    /// Prefix + trailing `*` match for patterns like `"*k8s-*"`, `"*k8s:*"`, `"*k8s *"`.
+    StarPrefix(String),
+}
+
+impl BufferNameRule {
+    fn parse(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        // Treat `*foo-*`, `*foo:*`, `*foo *` as matching any `*foo-...*` buffer.
+        if let Some(stem) = lower.strip_suffix('*')
+            && stem.starts_with('*')
+            && stem.len() > 2
+            && matches!(stem.as_bytes().last(), Some(b'-' | b':' | b' ' | b'/'))
+        {
+            return Some(Self::StarPrefix(stem.to_string()));
+        }
+        Some(Self::Exact(lower))
+    }
+
+    fn matches(&self, bare_lower: &str) -> bool {
+        match self {
+            Self::Exact(exact) => bare_lower == exact,
+            Self::StarPrefix(prefix) => bare_lower.starts_with(prefix) && bare_lower.ends_with('*'),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CustomIconEntry {
+    handle: CustomIconId,
+    name: String,
+    dark: Arc<image::RgbaImage>,
+    light: Option<Arc<image::RgbaImage>>,
+    modes: Vec<String>,
+    buffers: Vec<BufferNameRule>,
+    buffer_prefixes: Vec<String>,
+    extensions: Vec<String>,
+    tier: Option<PluginTabTier>,
+}
+
+#[derive(Default)]
+struct CustomIconRegistry {
+    next_id: u32,
+    by_name: HashMap<String, u32>,
+    entries: HashMap<u32, CustomIconEntry>,
+    /// Registration order (newest last), so later registrations take precedence.
+    order: Vec<u32>,
+}
+
+static CUSTOM_ICON_REGISTRY: OnceLock<RwLock<CustomIconRegistry>> = OnceLock::new();
+
+fn custom_registry() -> &'static RwLock<CustomIconRegistry> {
+    CUSTOM_ICON_REGISTRY.get_or_init(|| RwLock::new(CustomIconRegistry::default()))
+}
+
+fn normalize_icon_name(raw: &str) -> String {
+    raw.trim().trim_start_matches(':').to_ascii_lowercase()
+}
+
+fn normalize_mode_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.strip_suffix("-mode").unwrap_or(&lower).to_string()
+}
+
+fn normalize_extension(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+/// Decode a custom raster image from disk into a 256×256 premultiplied RGBA8
+/// bitmap, optionally clipping it to the native Macros superellipse squircle.
+fn decode_custom_icon_image(path: &Path, squircle: bool) -> Result<Arc<image::RgbaImage>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read icon '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("icon path is not a file: '{}'", path.display()));
+    }
+    if meta.len() > MAX_CUSTOM_ICON_BYTES {
+        return Err(format!(
+            "icon '{}' exceeds maximum size of {} MiB",
+            path.display(),
+            MAX_CUSTOM_ICON_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed reading icon '{}': {e}", path.display()))?;
+    decode_custom_icon_bytes(&bytes, squircle)
+        .map_err(|e| format!("failed decoding icon '{}': {e}", path.display()))
+}
+
+/// Decode raster image bytes (PNG/WebP/JPEG/GIF) into a 256×256 premultiplied
+/// RGBA8 bitmap, preserving aspect ratio for non-square inputs and optionally
+/// applying the native Macros superellipse squircle alpha mask.
+fn decode_custom_icon_bytes(bytes: &[u8], squircle: bool) -> Result<Arc<image::RgbaImage>, String> {
+    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return Err("image has zero dimensions".to_string());
+    }
+    if w > MAX_CUSTOM_ICON_DIM || h > MAX_CUSTOM_ICON_DIM {
+        return Err(format!(
+            "image dimensions {w}x{h} exceed maximum {MAX_CUSTOM_ICON_DIM}x{MAX_CUSTOM_ICON_DIM}"
+        ));
+    }
+
+    let mut rgba = decoded.into_rgba8();
+    // Premultiply alpha before resizing to avoid dark halos around transparent edges.
+    for p in rgba.pixels_mut() {
+        let a = p[3] as u32;
+        p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+        p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+        p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+    }
+
+    let mut canvas = if w == ICON_SRC_DIM && h == ICON_SRC_DIM {
+        rgba
+    } else if w == h {
+        image::imageops::resize(
+            &rgba,
+            ICON_SRC_DIM,
+            ICON_SRC_DIM,
+            image::imageops::FilterType::CatmullRom,
+        )
+    } else {
+        // Fit inside 256×256 preserving aspect ratio, centered on transparent canvas.
+        let scale = (ICON_SRC_DIM as f32) / (w.max(h) as f32);
+        let new_w = ((w as f32 * scale).round() as u32).clamp(1, ICON_SRC_DIM);
+        let new_h = ((h as f32 * scale).round() as u32).clamp(1, ICON_SRC_DIM);
+        let resized =
+            image::imageops::resize(&rgba, new_w, new_h, image::imageops::FilterType::CatmullRom);
+        let mut bg = image::RgbaImage::new(ICON_SRC_DIM, ICON_SRC_DIM);
+        let ox = (ICON_SRC_DIM - new_w) / 2;
+        let oy = (ICON_SRC_DIM - new_h) / 2;
+        for y in 0..new_h {
+            for x in 0..new_w {
+                bg.put_pixel(ox + x, oy + y, *resized.get_pixel(x, y));
+            }
+        }
+        bg
+    };
+
+    if squircle {
+        for y in 0..ICON_SRC_DIM {
+            let py = y as f32 + 0.5;
+            for x in 0..ICON_SRC_DIM {
+                let px = x as f32 + 0.5;
+                let sd = squircle_sdf(px, py);
+                if sd >= 0.5 {
+                    continue;
+                }
+                let p = canvas.get_pixel_mut(x, y);
+                if sd <= -0.5 {
+                    *p = image::Rgba([0, 0, 0, 0]);
+                } else {
+                    let cov = (sd + 0.5).clamp(0.0, 1.0);
+                    p[0] = (p[0] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                    p[1] = (p[1] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                    p[2] = (p[2] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                    p[3] = (p[3] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    Ok(Arc::new(canvas))
+}
+
+/// Register (or update) a custom plugin/user icon in the process-wide registry.
+///
+/// Decodes and validates the image(s) immediately so GPUI paint closures never
+/// touch the filesystem. Re-registering an existing name updates its image and
+/// rules in place, bumping its revision and evicting stale scaled/stacked cache
+/// entries.
+pub fn register_custom_icon(spec: CustomIconSpec) -> Result<TabIcon, String> {
+    let name = normalize_icon_name(&spec.name);
+    if name.is_empty() {
+        return Err("icon name cannot be empty".to_string());
+    }
+    let dark = decode_custom_icon_image(&spec.path, spec.squircle)?;
+    let light = match &spec.light_path {
+        Some(lp) => Some(decode_custom_icon_image(lp, spec.squircle)?),
+        None => None,
+    };
+
+    let modes: Vec<String> = spec
+        .modes
+        .iter()
+        .map(|m| normalize_mode_name(m))
+        .filter(|m| !m.is_empty())
+        .collect();
+    let buffers: Vec<BufferNameRule> = spec
+        .buffers
+        .iter()
+        .filter_map(|b| BufferNameRule::parse(b))
+        .collect();
+    let buffer_prefixes: Vec<String> = spec
+        .buffer_prefixes
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let extensions: Vec<String> = spec
+        .extensions
+        .iter()
+        .map(|e| normalize_extension(e))
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    let mut reg = custom_registry()
+        .write()
+        .map_err(|_| "icon registry lock poisoned".to_string())?;
+    let (id, rev) = if let Some(&existing_id) = reg.by_name.get(&name) {
+        let next_rev = reg
+            .entries
+            .get(&existing_id)
+            .map_or(1, |e| e.handle.rev.wrapping_add(1));
+        reg.order.retain(|&x| x != existing_id);
+        reg.order.push(existing_id);
+        (existing_id, next_rev)
+    } else {
+        reg.next_id = reg.next_id.wrapping_add(1);
+        let id = reg.next_id;
+        reg.by_name.insert(name.clone(), id);
+        reg.order.push(id);
+        (id, 1)
+    };
+    let handle = CustomIconId { id, rev };
+    reg.entries.insert(
+        id,
+        CustomIconEntry {
+            handle,
+            name,
+            dark,
+            light,
+            modes,
+            buffers,
+            buffer_prefixes,
+            extensions,
+            tier: spec.tier,
+        },
+    );
+    drop(reg);
+    evict_custom_icon_from_caches(id);
+    Ok(TabIcon::Custom(handle))
+}
+
+/// Remove a custom icon by name from the registry and evict its cached frames.
+/// Returns `true` if an icon was removed.
+pub fn unregister_custom_icon(name: &str) -> bool {
+    let norm = normalize_icon_name(name);
+    let Ok(mut reg) = custom_registry().write() else {
+        return false;
+    };
+    let Some(id) = reg.by_name.remove(&norm) else {
+        return false;
+    };
+    reg.entries.remove(&id);
+    reg.order.retain(|&x| x != id);
+    drop(reg);
+    evict_custom_icon_from_caches(id);
+    true
+}
+
+/// Sorted list of all currently registered custom icon names.
+pub fn custom_icon_names() -> Vec<String> {
+    let Ok(reg) = custom_registry().read() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = reg.entries.values().map(|e| e.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// All available icon names (built-in canonical names plus registered custom
+/// icons, deduplicated and sorted).
+pub fn all_icon_names() -> Vec<String> {
+    let mut names: Vec<String> = TabIcon::BUILTIN_NAMES
+        .iter()
+        .map(|&s| s.to_string())
+        .collect();
+    for custom in custom_icon_names() {
+        if !names.contains(&custom) {
+            names.push(custom);
+        }
+    }
+    names.sort();
+    names
+}
+
+fn lookup_custom_icon_by_name(norm: &str) -> Option<TabIcon> {
+    let reg = custom_registry().read().ok()?;
+    let &id = reg.by_name.get(norm)?;
+    reg.entries.get(&id).map(|e| TabIcon::Custom(e.handle))
+}
+
+fn lookup_custom_rgba(
+    cid: CustomIconId,
+    appearance: IconAppearance,
+) -> Option<Arc<image::RgbaImage>> {
+    let reg = custom_registry().read().ok()?;
+    let entry = reg.entries.get(&cid.id)?;
+    let img = match appearance {
+        IconAppearance::Light => entry.light.as_ref().unwrap_or(&entry.dark),
+        IconAppearance::Dark => &entry.dark,
+    };
+    Some(Arc::clone(img))
+}
+
+fn custom_icon_for_mode(mode: &str) -> Option<TabIcon> {
+    let norm = normalize_mode_name(mode);
+    if norm.is_empty() || norm == "fundamental" {
+        return None;
+    }
+    let reg = custom_registry().read().ok()?;
+    for &id in reg.order.iter().rev() {
+        if let Some(entry) = reg.entries.get(&id)
+            && entry.modes.iter().any(|m| m == &norm)
+        {
+            return Some(TabIcon::Custom(entry.handle));
+        }
+    }
+    None
+}
+
+fn custom_icon_for_buffer_name(bare_name: &str) -> Option<TabIcon> {
+    let bare_lower = bare_name.trim().to_ascii_lowercase();
+    if bare_lower.is_empty() {
+        return None;
+    }
+    let reg = custom_registry().read().ok()?;
+    for &id in reg.order.iter().rev() {
+        if let Some(entry) = reg.entries.get(&id)
+            && (entry.buffers.iter().any(|r| r.matches(&bare_lower))
+                || entry
+                    .buffer_prefixes
+                    .iter()
+                    .any(|p| bare_lower.starts_with(p)))
+        {
+            return Some(TabIcon::Custom(entry.handle));
+        }
+    }
+    None
+}
+
+fn custom_icon_for_path_or_name(path_or_name: &str) -> Option<TabIcon> {
+    let file_name = Path::new(path_or_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path_or_name);
+    let lower_name = file_name.to_ascii_lowercase();
+    let ext = Path::new(&lower_name).extension().and_then(|e| e.to_str());
+    let reg = custom_registry().read().ok()?;
+    for &id in reg.order.iter().rev() {
+        let Some(entry) = reg.entries.get(&id) else {
+            continue;
+        };
+        if entry.extensions.is_empty() {
+            continue;
+        }
+        for pat in &entry.extensions {
+            if pat.contains('.') {
+                if lower_name == *pat || lower_name.ends_with(&format!(".{pat}")) {
+                    return Some(TabIcon::Custom(entry.handle));
+                }
+            } else if ext == Some(pat.as_str()) {
+                return Some(TabIcon::Custom(entry.handle));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a plugin-declared tab visibility tier for a buffer from any custom
+/// icon whose `modes`, `buffers`, or `buffer_prefixes` match it.
+pub fn resolve_custom_tab_tier(
+    name: &str,
+    major_mode: &str,
+    special_mode: Option<&str>,
+) -> Option<PluginTabTier> {
+    let reg = custom_registry().read().ok()?;
+    if reg.entries.is_empty() {
+        return None;
+    }
+    let sm = special_mode.map(normalize_mode_name);
+    let mm = normalize_mode_name(major_mode);
+    let bare_lower = normalize_buffer_name(name).to_ascii_lowercase();
+
+    for &id in reg.order.iter().rev() {
+        let Some(entry) = reg.entries.get(&id) else {
+            continue;
+        };
+        let Some(tier) = entry.tier else {
+            continue;
+        };
+        if let Some(ref s) = sm
+            && !s.is_empty()
+            && entry.modes.iter().any(|m| m == s)
+        {
+            return Some(tier);
+        }
+        if !bare_lower.is_empty()
+            && (entry.buffers.iter().any(|r| r.matches(&bare_lower))
+                || entry
+                    .buffer_prefixes
+                    .iter()
+                    .any(|p| bare_lower.starts_with(p)))
+        {
+            return Some(tier);
+        }
+        if !mm.is_empty() && mm != "fundamental" && entry.modes.iter().any(|m| m == &mm) {
+            return Some(tier);
+        }
+    }
+    None
+}
 
 const ICON_SRC_DIM: u32 = 256;
 
@@ -298,17 +894,27 @@ fn squircle_sdf(x: f32, y: f32) -> f32 {
     (1.0 - f) * RADIUS / gmag
 }
 
-/// Load a bundled 256×256 full-color PNG icon as premultiplied RGBA8 scaled to
-/// `px_size` for the given theme `appearance`.
+/// Load a 256×256 full-color icon (bundled PNG or registered custom plugin
+/// image) as premultiplied RGBA8 scaled to `px_size` for the given `appearance`.
 fn load_premultiplied_rgba(
     icon: TabIcon,
     px_size: u32,
     appearance: IconAppearance,
 ) -> Option<image::RgbaImage> {
-    let bytes = crate::assets::Assets
-        .load(icon.asset_path_for(appearance))
-        .ok()
-        .flatten()?;
+    if let TabIcon::Custom(cid) = icon {
+        let src = lookup_custom_rgba(cid, appearance)?;
+        if src.width() == px_size && src.height() == px_size {
+            return Some((*src).clone());
+        }
+        return Some(image::imageops::resize(
+            src.as_ref(),
+            px_size,
+            px_size,
+            image::imageops::FilterType::CatmullRom,
+        ));
+    }
+    let path = icon.asset_path_for(appearance)?;
+    let bytes = crate::assets::Assets.load(path).ok().flatten()?;
     let mut rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .ok()?
         .into_rgba8();
@@ -499,12 +1105,11 @@ fn load_stacked_tab_icons(
     appearance: IconAppearance,
 ) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
-    let key_paths: [Option<&'static str>; 2] = [
-        icons.first().map(|i| i.asset_path_for(appearance)),
-        icons.get(1).map(|i| i.asset_path_for(appearance)),
+    let key_paths: [Option<IconCacheKey>; 2] = [
+        icons.first().and_then(|i| i.cache_key(appearance)),
+        icons.get(1).and_then(|i| i.cache_key(appearance)),
     ];
-    static STACK_CACHE: OnceLock<Mutex<StackedIconCache>> = OnceLock::new();
-    let cache = STACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = stacked_icon_cache();
     if let Ok(guard) = cache.lock()
         && let Some(hit) = guard.get(&(key_paths, device_px))
     {
@@ -583,9 +1188,9 @@ fn load_stacked_tab_icons(
     Some(render_img)
 }
 
-/// Decode a bundled 256×256 PNG icon and high-quality downsample in
-/// premultiplied alpha to exact `device_px × device_px` device pixels, cached
-/// per `(asset_path, device_px)`.
+/// Decode a 256×256 icon (built-in PNG or custom plugin image) and high-quality
+/// downsample in premultiplied alpha to exact `device_px × device_px` device
+/// pixels, cached per `(cache_key, device_px)`.
 ///
 /// GPUI's GPU image atlas samples textures with single-level bilinear filtering
 /// (no mipmaps), so painting a 256×256 PNG directly into a 44×44 Retina rect
@@ -597,11 +1202,10 @@ fn load_scaled_tab_icon(
     appearance: IconAppearance,
 ) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
-    let path = icon.asset_path_for(appearance);
-    static CACHE: OnceLock<Mutex<ScaledIconCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = icon.cache_key(appearance)?;
+    let cache = scaled_icon_cache();
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&(path, device_px))
+        && let Some(hit) = guard.get(&(cache_key, device_px))
     {
         return Some(hit.clone());
     }
@@ -611,7 +1215,7 @@ fn load_scaled_tab_icon(
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert((path, device_px), render_img.clone());
+        guard.insert((cache_key, device_px), render_img.clone());
     }
     Some(render_img)
 }
@@ -679,6 +1283,8 @@ pub struct TabIconInput<'a> {
     pub is_grid: bool,
     pub is_hex: bool,
     pub active_agent: Option<AiAgent>,
+    /// Explicit per-buffer icon name override (set via `(set-buffer-icon …)`).
+    pub explicit_icon: Option<&'a str>,
 }
 
 /// Strip a leading multiplexer `host:` prefix and any trailing `<N>` buffer
@@ -900,6 +1506,14 @@ fn icon_from_filename_or_ext(path_or_name: &str) -> Option<TabIcon> {
 
 /// Resolve the [`TabIcon`] for a buffer from its live metadata.
 pub fn resolve_tab_icon(input: TabIconInput<'_>) -> TabIcon {
+    // 0. Explicit per-buffer override (`(set-buffer-icon …)`), accepting both
+    //    plugin-registered custom icon names and built-in icon names.
+    if let Some(explicit) = input.explicit_icon
+        && let Some(icon) = TabIcon::from_name(explicit)
+    {
+        return icon;
+    }
+
     // 1. Terminal buffers: prefer the active AI coding agent's real brand icon,
     //    then fall back to the generic terminal squircle.
     if input.is_terminal {
@@ -920,31 +1534,46 @@ pub fn resolve_tab_icon(input: TabIconInput<'_>) -> TabIcon {
         return TabIcon::Hex;
     }
 
-    // 3. Explicit special mode (e.g. magit, dired, help, grep, skim, plot).
-    if let Some(special) = input.special_mode
-        && let Some(icon) = icon_from_special_or_mode(special)
-    {
-        return icon;
+    // 3. Explicit special mode (plugin-defined first, then built-in e.g. magit, dired).
+    if let Some(special) = input.special_mode {
+        if let Some(icon) = custom_icon_for_mode(special) {
+            return icon;
+        }
+        if let Some(icon) = icon_from_special_or_mode(special) {
+            return icon;
+        }
     }
 
     let bare_name = normalize_buffer_name(input.name);
 
-    // 4. Special `*...*` buffer names (e.g. *scratch*, *Messages*, *magit*).
+    // 4. Buffer name rules (plugin-defined first, then built-in `*...*` buffers).
+    if let Some(icon) = custom_icon_for_buffer_name(bare_name) {
+        return icon;
+    }
     if let Some(icon) = icon_from_special_buffer_name(bare_name) {
         return icon;
     }
 
-    // 5. File path / buffer filename extension.
-    if let Some(path) = input.path
-        && let Some(icon) = icon_from_filename_or_ext(path)
-    {
+    // 5. File path / buffer filename extension (plugin-defined first, then built-in).
+    if let Some(path) = input.path {
+        if let Some(icon) = custom_icon_for_path_or_name(path) {
+            return icon;
+        }
+        if let Some(icon) = icon_from_filename_or_ext(path) {
+            return icon;
+        }
+    }
+    if let Some(icon) = custom_icon_for_path_or_name(bare_name) {
         return icon;
     }
     if let Some(icon) = icon_from_filename_or_ext(bare_name) {
         return icon;
     }
 
-    // 6. Major mode fallback (e.g. `M-x rust-mode` on an untitled buffer).
+    // 6. Major mode fallback (plugin-defined first, then built-in e.g. `M-x rust-mode`).
+    if let Some(icon) = custom_icon_for_mode(input.major_mode) {
+        return icon;
+    }
     if let Some(icon) = icon_from_special_or_mode(input.major_mode) {
         return icon;
     }
@@ -963,7 +1592,9 @@ mod tests {
         let renderer = gpui::SvgRenderer::new(registry.clone());
         for &icon in TabIcon::ALL {
             for appearance in [IconAppearance::Dark, IconAppearance::Light] {
-                let path = icon.asset_path_for(appearance);
+                let path = icon
+                    .asset_path_for(appearance)
+                    .expect("bundled icon must have an asset path");
                 let bytes = registry
                     .load(path)
                     .unwrap_or_else(|| panic!("missing bundled tab icon asset: {path}"));
@@ -1032,11 +1663,11 @@ mod tests {
     fn macros_icon_uses_light_variant_in_light_mode() {
         assert_eq!(
             TabIcon::Macros.asset_path_for(IconAppearance::Dark),
-            "icons/tabs/macros.png"
+            Some("icons/tabs/macros.png")
         );
         assert_eq!(
             TabIcon::Macros.asset_path_for(IconAppearance::Light),
-            "icons/tabs/macros-light.png"
+            Some("icons/tabs/macros-light.png")
         );
 
         let dark_px = load_premultiplied_rgba(TabIcon::Macros, 44, IconAppearance::Dark).unwrap();
@@ -1232,5 +1863,226 @@ mod tests {
         assert_eq!(TabIcon::from_name("dired"), Some(TabIcon::Folder));
         assert_eq!(TabIcon::from_name("browser"), Some(TabIcon::Web));
         assert_eq!(TabIcon::from_name("unknown-icon-xyz"), None);
+    }
+
+    fn write_solid_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
+        img.save_with_format(path, image::ImageFormat::Png)
+            .expect("write test PNG");
+    }
+
+    struct CustomIconGuard(String);
+    impl Drop for CustomIconGuard {
+        fn drop(&mut self) {
+            unregister_custom_icon(&self.0);
+        }
+    }
+
+    #[test]
+    fn custom_plugin_icon_decodes_masks_scales_stacks_and_reloads() {
+        let dir =
+            std::env::temp_dir().join(format!("macros-custom-icon-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dark_path = dir.join("k8s-dark.png");
+        let light_path = dir.join("k8s-light.png");
+        let updated_path = dir.join("k8s-v2.png");
+        write_solid_png(&dark_path, 64, 64, [30, 80, 220, 255]);
+        write_solid_png(&light_path, 64, 32, [235, 240, 250, 255]);
+        write_solid_png(&updated_path, 64, 64, [20, 190, 90, 255]);
+
+        let icon_name = "test-plugin-k8s-render";
+        let _guard = CustomIconGuard(icon_name.to_string());
+
+        let icon = register_custom_icon(CustomIconSpec {
+            name: icon_name.into(),
+            path: dark_path.clone(),
+            light_path: Some(light_path.clone()),
+            squircle: true,
+            modes: vec!["test-k8s-mode".into()],
+            buffers: vec!["*test-k8s*".into(), "*test-k8s-*".into()],
+            buffer_prefixes: vec!["*test-k8s:".into()],
+            extensions: vec!["testkube".into(), "testk8s.yaml".into()],
+            tier: Some(PluginTabTier::Primary),
+        })
+        .expect("custom icon registration should succeed");
+
+        assert!(matches!(icon, TabIcon::Custom(_)));
+        assert_eq!(TabIcon::from_name(icon_name), Some(icon));
+        assert_eq!(TabIcon::from_name(&format!(":{icon_name}")), Some(icon));
+        assert!(custom_icon_names().contains(&icon_name.to_string()));
+        assert!(all_icon_names().contains(&icon_name.to_string()));
+
+        // Squircle masking makes extreme corners transparent while keeping center opaque.
+        let dark_px = load_premultiplied_rgba(icon, 44, IconAppearance::Dark).unwrap();
+        assert_eq!(dark_px.get_pixel(0, 0)[3], 0, "corner should be masked out");
+        let center_dark = dark_px.get_pixel(22, 22);
+        assert_eq!(center_dark[3], 255);
+        assert!(center_dark[2] > 200 && center_dark[0] < 60);
+
+        // Light variant is non-square (64x32), so letterboxed vertically inside 256x256.
+        let light_px = load_premultiplied_rgba(icon, 44, IconAppearance::Light).unwrap();
+        let center_light = light_px.get_pixel(22, 22);
+        assert!(center_light[0] > 210 && center_light[1] > 210 && center_light[2] > 220);
+        assert_eq!(
+            light_px.get_pixel(22, 2)[3],
+            0,
+            "non-square light icon should preserve aspect ratio with transparent vertical padding"
+        );
+
+        // 1:1 Retina scaling and mixed custom + built-in receding stack compositing work.
+        let scaled = load_scaled_tab_icon(icon, 44, IconAppearance::Dark).unwrap();
+        assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
+        let stacked =
+            load_stacked_tab_icons(&[icon, TabIcon::Terminal], 44, IconAppearance::Dark).unwrap();
+        assert_eq!(stacked.size(0).width.0, 44);
+        assert!(stacked.size(0).height.0 > 44);
+
+        // Resolution across special mode, exact/wildcard/prefix buffer names, extensions, major mode, and explicit override.
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "*other*",
+                special_mode: Some("test-k8s-mode"),
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "devbox:*test-k8s*<2>",
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "*test-k8s-pods*",
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "*test-k8s: default*",
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "cluster.testkube",
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "deploy.testk8s.yaml",
+                path: Some("/tmp/deploy.testk8s.yaml"),
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "[No Name]",
+                major_mode: "test-k8s",
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "main.rs",
+                major_mode: "rust",
+                explicit_icon: Some(icon_name),
+                ..Default::default()
+            }),
+            icon
+        );
+        assert_eq!(
+            resolve_custom_tab_tier("*test-k8s-pods*", "fundamental", None),
+            Some(PluginTabTier::Primary)
+        );
+        assert_eq!(
+            resolve_custom_tab_tier("*unmatched*", "fundamental", Some("test-k8s-mode")),
+            Some(PluginTabTier::Primary)
+        );
+
+        // Live reload under the same name bumps revision and updates rendered pixels.
+        let reloaded = register_custom_icon(CustomIconSpec {
+            name: icon_name.into(),
+            path: updated_path,
+            light_path: None,
+            squircle: true,
+            modes: vec!["test-k8s-mode".into()],
+            buffers: vec![],
+            buffer_prefixes: vec![],
+            extensions: vec![],
+            tier: None,
+        })
+        .unwrap();
+        assert_ne!(reloaded, icon, "re-registering should bump revision");
+        let reloaded_px = load_premultiplied_rgba(reloaded, 44, IconAppearance::Dark).unwrap();
+        let center_v2 = reloaded_px.get_pixel(22, 22);
+        assert!(
+            center_v2[1] > 160 && center_v2[2] < 120,
+            "expected green pixels after reload, got {center_v2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_icon_registration_validates_inputs() {
+        let dir =
+            std::env::temp_dir().join(format!("macros-custom-icon-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_bytes = dir.join("corrupt.png");
+        std::fs::write(&bad_bytes, b"not an image").unwrap();
+
+        assert!(
+            register_custom_icon(CustomIconSpec {
+                name: "   ".into(),
+                path: bad_bytes.clone(),
+                light_path: None,
+                squircle: true,
+                modes: vec![],
+                buffers: vec![],
+                buffer_prefixes: vec![],
+                extensions: vec![],
+                tier: None,
+            })
+            .is_err()
+        );
+        assert!(
+            register_custom_icon(CustomIconSpec {
+                name: "test-missing-icon".into(),
+                path: dir.join("does-not-exist.png"),
+                light_path: None,
+                squircle: true,
+                modes: vec![],
+                buffers: vec![],
+                buffer_prefixes: vec![],
+                extensions: vec![],
+                tier: None,
+            })
+            .is_err()
+        );
+        assert!(
+            register_custom_icon(CustomIconSpec {
+                name: "test-corrupt-icon".into(),
+                path: bad_bytes,
+                light_path: None,
+                squircle: true,
+                modes: vec![],
+                buffers: vec![],
+                buffer_prefixes: vec![],
+                extensions: vec![],
+                tier: None,
+            })
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

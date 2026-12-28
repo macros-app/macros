@@ -881,6 +881,9 @@ pub(crate) fn load_plugin_all_windows(plugin: &SavedPlugin, cx: &mut App) -> Res
     if editors.is_empty() {
         let dir = crate::plugins::plugin_dir(plugin);
         let manifest = crate::plugins::load_manifest(&dir, &plugin.id);
+        if plugin.enabled && dir.is_dir() {
+            let _ = crate::plugins::register_manifest_icons(&plugin.id, &dir, &manifest);
+        }
         if cx.has_global::<PluginRegistry>() {
             cx.update_global::<PluginRegistry, _>(|reg, _| {
                 reg.register_manifest(plugin.id.clone(), manifest);
@@ -933,6 +936,12 @@ pub(crate) fn set_plugin_enabled_all_windows(id: &str, enabled: bool, cx: &mut A
             .try_global::<PluginRegistry>()
             .and_then(|r| r.statuses.get(id))
             .is_some_and(|s| matches!(s, PluginStatus::Loaded));
+        let manifest = cx
+            .try_global::<PluginRegistry>()
+            .and_then(|r| r.manifests.get(id).cloned());
+        if let Some(manifest) = manifest {
+            crate::plugins::unregister_manifest_icons(id, &manifest);
+        }
         if cx.has_global::<PluginRegistry>() {
             cx.update_global::<PluginRegistry, _>(|reg, _| {
                 reg.statuses.insert(
@@ -979,10 +988,14 @@ pub(crate) fn remove_plugin_all_windows(id: &str, cx: &mut App) -> String {
         return format!("Removed \"{id}\" from settings, but failed to delete folder: {err}");
     }
     if cx.has_global::<PluginRegistry>() {
+        let mut removed_manifest = None;
         cx.update_global::<PluginRegistry, _>(|reg, _| {
             reg.statuses.remove(id);
-            reg.manifests.remove(id);
+            removed_manifest = reg.manifests.remove(id);
         });
+        if let Some(manifest) = removed_manifest {
+            crate::plugins::unregister_manifest_icons(id, &manifest);
+        }
     }
     cx.refresh_windows();
     format!("Removed plugin \"{id}\" (restart Macros to fully unload if it was active)")

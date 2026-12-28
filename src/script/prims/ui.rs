@@ -60,4 +60,63 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     }
     // `(open-settings)` — open (or focus) the native Settings GUI window.
     register_nullary(reg, queue, "open-settings", EditorCommand::OpenSettings);
+    // `(register-tab-icon name path light-path squircle modes buffers buffer-prefixes extensions tier)`
+    // Backing primitive for Scheme's `(define-icon …)`. Registers a custom
+    // raster icon (PNG/WebP/JPEG/GIF) for title-bar tabs, buffer headers, the
+    // buffer switcher, and `new-buffer-menu`.
+    {
+        let q = queue.clone();
+        reg.register_fn(
+            "register-tab-icon",
+            move |name: String,
+                  path: String,
+                  light_path: String,
+                  squircle: bool,
+                  StringList(modes): StringList,
+                  StringList(buffers): StringList,
+                  StringList(buffer_prefixes): StringList,
+                  StringList(extensions): StringList,
+                  tier_str: String| {
+                let expanded_path =
+                    std::path::PathBuf::from(crate::util::expand_tilde(path.trim()));
+                let expanded_light = {
+                    let t = light_path.trim();
+                    (!t.is_empty()).then(|| std::path::PathBuf::from(crate::util::expand_tilde(t)))
+                };
+                let tier = crate::tab_icons::PluginTabTier::parse(&tier_str);
+                q.push(EditorCommand::DefineTabIcon(Box::new(
+                    crate::tab_icons::CustomIconSpec {
+                        name,
+                        path: expanded_path,
+                        light_path: expanded_light,
+                        squircle,
+                        modes,
+                        buffers,
+                        buffer_prefixes,
+                        extensions,
+                        tier,
+                    },
+                )));
+            },
+        );
+    }
+    // `(undefine-icon name)` — remove a previously registered custom plugin/user
+    // tab icon by name and evict its cached frames.
+    register_unary(reg, queue, "undefine-icon", EditorCommand::UndefineTabIcon);
+    // `(set-buffer-icon name)` — set the explicit tab/header icon override on
+    // the active (or quiet-rendered) buffer using any built-in or plugin icon
+    // name. Pass `""` to clear the override and resume automatic detection.
+    register_unary(reg, queue, "set-buffer-icon", EditorCommand::SetBufferIcon);
+    // `(set-buffer-tab-tier tier)` — override the title-bar visibility tier
+    // (`"primary"`, `"companion"`, or `"internal"`) for the active (or
+    // quiet-rendered) buffer. Pass `""` to clear the override.
+    register_unary(
+        reg,
+        queue,
+        "set-buffer-tab-tier",
+        EditorCommand::SetBufferTabTier,
+    );
+    // `(tab-icon-names)` — return the sorted list of available tab icon names
+    // (all built-in canonical names plus registered custom plugin icons).
+    reg.register_fn("tab-icon-names", crate::tab_icons::all_icon_names);
 }

@@ -9,7 +9,7 @@ use crate::gui_settings::GuiSettingsState;
 use crate::plugins::{
     PluginOptionKind, PluginOptionSpec, PluginRegistry, PluginSource, PluginStatus, SavedPlugin,
     derive_plugin_id_from_path, derive_plugin_id_from_url, known_plugin_id_for_url, load_manifest,
-    plugin_dir,
+    manifest_display_icon, plugin_dir,
 };
 use crate::settings::{OptionValue, Settings};
 
@@ -453,6 +453,7 @@ impl SettingsWindow {
             .map(|r| r.effective_options(&plugin.id))
             .unwrap_or_else(|| manifest.options.clone());
 
+        let display_icon = manifest_display_icon(&plugin.id, &manifest);
         let display_name = manifest.display_name(&plugin.id).to_string();
         let version_badge = manifest.version.clone().or_else(|| match &plugin.source {
             PluginSource::Git { git_ref, .. } => git_ref.clone(),
@@ -532,6 +533,13 @@ impl SettingsWindow {
                             .size(px(12.))
                             .text_color(p.fg_muted),
                     )
+                    .when_some(display_icon, |d, icon| {
+                        d.child(crate::tab_icons::render_tab_icon(
+                            icon,
+                            20.,
+                            !plugin.enabled,
+                        ))
+                    })
                     .child(
                         div()
                             .flex_1()

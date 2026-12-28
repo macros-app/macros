@@ -803,6 +803,18 @@ pub enum EditorCommand {
     SetOption(String, crate::settings::OptionValue),
     /// Declare a typed plugin option for the Settings GUI (via `define-option`).
     DefineOption(Box<crate::plugins::DefinedOption>),
+    /// Register (or update) a custom plugin/user tab and buffer-header icon
+    /// (via `define-icon` / `register-tab-icon`).
+    DefineTabIcon(Box<crate::tab_icons::CustomIconSpec>),
+    /// Remove a previously registered custom plugin/user tab icon by name.
+    UndefineTabIcon(String),
+    /// Set or clear (`""`) the explicit tab/header icon override on the active
+    /// (or quiet-redirected) buffer.
+    SetBufferIcon(String),
+    /// Set or clear (`""`) the explicit title-bar tab visibility tier
+    /// (`"primary"`, `"companion"`, `"internal"`) on the active (or
+    /// quiet-redirected) buffer.
+    SetBufferTabTier(String),
     Message(String),
     /// Bind a key sequence to a command in a named mode's keymap:
     /// `(define-key "steel" "ctrl-c ctrl-e" "eval-last-sexp")`.
