@@ -10,6 +10,12 @@
 (set-face "region" "#e8e8e8")            ; selection (alpha-blended in Cursor)
 (set-face "mode-line-bg" "#ececee")      ; outer chrome status bar
 (set-face "mode-line-fg" "#555555")      ; darker foreground
+(set-face "evil-normal" "#206595")       ; modal mode-line tag (<N>)
+(set-face-bold "evil-normal" #t)
+(set-face "evil-insert" "#2e7d32")       ; modal mode-line tag (<I>)
+(set-face-bold "evil-insert" #t)
+(set-face "evil-visual" "#8a3fa8")       ; modal mode-line tag (<V>/<L>/<B>/<S>)
+(set-face-bold "evil-visual" #t)
 (set-face "minibuffer-prompt" "#3c7cab") ; link / accent blue
 (set-face "dim" "#8e8e96")               ; line numbers
 (set-face "ghost" "#a3a9b5")             ; inline suggestion (ghost text): lighter than comments, cool tint

@@ -33,12 +33,13 @@
 (define (ml-text* s face) (ml--seg "lit" s face "" ""))
 
 ;; The default layout — identical to the Rust fallback:
-;;   -- name  (modes)  [project]  git:branch  lsp …  [progress]  E:n W:n
+;;   [<N>  ]--  name  (modes)  [project]  git:branch  lsp …  [progress]  E:n W:n
 ;; Reorder, drop, restyle, or add slots here to taste. Held in a global so a
 ;; module loaded later (e.g. a plugin) can contribute a segment via
 ;; `mode-line-add-segment` without restating the whole list.
 (define *mode-line-format*
- (list (ml-field 'modified)
+ (list (ml-field* 'evil-mode "" "" "  ")
+       (ml-field 'modified)
        "  "
        (ml-field 'buffer-name)
        "  ("

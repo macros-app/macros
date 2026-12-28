@@ -33,6 +33,7 @@ impl Editor {
     fn leave_helix(&mut self, cx: &mut Context<Self>) {
         if self.modal_helix {
             self.modal_helix = false;
+            self.mode_line_slots.remove("helix-select");
             if self.has_extra_cursors() {
                 self.mc_clear(cx);
             }
@@ -91,28 +92,37 @@ impl Editor {
         !matches!(self.evil, EvilState::Insert)
     }
 
-    /// Vim-style `-- MODE --` banner shown in the echo bar when no chord hint
-    /// is pending. None in Normal and when disabled — Normal is the resting
-    /// state and (like vim) shows nothing. The bar reverts to this whenever
-    /// `status` clears.
-    pub fn evil_mode_name(&self) -> Option<&'static str> {
-        // Helix keeps selections in Normal, so — unlike vim — show a persistent
-        // mode indicator there too (the echo row doubles as the modal banner), so
-        // it's obvious you're in Helix and not plain Emacs keys.
+    /// Abbreviated Emacs-evil-style modal state indicator (`<N>`, `<I>`, `<V>`,
+    /// `<L>`, `<B>`, `<S>`) and its theme face, shown in the buffer's mode line.
+    /// `None` when modal editing is disabled (plain Emacs keys).
+    pub fn evil_mode_indicator(&self) -> Option<(&'static str, &'static str)> {
+        if self.evil == EvilState::Disabled {
+            return None;
+        }
         if self.modal_helix {
-            return match self.evil {
-                EvilState::Disabled => None,
-                EvilState::Insert => Some("-- INSERT --"),
-                _ => Some("-- HELIX --"),
-            };
+            return Some(match self.evil {
+                EvilState::Disabled => unreachable!(),
+                EvilState::Insert => ("<I>", "evil-insert"),
+                EvilState::Visual => ("<V>", "evil-visual"),
+                EvilState::VisualLine => ("<L>", "evil-visual"),
+                EvilState::VisualBlock => ("<B>", "evil-visual"),
+                EvilState::Normal => {
+                    if self.mode_line_slots.contains_key("helix-select") {
+                        ("<S>", "evil-visual")
+                    } else {
+                        ("<N>", "evil-normal")
+                    }
+                }
+            });
         }
-        match self.evil {
-            EvilState::Disabled | EvilState::Normal => None,
-            EvilState::Insert => Some("-- Insert --"),
-            EvilState::Visual => Some("-- Visual --"),
-            EvilState::VisualLine => Some("-- Visual Line --"),
-            EvilState::VisualBlock => Some("-- Visual Block --"),
-        }
+        Some(match self.evil {
+            EvilState::Disabled => unreachable!(),
+            EvilState::Normal => ("<N>", "evil-normal"),
+            EvilState::Insert => ("<I>", "evil-insert"),
+            EvilState::Visual => ("<V>", "evil-visual"),
+            EvilState::VisualLine => ("<L>", "evil-visual"),
+            EvilState::VisualBlock => ("<B>", "evil-visual"),
+        })
     }
 
     pub(super) fn evil_enable(&mut self, cx: &mut Context<Self>) {
@@ -130,7 +140,7 @@ impl Editor {
         self.modal_helix = true;
         self.evil = EvilState::Normal;
         self.active.mark_active = false;
-        // Normal mode shows no banner, so confirm the switch in the echo area.
+        self.mode_line_slots.remove("helix-select");
         self.echo("Helix mode enabled", cx);
         cx.notify();
     }
@@ -139,6 +149,7 @@ impl Editor {
     pub(super) fn helix_disable(&mut self, cx: &mut Context<Self>) {
         self.modal_helix = false;
         self.evil = EvilState::Disabled;
+        self.mode_line_slots.remove("helix-select");
         if self.has_extra_cursors() {
             self.mc_clear(cx);
         }
@@ -198,6 +209,7 @@ impl Editor {
         self.evil = EvilState::Insert;
         self.vim.insert_acc.clear();
         self.active.mark_active = false;
+        self.mode_line_slots.remove("helix-select");
         cx.notify();
     }
 

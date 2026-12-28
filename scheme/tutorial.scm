@@ -285,8 +285,7 @@ and edit); in INSERT mode they type text.  You start in Normal mode.
 >> Press i, type a few words, then press Esc.  You are back in Normal mode, where
    h j k l move instead of typing.  When in doubt, press Esc.
 
-The mode banner at the bottom shows '-- Insert --' while inserting; Normal mode
-shows nothing (the resting state).
+The mode line shows <N> in Normal mode and <I> while inserting.
 
 
 * LESSON 1: MOVING AROUND

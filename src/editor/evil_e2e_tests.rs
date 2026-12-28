@@ -1380,3 +1380,97 @@ fn ex_q_bang_checks_real_buffers_across_workspace_windows(cx: &mut TestAppContex
         ":q! on the last real buffer across all windows must quit Macros"
     );
 }
+
+#[gpui::test]
+fn modal_state_shows_abbreviated_tag_in_mode_line_without_echo(cx: &mut TestAppContext) {
+    let ed = setup(cx, "hello world\nsecond line\n");
+    let first_seg = |ed: &Entity<Editor>, cx: &mut TestAppContext| {
+        ed.read_with(cx, |e, _| {
+            e.mode_line_segments()
+                .first()
+                .map(|(t, f)| (t.to_string(), f.as_ref().map(|s| s.to_string())))
+        })
+    };
+
+    // Plain Emacs mode: no modal tag, leads with the modified marker.
+    ed.update(cx, |e, cx| e.run_script_blocking("(evil-disable)", cx));
+    assert_eq!(first_seg(&ed, cx), Some(("--".into(), None)));
+
+    // Evil states: <N>, <I>, <V>, <L>, <B> in the mode line with per-state faces
+    // and no echo status banner.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(evil-mode)", cx);
+        e.status = SharedString::default();
+    });
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<N>  ".into(), Some("evil-normal".into())))
+    );
+    ed.update(cx, |e, cx| e.evil_insert_state(cx));
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<I>  ".into(), Some("evil-insert".into())))
+    );
+    assert!(ed.read_with(cx, |e, _| e.status.is_empty()));
+
+    ed.update(cx, |e, cx| e.evil_visual_state(cx));
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<V>  ".into(), Some("evil-visual".into())))
+    );
+    assert!(ed.read_with(cx, |e, _| e.status.is_empty()));
+
+    ed.update(cx, |e, cx| e.evil_visual_line_state(cx));
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<L>  ".into(), Some("evil-visual".into())))
+    );
+    ed.update(cx, |e, cx| e.evil_visual_block_state(cx));
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<B>  ".into(), Some("evil-visual".into())))
+    );
+    ed.update(cx, |e, cx| e.evil_normal_state(cx));
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<N>  ".into(), Some("evil-normal".into())))
+    );
+
+    // Helix states: <N>, <S> (toggle extend via `v`), <I>, back to <N> — none
+    // of them populate the echo bar.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(helix-mode)", cx);
+        e.status = SharedString::default();
+    });
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<N>  ".into(), Some("evil-normal".into())))
+    );
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(helix-toggle-extend)", cx);
+    });
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<S>  ".into(), Some("evil-visual".into())))
+    );
+    assert!(
+        ed.read_with(cx, |e, _| e.status.is_empty()),
+        "Helix select mode must not pop the bottom echo bar"
+    );
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(helix-insert-before)", cx);
+    });
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<I>  ".into(), Some("evil-insert".into())))
+    );
+    assert!(ed.read_with(cx, |e, _| e.status.is_empty()));
+
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(helix-normal-state)", cx);
+    });
+    assert_eq!(
+        first_seg(&ed, cx),
+        Some(("<N>  ".into(), Some("evil-normal".into())))
+    );
+}

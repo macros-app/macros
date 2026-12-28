@@ -10,6 +10,12 @@
 (set-face "region" "#40404099")          ; editor.selectionBackground (translucent gray)
 (set-face "mode-line-bg" "#242426")      ; outer chrome status bar
 (set-face "mode-line-fg" "#b8b8c0")      ; statusBar.foreground (full opacity for legibility)
+(set-face "evil-normal" "#87c3ff")       ; modal mode-line tag (<N>)
+(set-face-bold "evil-normal" #t)
+(set-face "evil-insert" "#8ec07c")       ; modal mode-line tag (<I>)
+(set-face-bold "evil-insert" #t)
+(set-face "evil-visual" "#e394dc")       ; modal mode-line tag (<V>/<L>/<B>/<S>)
+(set-face-bold "evil-visual" #t)
 (set-face "minibuffer-prompt" "#87c3ff")
 (set-face "dim" "#64646c")               ; editorLineNumber.foreground
 (set-face "ghost" "#5f6672")             ; inline suggestion (ghost text): dimmer than comments, cool tint

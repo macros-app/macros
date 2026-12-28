@@ -2503,7 +2503,15 @@ impl Editor {
                     .as_ref()
                     .map(|f| theme.color(f, base_fg))
                     .unwrap_or(base_fg);
-                title_row = title_row.child(div().flex().flex_none().text_color(color).child(text));
+                let bold = face.as_ref().is_some_and(|f| theme.is_bold(f));
+                title_row = title_row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .text_color(color)
+                        .when(bold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(text),
+                );
             }
             title_pill = title_pill
                 .flex_initial()

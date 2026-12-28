@@ -417,7 +417,8 @@ impl Workspace {
     /// mode line carrying the buffer/mode/diagnostic summary with the echo row
     /// below it; when `mode-line` is off (the default, since the mode line
     /// lives in each buffer's header), only the echo row is shown when there is
-    /// a live status message or Evil mode indicator to display.
+    /// a live status message to display (modal state lives in the mode line so
+    /// switching to Insert/Visual never pops an echo bar over the bottom line).
     pub(super) fn render_status_line(
         &self,
         colors: Colors,
@@ -437,15 +438,12 @@ impl Workspace {
         let foreground = theme.foreground();
         let editor = self.editor.read(cx);
         let message = editor.status.clone();
-        let evil_mode = editor.evil_mode_name();
 
         if !show_mode_line {
-            let echo_text = if !message.is_empty() {
-                message
-            } else {
-                SharedString::from(evil_mode?)
-            };
-            let mut row = echo_row(echo_text, foreground, chrome_bg);
+            if message.is_empty() {
+                return None;
+            }
+            let mut row = echo_row(message, foreground, chrome_bg);
             if !buffer_bevel {
                 row = row.border_t_1().border_color(divider_color);
             }
@@ -455,8 +453,8 @@ impl Workspace {
         // The mode-line content is defined in Scheme (`scheme/modeline.scm`) as an
         // ordered list of segments; the editor resolves it to `(text, face)` spans
         // against live state. We paint each span as its own colored child so a
-        // segment can carry its own face (e.g. the git slot), falling back to the
-        // default mode-line foreground.
+        // segment can carry its own face (e.g. the modal tag or git slot), falling
+        // back to the default mode-line foreground.
         let segments = editor.mode_line_segments();
         // Mode line: fixed-height strip carrying buffer/mode/diagnostic summary.
         // The echo message (e.g. the LSP diagnostic at point) lives on its own
@@ -479,18 +477,22 @@ impl Workspace {
                 .as_ref()
                 .map(|f| theme.color(f, colors.mode_line_fg))
                 .unwrap_or(colors.mode_line_fg);
-            mode_line = mode_line.child(div().flex().flex_none().text_color(color).child(text));
+            let bold = face.as_ref().is_some_and(|f| theme.is_bold(f));
+            mode_line = mode_line.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .text_color(color)
+                    .when(bold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                    .child(text),
+            );
         }
         // The echo row is always present so the layout never shifts when a
-        // pending-chord hint (or any status message) appears and clears. A live
-        // status message wins; otherwise we fall back to the evil mode name
-        // (Normal/Visual/Insert...) so the bar doubles as the modal indicator.
-        // With evil disabled and nothing pending we feed it a single space,
-        // which reserves exactly one line of height instead of collapsing.
+        // pending-chord hint (or any status message) appears and clears. With
+        // nothing pending we feed it a single space, which reserves exactly one
+        // line of height instead of collapsing.
         let echo_text = if !message.is_empty() {
             message
-        } else if let Some(name) = evil_mode {
-            SharedString::from(name)
         } else {
             SharedString::from(" ")
         };
@@ -602,5 +604,80 @@ mod tests {
             vcx.refresh().unwrap();
             vcx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn evil_and_helix_modes_do_not_show_bottom_echo_bar_when_mode_line_is_top(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        crate::editor::test_context(cx);
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(crate::editor::Editor::new);
+            Workspace::new(editor, cx)
+        });
+        vcx.run_until_parked();
+        let editor = ws.read_with(vcx, |w, _| w.editor());
+        editor.update(vcx, |ed, cx| {
+            for src in crate::runtime::startup_scripts() {
+                ed.run_script_blocking(src, cx);
+            }
+            ed.status = SharedString::default();
+        });
+
+        let has_bottom_status =
+            |ws: &gpui::Entity<Workspace>, vcx: &mut gpui::VisualTestContext| {
+                ws.update(vcx, |w, cx| {
+                    let theme = cx.global::<Theme>();
+                    let bg = theme.background();
+                    let colors = Colors {
+                        background: bg,
+                        mode_line_bg: theme.color("mode-line-bg", bg),
+                        mode_line_fg: theme.color("mode-line-fg", theme.foreground()),
+                        prompt_color: theme.color("minibuffer-prompt", theme.foreground()),
+                        cursor_color: theme.color("cursor", theme.foreground()),
+                        dim: theme.color("dim", theme.foreground()),
+                    };
+                    w.render_status_line(colors, cx).is_some()
+                })
+            };
+
+        // Default mode-line-position is "top": entering Evil Normal, Insert,
+        // or Visual must not spawn the bottom echo bar.
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking("(evil-mode)", cx);
+            ed.status = SharedString::default();
+        });
+        assert!(!has_bottom_status(&ws, vcx));
+
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking("(evil-insert-state)", cx);
+        });
+        assert!(!has_bottom_status(&ws, vcx));
+
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking("(evil-visual-state)", cx);
+        });
+        assert!(!has_bottom_status(&ws, vcx));
+
+        // Same for Helix Normal, Select (`v`), and Insert.
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking("(helix-mode)", cx);
+            ed.status = SharedString::default();
+        });
+        assert!(!has_bottom_status(&ws, vcx));
+
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking("(helix-toggle-extend)", cx);
+        });
+        assert!(!has_bottom_status(&ws, vcx));
+
+        // An actual status message still appears in the echo bar.
+        editor.update(vcx, |ed, cx| {
+            ed.status = SharedString::from("Wrote file");
+            cx.notify();
+        });
+        assert!(has_bottom_status(&ws, vcx));
     }
 }

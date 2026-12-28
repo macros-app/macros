@@ -23,7 +23,8 @@ pub enum MlField {
     /// The active mode names, space-joined, then `Narrow` while the buffer
     /// is narrowed (as Emacs shows it).
     Modes,
-    /// The evil (modal) state name — "Normal"/"Insert"/…, "" when evil is off.
+    /// The evil/helix modal state tag (`<N>`, `<I>`, `<V>`, `<L>`, `<B>`, `<S>`),
+    /// "" when modal editing is off.
     EvilMode,
     /// Ready language-server names, space-joined.
     Lsp,
@@ -68,10 +69,11 @@ impl MlSeg {
 
 /// The built-in mode-line layout, used before `scheme/modeline.scm` installs its
 /// own (and whenever no config does). Mirrors that file's default so behavior is
-/// identical with or without Scheme: `-- name (modes) [project] git:branch lsp … E:n W:n`.
+/// identical with or without Scheme: `[<N>  ]--  name  (modes)  [project]  git:branch  lsp …  E:n W:n`.
 pub(super) fn default_mode_line_format() -> Vec<MlSeg> {
     use MlField::*;
     vec![
+        MlSeg::new(EvilMode, None, "", "  "),
         MlSeg::new(Modified, None, "", ""),
         MlSeg::new(Literal("  ".into()), None, "", ""),
         MlSeg::new(BufferName, None, "", ""),
@@ -150,6 +152,7 @@ impl Editor {
         self.mode_line_format
             .iter()
             .filter_map(|seg| {
+                let mut dynamic_face: Option<SharedString> = None;
                 let value = match &seg.field {
                     MlField::Literal(s) => s.clone(),
                     // Emacs's `%%` / `%*` for a read-only buffer.
@@ -194,7 +197,12 @@ impl Editor {
                     }
                     MlField::EvilMode => {
                         if is_selected {
-                            self.evil_mode_name().unwrap_or("").to_string()
+                            if let Some((label, face)) = self.evil_mode_indicator() {
+                                dynamic_face = Some(SharedString::from(face));
+                                label.to_string()
+                            } else {
+                                String::new()
+                            }
                         } else {
                             String::new()
                         }
@@ -249,7 +257,7 @@ impl Editor {
                     return None;
                 }
                 let text = format!("{}{value}{}", seg.prefix, seg.suffix);
-                Some((text.into(), seg.face.clone()))
+                Some((text.into(), seg.face.clone().or(dynamic_face)))
             })
             .collect()
     }
@@ -297,9 +305,12 @@ mod tests {
     #[test]
     fn default_mode_line_format_is_the_known_layout() {
         let segs = default_mode_line_format();
-        // Leads with the modified marker and ends with the diagnostics field,
-        // then the grid fields (all empty outside a grid).
-        assert!(matches!(segs.first().unwrap().field, MlField::Modified));
+        // Leads with the optional modal tag (`<N>`/`<I>`/…, omitted in plain
+        // Emacs mode) then the modified marker, and ends with diagnostics +
+        // grid fields (all empty outside a grid).
+        assert!(matches!(segs.first().unwrap().field, MlField::EvilMode));
+        assert_eq!(segs.first().unwrap().suffix, "  ");
+        assert!(matches!(segs[1].field, MlField::Modified));
         assert!(matches!(segs[segs.len() - 4].field, MlField::Diagnostics));
         assert!(matches!(segs[segs.len() - 3].field, MlField::GridCell));
         assert!(matches!(segs[segs.len() - 2].field, MlField::GridFilter));

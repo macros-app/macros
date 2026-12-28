@@ -65,10 +65,15 @@
 ;; --- select mode (extend) --------------------------------------------------
 ;; `v` toggles "extend": motions keep each selection's anchor and move only its
 ;; head, growing the selection instead of replacing it (Helix's select mode).
+;; Mode indication lives in the buffer mode line (`<S>` via the `evil-mode`
+;; field), never the bottom echo bar, so toggling `v` never shifts the viewport.
 (define *helix-extend* #f)
+(define (helix-set-extend! on)
+  (when (not (equal? *helix-extend* on))
+    (set! *helix-extend* on)
+    (set-mode-line-slot "helix-select" (if on "1" ""))))
 (define (helix-toggle-extend)
-  (set! *helix-extend* (not *helix-extend*))
-  (message (if *helix-extend* "-- SELECT (extend) --" "")))
+  (helix-set-extend! (not *helix-extend*)))
 
 ;; Selections are stored exclusive — a forward selection's head sits one PAST
 ;; its last char — but in Helix the cursor is ON that last char. This is the
@@ -235,8 +240,7 @@
 ;; Escape — leave select (extend) mode. Like Helix it keeps the selections:
 ;; `;` collapses them, `,` drops all but the primary.
 (define (helix-escape)
-  (when *helix-extend* (message ""))
-  (set! *helix-extend* #f))
+  (helix-set-extend! #f))
 
 ;; --- yank / delete / change ------------------------------------------------
 ;; Selection ranges in document order, deduped trivially by sort.
@@ -252,7 +256,7 @@
 
 ;; `y` — copy every selection and report how many.
 (define (helix-yank)
-  (set! *helix-extend* #f)          ; d / c / y leave select mode, as in Helix
+  (helix-set-extend! #f)            ; d / c / y leave select mode, as in Helix
   (let ((ranges (helix-ranges-asc)))
     (helix-copy-ranges ranges)
     (message (string-append (number->string (length ranges)) " selection(s) yanked"))))
@@ -284,7 +288,7 @@
 ;; high-offset-first so earlier edits don't shift later ranges; the resulting
 ;; cursors are computed up front from the snapshot.
 (define (helix-delete-core)
-  (set! *helix-extend* #f)
+  (helix-set-extend! #f)
   (let* ((asc  (helix-merge-ranges (helix-ranges-asc)))
          (desc (helix-sort asc (lambda (x y) (> (car x) (car y))))))
     (when (not (null? asc))
@@ -300,13 +304,13 @@
 ;; switch to Insert. Typed text replicates to every cursor (multiple-cursors).
 ;; Entering Insert always leaves select mode.
 (define (helix-insert-before)
-  (set! *helix-extend* #f)
+  (helix-set-extend! #f)
   (helix-set! (map (lambda (s) (let ((m (min (car s) (cdr s)))) (cons m m))) (helix-selections)))
   (evil-insert-state))
 ;; `a` — after the selection; a bare cursor appends after the char under it
 ;; (but not past the line end).
 (define (helix-append-after)
-  (set! *helix-extend* #f)
+  (helix-set-extend! #f)
   (helix-set!
    (map (lambda (s)
           (let* ((a (car s)) (h (cdr s))
@@ -322,12 +326,12 @@
 ;; active selection, so after `w`/`x` a plain move-end-of-line + newline would
 ;; delete the selected text (and `x o` wiped two lines).
 (define (helix-open-below)
-  (set! *helix-extend* #f)
+  (helix-set-extend! #f)
   (let* ((s (car (helix-selections))) (le (line-end-pos (helix-cursor s))))
     (helix-set! (list (cons le le))))
   (newline) (evil-insert-state))
 (define (helix-open-above)
-  (set! *helix-extend* #f)
+  (helix-set-extend! #f)
   (let* ((s (car (helix-selections))) (ls (line-start-pos (min (car s) (cdr s)))))
     (helix-set! (list (cons ls ls))))
   (open-line) (evil-insert-state))
@@ -335,7 +339,7 @@
 ;; `I` / `A` — collapse each selection to its line's first non-blank / end,
 ;; then insert; typed text lands on every line at once (multiple-cursors).
 (define (helix-insert-line-start)
-  (set! *helix-extend* #f)
+  (helix-set-extend! #f)
   (helix-set!
    (map (lambda (s)
           (let* ((c (min (car s) (cdr s)))
@@ -344,7 +348,7 @@
         (helix-selections)))
   (evil-insert-state))
 (define (helix-append-line-end)
-  (set! *helix-extend* #f)
+  (helix-set-extend! #f)
   (helix-set!
    (map (lambda (s) (let ((le (line-end-pos (helix-cursor s)))) (cons le le)))
         (helix-selections)))
