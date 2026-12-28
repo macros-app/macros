@@ -36,7 +36,6 @@ struct Text {
 }
 
 pub struct HexPrepaint {
-    background: PaintQuad,
     /// Row highlight, selection, cursor: under the text.
     under: Vec<PaintQuad>,
     texts: Vec<Text>,
@@ -240,7 +239,6 @@ impl Element for HexElement {
         let rows_y = header_h;
 
         let mut p = HexPrepaint {
-            background: PaintQuad::new(bounds).background(pal.bg),
             under: Vec::new(),
             texts: Vec::new(),
             over: Vec::new(),
@@ -532,7 +530,6 @@ impl Element for HexElement {
                 ..Default::default()
             }),
             |window| {
-                window.paint_quad(p.background.clone());
                 for q in p.under.drain(..) {
                     window.paint_quad(q);
                 }

@@ -333,10 +333,54 @@ pub fn pane_header_border(dark: bool) -> Hsla {
     }
 }
 
+/// Translucent outer 1px hairline border for beveled cards in Liquid Glass mode.
+///
+/// Using translucent black rather than an opaque theme hex ensures the outer
+/// groove always reads darker than the native vibrancy shell behind it—even in
+/// light mode over dark desktop wallpapers where an opaque `#d2d2d7` border
+/// would otherwise invert and look lighter than the frosted frame.
+pub fn card_outer_border(dark: bool) -> Hsla {
+    if dark {
+        gpui::black().opacity(0.50)
+    } else {
+        gpui::black().opacity(0.14)
+    }
+}
+
+/// Diagonal 135° Fresnel specular rim gradient in [`ColorSpace::Oklab`] tuned
+/// for the inner 1px bevel ring of [`beveled_card`] and
+/// [`floating_beveled_card`].
+///
+/// Unlike [`specular_rim_gradient`] (used on standalone pills/panels without an
+/// outer border), beveled cards already have a dark outer 1px border from
+/// [`card_outer_border`]:
+/// - In **light mode**, both stops stay luminous white (`0.94 → 0.50` active)
+///   so the inner ring never darkens into a muddy shadow line inside the outer
+///   border.
+/// - In **dark mode**, the stops are toned down (`0.17 → 0.05` active,
+///   `0.11 → 0.03` rest) so the catchlight feels machined rather than
+///   wireframe-bright against dark buffer interiors.
+pub fn card_rim_gradient(dark: bool, intensity: RimIntensity) -> Background {
+    let (top_left, bottom_right) = match (dark, intensity) {
+        (true, RimIntensity::Rest) => (gpui::white().opacity(0.11), gpui::white().opacity(0.03)),
+        (true, RimIntensity::Hover) => (gpui::white().opacity(0.22), gpui::white().opacity(0.07)),
+        (true, RimIntensity::Active) => (gpui::white().opacity(0.17), gpui::white().opacity(0.05)),
+        (false, RimIntensity::Rest) => (gpui::white().opacity(0.88), gpui::white().opacity(0.44)),
+        (false, RimIntensity::Hover) => (gpui::white().opacity(0.96), gpui::white().opacity(0.56)),
+        (false, RimIntensity::Active) => (gpui::white().opacity(0.94), gpui::white().opacity(0.50)),
+    };
+    linear_gradient(
+        135.,
+        linear_color_stop(top_left, 0.),
+        linear_color_stop(bottom_right, 1.),
+    )
+    .color_space(ColorSpace::Oklab)
+}
+
 /// Diagonal 135° Fresnel specular rim gradient in [`ColorSpace::Oklab`]: bright
 /// top-left catchlight fading across the perimeter into soft bottom-right
 /// bounce-light. Used on 1px-padded outer squircle wrappers around floating
-/// panels, titlebar pills, tabs, and beveled cards.
+/// panels, titlebar pills, and tabs.
 pub fn specular_rim_gradient(dark: bool, intensity: RimIntensity) -> Background {
     let (top_left, bottom_right) = match (dark, intensity) {
         (true, RimIntensity::Rest) => (gpui::white().opacity(0.30), gpui::white().opacity(0.07)),
@@ -443,20 +487,20 @@ pub fn card_shadows(dark: bool) -> Vec<BoxShadow> {
     if dark {
         vec![
             BoxShadow::new(px(0.), px(2.), gpui::black().opacity(0.30)).blur_radius(px(9.)),
-            BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.08))
-                .blur_radius(px(6.))
+            BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.04))
+                .blur_radius(px(5.))
                 .inset(),
-            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.16))
+            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.08))
                 .blur_radius(px(1.))
                 .inset(),
         ]
     } else {
         vec![
             BoxShadow::new(px(0.), px(2.), gpui::black().opacity(0.07)).blur_radius(px(8.)),
-            BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.78))
-                .blur_radius(px(5.))
+            BoxShadow::new(px(0.), px(0.), gpui::white().opacity(0.55))
+                .blur_radius(px(4.))
                 .inset(),
-            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.96))
+            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.85))
                 .blur_radius(px(1.))
                 .inset(),
         ]
@@ -700,11 +744,11 @@ pub fn beveled_card(
             .max_h_full()
             .rounded_t(px(9.))
             .border_t_1()
-            .border_color(gpui::white().opacity(if selected { 0.16 } else { 0.07 }))
+            .border_color(gpui::white().opacity(if selected { 0.10 } else { 0.04 }))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(
-                    gpui::white().opacity(if selected { 0.06 } else { 0.025 }),
+                    gpui::white().opacity(if selected { 0.04 } else { 0.015 }),
                     0.,
                 ),
                 linear_color_stop(gpui::transparent_black(), 6. / 18.),
@@ -727,7 +771,7 @@ pub fn beveled_card(
     }
 
     if glass {
-        let rim = specular_rim_gradient(
+        let rim = card_rim_gradient(
             dark,
             if selected {
                 RimIntensity::Active
@@ -763,7 +807,7 @@ pub fn beveled_card(
             .rounded(px(11.))
             .rounded_smoothing_ios()
             .border_1()
-            .border_color(bevel_outer)
+            .border_color(card_outer_border(dark))
             .shadow(card_shadows(dark))
             .child(rim_ring)
     } else {
@@ -806,11 +850,11 @@ pub fn beveled_card(
 pub fn floating_beveled_card(
     body: impl IntoElement,
     base_bg: Hsla,
-    bevel_outer: Hsla,
+    _bevel_outer: Hsla,
     dark: bool,
     selected: bool,
 ) -> Div {
-    let rim = specular_rim_gradient(
+    let rim = card_rim_gradient(
         dark,
         if selected {
             RimIntensity::Active
@@ -846,7 +890,7 @@ pub fn floating_beveled_card(
         .rounded(px(11.))
         .rounded_smoothing_ios()
         .border_1()
-        .border_color(bevel_outer)
+        .border_color(card_outer_border(dark))
         .backdrop_blur(OVERLAY_BLUR)
         .shadow(floating_shadows(dark))
         .child(rim_ring)
@@ -1061,6 +1105,16 @@ mod tests {
             specular_rim_gradient(true, RimIntensity::Hover).interpolation_space(),
             ColorSpace::Oklab
         );
+        assert_eq!(
+            card_rim_gradient(true, RimIntensity::Active).interpolation_space(),
+            ColorSpace::Oklab
+        );
+        assert_eq!(
+            card_rim_gradient(false, RimIntensity::Active).interpolation_space(),
+            ColorSpace::Oklab
+        );
+        assert!(card_outer_border(true).alpha > 0.0 && card_outer_border(true).alpha < 1.0);
+        assert!(card_outer_border(false).alpha > 0.0 && card_outer_border(false).alpha < 0.25);
         assert_eq!(
             pill_fill(dark, true, RimIntensity::Hover).interpolation_space(),
             ColorSpace::Oklab

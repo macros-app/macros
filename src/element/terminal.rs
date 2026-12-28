@@ -72,7 +72,6 @@ pub struct TerminalElement {
 /// What `TerminalElement::prepaint` hands to `paint`: background fills, shaped
 /// glyph rows, Kitty graphics images, search/selection highlights, and cursor.
 pub struct TerminalPrepaint {
-    background: PaintQuad,
     gutter_marks: Vec<PaintQuad>,
     cell_backgrounds: Vec<PaintQuad>,
     images_below: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
@@ -247,7 +246,6 @@ impl Element for TerminalElement {
             .terminal_search_for(id)
             .map(|s| (s.matches.clone(), s.current));
 
-        let background = PaintQuad::new(bounds).background(default_bg);
         let mut gutter_marks = Vec::new();
         let mut cell_backgrounds = Vec::new();
         let mut images_below = Vec::new();
@@ -659,7 +657,6 @@ impl Element for TerminalElement {
         });
 
         TerminalPrepaint {
-            background,
             gutter_marks,
             cell_backgrounds,
             images_below,
@@ -719,7 +716,6 @@ impl Element for TerminalElement {
                 ..Default::default()
             }),
             |window| {
-                window.paint_quad(prepaint.background.clone());
                 for quad in prepaint.gutter_marks.drain(..) {
                     window.paint_quad(quad);
                 }

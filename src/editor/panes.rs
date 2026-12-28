@@ -2386,6 +2386,11 @@ impl Editor {
                 bottom_right: px(0.),
                 bottom_left: px(0.),
             };
+            let header_base_bg = if self.pane_terminal_id(pane_id).is_some() {
+                theme.color("terminal-background", theme.background())
+            } else {
+                theme.background()
+            };
             header = header
                 .occlude()
                 .absolute()
@@ -2393,7 +2398,7 @@ impl Editor {
                 .left_0()
                 .right_0()
                 .backdrop_blur(crate::glass::HEADER_BLUR)
-                .bg(crate::glass::pane_header_fill(theme.background(), true))
+                .bg(crate::glass::pane_header_fill(header_base_bg, true))
                 .border_b_1()
                 .border_color(crate::glass::pane_header_border(dark))
                 .child(crate::glass::noise_overlay_corners(dark, noise_corners));
@@ -2630,6 +2635,7 @@ impl Editor {
     ) -> gpui::AnyElement {
         let theme = cx.global::<Theme>();
         let background = theme.background();
+        let terminal_background = theme.color("terminal-background", background);
         let title_bar_bg = theme.title_bar_bg();
         let bevel_outer = theme.buffer_bevel_outer();
         let bevel_inner = theme.buffer_bevel_inner();
@@ -2640,7 +2646,6 @@ impl Editor {
         let show_header = settings.buffer_header();
         let buffer_bevel = settings.buffer_bevel();
         let glass = settings.liquid_glass();
-        let card_bg = crate::glass::buffer_card_bg(background, glass);
         let split_gap = if buffer_bevel {
             px(6.).max(px(settings.divider_width()))
         } else {
@@ -2739,6 +2744,12 @@ impl Editor {
                 } else if pane_count > 1 && !selected {
                     body = body.opacity(0.68);
                 }
+                let pane_base_bg = if self.pane_terminal_id(*id).is_some() {
+                    terminal_background
+                } else {
+                    background
+                };
+                let card_bg = crate::glass::buffer_card_bg(pane_base_bg, glass);
                 let card = if !buffer_bevel {
                     div()
                         .size_full()

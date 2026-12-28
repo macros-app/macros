@@ -73,7 +73,6 @@ pub struct GridPrepaint {
     /// The function-name dropdown while typing a formula (the editor's
     /// LSP completion popup, reused).
     popup: Option<crate::element::PopupLayout>,
-    background: PaintQuad,
 }
 
 impl IntoElement for GridElement {
@@ -350,7 +349,6 @@ impl Element for GridElement {
                 ..Default::default()
             }),
             |window| {
-                window.paint_quad(p.background.clone());
                 for layer in &mut p.layers {
                     window.with_content_mask(
                         Some(ContentMask {
@@ -691,7 +689,6 @@ impl<'a> Frame<'a> {
             cells_bounds: rect(ox, oy, cw, ch),
             hitboxes: Vec::new(),
             popup: None,
-            background: PaintQuad::new(self.bounds).background(self.pal.bg),
         }
     }
 
