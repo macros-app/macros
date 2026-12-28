@@ -3,7 +3,7 @@
 mod csi;
 mod osc;
 
-use crate::cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
+use crate::cell::{Cell, CellFlags, CowTable, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::{ClipboardPolicy, TerminalConfiguration, TerminalTheme};
 use crate::event::{ProgressState, ShellEnv};
 use crate::grid::{
@@ -83,14 +83,14 @@ pub struct Terminal {
     pub primary_screen: ScreenBuffer,
     pub alternate_screen: ScreenBuffer,
     pub modes: TerminalModes,
-    pub styles: StyleTable,
+    pub styles: CowTable<StyleTable>,
     pub palette: ColorPalette,
     theme: TerminalTheme,
     pub clipboard_policy: ClipboardPolicy,
-    pub graphemes: GraphemeTable,
-    pub hyperlinks: HyperlinkTable,
-    pub scaled_runs: ScaledTextTable,
-    pub graphics: KittyGraphicsStore,
+    pub graphemes: CowTable<GraphemeTable>,
+    pub hyperlinks: CowTable<HyperlinkTable>,
+    pub scaled_runs: CowTable<ScaledTextTable>,
+    pub graphics: CowTable<KittyGraphicsStore>,
     pub(crate) iterm2_graphics: Iterm2GraphicsState,
     pub(crate) sixel_palette: SixelPalette,
     pub notifications: NotificationStore,
@@ -148,14 +148,14 @@ impl Terminal {
             primary_screen,
             alternate_screen,
             modes: TerminalModes::default(),
-            styles: StyleTable::new(),
+            styles: CowTable::new(StyleTable::new()),
             palette,
             theme: configuration.theme,
             clipboard_policy: configuration.clipboard_policy,
-            graphemes: GraphemeTable::new(),
-            hyperlinks: HyperlinkTable::new(),
-            scaled_runs: ScaledTextTable::new(),
-            graphics,
+            graphemes: CowTable::new(GraphemeTable::new()),
+            hyperlinks: CowTable::new(HyperlinkTable::new()),
+            scaled_runs: CowTable::new(ScaledTextTable::new()),
+            graphics: CowTable::new(graphics),
             iterm2_graphics: Iterm2GraphicsState::new(),
             sixel_palette: SixelPalette::new(),
             notifications: NotificationStore::new(),
@@ -611,13 +611,13 @@ impl Terminal {
             scrollback_evicted: scr.scrollback.total_evicted(),
             display_offset: off,
             cursor: scr.cursor,
-            styles: self.styles.clone(),
+            styles: self.styles.share(),
             palette: self.palette.clone(),
             theme: self.theme.clone(),
-            graphemes: self.graphemes.clone(),
-            hyperlinks: self.hyperlinks.clone(),
-            scaled_runs: self.scaled_runs.clone(),
-            graphics: self.graphics.clone(),
+            graphemes: self.graphemes.share(),
+            hyperlinks: self.hyperlinks.share(),
+            scaled_runs: self.scaled_runs.share(),
+            graphics: self.graphics.share(),
             modes: self.modes,
             kitty_keyboard_flags: self.active_kitty_keyboard(),
             title: self.title.clone(),
@@ -692,11 +692,11 @@ impl Terminal {
         self.primary_screen = ScreenBuffer::new(c, r, cap, false);
         self.alternate_screen = ScreenBuffer::new(c, r, 0, true);
         self.modes = TerminalModes::default();
-        self.styles = StyleTable::new();
+        self.styles = CowTable::new(StyleTable::new());
         self.palette = self.theme.palette.clone();
-        self.graphemes = GraphemeTable::new();
-        self.hyperlinks = HyperlinkTable::new();
-        self.scaled_runs = ScaledTextTable::new();
+        self.graphemes = CowTable::new(GraphemeTable::new());
+        self.hyperlinks = CowTable::new(HyperlinkTable::new());
+        self.scaled_runs = CowTable::new(ScaledTextTable::new());
         self.graphics.clear();
         self.iterm2_graphics.clear();
         self.sixel_palette = SixelPalette::new();
@@ -723,6 +723,27 @@ impl Terminal {
     }
 
     // --- Search & Inspection Helpers ----------------------------------------
+
+    /// Returns the viewport row indices currently marked dirty on the active screen.
+    pub fn dirty_rows(&self) -> Vec<usize> {
+        let scr = self.active_screen();
+        if scr.full_dirty || self.display_offset > 0 {
+            return (0..scr.rows()).collect();
+        }
+        scr.dirty_row_indices()
+    }
+
+    /// Returns the viewport row indices currently marked dirty and clears all dirty flags.
+    pub fn take_dirty_rows(&mut self) -> Vec<usize> {
+        let rows = self.dirty_rows();
+        self.active_screen_mut().clear_dirty_flags();
+        rows
+    }
+
+    /// Clears all dirty-row damage flags on the active screen.
+    pub fn clear_dirty_rows(&mut self) {
+        self.active_screen_mut().clear_dirty_flags();
+    }
 
     /// Searches scrollback + viewport rows for `query` (case-insensitive by default).
     pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<GridPoint> {
@@ -1228,10 +1249,10 @@ impl Terminal {
             &mut scaled_map,
         );
 
-        self.styles = new_styles;
-        self.graphemes = new_graphemes;
-        self.hyperlinks = new_hyperlinks;
-        self.scaled_runs = new_scaled;
+        self.styles = CowTable::new(new_styles);
+        self.graphemes = CowTable::new(new_graphemes);
+        self.hyperlinks = CowTable::new(new_hyperlinks);
+        self.scaled_runs = CowTable::new(new_scaled);
         self.grapheme_gc_threshold = (self.graphemes.len() * 2).max(INITIAL_GC_THRESHOLD);
         self.hyperlink_gc_threshold =
             (self.hyperlinks.len() * 2).clamp(INITIAL_GC_THRESHOLD, 60_000);

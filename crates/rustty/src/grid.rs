@@ -1,7 +1,12 @@
 //! Terminal screen buffer, O(1) ring-buffer scrollback, cursor state, and soft-wrap line reflow.
 
+use std::collections::VecDeque;
+
 use crate::cell::{Cell, CellFlags, GraphemeTable};
 use crate::style::CellStyle;
+
+/// Number of scrollback rows stored per contiguous page in [`ScrollbackRing`].
+const SCROLLBACK_PAGE_ROWS: usize = 64;
 
 /// Semantic shell integration prompt marker emitted via FinalTerm / Ghostty `OSC 133`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,6 +92,34 @@ impl GridRow {
 
     pub fn clear(&mut self, fill: Cell) {
         self.cells.fill(fill);
+        self.is_wrapped = false;
+        self.dirty = true;
+        self.line_size = LineSize::Single;
+        self.prompt_mark = None;
+        self.command_exit_code = None;
+        self.command_executed = false;
+        self.command_start_col = None;
+    }
+
+    /// Zero-allocation placeholder row used when taking ownership out of a page slot.
+    const fn empty_stub() -> Self {
+        Self {
+            cells: Vec::new(),
+            is_wrapped: false,
+            dirty: false,
+            line_size: LineSize::Single,
+            prompt_mark: None,
+            command_exit_code: None,
+            command_executed: false,
+            command_start_col: None,
+        }
+    }
+
+    /// Reuses this row's existing `Vec<Cell>` allocation for a fresh viewport row of width `cols`.
+    pub(crate) fn reuse(&mut self, cols: usize, fill: Cell) {
+        let target = cols.max(1);
+        self.cells.clear();
+        self.cells.resize(target, fill);
         self.is_wrapped = false;
         self.dirty = true;
         self.line_size = LineSize::Single;
@@ -216,24 +249,56 @@ impl GridRow {
     }
 }
 
-/// O(1) circular ring buffer storing terminal scrollback history with bounded memory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+struct ScrollbackPage {
+    rows: Vec<GridRow>,
+}
+
+/// O(1) page-chunked circular ring buffer storing terminal scrollback history with bounded memory.
+///
+/// Rows are grouped into fixed-size pages (`64` rows/page) in a [`VecDeque`] so growth up to
+/// 1M+ scrollback lines never triggers giant contiguous `Vec` reallocations, `clear()` releases
+/// memory immediately, and evictions recycle evicted [`GridRow`] cell buffers back to the screen.
+#[derive(Debug, Clone)]
 pub struct ScrollbackRing {
-    storage: Vec<GridRow>,
-    head: usize,
+    pages: VecDeque<ScrollbackPage>,
+    /// Index of the first live row inside `pages.front()` (`0..SCROLLBACK_PAGE_ROWS`).
+    head_offset: usize,
     count: usize,
     capacity: usize,
     total_evicted: usize,
+    /// Single cached empty page reused when rotating pages at capacity.
+    free_page: Option<ScrollbackPage>,
 }
+
+impl PartialEq for ScrollbackRing {
+    fn eq(&self, other: &Self) -> bool {
+        if self.count != other.count
+            || self.capacity != other.capacity
+            || self.total_evicted != other.total_evicted
+        {
+            return false;
+        }
+        for i in 0..self.count {
+            if self.get(i) != other.get(i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Eq for ScrollbackRing {}
 
 impl ScrollbackRing {
     pub fn new(capacity: usize) -> Self {
         Self {
-            storage: Vec::with_capacity(capacity.min(256)),
-            head: 0,
+            pages: VecDeque::new(),
+            head_offset: 0,
             count: 0,
             capacity,
             total_evicted: 0,
+            free_page: None,
         }
     }
 
@@ -258,20 +323,61 @@ impl ScrollbackRing {
         self.total_evicted
     }
 
+    /// Number of currently allocated scrollback pages.
+    #[inline(always)]
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
     /// Pushes a row scrolled off the top of the viewport in O(1) time.
     pub fn push(&mut self, row: GridRow) {
+        let _ = self.push_recycling(row);
+    }
+
+    /// Pushes `row` in O(1) time, returning the evicted oldest [`GridRow`] when at capacity so
+    /// the caller can reuse its `Vec<Cell>` allocation without hitting the allocator.
+    pub fn push_recycling(&mut self, row: GridRow) -> Option<GridRow> {
         if self.capacity == 0 {
-            return;
+            return Some(row);
         }
-        if self.storage.len() < self.capacity {
-            self.storage.push(row);
-            self.count = self.storage.len();
-        } else {
-            self.storage[self.head] = row;
-            self.head = (self.head + 1) % self.capacity;
-            self.count = self.capacity;
+        let mut evicted = None;
+        if self.count >= self.capacity
+            && let Some(front) = self.pages.front_mut()
+        {
+            evicted = Some(std::mem::replace(
+                &mut front.rows[self.head_offset],
+                GridRow::empty_stub(),
+            ));
+            self.head_offset += 1;
+            self.count -= 1;
             self.total_evicted = self.total_evicted.saturating_add(1);
+            if self.head_offset >= front.rows.len() {
+                if let Some(mut old_page) = self.pages.pop_front() {
+                    old_page.rows.clear();
+                    if self.free_page.is_none() {
+                        self.free_page = Some(old_page);
+                    }
+                }
+                self.head_offset = 0;
+            }
         }
+
+        let need_new_page = self
+            .pages
+            .back()
+            .is_none_or(|p| p.rows.len() >= SCROLLBACK_PAGE_ROWS);
+        if need_new_page {
+            let mut page = self.free_page.take().unwrap_or_else(|| ScrollbackPage {
+                rows: Vec::with_capacity(SCROLLBACK_PAGE_ROWS.min(self.capacity)),
+            });
+            page.rows.clear();
+            page.rows.push(row);
+            self.pages.push_back(page);
+        } else if let Some(back) = self.pages.back_mut() {
+            back.rows.push(row);
+        }
+        self.count += 1;
+        evicted
     }
 
     /// Pops the most recently pushed scrollback row.
@@ -279,20 +385,21 @@ impl ScrollbackRing {
         if self.count == 0 {
             return None;
         }
-        if self.storage.len() < self.capacity {
-            self.count -= 1;
-            self.storage.pop()
-        } else {
-            let last_idx = (self.head + self.count - 1) % self.capacity;
-            let row = std::mem::replace(&mut self.storage[last_idx], GridRow::new(1, Cell::EMPTY));
-            self.count -= 1;
-            Some(row)
+        let row = self.pages.back_mut()?.rows.pop()?;
+        self.count -= 1;
+        if self.count == 0 {
+            self.pages.clear();
+            self.head_offset = 0;
+        } else if self.pages.back().is_some_and(|p| p.rows.is_empty()) {
+            self.pages.pop_back();
         }
+        Some(row)
     }
 
     pub fn clear(&mut self) {
-        self.storage.clear();
-        self.head = 0;
+        self.pages.clear();
+        self.free_page = None;
+        self.head_offset = 0;
         self.count = 0;
     }
 
@@ -303,11 +410,10 @@ impl ScrollbackRing {
         if index >= self.count {
             return None;
         }
-        if self.storage.len() < self.capacity {
-            self.storage.get(index)
-        } else {
-            self.storage.get((self.head + index) % self.capacity)
-        }
+        let abs = self.head_offset + index;
+        let page_idx = abs / SCROLLBACK_PAGE_ROWS;
+        let slot = abs % SCROLLBACK_PAGE_ROWS;
+        self.pages.get(page_idx)?.rows.get(slot)
     }
 
     #[inline(always)]
@@ -315,18 +421,17 @@ impl ScrollbackRing {
         if index >= self.count {
             return None;
         }
-        if self.storage.len() < self.capacity {
-            self.storage.get_mut(index)
-        } else {
-            let slot = (self.head + index) % self.capacity;
-            self.storage.get_mut(slot)
-        }
+        let abs = self.head_offset + index;
+        let page_idx = abs / SCROLLBACK_PAGE_ROWS;
+        let slot = abs % SCROLLBACK_PAGE_ROWS;
+        self.pages.get_mut(page_idx)?.rows.get_mut(slot)
     }
 
     pub fn all_rows(&self) -> Vec<GridRow> {
         let mut out = Vec::with_capacity(self.count);
-        for i in 0..self.count {
-            if let Some(row) = self.get(i) {
+        for (p_idx, page) in self.pages.iter().enumerate() {
+            let start = if p_idx == 0 { self.head_offset } else { 0 };
+            for row in &page.rows[start..] {
                 out.push(row.clone());
             }
         }
@@ -335,8 +440,9 @@ impl ScrollbackRing {
 
     /// Visits every live scrollback row mutably in chronological order.
     pub fn for_each_mut(&mut self, mut f: impl FnMut(&mut GridRow)) {
-        for i in 0..self.count {
-            if let Some(row) = self.get_mut(i) {
+        for (p_idx, page) in self.pages.iter_mut().enumerate() {
+            let start = if p_idx == 0 { self.head_offset } else { 0 };
+            for row in &mut page.rows[start..] {
                 f(row);
             }
         }
@@ -628,12 +734,15 @@ impl ScreenBuffer {
             if push_to_history {
                 let has_cap = self.scrollback.capacity() > 0;
                 for i in 0..actual {
-                    let row = std::mem::replace(
-                        &mut self.lines[top + i],
-                        GridRow::new(self.cols, Cell::EMPTY),
-                    );
-                    self.scrollback.push(row);
                     if has_cap {
+                        let row =
+                            std::mem::replace(&mut self.lines[top + i], GridRow::empty_stub());
+                        if let Some(mut recycled) = self.scrollback.push_recycling(row) {
+                            recycled.reuse(self.cols, fill);
+                            self.lines[top + i] = recycled;
+                        } else {
+                            self.lines[top + i] = GridRow::new(self.cols, fill);
+                        }
                         pushed += 1;
                     }
                 }

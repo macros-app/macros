@@ -1,5 +1,7 @@
 //! Immutable render snapshots, resolved cells, and style-batched horizontal runs.
 
+use std::sync::Arc;
+
 use crate::cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::TerminalTheme;
 use crate::grid::{CursorState, GridRow};
@@ -25,13 +27,13 @@ pub struct TerminalSnapshot {
     /// Number of lines scrolled back into history (`0` = live bottom viewport).
     pub display_offset: usize,
     pub cursor: CursorState,
-    pub styles: StyleTable,
+    pub styles: Arc<StyleTable>,
     pub palette: ColorPalette,
     pub theme: TerminalTheme,
-    pub graphemes: GraphemeTable,
-    pub scaled_runs: ScaledTextTable,
-    pub hyperlinks: HyperlinkTable,
-    pub graphics: KittyGraphicsStore,
+    pub graphemes: Arc<GraphemeTable>,
+    pub scaled_runs: Arc<ScaledTextTable>,
+    pub hyperlinks: Arc<HyperlinkTable>,
+    pub graphics: Arc<KittyGraphicsStore>,
     pub modes: TerminalModes,
     pub kitty_keyboard_flags: KittyKeyboardFlags,
     pub title: String,
@@ -41,6 +43,15 @@ pub struct TerminalSnapshot {
 }
 
 impl TerminalSnapshot {
+    /// Returns the indices of viewport rows marked dirty in this snapshot.
+    pub fn dirty_rows(&self) -> Vec<usize> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.dirty.then_some(i))
+            .collect()
+    }
+
     /// Extracts the plain UTF-8 text of a viewport row (`0..rows`), trimming trailing spaces
     /// and including any `OSC 66` scaled text runs anchored on that row.
     pub fn row_text(&self, row: usize) -> String {
@@ -435,4 +446,94 @@ pub struct StyledRun {
     pub hyperlink: Option<Hyperlink>,
     pub is_selected: bool,
     pub is_blank: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use crate::cell::Cell;
+    use crate::grid::{GridRow, ScrollbackRing};
+    use crate::terminal::Terminal;
+
+    #[test]
+    fn cow_snapshots_share_arcs_dirty_rows_and_paged_scrollback_recycling() {
+        let mut term = Terminal::new(40, 6, 100);
+        term.feed_str("\x1b[38;2;255;0;0mRed\x1b[0m\r\n");
+
+        // 1. Snapshots share underlying Arc tables when untouched.
+        let s1 = term.snapshot(false);
+        let s2 = term.snapshot(false);
+        assert!(Arc::ptr_eq(&s1.styles, &s2.styles));
+        assert!(Arc::ptr_eq(&s1.graphemes, &s2.graphemes));
+        assert!(Arc::ptr_eq(&s1.hyperlinks, &s2.hyperlinks));
+        assert!(Arc::ptr_eq(&s1.scaled_runs, &s2.scaled_runs));
+        assert!(Arc::ptr_eq(&s1.graphics, &s2.graphics));
+
+        // Mutating styles while s1 is alive triggers CoW only for styles; others remain shared.
+        term.feed_str("\x1b[38;2;0;255;0mGreen\x1b[0m");
+        let s3 = term.snapshot(false);
+        assert!(!Arc::ptr_eq(&s1.styles, &s3.styles));
+        assert!(Arc::ptr_eq(&s1.graphemes, &s3.graphemes));
+        assert!(Arc::ptr_eq(&s1.hyperlinks, &s3.hyperlinks));
+        assert!(Arc::ptr_eq(&s1.graphics, &s3.graphics));
+        assert_eq!(s1.row_text(1), "");
+        assert_eq!(s3.row_text(1), "Green");
+
+        // 2. Dirty row tracking reports only modified rows after clear/take.
+        term.clear_dirty_rows();
+        assert!(term.dirty_rows().is_empty());
+        term.feed_str("\x1b[4;1HRow4");
+        assert_eq!(term.snapshot(false).dirty_rows(), vec![3]);
+        assert_eq!(term.take_dirty_rows(), vec![3]);
+        assert!(term.dirty_rows().is_empty());
+
+        // 3. Paged ScrollbackRing invariants across edge capacities (0, 1, 3, 64, 65, 200).
+        for cap in [0usize, 1, 3, 64, 65, 200] {
+            let mut ring = ScrollbackRing::new(cap);
+            let mut expected = VecDeque::<u32>::new();
+            for n in 0u32..250 {
+                let mut row = GridRow::new(4, Cell::EMPTY);
+                row.cells[0].codepoint = 'A' as u32 + (n % 26);
+                row.cells[1].codepoint = n;
+                let evicted = ring.push_recycling(row);
+                if cap == 0 {
+                    assert!(evicted.is_some());
+                    assert!(ring.is_empty());
+                } else {
+                    if expected.len() == cap {
+                        let old = expected.pop_front().unwrap();
+                        let ev = evicted.expect("should recycle evicted row at capacity");
+                        assert_eq!(ev.cells[1].codepoint, old);
+                    } else {
+                        assert!(evicted.is_none());
+                    }
+                    expected.push_back(n);
+                    assert_eq!(ring.len(), expected.len());
+                    assert_eq!(
+                        ring.get(0).unwrap().cells[1].codepoint,
+                        *expected.front().unwrap()
+                    );
+                    assert_eq!(
+                        ring.get(ring.len() - 1).unwrap().cells[1].codepoint,
+                        *expected.back().unwrap()
+                    );
+                }
+            }
+            if cap > 0 {
+                assert_eq!(ring.total_evicted(), 250usize.saturating_sub(cap));
+                let last_expected = expected.pop_back().unwrap();
+                let popped = ring.pop_last().unwrap();
+                assert_eq!(popped.cells[1].codepoint, last_expected);
+                assert_eq!(ring.len(), expected.len());
+                for (i, &val) in expected.iter().enumerate() {
+                    assert_eq!(ring.get(i).unwrap().cells[1].codepoint, val);
+                }
+                ring.clear();
+                assert!(ring.is_empty());
+                assert_eq!(ring.page_count(), 0);
+            }
+        }
+    }
 }

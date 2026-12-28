@@ -448,6 +448,16 @@ impl TerminalSession {
         f(&term, sel.as_ref())
     }
 
+    /// Returns the viewport row indices marked dirty since the last call and resets damage flags.
+    pub fn take_dirty_rows(&self) -> Vec<usize> {
+        self.inner.with_terminal_locked(|t| t.take_dirty_rows())
+    }
+
+    /// Clears all dirty-row damage flags on the active screen.
+    pub fn clear_dirty_rows(&self) {
+        self.inner.with_terminal_locked(|t| t.clear_dirty_rows());
+    }
+
     pub fn row_at_absolute_line(&self, line: usize) -> Option<GridRow> {
         self.inner
             .with_terminal_locked(|t| t.active_screen().row_at_absolute_line(line).cloned())

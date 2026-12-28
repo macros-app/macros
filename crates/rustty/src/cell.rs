@@ -1,8 +1,52 @@
 //! Compact 12-byte terminal grid cell, interned grapheme cluster table, and OSC 8 hyperlink table.
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use crate::flags::define_flags;
+
+/// Copy-on-write `Arc`-backed table wrapper.
+///
+/// Snapshots call [`CowTable::share`] in O(1) (atomic refcount increment, zero cloning).
+/// Mutations go through [`DerefMut`] -> [`Arc::make_mut`], mutating in place when no external
+/// snapshot holds a reference and cloning lazily only if a snapshot is still live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CowTable<T>(Arc<T>);
+
+impl<T> CowTable<T> {
+    #[inline(always)]
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    #[inline(always)]
+    pub fn share(&self) -> Arc<T> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl<T: Default> Default for CowTable<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> Deref for CowTable<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for CowTable<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 define_flags! {
     /// Per-cell layout and content metadata flags.

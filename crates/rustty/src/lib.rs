@@ -41,7 +41,7 @@ pub mod text_sizing;
 pub mod unicode_width;
 pub mod url_detector;
 
-pub use cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
+pub use cell::{Cell, CellFlags, CowTable, GraphemeTable, Hyperlink, HyperlinkTable};
 pub use config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
 pub use event::{ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
 pub use grid::{
