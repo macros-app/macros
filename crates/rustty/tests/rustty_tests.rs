@@ -843,3 +843,130 @@ fn wide_char_invariants_preserved_across_insert_delete_erase_and_margins() {
     term.feed_str("\x1b[?69h\x1b[3;6s\x1b[1S\x1b[1T");
     assert_wide_pair_invariants(&term.primary_screen);
 }
+
+#[test]
+fn scrolled_viewport_stays_anchored_while_streaming_output() {
+    let mut term = Terminal::new(20, 4, 100);
+    for i in 0..20 {
+        term.feed_str(&format!("line-{i:02}\r\n"));
+    }
+
+    // At live bottom (`display_offset == 0`), new streaming output continues to auto-follow.
+    assert_eq!(term.display_offset(), 0);
+    term.feed_str("line-20\r\n");
+    assert_eq!(term.display_offset(), 0);
+
+    // Scroll up 6 lines into scrollback and capture what the user is reading.
+    term.scroll_display(6);
+    let expected_lines: Vec<String> = (0..4).map(|r| term.snapshot(true).row_text(r)).collect();
+    let offset_before = term.display_offset();
+    assert_eq!(offset_before, 6);
+
+    // Stream new lines via newline, soft-wrap ASCII, wide-char wrap, and CSI S.
+    for i in 21..30 {
+        term.feed_str(&format!("line-{i:02}\r\n"));
+    }
+    // Soft-wrap a long ASCII line across 2 rows.
+    term.feed_str("01234567890123456789wrapped\r\n");
+    // Explicit CSI 2 S scroll-up.
+    term.feed_str("\x1b[2S");
+
+    let snap_after = term.snapshot(true);
+    let actual_lines: Vec<String> = (0..4).map(|r| snap_after.row_text(r)).collect();
+    assert_eq!(
+        actual_lines, expected_lines,
+        "scrolled viewport must remain anchored while stdout streams"
+    );
+    assert!(term.display_offset() > offset_before);
+}
+
+#[test]
+fn scrolled_viewport_stays_anchored_when_scrollback_ring_evicts() {
+    let mut term = Terminal::new(20, 3, 10);
+    // Push more than 10 rows so the ring buffer is full and already evicting.
+    for i in 0..20 {
+        term.feed_str(&format!("row-{i:02}\r\n"));
+    }
+    assert_eq!(term.primary_screen.scrollback.len(), 10);
+
+    term.scroll_display(4);
+    let expected_lines: Vec<String> = (0..3).map(|r| term.snapshot(true).row_text(r)).collect();
+
+    // Stream 3 more lines (evicting 3 oldest rows while our viewed rows still survive).
+    for i in 20..23 {
+        term.feed_str(&format!("row-{i:02}\r\n"));
+    }
+    assert_eq!(term.display_offset(), 7);
+    let actual_lines: Vec<String> = (0..3).map(|r| term.snapshot(true).row_text(r)).collect();
+    assert_eq!(actual_lines, expected_lines);
+
+    // Stream 20 more lines: our viewed rows are eventually evicted, and offset clamps at max.
+    for i in 23..43 {
+        term.feed_str(&format!("row-{i:02}\r\n"));
+    }
+    assert_eq!(term.display_offset(), 10);
+}
+
+#[test]
+fn csi_3j_resets_display_offset_even_when_followed_by_streaming_in_same_chunk() {
+    let mut term = Terminal::new(20, 3, 100);
+    for i in 0..15 {
+        term.feed_str(&format!("old-{i:02}\r\n"));
+    }
+    term.scroll_display(5);
+    assert_eq!(term.display_offset(), 5);
+
+    // Clear scrollback (CSI 3 J) and immediately print new lines in the same feed chunk.
+    term.feed_str("\x1b[3J\x1b[Hnew-0\r\nnew-1\r\nnew-2\r\nnew-3\r\n");
+    assert_eq!(
+        term.display_offset(),
+        0,
+        "clearing scrollback must return viewport to live bottom"
+    );
+}
+
+#[test]
+fn scrolling_works_smoothly_during_mode_2026_synchronized_output() {
+    let mut term = Terminal::new(20, 3, 100);
+    for i in 0..12 {
+        term.feed_str(&format!("hist-{i:02}\r\n"));
+    }
+    // Live bottom shows hist-10, hist-11, "".
+    assert_eq!(term.snapshot(true).row_text(0), "hist-10");
+
+    // Case A: Enter Mode 2026, stream lines & partially redraw live screen, then scroll up from bottom.
+    term.feed_str("\x1b[?2026h");
+    term.feed_str("stream-1\r\nstream-2\r\nstream-3\r\n\x1b[2J\x1b[HPartial");
+    assert!(term.modes.synchronized_output);
+    // At offset 0, Mode 2026 still freezes the live screen tear-free.
+    assert_eq!(term.snapshot(true).row_text(0), "hist-10");
+
+    // User scrolls up 3 lines *during* Mode 2026: viewport updates immediately!
+    term.scroll_display(3);
+    let snap_during_bsu = term.snapshot(true);
+    assert_eq!(snap_during_bsu.row_text(0), "hist-07");
+    assert_eq!(snap_during_bsu.row_text(1), "hist-08");
+    assert_eq!(snap_during_bsu.row_text(2), "hist-09");
+
+    // End Mode 2026: viewport stays anchored on hist-07 with zero jump!
+    term.feed_str("\x1b[?2026l");
+    let snap_after_esu = term.snapshot(true);
+    assert_eq!(snap_after_esu.row_text(0), "hist-07");
+    assert_eq!(snap_after_esu.row_text(1), "hist-08");
+    assert_eq!(snap_after_esu.row_text(2), "hist-09");
+
+    // Case B: Already scrolled up before Mode 2026; stream + scroll during BSU; check zero jump.
+    term.feed_str("\x1b[?2026hstream-4\r\nstream-5\r\n");
+    assert_eq!(term.snapshot(true).row_text(0), "hist-07");
+    term.scroll_display(2);
+    assert_eq!(term.snapshot(true).row_text(0), "hist-05");
+    term.feed_str("\x1b[?2026l");
+    assert_eq!(term.snapshot(true).row_text(0), "hist-05");
+
+    // Case C: Scroll all the way back down to bottom during Mode 2026 -> resumes following live bottom.
+    term.feed_str("\x1b[?2026hstream-6\r\nstream-7\r\n");
+    term.scroll_display(-100);
+    assert_eq!(term.display_offset(), 0);
+    term.feed_str("\x1b[?2026l");
+    assert_eq!(term.display_offset(), 0);
+}

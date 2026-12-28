@@ -99,6 +99,10 @@ pub(crate) struct RemoteTerminalState {
     pub last_sent_size: Option<(u16, u16)>,
     /// Per-client scrollback offset (0 = live bottom; >0 = lines above bottom).
     pub display_offset: usize,
+    /// Most recent `ClientMsg::TermScroll` request id in flight, so stale
+    /// scrollback pages are ignored while anchored offset adjustments still accept
+    /// the current page.
+    pub latest_scroll_req_id: Option<u64>,
     /// Cached viewport rows fetched via `ClientMsg::TermScroll` when scrolled up.
     pub scrolled_lines: Option<Vec<WireTermRow>>,
     /// Cached OSC 133 prompt marks for the scrolled viewport.
@@ -136,6 +140,7 @@ impl RemoteTerminalState {
             exited,
             last_sent_size: None,
             display_offset: 0,
+            latest_scroll_req_id: None,
             scrolled_lines: None,
             scrolled_prompt_marks: Vec::new(),
             selection: None,
@@ -1160,6 +1165,7 @@ impl Editor {
         };
         rt.selection_clear();
         rt.display_offset = 0;
+        rt.latest_scroll_req_id = None;
         rt.scrolled_lines = None;
         rt.scrolled_prompt_marks.clear();
         let host_alias = rt.host_alias.clone();
@@ -1185,6 +1191,7 @@ impl Editor {
         };
         rt.selection_clear();
         rt.display_offset = 0;
+        rt.latest_scroll_req_id = None;
         rt.scrolled_lines = None;
         rt.scrolled_prompt_marks.clear();
         let host_alias = rt.host_alias.clone();
@@ -1287,6 +1294,7 @@ impl Editor {
         let clamped = offset.min(rt.snapshot.scrollback_count);
         rt.display_offset = clamped;
         if clamped == 0 {
+            rt.latest_scroll_req_id = None;
             rt.scrolled_lines = None;
             rt.scrolled_prompt_marks.clear();
             cx.notify();
@@ -1295,6 +1303,9 @@ impl Editor {
         let host_alias = rt.host_alias.clone();
         let remote_buf_id = rt.remote_buf_id;
         let req_id = self.multiplexer_clients.alloc_term_req_id();
+        if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) {
+            rt.latest_scroll_req_id = Some(req_id);
+        }
         self.multiplexer_clients
             .pending_term_scrolls
             .insert(req_id, term_id);
@@ -2506,12 +2517,33 @@ impl Editor {
                                 rt.snapshot.lines.push(row_data);
                             }
                         }
+                        let old_sb = rt.snapshot.scrollback_count;
                         rt.snapshot.cursor_col = delta.cursor_col;
                         rt.snapshot.cursor_row = delta.cursor_row;
                         rt.snapshot.cursor_visible = delta.cursor_visible;
                         rt.snapshot.cursor_shape = delta.cursor_shape;
                         rt.snapshot.modes = delta.modes;
                         rt.snapshot.scrollback_count = delta.scrollback_count;
+                        if delta.modes.alternate_screen {
+                            rt.display_offset = 0;
+                            rt.latest_scroll_req_id = None;
+                            rt.scrolled_lines = None;
+                            rt.scrolled_prompt_marks.clear();
+                        } else if rt.display_offset > 0 {
+                            if delta.scrollback_count == 0 {
+                                rt.display_offset = 0;
+                                rt.latest_scroll_req_id = None;
+                                rt.scrolled_lines = None;
+                                rt.scrolled_prompt_marks.clear();
+                            } else if delta.scrollback_count > old_sb {
+                                rt.display_offset = rt
+                                    .display_offset
+                                    .saturating_add(delta.scrollback_count - old_sb)
+                                    .min(delta.scrollback_count);
+                            } else if rt.display_offset > delta.scrollback_count {
+                                rt.display_offset = delta.scrollback_count;
+                            }
+                        }
                         if delta.cwd.is_some() && delta.cwd != rt.snapshot.cwd {
                             rt.snapshot.cwd = delta.cwd;
                             cwd_changed = true;
@@ -2574,12 +2606,25 @@ impl Editor {
                     .remove(&req_id)
                     && let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id)
                 {
-                    rt.snapshot.scrollback_count = scrollback_count;
-                    if rt.display_offset == display_offset {
+                    rt.snapshot.scrollback_count =
+                        rt.snapshot.scrollback_count.max(scrollback_count);
+                    let matches_req = match rt.latest_scroll_req_id {
+                        Some(latest) => latest == req_id,
+                        None => rt.display_offset == display_offset,
+                    };
+                    if matches_req {
                         if display_offset == 0 {
+                            rt.display_offset = 0;
                             rt.scrolled_lines = None;
                             rt.scrolled_prompt_marks.clear();
                         } else {
+                            let growth = rt
+                                .snapshot
+                                .scrollback_count
+                                .saturating_sub(scrollback_count);
+                            rt.display_offset = display_offset
+                                .saturating_add(growth)
+                                .min(rt.snapshot.scrollback_count);
                             rt.scrolled_lines = Some(lines);
                             rt.scrolled_prompt_marks = prompt_marks;
                         }

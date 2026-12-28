@@ -1096,6 +1096,10 @@ pub struct Editor {
     /// Last painted geometry of each terminal pane, for mapping mouse positions
     /// to grid cells (set by `TerminalElement` each frame).
     terminal_geom: HashMap<u64, TermGeom>,
+    /// Sub-line fractional wheel accumulator `(term_id, remaining_lines)` so
+    /// trackpad / smooth-mouse scroll events accumulate smoothly into whole
+    /// terminal rows instead of being rounded away.
+    terminal_scroll_accum: Option<(u64, f32)>,
     /// One-shot idle-expiry timers per active AI agent terminal so the titlebar
     /// running dots clear automatically once PTY output goes quiet.
     terminal_activity_timers: HashMap<u64, gpui::Task<()>>,
@@ -1922,6 +1926,7 @@ impl Editor {
             terminal_hover: None,
             retired_term_images: Vec::new(),
             terminal_geom: HashMap::new(),
+            terminal_scroll_accum: None,
             terminal_activity_timers: HashMap::new(),
             terminal_drag: None,
             terminal_mouse_button: None,
@@ -2022,11 +2027,24 @@ impl Editor {
         })
         .detach();
         // Drain terminal events (redraw / title / exit) from the rustty
-        // sessions onto the foreground.
+        // sessions onto the foreground, coalescing bursts of `Wakeup` events
+        // so high-throughput stdout streaming doesn't starve UI input/scroll.
         editor.terminal_task = Some(cx.spawn(async move |this, cx| {
-            while let Some((id, event)) = term_events_rx.next().await {
+            while let Some(first) = term_events_rx.next().await {
+                let mut batch = vec![first];
+                while batch.len() < 256 {
+                    match term_events_rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                let collapsed = terminal::coalesce_term_events(batch);
                 if this
-                    .update(cx, |editor, cx| editor.on_terminal_event(id, event, cx))
+                    .update(cx, |editor, cx| {
+                        for (id, event) in collapsed {
+                            editor.on_terminal_event(id, event, cx);
+                        }
+                    })
                     .is_err()
                 {
                     break; // editor dropped

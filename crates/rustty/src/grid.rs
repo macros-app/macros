@@ -474,8 +474,8 @@ impl ScreenBuffer {
     }
 
     /// Scrolls the active scroll region up by `count` lines, pushing top lines into scrollback
-    /// when scrolling the full primary screen.
-    pub fn scroll_up(&mut self, count: usize, fill: Cell) {
+    /// when scrolling the full primary screen. Returns the number of rows pushed into scrollback.
+    pub fn scroll_up(&mut self, count: usize, fill: Cell) -> usize {
         let n = count.max(1);
         let top = self.scroll_top.min(self.rows - 1);
         let bottom = self.scroll_bottom.clamp(top, self.rows - 1);
@@ -483,15 +483,20 @@ impl ScreenBuffer {
         let is_full_horizontal = self.scroll_left == 0 && self.scroll_right == self.cols - 1;
         let push_to_history = !self.is_alternate_screen && top == 0 && is_full_horizontal;
         let actual = n.min(region_height);
+        let mut pushed = 0;
 
         if is_full_horizontal {
             if push_to_history {
+                let has_cap = self.scrollback.capacity() > 0;
                 for i in 0..actual {
                     let row = std::mem::replace(
                         &mut self.lines[top + i],
                         GridRow::new(self.cols, Cell::EMPTY),
                     );
                     self.scrollback.push(row);
+                    if has_cap {
+                        pushed += 1;
+                    }
                 }
             }
             if actual < region_height {
@@ -523,6 +528,7 @@ impl ScreenBuffer {
             }
         }
         self.full_dirty = true;
+        pushed
     }
 
     /// Scrolls the active scroll region down by `count` lines.

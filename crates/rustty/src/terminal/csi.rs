@@ -247,7 +247,8 @@ impl Terminal {
                 // SU (Scroll Up)
                 let n = params.param(0, 1);
                 let fill = self.blank_cell(self.active_screen().cursor.style_id);
-                self.active_screen_mut().scroll_up(n, fill);
+                let pushed = self.active_screen_mut().scroll_up(n, fill);
+                self.anchor_display_offset_after_scroll(pushed);
             }
 
             b'T' => {
@@ -484,6 +485,9 @@ impl Terminal {
                 }
                 scr.scrollback.clear();
                 scr.full_dirty = true;
+                if !self.modes.alternate_screen {
+                    self.on_primary_scrollback_cleared();
+                }
             }
             _ => {}
         }

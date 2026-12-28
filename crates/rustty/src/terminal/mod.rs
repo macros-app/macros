@@ -39,6 +39,14 @@ pub struct TerminalCallbacks {
     pub on_clipboard_request: Option<ClipboardCallback>,
 }
 
+/// Snapshot state held while Mode 2026 (Synchronized Output) is active so the
+/// live viewport stays tear-free without blocking or freezing user scrollback.
+struct FrozenSyncState {
+    live_snapshot: TerminalSnapshot,
+    display_offset: usize,
+    scrollback_cleared: bool,
+}
+
 /// Core pure-Rust VT500 / xterm / Ghostty-compatible terminal emulator engine.
 ///
 /// Designed for maximum throughput (contiguous ASCII fast-path, 12-byte packed `Cell`,
@@ -77,8 +85,8 @@ pub struct Terminal {
     generation: u64,
     output_generation: u64,
 
-    /// Cached snapshot captured when Mode 2026 (Synchronized Output) begins.
-    frozen_sync_snapshot: Option<TerminalSnapshot>,
+    /// Cached state captured when Mode 2026 (Synchronized Output) begins.
+    frozen_sync: Option<FrozenSyncState>,
 }
 
 impl Terminal {
@@ -122,7 +130,7 @@ impl Terminal {
             parser: Some(VtParser::new()),
             generation: 0,
             output_generation: 0,
-            frozen_sync_snapshot: None,
+            frozen_sync: None,
         }
     }
 
@@ -244,16 +252,52 @@ impl Terminal {
         if self.modes.alternate_screen || delta == 0 {
             return;
         }
-        let max_off = self.primary_screen.scrollback.len() as isize;
-        let next = (self.display_offset as isize + delta as isize).clamp(0, max_off);
-        self.display_offset = next as usize;
+        let s1 = self.primary_screen.scrollback.len();
+        if let Some(ref mut frozen) = self.frozen_sync {
+            let avail_s0 = if frozen.scrollback_cleared {
+                0
+            } else {
+                let evicted_delta = self
+                    .primary_screen
+                    .scrollback
+                    .total_evicted()
+                    .saturating_sub(frozen.live_snapshot.scrollback_evicted);
+                frozen
+                    .live_snapshot
+                    .scrollback_count
+                    .saturating_sub(evicted_delta)
+            };
+            let next_frozen = (frozen.display_offset as isize + delta as isize)
+                .clamp(0, avail_s0 as isize) as usize;
+            frozen.display_offset = next_frozen;
+            self.display_offset = if next_frozen == 0 {
+                0
+            } else {
+                s1.saturating_sub(avail_s0)
+                    .saturating_add(next_frozen)
+                    .min(s1)
+            };
+        } else {
+            let next = (self.display_offset as isize + delta as isize).clamp(0, s1 as isize);
+            self.display_offset = next as usize;
+        }
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// Resets the viewport scroll offset back to the live bottom (`0`).
     pub fn scroll_to_bottom(&mut self) {
+        let mut changed = false;
         if self.display_offset != 0 {
             self.display_offset = 0;
+            changed = true;
+        }
+        if let Some(ref mut frozen) = self.frozen_sync
+            && frozen.display_offset != 0
+        {
+            frozen.display_offset = 0;
+            changed = true;
+        }
+        if changed {
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -264,9 +308,53 @@ impl Terminal {
             return;
         }
         let clamped = offset.min(self.primary_screen.scrollback.len());
-        if self.display_offset != clamped {
-            self.display_offset = clamped;
+        let mut changed = self.display_offset != clamped;
+        self.display_offset = clamped;
+        if let Some(ref mut frozen) = self.frozen_sync {
+            let avail_s0 = if frozen.scrollback_cleared {
+                0
+            } else {
+                let evicted_delta = self
+                    .primary_screen
+                    .scrollback
+                    .total_evicted()
+                    .saturating_sub(frozen.live_snapshot.scrollback_evicted);
+                frozen
+                    .live_snapshot
+                    .scrollback_count
+                    .saturating_sub(evicted_delta)
+            };
+            let clamped_frozen = offset.min(avail_s0);
+            if frozen.display_offset != clamped_frozen {
+                frozen.display_offset = clamped_frozen;
+                changed = true;
+            }
+        }
+        if changed {
             self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Keeps a scrolled-up viewport anchored on the same scrollback lines when
+    /// new rows scroll off the top of the primary screen. Live bottom (`0`)
+    /// stays pinned to the bottom to follow streaming output.
+    #[inline(always)]
+    pub(crate) fn anchor_display_offset_after_scroll(&mut self, pushed: usize) {
+        if !self.modes.alternate_screen && self.display_offset > 0 && pushed > 0 {
+            self.display_offset = self
+                .display_offset
+                .saturating_add(pushed)
+                .min(self.primary_screen.scrollback.len());
+        }
+    }
+
+    /// Resets scrollback offset state when primary scrollback is cleared (`CSI 3 J`).
+    pub(crate) fn on_primary_scrollback_cleared(&mut self) {
+        self.display_offset = 0;
+        if let Some(ref mut frozen) = self.frozen_sync {
+            frozen.display_offset = 0;
+            frozen.scrollback_cleared = true;
+            frozen.live_snapshot.scrollback_count = 0;
         }
     }
 
@@ -363,13 +451,54 @@ impl Terminal {
     // --- Snapshotting & Resizing --------------------------------------------
 
     /// Produces an immutable [`TerminalSnapshot`]. When Mode 2026 (Synchronized Output) is active
-    /// and `respecting_sync_output` is `true`, returns the pre-update frozen snapshot.
+    /// and `respecting_sync_output` is `true`, serves the tear-free frozen live screen while still
+    /// honoring user scrollback offsets immediately.
     pub fn snapshot(&self, respecting_sync_output: bool) -> TerminalSnapshot {
         if respecting_sync_output
             && self.modes.synchronized_output
-            && let Some(ref frozen) = self.frozen_sync_snapshot
+            && let Some(ref frozen) = self.frozen_sync
         {
-            return frozen.clone();
+            if frozen.live_snapshot.is_alternate_screen
+                || frozen.display_offset == 0
+                || frozen.scrollback_cleared
+            {
+                return frozen.live_snapshot.clone();
+            }
+            let e1 = self.primary_screen.scrollback.total_evicted();
+            let evicted_delta = e1.saturating_sub(frozen.live_snapshot.scrollback_evicted);
+            let avail_s0 = frozen
+                .live_snapshot
+                .scrollback_count
+                .saturating_sub(evicted_delta);
+            let off = frozen.display_offset.min(avail_s0);
+            if off == 0 {
+                return frozen.live_snapshot.clone();
+            }
+            let start = avail_s0.saturating_sub(off);
+            let rows = frozen.live_snapshot.rows;
+            let cols = frozen.live_snapshot.cols;
+            let mut lines = Vec::with_capacity(rows);
+            for i in 0..rows {
+                let pos = start + i;
+                if pos < avail_s0 {
+                    if let Some(row) = self.primary_screen.scrollback.get(pos) {
+                        lines.push(row.clone());
+                    } else {
+                        lines.push(GridRow::new(cols, Cell::EMPTY));
+                    }
+                } else if let Some(row) = frozen.live_snapshot.lines.get(pos - avail_s0) {
+                    lines.push(row.clone());
+                } else {
+                    lines.push(GridRow::new(cols, Cell::EMPTY));
+                }
+            }
+            let mut snap = frozen.live_snapshot.clone();
+            snap.lines = lines;
+            snap.scrollback_count = avail_s0;
+            snap.scrollback_evicted = e1;
+            snap.display_offset = off;
+            snap.generation = self.generation;
+            return snap;
         }
         self.build_live_snapshot()
     }
@@ -425,9 +554,13 @@ impl Terminal {
 
     pub(crate) fn set_synchronized_output(&mut self, enabled: bool) {
         if enabled && !self.modes.synchronized_output {
-            self.frozen_sync_snapshot = Some(self.build_live_snapshot());
+            self.frozen_sync = Some(FrozenSyncState {
+                live_snapshot: self.snapshot_at_offset(0),
+                display_offset: self.display_offset(),
+                scrollback_cleared: false,
+            });
         } else if !enabled {
-            self.frozen_sync_snapshot = None;
+            self.frozen_sync = None;
         }
         self.modes.synchronized_output = enabled;
     }
@@ -454,6 +587,13 @@ impl Terminal {
         self.display_offset = self
             .display_offset
             .min(self.primary_screen.scrollback.len());
+        if self.modes.synchronized_output {
+            self.frozen_sync = Some(FrozenSyncState {
+                live_snapshot: self.snapshot_at_offset(0),
+                display_offset: self.display_offset(),
+                scrollback_cleared: false,
+            });
+        }
         self.tab_stops = Self::default_tab_stops(c);
         self.generation = self.generation.wrapping_add(1);
 
@@ -486,7 +626,7 @@ impl Terminal {
         self.alternate_kitty_keyboard.reset();
         self.tab_stops = Self::default_tab_stops(c);
         self.last_printed_char = None;
-        self.frozen_sync_snapshot = None;
+        self.frozen_sync = None;
         self.display_offset = 0;
         self.last_exit_code = None;
         self.progress = ProgressState::Hidden;
@@ -566,7 +706,7 @@ impl Terminal {
 
     pub fn clear_scrollback(&mut self) {
         self.primary_screen.scrollback.clear();
-        self.display_offset = 0;
+        self.on_primary_scrollback_cleared();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -709,11 +849,15 @@ impl Terminal {
         let fill = self.blank_cell(self.active_screen().cursor.style_id);
         let scr = self.active_screen_mut();
         scr.cursor.pending_wrap = false;
-        if scr.cursor.row == scr.scroll_bottom {
-            scr.scroll_up(1, fill);
-        } else if scr.cursor.row + 1 < scr.rows() {
-            scr.cursor.row += 1;
-        }
+        let pushed = if scr.cursor.row == scr.scroll_bottom {
+            scr.scroll_up(1, fill)
+        } else {
+            if scr.cursor.row + 1 < scr.rows() {
+                scr.cursor.row += 1;
+            }
+            0
+        };
+        self.anchor_display_offset_after_scroll(pushed);
     }
 
     pub(crate) fn reverse_index(&mut self) {
@@ -824,15 +968,18 @@ impl Terminal {
     }
 
     #[inline(always)]
-    fn advance_wrapped_line(scr: &mut ScreenBuffer, left_edge: usize, fill: Cell) {
+    fn advance_wrapped_line(scr: &mut ScreenBuffer, left_edge: usize, fill: Cell) -> usize {
         scr.lines[scr.cursor.row].is_wrapped = true;
         scr.lines[scr.cursor.row].dirty = true;
         scr.cursor.col = left_edge;
         scr.cursor.pending_wrap = false;
         if scr.cursor.row == scr.scroll_bottom {
-            scr.scroll_up(1, fill);
-        } else if scr.cursor.row + 1 < scr.rows() {
-            scr.cursor.row += 1;
+            scr.scroll_up(1, fill)
+        } else {
+            if scr.cursor.row + 1 < scr.rows() {
+                scr.cursor.row += 1;
+            }
+            0
         }
     }
 
@@ -924,10 +1071,12 @@ impl VtActionHandler for Terminal {
 
         let count = bytes.len();
         let mut i = 0;
+        let mut pushed = 0usize;
         while i < count {
             if scr.cursor.pending_wrap {
                 if auto_wrap {
-                    Self::advance_wrapped_line(scr, left_edge, fill);
+                    pushed =
+                        pushed.saturating_add(Self::advance_wrapped_line(scr, left_edge, fill));
                 } else {
                     scr.cursor.col = right_edge;
                     scr.cursor.pending_wrap = false;
@@ -975,6 +1124,7 @@ impl VtActionHandler for Terminal {
             }
         }
         self.last_printed_char = Some(bytes[count - 1] as char);
+        self.anchor_display_offset_after_scroll(pushed);
     }
 
     fn print_char(&mut self, ch: char) {
@@ -1001,13 +1151,14 @@ impl VtActionHandler for Terminal {
             flags.insert(CellFlags::PROTECTED);
         }
 
+        let mut pushed = 0usize;
         if scr.cursor.pending_wrap || (width == 2 && scr.cursor.col == right_edge && auto_wrap) {
             if auto_wrap {
                 if width == 2 && scr.cursor.col == right_edge && !scr.cursor.pending_wrap {
                     Self::clear_wide_pair_if_split(scr, scr.cursor.row, right_edge);
                     scr.lines[scr.cursor.row].cells[right_edge] = fill;
                 }
-                Self::advance_wrapped_line(scr, left_edge, fill);
+                pushed = Self::advance_wrapped_line(scr, left_edge, fill);
             } else {
                 scr.cursor.col = right_edge.saturating_sub(width - 1).max(left_edge);
                 scr.cursor.pending_wrap = false;
@@ -1039,6 +1190,7 @@ impl VtActionHandler for Terminal {
             scr.cursor.col = col + width;
         }
         self.last_printed_char = Some(ch);
+        self.anchor_display_offset_after_scroll(pushed);
     }
 
     fn execute_control(&mut self, byte: u8) {

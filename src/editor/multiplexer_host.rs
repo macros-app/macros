@@ -4997,6 +4997,52 @@ mod tests {
             ));
         });
 
+        // Streaming TermOutput with increased scrollback_count keeps scrolled-up
+        // remote display_offset anchored instead of drifting down on the next scroll.
+        hub.broadcast_to_subscribers(
+            7,
+            ServerMsg::TermOutput {
+                buf_id: 7,
+                rev: 2,
+                title: None,
+                exited: false,
+                delta: WireTermDelta {
+                    cols: 40,
+                    rows: 10,
+                    dirty_rows: Vec::new(),
+                    cursor_col: 0,
+                    cursor_row: 0,
+                    cursor_visible: true,
+                    cursor_shape: 0,
+                    modes: WireTermModes::default(),
+                    scrollback_count: 30,
+                    cwd: None,
+                    prompt_marks: None,
+                    images: None,
+                },
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            let anchored = editor.read_with(cx, |e, _| {
+                e.multiplexer_clients
+                    .remote_terminals
+                    .get(&tid)
+                    .is_some_and(|rt| rt.display_offset == 10 && rt.snapshot.scrollback_count == 30)
+            });
+            if anchored {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        editor.read_with(cx, |e, _| {
+            let rt = e.multiplexer_clients.remote_terminals.get(&tid).unwrap();
+            assert_eq!(rt.snapshot.scrollback_count, 30);
+            assert_eq!(rt.display_offset, 10);
+            assert_eq!(rt.active_lines()[0].runs[0].text, "OLDER SCROLLBACK LINE");
+        });
+
         // #5 OSC 52 clipboard broadcast from host -> client clipboard.
         hub.broadcast_to_subscribers(
             7,

@@ -188,21 +188,18 @@ impl Element for TerminalElement {
             .x_for_index(1);
 
         let id = self.id;
-        // Peek snapshot first to know whether semantic prompt marks are present so
-        // gutter width is factored into the column count accurately.
-        let snapshot = self
-            .editor
-            .read(cx)
-            .terminal_snapshot(id, dfg, dbg, &ansi, bold_is_bright);
-        let has_prompt_marks = show_prompt_gutter
-            && snapshot
-                .as_ref()
-                .is_some_and(|s| s.prompt_marks.iter().any(Option::is_some));
-        let gutter_w = if has_prompt_marks {
+        // Reserve a stable prompt gutter whenever `terminal-prompt-gutter` is
+        // enabled so scrolling past OSC 133 prompt marks never toggles `cols`
+        // and fires phantom PTY resizes / reflows.
+        let gutter_w = if show_prompt_gutter {
             PROMPT_GUTTER_W
         } else {
             px(0.)
         };
+        let snapshot = self
+            .editor
+            .read(cx)
+            .terminal_snapshot(id, dfg, dbg, &ansi, bold_is_bright);
         let origin_x = bounds.left() + gutter_w;
         let usable_w = (bounds.size.width - gutter_w).max(px(0.));
 
@@ -271,7 +268,7 @@ impl Element for TerminalElement {
             let cols = snapshot.cols;
             let rows = snapshot.rows;
 
-            if has_prompt_marks {
+            if show_prompt_gutter {
                 for (r, mark) in snapshot.prompt_marks.iter().enumerate().take(rows) {
                     if let Some(mark) = mark {
                         let color = match mark {

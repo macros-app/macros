@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gpui::{
-    Bounds, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent,
-    Window, px,
+    Bounds, Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
+    ScrollWheelEvent, TouchPhase, Window, px,
 };
 
 use super::super::*;
@@ -596,7 +596,7 @@ impl Editor {
         if let Some(pane) = self.pane_at_position(event.position)
             && let Some(tid) = self.pane_terminal_id(pane)
         {
-            let lines = (f32::from(pixel_delta.y) / f32::from(line_height)).round() as i32;
+            let lines = self.terminal_wheel_lines(tid, event.delta, event.touch_phase, line_height);
             if lines != 0
                 && !self.terminal_mouse_wheel(tid, event.position, lines, &event.modifiers)
             {
@@ -625,5 +625,272 @@ impl Editor {
             self.h_scroll_offset = px(h);
         }
         cx.notify();
+    }
+
+    /// Convert a wheel/trackpad scroll event over terminal `tid` into whole
+    /// terminal rows, accumulating sub-line fractional pixel deltas across
+    /// events so slow trackpad scrolling isn't dropped and streaming frame
+    /// jitter doesn't distort scroll speed.
+    pub(in crate::editor) fn terminal_wheel_lines(
+        &mut self,
+        tid: u64,
+        delta: ScrollDelta,
+        touch_phase: TouchPhase,
+        fallback_line_height: Pixels,
+    ) -> i32 {
+        let term_line_h = self
+            .terminal_geom
+            .get(&tid)
+            .map(|g| f32::from(g.cell_h))
+            .filter(|&h| h > 0.0)
+            .unwrap_or_else(|| f32::from(fallback_line_height).max(1.0));
+        let delta_lines = match delta {
+            ScrollDelta::Lines(pt) => pt.y,
+            ScrollDelta::Pixels(pt) => f32::from(pt.y) / term_line_h,
+        };
+        let mut accum = match self.terminal_scroll_accum {
+            Some((prev_id, v)) if prev_id == tid && touch_phase != TouchPhase::Started => v,
+            _ => 0.0,
+        };
+        if (accum > 0.0 && delta_lines < 0.0) || (accum < 0.0 && delta_lines > 0.0) {
+            accum = 0.0;
+        }
+        accum += delta_lines;
+        let lines = accum.trunc() as i32;
+        accum -= lines as f32;
+        self.terminal_scroll_accum = if touch_phase == TouchPhase::Ended || accum == 0.0 {
+            None
+        } else {
+            Some((tid, accum))
+        };
+        lines
+    }
+}
+
+#[cfg(test)]
+mod terminal_wheel_tests {
+    use gpui::{AppContext, ScrollDelta, TestAppContext, TouchPhase, point, px};
+
+    use super::*;
+
+    #[gpui::test]
+    fn terminal_wheel_accumulates_subline_pixels_and_resets_on_reversal(cx: &mut TestAppContext) {
+        test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, _| {
+            e.set_terminal_geometry(7, point(px(0.), px(0.)), px(9.), px(18.), 80, 24);
+
+            // Three 6px trackpad events equal one 18px terminal row instead of rounding to 0.
+            assert_eq!(
+                e.terminal_wheel_lines(
+                    7,
+                    ScrollDelta::Pixels(point(px(0.), px(6.))),
+                    TouchPhase::Started,
+                    px(24.),
+                ),
+                0
+            );
+            assert_eq!(
+                e.terminal_wheel_lines(
+                    7,
+                    ScrollDelta::Pixels(point(px(0.), px(6.))),
+                    TouchPhase::Moved,
+                    px(24.),
+                ),
+                0
+            );
+            assert_eq!(
+                e.terminal_wheel_lines(
+                    7,
+                    ScrollDelta::Pixels(point(px(0.), px(6.))),
+                    TouchPhase::Moved,
+                    px(24.),
+                ),
+                1
+            );
+
+            // Accumulate partial upward delta, then reverse direction: old remainder clears immediately.
+            assert_eq!(
+                e.terminal_wheel_lines(
+                    7,
+                    ScrollDelta::Pixels(point(px(0.), px(12.))),
+                    TouchPhase::Moved,
+                    px(24.),
+                ),
+                0
+            );
+            assert_eq!(
+                e.terminal_wheel_lines(
+                    7,
+                    ScrollDelta::Pixels(point(px(0.), px(-18.))),
+                    TouchPhase::Moved,
+                    px(24.),
+                ),
+                -1
+            );
+
+            // TouchPhase::Ended clears any residual sub-line remainder.
+            assert_eq!(
+                e.terminal_wheel_lines(
+                    7,
+                    ScrollDelta::Pixels(point(px(0.), px(10.))),
+                    TouchPhase::Ended,
+                    px(24.),
+                ),
+                0
+            );
+            assert_eq!(e.terminal_scroll_accum, None);
+
+            // Discrete line-wheel deltas translate directly to whole lines.
+            assert_eq!(
+                e.terminal_wheel_lines(
+                    7,
+                    ScrollDelta::Lines(point(0.0, 3.0)),
+                    TouchPhase::Moved,
+                    px(24.),
+                ),
+                3
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_scroll_wheel_stays_anchored_while_streaming_and_in_sync_output(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, ScrollWheelEvent, VisualContext, size};
+
+        test_context(cx);
+        let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+        let handle = vcx.window_handle();
+        vcx.simulate_window_resize(handle, size(px(640.), px(240.)));
+        ed.update(vcx, |e, cx| {
+            e.run_script_blocking(
+                r#"(make-terminal "*stream*" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+                cx,
+            );
+        });
+        for _ in 0..4 {
+            ed.update(vcx, |_, cx| cx.notify());
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+
+        let (tid, wheel_pos, cell_h) = ed.read_with(vcx, |e, _| {
+            let t = e
+                .terminals
+                .values()
+                .find(|t| t.buffer_name == "*stream*")
+                .expect("terminal spawned");
+            let pane_id = e.selected_pane;
+            let bounds = e
+                .pane_bounds
+                .iter()
+                .find(|(p, _)| *p == pane_id)
+                .map(|(_, b)| *b)
+                .expect("pane bounds painted");
+            let ch = e
+                .terminal_geom
+                .get(&t.id)
+                .map(|g| f32::from(g.cell_h))
+                .unwrap_or(18.0);
+            (
+                t.id,
+                point(bounds.left() + px(20.), bounds.top() + px(20.)),
+                ch,
+            )
+        });
+
+        // Populate scrollback with 40 lines.
+        ed.read_with(vcx, |e, _| {
+            let t = e.terminals.get(&tid).unwrap();
+            let mut out = String::new();
+            for i in 0..40 {
+                out.push_str(&format!("out-{i:03}\r\n"));
+            }
+            t.session().feed_str(&out);
+        });
+
+        // Scroll up 4 lines via sub-line trackpad wheel events through `on_scroll_wheel`.
+        let step_px = cell_h / 2.0;
+        for step in 0..8 {
+            let ev = ScrollWheelEvent {
+                position: wheel_pos,
+                delta: ScrollDelta::Pixels(point(px(0.), px(step_px))),
+                modifiers: Modifiers::default(),
+                touch_phase: if step == 0 {
+                    TouchPhase::Started
+                } else {
+                    TouchPhase::Moved
+                },
+            };
+            ed.update_in(vcx, |e, window, cx| e.on_scroll_wheel(&ev, window, cx));
+        }
+
+        let (offset_before, visible_before) = ed.read_with(vcx, |e, _| {
+            let t = e.terminals.get(&tid).unwrap();
+            (t.display_offset(), t.session().snapshot().visible_text())
+        });
+        assert_eq!(offset_before, 4);
+
+        // Stream 15 more lines (including an in-flight Mode 2026 synchronized update).
+        ed.read_with(vcx, |e, _| {
+            let t = e.terminals.get(&tid).unwrap();
+            for i in 40..50 {
+                t.session().feed_str(&format!("out-{i:03}\r\n"));
+            }
+            t.session().feed_str("\x1b[?2026h");
+            for i in 50..55 {
+                t.session().feed_str(&format!("out-{i:03}\r\n"));
+            }
+        });
+
+        let visible_during_bsu = ed.read_with(vcx, |e, _| {
+            e.terminals
+                .get(&tid)
+                .unwrap()
+                .session()
+                .snapshot()
+                .visible_text()
+        });
+        assert_eq!(visible_during_bsu, visible_before);
+
+        // Scroll up 2 more lines *while* Mode 2026 is still active, then end Mode 2026.
+        let ev = ScrollWheelEvent {
+            position: wheel_pos,
+            delta: ScrollDelta::Lines(point(0.0, 2.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        };
+        ed.update_in(vcx, |e, window, cx| e.on_scroll_wheel(&ev, window, cx));
+        let visible_scrolled_in_bsu = ed.read_with(vcx, |e, _| {
+            e.terminals
+                .get(&tid)
+                .unwrap()
+                .session()
+                .snapshot()
+                .visible_text()
+        });
+        assert_ne!(visible_scrolled_in_bsu, visible_before);
+
+        ed.read_with(vcx, |e, _| {
+            e.terminals
+                .get(&tid)
+                .unwrap()
+                .session()
+                .feed_str("\x1b[?2026l");
+        });
+        let visible_after_esu = ed.read_with(vcx, |e, _| {
+            e.terminals
+                .get(&tid)
+                .unwrap()
+                .session()
+                .snapshot()
+                .visible_text()
+        });
+        assert_eq!(visible_after_esu, visible_scrolled_in_bsu);
+
+        // Clean up the spawned shell before the test finishes.
+        ed.update(vcx, |e, cx| e.on_terminal_event(tid, TermEvent::Exit, cx));
     }
 }

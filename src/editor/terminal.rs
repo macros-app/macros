@@ -1671,6 +1671,31 @@ pub(in crate::editor) fn shell_escape_terminal_path(path: &str) -> String {
     }
 }
 
+/// Collapse redundant [`TermEvent::Wakeup`] entries within a drained batch
+/// while preserving exact ordering of all other terminal events (`Title`,
+/// `Command`, `Prompt`, `Bell`, `Exit`, etc.).
+pub(super) fn coalesce_term_events(events: Vec<(u64, TermEvent)>) -> Vec<(u64, TermEvent)> {
+    let mut out: Vec<(u64, TermEvent)> = Vec::with_capacity(events.len());
+    let mut pending_wakeups: Vec<u64> = Vec::new();
+    for (id, ev) in events {
+        if matches!(ev, TermEvent::Wakeup) {
+            if !pending_wakeups.contains(&id) {
+                pending_wakeups.push(id);
+            }
+        } else {
+            if let Some(pos) = pending_wakeups.iter().position(|&wid| wid == id) {
+                pending_wakeups.remove(pos);
+                out.push((id, TermEvent::Wakeup));
+            }
+            out.push((id, ev));
+        }
+    }
+    for id in pending_wakeups {
+        out.push((id, TermEvent::Wakeup));
+    }
+    out
+}
+
 /// Format one or more dropped filesystem paths for pasting into a terminal.
 pub(in crate::editor) fn format_terminal_drop_paths(paths: &[String]) -> String {
     paths
@@ -1710,5 +1735,26 @@ mod drop_path_tests {
                 r"/tmp/a.png /tmp/my\ file.png"
             );
         }
+    }
+
+    #[test]
+    fn coalesce_term_events_collapses_wakeups_while_preserving_event_order() {
+        let batch = vec![
+            (1, TermEvent::Wakeup),
+            (1, TermEvent::Wakeup),
+            (2, TermEvent::Wakeup),
+            (1, TermEvent::Title("agy".into())),
+            (1, TermEvent::Wakeup),
+            (1, TermEvent::Wakeup),
+            (2, TermEvent::Wakeup),
+            (1, TermEvent::Exit),
+        ];
+        let collapsed = coalesce_term_events(batch);
+        assert_eq!(collapsed.len(), 5);
+        assert!(matches!(collapsed[0], (1, TermEvent::Wakeup)));
+        assert!(matches!(&collapsed[1], (1, TermEvent::Title(t)) if t == "agy"));
+        assert!(matches!(collapsed[2], (1, TermEvent::Wakeup)));
+        assert!(matches!(collapsed[3], (1, TermEvent::Exit)));
+        assert!(matches!(collapsed[4], (2, TermEvent::Wakeup)));
     }
 }
