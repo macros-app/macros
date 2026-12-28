@@ -18,6 +18,7 @@ fn server_info() -> Value {
 fn server_capabilities() -> Value {
     json!({
         "tools": { "listChanged": false },
+        "resources": { "subscribe": false, "listChanged": false },
     })
 }
 
@@ -104,20 +105,47 @@ pub fn handle_message(message: &Value, backend: &dyn Backend) -> Option<Value> {
                 None => rpc_error(id, -32602, &format!("unknown tool: {name}")),
             }
         }
+        "resources/list" => rpc_result(id, json!({"resources": resources::resource_definitions()})),
+        "resources/templates/list" => rpc_result(
+            id,
+            json!({"resourceTemplates": resources::resource_template_definitions()}),
+        ),
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return Some(rpc_error(id, -32602, "missing argument: uri"));
+            };
+            match resources::read_resource(uri, backend) {
+                Ok((mime_type, text)) => rpc_result(
+                    id,
+                    json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": mime_type,
+                            "text": text,
+                        }]
+                    }),
+                ),
+                Err((code, msg)) => rpc_error(id, code, &msg),
+            }
+        }
         _ => rpc_error(id, -32601, &format!("method not found: {method}")),
     })
 }
 
 const INSTRUCTIONS: &str = "This server is a live Macros editor (an Emacs-style editor \
-scripted in Steel Scheme). Use `eval` to run Steel in the running editor — define or \
-redefine functions, call commands like (plot-demo), inspect state — then `buffer_text`, \
-`list_buffers`, `workspace_layout`, and `messages` to see the effect. Use `manage_layout` \
-to split, focus, zoom, move, or close panes and create, switch, or close workspace tab \
-groups without needing arbitrary `eval`. `press_keys` types keys into the window \
-the way a user would, to check what a binding really does. Before writing package code, call `api` \
-for the categorized reference of every primitive (signatures, types, docs) and the bundled \
-Scheme library; `describe` and `apropos` look up single names. Buffer and overlay positions \
-are BYTE offsets.";
+scripted in Steel Scheme). Prefer structured tools over `eval` for everyday actions: \
+`workspace_layout`, `list_buffers`, `buffer_text` (supports `start_line`/`end_line` or \
+`tail_lines`), and `messages` to inspect state; `manage_layout` to split (with `new_buffer`, \
+`file`, `buffer`, or `terminal`), focus, zoom, move, or close panes and manage tab groups; \
+`manage_buffer` to create, open_file, switch, save, kill, or rename buffers. Use `eval` \
+to run Steel in the running editor — define or redefine functions, call commands like \
+(plot-demo), inspect state — and `press_keys` to type keys into the window as a user would. \
+Read MCP resource `macros://guides/cookbook` for idiomatic Steel recipes and gotchas \
+(live snapshots are also exposed as `macros://layout`, `macros://buffers`, \
+`macros://messages`, and `macros://buffer/{name}`). Before writing package code, call `api` \
+(supports `category`, `search`, `primitives_only`, and `limit`); `describe` and `apropos` \
+look up single names (including built-in Rust commands). Buffer and overlay positions are \
+BYTE offsets; callbacks must name a global function ('symbol or \"string\"), not a lambda.";
 
 /// Behavioral hints advertised in `tools/list` (`annotations`) so MCP clients
 /// can safely auto-approve read-only inspection calls while gating mutations.
@@ -176,12 +204,15 @@ const TOOLS: &[Tool] = &[
         name: "buffer_text",
         title: "Read Buffer Text",
         description: "A buffer's text plus its name, file, major mode, point and modified \
-        flag. Defaults to the current buffer. Optionally a line range and the overlay \
-        face spans (byte offsets) that color it. A grid (CSV/TSV/.xlsx) buffer shows its \
-        cells instead: tab-separated rows under column letters (the line range picks \
-        rows; 1000 by default; a row a filter hides is marked `(hidden)`), the cursor and \
-        sheet, then its formulas, and with `faces` its hand-set formatting. A hex buffer \
-        shows byte length, cursor offset, and hex+ASCII dump rows (the line range picks rows).",
+        flag. Defaults to the current buffer. Optionally slice by `start_line`/`end_line` \
+        or read the last N lines with `tail_lines`, and include overlay face spans (byte \
+        offsets) with `faces`. A terminal buffer reports its actual terminal line/byte \
+        counts and scrollback text. A grid (CSV/TSV/.xlsx) buffer shows its cells instead: \
+        tab-separated rows under column letters (the line range or `tail_lines` picks rows; \
+        1000 by default; a row a filter hides is marked `(hidden)`), the cursor and sheet, \
+        then its formulas, and with `faces` its hand-set formatting. A hex buffer shows \
+        byte length, cursor offset, and hex+ASCII dump rows (the line range or `tail_lines` \
+        picks rows).",
         annotations: READ_ONLY,
         input_schema: || {
             json!({
@@ -190,6 +221,7 @@ const TOOLS: &[Tool] = &[
                     "buffer": {"type": "string", "description": "Buffer name; omit for the current buffer."},
                     "start_line": {"type": "integer", "minimum": 0, "description": "First line, 0-based."},
                     "end_line": {"type": "integer", "minimum": 0, "description": "End line, exclusive."},
+                    "tail_lines": {"type": "integer", "minimum": 1, "description": "Return only the last N lines/rows (cannot be combined with start_line or end_line)."},
                     "faces": {"type": "boolean", "description": "Include overlay face spans."}
                 }
             })
@@ -232,13 +264,15 @@ const TOOLS: &[Tool] = &[
         title: "Manage Panes and Tab Groups",
         description: "Arrange split panes and workspace tab groups without arbitrary Scheme \
         evaluation, returning the updated workspace layout. Actions: `split_right`, \
-        `split_below` (optional `pane_id`, `ratio` in 0.1..0.9, `buffer` name, or \
-        `terminal: true`), `close_pane` (optional `pane_id`), `close_other_panes`, \
-        `focus_pane` (`pane_id` or `direction`: left/right/up/down/next/previous), \
-        `toggle_zoom` (optional `pane_id`), `move_pane` (`target_pane_id`, `side`: \
-        left/right/top/bottom, optional source `pane_id`), `balance`, `new_tab_group`, \
-        `switch_tab_group` (`tab_group_id` or `direction`: next/previous, optional `pane_id` \
-        or `buffer`), `close_tab_group` (optional `tab_group_id`).",
+        `split_below` (optional `pane_id`, `ratio` in 0.1..0.9, `buffer` name, \
+        `new_buffer: true` to create a fresh empty buffer optionally named by `buffer`, \
+        `file` path to open in the new split, or `terminal: true`), `close_pane` \
+        (optional `pane_id`), `close_other_panes`, `focus_pane` (`pane_id` or `direction`: \
+        left/right/up/down/next/previous), `toggle_zoom` (optional `pane_id`), `move_pane` \
+        (`target_pane_id`, `side`: left/right/top/bottom, optional source `pane_id`), \
+        `balance`, `new_tab_group`, `switch_tab_group` (`tab_group_id` or `direction`: \
+        next/previous, optional `pane_id` or `buffer`), `close_tab_group` (optional \
+        `tab_group_id`).",
         annotations: ToolAnnotations {
             read_only: false,
             destructive: false,
@@ -280,13 +314,54 @@ const TOOLS: &[Tool] = &[
                         "description": "Target edge for `move_pane`."
                     },
                     "ratio": {"type": "number", "minimum": 0.1, "maximum": 0.9, "description": "Split fraction kept by the original pane (0.1..0.9)."},
-                    "buffer": {"type": "string", "description": "Existing buffer name to display in the new split or focus in the target tab group."},
+                    "buffer": {"type": "string", "description": "Existing buffer name to display in the new split or focus in the target tab group (or the name for the new buffer when `new_buffer` is true)."},
+                    "new_buffer": {"type": "boolean", "description": "Create a brand-new empty buffer in the new split for `split_right`/`split_below` (like `:vnew`/`:new`)."},
+                    "file": {"type": "string", "description": "File path to open in the new split for `split_right`/`split_below`."},
                     "terminal": {"type": "boolean", "description": "Open a fresh terminal in the new split for `split_right`/`split_below`."}
                 },
                 "required": ["action"]
             })
         },
         run: manage_layout_tool,
+    },
+    Tool {
+        name: "manage_buffer",
+        title: "Manage Buffers",
+        description: "Create, open, switch, save, kill, or rename buffers without arbitrary \
+        Scheme evaluation. Actions: `create` (optional `name`, `content`, `major_mode`, \
+        `switch` default true), `open_file` (`path`, optional `other_window`), `switch` \
+        (`buffer`, optional `pane_id`), `save` (optional `buffer`, defaults to active \
+        buffer), `kill` (optional `buffer`, defaults to active buffer), `rename` \
+        (`new_name`, optional `buffer`, defaults to active buffer).",
+        annotations: ToolAnnotations {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: false,
+        },
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "open_file", "switch", "save", "kill", "rename"],
+                        "description": "Buffer operation to perform."
+                    },
+                    "name": {"type": "string", "description": "Buffer name for `create` (defaults to `[No Name]` / `[No Name]<N>`)."},
+                    "content": {"type": "string", "description": "Initial text content for `create`."},
+                    "major_mode": {"type": "string", "description": "Optional major mode name for `create`."},
+                    "switch": {"type": "boolean", "description": "For `create`, whether to switch the active pane to the new buffer (default true)."},
+                    "path": {"type": "string", "description": "File path to open for `open_file`."},
+                    "other_window": {"type": "boolean", "description": "For `open_file`, open in another window (splitting if needed)."},
+                    "buffer": {"type": "string", "description": "Target buffer name for `switch`, `save`, `kill`, or `rename`."},
+                    "pane_id": {"type": "integer", "minimum": 0, "description": "Optional pane ID to focus before switching for `switch`."},
+                    "new_name": {"type": "string", "description": "New buffer name for `rename`."}
+                },
+                "required": ["action"]
+            })
+        },
+        run: manage_buffer_tool,
     },
     Tool {
         name: "messages",
@@ -352,15 +427,19 @@ const TOOLS: &[Tool] = &[
         primitive category (buffers, overlays, processes, http, sockets, sqlite, git, …) \
         and bundled Scheme library module. `category` (e.g. \"sockets\" or \"lib/core\"): \
         each function's signature with argument/return types and its doc. `search`: words \
-        matched against names, signatures and docs (within `category` if given). Use it to \
-        find what to build a package on before reading source.",
+        matched against names, signatures and docs (within `category` if given). Set \
+        `primitives_only: true` to exclude internal `lib/*` Scheme helpers, and `limit` to \
+        cap the number of returned entries. Use it to find what to build a package on \
+        before reading source.",
         annotations: READ_ONLY,
         input_schema: || {
             json!({
                 "type": "object",
                 "properties": {
                     "category": {"type": "string", "description": "A category from the index; omit for the index or to search everything."},
-                    "search": {"type": "string", "description": "Space-separated words; all must match."}
+                    "search": {"type": "string", "description": "Space-separated words; all must match."},
+                    "primitives_only": {"type": "boolean", "description": "Search/list only Rust primitives, skipping bundled lib/* Scheme library helpers."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of matching entries to include."}
                 }
             })
         },
@@ -463,11 +542,24 @@ struct BufferTextArgs {
     #[serde(default, deserialize_with = "lenient")]
     end_line: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
+    tail_lines: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
     faces: Option<bool>,
 }
 
 fn buffer_text_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     let args: BufferTextArgs = parse_args(args);
+    if args.tail_lines.is_some() && (args.start_line.is_some() || args.end_line.is_some()) {
+        return (
+            "`tail_lines` cannot be combined with `start_line` or `end_line`".into(),
+            true,
+        );
+    }
+    let tail_lines = match args.tail_lines {
+        Some(0) => return ("`tail_lines` must be at least 1".into(), true),
+        Some(n) => Some(n as usize),
+        None => None,
+    };
     let lines = match (args.start_line, args.end_line) {
         (None, None) => None,
         (s, e) => Some((
@@ -475,7 +567,12 @@ fn buffer_text_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
             e.map_or(usize::MAX, |n| n as usize),
         )),
     };
-    reply(backend.buffer_text(args.buffer.as_deref(), lines, args.faces.unwrap_or(false)))
+    reply(backend.buffer_text(
+        args.buffer.as_deref(),
+        lines,
+        tail_lines,
+        args.faces.unwrap_or(false),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -512,7 +609,28 @@ struct ManageLayoutArgs {
     #[serde(default, deserialize_with = "lenient")]
     buffer: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    new_buffer: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    file: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     terminal: Option<bool>,
+}
+
+fn validate_split_target(
+    terminal: bool,
+    new_buffer: bool,
+    file: &Option<String>,
+    buffer: &Option<String>,
+) -> Result<(), String> {
+    if terminal && (new_buffer || file.is_some() || buffer.is_some()) {
+        return Err(
+            "`terminal: true` cannot be combined with `new_buffer`, `file`, or `buffer`".into(),
+        );
+    }
+    if file.is_some() && (new_buffer || buffer.is_some()) {
+        return Err("`file` cannot be combined with `new_buffer` or `buffer`".into());
+    }
+    Ok(())
 }
 
 fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
@@ -521,19 +639,35 @@ fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
         return missing("action");
     };
     let ratio = args.ratio.filter(|r| r.is_finite()).map(|r| r as f32);
+    let terminal = args.terminal.unwrap_or(false);
+    let new_buffer = args.new_buffer.unwrap_or(false);
     let op = match action.trim() {
-        "split_right" => LayoutOp::SplitRight {
-            pane_id: args.pane_id.map(|n| n as usize),
-            ratio,
-            buffer: args.buffer,
-            terminal: args.terminal.unwrap_or(false),
-        },
-        "split_below" => LayoutOp::SplitBelow {
-            pane_id: args.pane_id.map(|n| n as usize),
-            ratio,
-            buffer: args.buffer,
-            terminal: args.terminal.unwrap_or(false),
-        },
+        "split_right" => {
+            if let Err(e) = validate_split_target(terminal, new_buffer, &args.file, &args.buffer) {
+                return (e, true);
+            }
+            LayoutOp::SplitRight {
+                pane_id: args.pane_id.map(|n| n as usize),
+                ratio,
+                buffer: args.buffer,
+                new_buffer,
+                file: args.file,
+                terminal,
+            }
+        }
+        "split_below" => {
+            if let Err(e) = validate_split_target(terminal, new_buffer, &args.file, &args.buffer) {
+                return (e, true);
+            }
+            LayoutOp::SplitBelow {
+                pane_id: args.pane_id.map(|n| n as usize),
+                ratio,
+                buffer: args.buffer,
+                new_buffer,
+                file: args.file,
+                terminal,
+            }
+        }
         "close_pane" => LayoutOp::ClosePane {
             pane_id: args.pane_id.map(|n| n as usize),
         },
@@ -589,6 +723,81 @@ fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     };
     backend.log(format!("manage_layout: {}", op.action_name()));
     reply(backend.manage_layout(op))
+}
+
+#[derive(Deserialize, Default)]
+struct ManageBufferArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    action: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    content: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    major_mode: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    switch: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    other_window: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    buffer: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pane_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    new_name: Option<String>,
+}
+
+fn manage_buffer_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let args: ManageBufferArgs = parse_args(args);
+    let Some(action) = args.action else {
+        return missing("action");
+    };
+    let op = match action.trim() {
+        "create" => BufferOp::Create {
+            name: args.name,
+            content: args.content,
+            major_mode: args.major_mode,
+            switch: args.switch.unwrap_or(true),
+        },
+        "open_file" => {
+            let Some(path) = args.path.filter(|p| !p.trim().is_empty()) else {
+                return missing("path");
+            };
+            BufferOp::OpenFile {
+                path,
+                other_window: args.other_window.unwrap_or(false),
+            }
+        }
+        "switch" => {
+            let Some(buffer) = args.buffer.filter(|b| !b.is_empty()) else {
+                return missing("buffer");
+            };
+            BufferOp::Switch {
+                buffer,
+                pane_id: args.pane_id.map(|n| n as usize),
+            }
+        }
+        "save" => BufferOp::Save {
+            buffer: args.buffer,
+        },
+        "kill" => BufferOp::Kill {
+            buffer: args.buffer,
+        },
+        "rename" => {
+            let Some(new_name) = args.new_name.filter(|n| !n.trim().is_empty()) else {
+                return missing("new_name");
+            };
+            BufferOp::Rename {
+                buffer: args.buffer,
+                new_name,
+            }
+        }
+        other => return (format!("unknown buffer action: {other}"), true),
+    };
+    backend.log(format!("manage_buffer: {}", op.action_name()));
+    reply(backend.manage_buffer(op))
 }
 
 #[derive(Deserialize, Default)]
@@ -648,18 +857,28 @@ struct ApiArgs {
     category: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     search: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    primitives_only: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    limit: Option<u64>,
 }
 
 fn api_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     let args: ApiArgs = parse_args(args);
-    reply(scheme_text(
-        backend,
-        &format!(
-            "(api-reference {} {})",
-            crate::script::steel_quote(args.category.as_deref().unwrap_or("")),
-            crate::script::steel_quote(args.search.as_deref().unwrap_or(""))
-        ),
-    ))
+    let primitives_only = args.primitives_only.unwrap_or(false);
+    let limit = args.limit.filter(|&n| n > 0);
+    let cat = crate::script::steel_quote(args.category.as_deref().unwrap_or(""));
+    let search = crate::script::steel_quote(args.search.as_deref().unwrap_or(""));
+    let expr = if !primitives_only && limit.is_none() {
+        format!("(api-reference {cat} {search})")
+    } else {
+        format!(
+            "(api-reference-filtered {cat} {search} {} {})",
+            if primitives_only { "#t" } else { "#f" },
+            limit.unwrap_or(0)
+        )
+    };
+    reply(scheme_text(backend, &expr))
 }
 
 #[derive(Deserialize, Default)]

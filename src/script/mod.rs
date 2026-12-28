@@ -16,7 +16,9 @@ mod prims;
 mod registry;
 mod state;
 
-pub(crate) use api::{ApiEntry, Section, render as render_api};
+pub(crate) use api::{
+    ApiEntry, Section, render as render_api, render_filtered as render_api_filtered, rust_doc,
+};
 pub use commands::*;
 pub(crate) use convert::{format_value, steel_error_string, steel_quote};
 pub use engine::*;

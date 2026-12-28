@@ -13,7 +13,7 @@ use gpui::{AsyncApp, Context, Keystroke, Task, WeakEntity};
 
 use super::panes::Dir;
 use super::*;
-use crate::mcp::{Backend, EvalReport, LayoutOp, McpServer};
+use crate::mcp::{Backend, BufferOp, EvalReport, LayoutOp, McpServer};
 
 /// Work a server thread needs done on the editor's foreground.
 pub(crate) enum McpRequest {
@@ -24,6 +24,7 @@ pub(crate) enum McpRequest {
     BufferText {
         name: Option<String>,
         lines: Option<(usize, usize)>,
+        tail_lines: Option<usize>,
         faces: bool,
         reply: Sender<Result<String, String>>,
     },
@@ -33,6 +34,7 @@ pub(crate) enum McpRequest {
     },
     WorkspaceLayout(Sender<Result<String, String>>),
     ManageLayout(LayoutOp, Sender<Result<String, String>>),
+    ManageBuffer(BufferOp, Sender<Result<String, String>>),
     Messages(usize, Sender<Result<String, String>>),
     /// Dispatch one keystroke through the editor's window.
     PressKey(Keystroke, Sender<Result<(), String>>),
@@ -67,6 +69,7 @@ pub(crate) struct KeyState {
     pane_id: usize,
     pane_count: usize,
     zoomed_pane: Option<usize>,
+    pending_opens: usize,
 }
 
 #[cfg(test)]
@@ -155,11 +158,13 @@ impl Backend for EditorBackend {
         &self,
         name: Option<&str>,
         lines: Option<(usize, usize)>,
+        tail_lines: Option<usize>,
         faces: bool,
     ) -> Result<String, String> {
         self.ask(|reply| McpRequest::BufferText {
             name: name.map(str::to_string),
             lines,
+            tail_lines,
             faces,
             reply,
         })
@@ -180,6 +185,18 @@ impl Backend for EditorBackend {
         let should_settle = op.may_dispatch_async();
         let res = self
             .ask(|reply| McpRequest::ManageLayout(op, reply))
+            .unwrap_or_else(|| Err(EDITOR_GONE.into()))?;
+        if should_settle {
+            let _ = self.settle();
+            return self.workspace_layout();
+        }
+        Ok(res)
+    }
+
+    fn manage_buffer(&self, op: BufferOp) -> Result<String, String> {
+        let should_settle = op.may_dispatch_async();
+        let res = self
+            .ask(|reply| McpRequest::ManageBuffer(op, reply))
             .unwrap_or_else(|| Err(EDITOR_GONE.into()))?;
         if should_settle {
             let _ = self.settle();
@@ -229,6 +246,11 @@ impl EditorBackend {
         for _ in 0..SETTLE_ROUNDS {
             let _ = self.engine.eval_sync("0");
             let state = self.ask(McpRequest::KeyState).ok_or(EDITOR_GONE)?;
+            if state.pending_opens > 0 {
+                std::thread::sleep(Duration::from_millis(15));
+                last = Some(state);
+                continue;
+            }
             if last.as_ref() == Some(&state) {
                 break;
             }
@@ -678,10 +700,11 @@ impl Editor {
             McpRequest::BufferText {
                 name,
                 lines,
+                tail_lines,
                 faces,
                 reply,
             } => {
-                let _ = reply.send(self.mcp_buffer_text(name.as_deref(), lines, faces));
+                let _ = reply.send(self.mcp_buffer_text(name.as_deref(), lines, tail_lines, faces));
             }
             McpRequest::ListBuffers { grouped, reply } => {
                 let _ = reply.send(self.mcp_list_buffers(grouped));
@@ -691,6 +714,9 @@ impl Editor {
             }
             McpRequest::ManageLayout(op, reply) => {
                 let _ = reply.send(self.mcp_manage_layout(op, cx));
+            }
+            McpRequest::ManageBuffer(op, reply) => {
+                let _ = reply.send(self.mcp_manage_buffer(op, cx));
             }
             McpRequest::Messages(count, reply) => {
                 let text = self.messages.join_newest(count, "\n");
@@ -774,6 +800,42 @@ impl Editor {
             pane_id: self.selected_pane,
             pane_count: self.layout.leaves().len().max(1),
             zoomed_pane: self.zoomed_pane(),
+            pending_opens: self.pending_opens.len(),
+        }
+    }
+
+    /// Extra terminal metadata suffix (`  cwd: ...`, `  title: ...`, `  [exited]`)
+    /// for MCP pane and buffer listings.
+    fn mcp_terminal_suffix(&self, doc: &Document) -> String {
+        let Some(term) = self.terminals.values().find(|t| t.buffer_name == doc.name) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        if let Some(cwd) = term.cwd.as_deref() {
+            out.push_str(&format!("  cwd: {}", cwd.display()));
+        }
+        if !term.title.is_empty() && term.title != doc.name {
+            out.push_str(&format!("  title: {:?}", term.title));
+        }
+        if term.exited {
+            out.push_str("  [exited]");
+        }
+        out
+    }
+
+    /// Pick a fresh untitled buffer name (`[No Name]`, `[No Name]<2>`, …).
+    fn mcp_next_untitled_name(&self) -> String {
+        let mut n = 1;
+        loop {
+            let candidate = if n == 1 {
+                "[No Name]".to_string()
+            } else {
+                format!("[No Name]<{n}>")
+            };
+            if !self.has_buffer(&candidate) {
+                return candidate;
+            }
+            n += 1;
         }
     }
 
@@ -875,7 +937,7 @@ impl Editor {
                 if let Some(doc) = self.doc_by_name(buf_name) {
                     let is_zoomed = zoomed == Some(pane_id);
                     out.push(format!(
-                        "  {} {}  [{}]{}{}",
+                        "  {} {}  [{}]{}{}{}",
                         if is_current { "*" } else { " " },
                         doc.name,
                         doc.modes.names().join(" "),
@@ -884,6 +946,7 @@ impl Editor {
                             .map(|p| format!("  {}", p.display()))
                             .unwrap_or_default(),
                         self.mcp_doc_flags(doc, is_zoomed),
+                        self.mcp_terminal_suffix(doc),
                     ));
                 }
             }
@@ -981,7 +1044,7 @@ impl Editor {
                 let marker = if is_selected { "*" } else { " " };
                 if let Some(doc) = self.doc_by_name(buf_name) {
                     out.push(format!(
-                        "    {marker} pane {pane_id}: {}  [{}]{}{}",
+                        "    {marker} pane {pane_id}: {}  [{}]{}{}{}",
                         doc.name,
                         doc.modes.names().join(" "),
                         doc.path
@@ -989,6 +1052,7 @@ impl Editor {
                             .map(|p| format!("  {}", p.display()))
                             .unwrap_or_default(),
                         self.mcp_doc_flags(doc, is_zoomed),
+                        self.mcp_terminal_suffix(doc),
                     ));
                 } else {
                     out.push(format!("    {marker} pane {pane_id}: {buf_name}"));
@@ -1038,17 +1102,39 @@ impl Editor {
                 pane_id,
                 ratio,
                 buffer,
+                new_buffer,
+                file,
                 terminal,
             } => {
-                self.mcp_split_pane(SplitAxis::Horizontal, pane_id, ratio, buffer, terminal, cx)?;
+                self.mcp_split_pane(
+                    SplitAxis::Horizontal,
+                    pane_id,
+                    ratio,
+                    buffer,
+                    new_buffer,
+                    file,
+                    terminal,
+                    cx,
+                )?;
             }
             LayoutOp::SplitBelow {
                 pane_id,
                 ratio,
                 buffer,
+                new_buffer,
+                file,
                 terminal,
             } => {
-                self.mcp_split_pane(SplitAxis::Vertical, pane_id, ratio, buffer, terminal, cx)?;
+                self.mcp_split_pane(
+                    SplitAxis::Vertical,
+                    pane_id,
+                    ratio,
+                    buffer,
+                    new_buffer,
+                    file,
+                    terminal,
+                    cx,
+                )?;
             }
             LayoutOp::ClosePane { pane_id } => {
                 let target = pane_id.unwrap_or(self.selected_pane);
@@ -1188,12 +1274,15 @@ impl Editor {
         self.mcp_workspace_layout()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mcp_split_pane(
         &mut self,
         axis: SplitAxis,
         pane_id: Option<usize>,
         ratio: Option<f32>,
         buffer: Option<String>,
+        new_buffer: bool,
+        file: Option<String>,
         terminal: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1203,10 +1292,25 @@ impl Editor {
             }
             self.select_pane(id, cx);
         }
-        if let Some(buf) = buffer.as_deref()
+        if new_buffer {
+            if let Some(ref name) = buffer {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("empty buffer name".into());
+                }
+                if self.has_buffer(trimmed) {
+                    return Err(format!("buffer named {trimmed:?} already exists"));
+                }
+            }
+        } else if let Some(buf) = buffer.as_deref()
             && self.doc_by_name(buf).is_none()
         {
             return Err(format!("no buffer named {buf:?}"));
+        }
+        if let Some(ref path) = file
+            && path.trim().is_empty()
+        {
+            return Err("empty file path".into());
         }
         let ratio = ratio.unwrap_or(0.5);
         if terminal {
@@ -1215,20 +1319,174 @@ impl Editor {
         }
         let new_id = self.next_pane_id;
         self.split_window_ratio(axis, ratio, cx);
-        if let Some(buf) = buffer {
+        if new_buffer {
+            let name = buffer
+                .map(|n| n.trim().to_string())
+                .unwrap_or_else(|| self.mcp_next_untitled_name());
+            self.mark_pane_ephemeral(new_id);
+            self.select_pane(new_id, cx);
+            self.switch_to_doc(make_document(name, None, ""));
+            cx.notify();
+        } else if let Some(path) = file {
+            self.select_pane(new_id, cx);
+            self.find_file_in_current_pane(&path, cx);
+        } else if let Some(buf) = buffer {
             self.select_pane(new_id, cx);
             self.switch_to_buffer_in_current_pane(&buf, true, cx);
         }
         Ok(())
     }
 
+    /// `manage_buffer`: create, open_file, switch, save, kill, or rename a buffer
+    /// without arbitrary Scheme evaluation.
+    pub(super) fn mcp_manage_buffer(
+        &mut self,
+        op: BufferOp,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let summary = match op {
+            BufferOp::Create {
+                name,
+                content,
+                major_mode,
+                switch,
+            } => {
+                let buf_name = match name {
+                    Some(n) => {
+                        let trimmed = n.trim();
+                        if trimmed.is_empty() {
+                            return Err("empty buffer name".into());
+                        }
+                        if self.has_buffer(trimmed) {
+                            return Err(format!("buffer named {trimmed:?} already exists"));
+                        }
+                        trimmed.to_string()
+                    }
+                    None => self.mcp_next_untitled_name(),
+                };
+                let text = content.unwrap_or_default();
+                let mut doc = make_document(buf_name.clone(), None, &text);
+                if switch {
+                    self.switch_to_doc(doc);
+                    if let Some(mode) = major_mode {
+                        self.apply_command(EditorCommand::SetMajorMode(mode), cx);
+                    }
+                    cx.notify();
+                } else {
+                    if let Some(mode) = major_mode {
+                        doc.modes = match self.mode_registry.get(&mode) {
+                            Some(_) => self.mode_registry.build_stack_checked(&mode)?,
+                            None => {
+                                let lang = Highlighter::for_language(&mode).map(|_| mode.clone());
+                                if mode == "fundamental" {
+                                    ModeStack::fundamental()
+                                } else {
+                                    let mut m = Mode::new(&mode);
+                                    if let Some(l) = lang {
+                                        m = m.with_language(l);
+                                    }
+                                    ModeStack::with_major(m)
+                                }
+                            }
+                        };
+                    }
+                    self.inactive.push(doc);
+                    self.sync_buffers();
+                    cx.notify();
+                }
+                format!("created buffer {buf_name:?}")
+            }
+            BufferOp::OpenFile { path, other_window } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    return Err("empty file path".into());
+                }
+                if other_window {
+                    self.open_file_other_window(trimmed.to_string(), cx);
+                } else {
+                    self.find_file_in_current_pane(trimmed, cx);
+                }
+                format!("opening {trimmed:?}")
+            }
+            BufferOp::Switch { buffer, pane_id } => {
+                if self.doc_by_name(&buffer).is_none() {
+                    return Err(format!("no buffer named {buffer:?}"));
+                }
+                if let Some(id) = pane_id {
+                    if !self.layout.contains(id) || self.pane(id).is_none() {
+                        return Err(format!("no pane {id} in active tab group"));
+                    }
+                    self.select_pane(id, cx);
+                }
+                self.switch_to_buffer_in_current_pane(&buffer, true, cx);
+                format!("switched to buffer {buffer:?}")
+            }
+            BufferOp::Save { buffer } => {
+                let target = buffer.unwrap_or_else(|| self.active.name.clone());
+                if target == self.active.name {
+                    if self.active.path.is_none() && self.active.remote.is_none() {
+                        return Err(format!("buffer {target:?} is not visiting a file"));
+                    }
+                    self.save_buffer(cx);
+                    format!("saved buffer {target:?}")
+                } else {
+                    let Some(idx) = self.inactive_index(&target) else {
+                        return Err(format!("no buffer named {target:?}"));
+                    };
+                    let Some(path) = self.inactive[idx].path.clone() else {
+                        return Err(format!("buffer {target:?} is not visiting a file"));
+                    };
+                    if crate::save::changed_on_disk(&path) {
+                        return Err(format!(
+                            "buffer {target:?} changed on disk since it was read"
+                        ));
+                    }
+                    self.apply_inactive_save_hygiene(idx, cx);
+                    let doc = &mut self.inactive[idx];
+                    let bytes = doc
+                        .save_bytes()
+                        .map_err(|e| format!("failed to prepare {target:?}: {e}"))?;
+                    crate::save::write_now(&path, &bytes)
+                        .map_err(|e| format!("save failed for {target:?}: {e}"))?;
+                    doc.mark_saved();
+                    let uri = document_uri(doc);
+                    let id = doc.id;
+                    self.lsp_did_save(&uri);
+                    self.multiplexer_host_on_buffer_updated(id);
+                    cx.notify();
+                    format!("saved buffer {target:?}")
+                }
+            }
+            BufferOp::Kill { buffer } => {
+                let target = buffer.unwrap_or_else(|| self.active.name.clone());
+                if self.doc_by_name(&target).is_none() {
+                    return Err(format!("no buffer named {target:?}"));
+                }
+                self.kill_buffer_named(&target, cx);
+                format!("killed buffer {target:?}")
+            }
+            BufferOp::Rename { buffer, new_name } => {
+                let target = buffer.unwrap_or_else(|| self.active.name.clone());
+                if self.doc_by_name(&target).is_none() {
+                    return Err(format!("no buffer named {target:?}"));
+                }
+                self.rename_buffer_named(&target, &new_name, cx)?;
+                format!("renamed buffer {target:?} to {:?}", new_name.trim())
+            }
+        };
+        self.publish_point();
+        let layout = self.mcp_workspace_layout()?;
+        Ok(format!("{summary}\n\n{layout}"))
+    }
+
     /// `buffer_text`: a header describing the buffer, then its text (or a
-    /// line range of it), then optionally the overlay face spans. A grid
-    /// shows its cells instead ([`grid_text`]).
+    /// line range / tail slice of it), then optionally the overlay face spans.
+    /// A grid shows its cells instead ([`grid_text`]).
     pub(super) fn mcp_buffer_text(
         &self,
         name: Option<&str>,
         lines: Option<(usize, usize)>,
+        tail_lines: Option<usize>,
         faces: bool,
     ) -> Result<String, String> {
         let (doc, current) = match name {
@@ -1243,8 +1501,20 @@ impl Editor {
             ),
         };
         let buffer = &doc.buffer;
-        let total = buffer.line_count();
-        let byte_len = doc.hex.as_deref().map_or(buffer.len(), |h| h.data.len());
+        let term = self.terminals.values().find(|t| t.buffer_name == doc.name);
+        let term_full = term.map(|t| t.full_text());
+        let total = if let Some(ref full) = term_full {
+            full.split('\n').count()
+        } else {
+            buffer.line_count()
+        };
+        let byte_len = if let Some(h) = doc.hex.as_deref() {
+            h.data.len()
+        } else if let Some(ref full) = term_full {
+            full.len()
+        } else {
+            buffer.len()
+        };
         let mut out = format!(
             "buffer: {}\nmode: {}\nfile: {}\nlines: {total}  bytes: {byte_len}  modified: {}\n",
             doc.name,
@@ -1256,15 +1526,15 @@ impl Editor {
         );
         if let Some(h) = doc.hex.as_deref() {
             // A hex buffer holds binary bytes in `HexDoc`, not the text rope.
-            out.push_str(&hex_text(h, lines));
+            out.push_str(&hex_text(h, lines, tail_lines));
             return Ok(out);
         }
         if let Some(g) = doc.grid.as_deref() {
             // A grid holds its data in cells, not text.
-            out.push_str(&grid_text(g, lines, faces));
+            out.push_str(&grid_text(g, lines, tail_lines, faces));
             return Ok(out);
         }
-        if let Some(term) = self.terminals.values().find(|t| t.buffer_name == doc.name) {
+        if let (Some(term), Some(full)) = (term, term_full) {
             let sz = term.size();
             let prompts = term.prompt_line_indices();
             out.push_str(&format!(
@@ -1289,18 +1559,20 @@ impl Editor {
                 out.push_str(&format!("  prompts: [{list}]"));
             }
             out.push('\n');
-            let full = term.full_text();
             let all_lines: Vec<&str> = full.split('\n').collect();
             let total_term_lines = all_lines.len();
-            let (from, to) = match lines {
-                None => (0, total_term_lines),
-                Some((s, e)) => (
+            let (from, to) = match (lines, tail_lines) {
+                (_, Some(n)) => (total_term_lines.saturating_sub(n), total_term_lines),
+                (None, None) => (0, total_term_lines),
+                (Some((s, e)), None) => (
                     s.min(total_term_lines),
                     e.min(total_term_lines).max(s.min(total_term_lines)),
                 ),
             };
-            if lines.is_some() {
-                out.push_str(&format!("showing lines {from}..{to} (0-based)\n"));
+            if lines.is_some() || tail_lines.is_some() {
+                out.push_str(&format!(
+                    "showing lines {from}..{to} of {total_term_lines} (0-based)\n"
+                ));
             }
             out.push_str("---\n");
             if from < to {
@@ -1317,9 +1589,10 @@ impl Editor {
             ));
         }
         let text = buffer.full_text();
-        let (from, to) = match lines {
-            None => (0, total),
-            Some((s, e)) => (s.min(total), e.min(total).max(s.min(total))),
+        let (from, to) = match (lines, tail_lines) {
+            (_, Some(n)) => (total.saturating_sub(n), total),
+            (None, None) => (0, total),
+            (Some((s, e)), None) => (s.min(total), e.min(total).max(s.min(total))),
         };
         let byte_range = if from >= total {
             text.len()..text.len()
@@ -1332,7 +1605,7 @@ impl Editor {
             };
             start..end
         };
-        if lines.is_some() {
+        if lines.is_some() || tail_lines.is_some() {
             out.push_str(&format!(
                 "showing lines {from}..{to} (bytes {}..{})\n",
                 byte_range.start, byte_range.end
@@ -1425,7 +1698,11 @@ const HEX_TEXT_ROWS: usize = 1000;
 /// A hex buffer as `buffer_text` shows it: byte length, layout/mode metadata,
 /// cursor offset and optional selection, then classic hex + ASCII rows
 /// (`lines` picks 0-based rows, capped at [`HEX_TEXT_ROWS`] by default).
-fn hex_text(h: &super::hexbuf::HexDoc, lines: Option<(usize, usize)>) -> String {
+fn hex_text(
+    h: &super::hexbuf::HexDoc,
+    lines: Option<(usize, usize)>,
+    tail_lines: Option<usize>,
+) -> String {
     let bytes = h.data.bytes();
     let len = bytes.len();
     let width = h.view.row_width();
@@ -1448,13 +1725,14 @@ fn hex_text(h: &super::hexbuf::HexDoc, lines: Option<(usize, usize)>) -> String 
         ));
     }
     out.push('\n');
-    let (from, to) = match lines {
-        Some((s, e)) => (s.min(total_rows), e.min(total_rows).max(s.min(total_rows))),
-        None => (0, total_rows.min(HEX_TEXT_ROWS)),
+    let (from, to) = match (lines, tail_lines) {
+        (_, Some(n)) => (total_rows.saturating_sub(n), total_rows),
+        (Some((s, e)), None) => (s.min(total_rows), e.min(total_rows).max(s.min(total_rows))),
+        (None, None) => (0, total_rows.min(HEX_TEXT_ROWS)),
     };
-    if lines.is_some() || to < total_rows {
+    if lines.is_some() || tail_lines.is_some() || to < total_rows {
         out.push_str(&format!(
-            "showing rows {from}..{to} of {total_rows} (start_line/end_line pick rows)\n"
+            "showing rows {from}..{to} of {total_rows} (start_line/end_line/tail_lines pick rows)\n"
         ));
     }
     out.push_str("---\n");
@@ -1496,7 +1774,12 @@ fn hex_text(h: &super::hexbuf::HexDoc, lines: Option<(usize, usize)>) -> String 
 /// led by its row number and under a row of column letters. Cells show what
 /// the grid shows (a formula's result); the formulas follow, and with
 /// `faces`, the cells formatted by hand.
-fn grid_text(g: &super::grid::GridDoc, lines: Option<(usize, usize)>, faces: bool) -> String {
+fn grid_text(
+    g: &super::grid::GridDoc,
+    lines: Option<(usize, usize)>,
+    tail_lines: Option<usize>,
+    faces: bool,
+) -> String {
     use sheets::grid::cellfmt::color_name;
     use sheets::grid::view::{cell_name, col_name, range_name};
     let (rows, cols) = g.used();
@@ -1531,13 +1814,14 @@ fn grid_text(g: &super::grid::GridDoc, lines: Option<(usize, usize)>, faces: boo
             only.shown.len()
         ));
     }
-    let (from, to) = match lines {
-        Some((s, e)) => (s.min(rows), e.min(rows).max(s.min(rows))),
-        None => (0, rows.min(GRID_TEXT_ROWS)),
+    let (from, to) = match (lines, tail_lines) {
+        (_, Some(n)) => (rows.saturating_sub(n), rows),
+        (Some((s, e)), None) => (s.min(rows), e.min(rows).max(s.min(rows))),
+        (None, None) => (0, rows.min(GRID_TEXT_ROWS)),
     };
-    if lines.is_some() || to < rows {
+    if lines.is_some() || tail_lines.is_some() || to < rows {
         out.push_str(&format!(
-            "showing rows {from}..{to} of {rows} (start_line/end_line pick rows)\n"
+            "showing rows {from}..{to} of {rows} (start_line/end_line/tail_lines pick rows)\n"
         ));
     }
     // Tabs and newlines inside a cell would break the layout.
@@ -1660,6 +1944,7 @@ mod tests {
             pane_id: 0,
             pane_count: 1,
             zoomed_pane: None,
+            pending_opens: 0,
         }
     }
 
@@ -1671,7 +1956,7 @@ mod tests {
             open_active(e, "notes.txt", Some(path.clone()), "one\ntwo\nthree\n");
             e.goto(5, cx);
             let modes = e.active.modes.names().join(" ");
-            let out = e.mcp_buffer_text(None, None, false).unwrap();
+            let out = e.mcp_buffer_text(None, None, None, false).unwrap();
             assert_eq!(
                 out,
                 format!(
@@ -1683,7 +1968,10 @@ mod tests {
                 )
             );
             // Naming the active buffer is the same as naming none.
-            assert_eq!(e.mcp_buffer_text(Some("notes.txt"), None, false), Ok(out));
+            assert_eq!(
+                e.mcp_buffer_text(Some("notes.txt"), None, None, false),
+                Ok(out)
+            );
         });
     }
 
@@ -1693,7 +1981,7 @@ mod tests {
         ed.update(cx, |e, _| {
             open_active(e, "l.txt", None, "a\nb\nc\nd\n");
             let body = |e: &Editor, lines| {
-                let out = e.mcp_buffer_text(None, Some(lines), false).unwrap();
+                let out = e.mcp_buffer_text(None, Some(lines), None, false).unwrap();
                 let (head, text) = out.split_once("---\n").unwrap();
                 let shown = head.lines().find(|l| l.starts_with("showing")).unwrap();
                 (shown.to_string(), text.to_string())
@@ -1730,14 +2018,14 @@ mod tests {
                 (4..9, "success".into()),
                 (10..14, "link".into()),
             ];
-            let out = e.mcp_buffer_text(None, Some((1, 2)), true).unwrap();
+            let out = e.mcp_buffer_text(None, Some((1, 2)), None, true).unwrap();
             let faces = out
                 .split_once("--- faces (start end face, absolute byte offsets)\n")
                 .unwrap()
                 .1;
             assert_eq!(faces, "4 9 success\n");
             assert!(
-                !e.mcp_buffer_text(None, None, false)
+                !e.mcp_buffer_text(None, None, None, false)
                     .unwrap()
                     .contains("--- faces")
             );
@@ -1751,7 +2039,9 @@ mod tests {
             open_active(e, "first.txt", None, "first\n");
             e.active.modified = true;
             open_active(e, "second.txt", None, "second\n");
-            let out = e.mcp_buffer_text(Some("first.txt"), None, false).unwrap();
+            let out = e
+                .mcp_buffer_text(Some("first.txt"), None, None, false)
+                .unwrap();
             assert!(out.starts_with("buffer: first.txt\n"), "{out}");
             assert!(out.contains("file: (none)\n"), "{out}");
             assert!(out.contains("modified: true\n"), "{out}");
@@ -1759,13 +2049,14 @@ mod tests {
             assert!(!out.contains("point:"), "{out}");
             assert!(out.ends_with("---\nfirst\n"), "{out}");
             assert_eq!(
-                e.mcp_buffer_text(Some("nope"), None, false),
+                e.mcp_buffer_text(Some("nope"), None, None, false),
                 Err("no buffer named \"nope\"".into())
             );
             // The request carries the same answer back.
             let reply = ask(e, cx, |reply| McpRequest::BufferText {
                 name: Some("second.txt".into()),
                 lines: None,
+                tail_lines: None,
                 faces: false,
                 reply,
             });
@@ -1973,7 +2264,7 @@ mod tests {
             open_active(e, "sample.bin", None, "");
             e.active.hex = Some(Box::new(super::super::hexbuf::HexDoc::new(bytes)));
 
-            let full = e.mcp_buffer_text(None, None, false).unwrap();
+            let full = e.mcp_buffer_text(None, None, None, false).unwrap();
             assert!(full.contains("bytes: 42"), "{full}");
             assert!(full.contains("hex: 42 bytes  row_width: 16"), "{full}");
             assert!(
@@ -1988,11 +2279,17 @@ mod tests {
             );
             assert!(full.contains("|HELLO_HEX!|"), "{full}");
 
-            let slice = e.mcp_buffer_text(None, Some((2, 3)), false).unwrap();
+            let slice = e.mcp_buffer_text(None, Some((2, 3)), None, false).unwrap();
             assert!(slice.contains("showing rows 2..3 of 3"), "{slice}");
             let body = slice.split_once("---\n").unwrap().1;
             assert!(body.contains("00000020"), "{body}");
             assert!(!body.contains("00000000"), "{body}");
+
+            let tail = e.mcp_buffer_text(None, None, Some(1), false).unwrap();
+            assert!(tail.contains("showing rows 2..3 of 3"), "{tail}");
+            let tail_body = tail.split_once("---\n").unwrap().1;
+            assert!(tail_body.contains("|HELLO_HEX!|"), "{tail_body}");
+            assert!(!tail_body.contains("00000000"), "{tail_body}");
         });
     }
 
@@ -2141,6 +2438,8 @@ mod tests {
                         pane_id: Some(p0),
                         ratio: Some(0.35),
                         buffer: Some("two.rs".into()),
+                        new_buffer: false,
+                        file: None,
                         terminal: false,
                     },
                     reply,
@@ -2162,6 +2461,8 @@ mod tests {
                         pane_id: Some(p1),
                         ratio: None,
                         buffer: Some("three.rs".into()),
+                        new_buffer: false,
+                        file: None,
                         terminal: false,
                     },
                     reply,
@@ -2359,6 +2660,210 @@ mod tests {
             let api_text = api_out.unwrap_or_default();
             assert!(api_text.contains("window-zoomed?"), "{api_text}");
             assert!(api_text.contains("zoomed-window"), "{api_text}");
+
+            // Built-in Rust commands and primitives resolve via (function-doc ...).
+            for sym in [
+                "split-window-right",
+                "evil-window-vnew",
+                "switch-to-buffer",
+                "window-zoomed?",
+            ] {
+                let (_, doc_val, doc_err) = e
+                    .script
+                    .action_handle()
+                    .eval_sync(&format!(r#"(function-doc "{sym}")"#));
+                assert_eq!(doc_err, None);
+                let doc = doc_val.unwrap_or_default();
+                assert!(doc.len() > 2, "expected non-empty doc for {sym}, got {doc}");
+            }
+
+            // api-reference-filtered supports primitives_only and limit.
+            let (_, filt_val, filt_err) = e
+                .script
+                .action_handle()
+                .eval_sync(r#"(api-reference-filtered "" "window" #t 3)"#);
+            assert_eq!(filt_err, None);
+            let filt = filt_val.unwrap_or_default();
+            assert!(filt.contains("showing 3 of "), "{filt}");
+            assert!(!filt.contains("(Scheme library)"), "{filt}");
         });
+    }
+
+    #[gpui::test]
+    fn buffer_text_tail_lines_slices_end_of_buffer(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        ed.update(cx, |e, _| {
+            open_active(e, "tail.txt", None, "l0\nl1\nl2\nl3\nl4");
+            let out = e.mcp_buffer_text(None, None, Some(2), false).unwrap();
+            assert!(out.contains("showing lines 3..5"), "{out}");
+            assert!(out.ends_with("---\nl3\nl4"), "{out}");
+
+            // Requesting more tail lines than total returns the whole buffer.
+            let all = e.mcp_buffer_text(None, None, Some(99), false).unwrap();
+            assert!(all.contains("showing lines 0..5"), "{all}");
+            assert!(all.ends_with("---\nl0\nl1\nl2\nl3\nl4"), "{all}");
+        });
+    }
+
+    #[gpui::test]
+    fn manage_layout_split_new_buffer_and_manage_buffer_lifecycle(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        let dir = std::env::temp_dir().join(format!("macros-mcp-buf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved_file = dir.join("saved.txt");
+        std::fs::write(&saved_file, "initial\n").unwrap();
+
+        ed.update(cx, |e, cx| {
+            open_active(e, "base.rs", None, "fn base() {}\n");
+            e.switch_to_buffer_in_current_pane("base.rs", true, cx);
+
+            // Split right with a brand-new unnamed buffer (like :vnew).
+            let out = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitRight {
+                        pane_id: None,
+                        ratio: None,
+                        buffer: None,
+                        new_buffer: true,
+                        file: None,
+                        terminal: false,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active.name, "[No Name]");
+            assert_eq!(e.active.buffer.full_text(), "");
+            assert!(out.contains("[No Name]"), "{out}");
+
+            // Split below with a brand-new named buffer.
+            let out = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitBelow {
+                        pane_id: None,
+                        ratio: None,
+                        buffer: Some("scratch-notes".into()),
+                        new_buffer: true,
+                        file: None,
+                        terminal: false,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active.name, "scratch-notes");
+            assert!(out.contains("scratch-notes"), "{out}");
+
+            // Reject duplicate name on new_buffer split.
+            assert!(
+                ask(e, cx, |reply| {
+                    McpRequest::ManageLayout(
+                        LayoutOp::SplitRight {
+                            pane_id: None,
+                            ratio: None,
+                            buffer: Some("scratch-notes".into()),
+                            new_buffer: true,
+                            file: None,
+                            terminal: false,
+                        },
+                        reply,
+                    )
+                })
+                .is_err()
+            );
+
+            // manage_buffer create (background, switch: false) with content + major mode.
+            let created = ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(
+                    BufferOp::Create {
+                        name: Some("bg.rs".into()),
+                        content: Some("fn bg() {}\n".into()),
+                        major_mode: Some("rust".into()),
+                        switch: false,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert!(created.contains("created buffer \"bg.rs\""), "{created}");
+            assert_eq!(e.active.name, "scratch-notes");
+            let bg_text = e.mcp_buffer_text(Some("bg.rs"), None, None, false).unwrap();
+            assert!(bg_text.contains("fn bg() {}"), "{bg_text}");
+            assert!(bg_text.contains("rust"), "{bg_text}");
+
+            // manage_buffer switch to bg.rs, then rename it.
+            ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(
+                    BufferOp::Switch {
+                        buffer: "bg.rs".into(),
+                        pane_id: None,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active.name, "bg.rs");
+
+            ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(
+                    BufferOp::Rename {
+                        buffer: None,
+                        new_name: "renamed.rs".into(),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active.name, "renamed.rs");
+
+            // Saving an unvisited buffer returns an error.
+            assert!(
+                ask(e, cx, |reply| {
+                    McpRequest::ManageBuffer(BufferOp::Save { buffer: None }, reply)
+                })
+                .is_err()
+            );
+
+            // Save an inactive file-visiting buffer without changing active focus.
+            open_active(
+                e,
+                "saved.txt",
+                Some(saved_file.clone()),
+                "updated via mcp\n",
+            );
+            e.active.modified = true;
+            e.switch_to_buffer_in_current_pane("renamed.rs", true, cx);
+            assert_eq!(e.active.name, "renamed.rs");
+
+            ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(
+                    BufferOp::Save {
+                        buffer: Some("saved.txt".into()),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active.name, "renamed.rs");
+            assert_eq!(
+                std::fs::read_to_string(&saved_file).unwrap(),
+                "updated via mcp\n"
+            );
+
+            // Kill renamed.rs.
+            ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(
+                    BufferOp::Kill {
+                        buffer: Some("renamed.rs".into()),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert!(!e.has_buffer("renamed.rs"));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

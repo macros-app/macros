@@ -81,12 +81,16 @@ pub enum LayoutOp {
         pane_id: Option<usize>,
         ratio: Option<f32>,
         buffer: Option<String>,
+        new_buffer: bool,
+        file: Option<String>,
         terminal: bool,
     },
     SplitBelow {
         pane_id: Option<usize>,
         ratio: Option<f32>,
         buffer: Option<String>,
+        new_buffer: bool,
+        file: Option<String>,
         terminal: bool,
     },
     ClosePane {
@@ -119,14 +123,16 @@ pub enum LayoutOp {
 }
 
 impl LayoutOp {
-    /// Whether this operation may dispatch an async Scheme action (such as
-    /// spawning a terminal or configured startup buffer) that should settle
-    /// before reading back the final workspace layout.
+    /// Whether this operation may dispatch an async action (such as spawning a
+    /// terminal, opening a file from disk, or creating a configured startup
+    /// buffer) that should settle before reading back the final workspace layout.
     pub fn may_dispatch_async(&self) -> bool {
         matches!(
             self,
             Self::SplitRight { terminal: true, .. }
+                | Self::SplitRight { file: Some(_), .. }
                 | Self::SplitBelow { terminal: true, .. }
+                | Self::SplitBelow { file: Some(_), .. }
                 | Self::NewTabGroup
         )
     }
@@ -149,6 +155,55 @@ impl LayoutOp {
     }
 }
 
+/// Structured buffer mutation executed by the MCP `manage_buffer` tool.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BufferOp {
+    Create {
+        name: Option<String>,
+        content: Option<String>,
+        major_mode: Option<String>,
+        switch: bool,
+    },
+    OpenFile {
+        path: String,
+        other_window: bool,
+    },
+    Switch {
+        buffer: String,
+        pane_id: Option<usize>,
+    },
+    Save {
+        buffer: Option<String>,
+    },
+    Kill {
+        buffer: Option<String>,
+    },
+    Rename {
+        buffer: Option<String>,
+        new_name: String,
+    },
+}
+
+impl BufferOp {
+    /// Whether this operation may trigger async I/O (such as reading a file)
+    /// that should settle before reporting back.
+    pub fn may_dispatch_async(&self) -> bool {
+        matches!(self, Self::OpenFile { .. })
+    }
+
+    /// Short action name for the `*mcp-server*` log.
+    pub fn action_name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "create",
+            Self::OpenFile { .. } => "open_file",
+            Self::Switch { .. } => "switch",
+            Self::Save { .. } => "save",
+            Self::Kill { .. } => "kill",
+            Self::Rename { .. } => "rename",
+        }
+    }
+}
+
 /// What the server needs from the editor. Every method may block; each runs
 /// on the connection's own thread, never on the UI thread.
 pub trait Backend: Send + Sync + 'static {
@@ -156,12 +211,13 @@ pub trait Backend: Send + Sync + 'static {
     /// it queues.
     fn eval(&self, code: &str) -> EvalReport;
     /// A buffer's text and state (the current buffer when `name` is None),
-    /// optionally just lines `start..end` (0-based, end-exclusive) and with
-    /// overlay face spans.
+    /// optionally just lines `start..end` (0-based, end-exclusive) or the last
+    /// `tail_lines`, and with overlay face spans.
     fn buffer_text(
         &self,
         name: Option<&str>,
         lines: Option<(usize, usize)>,
+        tail_lines: Option<usize>,
         faces: bool,
     ) -> Result<String, String>;
     /// Every buffer, one per line, the current one marked; optionally grouped
@@ -174,6 +230,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Apply a structured pane or tab-group mutation and return the updated
     /// workspace layout.
     fn manage_layout(&self, op: LayoutOp) -> Result<String, String>;
+    /// Apply a structured buffer mutation (create, open_file, switch, save,
+    /// kill, rename) without arbitrary Scheme evaluation.
+    fn manage_buffer(&self, op: BufferOp) -> Result<String, String>;
     /// The last `count` echo-area messages.
     fn messages(&self, count: usize) -> Result<String, String>;
     /// Press `keys` (see the `press_keys` tool) in the editor's window, as if
@@ -297,6 +356,7 @@ impl Drop for McpServer {
 
 pub(crate) mod clients;
 mod http;
+mod resources;
 mod tools;
 
 /// Loopback Streamable HTTP endpoint URL for `port`.
@@ -424,9 +484,13 @@ mod tests {
             &self,
             name: Option<&str>,
             lines: Option<(usize, usize)>,
+            tail_lines: Option<usize>,
             faces: bool,
         ) -> Result<String, String> {
-            Ok(format!("{name:?} {lines:?} {faces}"))
+            if name == Some("missing") {
+                return Err("no buffer named \"missing\"".into());
+            }
+            Ok(format!("{name:?} {lines:?} {tail_lines:?} {faces}"))
         }
         fn list_buffers(&self, grouped: bool) -> Result<String, String> {
             Ok(if grouped {
@@ -440,6 +504,9 @@ mod tests {
         }
         fn manage_layout(&self, op: LayoutOp) -> Result<String, String> {
             Ok(format!("layout: {op:?}"))
+        }
+        fn manage_buffer(&self, op: BufferOp) -> Result<String, String> {
+            Ok(format!("buffer: {op:?}"))
         }
         fn messages(&self, count: usize) -> Result<String, String> {
             Ok(format!("{count} messages"))
@@ -474,6 +541,7 @@ mod tests {
         assert_eq!(r["id"], 7);
         assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
         assert!(r["result"]["capabilities"]["tools"].is_object());
+        assert!(r["result"]["capabilities"]["resources"].is_object());
         let r = call(
             &fake,
             "initialize",
@@ -499,6 +567,7 @@ mod tests {
                 "list_buffers",
                 "workspace_layout",
                 "manage_layout",
+                "manage_buffer",
                 "messages",
                 "press_keys",
                 "describe",
@@ -610,7 +679,23 @@ mod tests {
             "tools/call",
             json!({"name": "buffer_text", "arguments": {"buffer": "a", "end_line": 5, "faces": true}}),
         );
-        assert_eq!(text(&r), "Some(\"a\") Some((0, 5)) true");
+        assert_eq!(text(&r), "Some(\"a\") Some((0, 5)) None true");
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "buffer_text", "arguments": {"buffer": "a", "tail_lines": 20}}),
+        );
+        assert_eq!(text(&r), "Some(\"a\") None Some(20) false");
+        assert_eq!(r["result"]["isError"], false);
+
+        // tail_lines cannot be combined with start_line or end_line.
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "buffer_text", "arguments": {"start_line": 0, "tail_lines": 10}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
 
         let r = call(
             &fake,
@@ -651,6 +736,12 @@ mod tests {
         assert_eq!(text(&r), "(api-reference \"sockets\" \"\")");
         let r = call(&fake, "tools/call", json!({"name": "api"}));
         assert_eq!(text(&r), "(api-reference \"\" \"\")");
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "api", "arguments": {"search": "split", "primitives_only": true, "limit": 10}}),
+        );
+        assert_eq!(text(&r), "(api-reference-filtered \"\" \"split\" #t 10)");
 
         let r = call(
             &fake,
@@ -700,11 +791,79 @@ mod tests {
             json!({"action": "move_pane", "target_pane_id": 0}),
             json!({"action": "move_pane", "side": "left"}),
             json!({"action": "switch_tab_group"}),
+            json!({"action": "split_right", "terminal": true, "new_buffer": true}),
+            json!({"action": "split_right", "terminal": true, "file": "a.rs"}),
+            json!({"action": "split_right", "new_buffer": true, "file": "a.rs"}),
+            json!({"action": "split_right", "buffer": "a.rs", "file": "a.rs"}),
         ] {
             let r = call(
                 &fake,
                 "tools/call",
                 json!({"name": "manage_layout", "arguments": bad_args}),
+            );
+            assert_eq!(
+                r["result"]["isError"], true,
+                "expected error for {bad_args}"
+            );
+        }
+
+        // Valid new_buffer and file split variants.
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "manage_layout", "arguments": {"action": "split_right", "new_buffer": true, "buffer": "notes"}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("new_buffer: true"), "{}", text(&r));
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "manage_layout", "arguments": {"action": "split_below", "file": "/tmp/a.rs"}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(
+            text(&r).contains("file: Some(\"/tmp/a.rs\")"),
+            "{}",
+            text(&r)
+        );
+
+        // manage_buffer routes all actions and validates required arguments.
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "manage_buffer", "arguments": {"action": "create", "name": "notes.md", "content": "hi"}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("Create"), "{}", text(&r));
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "manage_buffer", "arguments": {"action": "open_file", "path": "/tmp/foo.rs", "other_window": true}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("OpenFile"), "{}", text(&r));
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "manage_buffer", "arguments": {"action": "rename", "new_name": "renamed"}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("Rename"), "{}", text(&r));
+
+        for bad_args in [
+            json!({}),
+            json!({"action": "bogus"}),
+            json!({"action": "open_file"}),
+            json!({"action": "switch"}),
+            json!({"action": "rename"}),
+        ] {
+            let r = call(
+                &fake,
+                "tools/call",
+                json!({"name": "manage_buffer", "arguments": bad_args}),
             );
             assert_eq!(
                 r["result"]["isError"], true,
@@ -718,6 +877,87 @@ mod tests {
             json!({"name": "eval", "arguments": {}}),
         );
         assert_eq!(r["result"]["isError"], true);
+    }
+
+    #[test]
+    fn resources_list_templates_and_read() {
+        let fake = Fake::default();
+
+        let listed = call(&fake, "resources/list", json!({}));
+        let res_arr = listed["result"]["resources"].as_array().unwrap();
+        let uris: Vec<&str> = res_arr.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+        assert_eq!(
+            uris,
+            [
+                "macros://guides/cookbook",
+                "macros://layout",
+                "macros://buffers",
+                "macros://messages",
+            ]
+        );
+
+        let templates = call(&fake, "resources/templates/list", json!({}));
+        let tmpl_arr = templates["result"]["resourceTemplates"].as_array().unwrap();
+        assert_eq!(tmpl_arr.len(), 1);
+        assert_eq!(tmpl_arr[0]["uriTemplate"], "macros://buffer/{name}");
+
+        let cookbook = call(
+            &fake,
+            "resources/read",
+            json!({"uri": "macros://guides/cookbook"}),
+        );
+        let item = &cookbook["result"]["contents"][0];
+        assert_eq!(item["uri"], "macros://guides/cookbook");
+        assert_eq!(item["mimeType"], "text/markdown");
+        assert!(
+            item["text"]
+                .as_str()
+                .unwrap()
+                .contains("Byte offsets, 0-based positions")
+        );
+
+        let layout = call(&fake, "resources/read", json!({"uri": "macros://layout"}));
+        assert_eq!(
+            layout["result"]["contents"][0]["text"],
+            "tab groups: 1  (active: #1 \"Default\")"
+        );
+
+        let buffers = call(&fake, "resources/read", json!({"uri": "macros://buffers"}));
+        assert!(
+            buffers["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("*scratch*")
+        );
+
+        let msgs = call(&fake, "resources/read", json!({"uri": "macros://messages"}));
+        assert_eq!(msgs["result"]["contents"][0]["text"], "50 messages");
+
+        // Percent-decoded buffer template URI.
+        let buf = call(
+            &fake,
+            "resources/read",
+            json!({"uri": "macros://buffer/my%20notes.md"}),
+        );
+        assert_eq!(
+            buf["result"]["contents"][0]["text"],
+            "Some(\"my notes.md\") None None false"
+        );
+
+        // Missing buffer or unknown URI returns MCP -32002 (Resource Not Found).
+        let missing = call(
+            &fake,
+            "resources/read",
+            json!({"uri": "macros://buffer/missing"}),
+        );
+        assert_eq!(missing["error"]["code"], resources::RESOURCE_NOT_FOUND_CODE);
+
+        let unknown = call(&fake, "resources/read", json!({"uri": "macros://nope"}));
+        assert_eq!(unknown["error"]["code"], resources::RESOURCE_NOT_FOUND_CODE);
+
+        // Missing uri argument returns -32602.
+        let bad = call(&fake, "resources/read", json!({}));
+        assert_eq!(bad["error"]["code"], -32602);
     }
 
     #[test]

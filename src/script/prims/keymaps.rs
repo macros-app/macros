@@ -70,7 +70,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(command-list)` → all nullary command names (M-x / apropos).
         let names: Vec<String> = nullary_commands()
             .iter()
-            .map(|(n, _)| n.to_string())
+            .map(|(n, _, _)| n.to_string())
             .collect();
         reg.register_fn("command-list", move || -> Vec<String> { names.clone() });
     }

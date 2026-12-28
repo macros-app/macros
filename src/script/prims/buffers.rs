@@ -37,6 +37,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 .unwrap_or_default()
         });
     }
+    // `(switch-to-buffer name)` — switch the active pane to an existing buffer
+    // named `name` (shifting to its tab group when shown elsewhere).
     register_unary(
         reg,
         queue,
@@ -154,12 +156,15 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_binary(reg, queue, "set-file-text", |path, text| {
         EditorCommand::SetFileText { path, text }
     });
+    // `(kill-buffer-named name)` — kill the buffer named `name` immediately.
     register_unary(
         reg,
         queue,
         "kill-buffer-named",
         EditorCommand::KillBufferNamed,
     );
+    // `(kill-buffer-and-window-named name)` — kill the buffer named `name` and
+    // close its pane if other panes remain.
     register_unary(
         reg,
         queue,
@@ -174,6 +179,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "retarget-file-buffers",
         EditorCommand::RetargetFileBuffers,
     );
+    // `(set-major-mode mode)` — switch the active buffer's major mode to `mode`.
     register_unary(reg, queue, "set-major-mode", EditorCommand::SetMajorMode);
     // `(register-mode name parent language)` — register a mode definition
     // (derivation parent + language; "" means none). Queued: it is installed
@@ -254,12 +260,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             turn_on,
         },
     );
+    // `(enable-minor-mode name)` — enable minor mode `name` on the active buffer.
     register_unary(
         reg,
         queue,
         "enable-minor-mode",
         EditorCommand::EnableMinorMode,
     );
+    // `(disable-minor-mode name)` — disable minor mode `name` on the active buffer.
     register_unary(
         reg,
         queue,
@@ -272,44 +280,50 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_binary(reg, queue, "add-auto-mode-impl", |pattern, mode| {
         EditorCommand::AddAutoMode { pattern, mode }
     });
+    // `(open-file path)` — visit `path` asynchronously in a buffer.
     register_unary(reg, queue, "open-file", EditorCommand::OpenFile);
+    // `(open-file-other-window path)` — visit `path` in another pane (splitting
+    // if only one pane is open).
     register_unary(
         reg,
         queue,
         "open-file-other-window",
         EditorCommand::OpenFileOtherWindow,
     );
-    // Backing primitives for the Emacs file/buffer commands in files.scm,
-    // which wrap them with their prompts: `(write-file-impl path)` saves the
-    // buffer as `path` and visits it; `(rename-buffer-impl name)`;
-    // `(insert-file-impl path)` inserts a file at point; and the `C-x 4`
-    // family shows a file or buffer in another window.
+    // `(write-file-impl path)` — save the active buffer as `path` and visit it
+    // (backing primitive for `write-file` in files.scm).
     register_unary(reg, queue, "write-file-impl", EditorCommand::WriteFile);
+    // `(rename-buffer-impl name)` — rename the active buffer to an unused `name`.
     register_unary(
         reg,
         queue,
         "rename-buffer-impl",
         EditorCommand::RenameBuffer,
     );
+    // `(insert-file-impl path)` — insert the contents of `path` at point.
     register_unary(reg, queue, "insert-file-impl", EditorCommand::InsertFile);
+    // `(find-file-other-window-impl path)` — visit `path` in another window (`C-x 4 f`).
     register_unary(
         reg,
         queue,
         "find-file-other-window-impl",
         EditorCommand::FindFileOtherWindow,
     );
+    // `(switch-to-buffer-other-window-impl name)` — show buffer `name` in another window (`C-x 4 b`).
     register_unary(
         reg,
         queue,
         "switch-to-buffer-other-window-impl",
         EditorCommand::SwitchToBufferOtherWindow,
     );
+    // `(display-buffer-impl name)` — display buffer `name` in another window without selecting it.
     register_unary(
         reg,
         queue,
         "display-buffer-impl",
         EditorCommand::DisplayBuffer,
     );
+    // `(select-window id)` — focus pane `id` in the active tab group.
     register_unary(reg, queue, "select-window", EditorCommand::SelectWindow);
     // `(move-window-to-split source target side)` — move pane `source` to split
     // pane `target` along `side` ("left", "right", "top", or "bottom").
@@ -364,10 +378,12 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             let (a, b) = s.visible_lines;
             vec![a, b]
         });
+        // `(window-cursor-row)` → 0-based screen row of the cursor in the active window.
         register_snapshot_read(reg, snapshot, "window-cursor-row", |s| {
             s.cursor_screen_row as i64
         });
     }
+    // `(buffer-local-set key value)` — set buffer-local variable `key` on the active buffer.
     register_binary(reg, queue, "buffer-local-set", |key, value| {
         EditorCommand::BufferLocalSet { key, value }
     });

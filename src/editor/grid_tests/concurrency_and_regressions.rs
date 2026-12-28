@@ -11,7 +11,9 @@ fn mcp_buffer_text_shows_a_grid(cx: &mut TestAppContext) {
                 (grid-set-cell-bold 3 1 #t) (grid-set-cell-fill-color 3 1 'yellow))",
     );
     keys(&ed, cx, "ctrl-n shift-right");
-    let text = ed.read_with(cx, |e, _| e.mcp_buffer_text(None, None, true).unwrap());
+    let text = ed.read_with(cx, |e, _| {
+        e.mcp_buffer_text(None, None, None, true).unwrap()
+    });
     for want in [
         "grid: 4 rows x 2 columns, header row: yes",
         "cursor: B2 (row 1, column 1, 0-based)  selection: A2:B2",
@@ -23,12 +25,21 @@ fn mcp_buffer_text_shows_a_grid(cx: &mut TestAppContext) {
     }
     // A row range picks rows.
     let part = ed.read_with(cx, |e, _| {
-        e.mcp_buffer_text(None, Some((1, 2)), false).unwrap()
+        e.mcp_buffer_text(None, Some((1, 2)), None, false).unwrap()
     });
     assert!(part.contains("showing rows 1..2 of 4"), "{part}");
     assert!(
         part.contains("\n2\tx\\ty\t1\n") && !part.contains("total"),
         "{part}"
+    );
+    // tail_lines picks the last N rows.
+    let tail = ed.read_with(cx, |e, _| {
+        e.mcp_buffer_text(None, None, Some(1), false).unwrap()
+    });
+    assert!(tail.contains("showing rows 3..4 of 4"), "{tail}");
+    assert!(
+        tail.contains("\n4\ttotal\t3\n") && !tail.contains("item"),
+        "{tail}"
     );
 }
 #[gpui::test]

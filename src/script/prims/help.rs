@@ -33,14 +33,16 @@ pub(in crate::script) fn register(
                 .collect(),
         ));
 
-        // `(function-doc name)` → the doc comment, or "".
+        // `(function-doc name)` → the doc comment from Scheme or Rust
+        // primitives/commands, or "".
         let d = docs.clone();
         reg.register_fn("function-doc", move |name: String| -> String {
-            d.read()
-                .unwrap()
-                .get(&name)
-                .map(|(doc, _, _)| doc.clone())
-                .unwrap_or_default()
+            if let Some((doc, _, _)) = d.read().unwrap().get(&name)
+                && !doc.is_empty()
+            {
+                return doc.clone();
+            }
+            rust_doc(&name).unwrap_or("").to_string()
         });
 
         // `(api-reference category search)` → the package-API reference as
@@ -55,6 +57,27 @@ pub(in crate::script) fn register(
                     cell.get().map(Vec::as_slice).unwrap_or(&[]),
                     &category,
                     &search,
+                )
+            },
+        );
+
+        // `(api-reference-filtered category search primitives-only limit)` →
+        // like `api-reference`, optionally excluding bundled `lib/*` Scheme
+        // helpers (`primitives-only`) and capping results to `limit` (0 = no cap).
+        let cell = api_cell.clone();
+        reg.register_fn(
+            "api-reference-filtered",
+            move |category: String,
+                  search: String,
+                  primitives_only: bool,
+                  limit: usize|
+                  -> String {
+                render_api_filtered(
+                    cell.get().map(Vec::as_slice).unwrap_or(&[]),
+                    &category,
+                    &search,
+                    primitives_only,
+                    (limit > 0).then_some(limit),
                 )
             },
         );

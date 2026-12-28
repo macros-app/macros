@@ -242,10 +242,13 @@ impl ScriptEngine {
     /// outcomes (the editor drains it on a foreground task).
     pub fn new() -> (Self, UnboundedReceiver<ScriptOutcome>) {
         let nullary = nullary_commands();
-        let command_names: Vec<String> = nullary.iter().map(|(name, _)| name.to_string()).collect();
+        let command_names: Vec<String> = nullary
+            .iter()
+            .map(|(name, _, _)| name.to_string())
+            .collect();
         let builtins: HashMap<String, EditorCommand> = nullary
             .iter()
-            .map(|(n, c)| (n.to_string(), c.clone()))
+            .map(|(n, c, _)| (n.to_string(), c.clone()))
             .collect();
 
         let shared = EngineShared::default();

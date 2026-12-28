@@ -222,7 +222,8 @@ const EXTRA_DOC_SOURCES: &[(&str, &str)] = &[
     ("authinfo.rs", include_str!("../authinfo.rs")),
 ];
 
-/// name → the `//` comment block immediately above its registration.
+/// name → the `//` comment block immediately above its registration (plus
+/// built-in nullary command descriptions from `registry.rs`).
 fn rust_docs() -> &'static HashMap<String, String> {
     static DOCS: OnceLock<HashMap<String, String>> = OnceLock::new();
     DOCS.get_or_init(|| {
@@ -233,8 +234,20 @@ fn rust_docs() -> &'static HashMap<String, String> {
         {
             scrape_rust_docs(src, &mut docs);
         }
+        for &(name, _, doc) in super::registry::nullary_commands() {
+            if !doc.is_empty() {
+                docs.entry(name.to_string())
+                    .or_insert_with(|| doc.to_string());
+            }
+        }
         docs
     })
+}
+
+/// Look up the Rust-side documentation string for a primitive or built-in
+/// nullary command, if any.
+pub(crate) fn rust_doc(name: &str) -> Option<&'static str> {
+    rust_docs().get(name).map(String::as_str)
 }
 
 /// Pair each `register…("name"` with the `//` block above it. The block
@@ -364,14 +377,29 @@ fn matches(words: &[String], hay: &str) -> bool {
 /// `category` → that category in full (a Rust section, or `lib/<module>`);
 /// `search` → matching entries across everything (within `category`, if set).
 pub(crate) fn render(entries: &[ApiEntry], category: &str, search: &str) -> String {
+    render_filtered(entries, category, search, false, None)
+}
+
+/// Like [`render`], with optional `primitives_only` (skip bundled `lib/*`
+/// Scheme library entries unless `category` explicitly names one) and `limit`
+/// (maximum number of entries to display).
+pub(crate) fn render_filtered(
+    entries: &[ApiEntry],
+    category: &str,
+    search: &str,
+    primitives_only: bool,
+    limit: Option<usize>,
+) -> String {
     let (category, search) = (category.trim(), search.trim());
     if category.is_empty() && search.is_empty() {
-        return render_index(entries);
+        return render_index(entries, primitives_only);
     }
     let words: Vec<String> = search.split_whitespace().map(str::to_lowercase).collect();
     let docs = rust_docs();
     let mut out = String::new();
-    let mut hits = 0;
+    let mut shown = 0usize;
+    let mut total_hits = 0usize;
+    let max = limit.filter(|&n| n > 0).unwrap_or(usize::MAX);
     let in_cat = |c: &str| category.is_empty() || c == category;
 
     let mut last = None;
@@ -381,26 +409,35 @@ pub(crate) fn render(entries: &[ApiEntry], category: &str, search: &str) -> Stri
         if !matches(&words, &format!("{sig} {doc}")) {
             continue;
         }
-        if last != Some(e.section) {
-            out.push_str(&format!("\n== {} (Rust primitives) ==\n", e.section.name()));
-            last = Some(e.section);
+        total_hits += 1;
+        if shown < max {
+            if last != Some(e.section) {
+                out.push_str(&format!("\n== {} (Rust primitives) ==\n", e.section.name()));
+                last = Some(e.section);
+            }
+            push_entry(&mut out, &sig, doc);
+            shown += 1;
         }
-        push_entry(&mut out, &sig, doc);
-        hits += 1;
     }
-    let mut last = String::new();
-    for (module, sig, doc) in scheme_entries().iter().filter(|(m, _, _)| in_cat(m)) {
-        if !matches(&words, &format!("{sig} {doc}")) {
-            continue;
+    let include_scheme = !primitives_only || category.starts_with("lib/");
+    if include_scheme {
+        let mut last = String::new();
+        for (module, sig, doc) in scheme_entries().iter().filter(|(m, _, _)| in_cat(m)) {
+            if !matches(&words, &format!("{sig} {doc}")) {
+                continue;
+            }
+            total_hits += 1;
+            if shown < max {
+                if *module != last {
+                    out.push_str(&format!("\n== {module} (Scheme library) ==\n"));
+                    last = module.clone();
+                }
+                push_entry(&mut out, sig, doc);
+                shown += 1;
+            }
         }
-        if *module != last {
-            out.push_str(&format!("\n== {module} (Scheme library) ==\n"));
-            last = module.clone();
-        }
-        push_entry(&mut out, sig, doc);
-        hits += 1;
     }
-    if hits == 0 {
+    if total_hits == 0 {
         let what = if category.is_empty() {
             format!("nothing matches {search:?}")
         } else if search.is_empty() {
@@ -410,10 +447,17 @@ pub(crate) fn render(entries: &[ApiEntry], category: &str, search: &str) -> Stri
         };
         return format!("{what}. Call with no arguments for the category index.");
     }
-    format!("{}\n\n{TYPES_LEGEND}\n", out.trim())
+    let truncated = if total_hits > shown {
+        format!(
+            "\n\n(showing {shown} of {total_hits} matches; refine `search`, pass `category`, or set `primitives_only: true`)"
+        )
+    } else {
+        String::new()
+    };
+    format!("{}{truncated}\n\n{TYPES_LEGEND}\n", out.trim())
 }
 
-fn render_index(entries: &[ApiEntry]) -> String {
+fn render_index(entries: &[ApiEntry], primitives_only: bool) -> String {
     let mut counts: HashMap<Section, usize> = HashMap::new();
     for e in entries {
         *counts.entry(e.section).or_default() += 1;
@@ -434,19 +478,21 @@ fn render_index(entries: &[ApiEntry]) -> String {
         }
     }
 
-    out.push_str(
-        "\nScheme library (bundled scheme/*.scm: higher-level helpers built on the \
-         primitives; less stable, and internal helpers are included):\n",
-    );
-    let mut modules: Vec<(&str, usize)> = Vec::new();
-    for (m, _, _) in scheme_entries() {
-        match modules.last_mut() {
-            Some((last, n)) if *last == m => *n += 1,
-            _ => modules.push((m, 1)),
+    if !primitives_only {
+        out.push_str(
+            "\nScheme library (bundled scheme/*.scm: higher-level helpers built on the \
+             primitives; less stable, and internal helpers are included):\n",
+        );
+        let mut modules: Vec<(&str, usize)> = Vec::new();
+        for (m, _, _) in scheme_entries() {
+            match modules.last_mut() {
+                Some((last, n)) if *last == m => *n += 1,
+                _ => modules.push((m, 1)),
+            }
         }
+        let line: Vec<String> = modules.iter().map(|(m, n)| format!("{m} ({n})")).collect();
+        out.push_str(&wrap_words(&line.join(", "), 88, "  "));
     }
-    let line: Vec<String> = modules.iter().map(|(m, n)| format!("{m} ({n})")).collect();
-    out.push_str(&wrap_words(&line.join(", "), 88, "  "));
     out.push_str(&format!("\n\n{TYPES_LEGEND}\n"));
     out
 }
@@ -626,6 +672,33 @@ mod tests {
         let lib = render(&entries, "lib/help", "apropos");
         assert!(lib.contains("(apropos-matches pat)"), "{lib}");
 
+        // primitives_only omits Scheme library entries and limits cap output.
+        let prim_only = render_filtered(&entries, "", "apropos", true, None);
+        assert!(prim_only.starts_with("nothing matches"), "{prim_only}");
+
+        let limited = render_filtered(&entries, "", "", false, None);
+        assert!(limited.contains("lib/core"));
+        let idx_prim = render_filtered(&entries, "", "", true, None);
+        assert!(!idx_prim.contains("Scheme library (bundled"));
+
+        let capped = render_filtered(&entries, "lib/help", "", false, Some(2));
+        assert!(capped.contains("(showing 2 of "), "{capped}");
+
         assert!(render(&entries, "nope", "").starts_with("no category"));
+    }
+
+    #[test]
+    fn built_in_nullary_commands_have_rust_docs() {
+        for name in [
+            "split-window-right",
+            "evil-window-vnew",
+            "switch-to-buffer",
+            "save-buffer",
+            "kill-buffer",
+            "toggle-window-zoom",
+        ] {
+            let doc = rust_doc(name).unwrap_or("");
+            assert!(!doc.is_empty(), "expected rust doc for {name}");
+        }
     }
 }

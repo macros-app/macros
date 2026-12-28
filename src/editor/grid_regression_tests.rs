@@ -448,7 +448,9 @@ fn regression_mcp_grid_text(cx: &mut TestAppContext) {
     let (ed, _f) = setup(cx, NUMS, false);
     scheme(&ed, cx, "(grid-set-cell 4 2 \"x\\ry\")");
     scheme(&ed, cx, "(grid-filter-rows \"B\" \">\" 4)");
-    let out = ed.read_with(cx, |e, _| e.mcp_buffer_text(None, None, false).unwrap());
+    let out = ed.read_with(cx, |e, _| {
+        e.mcp_buffer_text(None, None, None, false).unwrap()
+    });
     assert!(!out.contains('\r'), "raw CR in grid_text output");
 }
 
