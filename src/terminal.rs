@@ -421,7 +421,14 @@ impl Terminal {
             let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
             env.insert("MACROS_BIN".to_string(), exe.to_string_lossy().into_owned());
             if launch.shell_integration && launch.auto_editor {
-                let editor_cmd = format_macros_client_editor_command(&exe);
+                #[cfg(windows)]
+                let editor_exe = {
+                    let shim = exe.with_file_name("macros.com");
+                    if shim.is_file() { shim } else { exe.clone() }
+                };
+                #[cfg(not(windows))]
+                let editor_exe = exe.clone();
+                let editor_cmd = format_macros_client_editor_command(&editor_exe);
                 env.insert("EDITOR".to_string(), editor_cmd.clone());
                 env.insert("VISUAL".to_string(), editor_cmd.clone());
                 env.insert("GIT_EDITOR".to_string(), editor_cmd);

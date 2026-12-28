@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build the Macros Windows release binary and an (unsigned) MSI locally.
 
@@ -84,8 +84,8 @@ wix extension list -g
 if ($SkipBinaryBuild) {
     Write-Step "Skipping release binary build (-SkipBinaryBuild)"
 } else {
-    Write-Step "Build release binary"
-    Invoke-Native cargo @('build', '--release', '--bin', 'macros')
+    Write-Step "Build release binaries"
+    Invoke-Native cargo @('build', '--release', '--bin', 'macros', '--bin', 'macros-cli')
 }
 
 # ── 5. Build MSI ─────────────────────────────────────────────────────────────

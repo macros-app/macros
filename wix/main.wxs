@@ -76,6 +76,18 @@
               Action="set"
               System="yes" />
         </Component>
+        <!-- Console-subsystem CLI shim (`macros.com`), resolved ahead of
+             `macros.exe` by Windows PATHEXT in cmd.exe and PowerShell so
+             `macros -w`, `--client`, `--multiplexer-list`, and `--install-cli`
+             stream console output and wait properly while Explorer/Start Menu
+             launches still hit GUI-subsystem `macros.exe` with no console flash. -->
+        <Component Id="CliShim" Guid="*">
+          <File
+              Id="MacrosCOM"
+              Name="macros.com"
+              Source="$(var.CargoTargetBinDir)\macros-cli.exe"
+              KeyPath="yes" />
+        </Component>
         <!-- "Open with" registration: a Macros.File ProgId plus an OpenWithProgids
              entry per extension (wix/file-types.wxi, generated from
              assets/file-types.txt). Deliberately NOT a default association — no
@@ -139,6 +151,7 @@
 
     <Feature Id="MainApplication" Title="Macros" Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="CliShim" />
       <ComponentRef Id="ApplicationShortcut" />
       <ComponentRef Id="FileAssociations" />
     </Feature>

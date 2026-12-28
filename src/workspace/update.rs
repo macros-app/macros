@@ -101,6 +101,61 @@ impl Workspace {
                 return;
             }
 
+            // macOS `.app` bundles: auto-link `/usr/local/bin/macros` silently
+            // when writable, or offer a one-time prompt when admin privileges
+            // are required (no-op on dev builds, Linux, and Windows).
+            let startup_cli = cx
+                .background_executor()
+                .spawn(async { crate::cli_install::check_startup_cli_install() })
+                .await;
+            match startup_cli {
+                crate::cli_install::StartupCliAction::AutoInstalled(outcome) => {
+                    workspace
+                        .update(cx, |ws, cx| ws.log_message(outcome.message(), cx))
+                        .ok();
+                }
+                crate::cli_install::StartupCliAction::PromptForInstall => {
+                    cx.background_executor()
+                        .spawn(async { crate::cli_install::mark_startup_cli_prompted() })
+                        .await;
+                    let answer = cx
+                        .update(|window, cx| {
+                            window.prompt(
+                                PromptLevel::Info,
+                                "Install the 'macros' command-line tool?",
+                                Some(
+                                    "Macros can link /usr/local/bin/macros so you can open \
+                                     files and tab groups from your terminal (for example, \
+                                     'macros file.rs'). You can also install or remove it \
+                                     anytime from the Macros menu.",
+                                ),
+                                &["Install 'macros'", "Not Now"],
+                                cx,
+                            )
+                        })
+                        .ok();
+                    if let Some(rx) = answer
+                        && matches!(rx.await, Ok(0))
+                    {
+                        let installed = cx
+                            .background_executor()
+                            .spawn(async { crate::cli_install::install_cli() })
+                            .await;
+                        match installed {
+                            Ok(outcome) => {
+                                workspace
+                                    .update(cx, |ws, cx| ws.log_message(outcome.message(), cx))
+                                    .ok();
+                            }
+                            Err(err) => {
+                                workspace.update(cx, |ws, cx| ws.log_message(err, cx)).ok();
+                            }
+                        }
+                    }
+                }
+                crate::cli_install::StartupCliAction::Done => {}
+            }
+
             // Once-a-day update check, honoring the `auto-update`
             // option (default on; `(set-auto-update #f)` turns it
             // off). Silent on network error so a flaky connection

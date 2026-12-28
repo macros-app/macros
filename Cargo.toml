@@ -6,10 +6,19 @@ exclude = ["crates/scheme/fuzz", "crates/rustty/fuzz", "crates/sheets/fuzz", "cr
 name = "macros"
 version = "0.7.1"
 edition = "2024"
+default-run = "macros"
 description = "Macros — an Emacs-style GPUI editor scripted in R7RS Scheme"
 repository = "https://github.com/macros-app/macros"
 authors = ["Kyle Gwinnup"]
 license = "MIT"
+
+[[bin]]
+name = "macros"
+path = "src/main.rs"
+
+[[bin]]
+name = "macros-cli"
+path = "src/bin/macros-cli.rs"
 
 [dependencies]
 # GPUI – Community Edition: core crate (aliased as `gpui` so imports don't

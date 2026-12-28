@@ -252,6 +252,9 @@ pub fn parse_launch_handoff_args(
 /// process should continue booting the GUI (no server listening, or
 /// `--new-window` / multiplexer flags were passed).
 pub fn try_handoff_to_running(argv: &[String]) -> Option<i32> {
+    if std::env::var_os("MACROS_NO_HANDOFF").is_some() {
+        return None;
+    }
     let ctx = CallerContext::from_env();
     let LaunchHandoff::TryServer(args) = parse_launch_handoff_args(argv.iter().cloned(), &ctx)
     else {
@@ -269,6 +272,54 @@ pub fn try_handoff_to_running(argv: &[String]) -> Option<i32> {
         ClientOutcome::Failed(message) => {
             eprintln!("macros: {message}");
             Some(1)
+        }
+    }
+}
+
+/// True when `argv` contains `-w` or `--wait` before `--`.
+pub(crate) fn args_request_wait(argv: &[String]) -> bool {
+    for arg in argv {
+        match arg.as_str() {
+            "--" => return false,
+            "-w" | "--wait" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when `macros` was launched via the Windows console shim (`macros.com`,
+/// which sets `MACROS_CLI_SHIM=1`) and is about to start a fresh GUI window
+/// without `-w`/`--wait`. Detaching lets the caller's shell prompt return
+/// immediately instead of blocking until the GUI window closes.
+pub fn should_detach_from_cli_shim(argv: &[String]) -> bool {
+    let from_shim = std::env::var("MACROS_CLI_SHIM").is_ok_and(|v| v.trim() == "1");
+    from_shim && !args_request_wait(argv)
+}
+
+/// Re-spawn the current executable detached with null stdio (so the console
+/// shim's piped stdout/stderr close immediately) and `MACROS_NO_HANDOFF=1` (so
+/// the fresh GUI skips a redundant server probe).
+pub fn spawn_detached_gui(argv: &[String]) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("macros: cannot locate executable to launch GUI: {e}");
+            return 1;
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(argv)
+        .env_remove("MACROS_CLI_SHIM")
+        .env("MACROS_NO_HANDOFF", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("macros: failed to launch GUI: {e}");
+            1
         }
     }
 }

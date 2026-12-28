@@ -28,7 +28,9 @@ mod transport;
 
 #[cfg(test)]
 pub use client::test_client;
-pub use client::{run_client, try_handoff_to_running};
+pub use client::{
+    run_client, should_detach_from_cli_shim, spawn_detached_gui, try_handoff_to_running,
+};
 pub use daemon::{
     Incoming, Status, any_waiting, hold, is_waited_on, reconcile, release, running_path,
     set_dispatch, waited_files,
@@ -37,8 +39,8 @@ pub use protocol::Reply;
 
 #[cfg(test)]
 use client::{
-    CallerContext, ClientArgs, ClientOutcome, LaunchHandoff, connect, parse_client_args,
-    parse_launch_handoff_args, send,
+    CallerContext, ClientArgs, ClientOutcome, LaunchHandoff, args_request_wait, connect,
+    parse_client_args, parse_launch_handoff_args, send,
 };
 #[cfg(test)]
 use daemon::{Dispatch, Server};
@@ -199,6 +201,16 @@ mod tests {
         // Falsey INSIDE_MACROS values do not count as inside Macros.
         let falsey = CallerContext::from_parts(None, Some("0"), None);
         assert!(!falsey.inside_macros);
+    }
+
+    #[test]
+    fn args_request_wait_respects_double_dash() {
+        assert!(args_request_wait(&args(&["-w", "a.rs"])));
+        assert!(args_request_wait(&args(&["a.rs", "--wait"])));
+        assert!(!args_request_wait(&args(&[])));
+        assert!(!args_request_wait(&args(&["a.rs"])));
+        assert!(!args_request_wait(&args(&["--", "-w"])));
+        assert!(!args_request_wait(&args(&["--", "--wait"])));
     }
 
     #[test]

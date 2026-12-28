@@ -321,9 +321,9 @@ jobs:
           # version (WiX ships tool + extensions in lockstep).
           $wixVer = (wix --version).Split('+')[0]
           wix extension add -g "WixToolset.UI.wixext/$wixVer"
-      - name: Build release binary
+      - name: Build release binaries
         shell: pwsh
-        run: cargo build --release --locked --bin macros
+        run: cargo build --release --locked --bin macros --bin macros-cli
       # ── Sign the EXE before packaging, so the installed app is signed too ──
       - name: Sign macros.exe (Azure Trusted Signing)
         uses: https://github.com/Azure/trusted-signing-action@v0.5.1

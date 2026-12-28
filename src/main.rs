@@ -429,6 +429,14 @@ fn main() {
         std::process::exit(code);
     }
 
+    // When invoked through the Windows console shim (`macros.com`) and no
+    // running instance handled the command, detach the GUI process so the
+    // terminal prompt returns immediately — unless `-w`/`--wait` explicitly
+    // asked to wait until Macros exits.
+    if server::should_detach_from_cli_shim(&argv) {
+        std::process::exit(server::spawn_detached_gui(&argv));
+    }
+
     // Recover the login shell's PATH before anything else — GUI launches on
     // macOS/Linux don't inherit it, which otherwise hides LSP servers and other
     // tools from every subprocess we spawn. Must run before any threads start.

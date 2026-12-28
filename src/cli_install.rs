@@ -412,6 +412,122 @@ fn uninstall_cli_windows(exe: &Path) -> Result<InstallOutcome, String> {
     })
 }
 
+/// Result of the launch-time CLI registration check (macOS `.app` bundles).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupCliAction {
+    /// Nothing to do: already installed, non-bundled dev build, non-macOS,
+    /// occupied by an unrelated binary, or the user was already prompted once.
+    Done,
+    /// Silently installed or updated `/usr/local/bin/macros` without needing
+    /// administrator privileges.
+    AutoInstalled(InstallOutcome),
+    /// `/usr/local/bin/macros` needs administrator privileges and the user has
+    /// not yet been asked; show a one-time prompt.
+    PromptForInstall,
+}
+
+/// True when `exe` lives inside a macOS `.app` bundle
+/// (`.../Something.app/Contents/MacOS/...`). Returns `false` for dev builds
+/// (`target/debug/macros`) so startup checks never touch `/usr/local/bin`
+/// during development or tests.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_bundled_macos_app(exe: &Path) -> bool {
+    let mut cur = exe.parent();
+    // Expect `.../Foo.app/Contents/MacOS`
+    let Some(macos_dir) = cur else {
+        return false;
+    };
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return false;
+    }
+    cur = macos_dir.parent();
+    let Some(contents_dir) = cur else {
+        return false;
+    };
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return false;
+    }
+    contents_dir
+        .parent()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        == Some("app")
+}
+
+#[cfg(target_os = "macos")]
+fn startup_prompt_marker_path() -> PathBuf {
+    crate::runtime::config_directory().join("cli-install-prompted")
+}
+
+/// Persist the one-time prompt marker at `marker_path` so startup never nags
+/// the user more than once.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mark_startup_cli_prompted_at(marker_path: &Path) {
+    if let Some(parent) = marker_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(marker_path, b"1\n");
+}
+
+/// Record that the user has already been offered the one-time CLI install
+/// prompt on this machine.
+pub fn mark_startup_cli_prompted() {
+    #[cfg(target_os = "macos")]
+    mark_startup_cli_prompted_at(&startup_prompt_marker_path());
+}
+
+/// Pure testable core of [`check_startup_cli_install`]: attempt a silent
+/// non-privileged symlink install at `link_path`, falling back to
+/// [`StartupCliAction::PromptForInstall`] only on `PermissionDenied` when
+/// `marker_path` does not yet exist.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+pub(crate) fn evaluate_startup_install_at(
+    exe: &Path,
+    link_path: &Path,
+    marker_path: &Path,
+) -> StartupCliAction {
+    match install_symlink_at(exe, link_path) {
+        Ok(InstallOutcome::AlreadyInstalled { .. }) => StartupCliAction::Done,
+        Ok(outcome @ InstallOutcome::Installed { .. }) => StartupCliAction::AutoInstalled(outcome),
+        Ok(_) => StartupCliAction::Done,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if marker_path.exists() {
+                StartupCliAction::Done
+            } else {
+                StartupCliAction::PromptForInstall
+            }
+        }
+        Err(_) => StartupCliAction::Done,
+    }
+}
+
+/// Launch-time CLI registration check.
+///
+/// - On macOS `.app` bundles: silently links `/usr/local/bin/macros` when
+///   `/usr/local/bin` is writable, or requests a one-time prompt when admin
+///   privileges are needed.
+/// - On Linux (`.deb`/`.rpm` installs to `/usr/bin/macros`), Windows (MSI adds
+///   `[INSTALLDIR]` to `PATH`), and non-bundled dev builds: no-op.
+pub fn check_startup_cli_install() -> StartupCliAction {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(current_exe) = std::env::current_exe() else {
+            return StartupCliAction::Done;
+        };
+        let exe = resolve_cli_executable(&current_exe);
+        if !is_bundled_macos_app(&exe) {
+            return StartupCliAction::Done;
+        }
+        let link_path = PathBuf::from("/usr/local/bin/macros");
+        let marker = startup_prompt_marker_path();
+        evaluate_startup_install_at(&exe, &link_path, &marker)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        StartupCliAction::Done
+    }
+}
+
 /// CLI entrypoint for `macros --install-cli` / `macros --uninstall-cli`.
 pub fn run_install_cli(uninstall: bool) -> i32 {
     let result = if uninstall {
@@ -529,6 +645,79 @@ mod tests {
         std::os::unix::fs::symlink(&other, &link).unwrap();
         assert!(uninstall_symlink_at(&link).is_err());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_bundled_macos_app_paths() {
+        assert!(is_bundled_macos_app(Path::new(
+            "/Applications/Macros.app/Contents/MacOS/macros"
+        )));
+        assert!(is_bundled_macos_app(Path::new(
+            "/Users/me/Applications/Macros.app/Contents/MacOS/macros"
+        )));
+        assert!(!is_bundled_macos_app(Path::new(
+            "/Users/me/repos/macros/target/debug/macros"
+        )));
+        assert!(!is_bundled_macos_app(Path::new("/usr/local/bin/macros")));
+        assert!(!is_bundled_macos_app(Path::new(
+            "/Applications/Macros.app/macros"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_install_auto_links_or_prompts_once_on_permission_denied() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("macros-cli-startup-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("Macros.app/Contents/MacOS/macros");
+        let bin_dir = root.join("writable-bin");
+        let link = bin_dir.join("macros");
+        let marker = root.join("config/cli-install-prompted");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(&exe, b"bin").unwrap();
+
+        // 1. Writable target directory auto-installs silently.
+        let action = evaluate_startup_install_at(&exe, &link, &marker);
+        assert!(
+            matches!(action, StartupCliAction::AutoInstalled(_)),
+            "{action:?}"
+        );
+
+        // 2. Subsequent runs see it already installed and do nothing.
+        assert_eq!(
+            evaluate_startup_install_at(&exe, &link, &marker),
+            StartupCliAction::Done
+        );
+
+        // 3. Unrelated regular file at target is left alone without prompting.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"unrelated").unwrap();
+        assert_eq!(
+            evaluate_startup_install_at(&exe, &link, &marker),
+            StartupCliAction::Done
+        );
+
+        // 4. Read-only directory triggers a one-time prompt, then stays silent
+        //    once the marker file is written (skipped if running as root).
+        let ro_dir = root.join("readonly-bin");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_link = ro_dir.join("macros");
+        let ro_probe = evaluate_startup_install_at(&exe, &ro_link, &marker);
+        if ro_probe == StartupCliAction::PromptForInstall {
+            mark_startup_cli_prompted_at(&marker);
+            assert!(marker.is_file());
+            assert_eq!(
+                evaluate_startup_install_at(&exe, &ro_link, &marker),
+                StartupCliAction::Done
+            );
+        }
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
