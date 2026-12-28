@@ -1440,6 +1440,33 @@ impl Editor {
         }
     }
 
+    /// Split the selected pane along `axis` and open a fresh terminal buffer in
+    /// the newly created pane (replacing `*welcome*` in place when it is the
+    /// sole disposable placeholder pane).
+    pub(super) fn split_window_with_terminal(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
+        self.split_window_with_terminal_ratio(axis, 0.5, cx);
+    }
+
+    /// Like [`Self::split_window_with_terminal`], keeping `ratio` for the
+    /// existing pane.
+    pub(super) fn split_window_with_terminal_ratio(
+        &mut self,
+        axis: SplitAxis,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panes.len() == 1 && self.active.name == "*welcome*" {
+            self.mark_pane_ephemeral(self.selected_pane);
+            self.script.dispatch_action("term", None);
+            return;
+        }
+        let new_id = self.next_pane_id;
+        self.split_window_ratio(axis, ratio, cx);
+        self.mark_pane_ephemeral(new_id);
+        self.select_pane(new_id, cx);
+        self.script.dispatch_action("term", None);
+    }
+
     /// `C-x 2` / `C-x 3`: split the selected window, the new pane cloning the
     /// current buffer/point/scroll.
     pub(super) fn split_window(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {

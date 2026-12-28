@@ -1057,7 +1057,7 @@ impl Editor {
     }
 
     /// Whether `doc` currently has an active running command or subprocess.
-    fn doc_is_running(&self, doc: &Document) -> bool {
+    pub(super) fn doc_is_running(&self, doc: &Document) -> bool {
         if buffers::is_terminal_doc(doc) && doc.remote.is_none() {
             return self
                 .terminals

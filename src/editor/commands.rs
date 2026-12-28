@@ -550,6 +550,7 @@ impl Editor {
             SwitchTabGroup(id) => self.switch_workspace_tab(id, cx),
             NewTabGroup => self.new_workspace_tab(cx),
             CloseTabGroup => self.close_active_workspace_tab(cx),
+            CloseTabGroupById(id) => self.close_workspace_tab(id, cx),
             NextTabGroup => self.next_workspace_tab(cx),
             PreviousTabGroup => self.previous_workspace_tab(cx),
             KillBufferNamed(name) => self.kill_buffer_named_confirming(&name, cx),
@@ -832,8 +833,31 @@ impl Editor {
             TransientQuit => self.transient_quit(cx),
             SplitWindowBelow => self.split_window(SplitAxis::Vertical, cx),
             SplitWindowRight => self.split_window(SplitAxis::Horizontal, cx),
+            SplitWindowTerminalRight => {
+                self.split_window_with_terminal(SplitAxis::Horizontal, cx);
+            }
+            SplitWindowTerminalBelow => {
+                self.split_window_with_terminal(SplitAxis::Vertical, cx);
+            }
             SplitWindowRightRatio(ratio) => {
                 self.split_window_ratio(SplitAxis::Horizontal, ratio as f32, cx)
+            }
+            ToggleWindowZoom => self.pane_header_toggle_zoom(self.selected_pane, cx),
+            MoveWindowToSplit {
+                source,
+                target,
+                zone,
+            } => {
+                if let Some(drop_zone) = DropZone::parse(&zone) {
+                    self.move_pane_to_split(source, target, drop_zone, cx);
+                } else {
+                    self.echo(
+                        format!(
+                            "move-window-to-split: invalid side {zone:?} (expected left, right, top, or bottom)"
+                        ),
+                        cx,
+                    );
+                }
             }
             OtherWindow => self.other_window(cx),
             DeleteWindow => self.delete_window(cx),

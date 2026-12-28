@@ -111,7 +111,9 @@ pub fn handle_message(message: &Value, backend: &dyn Backend) -> Option<Value> {
 const INSTRUCTIONS: &str = "This server is a live Macros editor (an Emacs-style editor \
 scripted in Steel Scheme). Use `eval` to run Steel in the running editor — define or \
 redefine functions, call commands like (plot-demo), inspect state — then `buffer_text`, \
-`list_buffers`, and `messages` to see the effect. `press_keys` types keys into the window \
+`list_buffers`, `workspace_layout`, and `messages` to see the effect. Use `manage_layout` \
+to split, focus, zoom, move, or close panes and create, switch, or close workspace tab \
+groups without needing arbitrary `eval`. `press_keys` types keys into the window \
 the way a user would, to check what a binding really does. Before writing package code, call `api` \
 for the categorized reference of every primitive (signatures, types, docs) and the bundled \
 Scheme library; `describe` and `apropos` look up single names. Buffer and overlay positions \
@@ -197,10 +199,94 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "list_buffers",
         title: "List Open Buffers",
-        description: "Every open buffer with its major mode and file; the current buffer is marked with *.",
+        description: "Every open buffer with its major mode and file; the current buffer is \
+        marked with *. Set `grouped` to true to organize buffers by workspace tab group with \
+        modified, unread-completion, and running-command indicators.",
+        annotations: READ_ONLY,
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "grouped": {
+                        "type": "boolean",
+                        "description": "Group buffers under their workspace tab groups with status flags."
+                    }
+                }
+            })
+        },
+        run: list_buffers_tool,
+    },
+    Tool {
+        name: "workspace_layout",
+        title: "Inspect Workspace Layout",
+        description: "Live synchronous snapshot of every workspace tab group (ID, title-bar \
+        label, active flag, zoomed pane), each group's split tree (horizontal/vertical axes \
+        and ratios) and panes (pane ID, buffer name, modes, file, selected/modified/zoomed/\
+        unread/running status), plus any unattached open buffers.",
         annotations: READ_ONLY,
         input_schema: || json!({"type": "object", "properties": {}}),
-        run: list_buffers_tool,
+        run: workspace_layout_tool,
+    },
+    Tool {
+        name: "manage_layout",
+        title: "Manage Panes and Tab Groups",
+        description: "Arrange split panes and workspace tab groups without arbitrary Scheme \
+        evaluation, returning the updated workspace layout. Actions: `split_right`, \
+        `split_below` (optional `pane_id`, `ratio` in 0.1..0.9, `buffer` name, or \
+        `terminal: true`), `close_pane` (optional `pane_id`), `close_other_panes`, \
+        `focus_pane` (`pane_id` or `direction`: left/right/up/down/next/previous), \
+        `toggle_zoom` (optional `pane_id`), `move_pane` (`target_pane_id`, `side`: \
+        left/right/top/bottom, optional source `pane_id`), `balance`, `new_tab_group`, \
+        `switch_tab_group` (`tab_group_id` or `direction`: next/previous, optional `pane_id` \
+        or `buffer`), `close_tab_group` (optional `tab_group_id`).",
+        annotations: ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        },
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "split_right",
+                            "split_below",
+                            "close_pane",
+                            "close_other_panes",
+                            "focus_pane",
+                            "toggle_zoom",
+                            "move_pane",
+                            "balance",
+                            "new_tab_group",
+                            "switch_tab_group",
+                            "close_tab_group"
+                        ],
+                        "description": "Layout operation to perform."
+                    },
+                    "pane_id": {"type": "integer", "minimum": 0, "description": "Pane ID to target (defaults to selected pane where optional)."},
+                    "target_pane_id": {"type": "integer", "minimum": 0, "description": "Destination pane ID for `move_pane`."},
+                    "tab_group_id": {"type": "integer", "minimum": 0, "description": "Workspace tab group ID for `switch_tab_group` or `close_tab_group`."},
+                    "direction": {
+                        "type": "string",
+                        "enum": ["left", "right", "up", "down", "next", "previous"],
+                        "description": "Directional move for `focus_pane` (left/right/up/down/next/previous) or `switch_tab_group` (next/previous)."
+                    },
+                    "side": {
+                        "type": "string",
+                        "enum": ["left", "right", "top", "bottom"],
+                        "description": "Target edge for `move_pane`."
+                    },
+                    "ratio": {"type": "number", "minimum": 0.1, "maximum": 0.9, "description": "Split fraction kept by the original pane (0.1..0.9)."},
+                    "buffer": {"type": "string", "description": "Existing buffer name to display in the new split or focus in the target tab group."},
+                    "terminal": {"type": "boolean", "description": "Open a fresh terminal in the new split for `split_right`/`split_below`."}
+                },
+                "required": ["action"]
+            })
+        },
+        run: manage_layout_tool,
     },
     Tool {
         name: "messages",
@@ -392,8 +478,117 @@ fn buffer_text_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     reply(backend.buffer_text(args.buffer.as_deref(), lines, args.faces.unwrap_or(false)))
 }
 
-fn list_buffers_tool(_args: &Value, backend: &dyn Backend) -> (String, bool) {
-    reply(backend.list_buffers())
+#[derive(Deserialize, Default)]
+struct ListBuffersArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    grouped: Option<bool>,
+}
+
+fn list_buffers_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let grouped = parse_args::<ListBuffersArgs>(args).grouped.unwrap_or(false);
+    reply(backend.list_buffers(grouped))
+}
+
+fn workspace_layout_tool(_args: &Value, backend: &dyn Backend) -> (String, bool) {
+    reply(backend.workspace_layout())
+}
+
+#[derive(Deserialize, Default)]
+struct ManageLayoutArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    action: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pane_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    target_pane_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    tab_group_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    direction: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    side: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    ratio: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    buffer: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    terminal: Option<bool>,
+}
+
+fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let args: ManageLayoutArgs = parse_args(args);
+    let Some(action) = args.action else {
+        return missing("action");
+    };
+    let ratio = args.ratio.filter(|r| r.is_finite()).map(|r| r as f32);
+    let op = match action.trim() {
+        "split_right" => LayoutOp::SplitRight {
+            pane_id: args.pane_id.map(|n| n as usize),
+            ratio,
+            buffer: args.buffer,
+            terminal: args.terminal.unwrap_or(false),
+        },
+        "split_below" => LayoutOp::SplitBelow {
+            pane_id: args.pane_id.map(|n| n as usize),
+            ratio,
+            buffer: args.buffer,
+            terminal: args.terminal.unwrap_or(false),
+        },
+        "close_pane" => LayoutOp::ClosePane {
+            pane_id: args.pane_id.map(|n| n as usize),
+        },
+        "close_other_panes" => LayoutOp::CloseOtherPanes,
+        "focus_pane" => {
+            if args.pane_id.is_none() && args.direction.is_none() {
+                return (
+                    "focus_pane requires `pane_id` or `direction`".to_string(),
+                    true,
+                );
+            }
+            LayoutOp::FocusPane {
+                pane_id: args.pane_id.map(|n| n as usize),
+                direction: args.direction,
+            }
+        }
+        "toggle_zoom" => LayoutOp::ToggleZoom {
+            pane_id: args.pane_id.map(|n| n as usize),
+        },
+        "move_pane" => {
+            let Some(target) = args.target_pane_id else {
+                return missing("target_pane_id");
+            };
+            let Some(side) = args.side else {
+                return missing("side");
+            };
+            LayoutOp::MovePane {
+                pane_id: args.pane_id.map(|n| n as usize),
+                target_pane_id: target as usize,
+                side,
+            }
+        }
+        "balance" => LayoutOp::Balance,
+        "new_tab_group" => LayoutOp::NewTabGroup,
+        "switch_tab_group" => {
+            if args.tab_group_id.is_none() && args.direction.is_none() {
+                return (
+                    "switch_tab_group requires `tab_group_id` or `direction`".to_string(),
+                    true,
+                );
+            }
+            LayoutOp::SwitchTabGroup {
+                tab_group_id: args.tab_group_id,
+                direction: args.direction,
+                pane_id: args.pane_id.map(|n| n as usize),
+                buffer: args.buffer,
+            }
+        }
+        "close_tab_group" => LayoutOp::CloseTabGroup {
+            tab_group_id: args.tab_group_id,
+        },
+        other => return (format!("unknown layout action: {other}"), true),
+    };
+    backend.log(format!("manage_layout: {}", op.action_name()));
+    reply(backend.manage_layout(op))
 }
 
 #[derive(Deserialize, Default)]

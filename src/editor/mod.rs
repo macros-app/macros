@@ -1259,6 +1259,18 @@ pub(super) enum DropZone {
     Bottom,
 }
 
+impl DropZone {
+    pub(super) fn parse(side: &str) -> Option<Self> {
+        match side.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+}
+
 /// State of an in-progress drag initiated from a pane's buffer-title pill.
 #[derive(Clone, Debug)]
 pub(super) struct PaneDrag {
@@ -2615,6 +2627,7 @@ impl Editor {
                 .collect(),
             windows,
             selected_window: self.selected_pane,
+            zoomed_window: self.zoomed_pane(),
             lsp_ready: self.active_lsp_ready(),
             visible_lines: self.visible_line_range(),
             viewport_cols: self.last_viewport_cells.0,

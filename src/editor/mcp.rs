@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use gpui::{AsyncApp, Context, Keystroke, Task, WeakEntity};
 
+use super::panes::Dir;
 use super::*;
-use crate::mcp::{Backend, EvalReport, McpServer};
+use crate::mcp::{Backend, EvalReport, LayoutOp, McpServer};
 
 /// Work a server thread needs done on the editor's foreground.
 pub(crate) enum McpRequest {
@@ -26,7 +27,12 @@ pub(crate) enum McpRequest {
         faces: bool,
         reply: Sender<Result<String, String>>,
     },
-    ListBuffers(Sender<Result<String, String>>),
+    ListBuffers {
+        grouped: bool,
+        reply: Sender<Result<String, String>>,
+    },
+    WorkspaceLayout(Sender<Result<String, String>>),
+    ManageLayout(LayoutOp, Sender<Result<String, String>>),
     Messages(usize, Sender<Result<String, String>>),
     /// Dispatch one keystroke through the editor's window.
     PressKey(Keystroke, Sender<Result<(), String>>),
@@ -55,6 +61,12 @@ pub(crate) struct KeyState {
     helm: Option<String>,
     echo_area: String,
     echo_count: usize,
+    tab_group_id: u64,
+    tab_group_label: String,
+    tab_group_count: usize,
+    pane_id: usize,
+    pane_count: usize,
+    zoomed_pane: Option<usize>,
 }
 
 #[cfg(test)]
@@ -154,9 +166,26 @@ impl Backend for EditorBackend {
         .unwrap_or_else(|| Err(EDITOR_GONE.into()))
     }
 
-    fn list_buffers(&self) -> Result<String, String> {
-        self.ask(McpRequest::ListBuffers)
+    fn list_buffers(&self, grouped: bool) -> Result<String, String> {
+        self.ask(|reply| McpRequest::ListBuffers { grouped, reply })
             .unwrap_or_else(|| Err(EDITOR_GONE.into()))
+    }
+
+    fn workspace_layout(&self) -> Result<String, String> {
+        self.ask(McpRequest::WorkspaceLayout)
+            .unwrap_or_else(|| Err(EDITOR_GONE.into()))
+    }
+
+    fn manage_layout(&self, op: LayoutOp) -> Result<String, String> {
+        let should_settle = op.may_dispatch_async();
+        let res = self
+            .ask(|reply| McpRequest::ManageLayout(op, reply))
+            .unwrap_or_else(|| Err(EDITOR_GONE.into()))?;
+        if should_settle {
+            let _ = self.settle();
+            return self.workspace_layout();
+        }
+        Ok(res)
     }
 
     fn messages(&self, count: usize) -> Result<String, String> {
@@ -423,6 +452,40 @@ fn key_report(keys: &[Keystroke], before: &KeyState, after: &KeyState, messages:
         out.push_str(&format!("buffer: {}", after.buffer));
     }
     out.push_str(&format!("  [{}]\n", after.modes));
+    if after.tab_group_count > 1
+        || before.tab_group_count > 1
+        || after.tab_group_id != before.tab_group_id
+    {
+        out.push_str(&format!(
+            "tab group: #{} {:?} ({} group(s))",
+            after.tab_group_id, after.tab_group_label, after.tab_group_count
+        ));
+        if after.tab_group_id != before.tab_group_id {
+            out.push_str(&format!(
+                " (was #{} {:?})",
+                before.tab_group_id, before.tab_group_label
+            ));
+        }
+        out.push('\n');
+    }
+    if after.pane_count > 1
+        || before.pane_count > 1
+        || after.pane_id != before.pane_id
+        || after.zoomed_pane.is_some()
+        || before.zoomed_pane.is_some()
+    {
+        out.push_str(&format!(
+            "pane: {} ({} pane(s))",
+            after.pane_id, after.pane_count
+        ));
+        if after.pane_id != before.pane_id {
+            out.push_str(&format!(" (was pane {})", before.pane_id));
+        }
+        if let Some(z) = after.zoomed_pane {
+            out.push_str(&format!(", zoomed: pane {z}"));
+        }
+        out.push('\n');
+    }
     out.push_str(&format!("state: {}\n", after.state));
     out.push_str(&format!(
         "point: byte {} (line {}, column {}, 0-based)\n",
@@ -668,23 +731,14 @@ impl Editor {
             } => {
                 let _ = reply.send(self.mcp_buffer_text(name.as_deref(), lines, faces));
             }
-            McpRequest::ListBuffers(reply) => {
-                let mut out = Vec::new();
-                for (doc, current) in std::iter::once((&self.active, true))
-                    .chain(self.inactive.iter().map(|d| (d, false)))
-                {
-                    out.push(format!(
-                        "{} {}  [{}]{}",
-                        if current { "*" } else { " " },
-                        doc.name,
-                        doc.modes.names().join(" "),
-                        doc.path
-                            .as_deref()
-                            .map(|p| format!("  {}", p.display()))
-                            .unwrap_or_default(),
-                    ));
-                }
-                let _ = reply.send(Ok(out.join("\n")));
+            McpRequest::ListBuffers { grouped, reply } => {
+                let _ = reply.send(self.mcp_list_buffers(grouped));
+            }
+            McpRequest::WorkspaceLayout(reply) => {
+                let _ = reply.send(self.mcp_workspace_layout());
+            }
+            McpRequest::ManageLayout(op, reply) => {
+                let _ = reply.send(self.mcp_manage_layout(op, cx));
             }
             McpRequest::Messages(count, reply) => {
                 let text = self.messages.join_newest(count, "\n");
@@ -732,6 +786,16 @@ impl Editor {
             (_, true) => format!("helix {state}"),
             (_, false) => format!("evil {state}"),
         };
+        let active_group_id = self
+            .workspace_tabs
+            .get(self.active_workspace_idx)
+            .map_or(1, |w| w.id);
+        let tab_group_label = self
+            .tab_group_snapshots()
+            .into_iter()
+            .find(|g| g.id == active_group_id)
+            .map(|g| g.label)
+            .unwrap_or_else(|| super::titlebar_menu::local_computer_label().to_string());
         KeyState {
             buffer: self.active.name.to_string(),
             modes: self.active.modes.names().join(" "),
@@ -752,7 +816,458 @@ impl Editor {
             helm: self.helm.as_ref().map(|h| h.prompt_and_pattern()),
             echo_area: self.status.to_string(),
             echo_count: self.echo_count,
+            tab_group_id: active_group_id,
+            tab_group_label,
+            tab_group_count: self.workspace_tabs.len().max(1),
+            pane_id: self.selected_pane,
+            pane_count: self.layout.leaves().len().max(1),
+            zoomed_pane: self.zoomed_pane(),
         }
+    }
+
+    /// Status flag suffix for MCP buffer/pane listings (`(modified, zoomed, ...)`).
+    fn mcp_doc_flags(&self, doc: &Document, is_zoomed: bool) -> String {
+        let mut flags = Vec::new();
+        if doc.modified {
+            flags.push("modified");
+        }
+        if is_zoomed {
+            flags.push("zoomed");
+        }
+        if doc.has_unread_completion {
+            flags.push("unread");
+        }
+        if self.doc_is_running(doc) {
+            flags.push("running");
+        }
+        if flags.is_empty() {
+            String::new()
+        } else {
+            format!("  ({})", flags.join(", "))
+        }
+    }
+
+    /// `list_buffers`: flat list of open buffers, or grouped by workspace tab group.
+    pub(super) fn mcp_list_buffers(&self, grouped: bool) -> Result<String, String> {
+        if !grouped {
+            let mut out = Vec::new();
+            for (doc, current) in std::iter::once((&self.active, true))
+                .chain(self.inactive.iter().map(|d| (d, false)))
+            {
+                out.push(format!(
+                    "{} {}  [{}]{}",
+                    if current { "*" } else { " " },
+                    doc.name,
+                    doc.modes.names().join(" "),
+                    doc.path
+                        .as_deref()
+                        .map(|p| format!("  {}", p.display()))
+                        .unwrap_or_default(),
+                ));
+            }
+            return Ok(out.join("\n"));
+        }
+
+        let labels: HashMap<u64, String> = self
+            .tab_group_snapshots()
+            .into_iter()
+            .map(|g| (g.id, g.label))
+            .collect();
+        let mut attached = HashSet::new();
+        let mut out = Vec::new();
+
+        for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+            let is_active_ws = ws_idx == self.active_workspace_idx;
+            let label = labels
+                .get(&ws.id)
+                .map(String::as_str)
+                .unwrap_or(super::titlebar_menu::local_computer_label());
+            let (panes, layout, selected_pane, zoomed) = if is_active_ws {
+                (
+                    &self.panes,
+                    &self.layout,
+                    self.selected_pane,
+                    self.zoomed_pane(),
+                )
+            } else {
+                (
+                    &ws.panes,
+                    &ws.layout,
+                    ws.selected_pane,
+                    ws.zoomed_pane
+                        .filter(|id| ws.layout.leaves().len() > 1 && ws.layout.contains(*id)),
+                )
+            };
+            let zoom_note = zoomed.map_or(String::new(), |z| format!("  (zoomed: pane {z})"));
+            out.push(format!(
+                "{} tab group #{} {:?}{zoom_note}",
+                if is_active_ws { "*" } else { " " },
+                ws.id,
+                label
+            ));
+
+            let mut seen_in_group = HashSet::new();
+            for pane_id in layout.leaves() {
+                let buf_name = if is_active_ws && pane_id == selected_pane {
+                    self.active.name.as_str()
+                } else if let Some(p) = panes.iter().find(|p| p.id == pane_id) {
+                    p.buffer.as_str()
+                } else {
+                    continue;
+                };
+                if !seen_in_group.insert(buf_name.to_string()) {
+                    continue;
+                }
+                attached.insert(buf_name.to_string());
+                let is_current = is_active_ws && buf_name == self.active.name;
+                if let Some(doc) = self.doc_by_name(buf_name) {
+                    let is_zoomed = zoomed == Some(pane_id);
+                    out.push(format!(
+                        "  {} {}  [{}]{}{}",
+                        if is_current { "*" } else { " " },
+                        doc.name,
+                        doc.modes.names().join(" "),
+                        doc.path
+                            .as_deref()
+                            .map(|p| format!("  {}", p.display()))
+                            .unwrap_or_default(),
+                        self.mcp_doc_flags(doc, is_zoomed),
+                    ));
+                }
+            }
+        }
+
+        let unattached: Vec<&Document> = self
+            .docs()
+            .filter(|d| !attached.contains(&d.name))
+            .collect();
+        if !unattached.is_empty() {
+            out.push("other buffers:".into());
+            for doc in unattached {
+                let is_current = doc.name == self.active.name;
+                out.push(format!(
+                    "  {} {}  [{}]{}{}",
+                    if is_current { "*" } else { " " },
+                    doc.name,
+                    doc.modes.names().join(" "),
+                    doc.path
+                        .as_deref()
+                        .map(|p| format!("  {}", p.display()))
+                        .unwrap_or_default(),
+                    self.mcp_doc_flags(doc, false),
+                ));
+            }
+        }
+        Ok(out.join("\n"))
+    }
+
+    /// `workspace_layout`: synchronous snapshot of all workspace tab groups,
+    /// split trees, panes, zoom state, and unattached buffers.
+    pub(super) fn mcp_workspace_layout(&self) -> Result<String, String> {
+        let labels: HashMap<u64, String> = self
+            .tab_group_snapshots()
+            .into_iter()
+            .map(|g| (g.id, g.label))
+            .collect();
+        let active_ws = self.workspace_tabs.get(self.active_workspace_idx);
+        let active_id = active_ws.map_or(1, |w| w.id);
+        let active_label = labels
+            .get(&active_id)
+            .map(String::as_str)
+            .unwrap_or(super::titlebar_menu::local_computer_label());
+
+        let mut out = vec![format!(
+            "tab groups: {}  (active: #{active_id} {active_label:?})",
+            self.workspace_tabs.len()
+        )];
+        let mut attached = HashSet::new();
+
+        for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+            let is_active_ws = ws_idx == self.active_workspace_idx;
+            let label = labels
+                .get(&ws.id)
+                .map(String::as_str)
+                .unwrap_or(super::titlebar_menu::local_computer_label());
+            let (panes, layout, selected_pane, zoomed) = if is_active_ws {
+                (
+                    &self.panes,
+                    &self.layout,
+                    self.selected_pane,
+                    self.zoomed_pane(),
+                )
+            } else {
+                (
+                    &ws.panes,
+                    &ws.layout,
+                    ws.selected_pane,
+                    ws.zoomed_pane
+                        .filter(|id| ws.layout.leaves().len() > 1 && ws.layout.contains(*id)),
+                )
+            };
+
+            out.push(String::new());
+            let zoom_note = zoomed.map_or(String::new(), |z| format!("  (zoomed: pane {z})"));
+            out.push(format!(
+                "{} tab group #{} {:?}{zoom_note}",
+                if is_active_ws { "*" } else { " " },
+                ws.id,
+                label
+            ));
+            out.push(format!("  layout: {}", format_window_layout(layout)));
+            out.push("  panes:".into());
+            for pane_id in layout.leaves() {
+                let buf_name = if is_active_ws && pane_id == selected_pane {
+                    self.active.name.as_str()
+                } else if let Some(p) = panes.iter().find(|p| p.id == pane_id) {
+                    p.buffer.as_str()
+                } else {
+                    continue;
+                };
+                attached.insert(buf_name.to_string());
+                let is_selected = pane_id == selected_pane;
+                let is_zoomed = zoomed == Some(pane_id);
+                let marker = if is_selected { "*" } else { " " };
+                if let Some(doc) = self.doc_by_name(buf_name) {
+                    out.push(format!(
+                        "    {marker} pane {pane_id}: {}  [{}]{}{}",
+                        doc.name,
+                        doc.modes.names().join(" "),
+                        doc.path
+                            .as_deref()
+                            .map(|p| format!("  {}", p.display()))
+                            .unwrap_or_default(),
+                        self.mcp_doc_flags(doc, is_zoomed),
+                    ));
+                } else {
+                    out.push(format!("    {marker} pane {pane_id}: {buf_name}"));
+                }
+            }
+        }
+
+        let unattached: Vec<&Document> = self
+            .docs()
+            .filter(|d| !attached.contains(&d.name))
+            .collect();
+        if !unattached.is_empty() {
+            out.push(String::new());
+            out.push("unattached buffers:".into());
+            for doc in unattached {
+                out.push(format!(
+                    "  {}  [{}]{}{}",
+                    doc.name,
+                    doc.modes.names().join(" "),
+                    doc.path
+                        .as_deref()
+                        .map(|p| format!("  {}", p.display()))
+                        .unwrap_or_default(),
+                    self.mcp_doc_flags(doc, false),
+                ));
+            }
+        }
+        Ok(out.join("\n"))
+    }
+
+    /// `manage_layout`: apply a structured pane or tab-group action and return
+    /// the updated workspace layout snapshot.
+    pub(super) fn mcp_manage_layout(
+        &mut self,
+        op: LayoutOp,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let ensure_active_pane = |ed: &Self, id: usize| -> Result<(), String> {
+            if ed.layout.contains(id) && ed.pane(id).is_some() {
+                Ok(())
+            } else {
+                Err(format!("no pane {id} in active tab group"))
+            }
+        };
+        match op {
+            LayoutOp::SplitRight {
+                pane_id,
+                ratio,
+                buffer,
+                terminal,
+            } => {
+                self.mcp_split_pane(SplitAxis::Horizontal, pane_id, ratio, buffer, terminal, cx)?;
+            }
+            LayoutOp::SplitBelow {
+                pane_id,
+                ratio,
+                buffer,
+                terminal,
+            } => {
+                self.mcp_split_pane(SplitAxis::Vertical, pane_id, ratio, buffer, terminal, cx)?;
+            }
+            LayoutOp::ClosePane { pane_id } => {
+                let target = pane_id.unwrap_or(self.selected_pane);
+                ensure_active_pane(self, target)?;
+                if self.layout.leaves().len() < 2 {
+                    return Err("cannot close the only pane in this tab group".into());
+                }
+                self.close_pane_if_not_sole(target, cx);
+            }
+            LayoutOp::CloseOtherPanes => {
+                self.delete_other_windows(cx);
+            }
+            LayoutOp::FocusPane { pane_id, direction } => {
+                if let Some(id) = pane_id {
+                    ensure_active_pane(self, id)?;
+                    self.select_pane(id, cx);
+                } else if let Some(dir) = direction {
+                    match dir.trim().to_ascii_lowercase().as_str() {
+                        "left" => self.window_move(Dir::Left, cx),
+                        "right" => self.window_move(Dir::Right, cx),
+                        "up" => self.window_move(Dir::Up, cx),
+                        "down" => self.window_move(Dir::Down, cx),
+                        "next" => self.other_window(cx),
+                        "previous" | "prev" => self.previous_window(cx),
+                        other => {
+                            return Err(format!(
+                                "invalid focus direction {other:?} (expected left, right, up, down, next, or previous)"
+                            ));
+                        }
+                    }
+                } else {
+                    return Err("focus_pane requires `pane_id` or `direction`".into());
+                }
+            }
+            LayoutOp::ToggleZoom { pane_id } => {
+                let target = pane_id.unwrap_or(self.selected_pane);
+                ensure_active_pane(self, target)?;
+                if self.zoomed_pane() != Some(target) && self.layout.leaves().len() < 2 {
+                    return Err("cannot zoom the only pane in this tab group".into());
+                }
+                self.pane_header_toggle_zoom(target, cx);
+            }
+            LayoutOp::MovePane {
+                pane_id,
+                target_pane_id,
+                side,
+            } => {
+                let source = pane_id.unwrap_or(self.selected_pane);
+                ensure_active_pane(self, source)?;
+                ensure_active_pane(self, target_pane_id)?;
+                if source == target_pane_id {
+                    return Err("cannot move a pane onto itself".into());
+                }
+                let Some(zone) = DropZone::parse(&side) else {
+                    return Err(format!(
+                        "invalid side {side:?} (expected left, right, top, or bottom)"
+                    ));
+                };
+                self.move_pane_to_split(source, target_pane_id, zone, cx);
+            }
+            LayoutOp::Balance => {
+                self.balance_windows(cx);
+            }
+            LayoutOp::NewTabGroup => {
+                self.new_workspace_tab(cx);
+            }
+            LayoutOp::SwitchTabGroup {
+                tab_group_id,
+                direction,
+                pane_id,
+                buffer,
+            } => {
+                if let Some(buf) = buffer.as_deref()
+                    && self.doc_by_name(buf).is_none()
+                {
+                    return Err(format!("no buffer named {buf:?}"));
+                }
+                if let Some(id) = tab_group_id {
+                    let Some(ws_idx) = self.workspace_tabs.iter().position(|w| w.id == id) else {
+                        return Err(format!("no tab group #{id}"));
+                    };
+                    if let Some(pid) = pane_id {
+                        let has_pane = if ws_idx == self.active_workspace_idx {
+                            self.layout.contains(pid) && self.pane(pid).is_some()
+                        } else {
+                            let ws = &self.workspace_tabs[ws_idx];
+                            ws.layout.contains(pid) && ws.panes.iter().any(|p| p.id == pid)
+                        };
+                        if !has_pane {
+                            return Err(format!("no pane {pid} in tab group #{id}"));
+                        }
+                        self.activate_workspace_pane(id, pid, cx);
+                    } else if let Some(buf) = buffer.as_deref() {
+                        self.switch_to_buffer_in_tab_group(id, buf, cx);
+                    } else {
+                        self.switch_workspace_tab(id, cx);
+                    }
+                } else if let Some(dir) = direction {
+                    match dir.trim().to_ascii_lowercase().as_str() {
+                        "next" => self.next_workspace_tab(cx),
+                        "previous" | "prev" => self.previous_workspace_tab(cx),
+                        other => {
+                            return Err(format!(
+                                "invalid tab group direction {other:?} (expected next or previous)"
+                            ));
+                        }
+                    }
+                    if let Some(pid) = pane_id {
+                        ensure_active_pane(self, pid)?;
+                        self.select_pane(pid, cx);
+                    } else if let Some(buf) = buffer.as_deref() {
+                        let active_id = self
+                            .workspace_tabs
+                            .get(self.active_workspace_idx)
+                            .map_or(1, |w| w.id);
+                        self.switch_to_buffer_in_tab_group(active_id, buf, cx);
+                    }
+                } else {
+                    return Err("switch_tab_group requires `tab_group_id` or `direction`".into());
+                }
+            }
+            LayoutOp::CloseTabGroup { tab_group_id } => {
+                if self.workspace_tabs.len() <= 1 {
+                    return Err("cannot close the only tab group".into());
+                }
+                if let Some(id) = tab_group_id {
+                    if !self.workspace_tabs.iter().any(|w| w.id == id) {
+                        return Err(format!("no tab group #{id}"));
+                    }
+                    self.close_workspace_tab(id, cx);
+                } else {
+                    self.close_active_workspace_tab(cx);
+                }
+            }
+        }
+        self.publish_point();
+        self.mcp_workspace_layout()
+    }
+
+    fn mcp_split_pane(
+        &mut self,
+        axis: SplitAxis,
+        pane_id: Option<usize>,
+        ratio: Option<f32>,
+        buffer: Option<String>,
+        terminal: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(id) = pane_id {
+            if !self.layout.contains(id) || self.pane(id).is_none() {
+                return Err(format!("no pane {id} in active tab group"));
+            }
+            self.select_pane(id, cx);
+        }
+        if let Some(buf) = buffer.as_deref()
+            && self.doc_by_name(buf).is_none()
+        {
+            return Err(format!("no buffer named {buf:?}"));
+        }
+        let ratio = ratio.unwrap_or(0.5);
+        if terminal {
+            self.split_window_with_terminal_ratio(axis, ratio, cx);
+            return Ok(());
+        }
+        let new_id = self.next_pane_id;
+        self.split_window_ratio(axis, ratio, cx);
+        if let Some(buf) = buffer {
+            self.select_pane(new_id, cx);
+            self.switch_to_buffer_in_current_pane(&buf, true, cx);
+        }
+        Ok(())
     }
 
     /// `buffer_text`: a header describing the buffer, then its text (or a
@@ -925,6 +1440,27 @@ impl Editor {
             },
             cx,
         );
+    }
+}
+
+/// Render a [`WindowLayout`] split tree as a compact S-expression string for
+/// `workspace_layout`.
+fn format_window_layout(layout: &WindowLayout) -> String {
+    match layout {
+        WindowLayout::Leaf(id) => format!("(leaf {id})"),
+        WindowLayout::Split {
+            axis, ratio, a, b, ..
+        } => {
+            let kind = match axis {
+                SplitAxis::Horizontal => "hsplit",
+                SplitAxis::Vertical => "vsplit",
+            };
+            format!(
+                "({kind} {ratio:.2} {} {})",
+                format_window_layout(a),
+                format_window_layout(b)
+            )
+        }
     }
 }
 
@@ -1166,6 +1702,12 @@ mod tests {
             helm: None,
             echo_area: String::new(),
             echo_count: 0,
+            tab_group_id: 1,
+            tab_group_label: "Default".into(),
+            tab_group_count: 1,
+            pane_id: 0,
+            pane_count: 1,
+            zoomed_pane: None,
         }
     }
 
@@ -1285,7 +1827,11 @@ mod tests {
         ed.update(cx, |e, cx| {
             open_active(e, "a.txt", Some(PathBuf::from("/nonexistent/a.txt")), "");
             open_active(e, "b.txt", None, "");
-            let list = ask(e, cx, McpRequest::ListBuffers).unwrap();
+            let list = ask(e, cx, |reply| McpRequest::ListBuffers {
+                grouped: false,
+                reply,
+            })
+            .unwrap();
             let lines: Vec<&str> = list.lines().collect();
             assert!(lines[0].starts_with("* b.txt  ["), "{list}");
             assert!(!lines[0].contains("/nonexistent"), "{list}");
@@ -1528,6 +2074,339 @@ mod tests {
 
             e.run_script_blocking(r#"(set-option "mcp-server" #f)"#, cx);
             assert!(e.mcp.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_layout_and_grouped_list_buffers_report_panes_zoom_and_flags(
+        cx: &mut TestAppContext,
+    ) {
+        let ed = setup(cx);
+        ed.update(cx, |e, cx| {
+            open_active(
+                e,
+                "alpha.rs",
+                Some(PathBuf::from("/tmp/alpha.rs")),
+                "fn a() {}\n",
+            );
+            e.active.modified = true;
+            open_active(e, "beta.rs", None, "fn b() {}\n");
+            open_active(e, "unattached.txt", None, "orphan\n");
+
+            // Show alpha.rs in pane 0, split right to show beta.rs in pane 1,
+            // and zoom pane 1.
+            e.switch_to_buffer_in_current_pane("alpha.rs", true, cx);
+            let p0 = e.selected_pane;
+            e.split_window_ratio(SplitAxis::Horizontal, 0.4, cx);
+            let p1 = e
+                .layout
+                .leaves()
+                .into_iter()
+                .find(|&id| id != p0)
+                .expect("second pane");
+            e.select_pane(p1, cx);
+            e.switch_to_buffer_in_current_pane("beta.rs", true, cx);
+            e.pane_header_toggle_zoom(p1, cx);
+
+            // Create a second tab group, then mark background `beta.rs` as
+            // having an unread completion (focusing clears unread flags).
+            e.new_workspace_tab(cx);
+            let g2_id = e.workspace_tabs[e.active_workspace_idx].id;
+            if let Some(doc) = e.inactive.iter_mut().find(|d| d.name == "beta.rs") {
+                doc.has_unread_completion = true;
+            }
+
+            let layout = ask(e, cx, McpRequest::WorkspaceLayout).unwrap();
+            assert!(layout.contains("tab groups: 2"), "{layout}");
+            assert!(layout.contains(&format!("active: #{g2_id}")), "{layout}");
+            assert!(
+                layout.contains(&format!("(hsplit 0.40 (leaf {p0}) (leaf {p1}))")),
+                "{layout}"
+            );
+            assert!(layout.contains(&format!("(zoomed: pane {p1})")), "{layout}");
+            assert!(
+                layout.contains("alpha.rs") && layout.contains("(modified)"),
+                "{layout}"
+            );
+            assert!(
+                layout.contains("beta.rs") && layout.contains("(zoomed, unread)"),
+                "{layout}"
+            );
+            assert!(
+                layout.contains("unattached buffers:\n") && layout.contains("unattached.txt"),
+                "{layout}"
+            );
+
+            let grouped = ask(e, cx, |reply| McpRequest::ListBuffers {
+                grouped: true,
+                reply,
+            })
+            .unwrap();
+            assert!(grouped.contains("tab group #"), "{grouped}");
+            assert!(
+                grouped.contains(&format!("(zoomed: pane {p1})")),
+                "{grouped}"
+            );
+            assert!(grouped.contains("other buffers:"), "{grouped}");
+            assert!(grouped.contains("unattached.txt"), "{grouped}");
+        });
+    }
+
+    #[gpui::test]
+    fn manage_layout_splits_focuses_zooms_moves_balances_and_switches_tab_groups(
+        cx: &mut TestAppContext,
+    ) {
+        let ed = setup(cx);
+        ed.update(cx, |e, cx| {
+            open_active(e, "one.rs", None, "1\n");
+            open_active(e, "two.rs", None, "2\n");
+            open_active(e, "three.rs", None, "3\n");
+            e.switch_to_buffer_in_current_pane("one.rs", true, cx);
+
+            let g1 = e.workspace_tabs[e.active_workspace_idx].id;
+            let p0 = e.selected_pane;
+
+            // Cannot close or zoom the sole pane.
+            assert!(
+                ask(e, cx, |reply| McpRequest::ManageLayout(
+                    LayoutOp::ClosePane { pane_id: None },
+                    reply
+                ))
+                .is_err()
+            );
+            assert!(
+                ask(e, cx, |reply| McpRequest::ManageLayout(
+                    LayoutOp::ToggleZoom { pane_id: None },
+                    reply
+                ))
+                .is_err()
+            );
+
+            // Split right with custom ratio and buffer name.
+            let out = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitRight {
+                        pane_id: Some(p0),
+                        ratio: Some(0.35),
+                        buffer: Some("two.rs".into()),
+                        terminal: false,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            let p1 = e.selected_pane;
+            assert_ne!(p1, p0);
+            assert_eq!(e.active.name, "two.rs");
+            assert!(
+                out.contains(&format!("(hsplit 0.35 (leaf {p0}) (leaf {p1}))")),
+                "{out}"
+            );
+
+            // Split below from p1 showing three.rs.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitBelow {
+                        pane_id: Some(p1),
+                        ratio: None,
+                        buffer: Some("three.rs".into()),
+                        terminal: false,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            let p2 = e.selected_pane;
+            assert_eq!(e.active.name, "three.rs");
+            assert_eq!(e.layout.leaves().len(), 3);
+
+            // Toggle zoom on and off.
+            let zoomed = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::ToggleZoom { pane_id: Some(p2) }, reply)
+            })
+            .unwrap();
+            assert_eq!(e.zoomed_pane(), Some(p2));
+            assert!(zoomed.contains(&format!("(zoomed: pane {p2})")), "{zoomed}");
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::ToggleZoom { pane_id: Some(p2) }, reply)
+            })
+            .unwrap();
+            assert_eq!(e.zoomed_pane(), None);
+
+            // Focus by direction and move p2 to split p0 on bottom.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::FocusPane {
+                        pane_id: None,
+                        direction: Some("left".into()),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.selected_pane, p0);
+
+            let moved = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::MovePane {
+                        pane_id: Some(p2),
+                        target_pane_id: p0,
+                        side: "bottom".into(),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.selected_pane, p2);
+            assert!(
+                moved.contains(&format!("(vsplit 0.50 (leaf {p0}) (leaf {p2}))")),
+                "{moved}"
+            );
+
+            // Balance restores even 0.50 split ratios.
+            let balanced = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::Balance, reply)
+            })
+            .unwrap();
+            assert!(!balanced.contains("0.35"), "{balanced}");
+
+            // Close p2, leaving p0 and p1.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::ClosePane { pane_id: Some(p2) }, reply)
+            })
+            .unwrap();
+            assert_eq!(e.layout.leaves().len(), 2);
+
+            // Create a new tab group, switch back by id + pane_id, then close the second group.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::NewTabGroup, reply)
+            })
+            .unwrap();
+            let g2 = e.workspace_tabs[e.active_workspace_idx].id;
+            assert_ne!(g2, g1);
+
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SwitchTabGroup {
+                        tab_group_id: Some(g1),
+                        direction: None,
+                        pane_id: Some(p0),
+                        buffer: None,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, g1);
+            assert_eq!(e.selected_pane, p0);
+
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::CloseTabGroup {
+                        tab_group_id: Some(g2),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.workspace_tabs.len(), 1);
+
+            // Close other panes reduces active group to 1 pane.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::CloseOtherPanes, reply)
+            })
+            .unwrap();
+            assert_eq!(e.layout.leaves().len(), 1);
+        });
+    }
+
+    #[test]
+    fn key_report_includes_tab_group_and_pane_context_when_multi() {
+        let keys = parse_keys("C-x o").unwrap();
+        let mut before = state("a.rs", 1);
+        before.tab_group_id = 1;
+        before.tab_group_label = "Default".into();
+        before.tab_group_count = 2;
+        before.pane_id = 0;
+        before.pane_count = 2;
+
+        let mut after = state("b.rs", 2);
+        after.tab_group_id = 2;
+        after.tab_group_label = "macros".into();
+        after.tab_group_count = 2;
+        after.pane_id = 1;
+        after.pane_count = 2;
+        after.zoomed_pane = Some(1);
+
+        let report = key_report(&keys, &before, &after, "");
+        assert!(
+            report.contains("tab group: #2 \"macros\" (2 group(s)) (was #1 \"Default\")\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("pane: 1 (2 pane(s)) (was pane 0), zoomed: pane 1\n"),
+            "{report}"
+        );
+    }
+
+    #[gpui::test]
+    fn scheme_window_zoom_close_tab_group_and_move_split_commands(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        ed.update(cx, |e, cx| {
+            open_active(e, "main.rs", None, "fn main() {}\n");
+            let p0 = e.selected_pane;
+            e.run_script_blocking("(split-window-right)", cx);
+            let p1 = e
+                .layout
+                .leaves()
+                .into_iter()
+                .find(|&id| id != p0)
+                .expect("split pane");
+            e.publish_point();
+
+            // Initially unzoomed; toggle-window-zoom zooms the selected pane.
+            let (_, val, err) = e.script.action_handle().eval_sync("(window-zoomed?)");
+            assert_eq!(err, None);
+            assert_eq!(val.as_deref(), Some("#f"));
+
+            e.run_script_blocking("(toggle-window-zoom)", cx);
+            e.publish_point();
+            assert_eq!(e.zoomed_pane(), Some(p0));
+            let (_, val, _) = e.script.action_handle().eval_sync("(window-zoomed?)");
+            assert_eq!(val.as_deref(), Some("#t"));
+            let (_, zval, _) = e.script.action_handle().eval_sync("(zoomed-window)");
+            assert_eq!(zval.as_deref(), Some(p0.to_string().as_str()));
+
+            // move-window-to-split re-docks p1 below p0 and clears zoom.
+            e.run_script_blocking(&format!("(move-window-to-split {p1} {p0} \"bottom\")"), cx);
+            e.publish_point();
+            assert_eq!(e.zoomed_pane(), None);
+            assert_eq!(e.selected_pane, p1);
+            assert!(
+                format_window_layout(&e.layout)
+                    .contains(&format!("(vsplit 0.50 (leaf {p0}) (leaf {p1}))")),
+                "{}",
+                format_window_layout(&e.layout)
+            );
+
+            // close-tab-group closes a non-active tab group by ID.
+            e.run_script_blocking("(tab-group-new)", cx);
+            assert_eq!(e.workspace_tabs.len(), 2);
+            let g2 = e.workspace_tabs[e.active_workspace_idx].id;
+            e.run_script_blocking("(tab-group-previous)", cx);
+            e.run_script_blocking(&format!("(close-tab-group {g2})"), cx);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            assert!(!e.workspace_tabs.iter().any(|w| w.id == g2));
+
+            // API reference documents the new primitives.
+            let (_, api_out, api_err) = e
+                .script
+                .action_handle()
+                .eval_sync(r#"(api-reference "buffers" "zoom")"#);
+            assert_eq!(api_err, None);
+            let api_text = api_out.unwrap_or_default();
+            assert!(api_text.contains("window-zoomed?"), "{api_text}");
+            assert!(api_text.contains("zoomed-window"), "{api_text}");
         });
     }
 }

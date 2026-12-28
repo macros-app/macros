@@ -128,6 +128,13 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "switch-tab-group",
         (id: isize) => EditorCommand::SwitchTabGroup(id.max(0) as u64)
     );
+    // `(close-tab-group id)` — close workspace tab group `id`.
+    register_cmd!(
+        reg,
+        queue,
+        "close-tab-group",
+        (id: isize) => EditorCommand::CloseTabGroupById(id.max(0) as u64)
+    );
     // `(edit-file-text path callback)` — read-modify-write a file that a buffer
     // may be visiting. Calls Steel fn `callback` with `path` and the file's
     // current text — the visiting buffer's text when a buffer has it open, so
@@ -304,6 +311,18 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         EditorCommand::DisplayBuffer,
     );
     register_unary(reg, queue, "select-window", EditorCommand::SelectWindow);
+    // `(move-window-to-split source target side)` — move pane `source` to split
+    // pane `target` along `side` ("left", "right", "top", or "bottom").
+    register_cmd!(
+        reg,
+        queue,
+        "move-window-to-split",
+        (source: isize, target: isize, side: String) => EditorCommand::MoveWindowToSplit {
+            source: source.max(0) as usize,
+            target: target.max(0) as usize,
+            zone: side,
+        }
+    );
     // Any real number (an integer like `1` included); clamped when applied.
     register_unary(
         reg,
@@ -319,6 +338,14 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // focused pane id. Read bridges over the snapshot.
         register_snapshot_read(reg, snapshot, "window-list", |s| s.windows.clone());
         register_snapshot_read(reg, snapshot, "selected-window", |s| s.selected_window);
+        // `(window-zoomed?)` → `#t` if a pane is zoomed in the active tab group.
+        register_snapshot_read(reg, snapshot, "window-zoomed?", |s| {
+            s.zoomed_window.is_some()
+        });
+        // `(zoomed-window)` → the zoomed pane id in the active tab group, or -1.
+        register_snapshot_read(reg, snapshot, "zoomed-window", |s| {
+            s.zoomed_window.map_or(-1isize, |id| id as isize)
+        });
         {
             // `(get-buffer-window name)` → the pane id displaying buffer `name`,
             // or -1 if it isn't shown in any window (Emacs's `get-buffer-window`).

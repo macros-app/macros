@@ -303,6 +303,8 @@ pub enum EditorCommand {
     NewTabGroup,
     /// Close the active workspace tab group.
     CloseTabGroup,
+    /// Close a specific workspace tab group by id.
+    CloseTabGroupById(u64),
     /// Switch to the next workspace tab group (wrapping).
     NextTabGroup,
     /// Switch to the previous workspace tab group (wrapping).
@@ -973,9 +975,24 @@ pub enum EditorCommand {
     // Windows (split panes).
     SplitWindowBelow,
     SplitWindowRight,
+    /// Split the selected window horizontally (side by side) and open a new
+    /// terminal in the created pane.
+    SplitWindowTerminalRight,
+    /// Split the selected window vertically (stacked) and open a new terminal
+    /// in the created pane.
+    SplitWindowTerminalBelow,
     /// Split the selected window side by side, the existing pane keeping this
     /// fraction of the width — a narrow sidebar (e.g. 0.2 for dired-sidebar).
     SplitWindowRightRatio(f64),
+    /// Toggle full-frame zoom for the selected pane within the active tab group.
+    ToggleWindowZoom,
+    /// Move `source` pane to split `target` pane along `zone` ("left", "right",
+    /// "top", or "bottom") and focus `source`.
+    MoveWindowToSplit {
+        source: usize,
+        target: usize,
+        zone: String,
+    },
     OtherWindow,
     DeleteWindow,
     DeleteOtherWindows,
@@ -1391,8 +1408,12 @@ impl EditorCommand {
                 | SwitchTabGroup(_)
                 | NewTabGroup
                 | CloseTabGroup
+                | CloseTabGroupById(_)
                 | NextTabGroup
                 | PreviousTabGroup
+                | MoveWindowToSplit { .. }
+                | SplitWindowTerminalRight
+                | SplitWindowTerminalBelow
                 | KillBufferNamed(_)
                 | KillBufferAndWindowNamed(_)
                 | MultiplexerOpenRemoteBuffer { .. }

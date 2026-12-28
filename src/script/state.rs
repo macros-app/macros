@@ -181,6 +181,9 @@ pub struct EditorSnapshot {
     pub window_buffers: Vec<(usize, String)>,
     /// The selected pane (window) id, for `(selected-window)`.
     pub selected_window: usize,
+    /// The zoomed pane (window) id in the active tab group, if zoom is active,
+    /// for `(window-zoomed?)` and `(zoomed-window)`.
+    pub zoomed_window: Option<usize>,
     /// Whether the active buffer has a ready, opened LSP server, for
     /// `(lsp-server-ready?)` — lets Scheme guard LSP calls.
     pub lsp_ready: bool,

@@ -73,6 +73,82 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 /// (see [`close_unread`]).
 const LINGER: Duration = Duration::from_millis(500);
 
+/// Structured workspace pane / tab-group mutation executed by the MCP
+/// `manage_layout` tool.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutOp {
+    SplitRight {
+        pane_id: Option<usize>,
+        ratio: Option<f32>,
+        buffer: Option<String>,
+        terminal: bool,
+    },
+    SplitBelow {
+        pane_id: Option<usize>,
+        ratio: Option<f32>,
+        buffer: Option<String>,
+        terminal: bool,
+    },
+    ClosePane {
+        pane_id: Option<usize>,
+    },
+    CloseOtherPanes,
+    FocusPane {
+        pane_id: Option<usize>,
+        direction: Option<String>,
+    },
+    ToggleZoom {
+        pane_id: Option<usize>,
+    },
+    MovePane {
+        pane_id: Option<usize>,
+        target_pane_id: usize,
+        side: String,
+    },
+    Balance,
+    NewTabGroup,
+    SwitchTabGroup {
+        tab_group_id: Option<u64>,
+        direction: Option<String>,
+        pane_id: Option<usize>,
+        buffer: Option<String>,
+    },
+    CloseTabGroup {
+        tab_group_id: Option<u64>,
+    },
+}
+
+impl LayoutOp {
+    /// Whether this operation may dispatch an async Scheme action (such as
+    /// spawning a terminal or configured startup buffer) that should settle
+    /// before reading back the final workspace layout.
+    pub fn may_dispatch_async(&self) -> bool {
+        matches!(
+            self,
+            Self::SplitRight { terminal: true, .. }
+                | Self::SplitBelow { terminal: true, .. }
+                | Self::NewTabGroup
+        )
+    }
+
+    /// Short action name for the `*mcp-server*` log.
+    pub fn action_name(&self) -> &'static str {
+        match self {
+            Self::SplitRight { .. } => "split_right",
+            Self::SplitBelow { .. } => "split_below",
+            Self::ClosePane { .. } => "close_pane",
+            Self::CloseOtherPanes => "close_other_panes",
+            Self::FocusPane { .. } => "focus_pane",
+            Self::ToggleZoom { .. } => "toggle_zoom",
+            Self::MovePane { .. } => "move_pane",
+            Self::Balance => "balance",
+            Self::NewTabGroup => "new_tab_group",
+            Self::SwitchTabGroup { .. } => "switch_tab_group",
+            Self::CloseTabGroup { .. } => "close_tab_group",
+        }
+    }
+}
+
 /// What the server needs from the editor. Every method may block; each runs
 /// on the connection's own thread, never on the UI thread.
 pub trait Backend: Send + Sync + 'static {
@@ -88,8 +164,16 @@ pub trait Backend: Send + Sync + 'static {
         lines: Option<(usize, usize)>,
         faces: bool,
     ) -> Result<String, String>;
-    /// Every buffer, one per line, the current one marked.
-    fn list_buffers(&self) -> Result<String, String>;
+    /// Every buffer, one per line, the current one marked; optionally grouped
+    /// by workspace tab group.
+    fn list_buffers(&self, grouped: bool) -> Result<String, String>;
+    /// Live synchronous snapshot of all workspace tab groups, split trees,
+    /// panes (including active/zoomed/modified/unread/running state), and
+    /// unattached buffers.
+    fn workspace_layout(&self) -> Result<String, String>;
+    /// Apply a structured pane or tab-group mutation and return the updated
+    /// workspace layout.
+    fn manage_layout(&self, op: LayoutOp) -> Result<String, String>;
     /// The last `count` echo-area messages.
     fn messages(&self, count: usize) -> Result<String, String>;
     /// Press `keys` (see the `press_keys` tool) in the editor's window, as if
@@ -274,8 +358,18 @@ mod tests {
         ) -> Result<String, String> {
             Ok(format!("{name:?} {lines:?} {faces}"))
         }
-        fn list_buffers(&self) -> Result<String, String> {
-            Ok("* *scratch*".into())
+        fn list_buffers(&self, grouped: bool) -> Result<String, String> {
+            Ok(if grouped {
+                "* tab group #1 \"Default\"\n  * *scratch*".into()
+            } else {
+                "* *scratch*".into()
+            })
+        }
+        fn workspace_layout(&self) -> Result<String, String> {
+            Ok("tab groups: 1  (active: #1 \"Default\")".into())
+        }
+        fn manage_layout(&self, op: LayoutOp) -> Result<String, String> {
+            Ok(format!("layout: {op:?}"))
         }
         fn messages(&self, count: usize) -> Result<String, String> {
             Ok(format!("{count} messages"))
@@ -333,6 +427,8 @@ mod tests {
                 "eval",
                 "buffer_text",
                 "list_buffers",
+                "workspace_layout",
+                "manage_layout",
                 "messages",
                 "press_keys",
                 "describe",
@@ -485,6 +581,66 @@ mod tests {
         assert_eq!(text(&r), "(api-reference \"sockets\" \"\")");
         let r = call(&fake, "tools/call", json!({"name": "api"}));
         assert_eq!(text(&r), "(api-reference \"\" \"\")");
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "list_buffers", "arguments": {"grouped": true}}),
+        );
+        assert_eq!(text(&r), "* tab group #1 \"Default\"\n  * *scratch*");
+        assert_eq!(r["result"]["isError"], false);
+
+        let r = call(&fake, "tools/call", json!({"name": "workspace_layout"}));
+        assert_eq!(text(&r), "tab groups: 1  (active: #1 \"Default\")");
+        assert_eq!(r["result"]["isError"], false);
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({
+                "name": "manage_layout",
+                "arguments": {"action": "split_right", "ratio": 0.4, "buffer": "a.rs"}
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("SplitRight"), "{}", text(&r));
+        assert!(
+            fake.logs
+                .lock()
+                .unwrap()
+                .contains(&"manage_layout: split_right".to_string())
+        );
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({
+                "name": "manage_layout",
+                "arguments": {"action": "move_pane", "pane_id": 1, "target_pane_id": 0, "side": "bottom"}
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("MovePane"), "{}", text(&r));
+
+        // Validation errors for missing/unknown manage_layout arguments.
+        for bad_args in [
+            json!({}),
+            json!({"action": "bogus"}),
+            json!({"action": "focus_pane"}),
+            json!({"action": "move_pane", "target_pane_id": 0}),
+            json!({"action": "move_pane", "side": "left"}),
+            json!({"action": "switch_tab_group"}),
+        ] {
+            let r = call(
+                &fake,
+                "tools/call",
+                json!({"name": "manage_layout", "arguments": bad_args}),
+            );
+            assert_eq!(
+                r["result"]["isError"], true,
+                "expected error for {bad_args}"
+            );
+        }
 
         let r = call(
             &fake,
