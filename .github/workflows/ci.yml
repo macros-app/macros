@@ -19,15 +19,20 @@
 name: CI
 
 # PRs run on `pull_request`; `push` is limited to main so a PR branch isn't
-# checked twice (once per event). The push run re-checks main after a merge.
+# checked twice (once per event). The push run re-checks main after a merge
+# and refreshes the shared Rust build caches for future PRs.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs immediately, but let pushes to main finish so
+  # main reliably saves fresh Rust caches instead of leaving PRs with cold
+  # builds.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,11 +49,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust (rustfmt)
+      - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal --component rustfmt
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -82,11 +91,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust (cargo)
+      - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
 
       - name: Install cargo-deny
         run: |
@@ -115,23 +128,24 @@ jobs:
             libfontconfig1-dev libfreetype6-dev \
             libvulkan-dev libssl-dev
 
-      - name: Install Rust (clippy)
+      - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal --component clippy
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@v6
+      # Prune workspace artifacts and stale dependency builds before saving,
+      # and only write caches on main so PR runs don't churn through GitHub's
+      # 10 GiB repo cache cap and evict main's caches.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-v2-clippy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-v2-clippy-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -153,21 +167,19 @@ jobs:
 
       - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@v6
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-v2-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-v2-test-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
         run: cargo test --workspace --locked
@@ -183,32 +195,33 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust (clippy)
+      - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal --component clippy
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
 
-      # gpui's build script compiles the (patched) Metal shaders with
-      # `xcrun metal`. Recent Xcode releases ship the Metal toolchain as a
-      # separate download, so fetch it when it's missing.
+      # gpui's build script compiles the Metal shaders with `xcrun metal`.
+      # Recent Xcode releases ship the Metal toolchain as a separate download,
+      # so fetch it when it's missing.
       - name: Ensure Metal toolchain
         run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@v6
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-v2-macos-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-v2-macos-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
 
+      # Linux `clippy` already lints the full workspace; on macOS, clippy the
+      # crates with macOS/arm64-specific code (AppKit/Metal in `macros`, arm64
+      # Darwin JIT/REPL in `macros-scheme`, Darwin PTY in `rustty`).
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy -p macros -p macros-scheme -p rustty --all-targets --locked -- -D warnings
 
       - name: Run tests
         run: cargo test --workspace --locked
@@ -226,17 +239,11 @@ jobs:
         shell: bash
         run: rustup toolchain install
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@v6
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-v2-check-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-v2-check-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cargo check
         run: cargo check --workspace --all-targets --locked

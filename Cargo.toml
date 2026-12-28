@@ -178,8 +178,15 @@ dbg_macro = "deny"
 todo = "deny"
 
 [profile.dev]
-# gpui is large; a touch of opt keeps the editor responsive while
-# still building reasonably fast during development.
+# Keep workspace crates at opt-level 0 so dev and CI rebuilds of `macros`
+# stay fast, while optimizing external dependencies (especially `gpui`) and
+# `macros-scheme` so interactive editing and the Scheme test suite stay snappy.
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.dev.package.macros-scheme]
 opt-level = 1
 
 # Windows-only build dependency: embeds the application icon (and version
