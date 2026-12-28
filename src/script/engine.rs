@@ -323,6 +323,12 @@ impl ScriptEngine {
         self.shared.markers.lock().unwrap().remove(id);
     }
 
+    /// Allocate the next monotonic async resource id (shared with Scheme's
+    /// `make-terminal`, `make-process`, etc.).
+    pub fn next_async_id(&self) -> u64 {
+        self.shared.ids.next()
+    }
+
     /// The nullary command names, for `M-x` completion.
     pub fn command_names(&self) -> &[String] {
         &self.command_names

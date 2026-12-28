@@ -137,7 +137,12 @@ scripted in Steel Scheme). Prefer structured tools over `eval` for everyday acti
 `workspace_layout`, `list_buffers`, `buffer_text` (supports `start_line`/`end_line` or \
 `tail_lines`), and `messages` to inspect state; `manage_layout` to split (with `new_buffer`, \
 `file`, `buffer`, or `terminal`), focus, zoom, move, or close panes and manage tab groups; \
-`manage_buffer` to create, open_file, switch, save, kill, or rename buffers. Use `eval` \
+`manage_buffer` to create, open_file, switch, save, kill, or rename buffers. Embedded Macros \
+terminals export `MACROS_TERM_ID` and `MACROS_TAB_GROUP_ID`; when acting on \"this \
+buffer/pane/tab group\" from inside a Macros terminal, pass `terminal_id` (from \
+`$MACROS_TERM_ID`, optionally with `tab_group_id` from `$MACROS_TAB_GROUP_ID` as \
+fallback) to `manage_layout` or `manage_buffer` so mutations target your own tab group in \
+the background without stealing focus if the user switched tab groups. Use `eval` \
 to run Steel in the running editor — define or redefine functions, call commands like \
 (plot-demo), inspect state — and `press_keys` to type keys into the window as a user would. \
 Read MCP resource `macros://guides/cookbook` for idiomatic Steel recipes and gotchas \
@@ -254,7 +259,8 @@ const TOOLS: &[Tool] = &[
         description: "Live synchronous snapshot of every workspace tab group (ID, title-bar \
         label, active flag, zoomed pane), each group's split tree (horizontal/vertical axes \
         and ratios) and panes (pane ID, buffer name, modes, file, selected/modified/zoomed/\
-        unread/running status), plus any unattached open buffers.",
+        unread/running status, and terminal `term_id`/`cwd`/`title`), plus any unattached \
+        open buffers.",
         annotations: READ_ONLY,
         input_schema: || json!({"type": "object", "properties": {}}),
         run: workspace_layout_tool,
@@ -267,12 +273,15 @@ const TOOLS: &[Tool] = &[
         `split_below` (optional `pane_id`, `ratio` in 0.1..0.9, `buffer` name, \
         `new_buffer: true` to create a fresh empty buffer optionally named by `buffer`, \
         `file` path to open in the new split, or `terminal: true`), `close_pane` \
-        (optional `pane_id`), `close_other_panes`, `focus_pane` (`pane_id` or `direction`: \
-        left/right/up/down/next/previous), `toggle_zoom` (optional `pane_id`), `move_pane` \
-        (`target_pane_id`, `side`: left/right/top/bottom, optional source `pane_id`), \
-        `balance`, `new_tab_group`, `switch_tab_group` (`tab_group_id` or `direction`: \
-        next/previous, optional `pane_id` or `buffer`), `close_tab_group` (optional \
-        `tab_group_id`).",
+        (optional `pane_id`), `close_other_panes`, `focus_pane` (`pane_id`, `direction`: \
+        left/right/up/down/next/previous, or `terminal_id`), `toggle_zoom` (optional \
+        `pane_id`), `move_pane` (`target_pane_id`, `side`: left/right/top/bottom, optional \
+        source `pane_id`), `balance`, `new_tab_group`, `switch_tab_group` (`tab_group_id`, \
+        `terminal_id`, or `direction`: next/previous, optional `pane_id` or `buffer`), \
+        `close_tab_group` (optional `tab_group_id`). Pane actions accept optional \
+        `tab_group_id` and/or `terminal_id` (from `$MACROS_TERM_ID` / \
+        `$MACROS_TAB_GROUP_ID`) to run inside that tab group in the background without \
+        switching the user's active tab group.",
         annotations: ToolAnnotations {
             read_only: false,
             destructive: false,
@@ -300,9 +309,10 @@ const TOOLS: &[Tool] = &[
                         ],
                         "description": "Layout operation to perform."
                     },
-                    "pane_id": {"type": "integer", "minimum": 0, "description": "Pane ID to target (defaults to selected pane where optional)."},
+                    "pane_id": {"type": "integer", "minimum": 0, "description": "Pane ID to target (defaults to the `terminal_id` pane when given, otherwise the tab group's selected pane)."},
                     "target_pane_id": {"type": "integer", "minimum": 0, "description": "Destination pane ID for `move_pane`."},
-                    "tab_group_id": {"type": "integer", "minimum": 0, "description": "Workspace tab group ID for `switch_tab_group` or `close_tab_group`."},
+                    "tab_group_id": {"type": "integer", "minimum": 0, "description": "Workspace tab group ID to target. For pane actions, runs in that tab group in the background without stealing focus; also used by `switch_tab_group` and `close_tab_group`."},
+                    "terminal_id": {"type": "integer", "minimum": 0, "description": "Embedded terminal ID (from `$MACROS_TERM_ID` or `workspace_layout`'s `term_id`). Resolves live to whichever tab group and pane currently display that terminal (defaulting `pane_id` to that pane, and falling back to `tab_group_id` if unattached)."},
                     "direction": {
                         "type": "string",
                         "enum": ["left", "right", "up", "down", "next", "previous"],
@@ -332,7 +342,9 @@ const TOOLS: &[Tool] = &[
         `switch` default true), `open_file` (`path`, optional `other_window`), `switch` \
         (`buffer`, optional `pane_id`), `save` (optional `buffer`, defaults to active \
         buffer), `kill` (optional `buffer`, defaults to active buffer), `rename` \
-        (`new_name`, optional `buffer`, defaults to active buffer).",
+        (`new_name`, optional `buffer`, defaults to active buffer). `create`, `open_file`, \
+        and `switch` also accept optional `tab_group_id` and/or `terminal_id` to target a \
+        tab group in the background without stealing focus.",
         annotations: ToolAnnotations {
             read_only: false,
             destructive: true,
@@ -351,11 +363,13 @@ const TOOLS: &[Tool] = &[
                     "name": {"type": "string", "description": "Buffer name for `create` (defaults to `[No Name]` / `[No Name]<N>`)."},
                     "content": {"type": "string", "description": "Initial text content for `create`."},
                     "major_mode": {"type": "string", "description": "Optional major mode name for `create`."},
-                    "switch": {"type": "boolean", "description": "For `create`, whether to switch the active pane to the new buffer (default true)."},
+                    "switch": {"type": "boolean", "description": "For `create`, whether to switch the target tab group's selected pane to the new buffer (default true)."},
                     "path": {"type": "string", "description": "File path to open for `open_file`."},
                     "other_window": {"type": "boolean", "description": "For `open_file`, open in another window (splitting if needed)."},
                     "buffer": {"type": "string", "description": "Target buffer name for `switch`, `save`, `kill`, or `rename`."},
                     "pane_id": {"type": "integer", "minimum": 0, "description": "Optional pane ID to focus before switching for `switch`."},
+                    "tab_group_id": {"type": "integer", "minimum": 0, "description": "Optional workspace tab group ID for `create`, `open_file`, or `switch` (runs in the background without stealing focus)."},
+                    "terminal_id": {"type": "integer", "minimum": 0, "description": "Optional embedded terminal ID (from `$MACROS_TERM_ID`) to resolve the target tab group live for `create`, `open_file`, or `switch` (falls back to `tab_group_id` if unattached)."},
                     "new_name": {"type": "string", "description": "New buffer name for `rename`."}
                 },
                 "required": ["action"]
@@ -601,6 +615,8 @@ struct ManageLayoutArgs {
     #[serde(default, deserialize_with = "lenient")]
     tab_group_id: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
+    terminal_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
     direction: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     side: Option<String>,
@@ -641,6 +657,10 @@ fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     let ratio = args.ratio.filter(|r| r.is_finite()).map(|r| r as f32);
     let terminal = args.terminal.unwrap_or(false);
     let new_buffer = args.new_buffer.unwrap_or(false);
+    let target = super::TabGroupTarget {
+        tab_group_id: args.tab_group_id,
+        terminal_id: args.terminal_id,
+    };
     let op = match action.trim() {
         "split_right" => {
             if let Err(e) = validate_split_target(terminal, new_buffer, &args.file, &args.buffer) {
@@ -653,6 +673,7 @@ fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
                 new_buffer,
                 file: args.file,
                 terminal,
+                target,
             }
         }
         "split_below" => {
@@ -666,29 +687,33 @@ fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
                 new_buffer,
                 file: args.file,
                 terminal,
+                target,
             }
         }
         "close_pane" => LayoutOp::ClosePane {
             pane_id: args.pane_id.map(|n| n as usize),
+            target,
         },
-        "close_other_panes" => LayoutOp::CloseOtherPanes,
+        "close_other_panes" => LayoutOp::CloseOtherPanes { target },
         "focus_pane" => {
-            if args.pane_id.is_none() && args.direction.is_none() {
+            if args.pane_id.is_none() && args.direction.is_none() && args.terminal_id.is_none() {
                 return (
-                    "focus_pane requires `pane_id` or `direction`".to_string(),
+                    "focus_pane requires `pane_id`, `direction`, or `terminal_id`".to_string(),
                     true,
                 );
             }
             LayoutOp::FocusPane {
                 pane_id: args.pane_id.map(|n| n as usize),
                 direction: args.direction,
+                target,
             }
         }
         "toggle_zoom" => LayoutOp::ToggleZoom {
             pane_id: args.pane_id.map(|n| n as usize),
+            target,
         },
         "move_pane" => {
-            let Some(target) = args.target_pane_id else {
+            let Some(target_pane) = args.target_pane_id else {
                 return missing("target_pane_id");
             };
             let Some(side) = args.side else {
@@ -696,21 +721,25 @@ fn manage_layout_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
             };
             LayoutOp::MovePane {
                 pane_id: args.pane_id.map(|n| n as usize),
-                target_pane_id: target as usize,
+                target_pane_id: target_pane as usize,
                 side,
+                target,
             }
         }
-        "balance" => LayoutOp::Balance,
+        "balance" => LayoutOp::Balance { target },
         "new_tab_group" => LayoutOp::NewTabGroup,
         "switch_tab_group" => {
-            if args.tab_group_id.is_none() && args.direction.is_none() {
+            if args.tab_group_id.is_none() && args.terminal_id.is_none() && args.direction.is_none()
+            {
                 return (
-                    "switch_tab_group requires `tab_group_id` or `direction`".to_string(),
+                    "switch_tab_group requires `tab_group_id`, `terminal_id`, or `direction`"
+                        .to_string(),
                     true,
                 );
             }
             LayoutOp::SwitchTabGroup {
                 tab_group_id: args.tab_group_id,
+                terminal_id: args.terminal_id,
                 direction: args.direction,
                 pane_id: args.pane_id.map(|n| n as usize),
                 buffer: args.buffer,
@@ -746,6 +775,10 @@ struct ManageBufferArgs {
     #[serde(default, deserialize_with = "lenient")]
     pane_id: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
+    tab_group_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    terminal_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
     new_name: Option<String>,
 }
 
@@ -754,12 +787,17 @@ fn manage_buffer_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     let Some(action) = args.action else {
         return missing("action");
     };
+    let target = super::TabGroupTarget {
+        tab_group_id: args.tab_group_id,
+        terminal_id: args.terminal_id,
+    };
     let op = match action.trim() {
         "create" => BufferOp::Create {
             name: args.name,
             content: args.content,
             major_mode: args.major_mode,
             switch: args.switch.unwrap_or(true),
+            target,
         },
         "open_file" => {
             let Some(path) = args.path.filter(|p| !p.trim().is_empty()) else {
@@ -768,6 +806,7 @@ fn manage_buffer_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
             BufferOp::OpenFile {
                 path,
                 other_window: args.other_window.unwrap_or(false),
+                target,
             }
         }
         "switch" => {
@@ -777,6 +816,7 @@ fn manage_buffer_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
             BufferOp::Switch {
                 buffer,
                 pane_id: args.pane_id.map(|n| n as usize),
+                target,
             }
         }
         "save" => BufferOp::Save {

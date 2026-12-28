@@ -427,18 +427,36 @@ impl Editor {
     /// `./src/main.rs`, an absolute spelling, and a symlink to it all reuse one
     /// buffer, and a visit while the same file's read is still in flight is
     /// dropped rather than racing to create a second buffer.
-    pub(super) fn find_file(&mut self, input: &str, cx: &mut Context<Self>) {
-        self.find_file_ex(input, true, cx);
-    }
-
     /// Like [`Self::find_file`], but opens an already-visiting file in the
     /// currently selected pane rather than shifting to another tab group
     /// (used by `find-file-other-window`, `C-x 4 f`).
     pub(super) fn find_file_in_current_pane(&mut self, input: &str, cx: &mut Context<Self>) {
-        self.find_file_ex(input, false, cx);
+        self.find_file_ex(input, false, None, cx);
     }
 
-    fn find_file_ex(&mut self, input: &str, shift_tab_group: bool, cx: &mut Context<Self>) {
+    /// Like [`Self::find_file_in_current_pane`], pinning any asynchronous read
+    /// completion to `target = (tab_group_id, pane_id)` so a background tab
+    /// group open never lands in whichever tab group is active when I/O ends.
+    pub(super) fn find_file_in_target_pane(
+        &mut self,
+        input: &str,
+        target: Option<(u64, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_file_ex(input, false, target, cx);
+    }
+
+    pub(super) fn find_file(&mut self, input: &str, cx: &mut Context<Self>) {
+        self.find_file_ex(input, true, None, cx);
+    }
+
+    fn find_file_ex(
+        &mut self,
+        input: &str,
+        shift_tab_group: bool,
+        async_target: Option<(u64, usize)>,
+        cx: &mut Context<Self>,
+    ) {
         let path = PathBuf::from(expand_path(input.trim()));
         if path.as_os_str().is_empty() {
             return;
@@ -463,7 +481,7 @@ impl Editor {
             self.pending_opens.remove(&identity);
             return;
         }
-        self.read_and_open(name, path, identity, as_grid, cx);
+        self.read_and_open_targeted(name, path, identity, as_grid, async_target, cx);
     }
 
     /// Visit each of `paths` as `C-x C-f` would — the files the OS asked
@@ -496,8 +514,28 @@ impl Editor {
         as_grid: bool,
         cx: &mut Context<Self>,
     ) {
+        self.read_and_open_targeted(name, path, identity, as_grid, None, cx);
+    }
+
+    fn read_and_open_targeted(
+        &mut self,
+        name: String,
+        path: PathBuf,
+        identity: PathBuf,
+        as_grid: bool,
+        async_target: Option<(u64, usize)>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(remote) = crate::remote::parse_path(&path) {
-            return self.remote_read_and_open(name, path, identity, remote, as_grid, cx);
+            return self.remote_read_and_open_targeted(
+                name,
+                path,
+                identity,
+                remote,
+                as_grid,
+                async_target,
+                cx,
+            );
         }
         // Read off the UI thread so opening a large file never freezes the
         // editor; install the buffer back on the foreground when it's ready.
@@ -526,47 +564,56 @@ impl Editor {
                     }
                 }
                 let as_hex = editor.hex_forced.remove(&identity);
-                let result = match result {
-                    Ok(bytes) if as_hex => {
-                        editor.open_hex(name, path, bytes, cx);
-                        return;
-                    }
-                    Ok(bytes) if as_grid => {
-                        editor.open_grid(name, path, bytes, cx);
-                        return;
-                    }
-                    // A binary file (not UTF-8, or NULs up front): a hex
-                    // buffer rather than an error.
-                    Ok(bytes) => match String::from_utf8(bytes) {
-                        Ok(text) if !crate::hexview::has_leading_nul(text.as_bytes()) => Ok(text),
-                        Ok(text) => {
-                            editor.open_hex(name, path, text.into_bytes(), cx);
+                let install = move |editor: &mut Editor, cx: &mut Context<Editor>| {
+                    let result = match result {
+                        Ok(bytes) if as_hex => {
+                            editor.open_hex(name, path, bytes, cx);
                             return;
                         }
-                        Err(e) => {
-                            editor.open_hex(name, path, e.into_bytes(), cx);
+                        Ok(bytes) if as_grid => {
+                            editor.open_grid(name, path, bytes, cx);
                             return;
                         }
-                    },
-                    Err(err) => Err(err),
+                        // A binary file (not UTF-8, or NULs up front): a hex
+                        // buffer rather than an error.
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(text) if !crate::hexview::has_leading_nul(text.as_bytes()) => {
+                                Ok(text)
+                            }
+                            Ok(text) => {
+                                editor.open_hex(name, path, text.into_bytes(), cx);
+                                return;
+                            }
+                            Err(e) => {
+                                editor.open_hex(name, path, e.into_bytes(), cx);
+                                return;
+                            }
+                        },
+                        Err(err) => Err(err),
+                    };
+                    match result {
+                        Ok(contents) => editor.open_file(name, path, contents, cx),
+                        // A missing file is the ordinary "visit a new file" flow: an
+                        // empty buffer that creates the file on first save.
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && as_grid => {
+                            editor.open_grid(name, path, Vec::new(), cx)
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound && as_hex => {
+                            editor.open_hex(name, path, Vec::new(), cx)
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            editor.open_file(name, path, String::new(), cx)
+                        }
+                        // Anything else (permissions, non-UTF-8 data, …) must NOT open
+                        // an empty file-visiting buffer — saving that buffer would
+                        // truncate the file on disk. Report and leave the editor as-is.
+                        Err(err) => editor.echo(format!("Could not open {name}: {err}"), cx),
+                    }
                 };
-                match result {
-                    Ok(contents) => editor.open_file(name, path, contents, cx),
-                    // A missing file is the ordinary "visit a new file" flow: an
-                    // empty buffer that creates the file on first save.
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && as_grid => {
-                        editor.open_grid(name, path, Vec::new(), cx)
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && as_hex => {
-                        editor.open_hex(name, path, Vec::new(), cx)
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        editor.open_file(name, path, String::new(), cx)
-                    }
-                    // Anything else (permissions, non-UTF-8 data, …) must NOT open
-                    // an empty file-visiting buffer — saving that buffer would
-                    // truncate the file on disk. Report and leave the editor as-is.
-                    Err(err) => editor.echo(format!("Could not open {name}: {err}"), cx),
+                if let Some((tab_group_id, pane_id)) = async_target {
+                    editor.with_target_tab_group_and_pane(tab_group_id, pane_id, cx, install);
+                } else {
+                    install(editor, cx);
                 }
             })
             .ok();
@@ -578,7 +625,7 @@ impl Editor {
     /// show it (shifting to its tab group if open in another tab group) and
     /// return `true`.
     pub(super) fn switch_to_visiting(&mut self, identity: &Path, cx: &mut Context<Self>) -> bool {
-        self.switch_to_visiting_ex(identity, true, cx)
+        self.switch_to_visiting_ex(identity, !self.suppress_tab_group_shift, cx)
     }
 
     fn switch_to_visiting_ex(

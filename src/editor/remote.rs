@@ -8,13 +8,15 @@ use super::*;
 impl Editor {
     /// The remote branch of [`Self::read_and_open`]: read over ssh, then
     /// install the buffer (or, for a directory, show it in dired).
-    pub(super) fn remote_read_and_open(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn remote_read_and_open_targeted(
         &mut self,
         name: String,
         path: PathBuf,
         identity: PathBuf,
         remote: crate::remote::RemotePath,
         as_grid: bool,
+        async_target: Option<(u64, usize)>,
         cx: &mut Context<Self>,
     ) {
         let read = crate::remote::spawn(move || crate::remote::read_for_buffer(&remote));
@@ -25,7 +27,7 @@ impl Editor {
             this.update(cx, |editor, cx| {
                 editor.pending_opens.remove(&identity);
                 let as_hex = editor.hex_forced.remove(&identity);
-                match result {
+                let install = move |editor: &mut Editor, cx: &mut Context<Editor>| match result {
                     Ok(bytes) if as_hex => editor.open_hex(name, path, bytes, cx),
                     Ok(bytes) if as_grid => editor.open_grid(name, path, bytes, cx),
                     Ok(bytes) if crate::hexview::looks_binary(&bytes) => {
@@ -54,6 +56,11 @@ impl Editor {
                     // As for a local file: never open an empty buffer on a
                     // file that couldn't be read — saving it would truncate it.
                     Err(err) => editor.echo(format!("Could not open {name}: {err}"), cx),
+                };
+                if let Some((tab_group_id, pane_id)) = async_target {
+                    editor.with_target_tab_group_and_pane(tab_group_id, pane_id, cx, install);
+                } else {
+                    install(editor, cx);
                 }
             })
             .ok();

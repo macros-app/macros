@@ -176,7 +176,9 @@ impl Editor {
             Some(std::path::PathBuf::from(directory))
         };
 
-        let launch = TerminalLaunchConfig::from_settings(cx.global::<crate::settings::Settings>());
+        let mut launch =
+            TerminalLaunchConfig::from_settings(cx.global::<crate::settings::Settings>());
+        launch.tab_group_id = self.active_tab_group_id();
 
         match Terminal::new(
             id,

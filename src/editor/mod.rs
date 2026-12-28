@@ -1023,6 +1023,10 @@ pub struct Editor {
     workspace_tabs: Vec<WorkspaceTab>,
     /// Index into `workspace_tabs` of the currently displayed workspace.
     active_workspace_idx: usize,
+    /// When `true`, `switch_to_visiting` stays in the current tab group rather
+    /// than shifting to another tab group (set during background tab-group MCP
+    /// mutations).
+    suppress_tab_group_shift: bool,
     /// Monotonic id generator for workspace tabs.
     next_workspace_id: u64,
     /// All window panes (the selected one is the live view onto the buffer).
@@ -1907,6 +1911,7 @@ impl Editor {
                 winner: winner::Winner::default(),
             }],
             active_workspace_idx: 0,
+            suppress_tab_group_shift: false,
             next_workspace_id: 2,
             panes: vec![Pane::new(0, "*scratch*".to_string(), 0, px(0.))],
             layout: WindowLayout::Leaf(0),

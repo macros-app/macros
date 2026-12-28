@@ -130,8 +130,8 @@ Quick recipes and key conventions for driving the live Macros editor and develop
 ## Choosing the Right MCP Tool
 
 - **Inspecting layout & buffers**: Prefer `workspace_layout`, `list_buffers` (with `grouped: true`), `buffer_text` (with `start_line`/`end_line` or `tail_lines`), and `messages` over `eval`.
-- **Arranging panes & tab groups**: Prefer `manage_layout` (`split_right`, `split_below`, `close_pane`, `focus_pane`, `toggle_zoom`, `move_pane`, `balance`, `new_tab_group`, `switch_tab_group`, `close_tab_group`). Splits accept `new_buffer: true`, `file`, `buffer`, or `terminal: true`.
-- **Creating/opening/switching/saving/killing/renaming buffers**: Prefer `manage_buffer` (`create`, `open_file`, `switch`, `save`, `kill`, `rename`) when you don't need arbitrary Scheme.
+- **Arranging panes & tab groups**: Prefer `manage_layout` (`split_right`, `split_below`, `close_pane`, `focus_pane`, `toggle_zoom`, `move_pane`, `balance`, `new_tab_group`, `switch_tab_group`, `close_tab_group`). Splits accept `new_buffer: true`, `file`, `buffer`, or `terminal: true`. Pane actions also accept `tab_group_id` and/or `terminal_id` (from `$MACROS_TERM_ID` / `$MACROS_TAB_GROUP_ID`) to run in a specific tab group in the background without stealing focus.
+- **Creating/opening/switching/saving/killing/renaming buffers**: Prefer `manage_buffer` (`create`, `open_file`, `switch`, `save`, `kill`, `rename`) when you don't need arbitrary Scheme. `create`, `open_file`, and `switch` also accept `tab_group_id` and/or `terminal_id`.
 - **Testing keybindings**: Use `press_keys` (Emacs notation like `"C-x b"` or gpui notation like `"ctrl-x b"`, plus `"quoted text"`).
 - **Discovering APIs**: Call `api` (use `category`, `search`, `primitives_only: true`, and `limit` to keep results focused), `describe`, and `apropos`.
 - **Scripting & live package dev**: Use `eval` to run Steel Scheme in the live editor.

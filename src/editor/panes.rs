@@ -744,6 +744,114 @@ impl Editor {
         }
     }
 
+    /// ID of the currently active workspace tab group, if any.
+    pub(super) fn active_tab_group_id(&self) -> Option<u64> {
+        self.workspace_tabs
+            .get(self.active_workspace_idx)
+            .map(|w| w.id)
+    }
+
+    /// Run `f` inside `target_tab_group_id` without switching the user's active
+    /// tab group or stealing terminal focus when targeting a background tab
+    /// group. When `target_tab_group_id` is `None` or already active, runs `f`
+    /// directly in place.
+    pub(super) fn with_target_tab_group<T>(
+        &mut self,
+        target_tab_group_id: Option<u64>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Context<Self>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Some(target_id) = target_tab_group_id else {
+            return f(self, cx);
+        };
+        let Some(target_idx) = self.workspace_tabs.iter().position(|w| w.id == target_id) else {
+            return Err(format!("no tab group #{target_id}"));
+        };
+        if target_idx == self.active_workspace_idx {
+            return f(self, cx);
+        }
+
+        let orig_id = self.workspace_tabs[self.active_workspace_idx].id;
+        let orig_selected_range = self.active.selected_range.clone();
+        let orig_selection_reversed = self.active.selection_reversed;
+        let orig_scroll = self.active.scroll_offset;
+        let saved_window_active = std::mem::replace(&mut self.blink.window_active, false);
+        let saved_last_focused_terminal = self.last_focused_terminal.take();
+        let saved_suppress = std::mem::replace(&mut self.suppress_tab_group_shift, true);
+        let saved_pane_bounds = std::mem::take(&mut self.pane_bounds);
+        let saved_pane_drag = self.pane_drag.take();
+        let saved_hovered_pane_title = self.hovered_pane_title.take();
+        let saved_extra_cursors = std::mem::take(&mut self.extra_cursors);
+        let saved_snippet_fields = std::mem::take(&mut self.snippet_fields);
+        let saved_avy_hints = std::mem::take(&mut self.avy_hints);
+        let saved_last_yank = self.last_yank.take();
+        let saved_last_was_yank = self.last_was_yank;
+        let saved_sub_confirm = self.vim.sub_confirm.take();
+        let saved_completion_popup = self.completion_popup.take();
+        let saved_completion_popup_hit = self.completion_popup_hit.take();
+        let saved_completion_range = self.completion_range.take();
+        let saved_completion_auto_pending = self.completion_auto_pending;
+        let saved_render_redirect = self.render_redirect.take();
+
+        self.swap_workspace_tab_state(target_idx);
+        self.sync_active_buffer_to_selected_pane_ex(false, cx);
+
+        let result = f(self, cx);
+
+        if let Some(orig_idx) = self.workspace_tabs.iter().position(|w| w.id == orig_id) {
+            self.swap_workspace_tab_state(orig_idx);
+            self.sync_active_buffer_to_selected_pane_ex(false, cx);
+            let start =
+                crate::script::snap_byte(self.active.buffer.rope(), orig_selected_range.start);
+            let end = crate::script::snap_byte(self.active.buffer.rope(), orig_selected_range.end)
+                .max(start);
+            self.active.selected_range = start..end;
+            self.active.selection_reversed = orig_selection_reversed;
+            self.active.scroll_offset = orig_scroll;
+        }
+
+        self.pane_bounds = saved_pane_bounds;
+        self.pane_drag = saved_pane_drag;
+        self.hovered_pane_title = saved_hovered_pane_title;
+        self.extra_cursors = saved_extra_cursors;
+        self.snippet_fields = saved_snippet_fields;
+        self.avy_hints = saved_avy_hints;
+        self.last_yank = saved_last_yank;
+        self.last_was_yank = saved_last_was_yank;
+        self.vim.sub_confirm = saved_sub_confirm;
+        self.completion_popup = saved_completion_popup;
+        self.completion_popup_hit = saved_completion_popup_hit;
+        self.completion_range = saved_completion_range;
+        self.completion_auto_pending = saved_completion_auto_pending;
+        self.render_redirect = saved_render_redirect;
+        self.suppress_tab_group_shift = saved_suppress;
+        self.blink.window_active = saved_window_active;
+        self.last_focused_terminal = saved_last_focused_terminal;
+        self.sync_buffers();
+        self.sync_tab_groups();
+        cx.notify();
+        result
+    }
+
+    /// Run `f` with `pane_id` selected inside `tab_group_id` (without switching
+    /// the active tab group if `tab_group_id` is currently inactive). Used by
+    /// async file-open callbacks initiated for a specific tab group/pane.
+    pub(super) fn with_target_tab_group_and_pane(
+        &mut self,
+        tab_group_id: u64,
+        pane_id: usize,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let _ = self.with_target_tab_group(Some(tab_group_id), cx, |editor, cx| {
+            if editor.layout.contains(pane_id) && editor.pane(pane_id).is_some() {
+                editor.select_pane(pane_id, cx);
+            }
+            f(editor, cx);
+            Ok(())
+        });
+    }
+
     /// Snapshot live pane/layout state into the active workspace tab slot and
     /// load `target_idx`'s layout as the live view.
     fn swap_workspace_tab_state(&mut self, target_idx: usize) {

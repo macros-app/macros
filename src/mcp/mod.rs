@@ -73,6 +73,19 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 /// (see [`close_unread`]).
 const LINGER: Duration = Duration::from_millis(500);
 
+/// Optional workspace tab-group target for MCP layout and buffer mutations.
+///
+/// When `terminal_id` is set, it resolves live to whichever tab group and pane
+/// currently host that embedded terminal (falling back to `tab_group_id` if the
+/// terminal buffer is currently unattached). Targeting a non-active tab group
+/// applies the mutation in the background without switching the user's active
+/// tab group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabGroupTarget {
+    pub tab_group_id: Option<u64>,
+    pub terminal_id: Option<u64>,
+}
+
 /// Structured workspace pane / tab-group mutation executed by the MCP
 /// `manage_layout` tool.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +97,7 @@ pub enum LayoutOp {
         new_buffer: bool,
         file: Option<String>,
         terminal: bool,
+        target: TabGroupTarget,
     },
     SplitBelow {
         pane_id: Option<usize>,
@@ -92,27 +106,37 @@ pub enum LayoutOp {
         new_buffer: bool,
         file: Option<String>,
         terminal: bool,
+        target: TabGroupTarget,
     },
     ClosePane {
         pane_id: Option<usize>,
+        target: TabGroupTarget,
     },
-    CloseOtherPanes,
+    CloseOtherPanes {
+        target: TabGroupTarget,
+    },
     FocusPane {
         pane_id: Option<usize>,
         direction: Option<String>,
+        target: TabGroupTarget,
     },
     ToggleZoom {
         pane_id: Option<usize>,
+        target: TabGroupTarget,
     },
     MovePane {
         pane_id: Option<usize>,
         target_pane_id: usize,
         side: String,
+        target: TabGroupTarget,
     },
-    Balance,
+    Balance {
+        target: TabGroupTarget,
+    },
     NewTabGroup,
     SwitchTabGroup {
         tab_group_id: Option<u64>,
+        terminal_id: Option<u64>,
         direction: Option<String>,
         pane_id: Option<usize>,
         buffer: Option<String>,
@@ -143,11 +167,11 @@ impl LayoutOp {
             Self::SplitRight { .. } => "split_right",
             Self::SplitBelow { .. } => "split_below",
             Self::ClosePane { .. } => "close_pane",
-            Self::CloseOtherPanes => "close_other_panes",
+            Self::CloseOtherPanes { .. } => "close_other_panes",
             Self::FocusPane { .. } => "focus_pane",
             Self::ToggleZoom { .. } => "toggle_zoom",
             Self::MovePane { .. } => "move_pane",
-            Self::Balance => "balance",
+            Self::Balance { .. } => "balance",
             Self::NewTabGroup => "new_tab_group",
             Self::SwitchTabGroup { .. } => "switch_tab_group",
             Self::CloseTabGroup { .. } => "close_tab_group",
@@ -163,14 +187,17 @@ pub enum BufferOp {
         content: Option<String>,
         major_mode: Option<String>,
         switch: bool,
+        target: TabGroupTarget,
     },
     OpenFile {
         path: String,
         other_window: bool,
+        target: TabGroupTarget,
     },
     Switch {
         buffer: String,
         pane_id: Option<usize>,
+        target: TabGroupTarget,
     },
     Save {
         buffer: Option<String>,
@@ -828,14 +855,59 @@ mod tests {
             text(&r)
         );
 
+        // Background tab_group_id / terminal_id targeting on manage_layout and manage_buffer.
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({
+                "name": "manage_layout",
+                "arguments": {
+                    "action": "split_right",
+                    "new_buffer": true,
+                    "tab_group_id": 2,
+                    "terminal_id": 11
+                }
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("tab_group_id: Some(2)"), "{}", text(&r));
+        assert!(text(&r).contains("terminal_id: Some(11)"), "{}", text(&r));
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "manage_layout", "arguments": {"action": "focus_pane", "terminal_id": 11}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("FocusPane"), "{}", text(&r));
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "manage_layout", "arguments": {"action": "switch_tab_group", "terminal_id": 11}}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        assert!(text(&r).contains("SwitchTabGroup"), "{}", text(&r));
+
         // manage_buffer routes all actions and validates required arguments.
         let r = call(
             &fake,
             "tools/call",
-            json!({"name": "manage_buffer", "arguments": {"action": "create", "name": "notes.md", "content": "hi"}}),
+            json!({
+                "name": "manage_buffer",
+                "arguments": {
+                    "action": "create",
+                    "name": "notes.md",
+                    "content": "hi",
+                    "tab_group_id": 3,
+                    "terminal_id": 12
+                }
+            }),
         );
         assert_eq!(r["result"]["isError"], false);
         assert!(text(&r).contains("Create"), "{}", text(&r));
+        assert!(text(&r).contains("tab_group_id: Some(3)"), "{}", text(&r));
+        assert!(text(&r).contains("terminal_id: Some(12)"), "{}", text(&r));
 
         let r = call(
             &fake,

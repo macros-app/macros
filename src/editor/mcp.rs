@@ -13,7 +13,7 @@ use gpui::{AsyncApp, Context, Keystroke, Task, WeakEntity};
 
 use super::panes::Dir;
 use super::*;
-use crate::mcp::{Backend, BufferOp, EvalReport, LayoutOp, McpServer};
+use crate::mcp::{Backend, BufferOp, EvalReport, LayoutOp, McpServer, TabGroupTarget};
 
 /// Work a server thread needs done on the editor's foreground.
 pub(crate) enum McpRequest {
@@ -804,13 +804,17 @@ impl Editor {
         }
     }
 
-    /// Extra terminal metadata suffix (`  cwd: ...`, `  title: ...`, `  [exited]`)
-    /// for MCP pane and buffer listings.
+    /// Extra terminal metadata suffix (`  term_id: ...`, `  cwd: ...`, `  title: ...`,
+    /// `  [exited]`) for MCP pane and buffer listings.
     fn mcp_terminal_suffix(&self, doc: &Document) -> String {
-        let Some(term) = self.terminals.values().find(|t| t.buffer_name == doc.name) else {
+        let Some((&term_id, term)) = self
+            .terminals
+            .iter()
+            .find(|(_, t)| t.buffer_name == doc.name)
+        else {
             return String::new();
         };
-        let mut out = String::new();
+        let mut out = format!("  term_id: {term_id}");
         if let Some(cwd) = term.cwd.as_deref() {
             out.push_str(&format!("  cwd: {}", cwd.display()));
         }
@@ -821,6 +825,88 @@ impl Editor {
             out.push_str("  [exited]");
         }
         out
+    }
+
+    /// Locate the `(tab_group_id, pane_id)` currently displaying terminal
+    /// `terminal_id`, searching the active tab group first and then every
+    /// inactive workspace tab group (preferring each group's selected pane).
+    /// Returns `Err` if `terminal_id` does not exist, or `Ok(None)` if its
+    /// buffer is currently unattached.
+    fn find_terminal_pane(&self, terminal_id: u64) -> Result<Option<(u64, usize)>, String> {
+        let Some(term) = self.terminals.get(&terminal_id) else {
+            return Err(format!("no terminal with id {terminal_id}"));
+        };
+        let buf = term.buffer_name.as_str();
+        if let Some(active_id) = self.active_tab_group_id() {
+            if self.active.name == buf {
+                return Ok(Some((active_id, self.selected_pane)));
+            }
+            if let Some(pane) = self
+                .panes
+                .iter()
+                .find(|p| p.buffer == buf && self.layout.contains(p.id))
+            {
+                return Ok(Some((active_id, pane.id)));
+            }
+        }
+        for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+            if ws_idx == self.active_workspace_idx {
+                continue;
+            }
+            if ws
+                .panes
+                .iter()
+                .any(|p| p.id == ws.selected_pane && p.buffer == buf && ws.layout.contains(p.id))
+            {
+                return Ok(Some((ws.id, ws.selected_pane)));
+            }
+            if let Some(pane) = ws
+                .panes
+                .iter()
+                .find(|p| p.buffer == buf && ws.layout.contains(p.id))
+            {
+                return Ok(Some((ws.id, pane.id)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a [`TabGroupTarget`] into `(target_tab_group_id, default_pane_id)`.
+    ///
+    /// When `terminal_id` is set, resolves live to whichever tab group and pane
+    /// currently display that terminal (even if it moved since launch). If the
+    /// terminal buffer is currently unattached, falls back to `tab_group_id`
+    /// when supplied.
+    fn resolve_tab_group_target(
+        &self,
+        target: TabGroupTarget,
+    ) -> Result<(Option<u64>, Option<usize>), String> {
+        if let Some(tid) = target.terminal_id {
+            if let Some((ws_id, pane_id)) = self.find_terminal_pane(tid)? {
+                return Ok((Some(ws_id), Some(pane_id)));
+            }
+            if let Some(ws_id) = target.tab_group_id {
+                if !self.workspace_tabs.iter().any(|w| w.id == ws_id) {
+                    return Err(format!("no tab group #{ws_id}"));
+                }
+                return Ok((Some(ws_id), None));
+            }
+            let name = self
+                .terminals
+                .get(&tid)
+                .map(|t| t.buffer_name.as_str())
+                .unwrap_or("");
+            return Err(format!(
+                "terminal {tid} ({name:?}) is not displayed in any tab group"
+            ));
+        }
+        if let Some(ws_id) = target.tab_group_id {
+            if !self.workspace_tabs.iter().any(|w| w.id == ws_id) {
+                return Err(format!("no tab group #{ws_id}"));
+            }
+            return Ok((Some(ws_id), None));
+        }
+        Ok((None, None))
     }
 
     /// Pick a fresh untitled buffer name (`[No Name]`, `[No Name]<2>`, …).
@@ -961,7 +1047,7 @@ impl Editor {
             for doc in unattached {
                 let is_current = doc.name == self.active.name;
                 out.push(format!(
-                    "  {} {}  [{}]{}{}",
+                    "  {} {}  [{}]{}{}{}",
                     if is_current { "*" } else { " " },
                     doc.name,
                     doc.modes.names().join(" "),
@@ -970,6 +1056,7 @@ impl Editor {
                         .map(|p| format!("  {}", p.display()))
                         .unwrap_or_default(),
                     self.mcp_doc_flags(doc, false),
+                    self.mcp_terminal_suffix(doc),
                 ));
             }
         }
@@ -1069,7 +1156,7 @@ impl Editor {
             out.push("unattached buffers:".into());
             for doc in unattached {
                 out.push(format!(
-                    "  {}  [{}]{}{}",
+                    "  {}  [{}]{}{}{}",
                     doc.name,
                     doc.modes.names().join(" "),
                     doc.path
@@ -1077,6 +1164,7 @@ impl Editor {
                         .map(|p| format!("  {}", p.display()))
                         .unwrap_or_default(),
                     self.mcp_doc_flags(doc, false),
+                    self.mcp_terminal_suffix(doc),
                 ));
             }
         }
@@ -1090,9 +1178,11 @@ impl Editor {
         op: LayoutOp,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
-        let ensure_active_pane = |ed: &Self, id: usize| -> Result<(), String> {
+        let ensure_pane = |ed: &Self, id: usize, explicit_ws: Option<u64>| -> Result<(), String> {
             if ed.layout.contains(id) && ed.pane(id).is_some() {
                 Ok(())
+            } else if let Some(ws_id) = explicit_ws {
+                Err(format!("no pane {id} in tab group #{ws_id}"))
             } else {
                 Err(format!("no pane {id} in active tab group"))
             }
@@ -1105,17 +1195,25 @@ impl Editor {
                 new_buffer,
                 file,
                 terminal,
+                target,
             } => {
-                self.mcp_split_pane(
-                    SplitAxis::Horizontal,
-                    pane_id,
-                    ratio,
-                    buffer,
-                    new_buffer,
-                    file,
-                    terminal,
-                    cx,
-                )?;
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                let is_background = target_ws.is_some() && target_ws != self.active_tab_group_id();
+                let effective_pane = pane_id.or(default_pane);
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    ed.mcp_split_pane(
+                        SplitAxis::Horizontal,
+                        effective_pane,
+                        ratio,
+                        buffer,
+                        new_buffer,
+                        file,
+                        terminal,
+                        is_background,
+                        target_ws,
+                        cx,
+                    )
+                })?;
             }
             LayoutOp::SplitBelow {
                 pane_id,
@@ -1124,85 +1222,139 @@ impl Editor {
                 new_buffer,
                 file,
                 terminal,
+                target,
             } => {
-                self.mcp_split_pane(
-                    SplitAxis::Vertical,
-                    pane_id,
-                    ratio,
-                    buffer,
-                    new_buffer,
-                    file,
-                    terminal,
-                    cx,
-                )?;
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                let is_background = target_ws.is_some() && target_ws != self.active_tab_group_id();
+                let effective_pane = pane_id.or(default_pane);
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    ed.mcp_split_pane(
+                        SplitAxis::Vertical,
+                        effective_pane,
+                        ratio,
+                        buffer,
+                        new_buffer,
+                        file,
+                        terminal,
+                        is_background,
+                        target_ws,
+                        cx,
+                    )
+                })?;
             }
-            LayoutOp::ClosePane { pane_id } => {
-                let target = pane_id.unwrap_or(self.selected_pane);
-                ensure_active_pane(self, target)?;
-                if self.layout.leaves().len() < 2 {
-                    return Err("cannot close the only pane in this tab group".into());
-                }
-                self.close_pane_if_not_sole(target, cx);
-            }
-            LayoutOp::CloseOtherPanes => {
-                self.delete_other_windows(cx);
-            }
-            LayoutOp::FocusPane { pane_id, direction } => {
-                if let Some(id) = pane_id {
-                    ensure_active_pane(self, id)?;
-                    self.select_pane(id, cx);
-                } else if let Some(dir) = direction {
-                    match dir.trim().to_ascii_lowercase().as_str() {
-                        "left" => self.window_move(Dir::Left, cx),
-                        "right" => self.window_move(Dir::Right, cx),
-                        "up" => self.window_move(Dir::Up, cx),
-                        "down" => self.window_move(Dir::Down, cx),
-                        "next" => self.other_window(cx),
-                        "previous" | "prev" => self.previous_window(cx),
-                        other => {
-                            return Err(format!(
-                                "invalid focus direction {other:?} (expected left, right, up, down, next, or previous)"
-                            ));
-                        }
+            LayoutOp::ClosePane { pane_id, target } => {
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                let effective_pane = pane_id.or(default_pane);
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    let pane = effective_pane.unwrap_or(ed.selected_pane);
+                    ensure_pane(ed, pane, target_ws)?;
+                    if ed.layout.leaves().len() < 2 {
+                        return Err("cannot close the only pane in this tab group".into());
                     }
-                } else {
-                    return Err("focus_pane requires `pane_id` or `direction`".into());
-                }
+                    ed.close_pane_if_not_sole(pane, cx);
+                    Ok(())
+                })?;
             }
-            LayoutOp::ToggleZoom { pane_id } => {
-                let target = pane_id.unwrap_or(self.selected_pane);
-                ensure_active_pane(self, target)?;
-                if self.zoomed_pane() != Some(target) && self.layout.leaves().len() < 2 {
-                    return Err("cannot zoom the only pane in this tab group".into());
-                }
-                self.pane_header_toggle_zoom(target, cx);
+            LayoutOp::CloseOtherPanes { target } => {
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    if let Some(id) = default_pane {
+                        ensure_pane(ed, id, target_ws)?;
+                        ed.select_pane(id, cx);
+                    }
+                    ed.delete_other_windows(cx);
+                    Ok(())
+                })?;
+            }
+            LayoutOp::FocusPane {
+                pane_id,
+                direction,
+                target,
+            } => {
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    if let Some(id) = pane_id {
+                        ensure_pane(ed, id, target_ws)?;
+                        ed.select_pane(id, cx);
+                    } else if let Some(dir) = direction {
+                        if let Some(anchor) = default_pane {
+                            ensure_pane(ed, anchor, target_ws)?;
+                            ed.select_pane(anchor, cx);
+                        }
+                        match dir.trim().to_ascii_lowercase().as_str() {
+                            "left" => ed.window_move(Dir::Left, cx),
+                            "right" => ed.window_move(Dir::Right, cx),
+                            "up" => ed.window_move(Dir::Up, cx),
+                            "down" => ed.window_move(Dir::Down, cx),
+                            "next" => ed.other_window(cx),
+                            "previous" | "prev" => ed.previous_window(cx),
+                            other => {
+                                return Err(format!(
+                                    "invalid focus direction {other:?} (expected left, right, up, down, next, or previous)"
+                                ));
+                            }
+                        }
+                    } else if let Some(id) = default_pane {
+                        ensure_pane(ed, id, target_ws)?;
+                        ed.select_pane(id, cx);
+                    } else {
+                        return Err(
+                            "focus_pane requires `pane_id`, `direction`, or `terminal_id`".into(),
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+            LayoutOp::ToggleZoom { pane_id, target } => {
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                let effective_pane = pane_id.or(default_pane);
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    let pane = effective_pane.unwrap_or(ed.selected_pane);
+                    ensure_pane(ed, pane, target_ws)?;
+                    if ed.zoomed_pane() != Some(pane) && ed.layout.leaves().len() < 2 {
+                        return Err("cannot zoom the only pane in this tab group".into());
+                    }
+                    ed.pane_header_toggle_zoom(pane, cx);
+                    Ok(())
+                })?;
             }
             LayoutOp::MovePane {
                 pane_id,
                 target_pane_id,
                 side,
+                target,
             } => {
-                let source = pane_id.unwrap_or(self.selected_pane);
-                ensure_active_pane(self, source)?;
-                ensure_active_pane(self, target_pane_id)?;
-                if source == target_pane_id {
-                    return Err("cannot move a pane onto itself".into());
-                }
-                let Some(zone) = DropZone::parse(&side) else {
-                    return Err(format!(
-                        "invalid side {side:?} (expected left, right, top, or bottom)"
-                    ));
-                };
-                self.move_pane_to_split(source, target_pane_id, zone, cx);
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                let effective_pane = pane_id.or(default_pane);
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    let source = effective_pane.unwrap_or(ed.selected_pane);
+                    ensure_pane(ed, source, target_ws)?;
+                    ensure_pane(ed, target_pane_id, target_ws)?;
+                    if source == target_pane_id {
+                        return Err("cannot move a pane onto itself".into());
+                    }
+                    let Some(zone) = DropZone::parse(&side) else {
+                        return Err(format!(
+                            "invalid side {side:?} (expected left, right, top, or bottom)"
+                        ));
+                    };
+                    ed.move_pane_to_split(source, target_pane_id, zone, cx);
+                    Ok(())
+                })?;
             }
-            LayoutOp::Balance => {
-                self.balance_windows(cx);
+            LayoutOp::Balance { target } => {
+                let (target_ws, _) = self.resolve_tab_group_target(target)?;
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    ed.balance_windows(cx);
+                    Ok(())
+                })?;
             }
             LayoutOp::NewTabGroup => {
                 self.new_workspace_tab(cx);
             }
             LayoutOp::SwitchTabGroup {
                 tab_group_id,
+                terminal_id,
                 direction,
                 pane_id,
                 buffer,
@@ -1212,11 +1364,24 @@ impl Editor {
                 {
                     return Err(format!("no buffer named {buf:?}"));
                 }
-                if let Some(id) = tab_group_id {
+                let (resolved_ws, default_pane) = if terminal_id.is_some() {
+                    self.resolve_tab_group_target(TabGroupTarget {
+                        tab_group_id,
+                        terminal_id,
+                    })?
+                } else {
+                    (tab_group_id, None)
+                };
+                let effective_pane = if buffer.is_none() {
+                    pane_id.or(default_pane)
+                } else {
+                    pane_id
+                };
+                if let Some(id) = resolved_ws {
                     let Some(ws_idx) = self.workspace_tabs.iter().position(|w| w.id == id) else {
                         return Err(format!("no tab group #{id}"));
                     };
-                    if let Some(pid) = pane_id {
+                    if let Some(pid) = effective_pane {
                         let has_pane = if ws_idx == self.active_workspace_idx {
                             self.layout.contains(pid) && self.pane(pid).is_some()
                         } else {
@@ -1243,7 +1408,7 @@ impl Editor {
                         }
                     }
                     if let Some(pid) = pane_id {
-                        ensure_active_pane(self, pid)?;
+                        ensure_pane(self, pid, None)?;
                         self.select_pane(pid, cx);
                     } else if let Some(buf) = buffer.as_deref() {
                         let active_id = self
@@ -1253,7 +1418,10 @@ impl Editor {
                         self.switch_to_buffer_in_tab_group(active_id, buf, cx);
                     }
                 } else {
-                    return Err("switch_tab_group requires `tab_group_id` or `direction`".into());
+                    return Err(
+                        "switch_tab_group requires `tab_group_id`, `terminal_id`, or `direction`"
+                            .into(),
+                    );
                 }
             }
             LayoutOp::CloseTabGroup { tab_group_id } => {
@@ -1284,10 +1452,15 @@ impl Editor {
         new_buffer: bool,
         file: Option<String>,
         terminal: bool,
+        is_background: bool,
+        explicit_ws: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if let Some(id) = pane_id {
             if !self.layout.contains(id) || self.pane(id).is_none() {
+                if let Some(ws_id) = explicit_ws {
+                    return Err(format!("no pane {id} in tab group #{ws_id}"));
+                }
                 return Err(format!("no pane {id} in active tab group"));
             }
             self.select_pane(id, cx);
@@ -1314,7 +1487,26 @@ impl Editor {
         }
         let ratio = ratio.unwrap_or(0.5);
         if terminal {
-            self.split_window_with_terminal_ratio(axis, ratio, cx);
+            if is_background {
+                let new_id = self.next_pane_id;
+                self.split_window_ratio(axis, ratio, cx);
+                self.mark_pane_ephemeral(new_id);
+                self.select_pane(new_id, cx);
+                let id = self.script.next_async_id();
+                self.make_terminal(
+                    crate::script::MakeTerminalArgs {
+                        id,
+                        name: String::new(),
+                        program: String::new(),
+                        args: Vec::new(),
+                        directory: String::new(),
+                        env: crate::process::EnvOverrides::default(),
+                    },
+                    cx,
+                );
+            } else {
+                self.split_window_with_terminal_ratio(axis, ratio, cx);
+            }
             return Ok(());
         }
         let new_id = self.next_pane_id;
@@ -1329,7 +1521,8 @@ impl Editor {
             cx.notify();
         } else if let Some(path) = file {
             self.select_pane(new_id, cx);
-            self.find_file_in_current_pane(&path, cx);
+            let async_target = self.active_tab_group_id().map(|ws_id| (ws_id, new_id));
+            self.find_file_in_target_pane(&path, async_target, cx);
         } else if let Some(buf) = buffer {
             self.select_pane(new_id, cx);
             self.switch_to_buffer_in_current_pane(&buf, true, cx);
@@ -1350,6 +1543,7 @@ impl Editor {
                 content,
                 major_mode,
                 switch,
+                target,
             } => {
                 let buf_name = match name {
                     Some(n) => {
@@ -1367,11 +1561,15 @@ impl Editor {
                 let text = content.unwrap_or_default();
                 let mut doc = make_document(buf_name.clone(), None, &text);
                 if switch {
-                    self.switch_to_doc(doc);
-                    if let Some(mode) = major_mode {
-                        self.apply_command(EditorCommand::SetMajorMode(mode), cx);
-                    }
-                    cx.notify();
+                    let (target_ws, _) = self.resolve_tab_group_target(target)?;
+                    self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                        ed.switch_to_doc(doc);
+                        if let Some(mode) = major_mode {
+                            ed.apply_command(EditorCommand::SetMajorMode(mode), cx);
+                        }
+                        cx.notify();
+                        Ok(())
+                    })?;
                 } else {
                     if let Some(mode) = major_mode {
                         doc.modes = match self.mode_registry.get(&mode) {
@@ -1396,29 +1594,75 @@ impl Editor {
                 }
                 format!("created buffer {buf_name:?}")
             }
-            BufferOp::OpenFile { path, other_window } => {
+            BufferOp::OpenFile {
+                path,
+                other_window,
+                target,
+            } => {
                 let trimmed = path.trim();
                 if trimmed.is_empty() {
                     return Err("empty file path".into());
                 }
-                if other_window {
-                    self.open_file_other_window(trimmed.to_string(), cx);
-                } else {
-                    self.find_file_in_current_pane(trimmed, cx);
-                }
+                let (target_ws, default_pane) = self.resolve_tab_group_target(target)?;
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    if other_window {
+                        if let Some(anchor) = default_pane
+                            && ed.layout.contains(anchor)
+                            && ed.pane(anchor).is_some()
+                        {
+                            ed.select_pane(anchor, cx);
+                        }
+                        let other = ed
+                            .layout
+                            .leaves()
+                            .into_iter()
+                            .find(|&id| id != ed.selected_pane);
+                        let dest_pane = match other {
+                            Some(id) => id,
+                            None => {
+                                const SIDEBAR_SPLIT_RATIO: f32 = 0.22;
+                                let new_id = ed.next_pane_id;
+                                ed.split_window_ratio(
+                                    SplitAxis::Horizontal,
+                                    SIDEBAR_SPLIT_RATIO,
+                                    cx,
+                                );
+                                ed.mark_pane_ephemeral(new_id);
+                                new_id
+                            }
+                        };
+                        ed.select_pane(dest_pane, cx);
+                    }
+                    let async_target = ed
+                        .active_tab_group_id()
+                        .map(|ws_id| (ws_id, ed.selected_pane));
+                    ed.find_file_in_target_pane(trimmed, async_target, cx);
+                    Ok(())
+                })?;
                 format!("opening {trimmed:?}")
             }
-            BufferOp::Switch { buffer, pane_id } => {
+            BufferOp::Switch {
+                buffer,
+                pane_id,
+                target,
+            } => {
                 if self.doc_by_name(&buffer).is_none() {
                     return Err(format!("no buffer named {buffer:?}"));
                 }
-                if let Some(id) = pane_id {
-                    if !self.layout.contains(id) || self.pane(id).is_none() {
-                        return Err(format!("no pane {id} in active tab group"));
+                let (target_ws, _) = self.resolve_tab_group_target(target)?;
+                self.with_target_tab_group(target_ws, cx, |ed, cx| {
+                    if let Some(id) = pane_id {
+                        if !ed.layout.contains(id) || ed.pane(id).is_none() {
+                            if let Some(ws_id) = target_ws {
+                                return Err(format!("no pane {id} in tab group #{ws_id}"));
+                            }
+                            return Err(format!("no pane {id} in active tab group"));
+                        }
+                        ed.select_pane(id, cx);
                     }
-                    self.select_pane(id, cx);
-                }
-                self.switch_to_buffer_in_current_pane(&buffer, true, cx);
+                    ed.switch_to_buffer_in_current_pane(&buffer, true, cx);
+                    Ok(())
+                })?;
                 format!("switched to buffer {buffer:?}")
             }
             BufferOp::Save { buffer } => {
@@ -2418,14 +2662,20 @@ mod tests {
             // Cannot close or zoom the sole pane.
             assert!(
                 ask(e, cx, |reply| McpRequest::ManageLayout(
-                    LayoutOp::ClosePane { pane_id: None },
+                    LayoutOp::ClosePane {
+                        pane_id: None,
+                        target: TabGroupTarget::default(),
+                    },
                     reply
                 ))
                 .is_err()
             );
             assert!(
                 ask(e, cx, |reply| McpRequest::ManageLayout(
-                    LayoutOp::ToggleZoom { pane_id: None },
+                    LayoutOp::ToggleZoom {
+                        pane_id: None,
+                        target: TabGroupTarget::default(),
+                    },
                     reply
                 ))
                 .is_err()
@@ -2441,6 +2691,7 @@ mod tests {
                         new_buffer: false,
                         file: None,
                         terminal: false,
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2464,6 +2715,7 @@ mod tests {
                         new_buffer: false,
                         file: None,
                         terminal: false,
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2475,13 +2727,25 @@ mod tests {
 
             // Toggle zoom on and off.
             let zoomed = ask(e, cx, |reply| {
-                McpRequest::ManageLayout(LayoutOp::ToggleZoom { pane_id: Some(p2) }, reply)
+                McpRequest::ManageLayout(
+                    LayoutOp::ToggleZoom {
+                        pane_id: Some(p2),
+                        target: TabGroupTarget::default(),
+                    },
+                    reply,
+                )
             })
             .unwrap();
             assert_eq!(e.zoomed_pane(), Some(p2));
             assert!(zoomed.contains(&format!("(zoomed: pane {p2})")), "{zoomed}");
             ask(e, cx, |reply| {
-                McpRequest::ManageLayout(LayoutOp::ToggleZoom { pane_id: Some(p2) }, reply)
+                McpRequest::ManageLayout(
+                    LayoutOp::ToggleZoom {
+                        pane_id: Some(p2),
+                        target: TabGroupTarget::default(),
+                    },
+                    reply,
+                )
             })
             .unwrap();
             assert_eq!(e.zoomed_pane(), None);
@@ -2492,6 +2756,7 @@ mod tests {
                     LayoutOp::FocusPane {
                         pane_id: None,
                         direction: Some("left".into()),
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2505,6 +2770,7 @@ mod tests {
                         pane_id: Some(p2),
                         target_pane_id: p0,
                         side: "bottom".into(),
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2518,14 +2784,25 @@ mod tests {
 
             // Balance restores even 0.50 split ratios.
             let balanced = ask(e, cx, |reply| {
-                McpRequest::ManageLayout(LayoutOp::Balance, reply)
+                McpRequest::ManageLayout(
+                    LayoutOp::Balance {
+                        target: TabGroupTarget::default(),
+                    },
+                    reply,
+                )
             })
             .unwrap();
             assert!(!balanced.contains("0.35"), "{balanced}");
 
             // Close p2, leaving p0 and p1.
             ask(e, cx, |reply| {
-                McpRequest::ManageLayout(LayoutOp::ClosePane { pane_id: Some(p2) }, reply)
+                McpRequest::ManageLayout(
+                    LayoutOp::ClosePane {
+                        pane_id: Some(p2),
+                        target: TabGroupTarget::default(),
+                    },
+                    reply,
+                )
             })
             .unwrap();
             assert_eq!(e.layout.leaves().len(), 2);
@@ -2542,6 +2819,7 @@ mod tests {
                 McpRequest::ManageLayout(
                     LayoutOp::SwitchTabGroup {
                         tab_group_id: Some(g1),
+                        terminal_id: None,
                         direction: None,
                         pane_id: Some(p0),
                         buffer: None,
@@ -2566,7 +2844,12 @@ mod tests {
 
             // Close other panes reduces active group to 1 pane.
             ask(e, cx, |reply| {
-                McpRequest::ManageLayout(LayoutOp::CloseOtherPanes, reply)
+                McpRequest::ManageLayout(
+                    LayoutOp::CloseOtherPanes {
+                        target: TabGroupTarget::default(),
+                    },
+                    reply,
+                )
             })
             .unwrap();
             assert_eq!(e.layout.leaves().len(), 1);
@@ -2728,6 +3011,7 @@ mod tests {
                         new_buffer: true,
                         file: None,
                         terminal: false,
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2747,6 +3031,7 @@ mod tests {
                         new_buffer: true,
                         file: None,
                         terminal: false,
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2766,6 +3051,7 @@ mod tests {
                             new_buffer: true,
                             file: None,
                             terminal: false,
+                            target: TabGroupTarget::default(),
                         },
                         reply,
                     )
@@ -2781,6 +3067,7 @@ mod tests {
                         content: Some("fn bg() {}\n".into()),
                         major_mode: Some("rust".into()),
                         switch: false,
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2798,6 +3085,7 @@ mod tests {
                     BufferOp::Switch {
                         buffer: "bg.rs".into(),
                         pane_id: None,
+                        target: TabGroupTarget::default(),
                     },
                     reply,
                 )
@@ -2862,6 +3150,450 @@ mod tests {
             })
             .unwrap();
             assert!(!e.has_buffer("renamed.rs"));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn manage_layout_and_buffer_target_background_tab_group_without_stealing_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let ed = setup(cx);
+        let dir = std::env::temp_dir().join(format!("macros-mcp-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk_file = dir.join("from-disk.txt");
+        std::fs::write(&disk_file, "loaded in background\n").unwrap();
+
+        let (g1, g2) = ed.update(cx, |e, cx| {
+            open_active(e, "group1.rs", None, "fn one() {}\n");
+            e.switch_to_buffer_in_current_pane("group1.rs", true, cx);
+            let g1 = e.active_tab_group_id().unwrap();
+
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::NewTabGroup, reply)
+            })
+            .unwrap();
+            open_active(e, "group2.rs", None, "fn two() { let x = 1; }\n");
+            e.switch_to_buffer_in_current_pane("group2.rs", true, cx);
+            // Set a non-empty selection and scroll in the active tab group to verify
+            // background mutations leave active editing state untouched.
+            e.active.selected_range = 3..6;
+            e.active.selection_reversed = true;
+            e.active.scroll_offset = gpui::px(42.0);
+            let g2 = e.active_tab_group_id().unwrap();
+            assert_ne!(g1, g2);
+            (g1, g2)
+        });
+
+        // Split right with a new buffer in inactive tab group g1.
+        ed.update(cx, |e, cx| {
+            let out = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitRight {
+                        pane_id: None,
+                        ratio: Some(0.4),
+                        buffer: Some("bg-notes".into()),
+                        new_buffer: true,
+                        file: None,
+                        terminal: false,
+                        target: TabGroupTarget {
+                            tab_group_id: Some(g1),
+                            terminal_id: None,
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+
+            // Active tab group g2 and its selection/scroll are untouched.
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert_eq!(e.active.name, "group2.rs");
+            assert_eq!(e.active.selected_range, 3..6);
+            assert!(e.active.selection_reversed);
+            assert_eq!(e.active.scroll_offset, gpui::px(42.0));
+            assert_eq!(e.layout.leaves().len(), 1);
+
+            // Tab group g1 now has 2 panes showing group1.rs and bg-notes.
+            let ws1 = e.workspace_tabs.iter().find(|w| w.id == g1).unwrap();
+            assert_eq!(ws1.layout.leaves().len(), 2);
+            assert!(ws1.panes.iter().any(|p| p.buffer == "group1.rs"));
+            assert!(ws1.panes.iter().any(|p| p.buffer == "bg-notes"));
+            assert!(out.contains(&format!("* tab group #{g2}")), "{out}");
+            assert!(out.contains("bg-notes"), "{out}");
+
+            // Balance inactive tab group g1 in the background.
+            let balanced = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::Balance {
+                        target: TabGroupTarget {
+                            tab_group_id: Some(g1),
+                            terminal_id: None,
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert!(!balanced.contains("0.40"), "{balanced}");
+
+            // manage_buffer Create (switch: true) in inactive tab group g1 replaces
+            // g1's selected pane without switching away from g2.
+            ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(
+                    BufferOp::Create {
+                        name: Some("bg-created".into()),
+                        content: Some("hello bg\n".into()),
+                        major_mode: None,
+                        switch: true,
+                        target: TabGroupTarget {
+                            tab_group_id: Some(g1),
+                            terminal_id: None,
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert_eq!(e.active.name, "group2.rs");
+            let ws1 = e.workspace_tabs.iter().find(|w| w.id == g1).unwrap();
+            assert!(ws1.panes.iter().any(|p| p.buffer == "bg-created"));
+
+            // Split below with an async file open into inactive tab group g1.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitBelow {
+                        pane_id: None,
+                        ratio: None,
+                        buffer: None,
+                        new_buffer: false,
+                        file: Some(disk_file.to_string_lossy().into_owned()),
+                        terminal: false,
+                        target: TabGroupTarget {
+                            tab_group_id: Some(g1),
+                            terminal_id: None,
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert_eq!(e.active.name, "group2.rs");
+        });
+
+        cx.run_until_parked();
+
+        ed.update(cx, |e, cx| {
+            // Even after async file I/O completes, active tab group g2 stays focused
+            // and the file landed inside tab group g1.
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert_eq!(e.active.name, "group2.rs");
+            assert_eq!(e.layout.leaves().len(), 1);
+            let ws1 = e.workspace_tabs.iter().find(|w| w.id == g1).unwrap();
+            assert_eq!(ws1.layout.leaves().len(), 3);
+            assert!(
+                ws1.panes.iter().any(|p| p.buffer == "from-disk.txt"),
+                "expected from-disk.txt in g1 panes, got {:?}",
+                ws1.panes.iter().map(|p| &p.buffer).collect::<Vec<_>>()
+            );
+
+            // Unknown tab_group_id returns a clear error.
+            let err = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::Balance {
+                        target: TabGroupTarget {
+                            tab_group_id: Some(9999),
+                            terminal_id: None,
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap_err();
+            assert!(err.contains("no tab group #9999"), "{err}");
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn terminal_id_tracks_live_tab_group_and_pane_in_background(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        let dir = std::env::temp_dir().join(format!("macros-mcp-term-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_out = dir.join("term-env.txt");
+        let cmd = format!(
+            "printf '%s|%s' \"$MACROS_TERM_ID\" \"$MACROS_TAB_GROUP_ID\" > '{}'; sleep 30",
+            env_out.display()
+        );
+
+        let (g1, g2, tid, term_pane) = ed.update(cx, |e, cx| {
+            let g1 = e.active_tab_group_id().unwrap();
+            let tid = e.script.next_async_id();
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id: tid,
+                    name: "*agent-term*".into(),
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), cmd],
+                    directory: dir.to_string_lossy().into_owned(),
+                    env: crate::process::EnvOverrides::default(),
+                },
+                cx,
+            );
+            let term_pane = e.selected_pane;
+
+            // workspace_layout reports term_id for terminal panes.
+            let layout = e.mcp_workspace_layout().unwrap();
+            assert!(layout.contains(&format!("term_id: {tid}")), "{layout}");
+
+            // Create a second pane in g1 and select it so the terminal pane is NOT
+            // g1's selected pane, then switch to a second tab group g2.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitRight {
+                        pane_id: Some(term_pane),
+                        ratio: None,
+                        buffer: Some("side-notes".into()),
+                        new_buffer: true,
+                        file: None,
+                        terminal: false,
+                        target: TabGroupTarget::default(),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(LayoutOp::NewTabGroup, reply)
+            })
+            .unwrap();
+            open_active(e, "user-focus.rs", None, "fn focus() {}\n");
+            e.switch_to_buffer_in_current_pane("user-focus.rs", true, cx);
+            let g2 = e.active_tab_group_id().unwrap();
+            assert_ne!(g1, g2);
+            (g1, g2, tid, term_pane)
+        });
+
+        // Wait briefly for the shell inside the PTY to write its env vars.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !env_out.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recorded = std::fs::read_to_string(&env_out).unwrap_or_default();
+        assert_eq!(recorded, format!("{tid}|{g1}"));
+
+        ed.update(cx, |e, cx| {
+            // Split below targeting terminal_id (with NO pane_id or tab_group_id):
+            // must resolve live to g1 and split term_pane specifically, while keeping
+            // g2 active.
+            let out = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitBelow {
+                        pane_id: None,
+                        ratio: None,
+                        buffer: Some("below-agent".into()),
+                        new_buffer: true,
+                        file: None,
+                        terminal: false,
+                        target: TabGroupTarget {
+                            tab_group_id: None,
+                            terminal_id: Some(tid),
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert_eq!(e.active.name, "user-focus.rs");
+            let ws1 = e.workspace_tabs.iter().find(|w| w.id == g1).unwrap();
+            assert_eq!(ws1.layout.leaves().len(), 3);
+            let new_pane = ws1
+                .panes
+                .iter()
+                .find(|p| p.buffer == "below-agent")
+                .expect("below-agent pane in g1")
+                .id;
+            // The new pane must be vertically paired with term_pane, not side-notes.
+            assert!(
+                out.contains(&format!(
+                    "(vsplit 0.50 (leaf {term_pane}) (leaf {new_pane}))"
+                )),
+                "{out}"
+            );
+
+            // Spawning a terminal in a background split stays inside g1 without
+            // disturbing g2.
+            let terms_before = e.terminals.len();
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitRight {
+                        pane_id: None,
+                        ratio: None,
+                        buffer: None,
+                        new_buffer: false,
+                        file: None,
+                        terminal: true,
+                        target: TabGroupTarget {
+                            tab_group_id: Some(g1),
+                            terminal_id: None,
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert_eq!(e.active.name, "user-focus.rs");
+            assert_eq!(e.terminals.len(), terms_before + 1);
+            let ws1 = e.workspace_tabs.iter().find(|w| w.id == g1).unwrap();
+            assert_eq!(ws1.layout.leaves().len(), 4);
+
+            // Unattach *agent-term* from g1: terminal_id alone errors, while
+            // terminal_id + tab_group_id falls back to tab_group_id.
+            ask(e, cx, |reply| {
+                McpRequest::ManageBuffer(
+                    BufferOp::Switch {
+                        buffer: "side-notes".into(),
+                        pane_id: Some(term_pane),
+                        target: TabGroupTarget {
+                            tab_group_id: Some(g1),
+                            terminal_id: None,
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert!(
+                ask(e, cx, |reply| {
+                    McpRequest::ManageLayout(
+                        LayoutOp::Balance {
+                            target: TabGroupTarget {
+                                tab_group_id: None,
+                                terminal_id: Some(tid),
+                            },
+                        },
+                        reply,
+                    )
+                })
+                .is_err()
+            );
+            assert!(
+                ask(e, cx, |reply| {
+                    McpRequest::ManageLayout(
+                        LayoutOp::Balance {
+                            target: TabGroupTarget {
+                                tab_group_id: Some(g1),
+                                terminal_id: Some(tid),
+                            },
+                        },
+                        reply,
+                    )
+                })
+                .is_ok()
+            );
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+
+            // Re-attach *agent-term* into g2 (simulating moving the terminal to
+            // another tab group) and pass stale tab_group_id: g1 + live terminal_id: tid.
+            // Live terminal_id must win and target g2!
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitRight {
+                        pane_id: None,
+                        ratio: None,
+                        buffer: Some("*agent-term*".into()),
+                        new_buffer: false,
+                        file: None,
+                        terminal: false,
+                        target: TabGroupTarget::default(),
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            let g2_panes_before = e.layout.leaves().len();
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SplitBelow {
+                        pane_id: None,
+                        ratio: None,
+                        buffer: Some("followed-move".into()),
+                        new_buffer: true,
+                        file: None,
+                        terminal: false,
+                        target: TabGroupTarget {
+                            tab_group_id: Some(g1),
+                            terminal_id: Some(tid),
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.layout.leaves().len(), g2_panes_before + 1);
+            assert!(e.panes.iter().any(|p| p.buffer == "followed-move"));
+
+            // SwitchTabGroup with terminal_id switches back to g2 from g1 and
+            // focuses the terminal's pane.
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SwitchTabGroup {
+                        tab_group_id: Some(g1),
+                        terminal_id: None,
+                        direction: None,
+                        pane_id: None,
+                        buffer: None,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active_tab_group_id(), Some(g1));
+
+            ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::SwitchTabGroup {
+                        tab_group_id: None,
+                        terminal_id: Some(tid),
+                        direction: None,
+                        pane_id: None,
+                        buffer: None,
+                    },
+                    reply,
+                )
+            })
+            .unwrap();
+            assert_eq!(e.active_tab_group_id(), Some(g2));
+            assert_eq!(e.active.name, "*agent-term*");
+
+            // Unknown terminal_id returns a clear error.
+            let err = ask(e, cx, |reply| {
+                McpRequest::ManageLayout(
+                    LayoutOp::Balance {
+                        target: TabGroupTarget {
+                            tab_group_id: None,
+                            terminal_id: Some(888_888),
+                        },
+                    },
+                    reply,
+                )
+            })
+            .unwrap_err();
+            assert!(err.contains("no terminal with id 888888"), "{err}");
+
+            // Clean up child terminals.
+            e.terminals.clear();
         });
 
         let _ = std::fs::remove_dir_all(&dir);

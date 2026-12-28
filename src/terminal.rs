@@ -62,6 +62,7 @@ pub struct TerminalLaunchConfig {
     pub shell_integration: bool,
     pub auto_editor: bool,
     pub clipboard_policy: ClipboardPolicy,
+    pub tab_group_id: Option<u64>,
 }
 
 impl Default for TerminalLaunchConfig {
@@ -76,6 +77,7 @@ impl Default for TerminalLaunchConfig {
             shell_integration: true,
             auto_editor: true,
             clipboard_policy: ClipboardPolicy::WriteOnly,
+            tab_group_id: None,
         }
     }
 }
@@ -92,6 +94,7 @@ impl TerminalLaunchConfig {
             shell_integration: settings.terminal_shell_integration(),
             auto_editor: settings.terminal_auto_editor(),
             clipboard_policy: parse_clipboard_policy(settings.terminal_clipboard_policy()),
+            tab_group_id: None,
         }
     }
 
@@ -388,6 +391,42 @@ pub struct Terminal {
     retired_images: Mutex<Vec<Arc<RenderImage>>>,
 }
 
+/// Build the initial environment map injected into every embedded terminal PTY.
+fn build_terminal_env(
+    id: u64,
+    term_name: &str,
+    launch: &TerminalLaunchConfig,
+    extra_env: &crate::process::EnvOverrides,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert("TERM".to_string(), term_name.to_string());
+    env.insert("COLORTERM".to_string(), "truecolor".to_string());
+    env.insert("INSIDE_MACROS".to_string(), "1".to_string());
+    env.insert("MACROS_TERM_ID".to_string(), id.to_string());
+    if let Some(tab_group_id) = launch.tab_group_id {
+        env.insert("MACROS_TAB_GROUP_ID".to_string(), tab_group_id.to_string());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        env.insert("MACROS_BIN".to_string(), exe.to_string_lossy().into_owned());
+        if launch.shell_integration && launch.auto_editor {
+            #[cfg(windows)]
+            let editor_exe = {
+                let shim = exe.with_file_name("macros.com");
+                if shim.is_file() { shim } else { exe.clone() }
+            };
+            #[cfg(not(windows))]
+            let editor_exe = exe.clone();
+            let editor_cmd = format_macros_client_editor_command(&editor_exe);
+            env.insert("EDITOR".to_string(), editor_cmd.clone());
+            env.insert("VISUAL".to_string(), editor_cmd.clone());
+            env.insert("GIT_EDITOR".to_string(), editor_cmd);
+        }
+    }
+    extra_env.apply_to_map(&mut env);
+    env
+}
+
 impl Terminal {
     /// Spawn a shell in a new PTY and start streaming its output.
     ///
@@ -413,29 +452,7 @@ impl Terminal {
         let screen_lines = screen_lines.max(1);
         let term_name = launch.effective_term().to_string();
 
-        let mut env = HashMap::new();
-        env.insert("TERM".to_string(), term_name.clone());
-        env.insert("COLORTERM".to_string(), "truecolor".to_string());
-        env.insert("INSIDE_MACROS".to_string(), "1".to_string());
-        env.insert("MACROS_TERM_ID".to_string(), id.to_string());
-        if let Ok(exe) = std::env::current_exe() {
-            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-            env.insert("MACROS_BIN".to_string(), exe.to_string_lossy().into_owned());
-            if launch.shell_integration && launch.auto_editor {
-                #[cfg(windows)]
-                let editor_exe = {
-                    let shim = exe.with_file_name("macros.com");
-                    if shim.is_file() { shim } else { exe.clone() }
-                };
-                #[cfg(not(windows))]
-                let editor_exe = exe.clone();
-                let editor_cmd = format_macros_client_editor_command(&editor_exe);
-                env.insert("EDITOR".to_string(), editor_cmd.clone());
-                env.insert("VISUAL".to_string(), editor_cmd.clone());
-                env.insert("GIT_EDITOR".to_string(), editor_cmd);
-            }
-        }
-        extra_env.apply_to_map(&mut env);
+        let env = build_terminal_env(id, &term_name, &launch, extra_env);
 
         let auto_rename = buffer_name.trim().is_empty();
         let initial_cwd = working_directory.clone();
@@ -2280,6 +2297,37 @@ mod tests {
         assert!(launch.bold_is_bright);
         assert!(!launch.shell_integration);
         assert_eq!(launch.clipboard_policy, ClipboardPolicy::Deny);
+        assert_eq!(launch.tab_group_id, None);
+    }
+
+    #[test]
+    fn terminal_env_exposes_terminal_id_and_tab_group_id() {
+        let launch_with_group = TerminalLaunchConfig {
+            tab_group_id: Some(7),
+            ..TerminalLaunchConfig::default()
+        };
+        let env = build_terminal_env(
+            42,
+            "xterm-256color",
+            &launch_with_group,
+            &crate::process::EnvOverrides::default(),
+        );
+        assert_eq!(env.get("INSIDE_MACROS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("MACROS_TERM_ID").map(String::as_str), Some("42"));
+        assert_eq!(
+            env.get("MACROS_TAB_GROUP_ID").map(String::as_str),
+            Some("7")
+        );
+
+        let launch_without_group = TerminalLaunchConfig::default();
+        let env = build_terminal_env(
+            99,
+            "xterm-256color",
+            &launch_without_group,
+            &crate::process::EnvOverrides::default(),
+        );
+        assert_eq!(env.get("MACROS_TERM_ID").map(String::as_str), Some("99"));
+        assert!(!env.contains_key("MACROS_TAB_GROUP_ID"));
     }
 
     #[test]
