@@ -80,6 +80,15 @@ enum TermOp {
         start: u16,
         end: u16,
     },
+    CompactTables,
+    TickAnimations(u16),
+    ReportNotificationActivated {
+        id: String,
+        button: Option<u8>,
+    },
+    ReportNotificationClosed {
+        id: String,
+    },
 }
 
 #[derive(Arbitrary, Debug)]
@@ -170,6 +179,7 @@ fuzz_target!(|program: FuzzProgram| {
                     None => term.snapshot(respecting_sync),
                 };
                 assert_eq!(snap.lines.len(), snap.rows);
+                let _ = snap.resolve_unicode_placeholders();
                 for r in 0..snap.rows {
                     let row_text = snap.row_text(r);
                     let _ = UrlDetector::detect_urls(&row_text, r);
@@ -222,6 +232,27 @@ fuzz_target!(|program: FuzzProgram| {
             }
             TermOp::TextRange { start, end } => {
                 let _ = term.text_in_line_range(start as usize..end as usize);
+            }
+            TermOp::CompactTables => {
+                let before = term.visible_text_hash();
+                term.compact_tables();
+                assert_eq!(
+                    term.visible_text_hash(),
+                    before,
+                    "compact_tables altered visible_text_hash"
+                );
+            }
+            TermOp::TickAnimations(delta_ms) => {
+                let _ = term.next_animation_delay_ms();
+                let _ = term.tick_animations(u64::from(delta_ms));
+            }
+            TermOp::ReportNotificationActivated { id, button } => {
+                let clean: String = id.chars().take(32).collect();
+                term.report_notification_activated(&clean, button.map(usize::from));
+            }
+            TermOp::ReportNotificationClosed { id } => {
+                let clean: String = id.chars().take(32).collect();
+                term.report_notification_closed(&clean);
             }
         }
 

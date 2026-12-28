@@ -83,12 +83,27 @@ fuzz_target!(|data: &[u8]| {
     assert_screen_invariants(&bulk.primary_screen);
     assert_screen_invariants(&bulk.alternate_screen);
 
-    // Exercise snapshot & rendering helpers on the final state.
+    // Verify all SCALED_LEAD cells resolve in `scaled_runs`.
+    for row in &bulk.primary_screen.lines {
+        for cell in &row.cells {
+            if cell.is_scaled_lead() {
+                assert!(
+                    bulk.scaled_runs.get(cell.codepoint).is_some(),
+                    "SCALED_LEAD references missing scaled_runs entry {}",
+                    cell.codepoint
+                );
+            }
+        }
+    }
+
+    // Exercise snapshot, placeholder resolution, animation ticking, and table GC.
     let snap_sync = bulk.snapshot(true);
     let snap_live = bulk.snapshot(false);
     let _ = snap_sync.visible_text();
     let _ = snap_live.visible_text();
+    let _ = snap_live.resolve_unicode_placeholders();
     let _ = bulk.visible_text_hash();
+    let _ = bulk.next_animation_delay_ms();
     for r in 0..snap_live.rows {
         let _ = snap_live.styled_runs_for_row(r, None, None);
     }
@@ -126,4 +141,16 @@ fuzz_target!(|data: &[u8]| {
         "bulk vs chunked scrollback len diverged"
     );
     assert_eq!(bulk.title, chunked.title, "bulk vs chunked title diverged");
+
+    // 3. Post-compaction & animation tick sanity (must preserve visible_text_hash & invariants).
+    let hash_before_gc = bulk.visible_text_hash();
+    bulk.compact_tables();
+    assert_eq!(
+        bulk.visible_text_hash(),
+        hash_before_gc,
+        "compact_tables altered visible_text_hash"
+    );
+    assert_screen_invariants(&bulk.primary_screen);
+    assert_screen_invariants(&bulk.alternate_screen);
+    let _ = bulk.tick_animations(50);
 });

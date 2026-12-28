@@ -5,8 +5,8 @@ use libfuzzer_sys::fuzz_target;
 use rustty::base64;
 use rustty::{
     InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, MouseButton,
-    MouseEncoding, MouseEventKind, MouseTrackingMode, TerminalKey, TerminalModes, UrlDetector,
-    Utf8StreamDecoder, cell_width,
+    MouseEncoding, MouseEventKind, MouseTrackingMode, Osc66Params, TerminalKey, TerminalModes,
+    UrlDetector, Utf8StreamDecoder, cell_width,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -100,6 +100,8 @@ struct FuzzInput {
     event_type: FuzzEventType,
     key_text: Option<String>,
     kitty_flags: u8,
+    modify_other_keys: u8,
+    sgr_pixel_mouse: bool,
     app_cursor: bool,
     bracketed_paste: bool,
     focus_events: bool,
@@ -145,12 +147,23 @@ fuzz_target!(|input: FuzzInput| {
         assert!(u.end_col < char_len);
     }
 
+    // 3b. OSC 66 text-sizing metadata parser invariants.
+    if let Some(p) = Osc66Params::parse(&url_sample) {
+        assert!((1..=7).contains(&p.scale));
+        assert!(p.width <= 7);
+        assert!(p.v_align <= 2);
+        assert!(p.h_align <= 2);
+        assert!(p.font_scale() > 0.0);
+    }
+
     // 4. InputEncoder paths (key, mouse, paste, focus, in-band resize).
     let mut modes = TerminalModes::default();
     modes.application_cursor_keys = input.app_cursor;
     modes.bracketed_paste = input.bracketed_paste;
     modes.focus_events = input.focus_events;
     modes.in_band_resize = input.in_band_resize;
+    modes.modify_other_keys = input.modify_other_keys % 3;
+    modes.sgr_pixel_mouse = input.sgr_pixel_mouse;
     modes.mouse_tracking = match input.mouse_tracking {
         FuzzMouseTracking::None => MouseTrackingMode::None,
         FuzzMouseTracking::X10 => MouseTrackingMode::X10,
