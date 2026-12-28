@@ -303,6 +303,10 @@ pub enum EditorCommand {
     SwitchTabGroup(u64),
     /// Create a fresh workspace tab group (same as the title-bar `+` button).
     NewTabGroup,
+    /// Create and switch to a fresh empty spreadsheet grid buffer.
+    NewGridBuffer,
+    /// Switch to (or create) the `*scratch*` buffer.
+    OpenScratchBuffer,
     /// Close the active workspace tab group.
     CloseTabGroup,
     /// Close a specific workspace tab group by id.
@@ -1412,6 +1416,8 @@ impl EditorCommand {
                 | SwitchToBufferInTabGroup { .. }
                 | SwitchTabGroup(_)
                 | NewTabGroup
+                | NewGridBuffer
+                | OpenScratchBuffer
                 | CloseTabGroup
                 | CloseTabGroupById(_)
                 | NextTabGroup

@@ -60,6 +60,16 @@
 ;; Initial buffer opened when Macros launches with no files and no restored
 ;; session: "welcome" (default), "terminal", "scratch", or "empty".
 (set-option "startup-buffer" "welcome")
+;; Items shown when press-and-holding the title-bar "+" button. Each entry is:
+;;   - (list label icon command [arg]) or (list label command)
+;;   - (hash 'label "..." 'icon "..." 'command 'cmd ['arg "..."] | 'program "cli")
+;;   - 'separator (or "---") to insert a horizontal divider line between groups
+;;   - 'agents to expand into detected AI coding agents installed on PATH
+;; Override or extend `(default-new-buffer-menu)` in your init.scm:
+;; (set-option "new-buffer-menu"
+;;   (append (default-new-buffer-menu)
+;;           (list 'separator
+;;                 (list "Git Status" "git" 'magit-status))))
 ;; Restore previously opened file buffers and window layout on launch (off by default).
 (set-option "restore-last-opened-files" #f)
 ;; Embedded terminal options (defaults live in Rust; override them here).

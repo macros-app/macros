@@ -7,7 +7,9 @@ use gpui::{Context, SharedString};
 
 use crate::multiplexer::config::{SavedHost, load_hosts};
 use crate::multiplexer::multiplexer_state_dir;
+use crate::settings::OptionValue;
 use crate::tab_icons::{TabIcon, TabIconInput, resolve_tab_icon};
+use crate::terminal_name::{AiAgent, detect_agent_from_program, detect_installed_agents};
 
 use super::*;
 
@@ -220,7 +222,10 @@ fn classify_buffer_tier(
     if let Some(mode) = sm.as_deref().or((!mm.is_empty()).then_some(mm.as_str()))
         && matches!(
             mode,
-            "magit-status"
+            "grid"
+                | "hex"
+                | "hexl"
+                | "magit-status"
                 | "magit"
                 | "dired"
                 | "wdired"
@@ -247,6 +252,9 @@ fn classify_buffer_tier(
 
 /// Classify a local or remote-proxy [`Document`] into its [`BufferTabTier`].
 pub(crate) fn doc_tab_tier(doc: &Document) -> BufferTabTier {
+    if doc.grid.is_some() || doc.hex.is_some() {
+        return BufferTabTier::Primary;
+    }
     let is_terminal = buffers::is_terminal_doc(doc);
     let display_name = doc
         .remote
@@ -267,6 +275,12 @@ pub(crate) fn doc_tab_tier(doc: &Document) -> BufferTabTier {
 
 /// Classify a remote [`BufferSummary`] into its [`BufferTabTier`].
 fn remote_summary_tab_tier(summary: &crate::multiplexer::protocol::BufferSummary) -> BufferTabTier {
+    if matches!(
+        summary.kind,
+        crate::multiplexer::BufferKind::Grid | crate::multiplexer::BufferKind::Hex
+    ) {
+        return BufferTabTier::Primary;
+    }
     let is_terminal = summary.kind == crate::multiplexer::BufferKind::Terminal
         || summary.special_mode.as_deref() == Some("term")
         || matches!(summary.major_mode.as_str(), "term" | "term-mode");
@@ -294,6 +308,384 @@ pub(crate) struct BufferSwitcherState {
     pub(crate) special_expanded: bool,
     /// Cached saved remote multiplexer hosts from `hosts.json` (never read in `render`).
     pub(crate) saved_hosts: Vec<SavedHost>,
+}
+
+/// Action executed when an entry in the title-bar `+` hold-click menu is chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewBufferMenuAction {
+    /// Create a fresh empty `[No Name]` text buffer in a new workspace tab.
+    NewEmptyBuffer,
+    /// Create a fresh embedded terminal (`term`) in a new workspace tab.
+    Terminal,
+    /// Create a fresh empty spreadsheet (`[Spreadsheet]`) grid buffer in a new workspace tab.
+    NewGridBuffer,
+    /// Open (or create) `*scratch*` in a new workspace tab.
+    Scratch,
+    /// Open (or refresh) `*welcome*` in a new workspace tab.
+    Welcome,
+    /// Launch a CLI program (such as a detected AI coding agent) in an embedded
+    /// terminal in a new workspace tab via `(term-open program)`.
+    TermProgram(String),
+    /// Run an arbitrary Scheme command (with optional string argument) in a
+    /// new workspace tab.
+    Command { name: String, arg: Option<String> },
+}
+
+/// One visual row in the title-bar `+` hold-click dropdown menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewBufferMenuRow {
+    /// Horizontal divider line separating groups of menu items.
+    Separator,
+    /// Clickable / keyboard-selectable buffer-creation row.
+    Item {
+        label: SharedString,
+        icon: TabIcon,
+        selectable_index: usize,
+        action: NewBufferMenuAction,
+    },
+}
+
+/// Persistent editor state for the title-bar `+` hold-click dropdown menu.
+#[derive(Default)]
+pub(crate) struct NewBufferMenuState {
+    pub(crate) open: bool,
+    /// Keyboard-selected index into the selectable rows.
+    pub(crate) selected: Option<usize>,
+    /// Cached installed AI coding agents `(agent, executable)` refreshed when
+    /// the menu opens (never runs `PATH` lookup inside `render`).
+    pub(crate) detected_agents: Vec<(AiAgent, String)>,
+    /// Deterministic test override for installed coding agents so tests never
+    /// depend on which CLIs happen to be installed on the host `PATH`.
+    #[cfg(test)]
+    pub(crate) test_agents_override: Option<Vec<(AiAgent, String)>>,
+}
+
+/// Render snapshot of the title-bar `+` hold-click dropdown menu.
+#[derive(Debug, Clone)]
+pub struct NewBufferMenuView {
+    pub open: bool,
+    pub selected: Option<usize>,
+    pub rows: Vec<NewBufferMenuRow>,
+}
+
+enum ParsedMenuItem {
+    Separator,
+    Entry {
+        label: String,
+        icon: TabIcon,
+        action: NewBufferMenuAction,
+    },
+}
+
+fn opt_text(val: &OptionValue) -> Option<&str> {
+    match val {
+        OptionValue::Str(s) | OptionValue::Symbol(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn is_separator_token(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "separator" | "sep" | "---" | "-"
+    )
+}
+
+fn is_agents_token(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "agents" | "coding-agents" | "ai-agents"
+    )
+}
+
+fn action_from_command(name: &str, arg: Option<String>) -> Option<NewBufferMenuAction> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(arg) = arg {
+        if matches!(lower.as_str(), "term-open" | "program") {
+            let prog = arg.trim();
+            if prog.is_empty() {
+                return None;
+            }
+            return Some(NewBufferMenuAction::TermProgram(prog.to_string()));
+        }
+        return Some(NewBufferMenuAction::Command {
+            name: trimmed.to_string(),
+            arg: Some(arg),
+        });
+    }
+    Some(match lower.as_str() {
+        "new-empty-buffer" | "new-buffer" | "new-text-buffer" | "empty" => {
+            NewBufferMenuAction::NewEmptyBuffer
+        }
+        "term" | "ansi-term" | "terminal" => NewBufferMenuAction::Terminal,
+        "new-grid-buffer" | "grid-new" | "new-spreadsheet" | "spreadsheet" => {
+            NewBufferMenuAction::NewGridBuffer
+        }
+        "scratch" => NewBufferMenuAction::Scratch,
+        "welcome" => NewBufferMenuAction::Welcome,
+        _ => NewBufferMenuAction::Command {
+            name: trimmed.to_string(),
+            arg: None,
+        },
+    })
+}
+
+fn infer_icon_for_action(action: &NewBufferMenuAction) -> TabIcon {
+    match action {
+        NewBufferMenuAction::NewEmptyBuffer => TabIcon::File,
+        NewBufferMenuAction::Terminal => TabIcon::Terminal,
+        NewBufferMenuAction::NewGridBuffer => TabIcon::Grid,
+        NewBufferMenuAction::Scratch | NewBufferMenuAction::Welcome => TabIcon::Macros,
+        NewBufferMenuAction::TermProgram(prog) => detect_agent_from_program(prog)
+            .map(TabIcon::from_agent)
+            .unwrap_or(TabIcon::Terminal),
+        NewBufferMenuAction::Command { name, .. } => {
+            if let Some(icon) = TabIcon::from_name(name) {
+                return icon;
+            }
+            let lower = name.trim().to_ascii_lowercase();
+            if lower.starts_with("magit") || lower.starts_with("git") || lower.starts_with("ediff")
+            {
+                TabIcon::Git
+            } else if lower.starts_with("dired") {
+                TabIcon::Folder
+            } else if lower.starts_with("org") {
+                TabIcon::Org
+            } else if lower.starts_with("skim") || lower.starts_with("feeds") {
+                TabIcon::Web
+            } else if lower.starts_with("anvil") {
+                TabIcon::Scheme
+            } else if lower.starts_with("hex") {
+                TabIcon::Hex
+            } else if lower.starts_with("grid") {
+                TabIcon::Grid
+            } else if lower.starts_with("term") || lower.starts_with("shell") {
+                TabIcon::Terminal
+            } else {
+                TabIcon::File
+            }
+        }
+    }
+}
+
+fn parse_action_value(
+    val: &OptionValue,
+    explicit_arg: Option<String>,
+) -> Option<NewBufferMenuAction> {
+    if let Some(cmd) = opt_text(val) {
+        return action_from_command(cmd, explicit_arg);
+    }
+    if let OptionValue::List(parts) = val {
+        let cmd = parts.first().and_then(opt_text)?;
+        let arg = explicit_arg.or_else(|| parts.get(1).and_then(opt_text).map(str::to_string));
+        return action_from_command(cmd, arg);
+    }
+    None
+}
+
+fn map_lookup<'a>(entries: &'a [(OptionValue, OptionValue)], key: &str) -> Option<&'a OptionValue> {
+    entries.iter().find_map(|(k, v)| {
+        let k_str = opt_text(k)?;
+        let norm = k_str.trim().trim_start_matches(':');
+        norm.eq_ignore_ascii_case(key).then_some(v)
+    })
+}
+
+fn push_detected_agents(out: &mut Vec<ParsedMenuItem>, detected_agents: &[(AiAgent, String)]) {
+    for (agent, exe) in detected_agents {
+        out.push(ParsedMenuItem::Entry {
+            label: agent.display_name().to_string(),
+            icon: TabIcon::from_agent(*agent),
+            action: NewBufferMenuAction::TermProgram(exe.clone()),
+        });
+    }
+}
+
+/// Parse an optional user-configured `new-buffer-menu` Scheme list (or fall
+/// back to the built-in default menu) and expand `'agents` + normalize
+/// horizontal separators (stripping leading, trailing, and duplicate lines).
+pub(crate) fn resolve_new_buffer_menu_rows(
+    spec: Option<&[OptionValue]>,
+    detected_agents: &[(AiAgent, String)],
+) -> (Vec<NewBufferMenuRow>, Vec<NewBufferMenuAction>) {
+    let mut parsed: Vec<ParsedMenuItem> = Vec::new();
+    match spec {
+        None => {
+            parsed.push(ParsedMenuItem::Entry {
+                label: "New Text Buffer".to_string(),
+                icon: TabIcon::File,
+                action: NewBufferMenuAction::NewEmptyBuffer,
+            });
+            parsed.push(ParsedMenuItem::Entry {
+                label: "Terminal".to_string(),
+                icon: TabIcon::Terminal,
+                action: NewBufferMenuAction::Terminal,
+            });
+            parsed.push(ParsedMenuItem::Entry {
+                label: "Spreadsheet".to_string(),
+                icon: TabIcon::Grid,
+                action: NewBufferMenuAction::NewGridBuffer,
+            });
+            parsed.push(ParsedMenuItem::Entry {
+                label: "Scratch".to_string(),
+                icon: TabIcon::Macros,
+                action: NewBufferMenuAction::Scratch,
+            });
+            parsed.push(ParsedMenuItem::Separator);
+            push_detected_agents(&mut parsed, detected_agents);
+        }
+        Some(items) => {
+            for item in items {
+                if let Some(tok) = opt_text(item) {
+                    if is_separator_token(tok) {
+                        parsed.push(ParsedMenuItem::Separator);
+                    } else if is_agents_token(tok) {
+                        push_detected_agents(&mut parsed, detected_agents);
+                    }
+                    continue;
+                }
+                match item {
+                    OptionValue::List(elems) => match elems.as_slice() {
+                        [only] => {
+                            if let Some(tok) = opt_text(only) {
+                                if is_separator_token(tok) {
+                                    parsed.push(ParsedMenuItem::Separator);
+                                } else if is_agents_token(tok) {
+                                    push_detected_agents(&mut parsed, detected_agents);
+                                }
+                            }
+                        }
+                        [label_v, cmd_v] => {
+                            if let (Some(label), Some(action)) =
+                                (opt_text(label_v), parse_action_value(cmd_v, None))
+                                && !label.trim().is_empty()
+                            {
+                                let icon = infer_icon_for_action(&action);
+                                parsed.push(ParsedMenuItem::Entry {
+                                    label: label.to_string(),
+                                    icon,
+                                    action,
+                                });
+                            }
+                        }
+                        [label_v, icon_v, cmd_v] => {
+                            if let (Some(label), Some(action)) =
+                                (opt_text(label_v), parse_action_value(cmd_v, None))
+                                && !label.trim().is_empty()
+                            {
+                                let icon = opt_text(icon_v)
+                                    .and_then(TabIcon::from_name)
+                                    .unwrap_or_else(|| infer_icon_for_action(&action));
+                                parsed.push(ParsedMenuItem::Entry {
+                                    label: label.to_string(),
+                                    icon,
+                                    action,
+                                });
+                            }
+                        }
+                        [label_v, icon_v, cmd_v, arg_v, ..] => {
+                            let arg = opt_text(arg_v).map(str::to_string);
+                            if let (Some(label), Some(action)) =
+                                (opt_text(label_v), parse_action_value(cmd_v, arg))
+                                && !label.trim().is_empty()
+                            {
+                                let icon = opt_text(icon_v)
+                                    .and_then(TabIcon::from_name)
+                                    .unwrap_or_else(|| infer_icon_for_action(&action));
+                                parsed.push(ParsedMenuItem::Entry {
+                                    label: label.to_string(),
+                                    icon,
+                                    action,
+                                });
+                            }
+                        }
+                        _ => {}
+                    },
+                    OptionValue::Map(entries) => {
+                        if let Some(kind) = map_lookup(entries, "type").and_then(opt_text) {
+                            if is_separator_token(kind) {
+                                parsed.push(ParsedMenuItem::Separator);
+                                continue;
+                            }
+                            if is_agents_token(kind) {
+                                push_detected_agents(&mut parsed, detected_agents);
+                                continue;
+                            }
+                        }
+                        let Some(label) = map_lookup(entries, "label")
+                            .and_then(opt_text)
+                            .filter(|s| !s.trim().is_empty())
+                        else {
+                            continue;
+                        };
+                        let action = if let Some(prog) =
+                            map_lookup(entries, "program").and_then(opt_text)
+                        {
+                            let p = prog.trim();
+                            (!p.is_empty()).then(|| NewBufferMenuAction::TermProgram(p.to_string()))
+                        } else if let Some(cmd_v) = map_lookup(entries, "command") {
+                            let arg = map_lookup(entries, "arg")
+                                .and_then(opt_text)
+                                .map(str::to_string);
+                            parse_action_value(cmd_v, arg)
+                        } else {
+                            None
+                        };
+                        if let Some(action) = action {
+                            let icon = map_lookup(entries, "icon")
+                                .and_then(opt_text)
+                                .and_then(TabIcon::from_name)
+                                .unwrap_or_else(|| infer_icon_for_action(&action));
+                            parsed.push(ParsedMenuItem::Entry {
+                                label: label.to_string(),
+                                icon,
+                                action,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Normalize separators: strip leading, consecutive, and trailing dividers.
+    let mut rows = Vec::new();
+    let mut actions = Vec::new();
+    let mut prev_was_separator = true;
+    for entry in parsed {
+        match entry {
+            ParsedMenuItem::Separator => {
+                if !prev_was_separator {
+                    rows.push(NewBufferMenuRow::Separator);
+                    prev_was_separator = true;
+                }
+            }
+            ParsedMenuItem::Entry {
+                label,
+                icon,
+                action,
+            } => {
+                let selectable_index = actions.len();
+                actions.push(action.clone());
+                rows.push(NewBufferMenuRow::Item {
+                    label: label.into(),
+                    icon,
+                    selectable_index,
+                    action,
+                });
+                prev_was_separator = false;
+            }
+        }
+    }
+    if matches!(rows.last(), Some(NewBufferMenuRow::Separator)) {
+        rows.pop();
+    }
+    (rows, actions)
 }
 
 /// Connection status / kind of a section in the buffer switcher.
@@ -511,8 +903,14 @@ impl Editor {
         self.buffer_switcher.special_expanded = false;
     }
 
+    fn new_buffer_menu_fold(&mut self) {
+        self.new_buffer_menu.open = false;
+        self.new_buffer_menu.selected = None;
+    }
+
     pub(super) fn buffer_switcher_fold_menu(&mut self) {
         self.buffer_switcher_fold();
+        self.new_buffer_menu_fold();
     }
 
     /// Resolve the squircle [`TabIcon`] for a local or remote-proxy [`Document`].
@@ -1742,6 +2140,7 @@ impl Editor {
     /// sits below the fold.
     pub fn buffer_switcher_toggle(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.new_buffer_menu_fold();
         let opening = !self.buffer_switcher.open;
         self.buffer_switcher_fold();
         if opening {
@@ -1901,23 +2300,129 @@ impl Editor {
             .unwrap_or(filter.len())
     }
 
-    /// Whether the title-bar workspace/buffer switcher popover is currently
-    /// unfolded (and thus modal: editing keys belong to its search field).
+    /// Whether any title-bar dropdown popover (workspace/buffer switcher or
+    /// `+` new-buffer menu) is currently unfolded.
     pub(super) fn titlebar_dropdown_open(&self) -> bool {
-        self.buffer_switcher.open
+        self.buffer_switcher.open || self.new_buffer_menu.open
     }
 
-    /// Fold the open workspace/buffer switcher without selecting (backdrop
-    /// click, Escape, C-g).
+    /// Fold any open title-bar dropdown or context menu without selecting
+    /// (backdrop click, Escape, C-g).
     pub fn titlebar_dropdown_close(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.context_menu.take().is_some();
         if self.buffer_switcher.open {
             self.buffer_switcher_fold();
             changed = true;
         }
+        if self.new_buffer_menu.open {
+            self.new_buffer_menu_fold();
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
+    }
+
+    // --- Title-bar `+` hold-click new-buffer dropdown menu -------------------
+
+    /// Refresh the cached list of installed AI coding agents for the `+` menu.
+    fn new_buffer_menu_refresh_agents(&mut self) {
+        #[cfg(test)]
+        if let Some(override_agents) = &self.new_buffer_menu.test_agents_override {
+            self.new_buffer_menu.detected_agents = override_agents.clone();
+            return;
+        }
+        self.new_buffer_menu.detected_agents = detect_installed_agents();
+    }
+
+    /// Pin the detected coding agents list in unit/UI tests so results are
+    /// independent of the host machine's `PATH`.
+    #[cfg(test)]
+    pub(crate) fn new_buffer_menu_set_detected_agents_for_test(
+        &mut self,
+        agents: Vec<(AiAgent, String)>,
+    ) {
+        self.new_buffer_menu.detected_agents = agents.clone();
+        self.new_buffer_menu.test_agents_override = Some(agents);
+    }
+
+    /// Whether the title-bar `+` new-buffer dropdown menu is currently open.
+    pub fn new_buffer_menu_is_open(&self) -> bool {
+        self.new_buffer_menu.open
+    }
+
+    /// Open the title-bar `+` hold-click new-buffer dropdown menu. Returns
+    /// `true` if the menu opened (i.e. it contains at least one selectable item).
+    pub fn new_buffer_menu_open(&mut self, cx: &mut Context<Self>) -> bool {
+        self.context_menu = None;
+        self.buffer_switcher_fold();
+        self.new_buffer_menu_refresh_agents();
+        let spec = cx
+            .global::<crate::settings::Settings>()
+            .new_buffer_menu_raw();
+        let (_, actions) =
+            resolve_new_buffer_menu_rows(spec, &self.new_buffer_menu.detected_agents);
+        if actions.is_empty() {
+            self.new_buffer_menu_fold();
+            cx.notify();
+            return false;
+        }
+        self.new_buffer_menu.open = true;
+        self.new_buffer_menu.selected = None;
+        cx.notify();
+        true
+    }
+
+    /// Close the title-bar `+` new-buffer dropdown menu if open.
+    pub fn new_buffer_menu_close(&mut self, cx: &mut Context<Self>) {
+        if self.new_buffer_menu.open {
+            self.new_buffer_menu_fold();
+            cx.notify();
+        }
+    }
+
+    /// Build the render snapshot for the title-bar `+` hold-click menu.
+    pub fn new_buffer_menu_view(&self, cx: &gpui::App) -> NewBufferMenuView {
+        if !self.new_buffer_menu.open {
+            return NewBufferMenuView {
+                open: false,
+                selected: None,
+                rows: Vec::new(),
+            };
+        }
+        let spec = cx
+            .global::<crate::settings::Settings>()
+            .new_buffer_menu_raw();
+        let (rows, actions) =
+            resolve_new_buffer_menu_rows(spec, &self.new_buffer_menu.detected_agents);
+        let selected = if actions.is_empty() {
+            None
+        } else {
+            self.new_buffer_menu
+                .selected
+                .map(|s| s.min(actions.len() - 1))
+        };
+        NewBufferMenuView {
+            open: true,
+            selected,
+            rows,
+        }
+    }
+
+    /// Activate selectable row `selectable_index` in the `+` new-buffer menu,
+    /// closing the menu and creating the chosen buffer in a new workspace tab.
+    pub fn new_buffer_menu_activate(&mut self, selectable_index: usize, cx: &mut Context<Self>) {
+        let spec = cx
+            .global::<crate::settings::Settings>()
+            .new_buffer_menu_raw();
+        let (_, actions) =
+            resolve_new_buffer_menu_rows(spec, &self.new_buffer_menu.detected_agents);
+        let Some(action) = actions.get(selectable_index).cloned() else {
+            self.new_buffer_menu_close(cx);
+            return;
+        };
+        self.new_buffer_menu_fold();
+        self.new_workspace_tab_with_action(action, cx);
     }
 
     /// Typed text while the buffer switcher is open (routed from the IME).
@@ -1984,9 +2489,33 @@ impl Editor {
         cx.notify();
     }
 
-    /// Move the keyboard selection by `delta` within the filtered rows,
-    /// scrolling to keep the selected row in view.
+    /// Move the keyboard selection by `delta` within the active title-bar
+    /// dropdown, scrolling to keep the selected row in view when needed.
     pub(super) fn titlebar_dropdown_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.new_buffer_menu.open {
+            let spec = cx
+                .global::<crate::settings::Settings>()
+                .new_buffer_menu_raw();
+            let (_, actions) =
+                resolve_new_buffer_menu_rows(spec, &self.new_buffer_menu.detected_agents);
+            if actions.is_empty() {
+                return;
+            }
+            let max = actions.len() - 1;
+            let next = match self.new_buffer_menu.selected {
+                None => {
+                    if delta < 0 {
+                        max
+                    } else {
+                        0
+                    }
+                }
+                Some(s) => s.min(max).saturating_add_signed(delta).min(max),
+            };
+            self.new_buffer_menu.selected = Some(next);
+            cx.notify();
+            return;
+        }
         if !self.buffer_switcher.open {
             return;
         }
@@ -2022,9 +2551,26 @@ impl Editor {
         cx.notify();
     }
 
-    /// Enter: pick the keyboard-selected row, or — with no selection but a
-    /// non-empty filter — the top match.
+    /// Enter: pick the keyboard-selected row in the open title-bar dropdown
+    /// (or — in the buffer switcher with a non-empty filter — the top match).
     pub(super) fn titlebar_dropdown_select_current(&mut self, cx: &mut Context<Self>) {
+        if self.new_buffer_menu.open {
+            let spec = cx
+                .global::<crate::settings::Settings>()
+                .new_buffer_menu_raw();
+            let (_, actions) =
+                resolve_new_buffer_menu_rows(spec, &self.new_buffer_menu.detected_agents);
+            if actions.is_empty() {
+                return;
+            }
+            let target = self
+                .new_buffer_menu
+                .selected
+                .map(|s| s.min(actions.len() - 1))
+                .unwrap_or(0);
+            self.new_buffer_menu_activate(target, cx);
+            return;
+        }
         if !self.buffer_switcher.open {
             return;
         }
@@ -3066,6 +3612,201 @@ mod tests {
                 .map(|t| t.label.to_string())
                 .collect();
             assert_eq!(after, vec!["main.rs", "zsh · macros"]);
+        });
+    }
+
+    #[test]
+    fn new_buffer_menu_defaults_core_buffers_and_separated_agents() {
+        // With installed agents: core 4 buffers, one horizontal separator, then agents.
+        let agents = vec![
+            (AiAgent::Claude, "claude".to_string()),
+            (AiAgent::Codex, "codex".to_string()),
+        ];
+        let (rows, actions) = resolve_new_buffer_menu_rows(None, &agents);
+        assert_eq!(rows.len(), 7);
+        assert_eq!(actions.len(), 6);
+        assert!(matches!(
+            &rows[0],
+            NewBufferMenuRow::Item { label, icon: TabIcon::File, selectable_index: 0, action: NewBufferMenuAction::NewEmptyBuffer }
+            if label.as_ref() == "New Text Buffer"
+        ));
+        assert!(matches!(
+            &rows[1],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Terminal, selectable_index: 1, action: NewBufferMenuAction::Terminal }
+            if label.as_ref() == "Terminal"
+        ));
+        assert!(matches!(
+            &rows[2],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Grid, selectable_index: 2, action: NewBufferMenuAction::NewGridBuffer }
+            if label.as_ref() == "Spreadsheet"
+        ));
+        assert!(matches!(
+            &rows[3],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Macros, selectable_index: 3, action: NewBufferMenuAction::Scratch }
+            if label.as_ref() == "Scratch"
+        ));
+        assert_eq!(rows[4], NewBufferMenuRow::Separator);
+        assert!(matches!(
+            &rows[5],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Claude, selectable_index: 4, action: NewBufferMenuAction::TermProgram(p) }
+            if label.as_ref() == "Claude" && p == "claude"
+        ));
+        assert!(matches!(
+            &rows[6],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Codex, selectable_index: 5, action: NewBufferMenuAction::TermProgram(p) }
+            if label.as_ref() == "Codex" && p == "codex"
+        ));
+
+        // With no installed agents: trailing separator is stripped automatically.
+        let (rows_no_agents, actions_no_agents) = resolve_new_buffer_menu_rows(None, &[]);
+        assert_eq!(rows_no_agents.len(), 4);
+        assert_eq!(actions_no_agents.len(), 4);
+        assert!(
+            rows_no_agents
+                .iter()
+                .all(|r| !matches!(r, NewBufferMenuRow::Separator)),
+            "expected no dangling separator when no coding agents are detected"
+        );
+    }
+
+    #[gpui::test]
+    fn new_buffer_menu_scheme_configuration_supports_groups_separators_and_hashes(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.new_buffer_menu_set_detected_agents_for_test(vec![(
+                AiAgent::Antigravity,
+                "agy".to_string(),
+            )]);
+            e.run_script_blocking(
+                r#"
+                (set-option "new-buffer-menu"
+                  (list
+                    'separator
+                    (list "Blank" 'new-empty-buffer)
+                    (list "Sheet" "grid" 'new-grid-buffer)
+                    'separator
+                    "---"
+                    (hash 'label "Git Status" 'icon "git" 'command 'magit-status)
+                    (hash 'label "Monitor" 'icon "terminal" 'program "htop")
+                    (list "Notes" "org" 'open-file "/tmp/notes.org")
+                    (hash 'type 'separator)
+                    'agents
+                    'separator))
+                "#,
+                cx,
+            );
+            assert!(e.new_buffer_menu_open(cx));
+            let view = e.new_buffer_menu_view(cx);
+            assert!(view.open);
+            // Leading, duplicate, and trailing separators are normalized:
+            // [Blank, Sheet, Sep, Git Status, Monitor, Notes, Sep, Antigravity]
+            assert_eq!(view.rows.len(), 8);
+            assert!(matches!(
+                &view.rows[0],
+                NewBufferMenuRow::Item { label, icon: TabIcon::File, selectable_index: 0, action: NewBufferMenuAction::NewEmptyBuffer }
+                if label.as_ref() == "Blank"
+            ));
+            assert!(matches!(
+                &view.rows[1],
+                NewBufferMenuRow::Item { label, icon: TabIcon::Grid, selectable_index: 1, action: NewBufferMenuAction::NewGridBuffer }
+                if label.as_ref() == "Sheet"
+            ));
+            assert_eq!(view.rows[2], NewBufferMenuRow::Separator);
+            assert!(matches!(
+                &view.rows[3],
+                NewBufferMenuRow::Item { label, icon: TabIcon::Git, selectable_index: 2, action: NewBufferMenuAction::Command { name, arg: None } }
+                if label.as_ref() == "Git Status" && name == "magit-status"
+            ));
+            assert!(matches!(
+                &view.rows[4],
+                NewBufferMenuRow::Item { label, icon: TabIcon::Terminal, selectable_index: 3, action: NewBufferMenuAction::TermProgram(p) }
+                if label.as_ref() == "Monitor" && p == "htop"
+            ));
+            assert!(matches!(
+                &view.rows[5],
+                NewBufferMenuRow::Item { label, icon: TabIcon::Org, selectable_index: 4, action: NewBufferMenuAction::Command { name, arg: Some(a) } }
+                if label.as_ref() == "Notes" && name == "open-file" && a == "/tmp/notes.org"
+            ));
+            assert_eq!(view.rows[6], NewBufferMenuRow::Separator);
+            assert!(matches!(
+                &view.rows[7],
+                NewBufferMenuRow::Item { label, icon: TabIcon::Antigravity, selectable_index: 5, action: NewBufferMenuAction::TermProgram(p) }
+                if label.as_ref() == "Antigravity" && p == "agy"
+            ));
+
+            // Extending `(default-new-buffer-menu)` from `scheme/core.scm` keeps
+            // the core buffers + separated coding agents and appends custom groups.
+            e.run_script_blocking(include_str!("../../scheme/core.scm"), cx);
+            e.run_script_blocking(
+                r#"
+                (set-option "new-buffer-menu"
+                  (append (default-new-buffer-menu)
+                          (list 'separator
+                                (list "Git Status" "git" 'magit-status))))
+                "#,
+                cx,
+            );
+            let extended = e.new_buffer_menu_view(cx);
+            // [New Text Buffer, Terminal, Spreadsheet, Scratch, Sep, Antigravity, Sep, Git Status]
+            assert_eq!(extended.rows.len(), 8);
+            assert_eq!(extended.rows[4], NewBufferMenuRow::Separator);
+            assert_eq!(extended.rows[6], NewBufferMenuRow::Separator);
+            assert!(matches!(
+                &extended.rows[7],
+                NewBufferMenuRow::Item { label, icon: TabIcon::Git, selectable_index: 5, action: NewBufferMenuAction::Command { name, arg: None } }
+                if label.as_ref() == "Git Status" && name == "magit-status"
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn new_buffer_menu_activates_items_in_new_workspace_tabs_and_supports_keys(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.new_buffer_menu_set_detected_agents_for_test(vec![]);
+            // Start with a Primary file buffer in workspace tab 1.
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            assert_eq!(e.workspace_tabs.len(), 1);
+
+            // Open menu and pick "Spreadsheet" (index 2) via keyboard navigation.
+            assert!(e.new_buffer_menu_open(cx));
+            assert!(e.titlebar_dropdown_open());
+            e.titlebar_dropdown_move(1, cx); // -> 0 (New Text Buffer)
+            e.titlebar_dropdown_move(1, cx); // -> 1 (Terminal)
+            e.titlebar_dropdown_move(1, cx); // -> 2 (Spreadsheet)
+            assert_eq!(e.new_buffer_menu_view(cx).selected, Some(2));
+            e.titlebar_dropdown_select_current(cx);
+
+            assert!(!e.new_buffer_menu_is_open());
+            assert_eq!(e.workspace_tabs.len(), 2);
+            assert_eq!(e.active.name, "[Spreadsheet]");
+            assert!(e.active.grid.is_some());
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+            assert_eq!(e.tab_icon_for_doc(&e.active), TabIcon::Grid);
+
+            // Open menu again and activate "New Text Buffer" (index 0).
+            assert!(e.new_buffer_menu_open(cx));
+            e.new_buffer_menu_activate(0, cx);
+            assert_eq!(e.workspace_tabs.len(), 3);
+            assert_eq!(e.active.name, "[No Name]");
+
+            // Open menu and activate "Scratch" (index 3).
+            assert!(e.new_buffer_menu_open(cx));
+            e.new_buffer_menu_activate(3, cx);
+            assert_eq!(e.workspace_tabs.len(), 4);
+            assert_eq!(e.active.name, "*scratch*");
+
+            // Opening menu and closing via `titlebar_dropdown_close` leaves tabs untouched.
+            assert!(e.new_buffer_menu_open(cx));
+            e.titlebar_dropdown_close(cx);
+            assert!(!e.new_buffer_menu_is_open());
+            assert_eq!(e.workspace_tabs.len(), 4);
         });
     }
 }

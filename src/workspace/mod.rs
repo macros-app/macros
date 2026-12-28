@@ -116,6 +116,21 @@ pub struct Workspace {
     /// switcher pill, captured in tests to verify its width matches the tabs.
     #[cfg(test)]
     switcher_trigger_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Last painted window bounds of the title-bar `+` new-workspace button,
+    /// used to distinguish releasing on `+` (keep menu open) vs. releasing on
+    /// the backdrop outside `+` (dismiss menu) after a hold-click.
+    new_tab_button_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Last painted window bounds of each selectable item in the `+` dropdown
+    /// menu (by `selectable_index`), captured in tests for drag-release tests.
+    #[cfg(test)]
+    new_buffer_menu_item_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// True while left mouse is pressed on `+` waiting for the hold timer.
+    new_tab_hold_pending: bool,
+    /// Monotonic token cancelling stale `+` hold-click timers.
+    new_tab_hold_seq: u64,
+    /// True after a press-and-hold on `+` opened the dropdown and before the
+    /// mouse button has been released (enables press-drag-release selection).
+    new_tab_menu_opened_by_hold: bool,
     /// Index of the title-bar tab whose hover popover is currently shown.
     hovered_tab_popover: Option<usize>,
     /// Whether the pointer is currently over the hovered tab pill itself.
@@ -148,6 +163,12 @@ impl Workspace {
             tab_pill_bounds: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(test)]
             switcher_trigger_bounds: Rc::new(RefCell::new(None)),
+            new_tab_button_bounds: Rc::new(RefCell::new(None)),
+            #[cfg(test)]
+            new_buffer_menu_item_bounds: Rc::new(RefCell::new(HashMap::new())),
+            new_tab_hold_pending: false,
+            new_tab_hold_seq: 0,
+            new_tab_menu_opened_by_hold: false,
             hovered_tab_popover: None,
             tab_pill_hovered: None,
             tab_popover_hovered: false,
@@ -415,6 +436,7 @@ impl Render for Workspace {
             .editor
             .read(cx)
             .buffer_switcher_view(buffer_switcher_max_h);
+        let new_buffer_menu = self.editor.read(cx).new_buffer_menu_view(cx);
         let titlebar_tabs = self.editor.read(cx).titlebar_tabs();
         if let Some((active_idx, active_tab)) =
             titlebar_tabs.iter().enumerate().find(|(_, tab)| tab.active)
@@ -617,7 +639,22 @@ impl Render for Workspace {
                 row = row.child(pill);
             }
             if !buffer_switcher.trigger_remote {
-                row = row.child(self.render_new_workspace_tab_button(colors, cx));
+                let mut new_tab_slot = div()
+                    .occlude()
+                    .flex_none()
+                    .relative()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(self.render_new_workspace_tab_button(&new_buffer_menu, colors, cx));
+                if new_buffer_menu.open {
+                    new_tab_slot = new_tab_slot.child(self.render_new_buffer_menu(
+                        &new_buffer_menu,
+                        colors,
+                        cx,
+                    ));
+                }
+                row = row.child(new_tab_slot);
             }
             if cfg!(target_os = "windows") {
                 row = row.child(
@@ -664,9 +701,25 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .bg(frame_fill)
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _ev, _window, _cx| {
+                    // Cancel any pending `+` hold timer if the pointer dragged
+                    // off the `+` button and released elsewhere in the window.
+                    this.cancel_new_tab_hold();
+                    this.new_tab_menu_opened_by_hold = false;
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
                 if this.has_open_app_menu() && ev.keystroke.key == "escape" {
                     this.close_app_menu(cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape"
+                    && this.editor.read(cx).new_buffer_menu_is_open()
+                {
+                    this.new_tab_menu_opened_by_hold = false;
+                    this.editor
+                        .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
                     cx.stop_propagation();
                 }
             }))
@@ -700,7 +753,7 @@ impl Render for Workspace {
                 .child(self.render_context_menu(menu, window.viewport_size(), colors, cx));
         } else if self.has_open_app_menu() {
             root = root.child(self.render_app_menubar_backdrop(cx));
-        } else if buffer_switcher.open {
+        } else if buffer_switcher.open || new_buffer_menu.open {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));
         } else if let Some(popover) = self.render_tab_hover_popover(&titlebar_tabs, colors, cx) {
             root = root.child(popover);

@@ -174,6 +174,7 @@ enum Kind {
     Int,
     Float,
     Str,
+    List,
 }
 
 /// An option's default — the value its getter returns while it is unset (or
@@ -185,6 +186,7 @@ enum DefaultValue {
     Int(i64),
     Float(f64),
     Str(&'static str),
+    List,
 }
 
 /// One known option: its user-facing name, default (and so declared type),
@@ -205,6 +207,7 @@ impl OptionSpec {
             DefaultValue::Int(_) => Kind::Int,
             DefaultValue::Float(_) => Kind::Float,
             DefaultValue::Str(_) => Kind::Str,
+            DefaultValue::List => Kind::List,
         }
     }
 }
@@ -240,6 +243,15 @@ const fn text(name: &'static str, default: &'static str) -> OptionSpec {
     OptionSpec {
         name,
         default: DefaultValue::Str(default),
+        min: None,
+        max: None,
+    }
+}
+
+const fn list(name: &'static str) -> OptionSpec {
+    OptionSpec {
+        name,
+        default: DefaultValue::List,
         min: None,
         max: None,
     }
@@ -285,6 +297,7 @@ const OPTIONS: &[OptionSpec] = &[
     float("terminal-line-height", 0.0, Some(0.0), Some(200.0)),
     text("terminal-passthrough-keys", "alt-x alt-:"),
     text("startup-buffer", "welcome"),
+    list("new-buffer-menu"),
     flag("restore-last-opened-files", false),
     text("split-action", "term"),
     flag("completion-auto", true),
@@ -481,6 +494,10 @@ fn coerce(
             OptionValue::Symbol(s) => s.clone(),
             _ => return None,
         }),
+        Kind::List => match raw {
+            OptionValue::List(items) => OptionValue::List(items.clone()),
+            _ => return None,
+        },
     })
 }
 
@@ -509,6 +526,15 @@ impl Settings {
     /// or `None` if it has not been explicitly set.
     pub fn get_raw(&self, key: &str) -> Option<&OptionValue> {
         self.values.get(key)
+    }
+
+    /// User-configured Scheme list for the title-bar `+` hold-click menu
+    /// (`new-buffer-menu`), or `None` when unset (built-in default).
+    pub fn new_buffer_menu_raw(&self) -> Option<&[OptionValue]> {
+        match self.values.get("new-buffer-menu") {
+            Some(OptionValue::List(items)) => Some(items.as_slice()),
+            _ => None,
+        }
     }
 
     /// Set an option, coercing the raw value to the option's declared type. A
@@ -1103,6 +1129,8 @@ mod tests {
         assert!(!s.terminal_bold_is_bright());
         assert!(KNOWN_OPTIONS.contains(&"startup-buffer"));
         assert_eq!(s.startup_buffer(), "welcome");
+        assert!(KNOWN_OPTIONS.contains(&"new-buffer-menu"));
+        assert!(s.new_buffer_menu_raw().is_none());
         assert!(KNOWN_OPTIONS.contains(&"restore-last-opened-files"));
         assert!(!s.restore_last_opened_files());
         assert_eq!(s.completion_style(), CompletionStyle::Popup);

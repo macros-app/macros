@@ -173,6 +173,60 @@ impl TabIcon {
             AiAgent::OpenCode => Self::OpenCode,
         }
     }
+
+    /// Resolve an icon by name (case-insensitive, used by Scheme-configurable
+    /// menus such as `new-buffer-menu`). Accepts every [`TabIcon`] variant name
+    /// plus common buffer/mode aliases.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        let norm = lower.trim_start_matches(':');
+        match norm {
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "claude" | "claude-code" => Some(Self::Claude),
+            "cursor" | "cursor-agent" => Some(Self::Cursor),
+            "codex" => Some(Self::Codex),
+            "gemini" => Some(Self::Gemini),
+            "copilot" => Some(Self::Copilot),
+            "aider" => Some(Self::Aider),
+            "opencode" => Some(Self::OpenCode),
+            "terminal" | "term" | "shell" | "eshell" => Some(Self::Terminal),
+            "macros" | "scratch" | "welcome" | "anvil" | "ibuffer" | "multiplexer" => {
+                Some(Self::Macros)
+            }
+            "rust" | "rs" => Some(Self::Rust),
+            "python" | "py" => Some(Self::Python),
+            "typescript" | "ts" | "tsx" => Some(Self::TypeScript),
+            "javascript" | "js" | "jsx" => Some(Self::JavaScript),
+            "scheme" | "steel" | "scm" | "lisp" => Some(Self::Scheme),
+            "c" => Some(Self::C),
+            "cpp" | "c++" => Some(Self::Cpp),
+            "go" | "golang" => Some(Self::Go),
+            "zig" => Some(Self::Zig),
+            "java" => Some(Self::Java),
+            "ruby" | "rb" => Some(Self::Ruby),
+            "lua" => Some(Self::Lua),
+            "html" | "xml" => Some(Self::Html),
+            "css" | "scss" => Some(Self::Css),
+            "json" => Some(Self::Json),
+            "config" | "toml" | "yaml" | "yml" => Some(Self::Config),
+            "sql" => Some(Self::Sql),
+            "markdown" | "md" => Some(Self::Markdown),
+            "org" | "org-agenda" => Some(Self::Org),
+            "grid" | "spreadsheet" | "sheet" | "csv" | "xlsx" => Some(Self::Grid),
+            "hex" | "hexl" | "binary" => Some(Self::Hex),
+            "git" | "magit" | "diff" | "ediff" => Some(Self::Git),
+            "folder" | "dired" | "dir" | "directory" => Some(Self::Folder),
+            "search" | "grep" | "occur" => Some(Self::Search),
+            "web" | "browser" | "skim" | "feeds" => Some(Self::Web),
+            "help" | "docs" | "doc" => Some(Self::Help),
+            "debug" | "dap" | "compile" => Some(Self::Debug),
+            "image" | "plot" | "chart" => Some(Self::Image),
+            "code" => Some(Self::Code),
+            "text" | "txt" => Some(Self::Text),
+            "file" | "buffer" | "empty" => Some(Self::File),
+            _ => None,
+        }
+    }
 }
 
 type ScaledIconCache = HashMap<(TabIcon, u32), Arc<RenderImage>>;
@@ -1029,5 +1083,20 @@ mod tests {
             }),
             TabIcon::File
         );
+    }
+
+    #[test]
+    fn tab_icon_from_name_parses_variants_and_aliases() {
+        assert_eq!(TabIcon::from_name("file"), Some(TabIcon::File));
+        assert_eq!(TabIcon::from_name("Terminal"), Some(TabIcon::Terminal));
+        assert_eq!(TabIcon::from_name("spreadsheet"), Some(TabIcon::Grid));
+        assert_eq!(TabIcon::from_name(":grid"), Some(TabIcon::Grid));
+        assert_eq!(TabIcon::from_name("scratch"), Some(TabIcon::Macros));
+        assert_eq!(TabIcon::from_name("claude"), Some(TabIcon::Claude));
+        assert_eq!(TabIcon::from_name("agy"), Some(TabIcon::Antigravity));
+        assert_eq!(TabIcon::from_name("magit"), Some(TabIcon::Git));
+        assert_eq!(TabIcon::from_name("dired"), Some(TabIcon::Folder));
+        assert_eq!(TabIcon::from_name("browser"), Some(TabIcon::Web));
+        assert_eq!(TabIcon::from_name("unknown-icon-xyz"), None);
     }
 }

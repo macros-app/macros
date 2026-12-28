@@ -10,8 +10,8 @@ use gpui::{
 
 use crate::editor::{
     BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT, BUFFER_SWITCHER_ROW_HEIGHT,
-    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus, BufferSwitcherView, TitlebarTab,
-    TitlebarTabTarget,
+    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus, BufferSwitcherView, NewBufferMenuRow,
+    NewBufferMenuView, TitlebarTab, TitlebarTabTarget,
 };
 
 use super::*;
@@ -24,6 +24,9 @@ const TITLEBAR_TAB_WIDTH: f32 = 216.0;
 const TITLEBAR_TAB_GAP: f32 = 4.0;
 /// Horizontal padding (px) at the edges of the title-bar buffer tab strip.
 const TITLEBAR_TAB_STRIP_PAD_X: f32 = 2.0;
+/// Press-and-hold duration before the title-bar `+` button unfolds the
+/// new-buffer dropdown menu instead of immediately creating a default tab.
+const NEW_TAB_HOLD_DELAY: Duration = Duration::from_millis(280);
 
 impl Workspace {
     /// Shared glass capsule Oklab gradient and shadows for title-bar pill controls.
@@ -337,10 +340,20 @@ impl Workspace {
         .detach();
     }
 
-    /// Top-right "+" button in the title bar: adds a new workspace tab group
-    /// defaulting to the configured `startup-buffer`.
+    /// Cancel any in-flight press-and-hold timer on the title-bar `+` button.
+    pub(super) fn cancel_new_tab_hold(&mut self) {
+        self.new_tab_hold_seq = self.new_tab_hold_seq.wrapping_add(1);
+        self.new_tab_hold_pending = false;
+    }
+
+    /// Top-right "+" button in the title bar:
+    /// - Quick left-click adds a new workspace tab group defaulting to the
+    ///   configured `startup-buffer`.
+    /// - Press-and-hold (or right-click) unfolds the Scheme-configurable
+    ///   new-buffer dropdown menu (`new-buffer-menu`).
     pub(super) fn render_new_workspace_tab_button(
         &self,
+        menu: &NewBufferMenuView,
         _colors: Colors,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -350,16 +363,117 @@ impl Workspace {
         let pill_bg = theme.title_bar_pill_bg();
         let dark = pill_bg.lightness < 0.5;
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
-        let icon_color = foreground.opacity(0.75);
+        let icon_color = if menu.open {
+            foreground
+        } else {
+            foreground.opacity(0.75)
+        };
+        let bounds_tracker = {
+            let bounds_slot = self.new_tab_button_bounds.clone();
+            gpui::canvas(
+                move |bounds, _window, _cx| {
+                    *bounds_slot.borrow_mut() = Some(bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        };
+
+        let on_left_down = cx.listener(|this, _ev, _window, cx| {
+            this.dismiss_app_menu();
+            this.dismiss_tab_hover_popover();
+            if this.editor.read(cx).new_buffer_menu_is_open() {
+                this.cancel_new_tab_hold();
+                this.new_tab_menu_opened_by_hold = false;
+                this.editor
+                    .update(cx, |editor, cx| editor.new_buffer_menu_close(cx));
+                cx.stop_propagation();
+                return;
+            }
+            this.editor
+                .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
+            this.new_tab_hold_seq = this.new_tab_hold_seq.wrapping_add(1);
+            let seq = this.new_tab_hold_seq;
+            this.new_tab_hold_pending = true;
+            this.new_tab_menu_opened_by_hold = false;
+            let timer = cx.background_executor().timer(NEW_TAB_HOLD_DELAY);
+            cx.spawn(async move |ws, cx| {
+                timer.await;
+                let _ = ws.update(cx, |this, cx| {
+                    if this.new_tab_hold_pending && this.new_tab_hold_seq == seq {
+                        this.new_tab_hold_pending = false;
+                        let opened = this
+                            .editor
+                            .update(cx, |editor, cx| editor.new_buffer_menu_open(cx));
+                        this.new_tab_menu_opened_by_hold = opened;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            cx.stop_propagation();
+        });
+
+        let on_left_up = cx.listener(|this, _ev, _window, cx| {
+            if this.new_tab_hold_pending {
+                this.cancel_new_tab_hold();
+                this.new_tab_menu_opened_by_hold = false;
+                this.editor
+                    .update(cx, |editor, cx| editor.new_workspace_tab(cx));
+            } else if this.new_tab_menu_opened_by_hold {
+                // Released right on `+` after the menu unfolded: keep the menu
+                // open so the user can click an item or use arrow keys.
+                this.new_tab_menu_opened_by_hold = false;
+            }
+            cx.stop_propagation();
+        });
+
+        let on_right_down = cx.listener(|this, _ev, _window, cx| {
+            this.dismiss_app_menu();
+            this.dismiss_tab_hover_popover();
+            this.cancel_new_tab_hold();
+            this.new_tab_menu_opened_by_hold = false;
+            if this.editor.read(cx).new_buffer_menu_is_open() {
+                this.editor
+                    .update(cx, |editor, cx| editor.new_buffer_menu_close(cx));
+            } else {
+                this.editor
+                    .update(cx, |editor, cx| editor.new_buffer_menu_open(cx));
+            }
+            cx.stop_propagation();
+        });
+
         if glass {
             let group_name: SharedString = "titlebar-new-tab-group".into();
             let hover_rim =
                 crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Hover);
+            let active_rim =
+                crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Active);
             let hover_fill =
                 crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Hover);
-            return div()
+            let hover_shadows = shadows.clone();
+            let mut inner = div()
+                .size_full()
+                .rounded(px(7.))
+                .rounded_smoothing_ios()
+                .flex()
+                .items_center()
+                .justify_center()
+                .group_hover(group_name.clone(), move |style| style.bg(hover_fill))
+                .child(
+                    gpui::svg()
+                        .path("icons/plus.svg")
+                        .size(px(15.))
+                        .text_color(icon_color),
+                );
+            if menu.open {
+                inner = inner.bg(pill_fill);
+            }
+            let mut btn = div()
                 .id("titlebar-new-workspace-tab")
-                .group(group_name.clone())
+                .group(group_name)
+                .relative()
                 .occlude()
                 .flex_none()
                 .size(px(30.))
@@ -368,36 +482,21 @@ impl Workspace {
                 .rounded_smoothing_ios()
                 .bg(gpui::transparent_black())
                 .cursor(gpui::CursorStyle::PointingHand)
-                .hover(move |style| style.bg(hover_rim).shadow(shadows.clone()))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _ev, _window, cx| {
-                        this.dismiss_app_menu();
-                        this.dismiss_tab_hover_popover();
-                        this.editor
-                            .update(cx, |editor, cx| editor.new_workspace_tab(cx));
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(7.))
-                        .rounded_smoothing_ios()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .group_hover(group_name, move |style| style.bg(hover_fill))
-                        .child(
-                            gpui::svg()
-                                .path("icons/plus.svg")
-                                .size(px(15.))
-                                .text_color(icon_color),
-                        ),
-                );
+                .hover(move |style| style.bg(hover_rim).shadow(hover_shadows.clone()))
+                .on_mouse_down(gpui::MouseButton::Left, on_left_down)
+                .on_mouse_up(gpui::MouseButton::Left, on_left_up)
+                .on_mouse_down(gpui::MouseButton::Right, on_right_down)
+                .child(bounds_tracker)
+                .child(inner);
+            if menu.open {
+                btn = btn.bg(active_rim).shadow(shadows);
+            }
+            return btn;
         }
-        div()
+        let hover_shadows = shadows.clone();
+        let mut btn = div()
             .id("titlebar-new-workspace-tab")
+            .relative()
             .occlude()
             .flex_none()
             .size(px(30.))
@@ -413,24 +512,182 @@ impl Workspace {
                 style
                     .bg(pill_fill)
                     .border_color(pill_border)
-                    .shadow(shadows.clone())
+                    .shadow(hover_shadows.clone())
             })
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _ev, _window, cx| {
-                    this.dismiss_app_menu();
-                    this.dismiss_tab_hover_popover();
-                    this.editor
-                        .update(cx, |editor, cx| editor.new_workspace_tab(cx));
-                    cx.stop_propagation();
-                }),
-            )
+            .on_mouse_down(gpui::MouseButton::Left, on_left_down)
+            .on_mouse_up(gpui::MouseButton::Left, on_left_up)
+            .on_mouse_down(gpui::MouseButton::Right, on_right_down)
+            .child(bounds_tracker)
             .child(
                 gpui::svg()
                     .path("icons/plus.svg")
                     .size(px(15.))
                     .text_color(icon_color),
-            )
+            );
+        if menu.open {
+            btn = btn.bg(pill_fill).border_color(pill_border).shadow(shadows);
+        }
+        btn
+    }
+
+    /// Floating dropdown menu anchored directly beneath the title-bar `+`
+    /// button when opened via press-and-hold (or right-click), listing
+    /// Scheme-configurable buffer types, horizontal group dividers, and
+    /// detected AI coding agents.
+    pub(super) fn render_new_buffer_menu(
+        &self,
+        view: &NewBufferMenuView,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.global::<Theme>();
+        let foreground = theme.foreground();
+        let mut hairline = colors.dim;
+        hairline.alpha *= 0.38;
+        let mut hover_bg = colors.dim;
+        hover_bg.alpha = 0.16;
+        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let dark = crate::glass::is_dark(colors.mode_line_bg);
+        let row_hover_bg = if glass {
+            crate::glass::interactive_row_hover_bg(colors.dim, dark)
+        } else {
+            hover_bg.into()
+        };
+
+        #[cfg(test)]
+        self.new_buffer_menu_item_bounds.borrow_mut().clear();
+
+        let mut panel = div()
+            .min_w(px(212.))
+            .max_w(px(280.))
+            .py(px(5.))
+            .flex()
+            .flex_col()
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_size(px(12.5))
+            .text_color(foreground)
+            .on_scroll_wheel(|_ev, _window, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Left, |_ev, _window, cx| {
+                cx.stop_propagation()
+            })
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.new_tab_menu_opened_by_hold = false;
+                    cx.stop_propagation();
+                }),
+            );
+
+        if !glass {
+            panel = panel
+                .bg(colors.mode_line_bg)
+                .border_1()
+                .border_color(hairline)
+                .rounded_lg()
+                .shadow_md();
+        }
+
+        for row in &view.rows {
+            match row {
+                NewBufferMenuRow::Separator => {
+                    panel = panel.child(div().my(px(4.)).mx(px(8.)).h(px(1.)).bg(hairline));
+                }
+                NewBufferMenuRow::Item {
+                    label,
+                    icon,
+                    selectable_index,
+                    ..
+                } => {
+                    let sel_idx = *selectable_index;
+                    let is_selected = view.selected == Some(sel_idx);
+                    #[cfg(test)]
+                    let item_bounds_tracker = {
+                        let map = self.new_buffer_menu_item_bounds.clone();
+                        gpui::canvas(
+                            move |bounds, _window, _cx| {
+                                map.borrow_mut().insert(sel_idx, bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    };
+                    let mut item = div()
+                        .id(("titlebar-new-buffer-menu-item", sel_idx))
+                        .relative()
+                        .mx(px(5.))
+                        .px(px(8.))
+                        .h(px(28.))
+                        .rounded(px(6.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .hover(move |style| style.bg(row_hover_bg))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.new_tab_menu_opened_by_hold = false;
+                                this.editor.update(cx, |editor, cx| {
+                                    editor.new_buffer_menu_activate(sel_idx, cx)
+                                });
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_up(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                if this.new_tab_menu_opened_by_hold {
+                                    this.new_tab_menu_opened_by_hold = false;
+                                    this.editor.update(cx, |editor, cx| {
+                                        editor.new_buffer_menu_activate(sel_idx, cx)
+                                    });
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(crate::tab_icons::render_tab_icon(*icon, 18., false))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(foreground)
+                                .child(label.clone()),
+                        );
+                    #[cfg(test)]
+                    {
+                        item = item.child(item_bounds_tracker);
+                    }
+                    if is_selected {
+                        item = item.bg(row_hover_bg);
+                    }
+                    panel = panel.child(item);
+                }
+            }
+        }
+
+        let panel_shell = if glass {
+            crate::glass::floating_glass_panel(panel, colors.mode_line_bg, px(12.), dark)
+        } else {
+            panel
+        };
+
+        gpui::deferred(
+            div()
+                .occlude()
+                .absolute()
+                .top(TITLE_BAR_HEIGHT - px(2.))
+                .right_0()
+                .child(panel_shell),
+        )
+        .priority(2)
+        .into_any_element()
     }
 
     /// One workspace / buffer pill tab in the title bar. Active tab gets the
@@ -1446,8 +1703,9 @@ impl Workspace {
     }
 
     /// The full-window transparent backdrop behind an unfolded title-bar
-    /// workspace switcher: folds it on any stray click. Rendered as the
-    /// workspace root's last child so it covers the editor area.
+    /// dropdown (workspace switcher or `+` new-buffer menu): folds it on any
+    /// stray click, or when releasing a press-and-hold drag outside both the
+    /// dropdown panel and the `+` button itself.
     pub(super) fn render_titlebar_dropdown_backdrop(
         &self,
         cx: &mut Context<Self>,
@@ -1460,9 +1718,30 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
+                    this.new_tab_menu_opened_by_hold = false;
                     this.editor
                         .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
                     cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseUpEvent, _window, cx| {
+                    if this.new_tab_menu_opened_by_hold {
+                        this.new_tab_menu_opened_by_hold = false;
+                        // Releasing right on the `+` button itself keeps the
+                        // menu open for subsequent clicking or arrow-key nav;
+                        // releasing anywhere else off-menu dismisses it.
+                        let released_on_plus = this
+                            .new_tab_button_bounds
+                            .borrow()
+                            .is_some_and(|b| b.contains(&ev.position));
+                        if !released_on_plus {
+                            this.editor
+                                .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
+                        }
+                        cx.stop_propagation();
+                    }
                 }),
             )
             .into_any_element()
@@ -1787,5 +2066,181 @@ mod tests {
                 "expected Default tab width ({trigger_w}px) to match title-bar tab width ({tab_w}px) (glass={glass})"
             );
         }
+    }
+
+    #[gpui::test]
+    fn titlebar_plus_quick_click_vs_hold_click_menu(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        cx.update(|cx| {
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("scratch".into()),
+            );
+        });
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        // Start with one primary buffer so new workspace tabs create a 2nd tab.
+        ws.update(vcx, |w, cx| {
+            w.editor.update(cx, |e, cx| {
+                e.new_buffer_menu_set_detected_agents_for_test(vec![(
+                    crate::terminal_name::AiAgent::Claude,
+                    "claude".to_string(),
+                )]);
+                e.new_empty_buffer(cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let plus_bounds = ws
+            .read_with(vcx, |w, _| *w.new_tab_button_bounds.borrow())
+            .expect("+ button bounds recorded");
+        let plus_center = plus_bounds.center();
+
+        // 1. Quick click (down + immediate up before NEW_TAB_HOLD_DELAY):
+        //    does NOT open the menu, immediately creates a new workspace tab.
+        vcx.simulate_event(MouseDownEvent {
+            position: plus_center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: plus_center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let (menu_open, active_name) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (e.new_buffer_menu_is_open(), e.buffer_name().to_string())
+        });
+        assert!(!menu_open, "quick click must not open the hold-click menu");
+        assert_eq!(active_name, "*scratch*");
+
+        // 2. Hold click on `+`: down, advance clock past hold threshold -> menu opens;
+        //    release on `+` keeps the menu open; clicking "Spreadsheet" creates it.
+        vcx.simulate_event(MouseDownEvent {
+            position: plus_center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        assert!(
+            ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()),
+            "holding `+` past threshold should open the new-buffer dropdown menu"
+        );
+
+        // Release on `+` keeps the menu open.
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: plus_center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        assert!(
+            ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()),
+            "releasing on `+` after hold should leave the menu open for clicking"
+        );
+
+        // Click "Spreadsheet" (selectable_index 2).
+        let sheet_bounds = ws
+            .read_with(vcx, |w, _| {
+                w.new_buffer_menu_item_bounds.borrow().get(&2).copied()
+            })
+            .expect("Spreadsheet row bounds recorded");
+        vcx.simulate_event(MouseDownEvent {
+            position: sheet_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        let (menu_open, active_name) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (e.new_buffer_menu_is_open(), e.buffer_name().to_string())
+        });
+        assert!(!menu_open);
+        assert_eq!(active_name, "[Spreadsheet]");
+
+        // 3. Press-hold-drag-release: hold `+`, then release directly on
+        //    "New Text Buffer" (selectable_index 0) without a second click.
+        vcx.simulate_event(MouseDownEvent {
+            position: plus_center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        let text_item_bounds = ws
+            .read_with(vcx, |w, _| {
+                w.new_buffer_menu_item_bounds.borrow().get(&0).copied()
+            })
+            .expect("New Text Buffer row bounds recorded");
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: text_item_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let (menu_open, active_name) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (e.new_buffer_menu_is_open(), e.buffer_name().to_string())
+        });
+        assert!(!menu_open);
+        assert_eq!(active_name, "[No Name]<2>");
+
+        // 4. Hold `+`, then drag off into the editor backdrop and release:
+        //    dismisses the menu cleanly without creating a new buffer.
+        vcx.simulate_event(MouseDownEvent {
+            position: plus_center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        assert!(ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()));
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: point(px(40.), px(200.)),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let (menu_open, active_name) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (e.new_buffer_menu_is_open(), e.buffer_name().to_string())
+        });
+        assert!(
+            !menu_open,
+            "releasing off-menu after hold should dismiss it"
+        );
+        assert_eq!(active_name, "[No Name]<2>");
     }
 }

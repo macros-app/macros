@@ -231,6 +231,29 @@ impl Editor {
         self.grid_fire_load();
     }
 
+    /// Create and switch to a fresh empty spreadsheet grid buffer (`[Spreadsheet]`,
+    /// `[Spreadsheet]<2>`, …) that is clean until edited and saves via Save As.
+    pub(crate) fn new_grid_buffer(&mut self, cx: &mut Context<Self>) {
+        let mut n = 1usize;
+        let name = loop {
+            let candidate = if n == 1 {
+                "[Spreadsheet]".to_string()
+            } else {
+                format!("[Spreadsheet]<{n}>")
+            };
+            if !self.has_buffer(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let wb = Workbook::from_cells("Sheet1", Vec::new());
+        let grid = GridDoc::new(wb, Some("csv".into()), 0, &self.grid_ui.opts);
+        self.install_grid_doc(name, None, grid, true, cx);
+        self.grid_after(cx);
+        self.grid_fire_load();
+        cx.notify();
+    }
+
     /// Parse `bytes` off the UI thread and swap the result into buffer `name`.
     fn spawn_grid_parse(
         &mut self,

@@ -591,6 +591,21 @@
 ;; In-buffer completion of `(load-theme 'mac…)` is wired in completion.scm, which
 ;; owns the argument-aware CAPF machinery.
 
+;; Default entries for the title-bar `+` hold-click menu (`new-buffer-menu`).
+;; Users can extend or replace it in `init.scm`, e.g.:
+;;   (set-option "new-buffer-menu"
+;;     (append (default-new-buffer-menu)
+;;             (list 'separator
+;;                   (list "Git Status" "git" 'magit-status))))
+(define (default-new-buffer-menu)
+  (list
+    (list "New Text Buffer" "file"     'new-empty-buffer)
+    (list "Terminal"        "terminal" 'term)
+    (list "Spreadsheet"     "grid"     'new-grid-buffer)
+    (list "Scratch"         "macros"   'scratch)
+    'separator
+    'agents))
+
 ;; Split a grep hit `path:line:text` into (path line-string text), or #f. The
 ;; path is the shortest prefix followed by `:<digits>:`, so a path that itself
 ;; contains a colon (`notes:2024.md`) still parses.

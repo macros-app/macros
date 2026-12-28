@@ -1002,6 +1002,8 @@ pub struct Editor {
     /// The built-in default title-bar buffer switcher pill and its grouped
     /// local + remote multiplexer buffer popover.
     buffer_switcher: BufferSwitcherState,
+    /// State for the title-bar `+` hold-click new-buffer dropdown menu.
+    new_buffer_menu: NewBufferMenuState,
     /// Most recently computed viewport height cap (px) for the buffer switcher
     /// scrollable list, used by keyboard navigation and open-scroll-to-active.
     buffer_switcher_max_viewport_height: std::cell::Cell<f32>,
@@ -1182,10 +1184,12 @@ pub struct TransientView {
 pub use context_menu::{ContextMenuDot, ContextMenuRow, ContextMenuView};
 pub(crate) use titlebar_menu::{
     BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT, BUFFER_SWITCHER_ROW_HEIGHT,
-    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState, buffer_switcher_max_viewport_height,
+    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState, NewBufferMenuState,
+    buffer_switcher_max_viewport_height,
 };
 pub use titlebar_menu::{
-    BufferSwitcherHostStatus, BufferSwitcherView, TitlebarTab, TitlebarTabTarget,
+    BufferSwitcherHostStatus, BufferSwitcherView, NewBufferMenuAction, NewBufferMenuRow,
+    NewBufferMenuView, TitlebarTab, TitlebarTabTarget,
 };
 
 /// A message from an async worker (HTTP stream, socket, …): one output line,
@@ -1885,6 +1889,7 @@ impl Editor {
             context_menu: None,
             context_menu_seq: 0,
             buffer_switcher: BufferSwitcherState::default(),
+            new_buffer_menu: NewBufferMenuState::default(),
             buffer_switcher_max_viewport_height: std::cell::Cell::new(
                 titlebar_menu::BUFFER_SWITCHER_MAX_HEIGHT,
             ),
@@ -2332,6 +2337,17 @@ impl Editor {
         };
         self.switch_to_doc(make_document(name, None, ""));
         self.after_activation(true, cx);
+    }
+
+    /// Switch to `*scratch*` in the selected pane (creating it if killed).
+    pub(crate) fn open_scratch_buffer(&mut self, cx: &mut Context<Self>) {
+        if self.has_buffer("*scratch*") {
+            self.switch_to_buffer_in_current_pane("*scratch*", true, cx);
+        } else {
+            self.switch_to_doc(make_document("*scratch*".into(), None, ""));
+            self.after_activation(true, cx);
+        }
+        cx.notify();
     }
 
     /// Directory and suggested filename for a native Save As dialog on the

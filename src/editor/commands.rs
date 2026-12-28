@@ -550,6 +550,8 @@ impl Editor {
             }
             SwitchTabGroup(id) => self.switch_workspace_tab(id, cx),
             NewTabGroup => self.new_workspace_tab(cx),
+            NewGridBuffer => self.new_grid_buffer(cx),
+            OpenScratchBuffer => self.open_scratch_buffer(cx),
             CloseTabGroup => self.close_active_workspace_tab(cx),
             CloseTabGroupById(id) => self.close_workspace_tab(id, cx),
             NextTabGroup => self.next_workspace_tab(cx),

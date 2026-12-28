@@ -55,7 +55,19 @@ pub enum AiAgent {
 }
 
 impl AiAgent {
-    const fn display_name(self) -> &'static str {
+    /// All recognized AI coding agents in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Claude,
+        Self::Antigravity,
+        Self::Codex,
+        Self::Gemini,
+        Self::Cursor,
+        Self::Copilot,
+        Self::Aider,
+        Self::OpenCode,
+    ];
+
+    pub const fn display_name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Antigravity => "Antigravity",
@@ -81,6 +93,22 @@ impl AiAgent {
         }
     }
 
+    /// CLI executables tried in order when detecting whether this coding agent
+    /// is installed and launching it in an embedded terminal.
+    pub const fn launch_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["claude"],
+            Self::Antigravity => &["agy", "antigravity"],
+            Self::Codex => &["codex"],
+            Self::Gemini => &["gemini"],
+            // `cursor` is the GUI editor binary; `cursor-agent` is the terminal CLI.
+            Self::Cursor => &["cursor-agent"],
+            Self::Copilot => &["copilot"],
+            Self::Aider => &["aider"],
+            Self::OpenCode => &["opencode"],
+        }
+    }
+
     /// Brand names/prefixes to strip from OSC titles so boilerplate like
     /// `"✳ Claude Code"` or `"Antigravity — macros"` doesn't duplicate the
     /// agent's display name.
@@ -96,6 +124,35 @@ impl AiAgent {
             Self::OpenCode => &["opencode"],
         }
     }
+}
+
+/// Detect which recognized AI coding agent CLIs are installed on `PATH`,
+/// returning `(agent, executable_name)` pairs in [`AiAgent::ALL`] order.
+pub fn detect_installed_agents() -> Vec<(AiAgent, String)> {
+    detect_installed_agents_with(crate::util::executable_find)
+}
+
+/// Testable core of [`detect_installed_agents`] using a custom executable finder.
+pub fn detect_installed_agents_with(
+    find: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> Vec<(AiAgent, String)> {
+    let mut found = Vec::new();
+    for &agent in AiAgent::ALL {
+        if let Some(&exe) = agent
+            .launch_candidates()
+            .iter()
+            .find(|candidate| find(candidate).is_some())
+        {
+            found.push((agent, exe.to_string()));
+        }
+    }
+    found
+}
+
+/// Recognize an [`AiAgent`] from a CLI program name or path (e.g. `"claude"`,
+/// `"agy"`, `"/opt/homebrew/bin/codex"`).
+pub fn detect_agent_from_program(program: &str) -> Option<AiAgent> {
+    agent_from_token(program)
 }
 
 /// Normalize an executable path or token into its clean lowercase stem
@@ -2320,5 +2377,46 @@ mod tests {
         // Exiting back to shell clears everything.
         activity.sync_agent(None, t_title + Duration::from_secs(15));
         assert!(!activity.is_processing(t_title + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn detects_installed_coding_agents_in_order_and_skips_gui_cursor() {
+        let installed = detect_installed_agents_with(|exe| match exe {
+            "claude" | "agy" | "antigravity" | "codex" | "cursor" | "aider" => {
+                Some(std::path::PathBuf::from(format!("/usr/local/bin/{exe}")))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            installed,
+            vec![
+                (AiAgent::Claude, "claude".to_string()),
+                (AiAgent::Antigravity, "agy".to_string()),
+                (AiAgent::Codex, "codex".to_string()),
+                (AiAgent::Aider, "aider".to_string()),
+            ]
+        );
+
+        // Falls back to `antigravity` when `agy` isn't present, and detects `cursor-agent`.
+        let fallback = detect_installed_agents_with(|exe| match exe {
+            "antigravity" | "cursor-agent" => {
+                Some(std::path::PathBuf::from(format!("/opt/bin/{exe}")))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            fallback,
+            vec![
+                (AiAgent::Antigravity, "antigravity".to_string()),
+                (AiAgent::Cursor, "cursor-agent".to_string()),
+            ]
+        );
+
+        assert_eq!(detect_agent_from_program("claude"), Some(AiAgent::Claude));
+        assert_eq!(
+            detect_agent_from_program("/opt/homebrew/bin/agy"),
+            Some(AiAgent::Antigravity)
+        );
+        assert_eq!(detect_agent_from_program("htop"), None);
     }
 }

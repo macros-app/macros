@@ -977,16 +977,10 @@ impl Editor {
         }
     }
 
-    /// Create a fresh title-bar workspace tab / tab group (`+` button on the
-    /// far right of the title bar), defaulting to whatever buffer is configured
-    /// by the `startup-buffer` setting (`"terminal"`, `"welcome"`, `"scratch"`,
-    /// or `"empty"`).
-    ///
-    /// When the active workspace tab contains only non-primary special buffers
-    /// (such as `*scratch*`, `*Messages*`, `*welcome*`, or companion buffers),
-    /// reuses that workspace tab in place so special buffers are never stranded
-    /// as standalone title-bar tabs.
-    pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
+    /// Prepare a fresh workspace tab (or reuse the active workspace tab in
+    /// place when it holds only non-primary special buffers) with pane 0 marked
+    /// ephemeral and ready to receive a new buffer.
+    fn prepare_new_workspace_tab(&mut self) {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
         let active_ws_has_primary = self.panes.iter().any(|p| {
@@ -1033,14 +1027,51 @@ impl Editor {
         self.pane_card_bounds.borrow_mut().clear();
         self.pane_drag = None;
         self.hovered_pane_title = None;
+    }
 
+    /// Create a fresh title-bar workspace tab / tab group (`+` button on the
+    /// far right of the title bar), defaulting to whatever buffer is configured
+    /// by the `startup-buffer` setting (`"terminal"`, `"welcome"`, `"scratch"`,
+    /// or `"empty"`).
+    ///
+    /// When the active workspace tab contains only non-primary special buffers
+    /// (such as `*scratch*`, `*Messages*`, `*welcome*`, or companion buffers),
+    /// reuses that workspace tab in place so special buffers are never stranded
+    /// as standalone title-bar tabs.
+    pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
         let choice = cx
             .global::<crate::settings::Settings>()
             .startup_buffer()
             .trim()
             .to_ascii_lowercase();
-        match choice.as_str() {
-            "terminal" | "term" => {
+        let action = match choice.as_str() {
+            "terminal" | "term" => NewBufferMenuAction::Terminal,
+            "scratch" => NewBufferMenuAction::Scratch,
+            "empty" | "new" => NewBufferMenuAction::NewEmptyBuffer,
+            _ => NewBufferMenuAction::Welcome,
+        };
+        self.new_workspace_tab_with_action(action, cx);
+    }
+
+    /// Create a fresh title-bar workspace tab and populate it with the buffer
+    /// described by `action` (used by both `+` quick-click and the `+`
+    /// hold-click new-buffer dropdown menu).
+    pub(crate) fn new_workspace_tab_with_action(
+        &mut self,
+        action: NewBufferMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_new_workspace_tab();
+        match action {
+            NewBufferMenuAction::NewEmptyBuffer => {
+                self.new_empty_buffer(cx);
+                self.clear_pane_ephemeral(0);
+            }
+            NewBufferMenuAction::NewGridBuffer => {
+                self.new_grid_buffer(cx);
+                self.clear_pane_ephemeral(0);
+            }
+            NewBufferMenuAction::Terminal => {
                 // Keep pane 0 ephemeral so the dispatched terminal replaces it
                 // in place. New workspace tabs opened from the title-bar "+"
                 // button always start in `$HOME` (`%USERPROFILE%` on Windows)
@@ -1052,24 +1083,14 @@ impl Editor {
                 self.script
                     .dispatch_action("term-in-directory", Some(&home));
             }
-            "scratch" => {
-                if self.has_buffer("*scratch*") {
-                    self.switch_to_buffer_in_current_pane("*scratch*", true, cx);
-                } else {
-                    self.switch_to_doc(make_document("*scratch*".into(), None, ""));
-                    self.after_activation(true, cx);
-                }
+            NewBufferMenuAction::Scratch => {
+                self.open_scratch_buffer(cx);
                 self.clear_pane_ephemeral(0);
             }
-            "empty" | "new" => {
-                self.new_empty_buffer(cx);
-                self.clear_pane_ephemeral(0);
-            }
-            _ => {
-                // Default ("welcome"): show `*welcome*` immediately (creating a
-                // placeholder if not yet rendered so the new tab shows it with
-                // zero flicker and stays reusable), then dispatch `welcome` to
-                // render/refresh its content.
+            NewBufferMenuAction::Welcome => {
+                // Show `*welcome*` immediately (creating a placeholder if not
+                // yet rendered so the new tab shows it with zero flicker and
+                // stays reusable), then dispatch `welcome` to render/refresh.
                 if self.has_buffer("*welcome*") {
                     self.switch_to_buffer_in_current_pane("*welcome*", true, cx);
                 } else {
@@ -1082,6 +1103,17 @@ impl Editor {
                 }
                 self.clear_pane_ephemeral(0);
                 self.script.dispatch_action("welcome", None);
+            }
+            NewBufferMenuAction::TermProgram(program) => {
+                // Keep pane 0 ephemeral so `term-open` replaces it in place.
+                self.publish_point();
+                self.script.dispatch_action("term-open", Some(&program));
+            }
+            NewBufferMenuAction::Command { name, arg } => {
+                // Keep pane 0 ephemeral so whatever buffer the command opens
+                // replaces it in place.
+                self.publish_point();
+                self.script.dispatch_action(&name, arg.as_deref());
             }
         }
         self.sync_tab_groups();

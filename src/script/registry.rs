@@ -392,6 +392,16 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
             "Create and switch to a new workspace tab group.",
         ),
         (
+            "new-grid-buffer",
+            NewGridBuffer,
+            "Create and switch to a fresh empty spreadsheet grid buffer.",
+        ),
+        (
+            "scratch",
+            OpenScratchBuffer,
+            "Switch to (or create) the *scratch* buffer.",
+        ),
+        (
             "tab-group-close",
             CloseTabGroup,
             "Close the active workspace tab group.",
