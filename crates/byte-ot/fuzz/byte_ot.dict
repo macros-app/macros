@@ -1,0 +1,12 @@
+# libFuzzer dictionary for byte-ot wire JSON and UTF-8 / CRLF edge cases.
+
+"\"start\":"
+"\"end\":"
+"\"text\":"
+"18446744073709551615"
+"9223372036854775807"
+"0"
+"\x0d\x0a"
+"\xc3\xa9"
+"\xe2\x82\xac"
+"\xf0\x9f\x98\x80"

@@ -1,0 +1,30 @@
+[package]
+name = "byte-ot-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+byte-ot = { path = ".." }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[workspace]
+
+[[bin]]
+name = "ot_convergence"
+path = "fuzz_targets/ot_convergence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ot_untrusted_wire"
+path = "fuzz_targets/ot_untrusted_wire.rs"
+test = false
+doc = false
+bench = false
