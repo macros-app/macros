@@ -67,6 +67,14 @@
               Name="macros.exe"
               Source="$(var.CargoTargetBinDir)\macros.exe"
               KeyPath="yes" />
+          <Environment
+              Id="MacrosPath"
+              Name="PATH"
+              Value="[INSTALLDIR]"
+              Permanent="no"
+              Part="last"
+              Action="set"
+              System="yes" />
         </Component>
         <!-- "Open with" registration: a Macros.File ProgId plus an OpenWithProgids
              entry per extension (wix/file-types.wxi, generated from
@@ -117,6 +125,7 @@
             Name="Macros"
             Description="An Emacs-style editor scripted in Steel"
             Target="[INSTALLDIR]macros.exe"
+            Arguments="--activate"
             WorkingDirectory="INSTALLDIR" />
         <RegistryValue
             Root="HKCU"

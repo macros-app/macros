@@ -16,13 +16,57 @@ use super::transport::{Stream, Transport, default_path, read_tcp_file};
 
 // ── The client (`macros --client`) ─────────────────────────────────────────
 
-/// Parsed `macros --client` arguments.
+/// Ambient context captured from the calling shell environment.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CallerContext {
+    pub cwd: Option<PathBuf>,
+    pub inside_macros: bool,
+    pub term_id: Option<u64>,
+}
+
+impl CallerContext {
+    /// Capture caller context from the current process environment.
+    pub fn from_env() -> Self {
+        let cwd = std::env::current_dir().ok();
+        let inside_env = std::env::var("INSIDE_MACROS").ok();
+        let term_env = std::env::var("MACROS_TERM_ID").ok();
+        Self::from_parts(cwd, inside_env.as_deref(), term_env.as_deref())
+    }
+
+    pub(crate) fn from_parts(
+        cwd: Option<PathBuf>,
+        inside_macros: Option<&str>,
+        term_id: Option<&str>,
+    ) -> Self {
+        let parsed_term_id = term_id.and_then(|v| v.trim().parse::<u64>().ok());
+        let inside = parsed_term_id.is_some()
+            || inside_macros.is_some_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+            });
+        Self {
+            cwd,
+            inside_macros: inside,
+            term_id: parsed_term_id,
+        }
+    }
+}
+
+/// Parsed `macros --client` (or single-instance handoff) arguments.
 #[derive(Debug, Default, PartialEq)]
 pub struct ClientArgs {
     pub wait: bool,
     pub files: Vec<FileArg>,
     /// `--alternate-editor`: run instead when no server answers.
     pub alternate_editor: Option<String>,
+    /// Caller working directory.
+    pub cwd: Option<PathBuf>,
+    /// Create a new workspace tab group when opening without files.
+    pub new_tab_group: bool,
+    /// Invoked from an embedded Macros terminal (`INSIDE_MACROS=1`).
+    pub inside_macros: bool,
+    /// Embedded terminal ID (`MACROS_TERM_ID`), if any.
+    pub term_id: Option<u64>,
 }
 
 pub const CLIENT_USAGE: &str = "usage: macros --client [--wait | -n] [--alternate-editor CMD] \
@@ -88,6 +132,147 @@ pub fn parse_client_args(
     Ok(out)
 }
 
+/// Outcome of parsing normal `macros [OPTIONS] [FILE...]` arguments for
+/// optional handoff to an already-running Macros instance.
+#[derive(Debug, PartialEq)]
+pub enum LaunchHandoff {
+    /// Bypass single-instance handoff and start a new GUI process (e.g.
+    /// `--new-window`, or multiplexer `--attach` flags).
+    NewInstance,
+    /// Attempt to hand off to an already-running edit server; if none answers,
+    /// fall back to launching a fresh GUI process.
+    TryServer(ClientArgs),
+}
+
+/// Parse normal `macros` CLI arguments (everything after `argv[0]`) to decide
+/// whether to hand off to a running instance.
+///
+/// Behavior when Macros is already running:
+/// - `macros file.rs` (from external shell or Macros terminal): opens `file.rs`
+///   in the running editor (non-blocking by default; `-w`/`--wait` blocks until
+///   `C-x #`).
+/// - `macros` (no files, from external shell): focuses the running editor and
+///   starts a new workspace tab group rooted at the shell's `cwd`.
+/// - `macros` (no files, from inside a Macros terminal where `INSIDE_MACROS=1`):
+///   opens a new buffer within the current/terminal tab group instead of
+///   starting a new tab group.
+/// - `macros --activate` (no files, e.g. from OS app launcher): focuses the
+///   running editor without creating a new tab group.
+/// - `macros --new-window` / `-N` / `--standalone` or multiplexer flags: always
+///   starts a fresh GUI instance.
+pub fn parse_launch_handoff_args(
+    args: impl IntoIterator<Item = String>,
+    ctx: &CallerContext,
+) -> LaunchHandoff {
+    let cwd = ctx.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
+    let mut wait = false;
+    let mut activate_only = false;
+    let mut force_new_tab_group = false;
+    let mut files = Vec::new();
+    let mut position: Option<(usize, Option<usize>)> = None;
+    let mut files_only = false;
+
+    for arg in args {
+        if !files_only {
+            match arg.as_str() {
+                "-N" | "--new-window" | "--standalone" => return LaunchHandoff::NewInstance,
+                "--attach"
+                | "--multiplexer-attach"
+                | "--multiplexer-name"
+                | "--multiplexer-ephemeral" => return LaunchHandoff::NewInstance,
+                "-w" | "--wait" => {
+                    wait = true;
+                    continue;
+                }
+                "-n" | "--no-wait" => {
+                    wait = false;
+                    continue;
+                }
+                "--activate" => {
+                    activate_only = true;
+                    continue;
+                }
+                "--new-tab-group" => {
+                    force_new_tab_group = true;
+                    continue;
+                }
+                "--" => {
+                    files_only = true;
+                    continue;
+                }
+                a if a.starts_with("-psn_") => {
+                    // macOS LaunchServices process serial number flag.
+                    activate_only = true;
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(spec) = arg.strip_prefix('+')
+                && let Some(parsed) = parse_position(spec)
+            {
+                position = Some(parsed);
+                continue;
+            }
+            if arg.len() > 1 && arg.starts_with('-') {
+                // Unknown launch flag: ignore for handoff (consistent with
+                // `parse_gui_args`) rather than misinterpreting as a filename.
+                continue;
+            }
+        }
+        let (line, column) = position.take().map_or((None, None), |(l, c)| (Some(l), c));
+        files.push(FileArg {
+            path: cwd.join(&arg),
+            line,
+            column,
+        });
+    }
+
+    let new_tab_group = if !files.is_empty() {
+        false
+    } else if force_new_tab_group {
+        true
+    } else {
+        !ctx.inside_macros && !activate_only
+    };
+
+    LaunchHandoff::TryServer(ClientArgs {
+        wait,
+        files,
+        alternate_editor: None,
+        cwd: ctx.cwd.clone(),
+        new_tab_group,
+        inside_macros: ctx.inside_macros,
+        term_id: ctx.term_id,
+    })
+}
+
+/// Try handing a normal `macros` CLI invocation off to an already-running
+/// Macros instance via the edit server. Returns `Some(exit_code)` if the
+/// running instance handled it (or returned an error), or `None` when this
+/// process should continue booting the GUI (no server listening, or
+/// `--new-window` / multiplexer flags were passed).
+pub fn try_handoff_to_running(argv: &[String]) -> Option<i32> {
+    let ctx = CallerContext::from_env();
+    let LaunchHandoff::TryServer(args) = parse_launch_handoff_args(argv.iter().cloned(), &ctx)
+    else {
+        return None;
+    };
+    let wait = args.wait;
+    let outcome = send(&default_path(), Transport::native(), &args, || {
+        if wait {
+            eprintln!("Waiting for Macros... (C-x # when done)");
+        }
+    });
+    match outcome {
+        ClientOutcome::NoServer => None,
+        ClientOutcome::Finished => Some(0),
+        ClientOutcome::Failed(message) => {
+            eprintln!("macros: {message}");
+            Some(1)
+        }
+    }
+}
+
 /// `LINE` or `LINE:COLUMN` (1-based; 0 is read as 1).
 fn parse_position(spec: &str) -> Option<(usize, Option<usize>)> {
     let (line, column) = match spec.split_once(':') {
@@ -143,6 +328,10 @@ pub fn send(
         token,
         wait: args.wait,
         files: args.files.clone(),
+        cwd: args.cwd.clone(),
+        new_tab_group: args.new_tab_group,
+        inside_macros: args.inside_macros,
+        term_id: args.term_id,
     };
     if let Err(e) = stream.write_all(encode(&request).as_bytes()) {
         return ClientOutcome::Failed(format!("sending to the server: {e}"));
@@ -176,14 +365,18 @@ pub fn send(
 
 /// `macros --client …`: the whole client process. Returns the exit code.
 pub fn run_client(argv: Vec<String>) -> i32 {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let args = match parse_client_args(argv, &cwd) {
+    let ctx = CallerContext::from_env();
+    let cwd = ctx.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
+    let mut args = match parse_client_args(argv, &cwd) {
         Ok(args) => args,
         Err(e) => {
             eprintln!("macros: {e}\n{CLIENT_USAGE}");
             return 2;
         }
     };
+    args.cwd = ctx.cwd;
+    args.inside_macros = ctx.inside_macros;
+    args.term_id = ctx.term_id;
     let wait = args.wait;
     let outcome = send(&default_path(), Transport::native(), &args, || {
         if wait {
@@ -218,7 +411,11 @@ fn fallback(args: &ClientArgs) -> i32 {
             command
         }
         None => match std::env::current_exe() {
-            Ok(exe) => std::process::Command::new(exe),
+            Ok(exe) => {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--new-window");
+                cmd
+            }
             Err(e) => {
                 eprintln!("macros: no server running, and can't start Macros: {e}");
                 return 1;

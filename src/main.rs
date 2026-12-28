@@ -11,6 +11,7 @@ mod anvil;
 mod assets;
 mod authinfo;
 mod buffer;
+mod cli_install;
 mod dap;
 mod diff;
 mod editor;
@@ -391,6 +392,15 @@ fn main() {
         }
     }
 
+    // `macros --install-cli` / `macros --uninstall-cli`: register or remove
+    // the `macros` command on the user's `PATH`, before any GUI startup.
+    if std::env::args().nth(1).as_deref() == Some("--install-cli") {
+        std::process::exit(cli_install::run_install_cli(false));
+    }
+    if std::env::args().nth(1).as_deref() == Some("--uninstall-cli") {
+        std::process::exit(cli_install::run_install_cli(true));
+    }
+
     // `macros --client FILE…` (emacsclient): hand the files to the running
     // editor's edit server and exit, before any of the GUI startup below.
     if std::env::args().nth(1).as_deref() == Some("--client") {
@@ -408,6 +418,15 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--serve") {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(multiplexer::daemon::run_serve(&rest));
+    }
+
+    // Single-instance handoff: when Macros is already open (and `--new-window`
+    // / multiplexer flags weren't passed), forward files to the running editor
+    // — or, with no files, focus it and start a new tab group (or open a new
+    // buffer in the current tab group when invoked from a Macros terminal).
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = server::try_handoff_to_running(&argv) {
+        std::process::exit(code);
     }
 
     // Recover the login shell's PATH before anything else — GUI launches on
@@ -433,7 +452,6 @@ fn main() {
     // Files to open: command-line paths now, and on macOS Finder opens, which
     // arrive as open-URL events — possibly before the first window exists, so
     // they're forwarded into the app through a channel (see src/launch.rs).
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     let multiplexer_cli = multiplexer::cli::parse_gui_args(&argv);
     launch::set_multiplexer_cli(
         multiplexer_cli.attach,

@@ -36,6 +36,23 @@ pub struct Request {
     pub wait: bool,
     #[serde(default)]
     pub files: Vec<FileArg>,
+    /// Caller's working directory (used when creating a new tab group or
+    /// opening a directory/terminal in the existing editor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// When true and `files` is empty, start a new workspace tab group in the
+    /// existing editor (e.g. bare `macros` run from an external shell).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_tab_group: bool,
+    /// True when the CLI was invoked from inside an embedded Macros terminal
+    /// (`INSIDE_MACROS=1`). Keeps new buffers in the current/terminal tab group
+    /// rather than starting a new tab group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inside_macros: bool,
+    /// Embedded Macros terminal ID (`MACROS_TERM_ID`), when present, so the
+    /// server can target the exact tab group owning that terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_id: Option<u64>,
 }
 
 /// A server → client message.

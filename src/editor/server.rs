@@ -76,14 +76,56 @@ impl Editor {
 
     /// Visit the files a client sent (each at its `+LINE:COLUMN`), answer it,
     /// and — when it waits — hold it until `C-x #` releases every file.
+    ///
+    /// Routing rules:
+    /// - When `request.inside_macros` is true (invoked from an embedded Macros
+    ///   terminal), keep new buffers in the terminal's tab group (shifting to
+    ///   that terminal's tab group first if `request.term_id` lives in another
+    ///   one). Bare `macros` (no files) opens a fresh empty buffer inside that
+    ///   same tab group.
+    /// - When `request.inside_macros` is false and `request.files` is empty:
+    ///   if `request.new_tab_group` is true (bare `macros` from an external
+    ///   shell), start a new workspace tab group (seeded at `request.cwd`);
+    ///   otherwise (`--activate`), simply focus the existing window.
+    /// - Directories in `request.files` (e.g. `macros .`) open in dired.
     pub fn server_visit(&mut self, incoming: Incoming, cx: &mut Context<Self>) {
         let Incoming {
             request,
             mut client,
         } = incoming;
+
+        // If invoked from an embedded Macros terminal, make sure we operate in
+        // the tab group that owns that terminal.
+        if request.inside_macros
+            && let Some(tid) = request.term_id
+            && let Some(term_buf) = self.terminals.get(&tid).map(|t| t.buffer_name.clone())
+        {
+            self.switch_to_other_tab_group_for_buffer(&term_buf, false, cx);
+        }
+
+        if request.files.is_empty() {
+            if request.inside_macros {
+                self.new_empty_buffer(cx);
+                self.sync_tab_groups();
+                cx.notify();
+            } else if request.new_tab_group {
+                self.new_workspace_tab_in_dir(request.cwd.as_deref(), cx);
+            }
+            client.send(&Reply::Opened { files: 0 });
+            if request.wait {
+                crate::server::hold(client, HashSet::new(), HashSet::new());
+            }
+            return;
+        }
+
         let mut files = HashSet::new();
         let mut created = HashSet::new();
+        let mut last_dir: Option<PathBuf> = None;
         for file in &request.files {
+            if file.path.is_dir() {
+                last_dir = Some(file.path.clone());
+                continue;
+            }
             let identity = file_identity(&file.path);
             if !self.is_visiting(&identity) && !self.pending_opens.contains(&identity) {
                 created.insert(identity.clone());
@@ -95,7 +137,11 @@ impl Editor {
                     .get_or_insert_default()
                     .insert(identity.clone(), (line, file.column));
             }
-            self.find_file(&file.path.to_string_lossy(), cx);
+            if request.inside_macros {
+                self.find_file_in_current_pane(&file.path.to_string_lossy(), cx);
+            } else {
+                self.find_file(&file.path.to_string_lossy(), cx);
+            }
             // Already open: find_file switched to it synchronously.
             if self
                 .active
@@ -107,6 +153,11 @@ impl Editor {
                 self.goto_line_column(goto, cx);
             }
             files.insert(identity);
+        }
+        if let Some(dir) = last_dir {
+            let dir = format!("{}/", dir.to_string_lossy().trim_end_matches('/'));
+            self.publish_point();
+            self.script.dispatch_action("dired-in", Some(&dir));
         }
         client.send(&Reply::Opened {
             files: request.files.len(),
@@ -162,6 +213,35 @@ impl Editor {
             n => format!("{n} clients finished"),
         };
         self.echo(message, cx);
+    }
+
+    /// Install or remove the `macros` command on the user's `PATH` on a
+    /// background thread (so a macOS administrator prompt never blocks the UI)
+    /// and report the result in the echo area.
+    pub(super) fn run_cli_install(&mut self, uninstall: bool, cx: &mut Context<Self>) {
+        self.echo(
+            if uninstall {
+                "Removing 'macros' CLI from PATH…"
+            } else {
+                "Installing 'macros' CLI in PATH…"
+            },
+            cx,
+        );
+        let task = cx.background_executor().spawn(async move {
+            if uninstall {
+                crate::cli_install::uninstall_cli()
+            } else {
+                crate::cli_install::install_cli()
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |editor, cx| match result {
+                Ok(outcome) => editor.echo(outcome.message(), cx),
+                Err(err) => editor.echo(err, cx),
+            });
+        })
+        .detach();
     }
 }
 
@@ -220,6 +300,10 @@ mod tests {
                 line: Some(2),
                 column: Some(5),
             }],
+            cwd: None,
+            new_tab_group: false,
+            inside_macros: false,
+            term_id: None,
         };
         ed.update(cx, |e, cx| e.server_visit(Incoming { request, client }, cx));
         settle(&ed, cx);
@@ -269,6 +353,10 @@ mod tests {
                 line: None,
                 column: None,
             }],
+            cwd: None,
+            new_tab_group: false,
+            inside_macros: false,
+            term_id: None,
         };
         ed.update(cx, |e, cx| e.server_visit(Incoming { request, client }, cx));
         settle(&ed, cx);
@@ -276,5 +364,221 @@ mod tests {
         ed.update(cx, |e, cx| e.apply_command(EditorCommand::KillBuffer, cx));
         settle(&ed, cx);
         assert_eq!(reply(&mut far), Reply::Done);
+    }
+
+    #[gpui::test]
+    fn bare_external_macros_starts_new_tab_group_while_activate_does_not(cx: &mut TestAppContext) {
+        let (ed, dir) = setup(cx);
+        let file = dir.join("existing.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        ed.update(cx, |e, cx| {
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("empty".into()),
+            );
+            e.find_file(&file.to_string_lossy(), cx);
+        });
+        settle(&ed, cx);
+
+        let initial_groups = ed.read_with(cx, |e, _| e.tab_group_snapshots().len());
+        assert_eq!(initial_groups, 1);
+
+        // `--activate` (no files, new_tab_group = false): focuses without creating a new tab group.
+        let (client, mut far) = crate::server::test_client();
+        let req = Request {
+            version: crate::server::PROTOCOL_VERSION,
+            token: String::new(),
+            wait: false,
+            files: Vec::new(),
+            cwd: Some(dir.clone()),
+            new_tab_group: false,
+            inside_macros: false,
+            term_id: None,
+        };
+        ed.update(cx, |e, cx| {
+            e.server_visit(
+                Incoming {
+                    request: req,
+                    client,
+                },
+                cx,
+            )
+        });
+        settle(&ed, cx);
+        assert_eq!(reply(&mut far), Reply::Opened { files: 0 });
+        ed.read_with(cx, |e, _| {
+            assert_eq!(e.tab_group_snapshots().len(), 1);
+            assert_eq!(e.active.path.as_deref(), Some(file.as_path()));
+        });
+
+        // Bare external `macros` (no files, new_tab_group = true): starts a new tab group.
+        let (client, mut far) = crate::server::test_client();
+        let req = Request {
+            version: crate::server::PROTOCOL_VERSION,
+            token: String::new(),
+            wait: false,
+            files: Vec::new(),
+            cwd: Some(dir.clone()),
+            new_tab_group: true,
+            inside_macros: false,
+            term_id: None,
+        };
+        ed.update(cx, |e, cx| {
+            e.server_visit(
+                Incoming {
+                    request: req,
+                    client,
+                },
+                cx,
+            )
+        });
+        settle(&ed, cx);
+        assert_eq!(reply(&mut far), Reply::Opened { files: 0 });
+        ed.read_with(cx, |e, _| {
+            assert_eq!(e.tab_group_snapshots().len(), 2);
+            assert!(e.active.name.starts_with("[No Name]"));
+        });
+    }
+
+    #[gpui::test]
+    fn macros_inside_terminal_keeps_new_buffers_in_current_tab_group(cx: &mut TestAppContext) {
+        let (ed, dir) = setup(cx);
+        let a_path = dir.join("alpha.rs");
+        let b_path = dir.join("beta.rs");
+        std::fs::write(&a_path, "pub fn a() {}\n").unwrap();
+        std::fs::write(&b_path, "pub fn b() {}\n").unwrap();
+
+        // Tab group 1 has alpha.rs; tab group 2 has beta.rs (simulating two groups).
+        ed.update(cx, |e, cx| {
+            e.find_file(&a_path.to_string_lossy(), cx);
+        });
+        settle(&ed, cx);
+        let group1_id = ed.read_with(cx, |e, _| {
+            e.tab_group_snapshots()
+                .into_iter()
+                .find(|g| g.active)
+                .unwrap()
+                .id
+        });
+        ed.update(cx, |e, cx| {
+            e.new_workspace_tab_with_action(
+                crate::editor::titlebar_menu::NewBufferMenuAction::NewEmptyBuffer,
+                cx,
+            );
+            e.find_file(&b_path.to_string_lossy(), cx);
+        });
+        settle(&ed, cx);
+        let group2_id = ed.read_with(cx, |e, _| {
+            e.tab_group_snapshots()
+                .into_iter()
+                .find(|g| g.active)
+                .unwrap()
+                .id
+        });
+        assert_ne!(group1_id, group2_id);
+
+        // 1. Bare `macros` from inside a Macros terminal in tab group 2:
+        //    opens a fresh buffer inside tab group 2 (does NOT create a 3rd tab group).
+        let (client, mut far) = crate::server::test_client();
+        let req = Request {
+            version: crate::server::PROTOCOL_VERSION,
+            token: String::new(),
+            wait: false,
+            files: Vec::new(),
+            cwd: Some(dir.clone()),
+            new_tab_group: false,
+            inside_macros: true,
+            term_id: None,
+        };
+        ed.update(cx, |e, cx| {
+            e.server_visit(
+                Incoming {
+                    request: req,
+                    client,
+                },
+                cx,
+            )
+        });
+        settle(&ed, cx);
+        assert_eq!(reply(&mut far), Reply::Opened { files: 0 });
+        ed.read_with(cx, |e, _| {
+            let groups = e.tab_group_snapshots();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups.iter().find(|g| g.active).unwrap().id, group2_id);
+            assert!(e.active.name.starts_with("[No Name]"));
+        });
+
+        // 2. `macros alpha.rs` from inside a Macros terminal in tab group 2:
+        //    opens alpha.rs inside tab group 2 rather than shifting to tab group 1.
+        let (client, mut far) = crate::server::test_client();
+        let req = Request {
+            version: crate::server::PROTOCOL_VERSION,
+            token: String::new(),
+            wait: false,
+            files: vec![FileArg {
+                path: a_path.clone(),
+                line: None,
+                column: None,
+            }],
+            cwd: Some(dir.clone()),
+            new_tab_group: false,
+            inside_macros: true,
+            term_id: None,
+        };
+        ed.update(cx, |e, cx| {
+            e.server_visit(
+                Incoming {
+                    request: req,
+                    client,
+                },
+                cx,
+            )
+        });
+        settle(&ed, cx);
+        assert_eq!(reply(&mut far), Reply::Opened { files: 1 });
+        ed.read_with(cx, |e, _| {
+            let groups = e.tab_group_snapshots();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups.iter().find(|g| g.active).unwrap().id, group2_id);
+            assert_eq!(e.active.path.as_deref(), Some(a_path.as_path()));
+        });
+    }
+
+    #[gpui::test]
+    fn directory_argument_opens_dired_and_does_not_block_waiting_client(cx: &mut TestAppContext) {
+        let (ed, dir) = setup(cx);
+        let (client, mut far) = crate::server::test_client();
+        let req = Request {
+            version: crate::server::PROTOCOL_VERSION,
+            token: String::new(),
+            wait: true,
+            files: vec![FileArg {
+                path: dir.clone(),
+                line: None,
+                column: None,
+            }],
+            cwd: Some(dir.clone()),
+            new_tab_group: false,
+            inside_macros: false,
+            term_id: None,
+        };
+        ed.update(cx, |e, cx| {
+            e.server_visit(
+                Incoming {
+                    request: req,
+                    client,
+                },
+                cx,
+            )
+        });
+        settle(&ed, cx);
+        assert_eq!(reply(&mut far), Reply::Opened { files: 1 });
+        // Directories don't have a saved file buffer to release via C-x #, so
+        // waiting finishes immediately after opening dired.
+        assert_eq!(reply(&mut far), Reply::Done);
+        ed.read_with(cx, |e, _| {
+            assert_eq!(e.active.name, "*dired*");
+        });
     }
 }

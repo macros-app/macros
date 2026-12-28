@@ -57,6 +57,15 @@ pub fn parse_gui_args(args: &[String]) -> MultiplexerCliFlags {
                 i += 1;
                 continue;
             }
+            a if a.starts_with('+')
+                && a[1..].split_once(':').map_or_else(
+                    || a[1..].parse::<usize>().is_ok(),
+                    |(l, c)| l.parse::<usize>().is_ok() && c.parse::<usize>().is_ok(),
+                ) =>
+            {
+                i += 1;
+                continue;
+            }
             path => {
                 out.remaining_files.push(std::path::PathBuf::from(path));
             }

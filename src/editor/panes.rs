@@ -1039,6 +1039,17 @@ impl Editor {
     /// reuses that workspace tab in place so special buffers are never stranded
     /// as standalone title-bar tabs.
     pub fn new_workspace_tab(&mut self, cx: &mut Context<Self>) {
+        self.new_workspace_tab_in_dir(None, cx);
+    }
+
+    /// Like [`Self::new_workspace_tab`], optionally seeding a new terminal tab
+    /// group in `dir` (e.g. the caller shell's working directory when `macros`
+    /// is invoked externally with no file arguments) instead of `$HOME`.
+    pub(crate) fn new_workspace_tab_in_dir(
+        &mut self,
+        dir: Option<&std::path::Path>,
+        cx: &mut Context<Self>,
+    ) {
         let choice = cx
             .global::<crate::settings::Settings>()
             .startup_buffer()
@@ -1050,7 +1061,7 @@ impl Editor {
             "empty" | "new" => NewBufferMenuAction::NewEmptyBuffer,
             _ => NewBufferMenuAction::Welcome,
         };
-        self.new_workspace_tab_with_action(action, cx);
+        self.new_workspace_tab_with_action_in_dir(action, dir, cx);
     }
 
     /// Create a fresh title-bar workspace tab and populate it with the buffer
@@ -1059,6 +1070,15 @@ impl Editor {
     pub(crate) fn new_workspace_tab_with_action(
         &mut self,
         action: NewBufferMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_workspace_tab_with_action_in_dir(action, None, cx);
+    }
+
+    fn new_workspace_tab_with_action_in_dir(
+        &mut self,
+        action: NewBufferMenuAction,
+        dir: Option<&std::path::Path>,
         cx: &mut Context<Self>,
     ) {
         self.prepare_new_workspace_tab();
@@ -1074,14 +1094,18 @@ impl Editor {
             NewBufferMenuAction::Terminal => {
                 // Keep pane 0 ephemeral so the dispatched terminal replaces it
                 // in place. New workspace tabs opened from the title-bar "+"
-                // button always start in `$HOME` (`%USERPROFILE%` on Windows)
-                // rather than inheriting a sticky perspective or the previous
-                // tab's directory.
-                let home = crate::runtime::home_dir()
+                // button start in `$HOME` (`%USERPROFILE%` on Windows); CLI
+                // launches pass the caller shell's working directory when
+                // available.
+                let start_dir = dir
+                    .filter(|p| p.is_dir())
                     .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| {
+                        crate::runtime::home_dir().map(|p| p.to_string_lossy().into_owned())
+                    })
                     .unwrap_or_default();
                 self.script
-                    .dispatch_action("term-in-directory", Some(&home));
+                    .dispatch_action("term-in-directory", Some(&start_dir));
             }
             NewBufferMenuAction::Scratch => {
                 self.open_scratch_buffer(cx);

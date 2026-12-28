@@ -485,6 +485,10 @@ pub enum EditorCommand {
     /// `C-x #`: done with this client buffer — save it and release the
     /// waiting `macros --client` (src/server.rs).
     ServerEdit,
+    /// Register the `macros` CLI command on the user's `PATH`.
+    InstallCli,
+    /// Remove the `macros` CLI command from the user's `PATH`.
+    UninstallCli,
     /// Kill the active buffer and close its window (Emacs `kill-buffer-and-window`).
     KillBufferAndWindow,
     Quit,

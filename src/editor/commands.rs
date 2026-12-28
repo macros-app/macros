@@ -739,6 +739,8 @@ impl Editor {
                 self.show_mcp_server_info(cx);
             }
             ServerEdit => self.server_edit(cx),
+            InstallCli => self.run_cli_install(false, cx),
+            UninstallCli => self.run_cli_install(true, cx),
             KillBufferAndWindow => self.kill_buffer_and_window(cx),
             Quit => self.quit(cx),
             SetExtension(ext, language) => {

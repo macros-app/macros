@@ -468,10 +468,20 @@ impl Editor {
 
     /// Visit each of `paths` as `C-x C-f` would — the files the OS asked
     /// Macros to open (command line, Finder, "Open with"; see src/launch.rs).
-    /// The last one ends up as the active buffer.
+    /// Directories open in dired; the last file ends up as the active buffer.
     pub fn visit_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let mut last_dir: Option<&PathBuf> = None;
         for path in paths {
-            self.find_file(&path.to_string_lossy(), cx);
+            if path.is_dir() {
+                last_dir = Some(path);
+            } else {
+                self.find_file(&path.to_string_lossy(), cx);
+            }
+        }
+        if let Some(dir) = last_dir {
+            let dir = format!("{}/", dir.to_string_lossy().trim_end_matches('/'));
+            self.publish_point();
+            self.script.dispatch_action("dired-in", Some(&dir));
         }
     }
 

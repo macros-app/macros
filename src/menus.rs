@@ -22,6 +22,7 @@ actions!(
     [
         AboutMacros,
         CheckForUpdates,
+        InstallCli,
         OpenSettings,
         OpenLanguagesSettings,
         OpenPluginsSettings,
@@ -134,6 +135,7 @@ fn macos_app_menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("About Macros", AboutMacros),
                 MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::action("Install 'macros' Command in PATH…", InstallCli),
                 MenuItem::separator(),
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::action("Languages & LSP…", OpenLanguagesSettings),
@@ -220,6 +222,8 @@ fn desktop_app_menus() -> Vec<Menu> {
                         MenuItem::action("Secrets…", OpenSecretsSettings),
                         MenuItem::separator(),
                         MenuItem::action("Open init.scm", OpenInitScm),
+                        MenuItem::separator(),
+                        MenuItem::action("Install 'macros' Command in PATH", InstallCli),
                     ],
                     disabled: false,
                 }),
@@ -573,6 +577,9 @@ pub fn register_menu_actions(
             });
         });
     });
+    cx.on_action::<InstallCli>(move |_, cx| {
+        dispatch_editor_command(cx, open_window, EditorCommand::InstallCli);
+    });
     cx.on_action::<OpenSettings>(|_, cx| {
         open_settings_window_async(cx);
     });
@@ -822,6 +829,7 @@ mod tests {
 
         assert!(has_item("Macros", "About Macros"));
         assert!(has_item("Macros", "Check for Updates…"));
+        assert!(has_item("Macros", "Install 'macros' Command in PATH…"));
         assert!(has_item("Macros", "Settings…"));
         assert!(has_item("Macros", "Languages & LSP…"));
         assert!(has_item("Macros", "Plugins…"));
@@ -883,6 +891,7 @@ mod tests {
         assert!(has_item("File", "Plugins…"));
         assert!(has_item("File", "Secrets…"));
         assert!(has_item("File", "Open init.scm"));
+        assert!(has_item("File", "Install 'macros' Command in PATH"));
         assert!(has_item("File", "Exit"));
         assert!(has_item("View", "Toggle Full Screen"));
         assert!(!has_item("View", "Toggle Mode Line Position"));

@@ -26,9 +26,9 @@ mod daemon;
 mod protocol;
 mod transport;
 
-pub use client::run_client;
 #[cfg(test)]
 pub use client::test_client;
+pub use client::{run_client, try_handoff_to_running};
 pub use daemon::{
     Incoming, Status, any_waiting, hold, is_waited_on, reconcile, release, running_path,
     set_dispatch, waited_files,
@@ -36,7 +36,10 @@ pub use daemon::{
 pub use protocol::Reply;
 
 #[cfg(test)]
-use client::{ClientArgs, ClientOutcome, connect, parse_client_args, send};
+use client::{
+    CallerContext, ClientArgs, ClientOutcome, LaunchHandoff, connect, parse_client_args,
+    parse_launch_handoff_args, send,
+};
 #[cfg(test)]
 use daemon::{Dispatch, Server};
 #[cfg(test)]
@@ -106,6 +109,99 @@ mod tests {
     }
 
     #[test]
+    fn launch_handoff_args_handle_external_terminal_and_activate_cases() {
+        let external = CallerContext::from_parts(Some(PathBuf::from("/proj")), None, None);
+        assert!(!external.inside_macros);
+        assert_eq!(external.term_id, None);
+
+        // External bare `macros` -> new tab group rooted at cwd.
+        let LaunchHandoff::TryServer(bare) = parse_launch_handoff_args(args(&[]), &external) else {
+            panic!("expected TryServer");
+        };
+        assert!(!bare.wait);
+        assert!(bare.files.is_empty());
+        assert!(bare.new_tab_group);
+        assert!(!bare.inside_macros);
+        assert_eq!(bare.cwd, Some(PathBuf::from("/proj")));
+
+        // External `macros +10:4 a.rs` -> opens file in running editor, no new tab group.
+        let LaunchHandoff::TryServer(open) =
+            parse_launch_handoff_args(args(&["+10:4", "a.rs"]), &external)
+        else {
+            panic!("expected TryServer");
+        };
+        assert!(!open.wait);
+        assert!(!open.new_tab_group);
+        assert_eq!(
+            open.files,
+            vec![FileArg {
+                path: PathBuf::from("/proj/a.rs"),
+                line: Some(10),
+                column: Some(4),
+            }]
+        );
+
+        // External `macros -w a.rs` -> waits for C-x #.
+        let LaunchHandoff::TryServer(waiting) =
+            parse_launch_handoff_args(args(&["-w", "a.rs"]), &external)
+        else {
+            panic!("expected TryServer");
+        };
+        assert!(waiting.wait);
+
+        // Launcher `--activate` or macOS `-psn_0_...` -> focus only, no new tab group.
+        for flag in ["--activate", "-psn_0_12345"] {
+            let LaunchHandoff::TryServer(act) = parse_launch_handoff_args(args(&[flag]), &external)
+            else {
+                panic!("expected TryServer for {flag}");
+            };
+            assert!(act.files.is_empty());
+            assert!(!act.new_tab_group);
+        }
+
+        // Escape hatches bypass handoff.
+        for bypass in [
+            args(&["--new-window"]),
+            args(&["-N", "a.rs"]),
+            args(&["--standalone"]),
+            args(&["--attach", "box"]),
+        ] {
+            assert_eq!(
+                parse_launch_handoff_args(bypass, &external),
+                LaunchHandoff::NewInstance
+            );
+        }
+
+        // Inside a Macros embedded terminal: never spawns a new tab group unless forced.
+        let inside = CallerContext::from_parts(Some(PathBuf::from("/proj")), Some("1"), Some("42"));
+        assert!(inside.inside_macros);
+        assert_eq!(inside.term_id, Some(42));
+
+        let LaunchHandoff::TryServer(inside_bare) = parse_launch_handoff_args(args(&[]), &inside)
+        else {
+            panic!("expected TryServer");
+        };
+        assert!(inside_bare.inside_macros);
+        assert_eq!(inside_bare.term_id, Some(42));
+        assert!(!inside_bare.new_tab_group);
+        assert!(inside_bare.files.is_empty());
+
+        let LaunchHandoff::TryServer(inside_file) =
+            parse_launch_handoff_args(args(&["notes.md"]), &inside)
+        else {
+            panic!("expected TryServer");
+        };
+        assert!(inside_file.inside_macros);
+        assert_eq!(inside_file.term_id, Some(42));
+        assert!(!inside_file.new_tab_group);
+        assert_eq!(inside_file.files.len(), 1);
+
+        // Falsey INSIDE_MACROS values do not count as inside Macros.
+        let falsey = CallerContext::from_parts(None, Some("0"), None);
+        assert!(!falsey.inside_macros);
+    }
+
+    #[test]
     fn requests_and_replies_round_trip() {
         let request = Request {
             version: PROTOCOL_VERSION,
@@ -116,13 +212,24 @@ mod tests {
                 line: Some(1),
                 column: None,
             }],
+            cwd: Some("/tmp".into()),
+            new_tab_group: false,
+            inside_macros: true,
+            term_id: Some(7),
         };
         assert_eq!(parse_request(&encode(&request)).unwrap(), request);
         assert!(parse_request("{\"version\":99}").is_err());
         assert!(parse_request("not json").is_err());
         // Missing optional fields default.
         let minimal = parse_request("{\"version\":1}").unwrap();
-        assert!(!minimal.wait && minimal.files.is_empty());
+        assert!(
+            !minimal.wait
+                && minimal.files.is_empty()
+                && minimal.cwd.is_none()
+                && !minimal.new_tab_group
+                && !minimal.inside_macros
+                && minimal.term_id.is_none()
+        );
         for reply in [
             Reply::Opened { files: 2 },
             Reply::Done,
@@ -192,7 +299,7 @@ mod tests {
                 line: Some(3),
                 column: None,
             }],
-            alternate_editor: None,
+            ..ClientArgs::default()
         };
         assert_eq!(
             send(&path, transport, &nowait, || {}),
@@ -262,6 +369,10 @@ mod tests {
             token: "wrong".into(),
             wait: false,
             files: Vec::new(),
+            cwd: None,
+            new_tab_group: false,
+            inside_macros: false,
+            term_id: None,
         };
         stream.write_all(encode(&request).as_bytes()).unwrap();
         let mut line = String::new();
@@ -290,6 +401,10 @@ mod tests {
                 line: None,
                 column: None,
             }],
+            cwd: None,
+            new_tab_group: false,
+            inside_macros: false,
+            term_id: None,
         };
         stream.write_all(encode(&request).as_bytes()).unwrap();
         opened.recv().unwrap();

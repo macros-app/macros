@@ -527,6 +527,16 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
             "Finish editing the current macros --client buffer.",
         ),
         (
+            "install-cli",
+            InstallCli,
+            "Install the 'macros' command on the user's PATH.",
+        ),
+        (
+            "uninstall-cli",
+            UninstallCli,
+            "Remove the 'macros' command from the user's PATH.",
+        ),
+        (
             "kill-buffer-and-window",
             KillBufferAndWindow,
             "Kill the active buffer and close its pane.",

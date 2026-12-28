@@ -410,6 +410,7 @@ impl Terminal {
         env.insert("TERM".to_string(), term_name.clone());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("INSIDE_MACROS".to_string(), "1".to_string());
+        env.insert("MACROS_TERM_ID".to_string(), id.to_string());
         if let Ok(exe) = std::env::current_exe() {
             let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
             env.insert("MACROS_BIN".to_string(), exe.to_string_lossy().into_owned());
