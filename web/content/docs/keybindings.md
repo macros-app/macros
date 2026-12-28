@@ -103,6 +103,9 @@ The system clipboard always works, including inside modal states: <kbd>cmd-c</kb
 | <kbd>C-x +</kbd> | `balance-windows` (or double-click any split divider to reset 50/50) |
 | <kbd>C-x ^</kbd> / <kbd>C-x }</kbd> / <kbd>C-x {</kbd> | resize windows |
 | <kbd>C-c left</kbd> / <kbd>C-c right</kbd> | `winner-undo` / `winner-redo` (window layout history; evil: <kbd>C-w u</kbd> / <kbd>C-w U</kbd>) |
+| <kbd>C-x d</kbd> | `dired` (flat directory editor) |
+| <kbd>C-x C-d</kbd> / <kbd>S-cmd-e</kbd> / <kbd>C-S-e</kbd> / <kbd>C-c t</kbd> | `dired-sidebar` (open or focus the file-tree sidebar) |
+| <kbd>Cmd-b</kbd> / <kbd>C-S-b</kbd> | `dired-sidebar-toggle` (toggle the file-tree sidebar) |
 | <kbd>C-x g</kbd> | `magit-status` |
 | <kbd>C-c C-t</kbd> | `term` (embedded terminal) |
 | <kbd>Cmd-,</kbd> / <kbd>Ctrl-,</kbd> | `settings` (open the Settings window) |

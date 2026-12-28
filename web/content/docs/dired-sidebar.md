@@ -9,11 +9,13 @@ The **dired sidebar** is a [Dired](/docs/dired) buffer pinned to a side window: 
 
 It's the bundled file-tree, built on the reusable **dired-subtree** rendering engine (`render-buffer`, `add-line-icon`, and overlays) — entirely Scheme, no Rust support specific to it. Opening the sidebar automatically reveals the current file by expanding its ancestor directories; invoking it again focuses the existing sidebar while preserving expanded folders and marks. Dotfiles and gitignored paths are dimmed automatically, with vertical indent rails (`│`) showing nesting depth.
 
-## Opening the sidebar
+## Opening and toggling the sidebar
 
-| Key | Command |
-| --- | --- |
-| <kbd>C-c t</kbd> | `dired-sidebar` |
+| Key | Command | Action |
+| --- | --- | --- |
+| <kbd>C-x C-d</kbd> / <kbd>C-c t</kbd> | `dired-sidebar` | Open or focus the sidebar (<kbd>C-x C-d</kbd> also works in Org, Grid, and terminals) |
+| <kbd>S-cmd-e</kbd> (macOS) / <kbd>C-S-e</kbd> (Windows/Linux) | `dired-sidebar` | Open or focus the sidebar (Zed / VS Code) |
+| <kbd>Cmd-b</kbd> (macOS) / <kbd>C-S-b</kbd> (Windows/Linux) | `dired-sidebar-toggle` | Toggle the sidebar open or closed from any pane |
 
 ## Keys
 
@@ -60,7 +62,8 @@ Its look is set with [per-mode options](/docs/configuration#per-mode-options) sc
 (set-option "hl-line:dired-sidebar-mode"        #t)     ; highlight the current row
 (set-option "word-wrap:dired-sidebar-mode"      #f)     ; truncate long names
 
-(define-key "fundamental" "ctrl-c t" 'dired-sidebar)   ; rebind the toggle
+(define-key "fundamental" "ctrl-x ctrl-d" 'dired-sidebar)        ; rebind open/focus
+(define-key "fundamental" "cmd-b" 'dired-sidebar-toggle)         ; rebind toggle
 ```
 
 ## Dired sidebar vs. Dired

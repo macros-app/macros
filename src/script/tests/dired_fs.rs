@@ -287,6 +287,92 @@ mod dired_subtree_lib {
         ));
         assert!(bound("dired-sidebar-mode", "g", "dired-sidebar-refresh"));
     }
+
+    /// Global defaults cover Emacs (`C-x C-d` + legacy `C-c t`) and Zed/VS Code
+    /// (`S-cmd-e`/`C-S-e` to open/focus, `cmd-b`/`C-S-b` to toggle), and
+    /// `dired-sidebar-toggle` opens when hidden and closes (clearing its FS
+    /// watch and killing `*dired-sidebar*` + its pane) when visible.
+    #[test]
+    fn sidebar_default_keybindings_and_toggle() {
+        let (engine, _rx) = ScriptEngine::new();
+        let mut cmds = Vec::new();
+        for src in crate::runtime::script_with_deps("dired-sidebar") {
+            cmds.extend(engine.eval(src).unwrap().commands);
+        }
+        let bound = |key: &str, cmd: &str| {
+            cmds.iter().any(|c| {
+                matches!(c, EditorCommand::DefineKey(m, s, x)
+                if m == "fundamental" && s == key && x == cmd)
+            })
+        };
+        for key in ["ctrl-x ctrl-d", "ctrl-c t", "shift-cmd-e", "ctrl-shift-e"] {
+            assert!(bound(key, "dired-sidebar"), "missing binding for {key}");
+        }
+        for key in ["cmd-b", "ctrl-shift-b"] {
+            assert!(
+                bound(key, "dired-sidebar-toggle"),
+                "missing binding for {key}"
+            );
+        }
+        let registered = engine
+            .eval(r#"(if (member "dired-sidebar-toggle" *interactive-commands*) "y" "n")"#)
+            .unwrap()
+            .value
+            .unwrap();
+        assert_eq!(registered, "\"y\"");
+
+        // Closed in this tab group -> toggle opens the sidebar.
+        engine.set_buffer_names(vec!["main.rs".into()]);
+        engine.set_snapshot(EditorSnapshot {
+            name: "main.rs".into(),
+            directory: ".".into(),
+            windows: vec![0],
+            selected_window: 0,
+            window_buffers: vec![(0, "main.rs".into())],
+            ..Default::default()
+        });
+        let open_cmds = engine.eval("(dired-sidebar-toggle)").unwrap().commands;
+        assert!(
+            open_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SplitWindowRightRatio(_))),
+            "toggle when closed must open the sidebar"
+        );
+        assert!(
+            open_cmds
+                .iter()
+                .any(|c| matches!(c, EditorCommand::RenderBuffer { name, .. } if name == "*dired-sidebar*")),
+            "toggle when closed must render *dired-sidebar*"
+        );
+
+        // Visible in this tab group (even while another pane is focused) ->
+        // toggle stops watching and closes `*dired-sidebar*` + its pane.
+        engine.set_buffer_names(vec!["main.rs".into(), "*dired-sidebar*".into()]);
+        engine.set_snapshot(EditorSnapshot {
+            name: "main.rs".into(),
+            directory: ".".into(),
+            windows: vec![0, 1],
+            selected_window: 1,
+            window_buffers: vec![(0, "*dired-sidebar*".into()), (1, "main.rs".into())],
+            ..Default::default()
+        });
+        let close_cmds = engine.eval("(dired-sidebar-toggle)").unwrap().commands;
+        assert!(
+            close_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::WatchDirectories(owner, dirs)
+                if owner == "dired-sidebar" && dirs.is_empty()
+            )),
+            "toggle when open must clear directory watches"
+        );
+        assert!(
+            close_cmds.iter().any(|c| matches!(
+                c,
+                EditorCommand::KillBufferAndWindowNamed(name) if name == "*dired-sidebar*"
+            )),
+            "toggle when open must kill *dired-sidebar* and its pane"
+        );
+    }
 }
 
 mod dired_file_ops {

@@ -195,6 +195,65 @@ fn ctrl_z_and_cmd_z_undo_and_redo_across_key_styles(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn dired_sidebar_default_keybindings_open_focus_and_toggle(cx: &mut TestAppContext) {
+    let sidebar_open = |ed: &Entity<Editor>, vcx: &mut VisualTestContext| {
+        ed.read_with(vcx, |e, _| e.has_buffer("*dired-sidebar*"))
+    };
+    let active_buf = |ed: &Entity<Editor>, vcx: &mut VisualTestContext| {
+        ed.read_with(vcx, |e, _| e.active.name.clone())
+    };
+    let pane_count = |ed: &Entity<Editor>, vcx: &mut VisualTestContext| {
+        ed.read_with(vcx, |e, _| e.layout.leaves().len())
+    };
+
+    for style in [Style::Emacs, Style::Evil, Style::Helix] {
+        let (ed, vcx) = setup(cx, style, "hello\n");
+        let main_buf = active_buf(&ed, vcx);
+        assert!(!sidebar_open(&ed, vcx));
+        assert_eq!(pane_count(&ed, vcx), 1);
+
+        // Cmd+Shift+E opens and focuses the sidebar; Cmd+B closes it.
+        press(&ed, vcx, "shift-cmd-e");
+        assert!(
+            sidebar_open(&ed, vcx),
+            "{style:?}: shift-cmd-e opens sidebar"
+        );
+        assert_eq!(active_buf(&ed, vcx), "*dired-sidebar*");
+        assert_eq!(pane_count(&ed, vcx), 2);
+        press(&ed, vcx, "cmd-b");
+        assert!(!sidebar_open(&ed, vcx), "{style:?}: cmd-b closes sidebar");
+        assert_eq!(active_buf(&ed, vcx), main_buf);
+        assert_eq!(pane_count(&ed, vcx), 1);
+
+        // Ctrl+Shift+E opens; switching back to the editor and pressing
+        // Ctrl+Shift+B toggles it closed without losing focus on the editor.
+        press(&ed, vcx, "ctrl-shift-e");
+        assert!(
+            sidebar_open(&ed, vcx),
+            "{style:?}: ctrl-shift-e opens sidebar"
+        );
+        assert_eq!(active_buf(&ed, vcx), "*dired-sidebar*");
+        press(&ed, vcx, "C-x o");
+        assert_eq!(active_buf(&ed, vcx), main_buf);
+        press(&ed, vcx, "ctrl-shift-b");
+        assert!(
+            !sidebar_open(&ed, vcx),
+            "{style:?}: ctrl-shift-b closes sidebar from another pane"
+        );
+        assert_eq!(active_buf(&ed, vcx), main_buf);
+        assert_eq!(pane_count(&ed, vcx), 1);
+
+        // C-x C-d opens/focuses; Cmd+B toggles it closed again.
+        press(&ed, vcx, "C-x C-d");
+        assert!(sidebar_open(&ed, vcx), "{style:?}: C-x C-d opens sidebar");
+        assert_eq!(active_buf(&ed, vcx), "*dired-sidebar*");
+        press(&ed, vcx, "cmd-b");
+        assert!(!sidebar_open(&ed, vcx));
+        assert_eq!(pane_count(&ed, vcx), 1);
+    }
+}
+
+#[gpui::test]
 fn emacs_prefix_and_minibuffer(cx: &mut TestAppContext) {
     let (ed, vcx) = setup(cx, Style::Emacs, "x\n");
     // M-x opens a minibuffer; typed text goes into it, not the buffer.

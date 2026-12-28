@@ -3,7 +3,9 @@
 ;; dired-sidebar.scm — the bundled file-tree, à la Emacs `dired-sidebar` +
 ;; `dired-subtree`. A real dired buffer pinned to a side window: you navigate the
 ;; tree AND operate on files (mark, delete, rename, copy, mkdir), and directories
-;; expand/collapse inline (the dired-subtree behavior). M-x dired-sidebar / C-c t.
+;; expand/collapse inline (the dired-subtree behavior). M-x dired-sidebar /
+;; C-x C-d / Cmd+Shift+E / Ctrl+Shift+E (and M-x dired-sidebar-toggle /
+;; Cmd+B / Ctrl+Shift+B).
 ;;
 ;; Two layers in one file:
 ;;   1. the dired-subtree ENGINE — `dired-subtree-build` / `-paint` and friends:
@@ -268,7 +270,7 @@
       (cons path expanded)))
 
 ;; ===========================================================================
-;; dired-sidebar — a dired tree pinned to a side window (C-c t).
+;; dired-sidebar — a dired tree pinned to a side window.
 ;; ===========================================================================
 
 (define *dired-sidebar-root* "")         ; tree root (no trailing /)
@@ -354,11 +356,20 @@
     (set! *dired-sidebar-quiet* #f)))
 (add-hook "directory-changed-hook" "dired-sidebar-on-fs-change")
 
-;; Close the sidebar: kill the tree buffer and collapse its window.
+;; Close the sidebar: kill the tree buffer and collapse its window. Uses
+;; kill-buffer-and-window-named so closing works whether point is in the
+;; sidebar or in another editing pane (e.g. via dired-sidebar-toggle).
 (define (dired-sidebar-quit)
   (set! *dired-sidebar-window* #f)
   (watch-directories "dired-sidebar" '())   ; stop watching; nothing to refresh
-  (kill-buffer-and-window))
+  (kill-buffer-and-window-named "*dired-sidebar*"))
+
+;; Toggle the sidebar: close it if visible in the current tab group,
+;; otherwise open and reveal the current file.
+(define (dired-sidebar-toggle)
+  (if (dired-sidebar-live?)
+      (dired-sidebar-quit)
+      (dired-sidebar)))
 
 ;; --- point helpers ----------------------------------------------------------
 ;; The (path is-dir) under point, or #f.
@@ -511,5 +522,16 @@
 (set-option "cursor-visible:dired-sidebar-mode" "false")
 (set-option "word-wrap:dired-sidebar-mode" "false")
 
+;; Open / focus the sidebar: Emacs C-x C-d (pairs with C-x d, works in Org,
+;; Grid, and terminals), legacy C-c t, plus Zed/VS Code Cmd+Shift+E /
+;; Ctrl+Shift+E.
+(define-key "fundamental" "ctrl-x ctrl-d" 'dired-sidebar)
 (define-key "fundamental" "ctrl-c t" 'dired-sidebar)
+(define-key "fundamental" "shift-cmd-e" 'dired-sidebar)
+(define-key "fundamental" "ctrl-shift-e" 'dired-sidebar)
+;; Toggle sidebar visibility: macOS Cmd+B (Zed/VS Code) and Ctrl+Shift+B
+;; (since C-b is backward-char on Windows/Linux).
+(define-key "fundamental" "cmd-b" 'dired-sidebar-toggle)
+(define-key "fundamental" "ctrl-shift-b" 'dired-sidebar-toggle)
 (register-command 'dired-sidebar)
+(register-command 'dired-sidebar-toggle)
