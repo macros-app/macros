@@ -1777,3 +1777,27 @@ fn tree_comment_ranges_extracts_and_clips_comments_across_languages() {
         .collect();
     assert_eq!(scm_comments, vec![";; scheme comment"]);
 }
+
+/// Regression test for a `tree-sitter-ruby` 0.23.1 external-scanner bug found
+/// by `parse_and_highlight` fuzzing: a heredoc delimiter >= 256 bytes overflowed
+/// the u8 length field in `serialize()` and triggered `assert(size == length)`
+/// (SIGABRT) in `deserialize()`.
+#[test]
+fn ruby_long_heredoc_delimiter_does_not_abort() {
+    let mut h = Highlighter::for_language("ruby").unwrap();
+
+    // Bare >255-byte heredoc delimiter.
+    let delim = "A".repeat(300);
+    let src = format!("<<~{delim}\ncontent\n{delim}\n");
+    let rope = Rope::from_str(&src);
+    h.set_text(&rope);
+    let spans = h.spans_in(&rope, 0..rope.len_bytes());
+    assert!(!spans.is_empty());
+
+    // Multi-line backtick-quoted delimiter >255 bytes (shape of fuzz crash).
+    let long_backtick = format!("<<`s?l\n{}\n`", "\u{FFFD}".repeat(120));
+    let rope2 = Rope::from_str(&long_backtick);
+    h.set_text(&rope2);
+    let spans2 = h.spans_in(&rope2, 0..rope2.len_bytes());
+    assert!(!spans2.is_empty());
+}

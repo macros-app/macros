@@ -81,4 +81,8 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = [
+    # Pinned to rev ad907a69da for the heredoc scanner serialization crash/overflow
+    # fix not yet published past tree-sitter-ruby 0.23.1 on crates.io.
+    "https://github.com/tree-sitter/tree-sitter-ruby",
+]

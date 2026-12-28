@@ -30,7 +30,12 @@ tree-sitter-css = "0.25.0"
 tree-sitter-bash = "0.25.1"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-java = "0.23.5"
-tree-sitter-ruby = "0.23.1"
+# Pinned to upstream commit ad907a69da ("scanner: fix heredoc serialization
+# buffer overflows"): 0.23.1 on crates.io truncates heredoc delimiter lengths to
+# u8 during external-scanner serialization, triggering `assert(size == length)`
+# (SIGABRT) and buffer overflow on heredoc delimiters >= 256 bytes. Switch back
+# to crates.io once tree-sitter-ruby > 0.23.1 is published.
+tree-sitter-ruby = { version = "0.23.1", git = "https://github.com/tree-sitter/tree-sitter-ruby", rev = "ad907a69da0c8a4f7a943a7fe012712208da6dee" }
 tree-sitter-lua = "0.5.0"
 tree-sitter-yaml = "0.7.2"
 tree-sitter-toml-ng = "0.7.0"
