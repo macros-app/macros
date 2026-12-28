@@ -339,6 +339,9 @@ const OPTIONS: &[OptionSpec] = &[
     flag("multiplexer-auto-start", false),
     flag("multiplexer-auto-reconnect", false),
     flag("terminal-shell-integration", true),
+    flag("terminal-auto-editor", true),
+    flag("terminal-click-to-move-cursor", true),
+    int("terminal-notify-min-seconds", 10, Some(0.0), Some(3600.0)),
     text("terminal-clipboard-policy", "write-only"),
     flag("terminal-prompt-gutter", false),
     int("terminal-scrollback", 10_000, Some(0.0), Some(1_000_000.0)),
@@ -840,8 +843,14 @@ impl Settings {
         multiplexer_auto_start: bool("multiplexer-auto-start");
         /// Automatically reconnect to saved remote multiplexer hosts on GUI launch.
         multiplexer_auto_reconnect: bool("multiplexer-auto-reconnect");
-        /// Inject automatic zsh/bash/fish OSC 7 + OSC 133 shell integration into terminals.
+        /// Inject automatic zsh/bash/fish/pwsh/nu shell integration into terminals.
         terminal_shell_integration: bool("terminal-shell-integration");
+        /// Automatically set `EDITOR`, `VISUAL`, and `GIT_EDITOR` to `macros --client` inside terminals.
+        terminal_auto_editor: bool("terminal-auto-editor");
+        /// Click inside the active shell prompt input region (`OSC 133;B`) to reposition the shell cursor.
+        terminal_click_to_move_cursor: bool("terminal-click-to-move-cursor");
+        /// Minimum shell command duration (seconds) before an unfocused terminal notifies on completion (`0` = always).
+        terminal_notify_min_seconds: usize("terminal-notify-min-seconds");
         /// OSC 52 terminal clipboard policy (`"write-only"`, `"allow"`, or `"deny"`).
         terminal_clipboard_policy: str("terminal-clipboard-policy");
         /// Show OSC 133 command status indicators in a narrow terminal gutter (off by default).

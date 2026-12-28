@@ -466,8 +466,8 @@ impl Editor {
         // The autoscroll timer chain checks `is_selecting` and stops itself.
         self.autoscroll.dy = 0.0;
         self.resizing = None;
-        // End any terminal drag or mouse-tracked button press.
-        self.terminal_drag = None;
+        // End any terminal drag (with OSC 133;B click-to-move) or mouse-tracked press.
+        self.terminal_selection_end(event.position, &event.modifiers, cx);
         self.terminal_mouse_up(event.position, &event.modifiers);
     }
 

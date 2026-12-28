@@ -1552,6 +1552,12 @@ impl Editor {
             if self.terminal_drag == Some(id) {
                 self.terminal_drag = None;
             }
+            if self
+                .terminal_click_origin
+                .is_some_and(|(tid, _, _)| tid == id)
+            {
+                self.terminal_click_origin = None;
+            }
             if self.terminal_mouse_button.is_some_and(|(tid, _)| tid == id) {
                 self.terminal_mouse_button = None;
             }

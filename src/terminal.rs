@@ -59,6 +59,7 @@ pub struct TerminalLaunchConfig {
     pub cursor_shape: TermCursorShape,
     pub bold_is_bright: bool,
     pub shell_integration: bool,
+    pub auto_editor: bool,
     pub clipboard_policy: ClipboardPolicy,
 }
 
@@ -72,6 +73,7 @@ impl Default for TerminalLaunchConfig {
             cursor_shape: TermCursorShape::Block,
             bold_is_bright: false,
             shell_integration: true,
+            auto_editor: true,
             clipboard_policy: ClipboardPolicy::WriteOnly,
         }
     }
@@ -87,6 +89,7 @@ impl TerminalLaunchConfig {
             cursor_shape: parse_cursor_shape(settings.terminal_cursor_style()),
             bold_is_bright: settings.terminal_bold_is_bright(),
             shell_integration: settings.terminal_shell_integration(),
+            auto_editor: settings.terminal_auto_editor(),
             clipboard_policy: parse_clipboard_policy(settings.terminal_clipboard_policy()),
         }
     }
@@ -186,8 +189,74 @@ pub enum TermEvent {
     ClipboardWrite { selection: String, text: String },
     /// The program queried the system clipboard via `OSC 52;c;?` (only when `Allow`).
     ClipboardQuery { selection: String },
+    /// Shell helper invoked a Macros host action via `OSC 51;E;<verb>[;<args>...]`.
+    ShellAction { verb: String, args: Vec<String> },
+    /// Active project/toolchain environment changed via `OSC 633;P;Env=...`.
+    ShellEnv(rustty::ShellEnv),
     /// The child process exited; the terminal is now dead.
     Exit,
+}
+
+/// Summary of a shell command that just finished via `OSC 133;D`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedCommandInfo {
+    pub command: Option<String>,
+    pub exit_code: Option<i32>,
+    pub duration: Option<std::time::Duration>,
+}
+
+/// Format the `$EDITOR` / `$VISUAL` / `$GIT_EDITOR` value pointing at `exe --client`.
+pub(crate) fn format_macros_client_editor_command(exe: &Path) -> String {
+    let raw = exe.to_string_lossy();
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '&' | ';'))
+    {
+        let escaped = raw.replace('"', "\\\"");
+        format!("\"{escaped}\" --client")
+    } else {
+        format!("{raw} --client")
+    }
+}
+
+/// Returns `true` when `host` identifies the local machine (empty, `localhost`,
+/// loopback, or matching the OS hostname with/without `.local`).
+pub(crate) fn is_local_hostname(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() || h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1" {
+        return true;
+    }
+    let norm = |s: &str| {
+        let low = s.trim().to_ascii_lowercase();
+        low.strip_suffix(".local").unwrap_or(&low).to_string()
+    };
+    let target = norm(h);
+    let local = local_hostname();
+    !local.is_empty() && target == norm(&local)
+}
+
+fn local_hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.trim().is_empty()
+    {
+        return h;
+    }
+    if let Ok(h) = std::env::var("COMPUTERNAME")
+        && !h.trim().is_empty()
+    {
+        return h;
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `gethostname` writes a NUL-terminated string within `buf.len()`.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+    }
+    String::new()
 }
 
 /// Semantic prompt mark for a visible viewport row (derived from `OSC 133`).
@@ -248,6 +317,18 @@ pub struct Terminal {
     pub title: String,
     /// Latest working directory reported by `OSC 7` (or initial launch directory).
     pub cwd: Option<PathBuf>,
+    /// Non-local hostname reported via `OSC 7` when the shell has SSH'd into a remote machine.
+    pub remote_ssh_host: Option<String>,
+    /// Remote working directory reported via `OSC 7` while `remote_ssh_host` is active.
+    pub remote_ssh_cwd: Option<String>,
+    /// Latest active project/toolchain environment reported via `OSC 633;P;Env=...`.
+    pub shell_env: rustty::ShellEnv,
+    /// Timestamp when the active shell command started (`OSC 133;C`).
+    command_started_at: Option<std::time::Instant>,
+    /// Elapsed duration of the most recently finished shell command (`OSC 133;D`).
+    pub last_command_duration: Option<std::time::Duration>,
+    /// Exit code of the most recently finished shell command (`OSC 133;D`).
+    pub last_command_exit_code: Option<i32>,
     /// Executable that spawned the PTY (shell or explicit program).
     pub launched_executable: String,
     /// Explicit arguments passed to a direct non-shell launch (`M-x term-run`).
@@ -322,6 +403,17 @@ impl Terminal {
         let mut env = HashMap::new();
         env.insert("TERM".to_string(), term_name.clone());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
+        env.insert("INSIDE_MACROS".to_string(), "1".to_string());
+        if let Ok(exe) = std::env::current_exe() {
+            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            env.insert("MACROS_BIN".to_string(), exe.to_string_lossy().into_owned());
+            if launch.shell_integration && launch.auto_editor {
+                let editor_cmd = format_macros_client_editor_command(&exe);
+                env.insert("EDITOR".to_string(), editor_cmd.clone());
+                env.insert("VISUAL".to_string(), editor_cmd.clone());
+                env.insert("GIT_EDITOR".to_string(), editor_cmd);
+            }
+        }
         extra_env.apply_to_map(&mut env);
 
         let auto_rename = buffer_name.trim().is_empty();
@@ -370,6 +462,8 @@ impl Terminal {
                 TerminalEvent::ClipboardQuery { selection } => {
                     TermEvent::ClipboardQuery { selection }
                 }
+                TerminalEvent::ShellAction { verb, args } => TermEvent::ShellAction { verb, args },
+                TerminalEvent::ShellEnvChanged(env) => TermEvent::ShellEnv(env),
                 TerminalEvent::ProcessExited { .. } => TermEvent::Exit,
                 _ => return,
             };
@@ -388,6 +482,12 @@ impl Terminal {
             auto_rename,
             title: String::new(),
             cwd: initial_cwd,
+            remote_ssh_host: None,
+            remote_ssh_cwd: None,
+            shell_env: rustty::ShellEnv::default(),
+            command_started_at: None,
+            last_command_duration: None,
+            last_command_exit_code: None,
             launched_executable,
             launched_args,
             is_shell_launch,
@@ -451,20 +551,56 @@ impl Terminal {
     }
 
     /// Update command-running state from an `OSC 133` prompt mark and force a
-    /// fresh foreground process check.
-    pub fn record_prompt_mark(&mut self, mark: PromptMark) {
+    /// fresh foreground process check. Returns [`FinishedCommandInfo`] when a
+    /// command finishes (`OSC 133;D`).
+    pub fn record_prompt_mark(&mut self, mark: PromptMark) -> Option<FinishedCommandInfo> {
         match mark {
             PromptMark::CommandExecuted => {
                 self.command_running = true;
+                self.command_started_at = Some(std::time::Instant::now());
                 self.refresh_foreground_args(true);
+                None
             }
-            PromptMark::CommandFinished { .. } | PromptMark::PromptStart => {
+            PromptMark::CommandFinished { exit_code } => {
+                self.command_running = false;
+                self.current_command_reported = false;
+                let duration = self.command_started_at.take().map(|t| t.elapsed());
+                self.last_command_duration = duration;
+                self.last_command_exit_code = exit_code;
+                self.refresh_foreground_args(true);
+                Some(FinishedCommandInfo {
+                    command: self.last_command.clone(),
+                    exit_code,
+                    duration,
+                })
+            }
+            PromptMark::PromptStart => {
                 self.command_running = false;
                 self.current_command_reported = false;
                 self.refresh_foreground_args(true);
+                None
             }
-            PromptMark::CommandStart => {}
+            PromptMark::CommandStart => None,
         }
+    }
+
+    /// Hostname reported by the most recent `OSC 7` sequence, if any.
+    pub fn working_directory_host(&self) -> Option<String> {
+        self.session.working_directory_host()
+    }
+
+    /// Horizontal column delta from the shell cursor to `(row, col)` when clicking
+    /// inside the active prompt's editable input region (`OSC 133;B`).
+    pub fn prompt_input_column_delta(&self, row: usize, col: usize) -> Option<isize> {
+        if self.exited || self.command_running {
+            return None;
+        }
+        self.session.prompt_input_column_delta(row, col)
+    }
+
+    /// Active project/toolchain environment label (e.g. `"venv:.venv"`).
+    pub fn shell_env_label(&self) -> Option<&str> {
+        self.shell_env.label.as_deref()
     }
 
     /// When shell integration hasn't provided command lines for this terminal,
@@ -643,6 +779,9 @@ impl Terminal {
     /// Derive the ideal (un-uniquified) auto-generated buffer name for this
     /// terminal's current state.
     pub fn desired_name(&self) -> String {
+        if let Some(host) = self.remote_ssh_host.as_deref() {
+            return format!("ssh{}{host}", crate::terminal_name::NAME_SEP);
+        }
         crate::terminal_name::format_terminal_name(self.name_input())
     }
 
@@ -802,14 +941,25 @@ impl Terminal {
         self.session.search_matches(query, case_sensitive)
     }
 
-    /// Resolve an OSC 8 hyperlink, plain-text URL, or existing `file[:line[:col]]`
-    /// path at viewport coordinates `(row, col)`.
+    /// Resolve an OSC 8 hyperlink, plain-text URL, existing local `file[:line[:col]]`,
+    /// or SSH remote `file[:line[:col]]` (when `remote_ssh_host` is active) at
+    /// viewport coordinates `(row, col)`.
     pub fn link_at_viewport(
         &self,
         row: usize,
         col: usize,
         fallback_cwd: &Path,
     ) -> Option<(TermLinkTarget, usize, usize)> {
+        if let Some(host) = self.remote_ssh_host.as_deref() {
+            return resolve_ssh_link_for_session(
+                &self.session,
+                host,
+                self.remote_ssh_cwd.as_deref(),
+                row,
+                col,
+                self.display_offset(),
+            );
+        }
         resolve_link_for_session(
             &self.session,
             self.cwd.as_deref(),
@@ -1412,8 +1562,133 @@ pub(crate) fn detect_file_ref_at(
     ))
 }
 
+/// Resolve an OSC 8 hyperlink, plain-text URL, or plausible remote `file[:line[:col]]`
+/// path inside a terminal that has SSH'd into `ssh_host` (routing file clicks through
+/// Macros's `/ssh:<host>:<path>` remote file handler).
+pub fn resolve_ssh_link_for_session(
+    session: &TerminalSession,
+    ssh_host: &str,
+    remote_cwd: Option<&str>,
+    row: usize,
+    col: usize,
+    display_offset: usize,
+) -> Option<(TermLinkTarget, usize, usize)> {
+    let abs_line = session.with_terminal(|t, _| {
+        let scr = t.active_screen();
+        let off = display_offset.min(scr.scrollback.len());
+        let top = scr.scrollback.len().saturating_sub(off);
+        let line = top + row;
+        (line < scr.total_lines()).then_some(line)
+    })?;
+    if let Some((url, start, end)) = session.url_at(GridPoint::new(abs_line, col)) {
+        if let Some(rest) = url.strip_prefix("file://")
+            && let Some(slash) = rest.find('/')
+        {
+            let remote_path = &rest[slash..];
+            return Some((
+                TermLinkTarget::File {
+                    path: PathBuf::from(format!("/ssh:{ssh_host}:{remote_path}")),
+                    line: None,
+                    col: None,
+                },
+                start,
+                end,
+            ));
+        }
+        return Some((TermLinkTarget::Url(url), start, end));
+    }
+    let (text, char_cols) = session.row_plain_text_with_cols(abs_line)?;
+    detect_ssh_file_ref_at(&text, &char_cols, col, ssh_host, remote_cwd.unwrap_or("/"))
+}
+
+/// Detect a plausible remote `file[:line[:col]]` reference under `col` when
+/// connected to `ssh_host` over SSH (cannot stat locally, so requires an
+/// explicit path separator, file extension, or `:line` suffix).
+pub(crate) fn detect_ssh_file_ref_at(
+    text: &str,
+    char_cols: &[usize],
+    col: usize,
+    ssh_host: &str,
+    remote_cwd: &str,
+) -> Option<(TermLinkTarget, usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || char_cols.len() != chars.len() {
+        return None;
+    }
+    let center = char_cols.iter().position(|&c| c == col).or_else(|| {
+        char_cols.iter().enumerate().position(|(idx, &c)| {
+            c + 1 == col && char_cols.get(idx + 1).is_none_or(|&next| next > c + 1)
+        })
+    })?;
+    if chars[center].is_whitespace() {
+        return None;
+    }
+    let mut start = center;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    let mut end = center;
+    while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
+        end += 1;
+    }
+    while start <= end
+        && matches!(
+            chars[start],
+            '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';'
+        )
+    {
+        start += 1;
+    }
+    while end >= start
+        && matches!(
+            chars[end],
+            '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '.'
+        )
+    {
+        if end == 0 {
+            return None;
+        }
+        end -= 1;
+    }
+    if start > end {
+        return None;
+    }
+    let token: String = chars[start..=end].iter().collect();
+    let (raw_path, line, col_num) = split_path_line_col(&token);
+    if raw_path.is_empty()
+        || raw_path.starts_with('-')
+        || raw_path.contains("://")
+        || (!raw_path.contains('/') && !raw_path.contains('.') && line.is_none())
+    {
+        return None;
+    }
+    let resolved = resolve_remote_posix_path(remote_cwd, raw_path);
+    Some((
+        TermLinkTarget::File {
+            path: PathBuf::from(format!("/ssh:{ssh_host}:{resolved}")),
+            line,
+            col: col_num,
+        },
+        char_cols[start],
+        char_cols[end],
+    ))
+}
+
+/// Resolve a POSIX path `raw` against a remote working directory `cwd`.
+pub(crate) fn resolve_remote_posix_path(cwd: &str, raw: &str) -> String {
+    if raw.starts_with('/') || raw.starts_with("~/") || raw == "~" {
+        return raw.to_string();
+    }
+    let base = cwd.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{raw}")
+    } else {
+        format!("{base}/{raw}")
+    }
+}
+
 /// Split `path[:line[:col]]` from the right (preserving Windows drive letters like `C:\...`).
-fn split_path_line_col(token: &str) -> (&str, Option<usize>, Option<usize>) {
+pub(crate) fn split_path_line_col(token: &str) -> (&str, Option<usize>, Option<usize>) {
     let mut parts = token.rsplitn(3, ':');
     let last = parts.next().unwrap_or("");
     let Some(mid) = parts.next() else {
@@ -1915,5 +2190,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_macros_client_editor_command_quotes_paths_with_spaces() {
+        assert_eq!(
+            format_macros_client_editor_command(Path::new("/usr/local/bin/macros")),
+            "/usr/local/bin/macros --client"
+        );
+        assert_eq!(
+            format_macros_client_editor_command(Path::new(
+                "/Applications/Macros App.app/Contents/MacOS/macros"
+            )),
+            "\"/Applications/Macros App.app/Contents/MacOS/macros\" --client"
+        );
+    }
+
+    #[test]
+    fn detect_ssh_file_ref_resolves_relative_and_absolute_paths_with_line_col() {
+        let text = "error at src/main.rs:42:7 and /etc/nginx/nginx.conf --flag word";
+        let cols: Vec<usize> = (0..text.chars().count()).collect();
+        let (target, _, _) =
+            detect_ssh_file_ref_at(text, &cols, 12, "prod-box", "/srv/app").expect("rel match");
+        assert_eq!(
+            target,
+            TermLinkTarget::File {
+                path: PathBuf::from("/ssh:prod-box:/srv/app/src/main.rs"),
+                line: Some(42),
+                col: Some(7),
+            }
+        );
+
+        let (abs_target, _, _) =
+            detect_ssh_file_ref_at(text, &cols, 35, "prod-box", "/srv/app").expect("abs match");
+        assert_eq!(
+            abs_target,
+            TermLinkTarget::File {
+                path: PathBuf::from("/ssh:prod-box:/etc/nginx/nginx.conf"),
+                line: None,
+                col: None,
+            }
+        );
+
+        assert!(detect_ssh_file_ref_at(text, &cols, 54, "prod-box", "/srv/app").is_none());
+        assert!(detect_ssh_file_ref_at(text, &cols, 60, "prod-box", "/srv/app").is_none());
+    }
+
+    #[test]
+    fn is_local_hostname_distinguishes_local_and_remote() {
+        assert!(is_local_hostname(""));
+        assert!(is_local_hostname("localhost"));
+        assert!(is_local_hostname("LOCALHOST"));
+        assert!(is_local_hostname("127.0.0.1"));
+        assert!(!is_local_hostname("prod-server-99.example.invalid"));
     }
 }

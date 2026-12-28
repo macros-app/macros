@@ -200,8 +200,26 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             q.push(EditorCommand::TerminalCopyLastOutput);
         });
         let q = queue.clone();
+        reg.register_fn("terminal-open-last-output", move || {
+            q.push(EditorCommand::TerminalOpenLastOutput);
+        });
+        let q = queue.clone();
         reg.register_fn("terminal-search", move || {
             q.push(EditorCommand::TerminalSearch);
+        });
+        // `(terminal-shell-env)` → active terminal's shell environment label (e.g. `"venv:.venv"`), or `""`.
+        register_read!(reg, &ctx.snapshot, "terminal-shell-env", (snap) -> String {
+            snap.terminal_shell_env.clone()
+        });
+        // `(terminal-env-var name)` → value of an allowlisted shell env var (`VIRTUAL_ENV`,
+        // `CONDA_PREFIX`, `CONDA_DEFAULT_ENV`, `IN_NIX_SHELL`, `DIRENV_DIR`) from the active
+        // terminal, or `""`.
+        register_read!(reg, &ctx.snapshot, "terminal-env-var", (snap, name: String) -> String {
+            snap.terminal_env_vars
+                .iter()
+                .find(|(k, _)| k == &name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
         });
     }
 }

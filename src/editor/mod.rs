@@ -1105,6 +1105,9 @@ pub struct Editor {
     terminal_activity_timers: HashMap<u64, gpui::Task<()>>,
     /// The terminal id whose selection a drag is currently extending, if any.
     terminal_drag: Option<u64>,
+    /// Press cell `(term_id, row, col)` for detecting click-without-drag on a
+    /// shell prompt (`OSC 133;B` click-to-reposition cursor).
+    terminal_click_origin: Option<(u64, usize, usize)>,
     /// Active mouse-tracked button press `(term_id, button)` for release/drag forwarding.
     terminal_mouse_button: Option<(u64, rustty::MouseButton)>,
     /// Last terminal that received a Mode 1004 focus-in notification (`CSI I`).
@@ -1929,6 +1932,7 @@ impl Editor {
             terminal_scroll_accum: None,
             terminal_activity_timers: HashMap::new(),
             terminal_drag: None,
+            terminal_click_origin: None,
             terminal_mouse_button: None,
             last_focused_terminal: None,
             hex_ui: Default::default(),
@@ -2677,6 +2681,22 @@ impl Editor {
             mode_stack: self.active.modes.names().join(" "),
             grid: self.active.grid.as_deref().map(|g| g.snapshot()),
             hex: self.active.hex.as_deref().map(|h| h.snapshot()),
+            terminal_shell_env: self
+                .active_terminal_id()
+                .and_then(|tid| self.terminals.get(&tid))
+                .and_then(|t| t.shell_env.label.clone())
+                .unwrap_or_default(),
+            terminal_env_vars: self
+                .active_terminal_id()
+                .and_then(|tid| self.terminals.get(&tid))
+                .map(|t| {
+                    t.shell_env
+                        .vars
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
     }
 

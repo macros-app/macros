@@ -247,6 +247,12 @@ pub struct EditorSnapshot {
     /// The active hex buffer's state, for the `hex-*` reads; `None` when the
     /// active buffer isn't a hex buffer.
     pub hex: Option<HexSnapshot>,
+    /// Active terminal's reported project/toolchain environment label (e.g. `"venv:.venv"`),
+    /// for `(terminal-shell-env)`.
+    pub terminal_shell_env: String,
+    /// Active terminal's allowlisted shell environment variables (`VIRTUAL_ENV`, etc.),
+    /// for `(terminal-env-var name)`.
+    pub terminal_env_vars: Vec<(String, String)>,
 }
 
 /// What Scheme can read about the active hex buffer.

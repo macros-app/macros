@@ -37,6 +37,8 @@ pub enum MlField {
     GridCell,
     /// The grid's active filters and how many rows they show.
     GridFilter,
+    /// Active project/toolchain environment reported by shell integration (`venv:.venv`, `nix`, …).
+    ShellEnv,
     /// A named register written from Scheme via `set-mode-line-slot`.
     Slot(String),
 }
@@ -78,6 +80,7 @@ pub(super) fn default_mode_line_format() -> Vec<MlSeg> {
         MlSeg::new(Literal(")".into()), None, "", ""),
         MlSeg::new(Slot("project".into()), None, "  [", "]"),
         MlSeg::new(Slot("git".into()), Some("magit-branch"), "  git:", ""),
+        MlSeg::new(ShellEnv, Some("magit-label-new"), "  [", "]"),
         MlSeg::new(Lsp, None, "  lsp ", ""),
         MlSeg::new(Slot("lsp-progress".into()), None, "  [", "]"),
         MlSeg::new(Diagnostics, None, "  ", ""),
@@ -116,6 +119,7 @@ pub(super) fn parse_mode_line_format(tokens: Vec<String>) -> Vec<MlSeg> {
                     "grid" => MlField::Grid,
                     "grid-cell" => MlField::GridCell,
                     "grid-filter" => MlField::GridFilter,
+                    "shell-env" => MlField::ShellEnv,
                     other => MlField::Literal(format!("?{other}")),
                 },
                 "slot" => MlField::Slot(payload.to_string()),
@@ -224,6 +228,12 @@ impl Editor {
                         .as_ref()
                         .map(|g| g.filter_status())
                         .unwrap_or_default(),
+                    MlField::ShellEnv => self
+                        .pane_terminal_id(id)
+                        .and_then(|tid| self.terminals.get(&tid))
+                        .and_then(|t| t.shell_env_label())
+                        .unwrap_or("")
+                        .to_string(),
                     MlField::Slot(key) => {
                         if is_selected {
                             self.mode_line_slots

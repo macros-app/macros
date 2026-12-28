@@ -192,6 +192,7 @@ impl Editor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .hide_console();
+        self.apply_active_terminal_shell_env(&mut cmd);
         env.apply(&mut cmd);
         // Its own process group, so kill_process can take down the whole tree
         // — a shell-wrapped command (`sh -c "make && …"`) dies with its shell

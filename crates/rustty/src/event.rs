@@ -1,5 +1,6 @@
 //! High-level terminal events and RAII observer subscription tokens.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::grid::PromptMark;
@@ -29,6 +30,22 @@ impl ProgressState {
     }
 }
 
+/// Active project/toolchain environment reported via shell integration (`OSC 633;P;Env=...`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShellEnv {
+    /// Short human-readable label (e.g. `"venv:.venv"`, `"conda:ml"`, `"nix"`, `"direnv"`).
+    pub label: Option<String>,
+    /// Allowlisted environment variables exported by the active shell environment
+    /// (`VIRTUAL_ENV`, `CONDA_PREFIX`, `CONDA_DEFAULT_ENV`, `IN_NIX_SHELL`, `DIRENV_DIR`).
+    pub vars: BTreeMap<String, String>,
+}
+
+impl ShellEnv {
+    pub fn is_empty(&self) -> bool {
+        self.label.is_none() && self.vars.is_empty()
+    }
+}
+
 /// High-level events emitted by [`TerminalSession`](crate::TerminalSession) to all registered
 /// observers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +71,10 @@ pub enum TerminalEvent {
     ClipboardWrite { selection: String, text: String },
     /// Application requested reading clipboard `selection` via OSC 52 (`?`).
     ClipboardQuery { selection: String },
+    /// Shell helper invoked a host action via `OSC 51;E;<verb>[;<args>...]`.
+    ShellAction { verb: String, args: Vec<String> },
+    /// Active project/toolchain environment changed via `OSC 633;P;Env=...`.
+    ShellEnvChanged(ShellEnv),
     /// Terminal grid dimensions changed.
     Resized { cols: usize, rows: usize },
     /// Underlying PTY child process exited with `exit_code` (negative = terminating signal on Unix).

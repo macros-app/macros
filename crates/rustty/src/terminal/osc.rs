@@ -54,7 +54,8 @@ impl Terminal {
             }
             4 => self.handle_osc4_palette(body),
             7 => {
-                if let Some(path) = decode_osc7_path(body) {
+                if let Some((host, path)) = decode_osc7_uri(body) {
+                    self.working_directory_host = host;
                     self.working_directory = Some(path.clone());
                     if let Some(ref mut cb) = self.callbacks.on_working_directory_change {
                         cb(path);
@@ -66,6 +67,7 @@ impl Terminal {
             10 => self.handle_osc_dynamic_color(10, body),
             11 => self.handle_osc_dynamic_color(11, body),
             12 => self.handle_osc_dynamic_color(12, body),
+            51 => self.handle_osc51_shell_action(body),
             52 => self.handle_osc52_clipboard(body),
             104 => {
                 let base = self.theme().palette.colors;
@@ -297,6 +299,7 @@ impl Terminal {
                     scr.lines[row_idx].prompt_mark = Some(PromptMark::PromptStart);
                     scr.lines[row_idx].command_exit_code = None;
                     scr.lines[row_idx].command_executed = false;
+                    scr.lines[row_idx].command_start_col = None;
                 }
                 PromptMark::CommandExecuted => {
                     scr.lines[row_idx].command_executed = true;
@@ -324,6 +327,7 @@ impl Terminal {
                     }
                 }
                 PromptMark::CommandStart => {
+                    scr.lines[row_idx].command_start_col = Some(scr.cursor.col);
                     if scr.lines[row_idx].prompt_mark != Some(PromptMark::PromptStart) {
                         scr.lines[row_idx].prompt_mark = Some(mark);
                     }
@@ -337,7 +341,44 @@ impl Terminal {
         }
     }
 
+    /// Handle Emacs `vterm`-style `OSC 51;E;<verb>[;<arg1>[;<arg2>...]]` host action requests.
+    fn handle_osc51_shell_action(&mut self, body: &str) {
+        const MAX_ARGS: usize = 16;
+        const MAX_ARG_BYTES: usize = 4096;
+        let Some(rest) = body.strip_prefix("E;") else {
+            return;
+        };
+        let mut parts = rest.split(';');
+        let Some(raw_verb) = parts.next() else {
+            return;
+        };
+        let verb = raw_verb.trim();
+        if verb.is_empty()
+            || verb.len() > 64
+            || !verb
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return;
+        }
+        let mut args = Vec::new();
+        for part in parts.take(MAX_ARGS) {
+            let decoded = unescape_osc633_command(part);
+            if decoded.len() > MAX_ARG_BYTES {
+                return;
+            }
+            args.push(decoded);
+        }
+        if let Some(ref mut cb) = self.callbacks.on_shell_action {
+            cb(verb.to_string(), args);
+        }
+    }
+
     fn handle_osc633_shell_integration(&mut self, body: &str) {
+        if let Some(prop) = body.strip_prefix("P;") {
+            self.handle_osc633_property(prop);
+            return;
+        }
         let Some(rest) = body.strip_prefix("E;") else {
             return;
         };
@@ -365,6 +406,70 @@ impl Terminal {
             if let Some(ref mut cb) = self.callbacks.on_command_change {
                 cb(cmd);
             }
+        }
+    }
+
+    fn handle_osc633_property(&mut self, prop: &str) {
+        let Some((key, raw_val)) = prop.split_once('=') else {
+            return;
+        };
+        let val = unescape_osc633_command(raw_val);
+        match key {
+            "Cwd" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    self.working_directory_host = None;
+                    self.working_directory = Some(trimmed.to_string());
+                    if let Some(ref mut cb) = self.callbacks.on_working_directory_change {
+                        cb(trimmed.to_string());
+                    }
+                }
+            }
+            "Env" => {
+                let next_label = sanitize_shell_command(&val);
+                if self.shell_env.label != next_label {
+                    self.shell_env.label = next_label;
+                    if self.shell_env.label.is_none() {
+                        self.shell_env.vars.clear();
+                    }
+                    let snap = self.shell_env.clone();
+                    if let Some(ref mut cb) = self.callbacks.on_shell_env_change {
+                        cb(snap);
+                    }
+                }
+            }
+            "EnvVar" => {
+                let Some((var_name, var_val)) = val.split_once('=') else {
+                    return;
+                };
+                if !is_allowed_shell_env_var(var_name) {
+                    return;
+                }
+                let trimmed = var_val.trim();
+                let changed = if trimmed.is_empty() {
+                    self.shell_env.vars.remove(var_name).is_some()
+                } else {
+                    self.shell_env
+                        .vars
+                        .insert(var_name.to_string(), trimmed.to_string())
+                        .as_deref()
+                        != Some(trimmed)
+                };
+                if changed {
+                    let snap = self.shell_env.clone();
+                    if let Some(ref mut cb) = self.callbacks.on_shell_env_change {
+                        cb(snap);
+                    }
+                }
+            }
+            "EnvReset" if !self.shell_env.is_empty() => {
+                self.shell_env = crate::event::ShellEnv::default();
+                let snap = self.shell_env.clone();
+                if let Some(ref mut cb) = self.callbacks.on_shell_env_change {
+                    cb(snap);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -418,14 +523,37 @@ impl Terminal {
     }
 }
 
-fn decode_osc7_path(raw: &str) -> Option<String> {
+fn is_allowed_shell_env_var(name: &str) -> bool {
+    matches!(
+        name,
+        "VIRTUAL_ENV" | "CONDA_PREFIX" | "CONDA_DEFAULT_ENV" | "IN_NIX_SHELL" | "DIRENV_DIR"
+    )
+}
+
+/// Decode an `OSC 7` URI (`file://[host]/path`) into `(optional_host, decoded_path)`.
+pub(crate) fn decode_osc7_uri(raw: &str) -> Option<(Option<String>, String)> {
     if let Some(rest) = raw.strip_prefix("file://") {
         let slash = rest.find('/')?;
-        let path_encoded = &rest[slash..];
-        return Some(percent_decode(path_encoded));
+        let host_raw = rest[..slash].trim();
+        let host = if host_raw.is_empty() {
+            None
+        } else {
+            Some(percent_decode(host_raw))
+        };
+        let mut path = percent_decode(&rest[slash..]);
+        // Normalize Windows drive-letter URIs like `file://HOST/C:/Users/...` -> `C:/Users/...`.
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            path.remove(0);
+        }
+        return Some((host, path));
     }
     if raw.starts_with('/') {
-        return Some(raw.to_string());
+        return Some((None, raw.to_string()));
     }
     None
 }

@@ -1,4 +1,4 @@
-;; requires: core
+;; requires: core shell
 
 ;; term.scm — embedded terminal emulator (rustty-backed).
 ;;
@@ -42,11 +42,55 @@
         (term-open-args (car words) (cdr words)))))
 (define (term-run) (read-string "Run program: " 'term-run-command))
 
-;; OSC 133 semantic prompt navigation, output copy, and scrollback search.
+;; OSC 133 semantic prompt navigation, output copy/buffer, and scrollback search.
 (define (term-prev-prompt) (terminal-prev-prompt))
 (define (term-next-prompt) (terminal-next-prompt))
 (define (term-copy-last-output) (terminal-copy-last-output))
+(define (term-open-last-output) (terminal-open-last-output))
 (define (term-search) (terminal-search))
+
+;; Render the last OSC 133 command output in `*Term Output*` using `compile-mode`,
+;; parsing compiler/test errors so `Enter` and `M-g n` / `M-g p` jump straight to source.
+(define (term-display-last-output dir cmd exit-code text)
+  (let* ((header (string-append
+                  (if (equal? cmd "") "Terminal output" (string-append "$ " cmd))
+                  (if (equal? exit-code "") "" (string-append "  [exit " exit-code "]"))))
+         (body-lines (if (equal? text "") (list) (split-many text "
+")))
+         (all-lines (cons header (cons "" body-lines))))
+    (set! *compile-dir* dir)
+    (set! *compile-errors* '())
+    (set! *compile-idx* -1)
+    (set! *next-error-source* "compile")
+    (let loop ((ls body-lines) (ln 2) (faces '()))
+      (if (null? ls)
+          (let ((content (join-lines all-lines))
+                (faced (reverse faces)))
+            (if (>= (get-buffer-window "*Term Output*") 0)
+                (render-buffer "*Term Output*" "compile-mode" content faced)
+                (let ((orig (selected-window)))
+                  (split-window-below)
+                  (other-window)
+                  (render-buffer "*Term Output*" "compile-mode" content faced)
+                  (select-window orig)))
+            (let ((n (length *compile-errors*)))
+              (message (if (> n 0)
+                           (string-append "Opened *Term Output* (" (int->string n) " error(s) — M-g n to jump)")
+                           "Opened *Term Output*"))))
+          (let* ((line (car ls))
+                 (m (compile-match line))
+                 (face (if m
+                           (if (string-contains? (string-downcase line) "warning")
+                               "compilation-warning"
+                               "compilation-error")
+                           #f)))
+            (when m
+              (set! *compile-errors*
+                    (cons (list ln (nth m 0) (nth m 1) (nth m 2) face)
+                          *compile-errors*)))
+            (loop (cdr ls)
+                  (+ ln 1)
+                  (if face (cons (list ln face) faces) faces)))))))
 
 (register-command 'term)
 (register-command 'ansi-term)
@@ -54,6 +98,7 @@
 (register-command 'term-prev-prompt)
 (register-command 'term-next-prompt)
 (register-command 'term-copy-last-output)
+(register-command 'term-open-last-output)
 (register-command 'term-search)
 
 ;; Mode-local shortcuts that stay with the editor (`cmd-*` chords bypass the PTY).
@@ -61,6 +106,7 @@
 (define-key "term" "cmd-down" 'term-next-prompt)
 (define-key "term" "cmd-f" 'term-search)
 (define-key "term" "shift-cmd-c" 'term-copy-last-output)
+(define-key "term" "shift-cmd-o" 'term-open-last-output)
 
 ;; When the shell exits (`exit`, C-d), kill its buffer and close any split pane
 ;; showing it rather than leave a dead terminal (or a replacement buffer) behind.

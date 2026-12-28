@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::base64;
 use crate::cell::Hyperlink;
 use crate::config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
-use crate::event::{ProgressState, TerminalEvent, TerminalObservation};
+use crate::event::{ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
 use crate::grid::GridRow;
 use crate::input::{InputEncoder, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use crate::pty::{PtyCallbacks, PtyError, PtyProcess, PtySize, PtySpawnConfig};
@@ -89,6 +89,8 @@ impl TerminalSession {
         let weak_bell = Arc::downgrade(&inner);
         let weak_prompt = Arc::downgrade(&inner);
         let weak_clip = Arc::downgrade(&inner);
+        let weak_action = Arc::downgrade(&inner);
+        let weak_env = Arc::downgrade(&inner);
 
         let callbacks = TerminalCallbacks {
             on_response_bytes: Some(Box::new(move |bytes| {
@@ -149,6 +151,20 @@ impl TerminalSession {
                         Some(text) => q.push(TerminalEvent::ClipboardWrite { selection, text }),
                         None => q.push(TerminalEvent::ClipboardQuery { selection }),
                     }
+                }
+            })),
+            on_shell_action: Some(Box::new(move |verb, args| {
+                if let Some(i) = weak_action.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::ShellAction { verb, args });
+                }
+            })),
+            on_shell_env_change: Some(Box::new(move |env| {
+                if let Some(i) = weak_env.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::ShellEnvChanged(env));
                 }
             })),
         };
@@ -280,8 +296,36 @@ impl TerminalSession {
             .with_terminal_locked(|t| t.working_directory.clone())
     }
 
+    pub fn working_directory_host(&self) -> Option<String> {
+        self.inner
+            .with_terminal_locked(|t| t.working_directory_host.clone())
+    }
+
     pub fn last_command(&self) -> Option<String> {
         self.inner.with_terminal_locked(|t| t.last_command.clone())
+    }
+
+    pub fn shell_env(&self) -> ShellEnv {
+        self.inner.with_terminal_locked(|t| t.shell_env.clone())
+    }
+
+    pub fn prompt_input_column_delta(
+        &self,
+        viewport_row: usize,
+        viewport_col: usize,
+    ) -> Option<isize> {
+        self.inner
+            .with_terminal_locked(|t| t.prompt_input_column_delta(viewport_row, viewport_col))
+    }
+
+    pub fn command_text_at_row(&self, abs_line: usize) -> Option<String> {
+        self.inner
+            .with_terminal_locked(|t| t.command_text_at_row(abs_line))
+    }
+
+    pub fn command_start_col_at(&self, abs_line: usize) -> Option<usize> {
+        self.inner
+            .with_terminal_locked(|t| t.command_start_col_at(abs_line))
     }
 
     pub fn progress(&self) -> ProgressState {

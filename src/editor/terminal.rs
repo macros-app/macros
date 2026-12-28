@@ -741,14 +741,79 @@ impl Editor {
             if let Some(t) = self.terminals.get(&tid) {
                 t.selection_start(row, col, side);
                 self.terminal_drag = Some(tid);
+                self.terminal_click_origin = Some((tid, row, col));
                 cx.notify();
             } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&tid) {
                 rt.selection_start(row, col, side);
                 self.terminal_drag = Some(tid);
+                self.terminal_click_origin = None;
                 cx.notify();
             }
         }
         true
+    }
+
+    /// Finish a terminal drag or handle a plain click inside the active shell
+    /// prompt's editable input region (`OSC 133;B` click-to-reposition cursor).
+    pub(super) fn terminal_selection_end(
+        &mut self,
+        pos: Point<Pixels>,
+        mods: &gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_drag = None;
+        let Some((tid, start_row, start_col)) = self.terminal_click_origin.take() else {
+            return;
+        };
+        if mods.shift || mods.control || mods.alt || mods.platform {
+            return;
+        }
+        if !cx
+            .global::<crate::settings::Settings>()
+            .terminal_click_to_move_cursor()
+        {
+            return;
+        }
+        let Some((end_row, end_col, _)) = self.terminal_cell_at(tid, pos) else {
+            return;
+        };
+        if end_row != start_row || end_col != start_col {
+            return;
+        }
+        let delta = {
+            let Some(t) = self.terminals.get(&tid) else {
+                return;
+            };
+            if t.selection_text().is_some() {
+                return;
+            }
+            let Some(delta) = t.prompt_input_column_delta(end_row, end_col) else {
+                return;
+            };
+            if delta == 0 {
+                return;
+            }
+            t.selection_clear();
+            delta
+        };
+        let key = if delta > 0 {
+            TerminalKey::Right
+        } else {
+            TerminalKey::Left
+        };
+        let steps = delta.unsigned_abs().min(512);
+        let ev = KeyEvent::new(key, KeyModifiers::EMPTY);
+        let mut bytes = Vec::new();
+        if let Some(t) = self.terminals.get(&tid) {
+            let unit = t.encode_key(&ev);
+            bytes.reserve(unit.len() * steps);
+            for _ in 0..steps {
+                bytes.extend_from_slice(&unit);
+            }
+        }
+        if !bytes.is_empty() {
+            self.terminal_input(tid, bytes, cx);
+        }
     }
 
     /// Extend the active terminal selection to `pos` while dragging.
@@ -1031,6 +1096,15 @@ impl Editor {
         buffer_name: &str,
         cx: &mut Context<Self>,
     ) {
+        self.on_buffer_processing_finished_with_body(buffer_name, None, cx);
+    }
+
+    fn on_buffer_processing_finished_with_body(
+        &mut self,
+        buffer_name: &str,
+        custom_body: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let window_active = self.blink.window_active;
         if window_active && self.active.name == buffer_name {
             return;
@@ -1049,12 +1123,8 @@ impl Editor {
             && !window_active
             && cx.global::<crate::settings::Settings>().notify_on_finish()
         {
-            crate::notify::send_completion_banner(
-                cx,
-                buffer_name,
-                crate::notify::APP_NAME,
-                &format!("{display_name} finished"),
-            );
+            let body = custom_body.unwrap_or_else(|| format!("{display_name} finished"));
+            crate::notify::send_completion_banner(cx, buffer_name, crate::notify::APP_NAME, &body);
         }
         cx.notify();
     }
@@ -1062,14 +1132,26 @@ impl Editor {
     /// Observe any running-state transition on terminal `id`:
     /// - idle → running clears any stale unread completion dot on its buffer;
     /// - running → idle marks an unread completion (and fires an OS banner if
-    ///   the Macros window is unfocused).
+    ///   the Macros window is unfocused). For normal shell commands, respects
+    ///   `terminal-notify-min-seconds` and formats command + status + duration.
     fn reconcile_terminal_activity(&mut self, id: u64, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
-        let (buf_name, transition) = {
+        let min_secs = cx
+            .global::<crate::settings::Settings>()
+            .terminal_notify_min_seconds();
+        let (buf_name, transition, is_agent, cmd, exit_code, duration) = {
             let Some(t) = self.terminals.get_mut(&id) else {
                 return;
             };
-            (t.buffer_name.clone(), t.poll_running_transition(now))
+            let tr = t.poll_running_transition(now);
+            (
+                t.buffer_name.clone(),
+                tr,
+                t.active_agent().is_some(),
+                t.last_command.clone(),
+                t.last_command_exit_code,
+                t.last_command_duration,
+            )
         };
         match transition {
             Some(true) => {
@@ -1081,7 +1163,27 @@ impl Editor {
                 }
             }
             Some(false) => {
-                self.on_buffer_processing_finished(&buf_name, cx);
+                if !is_agent
+                    && let Some(dur) = duration
+                    && min_secs > 0
+                    && dur < std::time::Duration::from_secs(min_secs as u64)
+                {
+                    return;
+                }
+                let custom_body = if !is_agent && let Some(cmd) = cmd {
+                    let status = match exit_code {
+                        Some(0) => "✓".to_string(),
+                        Some(code) => format!("✗ exit {code}"),
+                        None => "finished".to_string(),
+                    };
+                    let dur_part = duration
+                        .map(|d| format!(" ({}s)", d.as_secs()))
+                        .unwrap_or_default();
+                    Some(format!("{cmd} — {status}{dur_part}"))
+                } else {
+                    None
+                };
+                self.on_buffer_processing_finished_with_body(&buf_name, custom_body, cx);
             }
             None => {}
         }
@@ -1141,9 +1243,47 @@ impl Editor {
                 }
             }
             TermEvent::Prompt(mark) => {
+                let mut start_hook_arg: Option<String> = None;
+                let mut finish_hook_arg: Option<String> = None;
+                let mut refresh_cwd: Option<PathBuf> = None;
                 if let Some(t) = self.terminals.get_mut(&id) {
-                    t.record_prompt_mark(mark);
+                    let finished = t.record_prompt_mark(mark);
                     check_rename = true;
+                    match mark {
+                        rustty::PromptMark::CommandExecuted => {
+                            let cmd = t.last_command.as_deref().unwrap_or("");
+                            start_hook_arg = Some(format!("{}	{cmd}", t.buffer_name));
+                        }
+                        rustty::PromptMark::CommandFinished { exit_code } => {
+                            let info = finished.unwrap_or(crate::terminal::FinishedCommandInfo {
+                                command: t.last_command.clone(),
+                                exit_code,
+                                duration: t.last_command_duration,
+                            });
+                            let cmd = info.command.as_deref().unwrap_or("");
+                            let code_str =
+                                info.exit_code.map(|c| c.to_string()).unwrap_or_default();
+                            let dur_ms = info
+                                .duration
+                                .map(|d| d.as_millis().to_string())
+                                .unwrap_or_else(|| "0".to_string());
+                            finish_hook_arg =
+                                Some(format!("{}	{cmd}	{code_str}	{dur_ms}", t.buffer_name));
+                            if t.remote_ssh_host.is_none() {
+                                refresh_cwd = t.cwd.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(arg) = start_hook_arg {
+                    self.run_hook_arg("terminal-command-start-hook", &arg);
+                }
+                if let Some(arg) = finish_hook_arg {
+                    self.run_hook_arg("terminal-command-finish-hook", &arg);
+                }
+                if let Some(cwd) = refresh_cwd {
+                    self.refresh_workspace_after_terminal_command(&cwd, cx);
                 }
             }
             TermEvent::Progress(state) => {
@@ -1168,16 +1308,44 @@ impl Editor {
                 }
             }
             TermEvent::WorkingDirectory(dir) => {
-                let p = PathBuf::from(&dir);
-                if p.is_dir()
-                    && let Some(t) = self.terminals.get_mut(&id)
-                {
-                    t.cwd = Some(p);
-                    check_rename = true;
+                let mut hook_dir = dir.clone();
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    let remote_host = t
+                        .working_directory_host()
+                        .filter(|h| !crate::terminal::is_local_hostname(h));
+                    if let Some(host) = remote_host {
+                        hook_dir = format!("/ssh:{host}:{dir}");
+                        t.remote_ssh_host = Some(host);
+                        t.remote_ssh_cwd = Some(dir);
+                        check_rename = true;
+                    } else {
+                        if t.remote_ssh_host.take().is_some() {
+                            t.remote_ssh_cwd = None;
+                            check_rename = true;
+                        }
+                        let p = PathBuf::from(&dir);
+                        if p.is_dir() {
+                            t.cwd = Some(p);
+                            check_rename = true;
+                        }
+                    }
                 }
                 if self.active_terminal_id() == Some(id) {
                     self.publish_point();
-                    self.run_hook_arg("terminal-cwd-hook", &dir);
+                    self.run_hook_arg("terminal-cwd-hook", &hook_dir);
+                }
+            }
+            TermEvent::ShellAction { verb, args } => {
+                self.handle_terminal_shell_action(id, &verb, &args, cx);
+            }
+            TermEvent::ShellEnv(env) => {
+                let label = env.label.clone().unwrap_or_default();
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    t.shell_env = env;
+                }
+                if self.active_terminal_id() == Some(id) {
+                    self.publish_point();
+                    self.run_hook_arg("terminal-env-hook", &label);
                 }
             }
             TermEvent::ClipboardWrite { selection, text } => {
@@ -1286,6 +1454,241 @@ impl Editor {
             }
         } else {
             self.multiplexer_client_prompt_nav_term(tid, 0);
+        }
+    }
+
+    /// Pop the most recent `OSC 133` command's output into `*Term Output*`
+    /// (`compile-mode`) so `Enter` and `M-g n`/`M-g p` jump to errors.
+    pub(super) fn terminal_open_last_output(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.active_terminal_id() else {
+            self.echo("No active terminal", cx);
+            return;
+        };
+        let Some(t) = self.terminals.get(&tid) else {
+            self.echo(
+                "Last command output buffer is only available for local terminals",
+                cx,
+            );
+            return;
+        };
+        match t.last_command_output() {
+            Some(text) => {
+                let dir = t
+                    .cwd
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| self.process_cwd.clone());
+                let cmd = t.last_command.clone().unwrap_or_default();
+                let exit_str = t
+                    .last_exit_code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                let expr = format!(
+                    "(term-display-last-output {} {} {} {})",
+                    scheme_quote_str(&dir),
+                    scheme_quote_str(&cmd),
+                    scheme_quote_str(&exit_str),
+                    scheme_quote_str(&text),
+                );
+                self.run_script(&expr, cx);
+            }
+            None => self.echo("No semantic prompt marks in terminal", cx),
+        }
+    }
+
+    /// Propagate active terminal project/toolchain env vars (`VIRTUAL_ENV`,
+    /// `CONDA_PREFIX`, `CONDA_DEFAULT_ENV`, `IN_NIX_SHELL`, `DIRENV_DIR`) into
+    /// spawned subprocesses (`compile`, `make-process`, etc.).
+    pub(super) fn apply_active_terminal_shell_env(&self, cmd: &mut std::process::Command) {
+        let vars = self
+            .active_terminal_id()
+            .and_then(|tid| self.terminals.get(&tid))
+            .map(|t| &t.shell_env.vars)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                let active_dir = self.active.path.as_deref().and_then(Path::parent);
+                let dir = active_dir?;
+                self.terminals
+                    .values()
+                    .find(|t| {
+                        !t.exited
+                            && !t.shell_env.vars.is_empty()
+                            && t.cwd
+                                .as_deref()
+                                .is_some_and(|cwd| dir.starts_with(cwd) || cwd.starts_with(dir))
+                    })
+                    .map(|t| &t.shell_env.vars)
+            });
+        let Some(vars) = vars else {
+            return;
+        };
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+        // Prepend active virtualenv/conda bin directory to PATH if not already present.
+        let bin_dir = vars
+            .get("VIRTUAL_ENV")
+            .or_else(|| vars.get("CONDA_PREFIX"))
+            .map(|root| {
+                #[cfg(windows)]
+                {
+                    PathBuf::from(root).join("Scripts")
+                }
+                #[cfg(not(windows))]
+                {
+                    PathBuf::from(root).join("bin")
+                }
+            });
+        if let Some(bin) = bin_dir
+            && bin.is_dir()
+        {
+            let cur_path = std::env::var_os("PATH").unwrap_or_default();
+            let already = std::env::split_paths(&cur_path).any(|p| p == bin);
+            if !already {
+                let mut paths = vec![bin];
+                paths.extend(std::env::split_paths(&cur_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
+    }
+
+    /// Lightweight post-command workspace refresh (`OSC 133;D`): auto-revert
+    /// unmodified local buffers under `cwd` (when `auto-revert` is enabled) and
+    /// notify watched directories (Magit, Dired, Dired Sidebar) overlapping `cwd`.
+    fn refresh_workspace_after_terminal_command(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        if cx.global::<crate::settings::Settings>().auto_revert() {
+            let paths: Vec<PathBuf> = self
+                .docs()
+                .filter_map(|d| d.path.clone())
+                .filter(|p| !crate::remote::is_remote(p) && p.starts_with(cwd))
+                .collect();
+            for path in paths {
+                self.auto_revert_file(&path, cx);
+            }
+        }
+        let mut to_notify: Vec<PathBuf> = Vec::new();
+        for dir in &self.fs.dirs {
+            if (dir.starts_with(cwd) || cwd.starts_with(dir)) && !to_notify.iter().any(|d| d == dir)
+            {
+                to_notify.push(dir.clone());
+            }
+        }
+        for root in &self.fs.trees {
+            if (root.starts_with(cwd) || cwd.starts_with(root))
+                && !to_notify.iter().any(|d| d == root)
+            {
+                to_notify.push(root.clone());
+            }
+        }
+        for dir in to_notify {
+            self.dispatch_dir_changed(&dir);
+        }
+    }
+
+    /// Resolve a path argument from an `OSC 51;E` shell helper against terminal `id`'s
+    /// local `cwd` or remote SSH host/cwd, splitting optional `:line[:col]` when `parse_line_col`.
+    fn resolve_shell_action_path(
+        &self,
+        term_id: u64,
+        raw: &str,
+        parse_line_col: bool,
+    ) -> (PathBuf, Option<usize>, Option<usize>) {
+        let (path_part, line, col) = if parse_line_col {
+            crate::terminal::split_path_line_col(raw)
+        } else {
+            (raw, None, None)
+        };
+        if let Some(t) = self.terminals.get(&term_id)
+            && let Some(host) = t.remote_ssh_host.as_deref()
+        {
+            let remote_cwd = t.remote_ssh_cwd.as_deref().unwrap_or("/");
+            let resolved = crate::terminal::resolve_remote_posix_path(remote_cwd, path_part);
+            return (PathBuf::from(format!("/ssh:{host}:{resolved}")), line, col);
+        }
+        let path = if let Some(rest) = path_part.strip_prefix("~/") {
+            crate::runtime::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(path_part))
+        } else {
+            let p = Path::new(path_part);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                let base = self
+                    .terminals
+                    .get(&term_id)
+                    .and_then(|t| t.cwd.clone())
+                    .unwrap_or_else(|| PathBuf::from(&self.process_cwd));
+                base.join(p)
+            }
+        };
+        (path, line, col)
+    }
+
+    /// Handle an allowlisted `OSC 51;E;<verb>;<args...>` host action emitted by
+    /// shell helper functions (`m`, `mdiff`, `mgit`, `mdired`, `mhex`).
+    fn handle_terminal_shell_action(
+        &mut self,
+        term_id: u64,
+        verb: &str,
+        args: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        match verb {
+            "find-file" => {
+                if args.is_empty() {
+                    self.echo("m: pass one or more file paths", cx);
+                    return;
+                }
+                for arg in args {
+                    if arg.trim().is_empty() {
+                        continue;
+                    }
+                    let (path, line, col) = self.resolve_shell_action_path(term_id, arg, true);
+                    self.open_file_at(path, line, col, cx);
+                }
+            }
+            "ediff" => {
+                if args.len() < 2 {
+                    self.echo("mdiff: pass two file paths", cx);
+                    return;
+                }
+                let (a, _, _) = self.resolve_shell_action_path(term_id, &args[0], false);
+                let (b, _, _) = self.resolve_shell_action_path(term_id, &args[1], false);
+                let expr = format!(
+                    "(ediff-render {} {})",
+                    scheme_quote_str(&a.to_string_lossy()),
+                    scheme_quote_str(&b.to_string_lossy()),
+                );
+                self.run_script(&expr, cx);
+            }
+            "magit" => {
+                let raw = args.first().map(String::as_str).unwrap_or(".");
+                let (dir, _, _) = self.resolve_shell_action_path(term_id, raw, false);
+                let expr = format!(
+                    "(magit-status-in {})",
+                    scheme_quote_str(&dir.to_string_lossy())
+                );
+                self.run_script(&expr, cx);
+            }
+            "dired" => {
+                let raw = args.first().map(String::as_str).unwrap_or(".");
+                let (dir, _, _) = self.resolve_shell_action_path(term_id, raw, false);
+                let expr = format!("(dired-in {})", scheme_quote_str(&dir.to_string_lossy()));
+                self.run_script(&expr, cx);
+            }
+            "hex" => {
+                let Some(arg) = args.first().filter(|a| !a.trim().is_empty()) else {
+                    self.echo("mhex: pass a file path", cx);
+                    return;
+                };
+                let (path, _, _) = self.resolve_shell_action_path(term_id, arg, false);
+                let path_str = path.to_string_lossy().into_owned();
+                self.hex_find_file(&path_str, cx);
+            }
+            _ => {}
         }
     }
 
@@ -1703,6 +2106,24 @@ pub(in crate::editor) fn format_terminal_drop_paths(paths: &[String]) -> String 
         .map(|p| shell_escape_terminal_path(p))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Quote `s` as a Scheme string literal (escaping `\`, `"`, `\n`, `\r`, `\t`).
+fn scheme_quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]

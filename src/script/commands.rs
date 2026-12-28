@@ -1218,6 +1218,8 @@ pub enum EditorCommand {
     TerminalNextPrompt,
     /// Copy the last OSC 133 command's output from the active terminal.
     TerminalCopyLastOutput,
+    /// Open the last OSC 133 command's output in an editable compile-mode buffer.
+    TerminalOpenLastOutput,
     /// Open incremental scrollback search in the active terminal.
     TerminalSearch,
     /// Call Steel fn `callback` after `ms` milliseconds (Emacs `run-with-timer`).
@@ -1455,6 +1457,7 @@ impl EditorCommand {
                 | TerminalPrevPrompt
                 | TerminalNextPrompt
                 | TerminalCopyLastOutput
+                | TerminalOpenLastOutput
                 | TerminalSearch
                 | HexFindFile(_)
         ) || matches!(

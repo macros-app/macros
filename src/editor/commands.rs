@@ -1474,6 +1474,7 @@ impl Editor {
             TerminalPrevPrompt => self.terminal_prev_prompt(cx),
             TerminalNextPrompt => self.terminal_next_prompt(cx),
             TerminalCopyLastOutput => self.terminal_copy_last_output(cx),
+            TerminalOpenLastOutput => self.terminal_open_last_output(cx),
             TerminalSearch => self.terminal_search_start(cx),
             RunWithTimer { ms, callback } => self.run_with_timer(ms, callback, cx),
             other => return Err(other),

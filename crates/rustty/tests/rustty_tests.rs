@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use rustty::{
     Cell, CellFlags, CellStyle, ClipboardPolicy, CursorShape, GridPoint, Hyperlink, InputEncoder,
     KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, MouseButton, MouseEventKind,
-    PromptMark, SelectionMode, ShellCommand, ShellIntegration, Side, StyleFlags, Terminal,
-    TerminalCallbacks, TerminalColor, TerminalConfiguration, TerminalEvent, TerminalKey,
+    PromptMark, SelectionMode, ShellCommand, ShellIntegration, ShellKind, Side, StyleFlags,
+    Terminal, TerminalCallbacks, TerminalColor, TerminalConfiguration, TerminalEvent, TerminalKey,
     TerminalRgb, TerminalSelection, TerminalSession, TerminalTheme, UnderlineStyle, UrlDetector,
     base64,
 };
@@ -969,4 +969,173 @@ fn scrolling_works_smoothly_during_mode_2026_synchronized_output() {
     assert_eq!(term.display_offset(), 0);
     term.feed_str("\x1b[?2026l");
     assert_eq!(term.display_offset(), 0);
+}
+
+#[test]
+fn osc133_b_tracks_command_start_col_click_delta_and_clean_command_text() {
+    let mut term = Terminal::new(80, 24, 100);
+    term.feed_str("\x1b]133;A\x07user@host$ \x1b]133;B\x07cargo test --lib");
+
+    assert_eq!(term.command_start_col_at(0), Some(11));
+    assert_eq!(
+        term.command_text_at_row(0).as_deref(),
+        Some("cargo test --lib")
+    );
+    // Clicking prompt chrome (col < 11) must return None.
+    assert_eq!(term.prompt_input_column_delta(0, 0), None);
+    assert_eq!(term.prompt_input_column_delta(0, 10), None);
+    // Cursor sits at col 27 (11 + 16); clicking col 11 moves left by 16.
+    assert_eq!(term.prompt_input_column_delta(0, 11), Some(-16));
+    assert_eq!(term.prompt_input_column_delta(0, 17), Some(-10));
+    // Clicking past end of typed command clamps to col 27 (delta 0).
+    assert_eq!(term.prompt_input_column_delta(0, 50), Some(0));
+
+    // Once command execution starts (OSC 133;C), click-to-move is disabled on that row.
+    term.feed_str("\x1b]133;C\x07\r\n");
+    assert_eq!(term.prompt_input_column_delta(0, 12), None);
+}
+
+#[test]
+fn osc51_shell_actions_parse_and_unescape_args() {
+    let session = TerminalSession::with_size(80, 24, 100);
+    let actions = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let cb = Arc::clone(&actions);
+    let _obs = session.add_observer(move |ev| {
+        if let TerminalEvent::ShellAction { verb, args } = ev {
+            cb.lock().unwrap().push((verb, args));
+        }
+    });
+
+    session.feed_str("\x1b]51;E;find-file;src/main.rs:42:7\x07");
+    session.feed_str("\x1b]51;E;ediff;a\\x3b1.txt;b\\\\2.txt\x1b\\");
+    // Malformed verb with space must be rejected.
+    session.feed_str("\x1b]51;E;bad verb;x\x07");
+
+    let recorded = actions.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "find-file".to_string(),
+                vec!["src/main.rs:42:7".to_string()]
+            ),
+            (
+                "ediff".to_string(),
+                vec!["a;1.txt".to_string(), "b\\2.txt".to_string()]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn osc633_p_shell_env_updates_and_resets_allowlisted_vars() {
+    let session = TerminalSession::with_size(80, 24, 100);
+    let updates = Arc::new(Mutex::new(Vec::<rustty::ShellEnv>::new()));
+    let cb = Arc::clone(&updates);
+    let _obs = session.add_observer(move |ev| {
+        if let TerminalEvent::ShellEnvChanged(env) = ev {
+            cb.lock().unwrap().push(env);
+        }
+    });
+
+    session.feed_str("\x1b]633;P;Env=venv:.venv\x07");
+    session.feed_str("\x1b]633;P;EnvVar=VIRTUAL_ENV=/proj/.venv\x07");
+    session.feed_str("\x1b]633;P;EnvVar=DISALLOWED_SECRET=abc\x07");
+
+    let env = session.shell_env();
+    assert_eq!(env.label.as_deref(), Some("venv:.venv"));
+    assert_eq!(
+        env.vars.get("VIRTUAL_ENV").map(String::as_str),
+        Some("/proj/.venv")
+    );
+    assert!(!env.vars.contains_key("DISALLOWED_SECRET"));
+
+    session.feed_str("\x1b]633;P;EnvReset=1\x07");
+    assert!(session.shell_env().is_empty());
+    assert!(updates.lock().unwrap().len() >= 3);
+}
+
+#[test]
+fn osc7_extracts_remote_host_and_windows_paths() {
+    let session = TerminalSession::with_size(80, 24, 100);
+    session.feed_str("\x1b]7;file://prod-box.example.com/srv/app%20dir\x07");
+    assert_eq!(
+        session.working_directory_host().as_deref(),
+        Some("prod-box.example.com")
+    );
+    assert_eq!(session.working_directory().as_deref(), Some("/srv/app dir"));
+
+    session.feed_str("\x1b]7;file://WORKSTATION/C:/Users/dev/macros\x07");
+    assert_eq!(
+        session.working_directory_host().as_deref(),
+        Some("WORKSTATION")
+    );
+    assert_eq!(
+        session.working_directory().as_deref(),
+        Some("C:/Users/dev/macros")
+    );
+}
+
+#[test]
+fn shell_integration_supports_pwsh_nushell_and_emits_osc133b_and_helpers() {
+    assert_eq!(
+        ShellIntegration::detect_shell("/usr/local/bin/pwsh"),
+        Some(ShellKind::PowerShell)
+    );
+    assert_eq!(
+        ShellIntegration::detect_shell("powershell.exe"),
+        Some(ShellKind::PowerShell)
+    );
+    assert_eq!(
+        ShellIntegration::detect_shell("/opt/homebrew/bin/nu"),
+        Some(ShellKind::Nushell)
+    );
+    assert_eq!(
+        ShellIntegration::detect_shell("nu.exe"),
+        Some(ShellKind::Nushell)
+    );
+
+    let tmp = std::env::temp_dir().join(format!("rustty-shell-int-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    for kind in [
+        ShellKind::Zsh,
+        ShellKind::Bash,
+        ShellKind::Fish,
+        ShellKind::PowerShell,
+        ShellKind::Nushell,
+    ] {
+        let src = ShellIntegration::script_source(kind);
+        assert!(src.contains("133;B"), "{kind:?} script missing OSC 133;B");
+        assert!(
+            src.contains("51;E;"),
+            "{kind:?} script missing OSC 51;E helpers"
+        );
+        assert!(
+            src.contains("633;P;Env"),
+            "{kind:?} script missing env reporting"
+        );
+    }
+
+    let pwsh = ShellIntegration::apply(ShellCommand::new("pwsh"), Some(&tmp));
+    assert_eq!(
+        pwsh.environment
+            .get("RUSTTY_SHELL_INTEGRATION")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(pwsh.arguments.iter().any(|a| a == "-NoExit"));
+    assert!(tmp.join("pwsh/rustty-integration.ps1").is_file());
+
+    let nu = ShellIntegration::apply(ShellCommand::new("nu"), Some(&tmp));
+    assert_eq!(
+        nu.environment
+            .get("RUSTTY_SHELL_INTEGRATION")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(nu.arguments.iter().any(|a| a == "--execute"));
+    assert!(tmp.join("nu/rustty-integration.nu").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

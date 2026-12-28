@@ -30,6 +30,8 @@ pub struct GridRow {
     pub command_exit_code: Option<i32>,
     /// `true` if `OSC 133;C` (command execution start) fired on this row.
     pub command_executed: bool,
+    /// Column where editable shell input begins on this row (`OSC 133;B`).
+    pub command_start_col: Option<usize>,
 }
 
 impl GridRow {
@@ -41,6 +43,7 @@ impl GridRow {
             prompt_mark: None,
             command_exit_code: None,
             command_executed: false,
+            command_start_col: None,
         }
     }
 
@@ -52,6 +55,7 @@ impl GridRow {
             prompt_mark,
             command_exit_code: None,
             command_executed: false,
+            command_start_col: None,
         }
     }
 
@@ -62,6 +66,7 @@ impl GridRow {
         self.prompt_mark = None;
         self.command_exit_code = None;
         self.command_executed = false;
+        self.command_start_col = None;
     }
 
     /// Repairs any wide-character pairs split across `[left..=right]` horizontal edit edges.

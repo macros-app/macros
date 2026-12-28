@@ -5,7 +5,7 @@ mod osc;
 
 use crate::cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::{ClipboardPolicy, TerminalConfiguration, TerminalTheme};
-use crate::event::ProgressState;
+use crate::event::{ProgressState, ShellEnv};
 use crate::grid::{GridRow, PromptMark, SavedCursor, ScreenBuffer};
 use crate::input::{InputEncoder, KittyKeyboardFlags, KittyKeyboardStack};
 use crate::kitty_graphics::KittyGraphicsStore;
@@ -23,6 +23,8 @@ type UnitCallback = Box<dyn FnMut() + Send>;
 type PromptCallback = Box<dyn FnMut(PromptMark, usize) + Send>;
 type ClipboardCallback = Box<dyn FnMut(String, Option<String>) + Send>;
 type ProgressCallback = Box<dyn FnMut(ProgressState) + Send>;
+type ShellActionCallback = Box<dyn FnMut(String, Vec<String>) + Send>;
+type ShellEnvCallback = Box<dyn FnMut(ShellEnv) + Send>;
 
 /// Event callbacks emitted by [`Terminal`] during VT stream processing.
 #[derive(Default)]
@@ -37,6 +39,10 @@ pub struct TerminalCallbacks {
     pub on_prompt_event: Option<PromptCallback>,
     /// OSC 52 clipboard operation: `(selection, data: None = query, Some = set)`.
     pub on_clipboard_request: Option<ClipboardCallback>,
+    /// OSC 51 shell-to-host action: `(verb, args)`.
+    pub on_shell_action: Option<ShellActionCallback>,
+    /// OSC 633;P project/toolchain environment change.
+    pub on_shell_env_change: Option<ShellEnvCallback>,
 }
 
 /// Snapshot state held while Mode 2026 (Synchronized Output) is active so the
@@ -71,7 +77,9 @@ pub struct Terminal {
     pub title: String,
     pub icon_title: String,
     pub working_directory: Option<String>,
+    pub working_directory_host: Option<String>,
     pub last_command: Option<String>,
+    pub shell_env: ShellEnv,
     pub progress: ProgressState,
     pub(crate) last_exit_code: Option<i32>,
     pub callbacks: TerminalCallbacks,
@@ -118,7 +126,9 @@ impl Terminal {
             title: String::new(),
             icon_title: String::new(),
             working_directory: None,
+            working_directory_host: None,
             last_command: None,
+            shell_env: ShellEnv::default(),
             progress: ProgressState::Hidden,
             last_exit_code: None,
             callbacks,
@@ -841,6 +851,67 @@ impl Terminal {
             }
         }
         result
+    }
+
+    /// Returns the column where editable shell input begins on `abs_line` (`OSC 133;B`).
+    pub fn command_start_col_at(&self, abs_line: usize) -> Option<usize> {
+        self.active_screen()
+            .row_at_absolute_line(abs_line)
+            .and_then(|r| r.command_start_col)
+    }
+
+    /// Extracts the clean shell command text typed on `abs_line` (skipping any prompt
+    /// chrome before `OSC 133;B` and following soft-wrapped continuation rows).
+    pub fn command_text_at_row(&self, abs_line: usize) -> Option<String> {
+        let scr = self.active_screen();
+        let row = scr.row_at_absolute_line(abs_line)?;
+        let start_col = row.command_start_col?;
+        let mut out = String::new();
+        if start_col < row.cells.len() {
+            let trimmed = row.trimmed_len();
+            if trimmed > start_col {
+                out.push_str(&row.plain_text(
+                    Some(start_col..=(trimmed - 1)),
+                    &self.graphemes,
+                    !row.is_wrapped,
+                ));
+            }
+        }
+        let mut cur = abs_line;
+        while scr.row_at_absolute_line(cur).is_some_and(|r| r.is_wrapped) {
+            cur += 1;
+            let Some(next) = scr.row_at_absolute_line(cur) else {
+                break;
+            };
+            out.push_str(&next.plain_text(None, &self.graphemes, !next.is_wrapped));
+        }
+        Some(out.trim_end().to_string())
+    }
+
+    /// Computes the horizontal column delta needed to move the shell cursor to
+    /// `(viewport_row, viewport_col)` when clicking on the active prompt's editable
+    /// input region (`OSC 133;B`). Returns `None` outside the primary screen, while
+    /// scrolled into scrollback, on non-cursor rows, or when clicking prompt chrome.
+    pub fn prompt_input_column_delta(
+        &self,
+        viewport_row: usize,
+        viewport_col: usize,
+    ) -> Option<isize> {
+        if self.modes.alternate_screen || self.display_offset != 0 {
+            return None;
+        }
+        let scr = &self.primary_screen;
+        if viewport_row != scr.cursor.row || viewport_row >= scr.lines.len() {
+            return None;
+        }
+        let row = &scr.lines[viewport_row];
+        let start_col = row.command_start_col?;
+        if row.command_executed || viewport_col < start_col {
+            return None;
+        }
+        let cmd_end = row.trimmed_len().max(start_col).max(scr.cursor.col);
+        let target_col = viewport_col.min(cmd_end);
+        Some(target_col as isize - scr.cursor.col as isize)
     }
 
     // --- Internal Helpers Shared with CSI/OSC --------------------------------

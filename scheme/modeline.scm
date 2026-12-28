@@ -47,6 +47,7 @@
        (ml-slot* "project" "" "  [" "]")
        (ml-slot* "multiplexer-focus" "magit-label-new" "  [" "]")
        (ml-slot* "git" "magit-branch" "  git:" "")
+       (ml-field* 'shell-env "magit-label-new" "  [" "]")
        (ml-field* 'lsp "" "  lsp " "")
        (ml-slot* "lsp-progress" "" "  [" "]")   ; server $/progress (indexing …)
        (ml-field* 'diagnostics "" "  " "")

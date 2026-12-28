@@ -46,18 +46,21 @@ Two more ways out of the shell:
 (define-key "fundamental" "alt-o" 'other-window)
 ```
 
-## Shell integration (OSC 7 & OSC 133)
+## Shell integration (OSC 7, OSC 133, OSC 633 & OSC 51)
 
-Macros ships **zero-config shell integration** for **`zsh`**, **`bash`**, and **`fish`**, enabled by default (`terminal-shell-integration`). It injects temporary shim hooks when spawning your shell — without editing your dotfiles — to emit `OSC 7` (current working directory) and `OSC 133` (semantic prompt boundaries and command exit status):
+Macros ships **zero-config shell integration** for **`zsh`**, **`bash`**, **`fish`**, **PowerShell (`pwsh`/`powershell`)**, and **Nushell (`nu`)**, enabled by default (`terminal-shell-integration`). It injects lightweight temporary shims when spawning your shell — without editing your dotfiles:
 
-- **Live working directory (`OSC 7`).** As you `cd` in the terminal, Macros tracks the directory automatically. `(buffer-directory)`, <kbd>C-x C-f</kbd>, <kbd>C-x g</kbd> (Magit), `grep`, shell commands, and the mode-line project/git-branch indicator all follow the terminal's current directory, and **`terminal-cwd-hook`** fires with the new path whenever it changes. For [multiplexed](/docs/multiplexer) remote terminals, <kbd>C-x g</kbd> opens Magit on the remote host (`host:*magit*`) for the remote terminal's current git repository without disturbing the host's active window.
-- **Semantic prompt navigation (`OSC 133`).** Jump between commands or copy the last command's output with the shortcuts below. (An optional left-gutter status bar per prompt can be enabled via `(set-option "terminal-prompt-gutter" #t)` — off by default.)
+- **Zero-config `$EDITOR` & shell helpers (`OSC 51`).** Embedded terminals set `INSIDE_MACROS=1`, `MACROS_BIN`, and (when `terminal-auto-editor` is on, default `#t`) point `$EDITOR`, `$VISUAL`, and `$GIT_EDITOR` at `macros --client`. Shell helpers `m <file[:line[:col]]>`, `mdiff <a> <b>`, `mgit [dir]`, `mdired [dir]`, and `mhex <file>` open files, diffs, Magit, Dired, and hex buffers straight in Macros without clobbering existing aliases or functions — even over SSH or remote sessions.
+- **Live working directory & SSH awareness (`OSC 7`).** As you `cd` in the terminal, Macros tracks the directory automatically (`(buffer-directory)`, <kbd>C-x C-f</kbd>, <kbd>C-x g</kbd>, `grep`, and `terminal-cwd-hook`). When `OSC 7` reports a non-local hostname (e.g. inside an `ssh` session), Macros tracks the remote host/path, labels the tab `ssh · <host>`, and opens Cmd/Ctrl-clicked `file[:line[:col]]` links via `/ssh:<host>:<path>`.
+- **Semantic prompt marks (`OSC 133;A/B/C/D`).** Jump between prompts, click inside the active prompt's input region (`OSC 133;B`) to move the shell cursor (`terminal-click-to-move-cursor`), copy the last command's output, or pop it into a `compile-mode` buffer (`*Term Output*`) where <kbd>Enter</kbd> and <kbd>M-g n</kbd> jump straight to compiler/test errors. Finishing a shell command (`133;D`) also refreshes watched Magit/Dired buffers (and unmodified buffers under `auto-revert`), fires `terminal-command-start-hook` / `terminal-command-finish-hook`, and sends an OS notification banner for unfocused commands running longer than `terminal-notify-min-seconds` (default 10s).
+- **Project environment propagation (`OSC 633;P;Env`).** Active `VIRTUAL_ENV`, Conda (`CONDA_DEFAULT_ENV`), Nix (`IN_NIX_SHELL`), and `direnv` environments appear in the mode line, fire `terminal-env-hook`, are readable from Scheme via `(terminal-shell-env)` / `(terminal-env-var name)`, and propagate into spawned `compile` / `make-process` commands.
 
 | Key | Command | Action |
 | --- | --- | --- |
 | <kbd>Cmd-Up</kbd> | `term-prev-prompt` | Jump to the previous command prompt |
 | <kbd>Cmd-Down</kbd> | `term-next-prompt` | Jump to the next command prompt |
 | <kbd>Shift-Cmd-C</kbd> | `term-copy-last-output` | Copy the output of the last command to the clipboard |
+| <kbd>Shift-Cmd-O</kbd> | `term-open-last-output` | Open the last command's output in `*Term Output*` (`compile-mode`) |
 
 ## Scrollback search
 
@@ -88,7 +91,10 @@ All terminal settings are exposed as Scheme configuration options via `set-optio
 (set-option "terminal-scrollback"        10000)         ; scrollback history lines (0..1000000)
 (set-option "terminal-cursor-style"      "block")       ; "block" | "bar" | "underline"
 (set-option "terminal-bold-is-bright"    #f)            ; map bold ANSI 0..7 colors to bright 8..15
-(set-option "terminal-shell-integration" #t)            ; auto-inject OSC 7 + OSC 133 for zsh/bash/fish
+(set-option "terminal-shell-integration" #t)            ; auto-inject zsh/bash/fish/pwsh/nu hooks
+(set-option "terminal-auto-editor"       #t)            ; set EDITOR/VISUAL/GIT_EDITOR to `macros --client`
+(set-option "terminal-click-to-move-cursor" #t)         ; click in OSC 133;B prompt input to move cursor
+(set-option "terminal-notify-min-seconds" 10)           ; min command seconds for unfocused completion banner
 (set-option "terminal-prompt-gutter"     #f)            ; optional OSC 133 prompt status bars in the left gutter
 (set-option "terminal-clipboard-policy"  "write-only")  ; "write-only" | "allow" | "deny"
 (set-option "terminal-passthrough-keys"  "alt-x alt-:") ; editor chords kept out of the PTY

@@ -1519,3 +1519,193 @@ fn helm_marks_drive_accept_and_the_action_menu(cx: &mut TestAppContext) {
     settle(&ed, cx);
     assert_eq!(picked(&ed, cx).as_deref(), Some(r#"("b:x" "b:y")"#));
 }
+
+#[cfg(unix)]
+#[gpui::test]
+fn terminal_shell_integration_osc51_env_ssh_and_lifecycle_hooks(cx: &mut TestAppContext) {
+    let ed = setup(cx, "");
+    let tmp = std::env::temp_dir().join(format!("macros-shell-int-e2e-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let sample_file = tmp.join("hello.rs");
+    std::fs::write(&sample_file, "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+
+    // Register lifecycle hooks that record into a Scheme global and mirror to a mode-line slot.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"
+            (define *hook-log* '())
+            (define (record-hook! entry)
+              (set! *hook-log* (cons entry *hook-log*))
+              (set-mode-line-slot "test-hook-log" (join-lines (reverse *hook-log*))))
+            (define (on-cmd-start s) (record-hook! (string-append "start:" s)))
+            (define (on-cmd-finish s) (record-hook! (string-append "finish:" s)))
+            (define (on-env s) (record-hook! (string-append "env:" s)))
+            (add-hook "terminal-command-start-hook" "on-cmd-start")
+            (add-hook "terminal-command-finish-hook" "on-cmd-finish")
+            (add-hook "terminal-env-hook" "on-env")
+            "#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    let tmp_str = tmp
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            &format!(r#"(make-terminal "" "/bin/sh" (list "-c" "sleep 30") "{tmp_str}")"#),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let tid = ed.read_with(cx, |e, _| *e.terminals.keys().next().expect("a terminal"));
+
+    // 1. Shell environment propagation: OSC 633;P;Env updates mode line, Scheme reads, and hook.
+    let mut env = rustty::ShellEnv {
+        label: Some("venv:.venv".to_string()),
+        vars: std::collections::BTreeMap::new(),
+    };
+    env.vars
+        .insert("VIRTUAL_ENV".to_string(), "/proj/.venv".to_string());
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(tid, TermEvent::ShellEnv(env.clone()), cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        let ml: String = e
+            .mode_line_segments()
+            .into_iter()
+            .map(|(s, _)| s.to_string())
+            .collect();
+        assert!(
+            ml.contains("[venv:.venv]"),
+            "mode line should show active shell env, got: {ml:?}"
+        );
+    });
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"(set-mode-line-slot "test-env-read" (string-append (terminal-shell-env) "|" (terminal-env-var "VIRTUAL_ENV")))"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.mode_line_slots.get("test-env-read").map(|s| s.as_ref()),
+            Some("venv:.venv|/proj/.venv")
+        );
+    });
+
+    // 2. OSC 133 command start/finish lifecycle hooks + last command output buffer.
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get(&tid) {
+            t.session()
+                .feed_str("\x1b]133;A\x07$ \x1b]133;B\x07cargo check\x1b]133;C\x07\r\nwarning: unused var\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        }
+        e.on_terminal_event(tid, TermEvent::Command("cargo check".to_string()), cx);
+        e.on_terminal_event(
+            tid,
+            TermEvent::Prompt(rustty::PromptMark::CommandExecuted),
+            cx,
+        );
+        e.on_terminal_event(
+            tid,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished {
+                exit_code: Some(0),
+            }),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        let log = e
+            .mode_line_slots
+            .get("test-hook-log")
+            .map(|s| s.as_ref())
+            .unwrap_or("");
+        assert!(
+            log.contains("env:venv:.venv"),
+            "missing env hook in {log:?}"
+        );
+        assert!(
+            log.contains("start:") && log.contains("cargo check"),
+            "missing command-start hook in {log:?}"
+        );
+        assert!(
+            log.contains("finish:") && log.contains("cargo check\t0\t"),
+            "missing command-finish hook in {log:?}"
+        );
+    });
+
+    // Open last command output in `*Term Output*` (`compile-mode`).
+    ed.update(cx, |e, cx| {
+        e.terminal_open_last_output(cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        let out_doc = e
+            .doc_by_name("*Term Output*")
+            .expect("*Term Output* created");
+        assert_eq!(out_doc.modes.major(), "compile-mode");
+        let content = out_doc.buffer.full_text();
+        assert!(
+            content.contains("$ cargo check") && content.contains("warning: unused var"),
+            "unexpected *Term Output* content: {content:?}"
+        );
+    });
+
+    // 3. SSH-aware OSC 7 updates remote host, auto-name, and file link resolution.
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get(&tid) {
+            t.session()
+                .feed_str("\x1b]7;file://prod-box.invalid/srv/app\x07\r\nsrc/lib.rs:12\r\n");
+        }
+        e.on_terminal_event(tid, TermEvent::WorkingDirectory("/srv/app".to_string()), cx);
+    });
+    ed.read_with(cx, |e, _| {
+        let t = e.terminals.get(&tid).expect("terminal alive");
+        assert_eq!(t.remote_ssh_host.as_deref(), Some("prod-box.invalid"));
+        assert_eq!(t.remote_ssh_cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(t.desired_name(), "ssh · prod-box.invalid");
+    });
+
+    // 4. Return to local directory and test OSC 51 `find-file` shell helper.
+    ed.update(cx, |e, cx| {
+        if let Some(t) = e.terminals.get(&tid) {
+            t.session()
+                .feed_str(&format!("\x1b]7;file://localhost{}\x07", tmp.display()));
+        }
+        e.on_terminal_event(
+            tid,
+            TermEvent::WorkingDirectory(tmp.to_string_lossy().into_owned()),
+            cx,
+        );
+        e.on_terminal_event(
+            tid,
+            TermEvent::ShellAction {
+                verb: "find-file".to_string(),
+                args: vec!["hello.rs:2".to_string()],
+            },
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.active
+                .path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("hello.rs"),
+            "OSC 51 find-file must open hello.rs"
+        );
+    });
+
+    // Clean up spawned terminal.
+    ed.update(cx, |e, cx| e.on_terminal_event(tid, TermEvent::Exit, cx));
+    settle(&ed, cx);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
