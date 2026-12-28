@@ -91,6 +91,8 @@ impl TerminalSession {
         let weak_clip = Arc::downgrade(&inner);
         let weak_action = Arc::downgrade(&inner);
         let weak_env = Arc::downgrade(&inner);
+        let weak_notif = Arc::downgrade(&inner);
+        let weak_notif_close = Arc::downgrade(&inner);
 
         let callbacks = TerminalCallbacks {
             on_response_bytes: Some(Box::new(move |bytes| {
@@ -165,6 +167,20 @@ impl TerminalSession {
                     && let Ok(mut q) = i.queued_events.lock()
                 {
                     q.push(TerminalEvent::ShellEnvChanged(env));
+                }
+            })),
+            on_notification: Some(Box::new(move |notif| {
+                if let Some(i) = weak_notif.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::Notification(notif));
+                }
+            })),
+            on_notification_close: Some(Box::new(move |id| {
+                if let Some(i) = weak_notif_close.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::NotificationClosed { id });
                 }
             })),
         };
@@ -594,6 +610,18 @@ impl TerminalSession {
         self.inner
             .pty
             .write(format!("\x1b]52;{selection};{encoded}\x1b\\").into_bytes());
+    }
+
+    /// Reports that the user clicked/activated an `OSC 99` notification.
+    pub fn report_notification_activated(&self, id: &str, button_index: Option<usize>) {
+        self.inner
+            .with_terminal_locked(|t| t.report_notification_activated(id, button_index));
+    }
+
+    /// Reports that an `OSC 99` notification was closed/dismissed.
+    pub fn report_notification_closed(&self, id: &str) {
+        self.inner
+            .with_terminal_locked(|t| t.report_notification_closed(id));
     }
 
     // --- Selection Helpers --------------------------------------------------

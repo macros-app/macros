@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::grid::PromptMark;
+use crate::notification::DesktopNotification;
 
 /// Terminal progress indicator state reported via `OSC 9;4;<state>[;<progress>]`
 /// (ConEmu / Windows Terminal / Ghostty / iTerm2 / Kitty protocol).
@@ -75,6 +76,10 @@ pub enum TerminalEvent {
     ShellAction { verb: String, args: Vec<String> },
     /// Active project/toolchain environment changed via `OSC 633;P;Env=...`.
     ShellEnvChanged(ShellEnv),
+    /// Desktop notification emitted via Kitty `OSC 99`.
+    Notification(DesktopNotification),
+    /// Request to dismiss an existing `OSC 99` desktop notification by `id`.
+    NotificationClosed { id: String },
     /// Terminal grid dimensions changed.
     Resized { cols: usize, rows: usize },
     /// Underlying PTY child process exited with `exit_code` (negative = terminating signal on Unix).

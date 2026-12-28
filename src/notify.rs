@@ -20,6 +20,7 @@ pub const APP_IDENTIFIER: &str = "dev.macros.macros";
 pub const APP_NAME: &str = "Macros";
 
 const COMPLETION_TAG_PREFIX: &str = "completion:";
+const OSC99_TAG_PREFIX: &str = "osc99:";
 
 /// Build the notification tag for a buffer completion banner. Reusing the same
 /// tag replaces any earlier banner for the same buffer and lets click responses
@@ -31,6 +32,19 @@ pub fn completion_tag(buffer_name: &str) -> String {
 /// Extract the buffer name from a completion notification tag.
 pub fn parse_completion_tag(tag: &str) -> Option<&str> {
     tag.strip_prefix(COMPLETION_TAG_PREFIX)
+}
+
+/// Build the notification tag for a Kitty `OSC 99` terminal notification.
+pub fn osc99_tag(term_id: u64, notif_id: &str) -> String {
+    format!("{OSC99_TAG_PREFIX}{term_id}:{notif_id}")
+}
+
+/// Extract `(term_id, notif_id)` from an `OSC 99` notification tag.
+pub fn parse_osc99_tag(tag: &str) -> Option<(u64, &str)> {
+    let rest = tag.strip_prefix(OSC99_TAG_PREFIX)?;
+    let (tid_str, nid) = rest.split_once(':')?;
+    let tid = tid_str.parse::<u64>().ok()?;
+    Some((tid, nid))
 }
 
 /// Register Macros's OS app identity and notification click handler.
@@ -91,6 +105,36 @@ pub fn dismiss_completion_banner(cx: &App, buffer_name: &str) {
     cx.dismiss_system_notification(&completion_tag(buffer_name));
 }
 
+/// Display a Kitty `OSC 99` desktop notification banner for terminal `term_id`.
+pub fn send_terminal_notification(
+    cx: &App,
+    term_id: u64,
+    notif: &rustty::DesktopNotification,
+    fallback_title: &str,
+) {
+    let title = sanitize_banner_text(if notif.title.is_empty() {
+        notif.app_name.as_deref().unwrap_or(fallback_title)
+    } else {
+        &notif.title
+    });
+    let body = sanitize_banner_text(&notif.body);
+    if title.is_empty() && body.is_empty() {
+        return;
+    }
+
+    cx.show_system_notification(SystemNotification {
+        tag: osc99_tag(term_id, &notif.id).into(),
+        title: title.into(),
+        body: body.into(),
+        actions: Vec::new(),
+    });
+}
+
+/// Retract a previously delivered `OSC 99` desktop notification for `term_id`.
+pub fn dismiss_terminal_notification(cx: &App, term_id: u64, notif_id: &str) {
+    cx.dismiss_system_notification(&osc99_tag(term_id, notif_id));
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
@@ -111,6 +155,37 @@ mod tests {
         let tag = completion_tag("*terminal: agy*");
         assert_eq!(parse_completion_tag(&tag), Some("*terminal: agy*"));
         assert_eq!(parse_completion_tag("other:foo"), None);
+    }
+
+    #[test]
+    fn osc99_tag_round_trips_term_and_notif_id() {
+        let tag = osc99_tag(42, "build-1");
+        assert_eq!(parse_osc99_tag(&tag), Some((42, "build-1")));
+        assert_eq!(parse_osc99_tag("completion:*term*"), None);
+    }
+
+    #[gpui::test]
+    fn send_and_dismiss_osc99_terminal_notification(cx: &mut TestAppContext) {
+        let notif = rustty::DesktopNotification {
+            id: "job-7".to_string(),
+            title: "Build Done".to_string(),
+            body: "All tests passed\n0 warnings".to_string(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            cx.set_app_identity(APP_IDENTIFIER, APP_NAME);
+            send_terminal_notification(cx, 9, &notif, APP_NAME);
+        });
+        let shown = cx.shown_system_notifications();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].tag.as_ref(), "osc99:9:job-7");
+        assert_eq!(shown[0].title.as_ref(), "Build Done");
+        assert_eq!(shown[0].body.as_ref(), "All tests passed 0 warnings");
+
+        cx.update(|cx| {
+            dismiss_terminal_notification(cx, 9, "job-7");
+        });
+        assert!(cx.delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]

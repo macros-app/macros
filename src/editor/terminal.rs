@@ -1378,6 +1378,30 @@ impl Editor {
                     t.respond_clipboard_query(&selection, &text);
                 }
             }
+            TermEvent::Notification(notif) => {
+                let window_active = self.blink.window_active;
+                let is_active_term = self.active_terminal_id() == Some(id);
+                let should_show = match notif.occasion {
+                    rustty::NotificationOccasion::Always => true,
+                    rustty::NotificationOccasion::Unfocused => !window_active,
+                    rustty::NotificationOccasion::Invisible => !window_active || !is_active_term,
+                };
+                if should_show && let Some(t) = self.terminals.get_mut(&id) {
+                    t.record_osc99_notification(&notif);
+                    let fallback = if t.title.is_empty() {
+                        crate::notify::APP_NAME
+                    } else {
+                        t.title.as_str()
+                    };
+                    crate::notify::send_terminal_notification(cx, id, &notif, fallback);
+                }
+            }
+            TermEvent::NotificationClose(notif_id) => {
+                if let Some(t) = self.terminals.get_mut(&id) {
+                    t.close_osc99_notification(&notif_id);
+                }
+                crate::notify::dismiss_terminal_notification(cx, id, &notif_id);
+            }
             TermEvent::Exit => {
                 // Guard against duplicate exit notifications so
                 // `terminal-exit-hook` only runs once per terminal.
@@ -1401,6 +1425,26 @@ impl Editor {
         self.sync_terminal_activity_timer(id, cx);
         self.multiplexer_host_on_terminal_wakeup(id, cx);
         cx.notify();
+    }
+
+    /// Handle a user click/activation on a Kitty `OSC 99` notification belonging to `term_id`.
+    /// Returns `Some(should_focus)` if this editor owns `term_id`.
+    pub fn on_terminal_notification_response(
+        &mut self,
+        term_id: u64,
+        notif_id: &str,
+        button_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let (buf_name, should_focus) = {
+            let t = self.terminals.get_mut(&term_id)?;
+            let focus = t.on_osc99_activated(notif_id, button_index);
+            (t.buffer_name.clone(), focus)
+        };
+        if should_focus {
+            self.focus_notification_buffer(&buf_name, cx);
+        }
+        Some(should_focus)
     }
 
     // --- OSC 133 semantic prompt navigation & output copy -----------------

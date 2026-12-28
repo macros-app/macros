@@ -24,6 +24,7 @@ pub mod grid;
 pub mod input;
 pub mod kitty_graphics;
 pub mod modes;
+pub mod notification;
 pub mod parser;
 pub mod pty;
 pub mod selection;
@@ -50,6 +51,10 @@ pub use kitty_graphics::{
     KittyGraphicsCommand, KittyGraphicsStore, KittyImage, KittyImageFormat, KittyImagePlacement,
 };
 pub use modes::{MouseEncoding, MouseTrackingMode, TerminalModes};
+pub use notification::{
+    DesktopNotification, NotificationAction, NotificationOccasion, NotificationStore,
+    NotificationUrgency,
+};
 pub use parser::{CsiParams, VtActionHandler, VtParser};
 pub use pty::{PtyCallbacks, PtyError, PtyProcess, PtySize, PtySpawnConfig};
 pub use selection::{GridPoint, SelectionMode, Side, TerminalSelection};

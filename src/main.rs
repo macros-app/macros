@@ -537,6 +537,13 @@ fn start_app(
     notify::init(cx, |response, cx| {
         if let Some(buffer_name) = notify::parse_completion_tag(&response.tag) {
             activate_notification_buffer(buffer_name, cx);
+        } else if let Some((term_id, notif_id)) = notify::parse_osc99_tag(&response.tag) {
+            let button_idx = response
+                .action_id
+                .as_deref()
+                .and_then(|s| s.strip_prefix("btn:"))
+                .and_then(|s| s.parse::<usize>().ok());
+            handle_osc99_notification_response(term_id, notif_id, button_idx, cx);
         } else {
             cx.activate(true);
         }
@@ -628,6 +635,46 @@ fn activate_notification_buffer(buffer_name: &str, cx: &mut App) {
         ws.update(cx, |_, window, _| window.activate()).ok();
     }
     cx.activate(true);
+}
+
+/// Route an `OSC 99` notification activation back to the terminal that emitted it,
+/// bringing its window forward if `a=focus` was requested.
+fn handle_osc99_notification_response(
+    term_id: u64,
+    notif_id: &str,
+    button_index: Option<usize>,
+    cx: &mut App,
+) {
+    let mut should_activate = false;
+    for w in cx.windows() {
+        let Some(ws) = w.downcast::<Workspace>() else {
+            continue;
+        };
+        let handled = ws
+            .update(cx, |workspace, window, cx| {
+                if let Some(focus) = workspace.handle_terminal_notification_response(
+                    term_id,
+                    notif_id,
+                    button_index,
+                    cx,
+                ) {
+                    if focus {
+                        window.activate();
+                        should_activate = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if handled {
+            break;
+        }
+    }
+    if should_activate {
+        cx.activate(true);
+    }
 }
 
 /// Hand an edit-server request to the active Macros window (as for

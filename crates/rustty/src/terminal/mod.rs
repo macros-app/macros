@@ -10,6 +10,7 @@ use crate::grid::{Charset, CharsetState, GridRow, PromptMark, SavedCursor, Scree
 use crate::input::{InputEncoder, KittyKeyboardFlags, KittyKeyboardStack};
 use crate::kitty_graphics::KittyGraphicsStore;
 use crate::modes::TerminalModes;
+use crate::notification::{DesktopNotification, NotificationStore};
 use crate::parser::{CsiParams, VtActionHandler, VtParser};
 use crate::selection::GridPoint;
 use crate::snapshot::TerminalSnapshot;
@@ -34,6 +35,7 @@ type ClipboardCallback = Box<dyn FnMut(String, Option<String>) + Send>;
 type ProgressCallback = Box<dyn FnMut(ProgressState) + Send>;
 type ShellActionCallback = Box<dyn FnMut(String, Vec<String>) + Send>;
 type ShellEnvCallback = Box<dyn FnMut(ShellEnv) + Send>;
+type NotificationCallback = Box<dyn FnMut(DesktopNotification) + Send>;
 
 /// Event callbacks emitted by [`Terminal`] during VT stream processing.
 #[derive(Default)]
@@ -52,6 +54,10 @@ pub struct TerminalCallbacks {
     pub on_shell_action: Option<ShellActionCallback>,
     /// OSC 633;P project/toolchain environment change.
     pub on_shell_env_change: Option<ShellEnvCallback>,
+    /// OSC 99 desktop notification ready to display.
+    pub on_notification: Option<NotificationCallback>,
+    /// OSC 99 request to dismiss a notification by `id`.
+    pub on_notification_close: Option<StringCallback>,
 }
 
 /// Snapshot state held while Mode 2026 (Synchronized Output) is active so the
@@ -79,6 +85,7 @@ pub struct Terminal {
     pub graphemes: GraphemeTable,
     pub hyperlinks: HyperlinkTable,
     pub graphics: KittyGraphicsStore,
+    pub notifications: NotificationStore,
 
     pub primary_kitty_keyboard: KittyKeyboardStack,
     pub alternate_kitty_keyboard: KittyKeyboardStack,
@@ -136,6 +143,7 @@ impl Terminal {
             graphemes: GraphemeTable::new(),
             hyperlinks: HyperlinkTable::new(),
             graphics: KittyGraphicsStore::new(),
+            notifications: NotificationStore::new(),
             primary_kitty_keyboard: KittyKeyboardStack::new(),
             alternate_kitty_keyboard: KittyKeyboardStack::new(),
             title: String::new(),
@@ -653,6 +661,7 @@ impl Terminal {
         self.graphemes = GraphemeTable::new();
         self.hyperlinks = HyperlinkTable::new();
         self.graphics.clear();
+        self.notifications.clear();
         self.primary_kitty_keyboard.reset();
         self.alternate_kitty_keyboard.reset();
         self.title_stack.clear();
@@ -966,6 +975,22 @@ impl Terminal {
             scr.scroll_down(1, fill);
         } else if scr.cursor.row > 0 {
             scr.cursor.row -= 1;
+        }
+    }
+
+    /// Reports that the user clicked/activated an `OSC 99` notification, emitting the
+    /// protocol reply back to the PTY if the notification requested `a=report`.
+    pub fn report_notification_activated(&mut self, id: &str, button_index: Option<usize>) {
+        if let Some(reply) = self.notifications.on_activated(id, button_index) {
+            self.emit_response(&reply);
+        }
+    }
+
+    /// Reports that an `OSC 99` notification was closed/dismissed, emitting the protocol
+    /// close reply back to the PTY if the notification requested `c=1`.
+    pub fn report_notification_closed(&mut self, id: &str) {
+        if let Some(reply) = self.notifications.on_closed(id) {
+            self.emit_response(&reply);
         }
     }
 

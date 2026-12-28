@@ -193,6 +193,10 @@ pub enum TermEvent {
     ShellAction { verb: String, args: Vec<String> },
     /// Active project/toolchain environment changed via `OSC 633;P;Env=...`.
     ShellEnv(rustty::ShellEnv),
+    /// Desktop notification requested via Kitty `OSC 99`.
+    Notification(rustty::DesktopNotification),
+    /// Request to close an existing `OSC 99` desktop notification by `id`.
+    NotificationClose(String),
     /// The child process exited; the terminal is now dead.
     Exit,
 }
@@ -371,6 +375,8 @@ pub struct Terminal {
     session: TerminalSession,
     _observation: TerminalObservation,
     size: TermSize,
+    /// Active OSC 99 notification focus policies keyed by notification id.
+    osc99_focus_on_activate: HashMap<String, bool>,
     image_cache: Mutex<HashMap<u32, CachedKittyImage>>,
     retired_images: Mutex<Vec<Arc<RenderImage>>>,
 }
@@ -464,6 +470,8 @@ impl Terminal {
                 }
                 TerminalEvent::ShellAction { verb, args } => TermEvent::ShellAction { verb, args },
                 TerminalEvent::ShellEnvChanged(env) => TermEvent::ShellEnv(env),
+                TerminalEvent::Notification(notif) => TermEvent::Notification(notif),
+                TerminalEvent::NotificationClosed { id } => TermEvent::NotificationClose(id),
                 TerminalEvent::ProcessExited { .. } => TermEvent::Exit,
                 _ => return,
             };
@@ -509,6 +517,7 @@ impl Terminal {
                 columns,
                 screen_lines,
             },
+            osc99_focus_on_activate: HashMap::new(),
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
         };
@@ -865,6 +874,29 @@ impl Terminal {
 
     pub fn respond_clipboard_query(&self, selection: &str, text: &str) {
         self.session.respond_to_clipboard_query(selection, text);
+    }
+
+    pub fn record_osc99_notification(&mut self, notif: &rustty::DesktopNotification) {
+        if !notif.id.is_empty() {
+            self.osc99_focus_on_activate
+                .insert(notif.id.clone(), notif.focus_on_activate);
+        }
+    }
+
+    pub fn close_osc99_notification(&mut self, notif_id: &str) {
+        self.osc99_focus_on_activate.remove(notif_id);
+    }
+
+    /// Handle user activation of an `OSC 99` notification, reporting back to the PTY
+    /// if `a=report` was requested, and returning whether the terminal should be focused.
+    pub fn on_osc99_activated(&mut self, notif_id: &str, button_index: Option<usize>) -> bool {
+        let should_focus = self
+            .osc99_focus_on_activate
+            .remove(notif_id)
+            .unwrap_or(true);
+        self.session
+            .report_notification_activated(notif_id, button_index);
+        should_focus
     }
 
     pub fn size(&self) -> TermSize {

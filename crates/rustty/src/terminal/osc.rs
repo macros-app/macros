@@ -17,6 +17,7 @@ use crate::config::ClipboardPolicy;
 use crate::event::ProgressState;
 use crate::grid::{CursorShape, PromptMark};
 use crate::kitty_graphics::KittyGraphicsCommand;
+use crate::notification::NotificationAction;
 use crate::parser::CsiParams;
 use crate::style::{CellStyle, StyleFlags, TerminalColor, TerminalRgb, UnderlineStyle};
 use crate::terminal::Terminal;
@@ -69,6 +70,7 @@ impl Terminal {
             12 => self.handle_osc_dynamic_color(12, body),
             51 => self.handle_osc51_shell_action(body),
             52 => self.handle_osc52_clipboard(body),
+            99 => self.handle_osc99_notification(body),
             104 => {
                 let base = self.theme().palette.colors;
                 if body.is_empty() {
@@ -267,6 +269,27 @@ impl Terminal {
                 selection.to_string(),
                 Some(String::from_utf8_lossy(&decoded).into_owned()),
             );
+        }
+    }
+
+    fn handle_osc99_notification(&mut self, body: &str) {
+        let Some(action) = self.notifications.process(body) else {
+            return;
+        };
+        match action {
+            NotificationAction::Show(notif) => {
+                if let Some(ref mut cb) = self.callbacks.on_notification {
+                    cb(notif);
+                }
+            }
+            NotificationAction::Close { id } => {
+                if let Some(ref mut cb) = self.callbacks.on_notification_close {
+                    cb(id);
+                }
+            }
+            NotificationAction::Reply(reply) => {
+                self.emit_response(&reply);
+            }
         }
     }
 

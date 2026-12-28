@@ -1349,3 +1349,86 @@ fn table_compaction_reclaims_dead_entries_and_preserves_live_cells() {
     assert_eq!(cell.text, "e\u{0301}");
     assert!(cell.hyperlink.is_some());
 }
+
+#[test]
+fn osc99_notifications_chunking_base64_queries_and_reporting() {
+    let mut term = Terminal::new(80, 24, 10);
+    let shown = Arc::new(Mutex::new(Vec::<rustty::DesktopNotification>::new()));
+    let closed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let replies = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let scb = Arc::clone(&shown);
+    let ccb = Arc::clone(&closed);
+    let rcb = Arc::clone(&replies);
+    term.callbacks.on_notification = Some(Box::new(move |n| scb.lock().unwrap().push(n)));
+    term.callbacks.on_notification_close = Some(Box::new(move |id| ccb.lock().unwrap().push(id)));
+    term.callbacks.on_response_bytes = Some(Box::new(move |b| {
+        rcb.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&b).into_owned());
+    }));
+
+    // 1. Capability query (`p=?`).
+    term.feed_str("\x1b]99;i=q1:p=?;\x1b\\");
+    assert!(
+        replies
+            .lock()
+            .unwrap()
+            .join("")
+            .contains("\x1b]99;i=q1:p=?;"),
+        "expected OSC 99 capability reply"
+    );
+
+    // 2. Multi-chunk notification with base64 body, urgency, occasion, buttons, and report flags.
+    let body_b64 = rustty::base64::encode(b"42 tests passed");
+    term.feed_str(
+        "\x1b]99;i=build-1:d=0:u=2:o=unfocused:a=focus,report:c=1:p=title;Cargo Build\x1b\\",
+    );
+    term.feed_str(&format!(
+        "\x1b]99;i=build-1:d=0:e=1:p=body;{body_b64}\x1b\\"
+    ));
+    term.feed_str("\x1b]99;i=build-1:d=1:p=buttons;Open\nRetry\x1b\\");
+
+    let list = shown.lock().unwrap().clone();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "build-1");
+    assert_eq!(list[0].title, "Cargo Build");
+    assert_eq!(list[0].body, "42 tests passed");
+    assert_eq!(list[0].urgency, rustty::NotificationUrgency::Critical);
+    assert_eq!(list[0].occasion, rustty::NotificationOccasion::Unfocused);
+    assert!(list[0].focus_on_activate);
+    assert!(list[0].report_on_activate);
+    assert!(list[0].report_on_close);
+    assert_eq!(list[0].buttons, vec!["Open", "Retry"]);
+
+    // 3. Alive query returns live notification IDs.
+    replies.lock().unwrap().clear();
+    term.feed_str("\x1b]99;i=a1:p=alive;\x1b\\");
+    assert_eq!(
+        replies.lock().unwrap().join(""),
+        "\x1b]99;i=a1:p=alive;build-1\x1b\\"
+    );
+
+    // 4. Activation reply emits 1-based button index back to PTY.
+    replies.lock().unwrap().clear();
+    term.report_notification_activated("build-1", Some(1));
+    assert_eq!(
+        replies.lock().unwrap().join(""),
+        "\x1b]99;i=build-1;2\x1b\\"
+    );
+
+    // 5. Explicit close request (`p=close`) dispatches close callback and removes live ID.
+    term.feed_str("\x1b]99;i=build-2:c=1;Finished\x1b\\");
+    term.feed_str("\x1b]99;i=build-2:p=close;\x1b\\");
+    assert_eq!(closed.lock().unwrap().as_slice(), &["build-2"]);
+    assert!(term.notifications.live_ids().is_empty());
+
+    // 6. Host-side close reports `p=close` when `c=1`.
+    term.feed_str("\x1b]99;i=build-3:c=1;Alert\x1b\\");
+    replies.lock().unwrap().clear();
+    term.report_notification_closed("build-3");
+    assert_eq!(
+        replies.lock().unwrap().join(""),
+        "\x1b]99;i=build-3:p=close;\x1b\\"
+    );
+}

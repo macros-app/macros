@@ -177,6 +177,20 @@ impl Workspace {
         })
     }
 
+    /// Handle an `OSC 99` notification activation for `term_id` if owned by this workspace.
+    /// Returns `Some(should_focus_window)` when this workspace owns `term_id`.
+    pub fn handle_terminal_notification_response(
+        &self,
+        term_id: u64,
+        notif_id: &str,
+        button_index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        self.editor.update(cx, |editor, cx| {
+            editor.on_terminal_notification_response(term_id, notif_id, button_index, cx)
+        })
+    }
+
     /// Run a Steel snippet against the editor synchronously (startup config:
     /// keymaps, theme, options must apply in order before the UI is driven).
     pub fn eval(&self, source: &str, cx: &mut Context<Self>) {
