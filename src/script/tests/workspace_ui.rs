@@ -2225,6 +2225,20 @@ mod startup_buffer {
             out.commands
         );
 
+        // Explicit "empty" (and alias "new") opens a plain empty buffer.
+        for val in ["empty", "new"] {
+            engine.set_options(std::collections::HashMap::from([(
+                "startup-buffer".to_string(),
+                OptionValue::Str(val.to_string()),
+            )]));
+            let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+            assert!(
+                matches!(out.commands.as_slice(), [EditorCommand::NewEmptyBuffer]),
+                "expected startup-buffer={val:?} to open a plain empty buffer: {:?}",
+                out.commands
+            );
+        }
+
         // Back to default "welcome": launching with explicit CLI files skips it.
         engine.set_options(std::collections::HashMap::from([(
             "startup-buffer".to_string(),

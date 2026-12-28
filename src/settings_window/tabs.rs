@@ -121,9 +121,10 @@ impl SettingsWindow {
             ),
         );
 
-        let startup_label = match startup_buffer.as_str() {
+        let startup_label = match startup_buffer.trim().to_ascii_lowercase().as_str() {
             "terminal" | "term" => "Terminal",
             "scratch" => "Scratch Buffer",
+            "empty" | "new" => "Empty Buffer",
             _ => "Welcome Screen",
         };
         let startup_row = setting_row(
@@ -149,6 +150,10 @@ impl SettingsWindow {
                     DropdownItem {
                         value: "scratch".into(),
                         label: "Scratch Buffer".into(),
+                    },
+                    DropdownItem {
+                        value: "empty".into(),
+                        label: "Empty Buffer".into(),
                     },
                 ],
                 false,

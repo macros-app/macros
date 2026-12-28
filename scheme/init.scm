@@ -58,7 +58,7 @@
 ;; "find-file", "switch-buffer").
 (set-option "split-action" "term")
 ;; Initial buffer opened when Macros launches with no files and no restored
-;; session: "welcome" (default), "terminal", or "scratch".
+;; session: "welcome" (default), "terminal", "scratch", or "empty".
 (set-option "startup-buffer" "welcome")
 ;; Restore previously opened file buffers and window layout on launch (off by default).
 (set-option "restore-last-opened-files" #f)

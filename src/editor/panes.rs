@@ -979,7 +979,8 @@ impl Editor {
 
     /// Create a fresh title-bar workspace tab / tab group (`+` button on the
     /// far right of the title bar), defaulting to whatever buffer is configured
-    /// by the `startup-buffer` setting (`"terminal"`, `"welcome"`, or `"scratch"`).
+    /// by the `startup-buffer` setting (`"terminal"`, `"welcome"`, `"scratch"`,
+    /// or `"empty"`).
     ///
     /// When the active workspace tab contains only non-primary special buffers
     /// (such as `*scratch*`, `*Messages*`, `*welcome*`, or companion buffers),
@@ -1050,6 +1051,10 @@ impl Editor {
                     self.switch_to_doc(make_document("*scratch*".into(), None, ""));
                     self.after_activation(true, cx);
                 }
+                self.clear_pane_ephemeral(0);
+            }
+            "empty" | "new" => {
+                self.new_empty_buffer(cx);
                 self.clear_pane_ephemeral(0);
             }
             _ => {
@@ -3765,6 +3770,30 @@ mod tests {
             assert_eq!(e.active.name, "*scratch*");
             assert!(!e.pane(0).unwrap().ephemeral_initial);
             assert!(!e.has_buffer("[No Name]"));
+
+            // 4. Explicit "empty": calling `+` from a real buffer tab creates a
+            //    new tab group showing a plain empty `[No Name]` buffer in
+            //    fundamental mode; calling `+` again from `[No Name]` opens a
+            //    second tab with `[No Name]<2>`.
+            cx.global_mut::<Settings>()
+                .set("startup-buffer".into(), OptionValue::Str("empty".into()));
+            e.switch_workspace_tab(main_ws_id, cx);
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 4);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "[No Name]");
+            assert_eq!(e.active.modes.major(), "fundamental");
+            assert!(e.active.special.is_none());
+            assert_eq!(e.active.buffer.len(), 0);
+            assert!(!e.pane(0).unwrap().ephemeral_initial);
+            assert!(e.is_reusable_empty_pane());
+
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 5);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "[No Name]<2>");
+            assert_eq!(e.active.modes.major(), "fundamental");
+            assert_eq!(e.active.buffer.len(), 0);
         });
     }
 

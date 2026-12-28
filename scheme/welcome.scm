@@ -618,10 +618,10 @@
 (add-hook "window-resize-hook" 'welcome-on-resize)
 
 ;; Open the configured `startup-buffer` ("welcome" by default, or "terminal" /
-;; "scratch") after init and desktop restore complete. Runs lazily from
-;; `after-init-hook` (after `session-startup`) so CLI file launches, `--attach`,
-;; restored desktop sessions, and any buffer opened by the user's `init.scm`
-;; never replace the user's active buffer.
+;; "scratch" / "empty") after init and desktop restore complete. Runs lazily
+;; from `after-init-hook` (after `session-startup`) so CLI file launches,
+;; `--attach`, restored desktop sessions, and any buffer opened by the user's
+;; `init.scm` never replace the user's active buffer.
 (define (startup-open-initial-buffer)
   (when (and (null? (session-launch-files))
              (not (multiplexer-attach-launch?))
@@ -630,6 +630,7 @@
       (cond
         ((or (equal? choice "terminal") (equal? choice "term")) (term))
         ((equal? choice "scratch") #f)
+        ((or (equal? choice "empty") (equal? choice "new")) (new-empty-buffer))
         (else (welcome))))))
 
 (add-hook "after-init-hook" 'startup-open-initial-buffer)

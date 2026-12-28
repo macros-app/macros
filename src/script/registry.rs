@@ -372,6 +372,11 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
             "Prompt to switch the active pane to another open buffer.",
         ),
         (
+            "new-empty-buffer",
+            NewEmptyBuffer,
+            "Create and switch to a fresh empty [No Name] buffer in the active pane.",
+        ),
+        (
             "next-buffer",
             NextBuffer,
             "Switch to the next buffer in the active pane.",

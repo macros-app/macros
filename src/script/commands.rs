@@ -289,6 +289,8 @@ pub enum EditorCommand {
     /// Open a file by path (a Helm action / programmatic open).
     OpenFile(String),
     SwitchBuffer,
+    /// Create and switch to a fresh empty `[No Name]` buffer in the selected pane.
+    NewEmptyBuffer,
     /// Switch to an open buffer by name (a Helm action / programmatic switch).
     SwitchToBufferNamed(String),
     /// Switch to an open buffer inside a specific workspace tab group (shifting
@@ -1405,6 +1407,7 @@ impl EditorCommand {
             FindFile
                 | OpenFile(_)
                 | SwitchBuffer
+                | NewEmptyBuffer
                 | SwitchToBufferNamed(_)
                 | SwitchToBufferInTabGroup { .. }
                 | SwitchTabGroup(_)

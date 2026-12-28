@@ -95,7 +95,7 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "split-action"        "term") ; header split action: "term", "same", "new", "scratch", or command
 (set-option "divider-width"       1)      ; minimum width (px) of the draggable gap between splits
 (set-option "winner-mode"         #t)     ; record window layout history (C-c left / C-c right)
-(set-option "startup-buffer"            "terminal") ; empty-launch buffer: "terminal", "welcome", or "scratch"
+(set-option "startup-buffer"            "welcome")  ; empty-launch buffer: "welcome", "terminal", "scratch", or "empty"
 (set-option "restore-last-opened-files" #f)         ; reopen previous session's files & layout on launch
 
 ;; Terminal — see Terminal

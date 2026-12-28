@@ -544,6 +544,7 @@ impl Editor {
                 );
             }
             SwitchToBufferNamed(name) => self.switch_to_buffer(&name, cx),
+            NewEmptyBuffer => self.new_empty_buffer(cx),
             SwitchToBufferInTabGroup { tab_group_id, name } => {
                 self.switch_to_buffer_in_tab_group(tab_group_id, &name, cx);
             }

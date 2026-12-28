@@ -1254,3 +1254,23 @@ fn spell_mode_defaults_on_for_org_mode_scratch_and_survives_fontify(cx: &mut Tes
         );
     });
 }
+
+#[gpui::test]
+fn startup_buffer_empty_opens_plain_empty_buffer(cx: &mut TestAppContext) {
+    super::test_context(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| {
+        super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
+        e.run_script_blocking(r#"(set-option "startup-buffer" "empty")"#, cx);
+        e.run_after_init(cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "[No Name]");
+        assert_eq!(e.active.buffer.full_text(), "");
+        assert_eq!(e.active.modes.major(), "fundamental");
+        assert!(e.active.special.is_none());
+        assert!(!e.active.modified);
+        assert!(!e.active.modes.minor("spell-mode"));
+    });
+}

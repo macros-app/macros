@@ -2331,7 +2331,7 @@ impl Editor {
             n += 1;
         };
         self.switch_to_doc(make_document(name, None, ""));
-        cx.notify();
+        self.after_activation(true, cx);
     }
 
     /// Directory and suggested filename for a native Save As dialog on the
