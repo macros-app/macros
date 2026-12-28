@@ -69,7 +69,7 @@ pub(crate) fn register_editor(editor: &Entity<Editor>, cx: &mut App) {
 }
 
 /// All currently live [`Editor`] entities across open [`Workspace`] windows.
-fn live_editors(cx: &App) -> Vec<Entity<Editor>> {
+pub(crate) fn live_editors(cx: &App) -> Vec<Entity<Editor>> {
     cx.try_global::<OpenEditors>()
         .map(|list| list.editors.iter().filter_map(|w| w.upgrade()).collect())
         .unwrap_or_default()

@@ -80,6 +80,7 @@ pub(super) enum ExCmd {
     Print,
     Write,
     Quit,
+    QuitAll,
     WriteQuit,
     WriteQuitAll,
     Edit,
@@ -124,7 +125,8 @@ impl ExCmd {
             "k" | "ma" | "mark" => Mark,
             "p" | "pr" | "print" | "#" | "nu" | "number" => Print,
             "w" | "write" => Write,
-            "q" | "quit" | "qa" | "qall" | "quitall" => Quit,
+            "q" | "quit" => Quit,
+            "qa" | "qall" | "quitall" => QuitAll,
             "wq" | "x" | "xit" => WriteQuit,
             "wqa" | "wqall" | "xa" | "xall" => WriteQuitAll,
             "e" | "edit" => Edit,
@@ -1591,15 +1593,22 @@ impl Editor {
             (Some(ExCmd::Write), false) => self.save_buffer(cx),
             // `:w!` writes even over a file changed on disk since it was read.
             (Some(ExCmd::Write), true) if arg.is_empty() => self.save_buffer_ex(false, cx),
-            // Every quit here ends the APP (vim's would close one window),
-            // so the non-`!` forms refuse while ANY buffer is unsaved —
-            // vim's E37/E162 — and `!` is the explicit discard.
+            // Non-`!` quit ends the app, so refuse while ANY buffer is unsaved
+            // (vim's E37/E162). `:q!` kills only the current buffer unless it
+            // is the last real buffer left open in Macros; `:qa!` quits the
+            // whole app outright.
             (Some(ExCmd::Quit), false) => {
                 if !self.refuse_quit_if_modified(cx) {
                     self.quit_now(cx);
                 }
             }
-            (Some(ExCmd::Quit), true) => self.quit_now(cx),
+            (Some(ExCmd::Quit), true) => self.ex_force_quit_current(cx),
+            (Some(ExCmd::QuitAll), false) => {
+                if !self.refuse_quit_if_modified(cx) {
+                    self.quit_now(cx);
+                }
+            }
+            (Some(ExCmd::QuitAll), true) => self.quit_now(cx),
             // Write-then-quit must save *synchronously*: `save_buffer` spawns
             // a background write that `cx.quit()` would cancel mid-flight
             // (see `save_all_modified`'s quit-path contract). A failed write
@@ -1609,10 +1618,11 @@ impl Editor {
                     self.quit_now(cx);
                 }
             }
-            // `:wq!` writes this buffer, then quits discarding the others.
+            // `:wq!` writes this buffer, then kills only the current buffer
+            // unless it is the last real buffer left open in Macros.
             (Some(ExCmd::WriteQuit), true) => {
                 if self.save_active_sync(false, cx) {
-                    self.quit_now(cx);
+                    self.ex_force_quit_current(cx);
                 }
             }
             // Still refuses if something couldn't be written (a modified
@@ -1658,6 +1668,17 @@ impl Editor {
             }
             (Some(ExCmd::DelMarks), bang) => self.delete_marks(arg, bang, cx),
             _ => self.echo(format!("Unknown ex command: {verb}"), cx),
+        }
+    }
+
+    /// Force-quit the current buffer (`:q!` / `:wq!`): kill only the active
+    /// buffer when another real buffer remains open anywhere in Macros, or
+    /// quit the app when this is the last real buffer left open.
+    fn ex_force_quit_current(&mut self, cx: &mut Context<Self>) {
+        if self.has_other_real_buffer(cx) {
+            self.kill_active_buffer(cx);
+        } else {
+            self.quit_now(cx);
         }
     }
 }
@@ -1730,6 +1751,13 @@ mod tests {
         assert_eq!((l.name.as_str(), l.range.is_none()), ("wq", true));
         let l = parse_ex_line("q!");
         assert_eq!((l.name.as_str(), l.bang), ("q", true));
+        assert_eq!(ExCmd::lookup("q"), Some(ExCmd::Quit));
+        assert_eq!(ExCmd::lookup("quit"), Some(ExCmd::Quit));
+        assert_eq!(ExCmd::lookup("qa"), Some(ExCmd::QuitAll));
+        assert_eq!(ExCmd::lookup("qall"), Some(ExCmd::QuitAll));
+        assert_eq!(ExCmd::lookup("quitall"), Some(ExCmd::QuitAll));
+        assert_eq!(ExCmd::lookup("wq"), Some(ExCmd::WriteQuit));
+        assert_eq!(ExCmd::lookup("wqa"), Some(ExCmd::WriteQuitAll));
         assert_eq!(ExCmd::lookup("norma"), Some(ExCmd::Normal));
         assert_eq!(ExCmd::lookup("<<<"), Some(ExCmd::Shift));
         assert_eq!(ExCmd::lookup("bN"), Some(ExCmd::BufferPrev));

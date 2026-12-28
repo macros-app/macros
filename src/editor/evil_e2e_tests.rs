@@ -1113,3 +1113,270 @@ fn minibuffer_paste_and_yank(cx: &mut TestAppContext) {
         assert_eq!(e.kill_ring.last().map(String::as_str), Some("one\ntwo"));
     });
 }
+
+#[gpui::test]
+fn ex_q_bang_and_wq_bang_kill_only_current_buffer_in_evil_and_helix(cx: &mut TestAppContext) {
+    let quit_count = |cx: &mut TestAppContext| cx.read(crate::workspace::test_app_quit_count);
+
+    for style in [KeyStyle::Evil, KeyStyle::Helix] {
+        let base_quits = quit_count(cx);
+
+        let dir = super::test_harness::TempDir::new("ex-force-quit");
+        let a_path = dir.join("a.txt");
+        let b_path = dir.join("b.txt");
+        let c_path = dir.join("c.txt");
+        std::fs::write(&a_path, "orig a\n").unwrap();
+        std::fs::write(&b_path, "orig b\n").unwrap();
+        std::fs::write(&c_path, "orig c\n").unwrap();
+
+        let ed = headless_editor(cx, style, "");
+        // Replace initial `test.txt` with real file buffers `a.txt` and `b.txt`,
+        // plus non-real internal/placeholder/companion buffers.
+        ed.update(cx, |e, cx| {
+            e.open_file("b.txt".into(), b_path.clone(), "orig b\n".into(), cx);
+            e.open_file("a.txt".into(), a_path.clone(), "orig a\n".into(), cx);
+            e.kill_buffer_named("test.txt", cx);
+            if !e.has_buffer("*scratch*") {
+                e.inactive
+                    .push(make_document("*scratch*".into(), None, "scratch\n"));
+            }
+            e.inactive
+                .push(make_document("*Messages*".into(), None, "log\n"));
+            let mut welcome = make_document("*welcome*".into(), None, "hi\n");
+            welcome.special = Some("welcome-mode".into());
+            e.inactive.push(welcome);
+            let mut help = make_document("*Help*".into(), None, "help\n");
+            help.special = Some("help-mode".into());
+            e.inactive.push(help);
+            // Make `a.txt` dirty so `:q!` proves it discards without prompting.
+            let end = e.active.buffer.len();
+            e.edit(end..end, "unsaved a\n");
+        });
+        settle(&ed, cx);
+
+        // Press `:q!` in `a.txt` while `b.txt` is still open: kills only `a.txt`.
+        keys(&ed, cx, ":");
+        minibuffer(&ed, cx, "q!");
+        cx.run_until_parked();
+        assert_eq!(
+            quit_count(cx),
+            base_quits,
+            "{style:?}: :q! must not quit Macros while b.txt is still open"
+        );
+        ed.read_with(cx, |e, _| {
+            assert!(!e.has_buffer("a.txt"), "{style:?}: a.txt should be killed");
+            assert!(e.has_buffer("b.txt"), "{style:?}: b.txt should remain open");
+            assert_eq!(e.active.name, "b.txt");
+        });
+        assert_eq!(std::fs::read_to_string(&a_path).unwrap(), "orig a\n");
+
+        // Open `c.txt`, modify it, and press `:wq!`: writes `c.txt` and kills
+        // only `c.txt` while `b.txt` stays open.
+        ed.update(cx, |e, cx| {
+            e.open_file("c.txt".into(), c_path.clone(), "orig c\n".into(), cx);
+            let end = e.active.buffer.len();
+            e.edit(end..end, "saved c\n");
+        });
+        settle(&ed, cx);
+        keys(&ed, cx, ":");
+        minibuffer(&ed, cx, "wq!");
+        cx.run_until_parked();
+        assert_eq!(
+            quit_count(cx),
+            base_quits,
+            "{style:?}: :wq! must not quit Macros while b.txt is still open"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&c_path).unwrap(),
+            "orig c\nsaved c\n"
+        );
+        ed.read_with(cx, |e, _| {
+            assert!(!e.has_buffer("c.txt"), "{style:?}: c.txt should be killed");
+            assert!(e.has_buffer("b.txt"), "{style:?}: b.txt should remain open");
+        });
+
+        // Pressing `:q!` in a non-real editable buffer (`*scratch*`) while `b.txt`
+        // is open kills `*scratch*` and keeps Macros running.
+        ed.update(cx, |e, cx| e.switch_to_buffer("*scratch*", cx));
+        settle(&ed, cx);
+        keys(&ed, cx, ":");
+        minibuffer(&ed, cx, "q!");
+        cx.run_until_parked();
+        assert_eq!(
+            quit_count(cx),
+            base_quits,
+            "{style:?}: :q! in *scratch* must not quit Macros while b.txt is open"
+        );
+        ed.read_with(cx, |e, _| {
+            assert!(!e.has_buffer("*scratch*"));
+            assert_eq!(e.active.name, "b.txt");
+        });
+
+        // Running `:q!` in a companion buffer (`*Help*`) while `b.txt` is open
+        // kills `*Help*` and keeps Macros running.
+        ed.update(cx, |e, cx| e.switch_to_buffer("*Help*", cx));
+        settle(&ed, cx);
+        ex(&ed, cx, "q!");
+        cx.run_until_parked();
+        assert_eq!(
+            quit_count(cx),
+            base_quits,
+            "{style:?}: :q! in *Help* must not quit Macros while b.txt is open"
+        );
+        ed.read_with(cx, |e, _| {
+            assert!(!e.has_buffer("*Help*"));
+            assert_eq!(e.active.name, "b.txt");
+        });
+
+        // Now `b.txt` is the last real buffer (only `*Messages*`, `*welcome*`,
+        // and a companion `*compilation*` remain): `:wq!` saves `b.txt` and quits.
+        ed.update(cx, |e, _| {
+            let mut comp = make_document("*compilation*".into(), None, "ok\n");
+            comp.special = Some("compile-mode".into());
+            e.inactive.push(comp);
+            let end = e.active.buffer.len();
+            e.edit(end..end, "saved b\n");
+        });
+        settle(&ed, cx);
+        keys(&ed, cx, ":");
+        minibuffer(&ed, cx, "wq!");
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(&b_path).unwrap(),
+            "orig b\nsaved b\n"
+        );
+        assert_eq!(
+            quit_count(cx),
+            base_quits + 1,
+            "{style:?}: :wq! on the last real buffer must quit Macros"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[gpui::test]
+fn ex_q_bang_quits_on_last_real_buffer_and_qa_bang_quits_all(cx: &mut TestAppContext) {
+    let quit_count = |cx: &mut TestAppContext| cx.read(crate::workspace::test_app_quit_count);
+
+    // 1. `:wq!` on an unnamed buffer that cannot be saved neither kills nor quits.
+    let base_quits = quit_count(cx);
+    let ed = setup(cx, "hello\n");
+    ed.update(cx, |e, _| {
+        e.inactive
+            .push(make_document("other.rs".into(), None, "fn main() {}\n"));
+        e.switch_to_doc(make_document("[No Name]".into(), None, "unsaved\n"));
+    });
+    settle(&ed, cx);
+    ex(&ed, cx, "wq!");
+    cx.run_until_parked();
+    assert_eq!(quit_count(cx), base_quits);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "[No Name]");
+        assert!(e.has_buffer("other.rs"));
+    });
+
+    // 2. `:qa!` still quits the whole app even when multiple real buffers are open.
+    ex(&ed, cx, "qa!");
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 1,
+        ":qa! must quit Macros even when multiple real buffers are open"
+    );
+
+    // 3. `:q!` on the last real buffer (ignoring internal/placeholder/companion
+    //    buffers) quits Macros.
+    let ed2 = setup(cx, "dirty\n");
+    ed2.update(cx, |e, _| {
+        let end = e.active.buffer.len();
+        e.edit(end..end, "more\n");
+        e.inactive.push(make_document("*scratch*".into(), None, ""));
+        e.inactive
+            .push(make_document("*Messages*".into(), None, ""));
+        let mut help = make_document("*Help*".into(), None, "");
+        help.special = Some("help-mode".into());
+        e.inactive.push(help);
+    });
+    settle(&ed2, cx);
+    ex(&ed2, cx, "q!");
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 2,
+        ":q! on the last real buffer must quit Macros"
+    );
+}
+
+#[gpui::test]
+fn ex_q_bang_checks_real_buffers_across_workspace_windows(cx: &mut TestAppContext) {
+    let quit_count = |cx: &mut TestAppContext| cx.read(crate::workspace::test_app_quit_count);
+
+    cx.background_executor.allow_parking();
+    crate::editor::set_fs_watcher_suppressed(true);
+    cx.update(|cx| {
+        cx.set_global(crate::theme::Theme::default());
+        cx.set_global(crate::settings::Settings::default());
+    });
+    let base_quits = quit_count(cx);
+
+    let w1 = cx.add_window(|_, cx| {
+        let ed = cx.new(Editor::new);
+        crate::workspace::Workspace::new(ed, cx)
+    });
+    let w2 = cx.add_window(|_, cx| {
+        let ed = cx.new(Editor::new);
+        crate::workspace::Workspace::new(ed, cx)
+    });
+
+    w1.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, _| {
+            e.switch_to_doc(make_document("a.rs".into(), None, "fn a() {}\n"));
+        });
+    })
+    .unwrap();
+    w2.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, _| {
+            e.switch_to_doc(make_document("b.rs".into(), None, "fn b() {}\n"));
+        });
+    })
+    .unwrap();
+
+    // Window 1 only has `a.rs`, but Window 2 has `b.rs`: `:q!` in Window 1
+    // must kill `a.rs` without quitting Macros.
+    w1.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, cx| e.run_ex_command("q!", cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits,
+        ":q! must not quit Macros while another window has a real buffer"
+    );
+    let a_exists = w1
+        .read_with(cx, |ws, cx| ws.editor().read(cx).has_buffer("a.rs"))
+        .unwrap();
+    assert!(!a_exists, "a.rs should have been killed in Window 1");
+
+    // Kill `b.rs` in Window 2 (leaving only internal `*scratch*`), open `c.rs`
+    // in Window 1, and run `:q!`: now `c.rs` is the last real buffer across all
+    // windows, so Macros quits.
+    w2.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, cx| e.kill_active_buffer(cx));
+    })
+    .unwrap();
+    w1.update(cx, |ws, _, cx| {
+        ws.editor().update(cx, |e, cx| {
+            e.switch_to_doc(make_document("c.rs".into(), None, "fn c() {}\n"));
+            e.run_ex_command("q!", cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        quit_count(cx),
+        base_quits + 1,
+        ":q! on the last real buffer across all windows must quit Macros"
+    );
+}

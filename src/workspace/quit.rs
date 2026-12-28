@@ -34,6 +34,28 @@ pub fn workspace_window_count(cx: &App) -> usize {
     workspace_windows(cx).len()
 }
 
+/// Whether any open [`Workspace`] window other than `editor` has at least one
+/// real buffer open. Uses the live-editor registry rather than borrowing
+/// `WindowHandle`s so it is safe to call while a window is on the GPUI stack.
+pub fn other_window_has_real_buffer(editor: gpui::EntityId, cx: &App) -> bool {
+    crate::settings_window::live_editors(cx)
+        .into_iter()
+        .any(|ed| ed.entity_id() != editor && ed.read(cx).has_any_real_buffer())
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestAppQuitCount(usize);
+
+#[cfg(test)]
+impl gpui::Global for TestAppQuitCount {}
+
+/// Number of times `continue_app_quit` reached `cx.quit()` in this test app.
+#[cfg(test)]
+pub fn test_app_quit_count(cx: &App) -> usize {
+    cx.try_global::<TestAppQuitCount>().map_or(0, |c| c.0)
+}
+
 /// Start a fresh, user-initiated app quit, forgetting any earlier cancelled
 /// quit's per-window answers.
 pub fn begin_app_quit(relaunch: bool, cx: &mut App) {
@@ -129,6 +151,10 @@ pub fn continue_app_quit(cx: &mut App) {
         .ok();
     }
     cx.set_global(QuitFlow::default());
+    #[cfg(test)]
+    {
+        cx.default_global::<TestAppQuitCount>().0 += 1;
+    }
     cx.quit();
 }
 

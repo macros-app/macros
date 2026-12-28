@@ -1414,6 +1414,15 @@ impl Editor {
             .pane_previous_buffer(selected_pane)
             .and_then(|name| self.inactive_index(&name))
             .or_else(|| {
+                // Prefer an unattached real buffer not displayed in any other
+                // pane so killing a buffer does not jump to `*Messages*` or
+                // `*scratch*` when another real buffer is open.
+                self.inactive.iter().rposition(|doc| {
+                    Self::is_real_buffer_doc(doc)
+                        && !self.buffer_in_any_other_pane(Some(selected_pane), &doc.name)
+                })
+            })
+            .or_else(|| {
                 // Prefer an unattached buffer not displayed in any other pane
                 // (neither in this tab group nor in another tab group).
                 self.inactive
@@ -1690,6 +1699,28 @@ impl Editor {
         self.sync_buffers();
         self.reconcile_watches(cx);
         cx.notify();
+    }
+
+    /// Whether `doc` is a real user-facing buffer (`Primary` tab tier: files,
+    /// unnamed buffers, grids, hex buffers, terminals, and first-class tools),
+    /// excluding internal/plumbing (`*scratch*`, `*Messages*`), companion
+    /// (`*Help*`, `*compilation*`, `*dired-sidebar*`, etc.), and disposable
+    /// placeholder (`*welcome*`) buffers.
+    pub(in crate::editor) fn is_real_buffer_doc(doc: &Document) -> bool {
+        super::titlebar_menu::doc_tab_tier(doc) == super::titlebar_menu::BufferTabTier::Primary
+    }
+
+    /// Whether this editor has any real buffer open (active or inactive).
+    pub(crate) fn has_any_real_buffer(&self) -> bool {
+        self.docs().any(Self::is_real_buffer_doc)
+    }
+
+    /// Whether another real buffer (besides `self.active`) is open anywhere in
+    /// Macros — either in this editor's inactive buffers or in another open
+    /// [`crate::workspace::Workspace`] window.
+    pub(in crate::editor) fn has_other_real_buffer(&self, cx: &Context<Self>) -> bool {
+        self.inactive.iter().any(Self::is_real_buffer_doc)
+            || crate::workspace::other_window_has_real_buffer(cx.entity_id(), cx)
     }
 
     /// `C-x C-c` / `cmd-q`: quit, offering to save first if any buffer is
