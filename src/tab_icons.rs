@@ -2,18 +2,55 @@
 //! switcher, and per-buffer title headers.
 //!
 //! Each [`TabIcon`] resolves to a full-color 256×256 squircle PNG bundled under
-//! `assets/icons/tabs/` and rendered via `gpui::img`.
+//! `assets/icons/tabs/` and rendered via `gpui::img`. Theme-adaptive icons
+//! (such as [`TabIcon::Macros`]) automatically switch between their dark and
+//! light variants to match the active [`Theme`].
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, AssetSource, ImageSource, IntoElement, ObjectFit, RenderImage, Styled, StyledImage,
-    px,
+    AnyElement, App, AssetSource, ImageSource, IntoElement, ObjectFit, RenderImage, Styled,
+    StyledImage, Window, px,
 };
 
 use crate::terminal_name::{AiAgent, detect_agent_from_buffer_name};
+use crate::theme::Theme;
+
+/// Visual polarity of the active theme, used to select dark or light variants
+/// of theme-adaptive tab icons (such as [`TabIcon::Macros`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconAppearance {
+    Dark,
+    Light,
+}
+
+impl IconAppearance {
+    /// Resolve the icon appearance from a [`Theme`].
+    pub fn from_theme(theme: &Theme) -> Self {
+        if crate::glass::is_dark(theme.title_bar_bg()) {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    /// Resolve the active icon appearance from the live [`Theme`] global,
+    /// falling back to the window's OS appearance before the theme loads.
+    pub fn from_context(window: &Window, cx: &App) -> Self {
+        cx.try_global::<Theme>().map_or_else(
+            || {
+                if crate::gui_settings::is_dark_appearance(window.appearance()) {
+                    Self::Dark
+                } else {
+                    Self::Light
+                }
+            },
+            Self::from_theme,
+        )
+    }
+}
 
 /// Visual icon displayed to the left of a tab label and on the left side of
 /// each buffer's title header bar.
@@ -160,6 +197,15 @@ impl TabIcon {
         }
     }
 
+    /// Embedded asset path inside `assets/` for GPUI's `AssetRegistry`,
+    /// choosing a light-mode variant when one exists for this icon.
+    pub const fn asset_path_for(self, appearance: IconAppearance) -> &'static str {
+        match (self, appearance) {
+            (Self::Macros, IconAppearance::Light) => "icons/tabs/macros-light.png",
+            _ => self.asset_path(),
+        }
+    }
+
     /// Map a recognized terminal AI coding agent to its brand squircle icon.
     pub const fn from_agent(agent: AiAgent) -> Self {
         match agent {
@@ -175,8 +221,8 @@ impl TabIcon {
     }
 }
 
-type ScaledIconCache = HashMap<(TabIcon, u32), Arc<RenderImage>>;
-type StackedIconCache = HashMap<([Option<TabIcon>; 2], u32), Arc<RenderImage>>;
+type ScaledIconCache = HashMap<(&'static str, u32), Arc<RenderImage>>;
+type StackedIconCache = HashMap<([Option<&'static str>; 2], u32), Arc<RenderImage>>;
 
 const ICON_SRC_DIM: u32 = 256;
 
@@ -199,10 +245,14 @@ fn squircle_sdf(x: f32, y: f32) -> f32 {
 }
 
 /// Load a bundled 256×256 full-color PNG icon as premultiplied RGBA8 scaled to
-/// `px_size`.
-fn load_premultiplied_rgba(icon: TabIcon, px_size: u32) -> Option<image::RgbaImage> {
+/// `px_size` for the given theme `appearance`.
+fn load_premultiplied_rgba(
+    icon: TabIcon,
+    px_size: u32,
+    appearance: IconAppearance,
+) -> Option<image::RgbaImage> {
     let bytes = crate::assets::Assets
-        .load(icon.asset_path())
+        .load(icon.asset_path_for(appearance))
         .ok()
         .flatten()?;
     let mut rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
@@ -389,13 +439,20 @@ fn stacked_canvas_dims(base_px: f32, count: usize) -> (f32, f32) {
 /// with the focused icon (`icons[0]`) in front and a receding background icon
 /// raised and scaled down behind it, separated by a crisp ~0.9pt cutout gap and
 /// gentle occluded opacity recession.
-fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<RenderImage>> {
+fn load_stacked_tab_icons(
+    icons: &[TabIcon],
+    device_px: u32,
+    appearance: IconAppearance,
+) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
-    let key_icons: [Option<TabIcon>; 2] = [icons.first().copied(), icons.get(1).copied()];
+    let key_paths: [Option<&'static str>; 2] = [
+        icons.first().map(|i| i.asset_path_for(appearance)),
+        icons.get(1).map(|i| i.asset_path_for(appearance)),
+    ];
     static STACK_CACHE: OnceLock<Mutex<StackedIconCache>> = OnceLock::new();
     let cache = STACK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&(key_icons, device_px))
+        && let Some(hit) = guard.get(&(key_paths, device_px))
     {
         return Some(hit.clone());
     }
@@ -405,7 +462,7 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
         return None;
     }
     if count == 1 {
-        return load_scaled_tab_icon(icons[0], device_px);
+        return load_scaled_tab_icon(icons[0], device_px, appearance);
     }
 
     let icon_f = device_px as f32;
@@ -433,7 +490,7 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
     // Paint back-to-front so `icons[0]` (focused buffer) sits in front and the
     // receding buffer shows its own full-color squircle peeking above.
     for layer_idx in (0..count).rev() {
-        let src = load_premultiplied_rgba(icons[layer_idx], src_px)?;
+        let src = load_premultiplied_rgba(icons[layer_idx], src_px, appearance)?;
         let (scale, top_y, opacity) = layer_spec(layer_idx);
         let target_size = icon_f * scale;
         let cy = top_y + target_size * 0.5;
@@ -467,45 +524,52 @@ fn load_stacked_tab_icons(icons: &[TabIcon], device_px: u32) -> Option<Arc<Rende
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(out)]));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert((key_icons, device_px), render_img.clone());
+        guard.insert((key_paths, device_px), render_img.clone());
     }
     Some(render_img)
 }
 
 /// Decode a bundled 256×256 PNG icon and high-quality downsample in
 /// premultiplied alpha to exact `device_px × device_px` device pixels, cached
-/// per `(TabIcon, device_px)`.
+/// per `(asset_path, device_px)`.
 ///
 /// GPUI's GPU image atlas samples textures with single-level bilinear filtering
 /// (no mipmaps), so painting a 256×256 PNG directly into a 44×44 Retina rect
 /// produces severe minification aliasing. Prescaling once per DPI to exact 1:1
 /// device pixels gives razor-sharp, smooth edges with zero GPU aliasing.
-fn load_scaled_tab_icon(icon: TabIcon, device_px: u32) -> Option<Arc<RenderImage>> {
+fn load_scaled_tab_icon(
+    icon: TabIcon,
+    device_px: u32,
+    appearance: IconAppearance,
+) -> Option<Arc<RenderImage>> {
     let device_px = device_px.clamp(8, 256);
+    let path = icon.asset_path_for(appearance);
     static CACHE: OnceLock<Mutex<ScaledIconCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&(icon, device_px))
+        && let Some(hit) = guard.get(&(path, device_px))
     {
         return Some(hit.clone());
     }
 
-    let mut rgba = load_premultiplied_rgba(icon, device_px)?;
+    let mut rgba = load_premultiplied_rgba(icon, device_px, appearance)?;
     premul_rgba_to_straight_bgra(&mut rgba);
 
     let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
     if let Ok(mut guard) = cache.lock() {
-        guard.insert((icon, device_px), render_img.clone());
+        guard.insert((path, device_px), render_img.clone());
     }
     Some(render_img)
 }
 
 /// Render a full-color squircle tab icon as a fixed-size GPUI image element,
-/// rasterized at exact 1:1 device pixels for the window's live scale factor.
+/// rasterized at exact 1:1 device pixels for the window's live scale factor and
+/// selecting theme-adaptive variants for the active dark or light theme.
 pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement {
-    let source = ImageSource::Custom(Arc::new(move |window, _cx| {
+    let source = ImageSource::Custom(Arc::new(move |window, cx| {
         let device_px = (size_px * window.scale_factor()).round().max(8.0) as u32;
-        load_scaled_tab_icon(icon, device_px).map(Ok)
+        let appearance = IconAppearance::from_context(window, cx);
+        load_scaled_tab_icon(icon, device_px, appearance).map(Ok)
     }));
     let mut el = gpui::img(source)
         .size(px(size_px))
@@ -520,7 +584,8 @@ pub fn render_tab_icon(icon: TabIcon, size_px: f32, dimmed: bool) -> AnyElement 
 /// Render a single full-color squircle icon (when `icons.len() <= 1`) or a
 /// receding stack of up to 2 upright icons (styled like a macOS Dock stack,
 /// with the focused buffer's icon in front and the companion icon raised and
-/// slightly smaller behind it).
+/// slightly smaller behind it), selecting theme-adaptive variants for the
+/// active dark or light theme.
 pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -> AnyElement {
     if icons.len() <= 1 {
         return render_tab_icon(
@@ -532,9 +597,10 @@ pub fn render_stacked_tab_icons(icons: &[TabIcon], size_px: f32, dimmed: bool) -
     let stack: Vec<TabIcon> = icons.iter().copied().take(2).collect();
     let count = stack.len();
     let (logical_w, logical_h) = stacked_canvas_dims(size_px, count);
-    let source = ImageSource::Custom(Arc::new(move |window, _cx| {
+    let source = ImageSource::Custom(Arc::new(move |window, cx| {
         let device_px = (size_px * window.scale_factor()).round().max(8.0) as u32;
-        load_stacked_tab_icons(&stack, device_px).map(Ok)
+        let appearance = IconAppearance::from_context(window, cx);
+        load_stacked_tab_icons(&stack, device_px, appearance).map(Ok)
     }));
     let mut el = gpui::img(source)
         .w(px(logical_w))
@@ -842,28 +908,30 @@ mod tests {
         let registry = Arc::new(gpui::AssetRegistry::from(crate::assets::Assets));
         let renderer = gpui::SvgRenderer::new(registry.clone());
         for &icon in TabIcon::ALL {
-            let path = icon.asset_path();
-            let bytes = registry
-                .load(path)
-                .unwrap_or_else(|| panic!("missing bundled tab icon asset: {path}"));
-            let gpui_img = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.into_owned());
-            let decoded = gpui_img
-                .to_image_data(renderer.clone())
-                .unwrap_or_else(|e| panic!("failed to decode PNG {path}: {e}"));
-            let size = decoded.size(0);
-            assert_eq!(
-                (size.width.0, size.height.0),
-                (256, 256),
-                "unexpected resolution for {path}: {size:?}"
-            );
-            // Verify 1:1 Retina prescaling succeeds and returns exact device pixels.
-            let scaled = load_scaled_tab_icon(icon, 44)
-                .unwrap_or_else(|| panic!("failed to prescale {path} to 44px"));
-            assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
+            for appearance in [IconAppearance::Dark, IconAppearance::Light] {
+                let path = icon.asset_path_for(appearance);
+                let bytes = registry
+                    .load(path)
+                    .unwrap_or_else(|| panic!("missing bundled tab icon asset: {path}"));
+                let gpui_img = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.into_owned());
+                let decoded = gpui_img
+                    .to_image_data(renderer.clone())
+                    .unwrap_or_else(|e| panic!("failed to decode PNG {path}: {e}"));
+                let size = decoded.size(0);
+                assert_eq!(
+                    (size.width.0, size.height.0),
+                    (256, 256),
+                    "unexpected resolution for {path}: {size:?}"
+                );
+                // Verify 1:1 Retina prescaling succeeds and returns exact device pixels.
+                let scaled = load_scaled_tab_icon(icon, 44, appearance)
+                    .unwrap_or_else(|| panic!("failed to prescale {path} to 44px"));
+                assert_eq!((scaled.size(0).width.0, scaled.size(0).height.0), (44, 44));
+            }
         }
 
         // Verify full-color icons preserve color channels (non-monochrome).
-        let rust_px = load_premultiplied_rgba(TabIcon::Rust, 44).unwrap();
+        let rust_px = load_premultiplied_rgba(TabIcon::Rust, 44, IconAppearance::Dark).unwrap();
         assert!(
             rust_px.pixels().any(|p| p[3] > 200 && p[0] != p[2]),
             "expected full-color non-monochrome pixels in rust icon"
@@ -871,13 +939,19 @@ mod tests {
 
         // Verify receding stack icon compositing for 2-panel and 3+-panel
         // (capped at 2) workspaces.
-        let two = load_stacked_tab_icons(&[TabIcon::Terminal, TabIcon::Antigravity], 44).unwrap();
+        let two = load_stacked_tab_icons(
+            &[TabIcon::Terminal, TabIcon::Antigravity],
+            44,
+            IconAppearance::Dark,
+        )
+        .unwrap();
         assert_eq!(two.size(0).width.0, 44);
         assert!(two.size(0).height.0 > 44);
         // 3+ icons cap to the first 2 icons.
         let three = load_stacked_tab_icons(
             &[TabIcon::Terminal, TabIcon::Antigravity, TabIcon::Rust],
             44,
+            IconAppearance::Dark,
         )
         .unwrap();
         assert_eq!(three.size(0), two.size(0));
@@ -898,6 +972,66 @@ mod tests {
             gap_a, 0,
             "expected crisp transparent cutout gap between layers, got gap={gap_a}"
         );
+    }
+
+    #[test]
+    fn macros_icon_uses_light_variant_in_light_mode() {
+        assert_eq!(
+            TabIcon::Macros.asset_path_for(IconAppearance::Dark),
+            "icons/tabs/macros.png"
+        );
+        assert_eq!(
+            TabIcon::Macros.asset_path_for(IconAppearance::Light),
+            "icons/tabs/macros-light.png"
+        );
+
+        let dark_px = load_premultiplied_rgba(TabIcon::Macros, 44, IconAppearance::Dark).unwrap();
+        let light_px = load_premultiplied_rgba(TabIcon::Macros, 44, IconAppearance::Light).unwrap();
+
+        // Sample the squircle background surface near the top center (away from the `()` glyph).
+        let dark_bg = dark_px.get_pixel(22, 5);
+        let light_bg = light_px.get_pixel(22, 5);
+        assert!(
+            dark_bg[0] < 100 && dark_bg[1] < 100 && dark_bg[2] < 110,
+            "expected dark Macros squircle surface in dark mode, got {dark_bg:?}"
+        );
+        assert!(
+            light_bg[0] > 210 && light_bg[1] > 210 && light_bg[2] > 210,
+            "expected light Macros squircle surface in light mode, got {light_bg:?}"
+        );
+        // Light variant preserves the colored viridis `()` parentheses glyph.
+        assert!(
+            light_px
+                .pixels()
+                .any(|p| p[3] > 200 && p[0].abs_diff(p[2]) > 40),
+            "expected full-color viridis glyph pixels in light Macros icon"
+        );
+
+        // Stacked icons containing Macros produce distinct outputs in dark vs light mode.
+        let stacked_dark =
+            load_stacked_tab_icons(&[TabIcon::Macros, TabIcon::Rust], 44, IconAppearance::Dark)
+                .unwrap();
+        let stacked_light =
+            load_stacked_tab_icons(&[TabIcon::Macros, TabIcon::Rust], 44, IconAppearance::Light)
+                .unwrap();
+        assert_ne!(stacked_dark.as_bytes(0), stacked_light.as_bytes(0));
+    }
+
+    #[test]
+    fn icon_appearance_tracks_theme_dark_and_light_changes() {
+        let mut theme = Theme::default();
+        theme.set("title-bar-bg", crate::theme::rgb(0x242426));
+        assert_eq!(IconAppearance::from_theme(&theme), IconAppearance::Dark);
+
+        theme.set("title-bar-bg", crate::theme::rgb(0xececee));
+        assert_eq!(IconAppearance::from_theme(&theme), IconAppearance::Light);
+
+        // Falls back to `background` when `title-bar-bg` is absent.
+        let mut bg_only = Theme::default();
+        bg_only.set("background", crate::theme::rgb(0xfcfcfc));
+        assert_eq!(IconAppearance::from_theme(&bg_only), IconAppearance::Light);
+        bg_only.set("background", crate::theme::rgb(0x18181a));
+        assert_eq!(IconAppearance::from_theme(&bg_only), IconAppearance::Dark);
     }
 
     #[test]

@@ -74,5 +74,7 @@ mod tests {
         assert!(registry.load("icons/tabs/claude.png").is_some());
         assert!(registry.load("icons/tabs/cursor.png").is_some());
         assert!(registry.load("icons/tabs/codex.png").is_some());
+        assert!(registry.load("icons/tabs/macros.png").is_some());
+        assert!(registry.load("icons/tabs/macros-light.png").is_some());
     }
 }
