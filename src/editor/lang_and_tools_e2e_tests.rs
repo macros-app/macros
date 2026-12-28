@@ -4,8 +4,8 @@
 use gpui::{Entity, TestAppContext};
 
 use super::test_harness::{
-    KeyStyle, headless_editor, headless_keys as keys, headless_settle, headless_text as text,
-    parse_keystroke as keystroke,
+    KeyStyle, TempDir, headless_editor, headless_keys as keys, headless_settle,
+    headless_text as text, parse_keystroke as keystroke,
 };
 use super::*;
 
@@ -1708,4 +1708,260 @@ fn terminal_shell_integration_osc51_env_ssh_and_lifecycle_hooks(cx: &mut TestApp
     ed.update(cx, |e, cx| e.on_terminal_event(tid, TermEvent::Exit, cx));
     settle(&ed, cx);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Clicking `+` in the top-right title bar (`new_workspace_tab` with
+/// `startup-buffer = "terminal"`) always spawns the new terminal in `$HOME`,
+/// even when a sticky perspective is active or the previous tab's terminal/file
+/// is in another directory.
+#[gpui::test]
+fn titlebar_plus_terminal_always_starts_in_home_directory(cx: &mut TestAppContext) {
+    let expected_home = crate::runtime::home_dir().expect("test environment must define HOME");
+    let ed = setup(cx, "fn main() {}\n");
+    cx.update(|cx| {
+        let s = cx.global_mut::<crate::settings::Settings>();
+        s.set(
+            "startup-buffer".into(),
+            crate::settings::OptionValue::Str("terminal".into()),
+        );
+        s.set(
+            "terminal-shell".into(),
+            crate::settings::OptionValue::Str("/bin/sh".into()),
+        );
+        s.set(
+            "terminal-login-shell".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+        s.set(
+            "terminal-shell-integration".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+    });
+
+    let repo = TempDir::new("plus-home-repo");
+    repo.write_file("Cargo.toml", "[package]\nname = \"demo\"\n");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let src_file = repo.join("src/main.rs");
+    std::fs::write(&src_file, "fn main() {}\n").unwrap();
+    let other_dir = TempDir::new("plus-home-other");
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let src_file_str = src_file.to_string_lossy().into_owned();
+
+    // Activate a file inside a project and pin `*perspective-current*` to it.
+    ed.update(cx, |e, cx| {
+        e.switch_to_doc(make_document(
+            "main.rs".into(),
+            Some(src_file.clone()),
+            "fn main() {}\n",
+        ));
+        e.after_activation(true, cx);
+        e.run_script_blocking(
+            &format!(
+                r#"(begin (perspective-update "{repo_str}" "{src_file_str}") (perspective-open "{repo_str}"))"#
+            ),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    // 1. Click `+` from the project file tab -> terminal must start in `$HOME`.
+    ed.update(cx, |e, cx| e.new_workspace_tab(cx));
+    settle(&ed, cx);
+    let term1_id = ed.read_with(cx, |e, _| {
+        let tid = e
+            .active_terminal_id()
+            .expect("new_workspace_tab should focus newly spawned terminal");
+        let term = e.terminals.get(&tid).expect("terminal present");
+        assert_eq!(
+            term.cwd.as_deref(),
+            Some(expected_home.as_path()),
+            "title-bar '+' terminal must start in $HOME, not sticky perspective {repo_str}"
+        );
+        tid
+    });
+
+    // 2. Move that terminal to another directory, then click `+` again ->
+    //    the next workspace tab terminal must still start in `$HOME`.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(
+            term1_id,
+            TermEvent::WorkingDirectory(other_dir.to_string_lossy().into_owned()),
+            cx,
+        );
+        e.new_workspace_tab(cx);
+    });
+    settle(&ed, cx);
+    let term2_id = ed.read_with(cx, |e, _| {
+        let tid = e
+            .active_terminal_id()
+            .expect("second new_workspace_tab should focus newly spawned terminal");
+        assert_ne!(tid, term1_id);
+        let term = e.terminals.get(&tid).expect("second terminal present");
+        assert_eq!(
+            term.cwd.as_deref(),
+            Some(expected_home.as_path()),
+            "second title-bar '+' terminal must also start in $HOME"
+        );
+        tid
+    });
+
+    // Clean up spawned terminals.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(term2_id, TermEvent::Exit, cx);
+        e.on_terminal_event(term1_id, TermEvent::Exit, cx);
+    });
+    settle(&ed, cx);
+}
+
+/// Creating terminals from a buffer title bar's Split Right / Split Down
+/// buttons (`pane_header_split`) follows `(project-directory)` priority:
+/// 1. `*perspective-current*`
+/// 2. `(project-root (buffer-directory))`
+/// 3. `(buffer-directory)` (active file parent -> active terminal CWD -> process_cwd).
+#[gpui::test]
+fn pane_header_split_terminal_follows_directory_priority(cx: &mut TestAppContext) {
+    let ed = setup(cx, "");
+    cx.update(|cx| {
+        let s = cx.global_mut::<crate::settings::Settings>();
+        s.set(
+            "terminal-shell".into(),
+            crate::settings::OptionValue::Str("/bin/sh".into()),
+        );
+        s.set(
+            "terminal-login-shell".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+        s.set(
+            "terminal-shell-integration".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+    });
+
+    let plain_dir = TempDir::new("split-plain");
+    let plain_file = plain_dir.write_file("note.txt", "hello\n");
+    let term_cwd_dir = TempDir::new("split-term-cwd");
+    let proj_dir = TempDir::new("split-proj");
+    proj_dir.write_file("Cargo.toml", "[package]\nname = \"proj\"\n");
+    std::fs::create_dir_all(proj_dir.join("sub")).unwrap();
+    let proj_file = proj_dir.join("sub/app.rs");
+    std::fs::write(&proj_file, "fn main() {}\n").unwrap();
+    let persp_dir = TempDir::new("split-persp");
+    persp_dir.write_file("Cargo.toml", "[package]\nname = \"persp\"\n");
+    let persp_file = persp_dir.write_file("lib.rs", "");
+
+    // Ensure no active perspective is carried over.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            "(let ((cur (perspective-current))) (when cur (perspective-remove cur)))",
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    // 1. Plain file outside any project -> active file's parent directory.
+    ed.update(cx, |e, cx| {
+        e.switch_to_doc(make_document(
+            "note.txt".into(),
+            Some(plain_file.clone()),
+            "hello\n",
+        ));
+        e.after_activation(true, cx);
+        let pane = e.selected_pane;
+        e.pane_header_split(pane, SplitAxis::Horizontal, cx);
+    });
+    settle(&ed, cx);
+    let tid1 = ed.read_with(cx, |e, _| {
+        let tid = e.active_terminal_id().expect("split terminal 1");
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(plain_dir.as_ref()),
+            "split right on non-project file should use file's directory"
+        );
+        tid
+    });
+
+    // 2. Active terminal outside any project -> active terminal's live CWD.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(
+            tid1,
+            TermEvent::WorkingDirectory(term_cwd_dir.to_string_lossy().into_owned()),
+            cx,
+        );
+        let pane = e.selected_pane;
+        e.pane_header_split(pane, SplitAxis::Vertical, cx);
+    });
+    settle(&ed, cx);
+    let tid2 = ed.read_with(cx, |e, _| {
+        let tid = e.active_terminal_id().expect("split terminal 2");
+        assert_ne!(tid, tid1);
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(term_cwd_dir.as_ref()),
+            "split down on non-project terminal should use active terminal CWD"
+        );
+        tid
+    });
+
+    // 3. File in a project subdirectory (with no perspective) -> project root.
+    ed.update(cx, |e, cx| {
+        e.delete_other_windows(cx);
+        e.switch_to_doc(make_document(
+            "app.rs".into(),
+            Some(proj_file.clone()),
+            "fn main() {}\n",
+        ));
+        e.after_activation(true, cx);
+        let pane = e.selected_pane;
+        e.pane_header_split(pane, SplitAxis::Horizontal, cx);
+    });
+    settle(&ed, cx);
+    let tid3 = ed.read_with(cx, |e, _| {
+        let tid = e.active_terminal_id().expect("split terminal 3");
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(proj_dir.as_ref()),
+            "split right on project file should use project root"
+        );
+        tid
+    });
+
+    // 4. Sticky active perspective -> perspective root wins over non-project buffer.
+    let persp_str = persp_dir.to_string_lossy().into_owned();
+    let persp_file_str = persp_file.to_string_lossy().into_owned();
+    ed.update(cx, |e, cx| {
+        e.delete_other_windows(cx);
+        e.run_script_blocking(
+            &format!(
+                r#"(begin (perspective-update "{persp_str}" "{persp_file_str}") (perspective-open "{persp_str}"))"#
+            ),
+            cx,
+        );
+        e.switch_to_doc(make_document(
+            "note.txt".into(),
+            Some(plain_file.clone()),
+            "hello\n",
+        ));
+        e.after_activation(true, cx);
+        let pane = e.selected_pane;
+        e.pane_header_split(pane, SplitAxis::Vertical, cx);
+    });
+    settle(&ed, cx);
+    let tid4 = ed.read_with(cx, |e, _| {
+        let tid = e.active_terminal_id().expect("split terminal 4");
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(persp_dir.as_ref()),
+            "split down with active perspective should use perspective root"
+        );
+        tid
+    });
+
+    // Clean up spawned terminals.
+    ed.update(cx, |e, cx| {
+        for tid in [tid4, tid3, tid2, tid1] {
+            e.on_terminal_event(tid, TermEvent::Exit, cx);
+        }
+    });
+    settle(&ed, cx);
 }

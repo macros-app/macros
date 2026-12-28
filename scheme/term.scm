@@ -15,12 +15,15 @@
 ;; with `<2>`, `<3>`, etc. Calling `(make-terminal "custom" ...)` with a
 ;; non-empty name keeps the explicit name and reuses any existing buffer with
 ;; that name.
+(define (term-open-args-in program args dir)
+  (make-terminal "" program args dir)
+  (message "Terminal opened — keys go to the shell; C-x, M-x, and M-: go to the editor"))
+
 (define (term-open program) (term-open-args program (list)))
 (define (term-open-args program args)
   ;; Launch in the SELECTED project (title-bar perspective), not whatever
   ;; buffer is current, so switching projects repoints new terminals too.
-  (make-terminal "" program args (project-directory))
-  (message "Terminal opened — keys go to the shell; C-x, M-x, and M-: go to the editor"))
+  (term-open-args-in program args (project-directory)))
 
 ;; The login shell ("" = the backend picks $SHELL / the default shell).
 ;; When Remote-Focused Mode is active for a multiplexer host, spawns a new
@@ -31,6 +34,16 @@
         (multiplexer-spawn-terminal focused "")
         (term-open ""))))
 (define (ansi-term) (term))
+
+;; Open a login shell in a specific directory `dir` (empty string falls back to
+;; the backend default). Used by the title-bar `+` new-tab button so new
+;; workspace-tab terminals always start in `$HOME` rather than inheriting a
+;; sticky perspective or the previous tab's directory.
+(define (term-in-directory dir)
+  (let ((focused (multiplexer-focused-host)))
+    (if (not (equal? focused ""))
+        (multiplexer-spawn-terminal focused "")
+        (term-open-args-in "" (list) dir))))
 
 ;; Open a terminal running a specific program (M-x term-run). The input is a
 ;; command line: its first word is the program, the rest its arguments

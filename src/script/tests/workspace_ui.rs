@@ -224,6 +224,55 @@ fn perspective_switch_repoints_project_directory_and_magit() {
 }
 
 #[test]
+fn term_in_directory_overrides_perspective_while_term_follows_project_directory() {
+    let (engine, _rx) = ScriptEngine::new();
+    for src in crate::runtime::startup_scripts() {
+        engine.eval(src).expect("a startup script failed to load");
+    }
+    let root = env!("CARGO_MANIFEST_DIR");
+    engine
+        .eval(&format!(
+            r#"(perspective-update "{root}" "{root}/Cargo.toml")"#
+        ))
+        .unwrap();
+    engine
+        .eval(&format!(r#"(perspective-open "{root}")"#))
+        .unwrap();
+    engine.set_snapshot(EditorSnapshot {
+        name: "notes.txt".into(),
+        directory: "/tmp/other-dir".into(),
+        ..EditorSnapshot::default()
+    });
+
+    // Title-bar "+" uses `term-in-directory` with `$HOME`, ignoring any sticky
+    // perspective or active buffer directory.
+    let home = "/tmp/macros-test-home";
+    let out = engine
+        .eval(&format!(r#"(term-in-directory "{home}")"#))
+        .unwrap();
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::MakeTerminal(a) if a.name.is_empty() && a.directory == home
+        )),
+        "term-in-directory should spawn in explicit directory: {:?}",
+        out.commands
+    );
+
+    // `(term)` (used by buffer header split right/down) still follows
+    // `(project-directory)` -> active perspective.
+    let out = engine.eval("(term)").unwrap();
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::MakeTerminal(a) if a.name.is_empty() && a.directory == root
+        )),
+        "term should still follow active perspective: {:?}",
+        out.commands
+    );
+}
+
+#[test]
 fn terminal_magit_repo_detection_for_local_terminal_and_files() {
     let (engine, _rx) = ScriptEngine::new();
     for src in crate::runtime::startup_scripts() {

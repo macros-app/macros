@@ -1040,8 +1040,16 @@ impl Editor {
             .to_ascii_lowercase();
         match choice.as_str() {
             "terminal" | "term" => {
-                // Keep pane 0 ephemeral so the dispatched `term` replaces it in place.
-                self.script.dispatch_action("term", None);
+                // Keep pane 0 ephemeral so the dispatched terminal replaces it
+                // in place. New workspace tabs opened from the title-bar "+"
+                // button always start in `$HOME` (`%USERPROFILE%` on Windows)
+                // rather than inheriting a sticky perspective or the previous
+                // tab's directory.
+                let home = crate::runtime::home_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.script
+                    .dispatch_action("term-in-directory", Some(&home));
             }
             "scratch" => {
                 if self.has_buffer("*scratch*") {
@@ -1893,7 +1901,12 @@ impl Editor {
     /// - `"same"` / `"clone"`: mirror the buffer
     /// - `"new"` / `"empty"`: open a fresh empty `[No Name]` buffer
     /// - `"scratch"`: switch the new pane to `*scratch*`
-    fn pane_header_split(&mut self, pane_id: usize, axis: SplitAxis, cx: &mut Context<Self>) {
+    pub(super) fn pane_header_split(
+        &mut self,
+        pane_id: usize,
+        axis: SplitAxis,
+        cx: &mut Context<Self>,
+    ) {
         self.select_pane(pane_id, cx);
         let major = if self.pane_terminal_id(pane_id).is_some() {
             Some("term".to_string())
@@ -1938,12 +1951,14 @@ impl Editor {
                 };
                 if replace_welcome {
                     self.mark_pane_ephemeral(pane_id);
+                    self.publish_point();
                     self.script.dispatch_action(cmd, None);
                 } else {
                     let new_id = self.next_pane_id;
                     self.split_window(axis, cx);
                     self.mark_pane_ephemeral(new_id);
                     self.select_pane(new_id, cx);
+                    self.publish_point();
                     self.script.dispatch_action(cmd, None);
                 }
             }
