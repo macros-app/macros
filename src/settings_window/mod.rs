@@ -152,9 +152,9 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, size(px(820.0), px(620.0)), cx);
-    let initial_glass = cx
+    let initial_backdrop = cx
         .try_global::<Settings>()
-        .map(|s| s.liquid_glass())
+        .map(|s| crate::glass::uses_window_backdrop(s.liquid_glass(), s.title_bar_opacity()))
         .unwrap_or(true);
     let mut window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -172,7 +172,7 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
         show: true,
         ..Default::default()
     };
-    crate::glass::configure_window_options(&mut window_options, initial_glass);
+    crate::glass::configure_window_options(&mut window_options, initial_backdrop);
     let Ok(handle) = cx.open_window(window_options, |window, cx| {
         cx.new(|cx| {
             let mut view = SettingsWindow::new(window, cx);
@@ -2360,14 +2360,16 @@ impl Render for SettingsWindow {
         let settings = cx.global::<Settings>();
         let ui_font = settings.font();
         let glass = settings.liquid_glass();
+        let title_bar_opacity = settings.title_bar_opacity();
+        let uses_backdrop = crate::glass::uses_window_backdrop(glass, title_bar_opacity);
         let theme = cx.global::<Theme>();
         let raw_title_bar_bg = theme.title_bar_bg_for_active(window.is_window_active());
         let backdrop_dark = crate::glass::is_dark(theme.background());
-        if self.last_glass != Some((glass, backdrop_dark)) {
-            crate::glass::apply_window_background(window, glass, backdrop_dark);
-            self.last_glass = Some((glass, backdrop_dark));
+        if self.last_glass != Some((uses_backdrop, backdrop_dark)) {
+            crate::glass::apply_window_background(window, uses_backdrop, backdrop_dark);
+            self.last_glass = Some((uses_backdrop, backdrop_dark));
         }
-        let title_bar_bg = crate::glass::frame_bg(raw_title_bar_bg, glass);
+        let title_bar_bg = crate::glass::frame_bg(raw_title_bar_bg, glass, title_bar_opacity);
         let title_bar_fg = theme.title_bar_fg();
         let p = Palette::from_theme(theme, glass);
 
@@ -2649,6 +2651,7 @@ impl Render for SettingsWindow {
             .flex_1()
             .min_w_0()
             .h_full()
+            .bg(p.bg)
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
             .px(px(18.))
@@ -2738,7 +2741,11 @@ impl Render for SettingsWindow {
             )
             .relative()
             .size_full()
-            .bg(p.bg)
+            .bg(if uses_backdrop {
+                gpui::transparent_black()
+            } else {
+                p.bg
+            })
             .text_color(p.fg)
             .font(ui_font)
             .flex()

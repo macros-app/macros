@@ -88,9 +88,9 @@ use workspace::Workspace;
 /// first window runs the launch-time update check (`run_update_check`).
 fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<Workspace> {
     let bounds = Bounds::centered(None, size(px(900.0), px(640.0)), cx);
-    let initial_glass = cx
+    let initial_backdrop = cx
         .try_global::<settings::Settings>()
-        .map(|s| s.liquid_glass())
+        .map(|s| glass::uses_window_backdrop(s.liquid_glass(), s.title_bar_opacity()))
         .unwrap_or(true);
     let mut window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -128,7 +128,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
         show: false,
         ..Default::default()
     };
-    glass::configure_window_options(&mut window_options, initial_glass);
+    glass::configure_window_options(&mut window_options, initial_backdrop);
     let window = cx
         .open_window(window_options, |_, cx| {
             let editor = cx.new(editor::Editor::new);

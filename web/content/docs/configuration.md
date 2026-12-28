@@ -90,8 +90,9 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "magit-gutter-deleted" #t)    ; show deleted-line markers in the git gutter
 (set-option "scroll-bar"          #t)
 (set-option "mode-line-position"  "top")  ; status bar placement: "top" (per-pane header) or "bottom" (classic mode line)
-(set-option "buffer-bevel"        #t)     ; beveled/floating cards for buffers, Helm, and minibuffer panels (M-x buffer-bevel-mode)
-(set-option "liquid-glass"        #t)     ; macOS translucent glass chrome styling
+(set-option "buffer-bevel"        #f)     ; beveled/floating cards for buffers, Helm, and minibuffer panels (M-x buffer-bevel-mode)
+(set-option "liquid-glass"        #t)     ; translucent glass chrome & frosted floating overlays
+;; (set-option "title-bar-opacity" 0.8)   ; title-bar & outer chrome opacity (0.0–1.0, or #f / "auto" for platform default)
 (set-option "split-action"        "term") ; header split action: "term", "same", "new", "scratch", or command
 (set-option "divider-width"       1)      ; minimum width (px) of the draggable gap between splits
 (set-option "winner-mode"         #t)     ; record window layout history (C-c left / C-c right)

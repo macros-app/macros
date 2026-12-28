@@ -40,9 +40,9 @@ pub fn open_about_window(cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, size(px(400.0), px(350.0)), cx);
-    let initial_glass = cx
+    let initial_backdrop = cx
         .try_global::<crate::settings::Settings>()
-        .map(|s| s.liquid_glass())
+        .map(|s| crate::glass::uses_window_backdrop(s.liquid_glass(), s.title_bar_opacity()))
         .unwrap_or(true);
     let mut window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -57,7 +57,7 @@ pub fn open_about_window(cx: &mut App) {
         show: true,
         ..Default::default()
     };
-    crate::glass::configure_window_options(&mut window_options, initial_glass);
+    crate::glass::configure_window_options(&mut window_options, initial_backdrop);
     let Ok(handle) = cx.open_window(window_options, |_window, cx| cx.new(AboutWindow::new)) else {
         return;
     };
@@ -168,18 +168,19 @@ impl Render for AboutWindow {
             self.window_activation_observer =
                 Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
         }
-        let glass = cx
+        let (glass, title_bar_opacity) = cx
             .try_global::<crate::settings::Settings>()
-            .map(|s| s.liquid_glass())
-            .unwrap_or(true);
+            .map(|s| (s.liquid_glass(), s.title_bar_opacity()))
+            .unwrap_or((true, None));
+        let uses_backdrop = crate::glass::uses_window_backdrop(glass, title_bar_opacity);
         let theme = cx.global::<Theme>();
         let bg = theme.title_bar_bg_for_active(window.is_window_active());
         let dark = crate::glass::is_dark(theme.title_bar_bg());
-        if self.last_glass != Some((glass, dark)) {
-            crate::glass::apply_window_background(window, glass, dark);
-            self.last_glass = Some((glass, dark));
+        if self.last_glass != Some((uses_backdrop, dark)) {
+            crate::glass::apply_window_background(window, uses_backdrop, dark);
+            self.last_glass = Some((uses_backdrop, dark));
         }
-        let frame_fill = crate::glass::frame_fill(bg, glass);
+        let frame_fill = crate::glass::frame_fill(bg, glass, title_bar_opacity);
         let card_bg = crate::glass::buffer_card_bg(theme.background(), glass);
         let fg = theme.foreground();
         let dim = theme.color("dim", fg.opacity(0.65));

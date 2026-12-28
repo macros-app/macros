@@ -310,6 +310,7 @@ const OPTIONS: &[OptionSpec] = &[
     text("menu-bar-style", "compact"),
     flag("buffer-bevel", false),
     flag("liquid-glass", true),
+    float("title-bar-opacity", -1.0, Some(0.0), Some(1.0)),
     flag("diagnostics-gutter", true),
     flag("magit-gutter", true),
     float("magit-gutter-width", 2.0, Some(1.0), Some(8.0)),
@@ -564,6 +565,20 @@ impl Settings {
                     );
                 }
                 return;
+            }
+            "title-bar-opacity" => {
+                let clear = match &value {
+                    OptionValue::Bool(false) => true,
+                    OptionValue::Str(s) | OptionValue::Symbol(s) => matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "" | "auto" | "default" | "none"
+                    ),
+                    _ => false,
+                };
+                if clear {
+                    self.values.remove(&key);
+                    return;
+                }
             }
             _ => {}
         }
@@ -829,6 +844,16 @@ impl Settings {
         mcp_server: bool("mcp-server");
         /// Whether the edit server (`macros --client`) is enabled.
         server: bool("server");
+    }
+
+    /// Explicit title-bar / outer window chrome opacity override in `0.0..=1.0`,
+    /// or `None` when unset (uses the platform/theme Liquid Glass default).
+    pub fn title_bar_opacity(&self) -> Option<f32> {
+        match self.values.get("title-bar-opacity") {
+            Some(OptionValue::Float(f)) => Some((*f as f32).clamp(0.0, 1.0)),
+            Some(OptionValue::Int(i)) => Some((*i as f32).clamp(0.0, 1.0)),
+            _ => None,
+        }
     }
 }
 
@@ -1325,6 +1350,50 @@ mod tests {
         assert_eq!(s.terminal_scrollback(), 0);
         s.set("terminal-scrollback".into(), OptionValue::Int(5_000_000));
         assert_eq!(s.terminal_scrollback(), 1_000_000);
+    }
+
+    #[test]
+    fn title_bar_opacity_coerces_clamps_and_resets() {
+        let mut s = Settings::default();
+        assert!(KNOWN_OPTIONS.contains(&"title-bar-opacity"));
+        assert_eq!(s.title_bar_opacity(), None);
+
+        s.set("title-bar-opacity".into(), OptionValue::Float(0.85));
+        assert_eq!(s.title_bar_opacity(), Some(0.85));
+
+        s.set("title-bar-opacity".into(), OptionValue::Int(0));
+        assert_eq!(s.title_bar_opacity(), Some(0.0));
+
+        s.set("title-bar-opacity".into(), OptionValue::Int(1));
+        assert_eq!(s.title_bar_opacity(), Some(1.0));
+
+        s.set("title-bar-opacity".into(), OptionValue::Str("0.42".into()));
+        assert!((s.title_bar_opacity().unwrap() - 0.42).abs() < 1e-6);
+
+        // Out-of-bounds values clamp cleanly to 0.0..=1.0.
+        s.set("title-bar-opacity".into(), OptionValue::Float(1.5));
+        assert_eq!(s.title_bar_opacity(), Some(1.0));
+        s.set("title-bar-opacity".into(), OptionValue::Float(-0.25));
+        assert_eq!(s.title_bar_opacity(), Some(0.0));
+
+        // Reset sentinels restore the platform/theme default (`None`).
+        s.set("title-bar-opacity".into(), OptionValue::Bool(false));
+        assert_eq!(s.title_bar_opacity(), None);
+
+        s.set("title-bar-opacity".into(), OptionValue::Float(0.7));
+        s.set("title-bar-opacity".into(), OptionValue::Str("auto".into()));
+        assert_eq!(s.title_bar_opacity(), None);
+
+        s.set("title-bar-opacity".into(), OptionValue::Float(0.7));
+        s.set(
+            "title-bar-opacity".into(),
+            OptionValue::Symbol("default".into()),
+        );
+        assert_eq!(s.title_bar_opacity(), None);
+
+        s.set("title-bar-opacity".into(), OptionValue::Float(0.7));
+        s.set("title-bar-opacity".into(), OptionValue::Str("".into()));
+        assert_eq!(s.title_bar_opacity(), None);
     }
 
     #[test]

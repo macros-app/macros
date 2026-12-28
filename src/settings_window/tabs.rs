@@ -320,6 +320,7 @@ impl SettingsWindow {
     pub(super) fn render_appearance_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<Settings>();
         let liquid_glass = settings.liquid_glass();
+        let title_bar_opacity = settings.title_bar_opacity();
         let font_family = settings.font_family().to_string();
         let font_size = settings.font_size();
         let line_height = settings.line_height();
@@ -804,8 +805,68 @@ impl SettingsWindow {
             cx,
         );
 
+        let dark_title_bar =
+            crate::glass::is_dark(cx.global::<crate::theme::Theme>().title_bar_bg());
+        let default_opacity = if liquid_glass {
+            crate::glass::default_frame_alpha(dark_title_bar)
+        } else {
+            1.0
+        };
+        let effective_opacity = title_bar_opacity.unwrap_or(default_opacity);
+        let opacity_label = if title_bar_opacity.is_some() {
+            format!("{}%", (effective_opacity * 100.0).round() as i64)
+        } else {
+            format!("Auto ({}%)", (default_opacity * 100.0).round() as i64)
+        };
+        let title_bar_opacity_row = setting_row(
+            p,
+            "Title Bar Opacity",
+            "Opacity of the title bar and outer window chrome (0%–100%, or Auto for platform default)",
+            self.is_overridden("title-bar-opacity", cx),
+            self.opt_reset_btn(p, "title-bar-opacity", cx),
+            number_stepper(
+                p,
+                "title-bar-opacity",
+                opacity_label,
+                effective_opacity > 0.001,
+                effective_opacity < 0.999,
+                move |_, cx| {
+                    let steps = effective_opacity * 20.0;
+                    let snapped = steps.round();
+                    let next_steps = if (steps - snapped).abs() < 1e-3 {
+                        snapped - 1.0
+                    } else {
+                        steps.floor()
+                    };
+                    let next = (next_steps / 20.0).clamp(0.0, 1.0);
+                    apply_option_all_windows(
+                        "title-bar-opacity",
+                        OptionValue::Float(next as f64),
+                        cx,
+                    );
+                },
+                move |_, cx| {
+                    let steps = effective_opacity * 20.0;
+                    let snapped = steps.round();
+                    let next_steps = if (steps - snapped).abs() < 1e-3 {
+                        snapped + 1.0
+                    } else {
+                        steps.ceil()
+                    };
+                    let next = (next_steps / 20.0).clamp(0.0, 1.0);
+                    apply_option_all_windows(
+                        "title-bar-opacity",
+                        OptionValue::Float(next as f64),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        );
+
         theme_and_font_rows.extend([
             liquid_glass_row,
+            title_bar_opacity_row,
             font_family_row,
             font_size_row,
             line_height_row,

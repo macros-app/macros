@@ -56,8 +56,9 @@ The display chrome is controlled with options (see [Configuration](/docs/configu
 (set-option "magit-gutter"       #t)     ; git diff bars in the gutter
 (set-option "scroll-bar"         #t)
 (set-option "mode-line-position" "top")  ; "top" (per-pane header bar with split/collapse/close buttons) or "bottom" (classic mode line)
-(set-option "buffer-bevel"       #t)     ; rounded, beveled buffer & minibuffer cards (on by default)
-(set-option "liquid-glass"       #t)     ; macOS translucent glass chrome styling
+(set-option "buffer-bevel"       #f)     ; rounded, beveled buffer & minibuffer cards (off by default)
+(set-option "liquid-glass"       #t)     ; translucent glass chrome & frosted floating overlays
+;; (set-option "title-bar-opacity" 0.8)  ; title-bar & outer chrome opacity (0.0–1.0, or #f / "auto" for platform default)
 (set-option "hl-line"            #f)     ; highlight the current line (per major mode)
 (set-option "word-wrap"          #t)     ; soft-wrap long lines (per major mode)
 (set-option "split-action"       "term") ; per-mode header split action ("term" | "same" | "new" | "scratch" | command)
@@ -73,7 +74,7 @@ Line numbers are a per-mode option — toggle the current mode live with <kbd>M-
 
 `scroll-bar-mode` toggles the scroll bar live, and `buffer-bevel-mode` toggles beveled buffer cards. For the mode line, `toggle-mode-line-position` switches between each pane's top header bar (default) and the classic bottom mode line. Most of these controls are also available in **Settings › Appearance**.
 
-Themes can also style the outer window chrome, title-bar hover pills, split dividers, and beveled buffer cards with `title-bar-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `window-divider`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks).
+Themes can also style the outer window chrome, title-bar hover pills, split dividers, and beveled buffer cards with `title-bar-bg`, `title-bar-active-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `window-divider`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks). Use `(set-option "title-bar-opacity" 0.0–1.0)` (or **Settings › Appearance › Title Bar Opacity**) to override the title-bar and outer chrome opacity across the full `0.0` (transparent) to `1.0` (opaque) range — or pass `#f` / `"auto"` to return to the platform default.
 
 ## Rainbow palette
 

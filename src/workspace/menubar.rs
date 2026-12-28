@@ -291,7 +291,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.global::<Theme>();
-        let glass = cx.global::<crate::settings::Settings>().liquid_glass();
+        let settings = cx.global::<crate::settings::Settings>();
+        let uses_backdrop = crate::glass::uses_window_backdrop(
+            settings.liquid_glass(),
+            settings.title_bar_opacity(),
+        );
         let fg = theme.foreground();
         let resting_fg = fg.opacity(0.82);
         let mut hover_bg = colors.dim;
@@ -304,7 +308,7 @@ impl Workspace {
             .h(CLASSIC_MENUBAR_HEIGHT)
             .flex_none()
             .px(px(10.))
-            .bg(if glass {
+            .bg(if uses_backdrop {
                 gpui::transparent_black()
             } else {
                 title_bar_bg

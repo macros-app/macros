@@ -109,6 +109,7 @@
 ;; (set-option "magit-display-mode" "split-right") ; "split-right", "split-below", "other-window", or "same-window"
 ;; (set-option "buffer-bevel" #f)        ; rounded, beveled buffer & minibuffer cards (off by default)
 ;; (set-option "liquid-glass" #t)        ; translucent glass chrome & frosted floating overlays
+;; (set-option "title-bar-opacity" 0.8)  ; title-bar & outer chrome opacity (0.0..1.0, or #f / "auto" for platform default)
 ;; (set-option "diagnostics-gutter" #t)  ; colored dot in the gutter on lines with LSP diagnostics
 ;; (set-option "cursor-blink" #t)        ; #f → steady (non-blinking) cursor, no idle redraw
 ;; (set-option "cursor-blink-interval" 530) ; blink half-period in ms (min 60)

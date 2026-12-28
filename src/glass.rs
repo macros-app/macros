@@ -164,7 +164,9 @@ pub fn is_dark(color: Hsla) -> bool {
     color.lightness < 0.5
 }
 
-fn frame_alpha(dark: bool) -> f32 {
+/// Default outer window chrome / title-bar alpha when `liquid-glass` is on
+/// and no explicit `title-bar-opacity` override is configured.
+pub fn default_frame_alpha(dark: bool) -> f32 {
     if cfg!(target_os = "macos") {
         if dark { 0.62 } else { 0.66 }
     } else if cfg!(target_os = "windows") {
@@ -183,18 +185,35 @@ fn frame_alpha(dark: bool) -> f32 {
     }
 }
 
+/// Whether the OS window needs a native translucent/blurred backdrop surface:
+/// always when `liquid-glass` is enabled, or when an explicit
+/// `title-bar-opacity` below `1.0` requests translucency even with
+/// `liquid-glass` disabled.
+pub fn uses_window_backdrop(glass: bool, title_bar_opacity: Option<f32>) -> bool {
+    glass || title_bar_opacity.is_some_and(|o| o < 1.0)
+}
+
 /// Outer window chrome / title-bar fill.
 ///
 /// On macOS (native `NSGlassEffectView` / `NSVisualEffectView`), Windows 11
 /// (DWM Mica), and Linux (compositor blur), translucent alpha lets real
 /// behind-the-window refraction and vibrancy breathe softly through the title
-/// bar, sidebars, and outer bevel margins.
-pub fn frame_fill(base: Hsla, glass: bool) -> Background {
+/// bar, sidebars, and outer bevel margins. When `opacity_override` is `Some`,
+/// it overrides the platform/theme default alpha across the full `0.0..=1.0`
+/// range (both with `liquid-glass` enabled and, for `< 1.0`, disabled).
+pub fn frame_fill(base: Hsla, glass: bool, opacity_override: Option<f32>) -> Background {
     if !glass {
-        return base.into();
+        return match opacity_override {
+            Some(o) if has_native_window_backdrop() && o < 1.0 => {
+                base.opacity(o.clamp(0.0, 1.0)).into()
+            }
+            _ => base.into(),
+        };
     }
     let dark = is_dark(base);
-    let alpha = frame_alpha(dark);
+    let alpha = opacity_override
+        .map(|o| o.clamp(0.0, 1.0))
+        .unwrap_or_else(|| default_frame_alpha(dark));
     let mut top = base.opacity(alpha);
     let mut bottom = base.opacity(alpha);
     if dark {
@@ -214,9 +233,12 @@ pub fn frame_fill(base: Hsla, glass: bool) -> Background {
 
 /// Outer window chrome / title-bar color (solid/translucent variant for color
 /// calculations and Settings / About title bars).
-pub fn frame_bg(base: Hsla, glass: bool) -> Hsla {
+pub fn frame_bg(base: Hsla, glass: bool, opacity_override: Option<f32>) -> Hsla {
     if !glass {
-        return base;
+        return match opacity_override {
+            Some(o) if has_native_window_backdrop() && o < 1.0 => base.opacity(o.clamp(0.0, 1.0)),
+            _ => base,
+        };
     }
     let dark = is_dark(base);
     let mut c = base;
@@ -225,7 +247,10 @@ pub fn frame_bg(base: Hsla, glass: bool) -> Hsla {
     } else {
         c.lightness = (c.lightness + 0.012).min(1.0);
     }
-    c.opacity(frame_alpha(dark))
+    let alpha = opacity_override
+        .map(|o| o.clamp(0.0, 1.0))
+        .unwrap_or_else(|| default_frame_alpha(dark));
+    c.opacity(alpha)
 }
 
 /// Translucent/sheened tint for sidebars (e.g. the Settings navigation sidebar).
@@ -1053,7 +1078,13 @@ mod tests {
             window_background_appearance(false),
             WindowBackgroundAppearance::Opaque
         );
-        assert_eq!(frame_bg(base, false), base);
+        assert!(!uses_window_backdrop(false, None));
+        assert!(!uses_window_backdrop(false, Some(1.0)));
+        assert!(uses_window_backdrop(false, Some(0.5)));
+        assert!(uses_window_backdrop(true, None));
+        assert!(uses_window_backdrop(true, Some(1.0)));
+        assert_eq!(frame_bg(base, false, None), base);
+        assert_eq!(frame_bg(base, false, Some(1.0)), base);
         assert_eq!(sidebar_bg(base, false), base);
         assert_eq!(buffer_card_bg(base, false), base);
         assert_eq!(floating_bg(base, false), base);
@@ -1081,28 +1112,38 @@ mod tests {
         assert!(floating_bg(light, true).alpha >= 0.66);
         assert!(buffer_card_bg(dark, true).alpha >= 0.90);
         if has_native_window_backdrop() {
-            assert!(frame_bg(dark, true).alpha < 1.0);
-            assert!(frame_bg(light, true).alpha < 1.0);
+            assert!(frame_bg(dark, true, None).alpha < 1.0);
+            assert!(frame_bg(light, true, None).alpha < 1.0);
             assert!(sidebar_bg(dark, true).alpha < 1.0);
         }
         #[cfg(target_os = "macos")]
         {
-            assert!((frame_bg(dark, true).alpha - 0.62).abs() < 1e-5);
-            assert!((frame_bg(light, true).alpha - 0.66).abs() < 1e-5);
+            assert!((frame_bg(dark, true, None).alpha - 0.62).abs() < 1e-5);
+            assert!((frame_bg(light, true, None).alpha - 0.66).abs() < 1e-5);
         }
         #[cfg(target_os = "windows")]
         {
-            assert!(frame_bg(dark, true).alpha >= 0.70 && frame_bg(dark, true).alpha < 0.85);
-            assert!(frame_bg(light, true).alpha >= 0.74 && frame_bg(light, true).alpha < 0.88);
+            assert!(
+                frame_bg(dark, true, None).alpha >= 0.70 && frame_bg(dark, true, None).alpha < 0.85
+            );
+            assert!(
+                frame_bg(light, true, None).alpha >= 0.74
+                    && frame_bg(light, true, None).alpha < 0.88
+            );
         }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
-            assert!(frame_bg(dark, true).alpha >= 0.84 && frame_bg(dark, true).alpha < 0.93);
-            assert!(frame_bg(light, true).alpha >= 0.86 && frame_bg(light, true).alpha < 0.95);
+            assert!(
+                frame_bg(dark, true, None).alpha >= 0.84 && frame_bg(dark, true, None).alpha < 0.93
+            );
+            assert!(
+                frame_bg(light, true, None).alpha >= 0.86
+                    && frame_bg(light, true, None).alpha < 0.95
+            );
         }
 
         assert_eq!(
-            frame_fill(dark, true).interpolation_space(),
+            frame_fill(dark, true, None).interpolation_space(),
             ColorSpace::Oklab
         );
         assert_eq!(
@@ -1150,6 +1191,37 @@ mod tests {
         assert!(noise_render_image(false).is_some());
     }
 
+    #[test]
+    fn title_bar_opacity_override_covers_full_range_with_and_without_glass() {
+        let dark = crate::theme::rgb(0x242426);
+        let light = crate::theme::rgb(0xececee);
+
+        // With liquid-glass enabled, explicit override spans the full 0.0..=1.0
+        // range (both below and above the platform default).
+        assert!((frame_bg(dark, true, Some(0.0)).alpha - 0.0).abs() < 1e-5);
+        assert!((frame_bg(dark, true, Some(0.35)).alpha - 0.35).abs() < 1e-5);
+        assert!((frame_bg(dark, true, Some(0.92)).alpha - 0.92).abs() < 1e-5);
+        assert!((frame_bg(dark, true, Some(1.0)).alpha - 1.0).abs() < 1e-5);
+        assert!((frame_bg(light, true, Some(0.95)).alpha - 0.95).abs() < 1e-5);
+        assert_eq!(
+            frame_fill(dark, true, Some(0.85)).interpolation_space(),
+            ColorSpace::Oklab
+        );
+
+        // Out-of-range overrides clamp safely to 0.0..=1.0.
+        assert!((frame_bg(dark, true, Some(-0.5)).alpha - 0.0).abs() < 1e-5);
+        assert!((frame_bg(dark, true, Some(1.5)).alpha - 1.0).abs() < 1e-5);
+
+        // With liquid-glass disabled, < 1.0 applies flat translucency when the
+        // platform has a native window backdrop; >= 1.0 stays fully opaque.
+        if has_native_window_backdrop() {
+            assert!((frame_bg(dark, false, Some(0.4)).alpha - 0.4).abs() < 1e-5);
+            assert!((frame_bg(dark, false, Some(0.0)).alpha - 0.0).abs() < 1e-5);
+        }
+        assert!((frame_bg(dark, false, Some(1.0)).alpha - 1.0).abs() < 1e-5);
+        assert_eq!(frame_bg(dark, false, None), dark);
+    }
+
     #[gpui::test]
     fn liquid_glass_panels_and_scrolled_header_render_cleanly(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
@@ -1192,7 +1264,60 @@ mod tests {
                 crate::settings::OptionValue::Bool(true),
             );
         });
+        // Exercise live title-bar-opacity changes (both with liquid-glass on and off).
+        vcx.update(|_, cx| {
+            let s = cx.global_mut::<crate::settings::Settings>();
+            s.set(
+                "title-bar-opacity".into(),
+                crate::settings::OptionValue::Float(0.9),
+            );
+        });
+        vcx.refresh().unwrap();
+        vcx.update(|_, cx| {
+            let s = cx.global_mut::<crate::settings::Settings>();
+            s.set(
+                "liquid-glass".into(),
+                crate::settings::OptionValue::Bool(false),
+            );
+            s.set(
+                "title-bar-opacity".into(),
+                crate::settings::OptionValue::Float(0.5),
+            );
+        });
+        vcx.refresh().unwrap();
+        vcx.update(|_, cx| {
+            let s = cx.global_mut::<crate::settings::Settings>();
+            s.set(
+                "liquid-glass".into(),
+                crate::settings::OptionValue::Bool(true),
+            );
+            s.set(
+                "title-bar-opacity".into(),
+                crate::settings::OptionValue::Bool(false),
+            );
+        });
         vcx.refresh().unwrap();
         vcx.run_until_parked();
+
+        // Scheme round-trip: `(set-option "title-bar-opacity" …)` drives live
+        // rendering and resets cleanly via `#f` / `"auto"`.
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking("(set-option \"title-bar-opacity\" 0.85)", cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.update(|_, cx| {
+            let opacity = cx.global::<crate::settings::Settings>().title_bar_opacity();
+            assert!((opacity.unwrap() - 0.85).abs() < 1e-5);
+        });
+        editor.update(vcx, |ed, cx| {
+            ed.run_script_blocking("(set-option \"title-bar-opacity\" #f)", cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                cx.global::<crate::settings::Settings>().title_bar_opacity(),
+                None
+            );
+        });
     }
 }

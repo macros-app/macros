@@ -408,6 +408,8 @@ impl Render for Workspace {
         let settings = cx.global::<crate::settings::Settings>();
         let font = settings.font();
         let glass = settings.liquid_glass();
+        let title_bar_opacity = settings.title_bar_opacity();
+        let uses_backdrop = crate::glass::uses_window_backdrop(glass, title_bar_opacity);
         let buffer_bevel = settings.buffer_bevel();
         let menu_bar_style = settings.menu_bar_style();
         let theme = cx.global::<Theme>();
@@ -415,9 +417,9 @@ impl Render for Workspace {
         let unfocused_title_bar_bg = theme.title_bar_bg();
         let active_title_bar_bg = theme.title_bar_bg_for_active(window_active);
         let backdrop_dark = crate::glass::is_dark(unfocused_title_bar_bg);
-        if self.last_glass != Some((glass, backdrop_dark)) {
-            crate::glass::apply_window_background(window, glass, backdrop_dark);
-            self.last_glass = Some((glass, backdrop_dark));
+        if self.last_glass != Some((uses_backdrop, backdrop_dark)) {
+            crate::glass::apply_window_background(window, uses_backdrop, backdrop_dark);
+            self.last_glass = Some((uses_backdrop, backdrop_dark));
         }
         let raw_mode_line_bg = theme.color("mode-line-bg", background);
         let mode_line_bg = if raw_mode_line_bg == unfocused_title_bar_bg {
@@ -503,7 +505,7 @@ impl Render for Workspace {
         // title bar the strip carries only the pills and is dropped when empty.
         let theme = cx.global::<Theme>();
         let title_bar_bg = theme.title_bar_bg_for_active(window_active);
-        let frame_fill = crate::glass::frame_fill(title_bar_bg, glass);
+        let frame_fill = crate::glass::frame_fill(title_bar_bg, glass, title_bar_opacity);
         let title_bar_fg = theme.title_bar_fg();
         let update_pill = self.render_update_pill(cx);
         let caption = if cfg!(target_os = "windows") {
@@ -562,7 +564,7 @@ impl Render for Workspace {
             .h(TITLE_BAR_HEIGHT)
             .flex_none()
             .relative()
-            .bg(if glass {
+            .bg(if uses_backdrop {
                 gpui::transparent_black()
             } else {
                 title_bar_bg
