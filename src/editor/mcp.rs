@@ -480,61 +480,13 @@ fn press_key(this: &WeakEntity<Editor>, ks: Keystroke, cx: &mut AsyncApp) -> Res
 /// Cap on the `*mcp-server*` request log.
 pub(super) const MCP_LOG_CAP: usize = 200;
 
-/// The token file in the config directory: created on first start with a
-/// random 256-bit token, owner-readable only, and reused after that so a
-/// client's saved configuration keeps working across restarts.
-fn load_or_create_token() -> Result<String, String> {
-    let dir = crate::runtime::config_directory();
-    let path = dir.join("mcp-token");
-    if let Ok(token) = std::fs::read_to_string(&path) {
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            // A copied or synced file may have lost its owner-only mode.
-            restrict_to_owner(&path);
-            return Ok(token);
-        }
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
-    let token = crate::util::hex_encode(bytes);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    write_private(&path, &token).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(token)
-}
-
-#[cfg(unix)]
-fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    // `mode` only applies when the file is created; tighten an existing one.
-    restrict_to_owner(path);
-    f.write_all(contents.as_bytes())
-}
-
-/// Make `path` readable and writable by its owner only (Unix; a no-op elsewhere,
-/// where the config directory's ACLs apply).
-fn restrict_to_owner(path: &std::path::Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    std::fs::write(path, contents)
-}
-
 impl Editor {
+    /// Listening endpoint URL when this editor's local MCP server is active.
+    pub(crate) fn mcp_server_listening_url(&self) -> Option<String> {
+        self.mcp
+            .as_ref()
+            .map(|m| crate::mcp::endpoint_url(m.server.port))
+    }
     /// Apply any deferred `reconcile_mcp_server` queued during a Scheme command
     /// batch (e.g. `init.scm` setting `mcp-server`, `mcp-server-port`, and
     /// `mcp-server-token` in sequence).
@@ -572,7 +524,7 @@ impl Editor {
             }
             return;
         }
-        let token = match configured_token.map_or_else(load_or_create_token, Ok) {
+        let token = match configured_token.map_or_else(crate::mcp::load_or_create_token, Ok) {
             Ok(token) => token,
             Err(e) => {
                 self.echo(format!("MCP server not started: {e}"), cx);

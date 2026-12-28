@@ -75,8 +75,6 @@ impl SettingsWindow {
         let auto_update = settings.auto_update();
         let server = settings.server();
         let auto_revert = settings.auto_revert();
-        let mcp_server = settings.mcp_server();
-        let mcp_port = settings.mcp_server_port();
 
         let editing_mode = self.current_editing_mode(cx);
         let mode_overridden = cx
@@ -215,7 +213,7 @@ impl SettingsWindow {
             ),
         );
 
-        let mut services_rows = vec![
+        let services_rows = vec![
             self.bool_row(
                 p,
                 "auto-update",
@@ -240,47 +238,7 @@ impl SettingsWindow {
                 auto_revert,
                 cx,
             ),
-            self.bool_row(
-                p,
-                "mcp-server",
-                "Local MCP Server",
-                "Expose Macros tools over localhost for external AI clients",
-                mcp_server,
-                cx,
-            ),
         ];
-
-        if mcp_server {
-            services_rows.push(setting_row(
-                p,
-                "MCP Server Port",
-                "Localhost port used by the built-in MCP server",
-                self.is_overridden("mcp-server-port", cx),
-                self.opt_reset_btn(p, "mcp-server-port", cx),
-                number_stepper(
-                    p,
-                    "mcp-port",
-                    mcp_port.to_string(),
-                    mcp_port > 1024,
-                    mcp_port < 65535,
-                    move |_, cx| {
-                        apply_option_all_windows(
-                            "mcp-server-port",
-                            OptionValue::Int((mcp_port as i64 - 1).max(1024)),
-                            cx,
-                        );
-                    },
-                    move |_, cx| {
-                        apply_option_all_windows(
-                            "mcp-server-port",
-                            OptionValue::Int((mcp_port as i64 + 1).min(65535)),
-                            cx,
-                        );
-                    },
-                    cx,
-                ),
-            ));
-        }
 
         div()
             .flex()

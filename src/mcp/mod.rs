@@ -211,8 +211,78 @@ impl Drop for McpServer {
     }
 }
 
+pub(crate) mod clients;
 mod http;
 mod tools;
+
+/// Loopback Streamable HTTP endpoint URL for `port`.
+pub(crate) fn endpoint_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// Read the existing generated MCP bearer token from `<config_dir>/mcp-token`
+/// without creating one on disk.
+pub(crate) fn read_existing_token() -> Option<String> {
+    let path = crate::runtime::config_directory().join("mcp-token");
+    let token = std::fs::read_to_string(&path).ok()?;
+    let token = token.trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+/// The token file in the config directory: created on first start (or first
+/// client installation) with a random 256-bit token, owner-readable only, and
+/// reused after that so saved client configurations keep working across
+/// restarts.
+pub(crate) fn load_or_create_token() -> Result<String, String> {
+    let dir = crate::runtime::config_directory();
+    let path = dir.join("mcp-token");
+    if let Ok(token) = std::fs::read_to_string(&path) {
+        let token = token.trim().to_string();
+        if !token.is_empty() {
+            // A copied or synced file may have lost its owner-only mode.
+            restrict_to_owner(&path);
+            return Ok(token);
+        }
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("no randomness: {e}"))?;
+    let token = crate::util::hex_encode(bytes);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    write_private(&path, &token).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` only applies when the file is created; tighten an existing one.
+    restrict_to_owner(path);
+    f.write_all(contents.as_bytes())
+}
+
+/// Make `path` readable and writable by its owner only (Unix; a no-op elsewhere,
+/// where the config directory's ACLs apply).
+fn restrict_to_owner(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    std::fs::write(path, contents)
+}
 
 #[cfg(test)]
 use crate::util::constant_time_eq as token_matches;

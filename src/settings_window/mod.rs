@@ -33,6 +33,7 @@ use crate::workspace::workspace_windows;
 
 mod controls;
 mod languages_tab;
+mod mcp_tab;
 mod multiplexer_tab;
 mod plugins_tab;
 mod secrets_tab;
@@ -134,6 +135,8 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                     view.active_field = None;
                     if tab == SettingsTab::Languages {
                         view.trigger_lsp_path_scan(cx);
+                    } else if tab == SettingsTab::Mcp {
+                        view.trigger_mcp_client_scan(cx);
                     } else if tab == SettingsTab::Secrets {
                         view.refresh_gpg_status(cx);
                     }
@@ -177,6 +180,8 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                 view.active_tab = tab;
                 if tab == SettingsTab::Languages {
                     view.trigger_lsp_path_scan(cx);
+                } else if tab == SettingsTab::Mcp {
+                    view.trigger_mcp_client_scan(cx);
                 } else if tab == SettingsTab::Secrets {
                     view.refresh_gpg_status(cx);
                 }
@@ -788,6 +793,22 @@ pub(crate) fn open_lsp_log_in_workspace(cx: &mut App) {
     .detach();
 }
 
+pub(crate) fn open_mcp_info_in_workspace(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            if let Some(win) = workspace_windows(cx).into_iter().next() {
+                let _ = win.update(cx, |ws, window, cx| {
+                    ws.editor().update(cx, |ed, cx| {
+                        ed.run_editor_command(EditorCommand::McpServerInfo, cx)
+                    });
+                    window.activate();
+                });
+            }
+        });
+    })
+    .detach();
+}
+
 /// Persist one language's LSP config to `settings.json` and apply it live
 /// across all open editors.
 pub(crate) fn apply_lsp_all_windows(lang: &str, cfg: SavedLspConfig, cx: &mut App) {
@@ -978,6 +999,7 @@ pub(crate) enum SettingsTab {
     Languages,
     Plugins,
     Secrets,
+    Mcp,
     Multiplexer,
 }
 
@@ -990,6 +1012,7 @@ impl SettingsTab {
         SettingsTab::Languages,
         SettingsTab::Plugins,
         SettingsTab::Secrets,
+        SettingsTab::Mcp,
         SettingsTab::Multiplexer,
     ];
 
@@ -1002,6 +1025,7 @@ impl SettingsTab {
             SettingsTab::Languages => "Languages & LSP",
             SettingsTab::Plugins => "Plugins",
             SettingsTab::Secrets => "Secrets",
+            SettingsTab::Mcp => "MCP",
             SettingsTab::Multiplexer => "Server",
         }
     }
@@ -1022,6 +1046,9 @@ impl SettingsTab {
             }
             SettingsTab::Secrets => {
                 "Encrypted authinfo.gpg credentials store for plugins and packages"
+            }
+            SettingsTab::Mcp => {
+                "Built-in Model Context Protocol server and AI CLI client integrations"
             }
             SettingsTab::Multiplexer => {
                 "Remote buffer sharing, Tailscale/HTTPS hosting, and saved hosts"
@@ -1410,6 +1437,8 @@ pub struct SettingsWindow {
     pub(super) installed_shells: Vec<String>,
     pub(super) lsp_detected_paths: HashMap<String, Option<PathBuf>>,
     pub(super) lsp_scanning: bool,
+    pub(super) mcp_client_states: Vec<crate::mcp::clients::McpClientState>,
+    pub(super) mcp_scanning: bool,
     pub(super) expanded_lsp: Option<String>,
     pub(super) expanded_plugin: Option<String>,
     pub(super) pending_plugin_install: Option<PendingPluginInstall>,
@@ -1459,6 +1488,8 @@ impl SettingsWindow {
             installed_shells: terminal_tab::detect_installed_shells(),
             lsp_detected_paths: HashMap::new(),
             lsp_scanning: false,
+            mcp_client_states: Vec::new(),
+            mcp_scanning: false,
             expanded_lsp: None,
             expanded_plugin: None,
             pending_plugin_install: None,
@@ -1490,6 +1521,9 @@ impl SettingsWindow {
         }
         self.load_multiplexer_field_buffers(cx);
         self.load_terminal_field_buffers(cx);
+        if self.active_tab == SettingsTab::Mcp {
+            self.refresh_mcp_client_statuses(cx);
+        }
     }
 
     pub(super) fn load_multiplexer_field_buffers(&mut self, cx: &Context<Self>) {
@@ -2438,6 +2472,8 @@ impl Render for SettingsWindow {
                         this.load_terminal_field_buffers(cx);
                     } else if tab == SettingsTab::Languages {
                         this.trigger_lsp_path_scan(cx);
+                    } else if tab == SettingsTab::Mcp {
+                        this.trigger_mcp_client_scan(cx);
                     } else if tab == SettingsTab::Secrets {
                         this.refresh_gpg_status(cx);
                     } else if tab == SettingsTab::Plugins
@@ -2508,6 +2544,9 @@ impl Render for SettingsWindow {
                             reset_all_gui_settings(cx);
                             this.load_multiplexer_field_buffers(cx);
                             this.load_terminal_field_buffers(cx);
+                            if !this.mcp_client_states.is_empty() {
+                                this.refresh_mcp_client_statuses(cx);
+                            }
                             this.status_note =
                                 Some(StatusNote::Info("GUI settings reset to defaults".into()));
                             cx.notify();
@@ -2556,6 +2595,7 @@ impl Render for SettingsWindow {
             SettingsTab::Languages => self.render_languages_tab(&p, cx),
             SettingsTab::Plugins => self.render_plugins_tab(&p, cx),
             SettingsTab::Secrets => self.render_secrets_tab(&p, cx),
+            SettingsTab::Mcp => self.render_mcp_tab(&p, cx),
             SettingsTab::Multiplexer => self.render_multiplexer_tab(&p, cx),
         };
 
