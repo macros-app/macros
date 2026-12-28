@@ -1105,6 +1105,7 @@ pub struct Editor {
     /// One-shot idle-expiry timers per active AI agent terminal so the titlebar
     /// running dots clear automatically once PTY output goes quiet.
     terminal_activity_timers: HashMap<u64, gpui::Task<()>>,
+    terminal_animation_timers: HashMap<u64, gpui::Task<()>>,
     /// The terminal id whose selection a drag is currently extending, if any.
     terminal_drag: Option<u64>,
     /// Press cell `(term_id, row, col)` for detecting click-without-drag on a
@@ -1936,6 +1937,7 @@ impl Editor {
             terminal_geom: HashMap::new(),
             terminal_scroll_accum: None,
             terminal_activity_timers: HashMap::new(),
+            terminal_animation_timers: HashMap::new(),
             terminal_drag: None,
             terminal_click_origin: None,
             terminal_mouse_button: None,

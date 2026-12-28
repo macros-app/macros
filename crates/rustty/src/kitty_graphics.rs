@@ -15,6 +15,38 @@ use crate::base64;
 const MAX_IMAGE_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum file / shared-memory transfer read size (32 MiB).
 const MAX_LOCAL_TRANSFER_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of extra animation frames stored per image.
+const MAX_ANIMATION_FRAMES: usize = 128;
+/// Maximum animation canvas pixel dimension (guards against OOM).
+const MAX_ANIMATION_DIM: usize = 4096;
+/// Default frame gap in milliseconds when `z=0` on an active animation frame.
+const DEFAULT_FRAME_GAP_MS: u64 = 40;
+
+/// Playback state of an animated [`KittyImage`] (`a=a,s=1|2|3`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KittyAnimationState {
+    /// `s=1`: stopped on root frame 1.
+    #[default]
+    Stopped = 1,
+    /// `s=2`: loading (plays frames once available without looping yet).
+    Loading = 2,
+    /// `s=3`: actively playing and looping according to `loop_limit`.
+    Running = 3,
+}
+
+/// One extra animation frame (`frame_number >= 2`) of a [`KittyImage`], stored as RGBA32.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyAnimationFrame {
+    /// 1-based frame number (`2..=N`; frame 1 is the root [`KittyImage::data`]).
+    pub frame_number: u32,
+    pub width: usize,
+    pub height: usize,
+    /// RGBA8888 pixel buffer (`width * height * 4` bytes).
+    pub data: Arc<Vec<u8>>,
+    /// Frame display duration in milliseconds (`< 0` = gapless / skip, `0` = default 40ms).
+    pub gap_ms: i32,
+}
 
 /// Pixel / container format for stored terminal images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,8 +94,79 @@ pub struct KittyImage {
     pub pixel_width: usize,
     pub pixel_height: usize,
     pub data: Arc<Vec<u8>>,
-    /// Monotonic revision bumped whenever this image id is uploaded/replaced.
+    /// Monotonic revision bumped whenever this image id is uploaded, replaced, or steps frames.
     pub revision: u64,
+    /// Additional animation frames (`frame_number >= 2`); empty for static images.
+    pub frames: Vec<KittyAnimationFrame>,
+    /// Display duration of root frame 1 in milliseconds (`0` = default 40ms when animating).
+    pub root_gap_ms: i32,
+    /// Current animation playback state (`Stopped`, `Loading`, `Running`).
+    pub animation_state: KittyAnimationState,
+    /// 0-based active frame index (`0` = root frame 1, `k >= 1` = `frames[k - 1]`).
+    pub current_frame: usize,
+    /// Kitty `v=` loop control (`0`/`1` = infinite loops when running, `n > 1` = `n - 1` loops).
+    pub loop_limit: u32,
+    /// Number of completed animation loops since playback started.
+    pub loops_completed: u32,
+    /// Milliseconds elapsed on the current frame.
+    pub elapsed_ms: u64,
+}
+
+impl KittyImage {
+    /// Returns `(format, pixel_width, pixel_height, bytes)` for the currently displayed frame.
+    pub fn active_frame_data(&self) -> (KittyImageFormat, usize, usize, &[u8]) {
+        if self.current_frame > 0
+            && let Some(frame) = self.frames.get(self.current_frame - 1)
+        {
+            return (
+                KittyImageFormat::Rgba32,
+                frame.width,
+                frame.height,
+                frame.data.as_slice(),
+            );
+        }
+        (
+            self.format,
+            self.pixel_width,
+            self.pixel_height,
+            self.data.as_slice(),
+        )
+    }
+
+    /// Total number of frames (`1` for static images, `1 + frames.len()` for animated images).
+    pub fn total_frames(&self) -> usize {
+        1 + self.frames.len()
+    }
+
+    /// Effective gap duration in milliseconds for 0-based `frame_idx`.
+    fn frame_gap_ms(&self, frame_idx: usize) -> Option<u64> {
+        let raw = if frame_idx == 0 {
+            self.root_gap_ms
+        } else {
+            self.frames.get(frame_idx - 1)?.gap_ms
+        };
+        if raw < 0 {
+            None
+        } else if raw == 0 {
+            Some(DEFAULT_FRAME_GAP_MS)
+        } else {
+            Some(raw as u64)
+        }
+    }
+
+    /// Extracts RGBA8888 pixels for 1-based `frame_num` (`1` = root, `>= 2` = extra frame).
+    fn frame_rgba_copy(&self, frame_num: usize) -> Option<(usize, usize, Vec<u8>)> {
+        if frame_num <= 1 {
+            let (w, h) = (self.pixel_width, self.pixel_height);
+            if w == 0 || h == 0 || w > MAX_ANIMATION_DIM || h > MAX_ANIMATION_DIM {
+                return None;
+            }
+            let pixels = raw_to_rgba(self.format, &self.data, w, h)?;
+            return Some((w, h, pixels));
+        }
+        let frame = self.frames.get(frame_num - 2)?;
+        Some((frame.width, frame.height, frame.data.as_ref().clone()))
+    }
 }
 
 /// Active placement of a [`KittyImage`] onto a terminal grid cell position.
@@ -86,6 +189,9 @@ pub struct KittyImagePlacement {
     /// Sub-cell pixel offset within the anchor cell (`X=`, `Y=`).
     pub cell_x_offset: u32,
     pub cell_y_offset: u32,
+    /// `true` for virtual Unicode placeholder placements (`U=1`), which are rendered only
+    /// where matching `U+10EEEE` cells appear on the grid.
+    pub is_virtual: bool,
     pub is_alternate_screen: bool,
     /// Primary scrollback eviction count at placement time so scrolled-off placements
     /// stay anchored to their logical line even after the ring buffer wraps.
@@ -126,6 +232,8 @@ pub struct KittyGraphicsCommand {
     pub z_index: i32,
     /// `C=1` suppresses advancing the cursor after displaying an image.
     pub do_not_move_cursor: bool,
+    /// `U=1` creates a virtual placement for Kitty Unicode placeholders (`U+10EEEE`).
+    pub is_virtual: bool,
     /// `0` = respond, `1` = suppress OK, `2` = suppress all.
     pub quiet: u8,
     pub more_chunks: bool,
@@ -169,6 +277,7 @@ impl KittyGraphicsCommand {
         let mut cell_y_offset = 0u32;
         let mut z_index = 0i32;
         let mut do_not_move_cursor = false;
+        let mut is_virtual = false;
         let mut quiet = 0u8;
         let mut more_chunks = false;
         let mut delete_target = None;
@@ -269,6 +378,7 @@ impl KittyGraphicsCommand {
                         }
                     }
                     "C" => do_not_move_cursor = val == "1",
+                    "U" => is_virtual = val == "1",
                     "q" => {
                         if let Ok(n) = val.parse::<u8>() {
                             quiet = n;
@@ -309,6 +419,7 @@ impl KittyGraphicsCommand {
             cell_y_offset,
             z_index,
             do_not_move_cursor,
+            is_virtual,
             quiet,
             more_chunks,
             delete_target,
@@ -474,6 +585,13 @@ impl KittyGraphicsStore {
                 pixel_height: ph,
                 data: Arc::new(data),
                 revision: rev,
+                frames: Vec::new(),
+                root_gap_ms: 0,
+                animation_state: KittyAnimationState::Stopped,
+                current_frame: 0,
+                loop_limit: 0,
+                loops_completed: 0,
+                elapsed_ms: 0,
             },
         );
         self.placements.push(KittyImagePlacement {
@@ -490,10 +608,90 @@ impl KittyGraphicsStore {
             src_h: 0,
             cell_x_offset: 0,
             cell_y_offset: 0,
+            is_virtual: false,
             is_alternate_screen,
             evicted_base,
         });
         id
+    }
+
+    /// Advances all actively playing Kitty animations by `delta_ms` milliseconds.
+    /// Returns `true` if any image stepped to a different frame.
+    pub fn tick_animations(&mut self, delta_ms: u64) -> bool {
+        if delta_ms == 0 {
+            return false;
+        }
+        let mut changed = false;
+        let mut next_rev = self.next_revision;
+        for img in self.images.values_mut() {
+            if img.frames.is_empty() || img.animation_state == KittyAnimationState::Stopped {
+                continue;
+            }
+            let total = img.total_frames();
+            let gap = img.frame_gap_ms(img.current_frame).unwrap_or(0);
+            img.elapsed_ms = img.elapsed_ms.saturating_add(delta_ms);
+            if img.elapsed_ms < gap {
+                continue;
+            }
+            img.elapsed_ms = 0;
+
+            // Step forward (skipping gapless negative-gap frames if any, bounded by `total`).
+            let mut next_idx = img.current_frame;
+            let mut stepped = false;
+            for _ in 0..total {
+                if next_idx + 1 < total {
+                    next_idx += 1;
+                } else {
+                    if img.animation_state == KittyAnimationState::Loading {
+                        // Loading mode pauses on the final loaded frame without looping.
+                        break;
+                    }
+                    // Running mode: check loop limit (`0` or `1` = infinite, `n > 1` = `n - 1` loops).
+                    if img.loop_limit > 1 {
+                        img.loops_completed = img.loops_completed.saturating_add(1);
+                        if img.loops_completed >= img.loop_limit - 1 {
+                            img.animation_state = KittyAnimationState::Stopped;
+                            break;
+                        }
+                    }
+                    next_idx = 0;
+                }
+                if img.frame_gap_ms(next_idx).is_some() {
+                    stepped = true;
+                    break;
+                }
+            }
+            if stepped && next_idx != img.current_frame {
+                img.current_frame = next_idx;
+                img.revision = next_rev;
+                next_rev = next_rev.wrapping_add(1).max(1);
+                changed = true;
+            }
+        }
+        self.next_revision = next_rev;
+        changed
+    }
+
+    /// Returns the shortest delay in milliseconds until the next active animation frame tick,
+    /// or `None` if no animations are currently running.
+    pub fn next_animation_delay_ms(&self) -> Option<u64> {
+        let mut min_delay: Option<u64> = None;
+        for img in self.images.values() {
+            if img.frames.is_empty() || img.animation_state == KittyAnimationState::Stopped {
+                continue;
+            }
+            if img.animation_state == KittyAnimationState::Loading
+                && img.current_frame + 1 >= img.total_frames()
+            {
+                continue;
+            }
+            let gap = img
+                .frame_gap_ms(img.current_frame)
+                .unwrap_or(DEFAULT_FRAME_GAP_MS);
+            let rem = gap.saturating_sub(img.elapsed_ms).max(1);
+            min_delay = Some(min_delay.map_or(rem, |m| m.min(rem)));
+        }
+        min_delay
     }
 
     fn alloc_auto_id(&mut self) -> u32 {
@@ -656,6 +854,13 @@ impl KittyGraphicsStore {
                         pixel_height: ph,
                         data: Arc::new(final_bytes),
                         revision: rev,
+                        frames: Vec::new(),
+                        root_gap_ms: 0,
+                        animation_state: KittyAnimationState::Stopped,
+                        current_frame: 0,
+                        loop_limit: 0,
+                        loops_completed: 0,
+                        elapsed_ms: 0,
                     },
                 );
 
@@ -675,10 +880,11 @@ impl KittyGraphicsStore {
                         src_h: cmd.src_h,
                         cell_x_offset: cmd.cell_x_offset,
                         cell_y_offset: cmd.cell_y_offset,
+                        is_virtual: cmd.is_virtual,
                         is_alternate_screen,
                         evicted_base,
                     });
-                    if !cmd.do_not_move_cursor {
+                    if !cmd.do_not_move_cursor && !cmd.is_virtual {
                         cursor_advance = compute_placement_cell_span(
                             pw,
                             ph,
@@ -741,10 +947,11 @@ impl KittyGraphicsStore {
                     src_h: cmd.src_h,
                     cell_x_offset: cmd.cell_x_offset,
                     cell_y_offset: cmd.cell_y_offset,
+                    is_virtual: cmd.is_virtual,
                     is_alternate_screen,
                     evicted_base,
                 });
-                let cursor_advance = if !cmd.do_not_move_cursor {
+                let cursor_advance = if !cmd.do_not_move_cursor && !cmd.is_virtual {
                     compute_placement_cell_span(
                         pw,
                         ph,
@@ -764,11 +971,323 @@ impl KittyGraphicsStore {
                     cursor_advance,
                 }
             }
+            'f' => self.execute_transmit_frame(cmd, decoded_payload),
+            'a' => self.execute_animate_control(cmd),
+            'c' => self.execute_compose_frame(cmd),
             'd' => {
                 self.execute_delete(cmd, cursor_row, cursor_col, is_alternate_screen);
                 GraphicsCommandOutcome::default()
             }
             _ => GraphicsCommandOutcome::default(),
+        }
+    }
+
+    /// `a=f`: Transmit or edit an animation frame on an existing image.
+    fn execute_transmit_frame(
+        &mut self,
+        cmd: &KittyGraphicsCommand,
+        decoded_payload: Vec<u8>,
+    ) -> GraphicsCommandOutcome {
+        let Some(target_id) = self.resolve_image_id(cmd) else {
+            return GraphicsCommandOutcome {
+                reply: (cmd.quiet < 2)
+                    .then(|| format!("\x1b_Gi={};ENOENT:image not found\x1b\\", cmd.image_id)),
+                cursor_advance: None,
+            };
+        };
+        if !self.images.contains_key(&target_id) {
+            return GraphicsCommandOutcome {
+                reply: (cmd.quiet < 2)
+                    .then(|| format!("\x1b_Gi={target_id};ENOENT:image not found\x1b\\")),
+                cursor_advance: None,
+            };
+        }
+
+        let raw_bytes = match self.load_transmission_payload(cmd, decoded_payload) {
+            Ok(b) => b,
+            Err(err) => {
+                return GraphicsCommandOutcome {
+                    reply: (cmd.quiet < 2).then(|| format!("\x1b_Gi={target_id};{err}\x1b\\")),
+                    cursor_advance: None,
+                };
+            }
+        };
+        let final_bytes = match cmd.compression {
+            None => raw_bytes,
+            Some('z') => match decompress_zlib(&raw_bytes) {
+                Ok(b) => b,
+                Err(err) => {
+                    return GraphicsCommandOutcome {
+                        reply: (cmd.quiet < 2).then(|| format!("\x1b_Gi={target_id};{err}\x1b\\")),
+                        cursor_advance: None,
+                    };
+                }
+            },
+            Some(_) => {
+                return GraphicsCommandOutcome {
+                    reply: (cmd.quiet < 2).then(|| {
+                        format!("\x1b_Gi={target_id};EINVAL:unsupported compression\x1b\\")
+                    }),
+                    cursor_advance: None,
+                };
+            }
+        };
+
+        let rev = self.alloc_revision();
+        let img = self.images.get_mut(&target_id).unwrap();
+        let canvas_w = img.pixel_width.max(cmd.pixel_width).min(MAX_ANIMATION_DIM);
+        let canvas_h = img
+            .pixel_height
+            .max(cmd.pixel_height)
+            .min(MAX_ANIMATION_DIM);
+        if canvas_w == 0 || canvas_h == 0 {
+            return GraphicsCommandOutcome {
+                reply: (cmd.quiet < 2)
+                    .then(|| format!("\x1b_Gi={target_id};EINVAL:zero frame dimensions\x1b\\")),
+                cursor_advance: None,
+            };
+        }
+
+        let frame_w = if cmd.pixel_width > 0 {
+            cmd.pixel_width.min(MAX_ANIMATION_DIM)
+        } else {
+            canvas_w
+        };
+        let frame_h = if cmd.pixel_height > 0 {
+            cmd.pixel_height.min(MAX_ANIMATION_DIM)
+        } else {
+            canvas_h
+        };
+        let src_rgba = match raw_to_rgba(cmd.format, &final_bytes, frame_w, frame_h) {
+            Some(px) => px,
+            None => {
+                return GraphicsCommandOutcome {
+                    reply: (cmd.quiet < 2)
+                        .then(|| format!("\x1b_Gi={target_id};EINVAL:invalid frame data\x1b\\")),
+                    cursor_advance: None,
+                };
+            }
+        };
+
+        // Background color (`Y` holds 32-bit RGBA color on `a=f` per Kitty spec), base frame (`c=`),
+        // edit target (`r=`), composition mode (`X=0` alpha blend, `X=1` overwrite).
+        let base_frame_num = cmd.columns.unwrap_or(0);
+        let edit_frame_num = cmd.rows.unwrap_or(0);
+        let overwrite = cmd.cell_x_offset == 1;
+        let bg_rgba = cmd.cell_y_offset.to_be_bytes();
+
+        let mut dst_buf = if edit_frame_num > 0 {
+            img.frame_rgba_copy(edit_frame_num)
+                .map(|(_, _, b)| b)
+                .unwrap_or_else(|| filled_rgba(canvas_w, canvas_h, bg_rgba))
+        } else if base_frame_num > 0 {
+            img.frame_rgba_copy(base_frame_num)
+                .map(|(_, _, b)| b)
+                .unwrap_or_else(|| filled_rgba(canvas_w, canvas_h, bg_rgba))
+        } else {
+            filled_rgba(canvas_w, canvas_h, bg_rgba)
+        };
+        if dst_buf.len() != canvas_w * canvas_h * 4 {
+            dst_buf = filled_rgba(canvas_w, canvas_h, bg_rgba);
+        }
+
+        composite_rgba_rect(
+            &mut dst_buf,
+            canvas_w,
+            canvas_h,
+            &src_rgba,
+            frame_w,
+            frame_h,
+            cmd.src_x as usize,
+            cmd.src_y as usize,
+            overwrite,
+        );
+
+        let frame_num_out: u32;
+        if edit_frame_num == 1 {
+            img.format = KittyImageFormat::Rgba32;
+            img.pixel_width = canvas_w;
+            img.pixel_height = canvas_h;
+            img.data = Arc::new(dst_buf);
+            if cmd.z_index != 0 {
+                img.root_gap_ms = cmd.z_index;
+            }
+            frame_num_out = 1;
+        } else if edit_frame_num >= 2 && edit_frame_num - 2 < img.frames.len() {
+            let f = &mut img.frames[edit_frame_num - 2];
+            f.width = canvas_w;
+            f.height = canvas_h;
+            f.data = Arc::new(dst_buf);
+            if cmd.z_index != 0 {
+                f.gap_ms = cmd.z_index;
+            }
+            frame_num_out = f.frame_number;
+        } else {
+            if img.frames.len() >= MAX_ANIMATION_FRAMES {
+                return GraphicsCommandOutcome {
+                    reply: (cmd.quiet < 2).then(|| {
+                        format!("\x1b_Gi={target_id};ENOSPC:animation frame limit reached\x1b\\")
+                    }),
+                    cursor_advance: None,
+                };
+            }
+            frame_num_out = (img.frames.len() + 2) as u32;
+            img.frames.push(KittyAnimationFrame {
+                frame_number: frame_num_out,
+                width: canvas_w,
+                height: canvas_h,
+                data: Arc::new(dst_buf),
+                gap_ms: cmd.z_index,
+            });
+        }
+        img.revision = rev;
+
+        GraphicsCommandOutcome {
+            reply: (cmd.quiet == 0)
+                .then(|| format!("\x1b_Gi={target_id},r={frame_num_out};OK\x1b\\")),
+            cursor_advance: None,
+        }
+    }
+
+    /// `a=a`: Animation playback control (`s=1|2|3`, `v=loops`, `r=frame,z=gap`, `c=current_frame`).
+    fn execute_animate_control(&mut self, cmd: &KittyGraphicsCommand) -> GraphicsCommandOutcome {
+        let Some(target_id) = self.resolve_image_id(cmd) else {
+            return GraphicsCommandOutcome::default();
+        };
+        let rev = self.alloc_revision();
+        let Some(img) = self.images.get_mut(&target_id) else {
+            return GraphicsCommandOutcome {
+                reply: (cmd.quiet < 2)
+                    .then(|| format!("\x1b_Gi={target_id};ENOENT:image not found\x1b\\")),
+                cursor_advance: None,
+            };
+        };
+
+        // Update frame gap (`r=frame, z=gap_ms`).
+        if let Some(frame_num) = cmd.rows
+            && cmd.z_index != 0
+        {
+            if frame_num == 1 {
+                img.root_gap_ms = cmd.z_index;
+            } else if frame_num >= 2
+                && let Some(f) = img.frames.get_mut(frame_num - 2)
+            {
+                f.gap_ms = cmd.z_index;
+            }
+        }
+
+        // Loop count (`v=`).
+        if cmd.pixel_height > 0 {
+            img.loop_limit = cmd.pixel_height as u32;
+        }
+
+        // Jump to specific 1-based current frame (`c=`).
+        if let Some(cur_1based) = cmd.columns {
+            let idx = cur_1based.saturating_sub(1).min(img.frames.len());
+            img.current_frame = idx;
+            img.elapsed_ms = 0;
+            img.revision = rev;
+        }
+
+        // Animation state (`s=1` stop, `s=2` loading, `s=3` run).
+        match cmd.pixel_width {
+            1 => {
+                img.animation_state = KittyAnimationState::Stopped;
+                img.current_frame = 0;
+                img.loops_completed = 0;
+                img.elapsed_ms = 0;
+                img.revision = rev;
+            }
+            2 => {
+                img.animation_state = KittyAnimationState::Loading;
+                img.elapsed_ms = 0;
+            }
+            3 => {
+                img.animation_state = KittyAnimationState::Running;
+                img.loops_completed = 0;
+                img.elapsed_ms = 0;
+            }
+            _ => {}
+        }
+
+        GraphicsCommandOutcome {
+            reply: (cmd.quiet == 0 && (cmd.image_id != 0 || cmd.image_number != 0))
+                .then(|| format!("\x1b_Gi={target_id};OK\x1b\\")),
+            cursor_advance: None,
+        }
+    }
+
+    /// `a=c`: Compose a rectangle `(x, y, w, h)` from source frame `r=` onto destination frame `c=`
+    /// at `(X, Y)` with alpha-blend (`C=0`) or overwrite (`C=1`).
+    fn execute_compose_frame(&mut self, cmd: &KittyGraphicsCommand) -> GraphicsCommandOutcome {
+        let Some(target_id) = self.resolve_image_id(cmd) else {
+            return GraphicsCommandOutcome::default();
+        };
+        let src_frame = cmd.rows.unwrap_or(1);
+        let dst_frame = cmd.columns.unwrap_or(1);
+        let overwrite = cmd.do_not_move_cursor;
+        let rev = self.alloc_revision();
+
+        let Some(img) = self.images.get_mut(&target_id) else {
+            return GraphicsCommandOutcome {
+                reply: (cmd.quiet < 2)
+                    .then(|| format!("\x1b_Gi={target_id};ENOENT:image not found\x1b\\")),
+                cursor_advance: None,
+            };
+        };
+
+        let Some((sw, sh, src_rgba)) = img.frame_rgba_copy(src_frame) else {
+            return GraphicsCommandOutcome {
+                reply: (cmd.quiet < 2)
+                    .then(|| format!("\x1b_Gi={target_id};ENOENT:source frame not found\x1b\\")),
+                cursor_advance: None,
+            };
+        };
+        let Some((dw, dh, mut dst_rgba)) = img.frame_rgba_copy(dst_frame) else {
+            return GraphicsCommandOutcome {
+                reply: (cmd.quiet < 2)
+                    .then(|| format!("\x1b_Gi={target_id};ENOENT:dest frame not found\x1b\\")),
+                cursor_advance: None,
+            };
+        };
+
+        let sx = (cmd.src_x as usize).min(sw);
+        let sy = (cmd.src_y as usize).min(sh);
+        let rw = if cmd.src_w > 0 {
+            (cmd.src_w as usize).min(sw - sx)
+        } else {
+            sw - sx
+        };
+        let rh = if cmd.src_h > 0 {
+            (cmd.src_h as usize).min(sh - sy)
+        } else {
+            sh - sy
+        };
+        let dx = cmd.cell_x_offset as usize;
+        let dy = cmd.cell_y_offset as usize;
+
+        if rw > 0 && rh > 0 {
+            let mut crop = Vec::with_capacity(rw * rh * 4);
+            for row in sy..(sy + rh) {
+                let start = (row * sw + sx) * 4;
+                crop.extend_from_slice(&src_rgba[start..start + rw * 4]);
+            }
+            composite_rgba_rect(&mut dst_rgba, dw, dh, &crop, rw, rh, dx, dy, overwrite);
+            if dst_frame <= 1 {
+                img.format = KittyImageFormat::Rgba32;
+                img.pixel_width = dw;
+                img.pixel_height = dh;
+                img.data = Arc::new(dst_rgba);
+            } else if let Some(f) = img.frames.get_mut(dst_frame - 2) {
+                f.data = Arc::new(dst_rgba);
+            }
+            img.revision = rev;
+        }
+
+        GraphicsCommandOutcome {
+            reply: (cmd.quiet == 0 && (cmd.image_id != 0 || cmd.image_number != 0))
+                .then(|| format!("\x1b_Gi={target_id};OK\x1b\\")),
+            cursor_advance: None,
         }
     }
 
@@ -916,6 +1435,20 @@ impl KittyGraphicsStore {
                         return;
                     }
                 }
+            }
+            'f' => {
+                if let Some(target_id) = self.resolve_image_id(cmd) {
+                    let rev = self.alloc_revision();
+                    if let Some(img) = self.images.get_mut(&target_id) {
+                        img.frames.clear();
+                        img.current_frame = 0;
+                        img.animation_state = KittyAnimationState::Stopped;
+                        img.loops_completed = 0;
+                        img.elapsed_ms = 0;
+                        img.revision = rev;
+                    }
+                }
+                return;
             }
             _ => {
                 self.placements.clear();
@@ -1238,4 +1771,86 @@ pub fn sniff_image_dimensions(data: &[u8]) -> Option<(usize, usize)> {
     }
 
     None
+}
+
+fn filled_rgba(w: usize, h: usize, rgba: [u8; 4]) -> Vec<u8> {
+    let total = w.saturating_mul(h);
+    let mut buf = Vec::with_capacity(total.saturating_mul(4));
+    for _ in 0..total {
+        buf.extend_from_slice(&rgba);
+    }
+    buf
+}
+
+fn raw_to_rgba(format: KittyImageFormat, data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    match format {
+        KittyImageFormat::Rgba32 => {
+            let needed = w.checked_mul(h)?.checked_mul(4)?;
+            (data.len() >= needed).then(|| data[..needed].to_vec())
+        }
+        KittyImageFormat::Rgb24 => {
+            let needed = w.checked_mul(h)?.checked_mul(3)?;
+            if data.len() < needed {
+                return None;
+            }
+            let mut out = Vec::with_capacity(w.saturating_mul(h).saturating_mul(4));
+            for chunk in data[..needed].as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            Some(out)
+        }
+        KittyImageFormat::Png | KittyImageFormat::Encoded => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_rgba_rect(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_x: usize,
+    dst_y: usize,
+    overwrite: bool,
+) {
+    if dst_x >= dst_w || dst_y >= dst_h {
+        return;
+    }
+    let copy_w = src_w.min(dst_w - dst_x);
+    let copy_h = src_h.min(dst_h - dst_y);
+    for r in 0..copy_h {
+        let sy = r;
+        let dy = dst_y + r;
+        for c in 0..copy_w {
+            let si = (sy * src_w + c) * 4;
+            let di = (dy * dst_w + (dst_x + c)) * 4;
+            let sr = src[si];
+            let sg = src[si + 1];
+            let sb = src[si + 2];
+            let sa = src[si + 3];
+            if overwrite || sa == 255 {
+                dst[di] = sr;
+                dst[di + 1] = sg;
+                dst[di + 2] = sb;
+                dst[di + 3] = sa;
+            } else if sa > 0 {
+                let da = dst[di + 3] as u32;
+                let sa32 = sa as u32;
+                let inv_sa = 255 - sa32;
+                let out_a = sa32 + (da * inv_sa + 127) / 255;
+                if out_a > 0 {
+                    let blend = |sc: u8, dc: u8| -> u8 {
+                        let num = sc as u32 * sa32 * 255 + dc as u32 * da * inv_sa;
+                        (num / (out_a * 255)).min(255) as u8
+                    };
+                    dst[di] = blend(sr, dst[di]);
+                    dst[di + 1] = blend(sg, dst[di + 1]);
+                    dst[di + 2] = blend(sb, dst[di + 2]);
+                    dst[di + 3] = out_a.min(255) as u8;
+                }
+            }
+        }
+    }
 }

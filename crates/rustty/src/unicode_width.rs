@@ -29,6 +29,9 @@ pub fn cell_width(ch: char) -> usize {
 /// ZWJ, emoji Fitzpatrick skin-tone modifier, or emoji tag character.
 #[inline(always)]
 pub fn is_zero_width(v: u32) -> bool {
+    if v >= 0x0300 && crate::kitty_placeholder::is_kitty_diacritic(v) {
+        return true;
+    }
     matches!(
         v,
         0x0300..=0x036F       // Combining Diacritical Marks

@@ -1219,6 +1219,41 @@ impl Editor {
         self.terminal_activity_timers.insert(id, task);
     }
 
+    /// Schedule a lightweight one-shot timer for terminal `id` only while it has an actively
+    /// running Kitty graphics animation, stepping frames and re-arming until stopped.
+    pub(super) fn sync_terminal_animation_timer(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(delay_ms) = self
+            .terminals
+            .get(&id)
+            .and_then(|t| t.next_animation_delay_ms())
+        else {
+            self.terminal_animation_timers.remove(&id);
+            return;
+        };
+        if self.terminal_animation_timers.contains_key(&id) {
+            return;
+        }
+        let step_ms = delay_ms.clamp(16, 1000);
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(step_ms));
+        let task = cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |ed, cx| {
+                ed.terminal_animation_timers.remove(&id);
+                let changed = ed
+                    .terminals
+                    .get(&id)
+                    .is_some_and(|t| t.tick_animations(step_ms));
+                ed.sync_terminal_animation_timer(id, cx);
+                if changed {
+                    cx.notify();
+                }
+            });
+        });
+        self.terminal_animation_timers.insert(id, task);
+    }
+
     /// Apply a terminal event from its background event loop.
     pub(super) fn on_terminal_event(&mut self, id: u64, event: TermEvent, cx: &mut Context<Self>) {
         let mut check_rename = false;
@@ -1406,6 +1441,7 @@ impl Editor {
                 // Guard against duplicate exit notifications so
                 // `terminal-exit-hook` only runs once per terminal.
                 self.terminal_activity_timers.remove(&id);
+                self.terminal_animation_timers.remove(&id);
                 if let Some(t) = self.terminals.get_mut(&id)
                     && !t.exited
                 {
@@ -1423,6 +1459,7 @@ impl Editor {
             self.maybe_auto_rename_terminal(id);
         }
         self.sync_terminal_activity_timer(id, cx);
+        self.sync_terminal_animation_timer(id, cx);
         self.multiplexer_host_on_terminal_wakeup(id, cx);
         cx.notify();
     }

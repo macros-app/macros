@@ -5,6 +5,7 @@ use crate::config::TerminalTheme;
 use crate::grid::{CursorState, GridRow};
 use crate::input::KittyKeyboardFlags;
 use crate::kitty_graphics::KittyGraphicsStore;
+use crate::kitty_placeholder::{ResolvedPlaceholderRun, decode_placeholder_cell};
 use crate::modes::TerminalModes;
 use crate::selection::TerminalSelection;
 use crate::style::{
@@ -169,6 +170,136 @@ impl TerminalSnapshot {
             runs.push(done);
         }
         runs
+    }
+
+    /// Resolves Kitty Unicode placeholder runs (`U+10EEEE` + diacritics) on the visible viewport
+    /// into concrete cropped image slices referencing virtual (`U=1`) placements.
+    pub fn resolve_unicode_placeholders(&self) -> Vec<ResolvedPlaceholderRun> {
+        let has_virtual = self.graphics.placements.iter().any(|p| p.is_virtual);
+        if !has_virtual {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (vr, row) in self.lines.iter().enumerate().take(self.rows) {
+            let mut c = 0usize;
+            let col_count = row.cells.len().min(self.cols);
+            let mut last_key: Option<(u32, u32)> = None;
+            let mut last_img_row = 0usize;
+            let mut last_img_col = 0usize;
+
+            while c < col_count {
+                let cell = row.cells[c];
+                let Some(decoded) = decode_placeholder_cell(cell, &self.styles, &self.graphemes)
+                else {
+                    last_key = None;
+                    c += 1;
+                    continue;
+                };
+
+                let key = (decoded.image_id, decoded.placement_id);
+                let (img_row, img_col) = match (decoded.row_idx, decoded.col_idx) {
+                    (Some(r), Some(col)) => (r, col),
+                    (Some(r), None) => {
+                        if last_key == Some(key) && last_img_row == r {
+                            (r, last_img_col + 1)
+                        } else {
+                            (r, 0)
+                        }
+                    }
+                    (None, Some(col)) => (last_img_row, col),
+                    (None, None) => {
+                        if last_key == Some(key) {
+                            (last_img_row, last_img_col + 1)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                };
+                last_key = Some(key);
+                last_img_row = img_row;
+                last_img_col = img_col;
+
+                // Look up the matching virtual placement & image.
+                let vpl = self.graphics.placements.iter().rev().find(|p| {
+                    p.is_virtual
+                        && p.image_id == decoded.image_id
+                        && (decoded.placement_id == 0 || p.placement_id == decoded.placement_id)
+                });
+                let Some(vpl) = vpl else {
+                    c += 1;
+                    continue;
+                };
+                let Some(img) = self.graphics.images.get(&decoded.image_id) else {
+                    c += 1;
+                    continue;
+                };
+
+                // Coalesce contiguous horizontal placeholder cells on the same image row.
+                let start_col = c;
+                let mut span_cols = 1usize;
+                while c + 1 < col_count {
+                    let next_cell = row.cells[c + 1];
+                    let Some(next_dec) =
+                        decode_placeholder_cell(next_cell, &self.styles, &self.graphemes)
+                    else {
+                        break;
+                    };
+                    if next_dec.image_id != decoded.image_id
+                        || next_dec.placement_id != decoded.placement_id
+                    {
+                        break;
+                    }
+                    let expected_col = img_col + span_cols;
+                    let next_r = next_dec.row_idx.unwrap_or(img_row);
+                    let next_c = next_dec.col_idx.unwrap_or(expected_col);
+                    if next_r != img_row || next_c != expected_col {
+                        break;
+                    }
+                    c += 1;
+                    span_cols += 1;
+                    last_img_col = next_c;
+                }
+
+                let virt_cols = vpl.columns.unwrap_or(1).max(1);
+                let virt_rows = vpl.rows.unwrap_or(1).max(1);
+                let (_, full_w, full_h, _) = img.active_frame_data();
+                if full_w > 0 && full_h > 0 && img_row < virt_rows && img_col < virt_cols {
+                    let base_x = vpl.src_x as usize;
+                    let base_y = vpl.src_y as usize;
+                    let eff_w = if vpl.src_w > 0 {
+                        (vpl.src_w as usize).min(full_w.saturating_sub(base_x))
+                    } else {
+                        full_w.saturating_sub(base_x)
+                    };
+                    let eff_h = if vpl.src_h > 0 {
+                        (vpl.src_h as usize).min(full_h.saturating_sub(base_y))
+                    } else {
+                        full_h.saturating_sub(base_y)
+                    };
+                    let sx0 = base_x + (eff_w * img_col) / virt_cols;
+                    let sx1 = base_x + (eff_w * (img_col + span_cols).min(virt_cols)) / virt_cols;
+                    let sy0 = base_y + (eff_h * img_row) / virt_rows;
+                    let sy1 = base_y + (eff_h * (img_row + 1).min(virt_rows)) / virt_rows;
+                    let sw = sx1.saturating_sub(sx0).max(1);
+                    let sh = sy1.saturating_sub(sy0).max(1);
+                    out.push(ResolvedPlaceholderRun {
+                        image_id: decoded.image_id,
+                        placement_id: vpl.placement_id,
+                        viewport_row: vr,
+                        viewport_col: start_col,
+                        columns: span_cols,
+                        rows: 1,
+                        src_x: sx0 as u32,
+                        src_y: sy0 as u32,
+                        src_w: sw as u32,
+                        src_h: sh as u32,
+                        z_index: vpl.z_index,
+                    });
+                }
+                c += 1;
+            }
+        }
+        out
     }
 
     fn resolve_cell(&self, cell: Cell, col: usize, is_selected: bool) -> ResolvedCell {

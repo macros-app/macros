@@ -1718,3 +1718,100 @@ fn sixel_dcs_decodes_rgb_hls_rle_transparency_and_xtsmgraphics() {
         .unwrap();
     assert_eq!(&shared_img.data[0..4], &[0, 0, 255, 255]);
 }
+
+#[test]
+fn kitty_unicode_placeholders_resolve_virtual_placements_and_diacritics() {
+    let mut term = Terminal::new(20, 6, 10);
+    // Upload 4x4 RGBA image (id=0x010203 = 66051) with a virtual 2x2 cell placement (U=1, p=5).
+    let pixels = vec![255u8; 4 * 4 * 4];
+    let b64 = base64::encode(&pixels);
+    term.feed_str(&format!(
+        "\x1b_Ga=T,U=1,f=32,s=4,v=4,i=66051,p=5,c=2,r=2;{b64}\x1b\\"
+    ));
+    // Virtual placement must NOT move the cursor.
+    assert_eq!(
+        (
+            term.active_screen().cursor.row,
+            term.active_screen().cursor.col
+        ),
+        (0, 0)
+    );
+    assert!(term.graphics.placements[0].is_virtual);
+
+    let d0 = rustty::index_to_diacritic(0).unwrap();
+    let d1 = rustty::index_to_diacritic(1).unwrap();
+    let ph = rustty::KITTY_PLACEHOLDER_CHAR;
+
+    // Paint a 2x2 placeholder grid at row 1, col 2 using fg RGB=(1,2,3) for image_id=66051
+    // and underline color palette 5 for placement_id=5; second cell on each row uses implicit col+1.
+    term.feed_str(&format!(
+        "\x1b[2;3H\x1b[38;2;1;2;3;58;5;5m{ph}{d0}{d0}{ph}\x1b[3;3H{ph}{d1}{d0}{ph}\x1b[0m"
+    ));
+
+    let snap = term.snapshot(false);
+    let runs = snap.resolve_unicode_placeholders();
+    assert_eq!(runs.len(), 2, "expected 2 horizontal placeholder slices");
+    assert_eq!(runs[0].image_id, 66051);
+    assert_eq!(runs[0].placement_id, 5);
+    assert_eq!((runs[0].viewport_row, runs[0].viewport_col), (1, 2));
+    assert_eq!((runs[0].columns, runs[0].rows), (2, 1));
+    assert_eq!(
+        (runs[0].src_x, runs[0].src_y, runs[0].src_w, runs[0].src_h),
+        (0, 0, 4, 2)
+    );
+
+    assert_eq!((runs[1].viewport_row, runs[1].viewport_col), (2, 2));
+    assert_eq!(
+        (runs[1].src_x, runs[1].src_y, runs[1].src_w, runs[1].src_h),
+        (0, 2, 4, 2)
+    );
+}
+
+#[test]
+fn kitty_animations_transmit_compose_control_tick_and_delete_frames() {
+    let mut term = Terminal::new(40, 10, 10);
+    // Root frame 1: 2x2 solid red RGBA.
+    let red_2x2 = vec![
+        255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+    let red_b64 = base64::encode(&red_2x2);
+    term.feed_str(&format!("\x1b_Ga=T,f=32,s=2,v=2,i=20,C=1;{red_b64}\x1b\\"));
+
+    // Frame 2 (`a=f`): base on frame 1 (`c=1`), draw a 1x1 green pixel at (1, 0) with gap=50ms (`z=50`).
+    let green_1x1 = base64::encode(&[0, 255, 0, 255]);
+    term.feed_str(&format!(
+        "\x1b_Ga=f,f=32,i=20,c=1,s=1,v=1,x=1,y=0,z=50;{green_1x1}\x1b\\"
+    ));
+
+    // Compose (`a=c`): copy pixel (1,0) from frame 2 (`r=2`) onto frame 2 (`c=2`) at (0,1).
+    term.feed_str("\x1b_Ga=c,i=20,r=2,c=2,x=1,y=0,w=1,h=1,X=0,Y=1,C=1;\x1b\\");
+
+    let img = term.graphics.images.get(&20).unwrap();
+    assert_eq!(img.total_frames(), 2);
+    // Frame 2 pixel (0,0) inherited red from frame 1; (1,0) and (0,1) are green!
+    let f2 = &img.frames[0].data;
+    assert_eq!(&f2[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&f2[4..8], &[0, 255, 0, 255]);
+    assert_eq!(&f2[8..12], &[0, 255, 0, 255]);
+
+    // Set root frame gap to 30ms, loop_limit=2 (1 full loop then stop), and start running (`s=3`).
+    term.feed_str("\x1b_Ga=a,i=20,r=1,z=30,v=2,s=3;\x1b\\");
+    assert_eq!(term.next_animation_delay_ms(), Some(30));
+
+    // Tick 30ms -> advances to frame 2 (index 1).
+    assert!(term.tick_animations(30));
+    assert_eq!(term.graphics.images.get(&20).unwrap().current_frame, 1);
+    assert_eq!(term.next_animation_delay_ms(), Some(50));
+
+    // Tick 50ms -> finishes loop 1 (`loop_limit == 2` means 1 loop), stops animation!
+    assert!(!term.tick_animations(50));
+    assert_eq!(
+        term.graphics.images.get(&20).unwrap().animation_state,
+        rustty::KittyAnimationState::Stopped
+    );
+    assert_eq!(term.next_animation_delay_ms(), None);
+
+    // Delete extra animation frames (`d=f`).
+    term.feed_str("\x1b_Ga=d,d=f,i=20;\x1b\\");
+    assert_eq!(term.graphics.images.get(&20).unwrap().total_frames(), 1);
+}

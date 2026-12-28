@@ -147,6 +147,7 @@ impl Editor {
         self.terminals.clear();
         self.terminal_geom.clear();
         self.terminal_activity_timers.clear();
+        self.terminal_animation_timers.clear();
         self.shutdown_lsp_servers();
     }
 

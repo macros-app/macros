@@ -624,6 +624,27 @@ impl TerminalSession {
             .with_terminal_locked(|t| t.report_notification_closed(id));
     }
 
+    /// Advances active Kitty graphics animations by `delta_ms` milliseconds, notifying observers
+    /// if any frame stepped.
+    pub fn tick_animations(&self, delta_ms: u64) -> bool {
+        let changed_gen = self
+            .inner
+            .with_terminal_locked(|t| t.tick_animations(delta_ms).then(|| t.generation()));
+        if let Some(generation) = changed_gen {
+            self.inner
+                .broadcast(TerminalEvent::DidUpdate { generation });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the delay in milliseconds until the next active Kitty animation frame, if any.
+    pub fn next_animation_delay_ms(&self) -> Option<u64> {
+        self.inner
+            .with_terminal_locked(|t| t.next_animation_delay_ms())
+    }
+
     // --- Selection Helpers --------------------------------------------------
 
     /// Starts a pointer selection at viewport cell `(row, col, side)`.

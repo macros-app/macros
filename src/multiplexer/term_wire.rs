@@ -317,7 +317,7 @@ pub fn snapshot_kitty_images(
     let viewport_top = snap.scrollback_count.saturating_sub(snap.display_offset) as i32;
     let mut out = Vec::new();
     for pl in &snap.graphics.placements {
-        if pl.is_alternate_screen != snap.is_alternate_screen {
+        if pl.is_virtual || pl.is_alternate_screen != snap.is_alternate_screen {
             continue;
         }
         let Some(img) = snap.graphics.images.get(&pl.image_id) else {

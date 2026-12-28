@@ -1024,6 +1024,22 @@ impl Terminal {
         }
     }
 
+    /// Advances active Kitty graphics animations by `delta_ms` milliseconds.
+    /// Returns `true` if any image changed frame (and bumps `generation`).
+    pub fn tick_animations(&mut self, delta_ms: u64) -> bool {
+        if self.graphics.tick_animations(delta_ms) {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the delay in milliseconds until the next active Kitty animation frame, if any.
+    pub fn next_animation_delay_ms(&self) -> Option<u64> {
+        self.graphics.next_animation_delay_ms()
+    }
+
     /// Reports that the user clicked/activated an `OSC 99` notification, emitting the
     /// protocol reply back to the PTY if the notification requested `a=report`.
     pub fn report_notification_activated(&mut self, id: &str, button_index: Option<usize>) {

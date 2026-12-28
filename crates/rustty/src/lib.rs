@@ -24,6 +24,7 @@ pub mod grid;
 pub mod input;
 pub mod iterm2_graphics;
 pub mod kitty_graphics;
+pub mod kitty_placeholder;
 pub mod modes;
 pub mod notification;
 pub mod parser;
@@ -52,8 +53,13 @@ pub use input::{
 };
 pub use iterm2_graphics::{Iterm2Dimension, Iterm2FileArgs, Iterm2GraphicsState};
 pub use kitty_graphics::{
-    GraphicsCommandOutcome, KittyGraphicsCommand, KittyGraphicsStore, KittyImage, KittyImageFormat,
-    KittyImagePlacement, KittyTransmissionMedium, sniff_image_dimensions,
+    GraphicsCommandOutcome, KittyAnimationFrame, KittyAnimationState, KittyGraphicsCommand,
+    KittyGraphicsStore, KittyImage, KittyImageFormat, KittyImagePlacement, KittyTransmissionMedium,
+    sniff_image_dimensions,
+};
+pub use kitty_placeholder::{
+    DecodedPlaceholderCell, KITTY_DIACRITICS, KITTY_PLACEHOLDER_CHAR, ResolvedPlaceholderRun,
+    decode_placeholder_cell, diacritic_to_index, index_to_diacritic, is_placeholder_cell,
 };
 pub use modes::{MouseEncoding, MouseTrackingMode, TerminalModes};
 pub use notification::{
