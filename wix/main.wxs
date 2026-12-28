@@ -78,9 +78,10 @@
         </Component>
         <!-- Console-subsystem CLI shim (`macros.com`), resolved ahead of
              `macros.exe` by Windows PATHEXT in cmd.exe and PowerShell so
-             `macros -w`, `--client`, `--multiplexer-list`, and `--install-cli`
-             stream console output and wait properly while Explorer/Start Menu
-             launches still hit GUI-subsystem `macros.exe` with no console flash. -->
+             CLI invocations (e.g. `macros -w`, client, multiplexer-list, and
+             install-cli flags) stream console output and wait properly while
+             Explorer/Start Menu launches still hit GUI-subsystem `macros.exe`
+             with no console flash. -->
         <Component Id="CliShim" Guid="*">
           <File
               Id="MacrosCOM"
