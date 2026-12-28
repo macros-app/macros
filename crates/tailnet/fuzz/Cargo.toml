@@ -1,0 +1,38 @@
+[package]
+name = "tailnet-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+ruzstd = "0.9"
+serde_json = "1"
+tailnet = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "noise_and_wg"
+path = "fuzz_targets/noise_and_wg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "derp_and_http"
+path = "fuzz_targets/derp_and_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_netmap"
+path = "fuzz_targets/control_netmap.rs"
+test = false
+doc = false
+bench = false

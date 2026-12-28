@@ -422,6 +422,15 @@ pub fn http1_request(
         .map_err(|e| format!("HTTP write failed: {e}"))?;
 
     let mut reader = BufReader::new(stream);
+    read_http_response(method, &mut reader, max_body)
+}
+
+/// Read and parse a single bounded HTTP/1.1 response from `reader`.
+pub fn read_http_response<R: BufRead>(
+    method: &str,
+    reader: &mut R,
+    max_body: usize,
+) -> Result<HttpResp, String> {
     let mut status_line = String::new();
     let mut head_bytes = 0usize;
     let max_head = MAX_HTTP_HEAD as usize;
@@ -474,7 +483,7 @@ pub fn http1_request(
     if no_body {
         // RFC 9110: HEAD, 204, and 304 responses carry no message body.
     } else if is_chunked {
-        resp_body = read_chunked_body(&mut reader, cap)?;
+        resp_body = read_chunked_body(reader, cap)?;
     } else if let Some(cl) = content_len {
         if cl > cap {
             return Err(format!(
