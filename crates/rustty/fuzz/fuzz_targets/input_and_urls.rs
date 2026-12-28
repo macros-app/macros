@@ -192,7 +192,13 @@ fuzz_target!(|input: FuzzInput| {
     };
     let kitty = KittyKeyboardFlags::from_bits(input.kitty_flags & 0x1F);
     let _ = InputEncoder::encode_key(&key_event, &modes, kitty);
-    let _ = InputEncoder::encode_alternate_scroll(input.mouse_row as i32 - 128, &modes);
+    let scroll_lines = (input.mouse_row as i32).wrapping_sub(128);
+    let _ = InputEncoder::encode_alternate_scroll(scroll_lines, &modes);
+    let mut alt_scroll_modes = modes.clone();
+    alt_scroll_modes.alternate_screen = true;
+    alt_scroll_modes.alternate_scroll = true;
+    alt_scroll_modes.mouse_tracking = MouseTrackingMode::None;
+    let _ = InputEncoder::encode_alternate_scroll(scroll_lines, &alt_scroll_modes);
 
     let button = match input.mouse_button {
         FuzzMouseButton::Left => MouseButton::Left,
