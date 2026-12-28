@@ -48,17 +48,27 @@ pub struct TerminalModes {
     pub alternate_screen: bool,
     /// DECSET 1004: report focus in/out (`CSI I` / `CSI O`).
     pub focus_events: bool,
+    /// DECSET 1007: alternate scroll mode (wheel sends Up/Down arrows on alternate screen).
+    pub alternate_scroll: bool,
+    /// DECSET 1016: SGR-pixel mouse coordinate reporting.
+    pub sgr_pixel_mouse: bool,
     /// DECSET 2004: bracketed paste (`CSI 200~` ... `CSI 201~`).
     pub bracketed_paste: bool,
     /// DECSET 2026: Synchronized Output (BSU/ESU — renderer freezes frame updates until reset).
     pub synchronized_output: bool,
     /// DECSET 2027: Unicode grapheme cluster mode.
     pub grapheme_cluster_mode: bool,
+    /// DECSET 2031: color scheme (dark/light) update notifications.
+    pub color_scheme_updates: bool,
     /// DECSET 2048: In-band terminal resize notifications (`CSI 48 ; rows ; cols ; pxH ; pxW t`).
     pub in_band_resize: bool,
 
     /// Keypad application mode (`DECKPAM` / `DECKPNM`).
     pub application_keypad: bool,
+    /// xterm `modifyOtherKeys` resource level (`CSI > 4 ; m`: 0 = off, 1 = other keys, 2 = all).
+    pub modify_other_keys: u8,
+    /// `DECSACE` (`CSI Ps * x`): `true` = rectangular attribute change extent, `false` = stream.
+    pub rect_attr_extent: bool,
 
     pub mouse_tracking: MouseTrackingMode,
     pub mouse_encoding: MouseEncoding,
@@ -77,11 +87,16 @@ impl Default for TerminalModes {
             left_right_margin_mode: false,
             alternate_screen: false,
             focus_events: false,
+            alternate_scroll: false,
+            sgr_pixel_mouse: false,
             bracketed_paste: false,
             synchronized_output: false,
             grapheme_cluster_mode: true,
+            color_scheme_updates: false,
             in_band_resize: false,
             application_keypad: false,
+            modify_other_keys: 0,
+            rect_attr_extent: false,
             mouse_tracking: MouseTrackingMode::None,
             mouse_encoding: MouseEncoding::X10,
         }

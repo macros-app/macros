@@ -1122,19 +1122,20 @@ impl Terminal {
                     let strikethrough = style.flags.contains(StyleFlags::STRIKETHROUGH);
                     let has_hyperlink = cell.hyperlink_id != 0;
 
-                    let ch = if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
-                        ' '
-                    } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
-                        snap.graphemes
-                            .get(cell.codepoint)
-                            .chars()
-                            .next()
-                            .unwrap_or(' ')
-                    } else {
-                        char::from_u32(cell.codepoint).unwrap_or(' ')
-                    };
+                    let (ch, grapheme) =
+                        if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
+                            (' ', None)
+                        } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                            let cluster = snap.graphemes.get(cell.codepoint);
+                            let first = cluster.chars().next().unwrap_or(' ');
+                            let g = (cluster.chars().count() > 1).then(|| cluster.to_string());
+                            (first, g)
+                        } else {
+                            (char::from_u32(cell.codepoint).unwrap_or(' '), None)
+                        };
 
                     if ch == ' '
+                        && grapheme.is_none()
                         && !paint_bg
                         && underline_style == TermUnderline::None
                         && !strikethrough
@@ -1146,6 +1147,7 @@ impl Terminal {
                         col: c,
                         row: r,
                         ch,
+                        grapheme,
                         fg: fg_rgb.to_hex(),
                         bg: paint_bg.then(|| bg_rgb.to_hex()),
                         bold: style.flags.contains(StyleFlags::BOLD),
@@ -1748,6 +1750,9 @@ pub struct TermCell {
     pub col: usize,
     pub row: usize,
     pub ch: char,
+    /// Full multi-scalar grapheme cluster (combining marks, ZWJ emoji, flags)
+    /// when the cell holds more than a single scalar; `None` for single-scalar cells.
+    pub grapheme: Option<String>,
     /// Foreground color, `0xRRGGBB`.
     pub fg: u32,
     /// Background color, `0xRRGGBB`; `None` means the default terminal background.

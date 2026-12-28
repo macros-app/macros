@@ -3,13 +3,13 @@
 //! private modes, Kitty Keyboard Protocol (`CSI ... u`), scroll regions, XTWINOPS, DECSCUSR,
 //! DECRQM, DA1/DA2/DSR/CPR, and XTVERSION.
 
-use crate::cell::Cell;
-use crate::grid::{CursorShape, CursorState};
+use crate::cell::{Cell, CellFlags};
+use crate::grid::{CharsetState, CursorShape, CursorState};
 use crate::input::KittyKeyboardFlags;
 use crate::modes::{MouseEncoding, MouseTrackingMode};
 use crate::parser::{CsiParams, VtActionHandler};
 use crate::style::{CellStyle, StyleFlags, TerminalColor, UnderlineStyle};
-use crate::terminal::Terminal;
+use crate::terminal::{MAX_TITLE_STACK, Terminal};
 
 impl Terminal {
     pub(crate) fn handle_csi(&mut self, params: &CsiParams, intermediates: &[u8], final_byte: u8) {
@@ -21,10 +21,28 @@ impl Terminal {
             return;
         }
 
-        // DECSET / DECRST (`CSI ? ... h/l`) & DECRQM (`CSI ? mode $ p`)
+        // DECSET / DECRST (`CSI ? ... h/l`), DECRQM (`CSI ? mode $ p`),
+        // DECSED/DECSEL (`CSI ? Ps J/K`), and Color Scheme DSR (`CSI ? 996 n`)
         if prefix == b'?' {
-            if intermediates.is_empty() && (final_byte == b'h' || final_byte == b'l') {
-                self.handle_private_modes(params, final_byte == b'h');
+            if intermediates.is_empty() {
+                match final_byte {
+                    b'h' | b'l' => self.handle_private_modes(params, final_byte == b'h'),
+                    b'J' => self.selective_erase_in_display(params.get(0)),
+                    b'K' => self.selective_erase_in_line(params.get(0)),
+                    b'n' if params.get(0) == 996 => {
+                        let bg = self
+                            .palette
+                            .bg_override
+                            .unwrap_or(self.palette.default_background);
+                        let luma = (299u32 * u32::from(bg.r)
+                            + 587u32 * u32::from(bg.g)
+                            + 114u32 * u32::from(bg.b))
+                            / 1000;
+                        let code = if luma < 128 { 1 } else { 2 };
+                        self.emit_response(&format!("\x1b[?997;{code}n"));
+                    }
+                    _ => {}
+                }
                 return;
             }
             if intermediates == *b"$" && final_byte == b'p' {
@@ -34,25 +52,74 @@ impl Terminal {
             return;
         }
 
-        // Secondary DA (`CSI > c`) & XTVERSION (`CSI > q`)
-        if prefix == b'>' {
+        // Secondary DA (`CSI > c`), XTVERSION (`CSI > q`), XTMODKEYS (`CSI > 4 ; m`)
+        if prefix == b'>' && intermediates.is_empty() {
             if final_byte == b'c' {
                 self.emit_response("\x1b[>1;10;0c");
             } else if final_byte == b'q' {
                 let ver = env!("CARGO_PKG_VERSION");
                 self.emit_response(&format!("\x1bP>|Rustty {ver}\x1b\\"));
+            } else if final_byte == b'm' {
+                if params.is_empty() || params.get(0) == 4 {
+                    let level = if params.len() >= 2 {
+                        params.get(1).min(2) as u8
+                    } else {
+                        0
+                    };
+                    self.modes.modify_other_keys = level;
+                }
+            }
+            return;
+        }
+
+        // ANSI DECRQM (`CSI mode $ p`) & VT420 rectangular area operations (`CSI ... $ v/x/z/{`)
+        if prefix == 0 && intermediates == *b"$" {
+            match final_byte {
+                b'p' => self.handle_decrqm(params.get(0), false),
+                b'v' => self.handle_deccra(params),
+                b'x' => self.handle_decfra(params),
+                b'z' => self.handle_decera(params, false),
+                b'{' => self.handle_decera(params, true),
+                _ => {}
+            }
+            return;
+        }
+
+        // DECSCA (`CSI Ps " q`): select character protection attribute
+        if prefix == 0 && intermediates == *b"\"" && final_byte == b'q' {
+            let protected = params.get(0) == 1;
+            self.active_screen_mut().cursor.protected = protected;
+            return;
+        }
+
+        // DECIC / DECDC (`CSI Pn ' }` / `CSI Pn ' ~`): insert/delete columns
+        if prefix == 0 && intermediates == *b"'" {
+            match final_byte {
+                b'}' => self.handle_decic(params.param(0, 1)),
+                b'~' => self.handle_decdc(params.param(0, 1)),
+                _ => {}
+            }
+            return;
+        }
+
+        // DECSACE (`CSI Ps * x`) & DECRQCRA (`CSI Pid ; Pp ; Pt ; Pl ; Pb ; Pr * y`)
+        if prefix == 0 && intermediates == *b"*" {
+            match final_byte {
+                b'x' => self.modes.rect_attr_extent = params.get(0) == 2,
+                b'y' => self.handle_decrqcra(params),
+                _ => {}
             }
             return;
         }
 
         // DECSCUSR (`CSI n SP q`): cursor shape
-        if intermediates == *b" " && final_byte == b'q' {
+        if prefix == 0 && intermediates == *b" " && final_byte == b'q' {
             self.handle_cursor_shape(params.param(0, 1));
             return;
         }
 
         // Soft reset (`DECSTR`: `CSI ! p`)
-        if intermediates == *b"!" && final_byte == b'p' {
+        if prefix == 0 && intermediates == *b"!" && final_byte == b'p' {
             self.soft_reset();
             return;
         }
@@ -440,8 +507,351 @@ impl Terminal {
                 self.emit_response(&format!("\x1b[6;{cell_h};{cell_w}t"));
             }
             18 => self.emit_response(&format!("\x1b[8;{};{}t", self.rows(), self.cols())),
+            22 => {
+                // Push icon/window title onto stack (0 = both, 1 = icon, 2 = window)
+                let which = params.get(1);
+                if which == 0 || which == 1 {
+                    if self.icon_title_stack.len() >= MAX_TITLE_STACK {
+                        self.icon_title_stack.remove(0);
+                    }
+                    self.icon_title_stack.push(self.icon_title.clone());
+                }
+                if which == 0 || which == 2 {
+                    if self.title_stack.len() >= MAX_TITLE_STACK {
+                        self.title_stack.remove(0);
+                    }
+                    self.title_stack.push(self.title.clone());
+                }
+            }
+            23 => {
+                // Pop icon/window title from stack
+                let which = params.get(1);
+                if (which == 0 || which == 1)
+                    && let Some(prev) = self.icon_title_stack.pop()
+                {
+                    self.icon_title = prev;
+                }
+                if (which == 0 || which == 2)
+                    && let Some(prev) = self.title_stack.pop()
+                {
+                    self.title = prev.clone();
+                    if let Some(ref mut cb) = self.callbacks.on_title_change {
+                        cb(prev);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    // --- Selective Erase & Rectangular Operations (VT220 / VT420) -----------
+
+    fn selective_erase_range(row: &mut crate::grid::GridRow, start: usize, end: usize, fill: Cell) {
+        let cols = row.cells.len();
+        if cols == 0 || start > end || start >= cols {
+            return;
+        }
+        let end = end.min(cols - 1);
+        let mut c = start;
+        while c <= end {
+            let cell = row.cells[c];
+            if cell.is_wide() {
+                let spacer_prot = c + 1 < cols
+                    && row.cells[c + 1].is_wide_spacer()
+                    && row.cells[c + 1].flags.contains(CellFlags::PROTECTED);
+                if !cell.flags.contains(CellFlags::PROTECTED) && !spacer_prot {
+                    row.cells[c] = fill;
+                    if c + 1 < cols && row.cells[c + 1].is_wide_spacer() {
+                        row.cells[c + 1] = fill;
+                    }
+                }
+                c += 2;
+                continue;
+            }
+            if cell.is_wide_spacer() {
+                if c > 0 && row.cells[c - 1].is_wide() {
+                    let lead_prot = row.cells[c - 1].flags.contains(CellFlags::PROTECTED);
+                    if !cell.flags.contains(CellFlags::PROTECTED) && !lead_prot {
+                        row.cells[c - 1] = fill;
+                        row.cells[c] = fill;
+                    }
+                } else if !cell.flags.contains(CellFlags::PROTECTED) {
+                    row.cells[c] = fill;
+                }
+                c += 1;
+                continue;
+            }
+            if !cell.flags.contains(CellFlags::PROTECTED) {
+                row.cells[c] = fill;
+            }
+            c += 1;
+        }
+        row.dirty = true;
+    }
+
+    fn selective_erase_in_display(&mut self, mode: usize) {
+        let fill = self.blank_cell(self.active_screen().cursor.style_id);
+        let scr = self.active_screen_mut();
+        let rows = scr.rows();
+        let cols = scr.cols();
+        match mode {
+            0 => {
+                let r = scr.cursor.row;
+                let col = scr.cursor.col;
+                Self::selective_erase_range(&mut scr.lines[r], col, cols - 1, fill);
+                for row in &mut scr.lines[(r + 1)..rows] {
+                    Self::selective_erase_range(row, 0, cols - 1, fill);
+                }
+            }
+            1 => {
+                let r = scr.cursor.row;
+                for row in &mut scr.lines[..r] {
+                    Self::selective_erase_range(row, 0, cols - 1, fill);
+                }
+                let end = scr.cursor.col.min(cols - 1);
+                Self::selective_erase_range(&mut scr.lines[r], 0, end, fill);
+            }
+            2 => {
+                for row in &mut scr.lines[..rows] {
+                    Self::selective_erase_range(row, 0, cols - 1, fill);
+                }
+                scr.full_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn selective_erase_in_line(&mut self, mode: usize) {
+        let fill = self.blank_cell(self.active_screen().cursor.style_id);
+        let scr = self.active_screen_mut();
+        let r = scr.cursor.row;
+        let cols = scr.cols();
+        match mode {
+            0 => Self::selective_erase_range(&mut scr.lines[r], scr.cursor.col, cols - 1, fill),
+            1 => {
+                let end = scr.cursor.col.min(cols - 1);
+                Self::selective_erase_range(&mut scr.lines[r], 0, end, fill);
+            }
+            2 => Self::selective_erase_range(&mut scr.lines[r], 0, cols - 1, fill),
+            _ => {}
+        }
+    }
+
+    fn handle_decic(&mut self, count: usize) {
+        let fill = self.blank_cell(self.active_screen().cursor.style_id);
+        let lr = self.modes.left_right_margin_mode;
+        let scr = self.active_screen_mut();
+        let (left, right) = scr.horizontal_bounds(lr);
+        let (top, bottom) = (scr.scroll_top, scr.scroll_bottom);
+        let (row, col) = (scr.cursor.row, scr.cursor.col);
+        if row < top || row > bottom || col < left || col > right {
+            return;
+        }
+        for r in top..=bottom {
+            Self::insert_blank_cells(scr, r, col, count, right, fill);
+        }
+        scr.full_dirty = true;
+    }
+
+    fn handle_decdc(&mut self, count: usize) {
+        let fill = self.blank_cell(self.active_screen().cursor.style_id);
+        let lr = self.modes.left_right_margin_mode;
+        let scr = self.active_screen_mut();
+        let (left, right) = scr.horizontal_bounds(lr);
+        let (top, bottom) = (scr.scroll_top, scr.scroll_bottom);
+        let (cur_row, col) = (scr.cursor.row, scr.cursor.col);
+        if cur_row < top || cur_row > bottom || col < left || col > right {
+            return;
+        }
+        let del = count.min(right - col + 1);
+        for r in top..=bottom {
+            if scr.lines[r].cells[col].is_wide_spacer() {
+                if col > 0 && scr.lines[r].cells[col - 1].is_wide() {
+                    scr.lines[r].cells[col - 1] = Cell::EMPTY;
+                }
+                scr.lines[r].cells[col] = Cell::EMPTY;
+            }
+            if col + del <= right && scr.lines[r].cells[col + del].is_wide_spacer() {
+                scr.lines[r].cells[col + del] = Cell::EMPTY;
+            }
+            if right + 1 < scr.cols() && scr.lines[r].cells[right + 1].is_wide_spacer() {
+                scr.lines[r].cells[right + 1] = Cell::EMPTY;
+            }
+            if col + del <= right {
+                for c in col..=(right - del) {
+                    scr.lines[r].cells[c] = scr.lines[r].cells[c + del];
+                }
+            }
+            scr.lines[r].cells[(right + 1 - del)..=right].fill(fill);
+            scr.lines[r].dirty = true;
+        }
+        scr.full_dirty = true;
+    }
+
+    fn resolve_rect(
+        &self,
+        top_p: usize,
+        left_p: usize,
+        bot_p: usize,
+        right_p: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let scr = self.active_screen();
+        let (base_row, max_row) = scr.vertical_bounds(self.modes.origin_mode);
+        let (base_col, max_col) =
+            scr.horizontal_bounds(self.modes.origin_mode && self.modes.left_right_margin_mode);
+        let top = base_row + top_p.saturating_sub(1);
+        let left = base_col + left_p.saturating_sub(1);
+        let bottom = if bot_p == 0 {
+            max_row
+        } else {
+            (base_row + bot_p - 1).min(max_row)
+        };
+        let right = if right_p == 0 {
+            max_col
+        } else {
+            (base_col + right_p - 1).min(max_col)
+        };
+        if top > bottom || left > right || top > max_row || left > max_col {
+            return None;
+        }
+        Some((top, left, bottom, right))
+    }
+
+    fn handle_decfra(&mut self, params: &CsiParams) {
+        let ch_code = params.get(0) as u32;
+        if !((0x20..=0x7E).contains(&ch_code) || (0xA0..=0xFF).contains(&ch_code)) {
+            return;
+        }
+        let Some((top, left, bottom, right)) = self.resolve_rect(
+            params.param(1, 1),
+            params.param(2, 1),
+            params.get(3),
+            params.get(4),
+        ) else {
+            return;
+        };
+        let scr = self.active_screen_mut();
+        let style_id = scr.cursor.style_id;
+        let mut flags = CellFlags::EMPTY;
+        if scr.cursor.protected {
+            flags.insert(CellFlags::PROTECTED);
+        }
+        let cell = Cell::new(ch_code, style_id, flags, 0);
+        for r in top..=bottom {
+            Self::clear_wide_pair_if_split(scr, r, left);
+            if right != left {
+                Self::clear_wide_pair_if_split(scr, r, right);
+            }
+            scr.lines[r].cells[left..=right].fill(cell);
+            scr.lines[r].dirty = true;
+        }
+    }
+
+    fn handle_decera(&mut self, params: &CsiParams, selective: bool) {
+        let Some((top, left, bottom, right)) = self.resolve_rect(
+            params.param(0, 1),
+            params.param(1, 1),
+            params.get(2),
+            params.get(3),
+        ) else {
+            return;
+        };
+        let fill = self.blank_cell(self.active_screen().cursor.style_id);
+        let scr = self.active_screen_mut();
+        for r in top..=bottom {
+            if selective {
+                Self::selective_erase_range(&mut scr.lines[r], left, right, fill);
+            } else {
+                Self::clear_wide_pair_if_split(scr, r, left);
+                if right != left {
+                    Self::clear_wide_pair_if_split(scr, r, right);
+                }
+                scr.lines[r].cells[left..=right].fill(fill);
+                scr.lines[r].dirty = true;
+            }
+        }
+    }
+
+    fn handle_deccra(&mut self, params: &CsiParams) {
+        let Some((st, sl, sb, sr)) = self.resolve_rect(
+            params.param(0, 1),
+            params.param(1, 1),
+            params.get(2),
+            params.get(3),
+        ) else {
+            return;
+        };
+        // param(4) = source page (1), param(5) = dst top, param(6) = dst left, param(7) = dst page (1)
+        let (base_row, max_row) = self.active_screen().vertical_bounds(self.modes.origin_mode);
+        let (base_col, max_col) = self
+            .active_screen()
+            .horizontal_bounds(self.modes.origin_mode && self.modes.left_right_margin_mode);
+        let dt = base_row + params.param(5, 1) - 1;
+        let dl = base_col + params.param(6, 1) - 1;
+        if dt > max_row || dl > max_col {
+            return;
+        }
+        let copy_rows = (sb - st + 1).min(max_row - dt + 1);
+        let copy_cols = (sr - sl + 1).min(max_col - dl + 1);
+        if copy_rows == 0 || copy_cols == 0 {
+            return;
+        }
+
+        let scr = self.active_screen_mut();
+        let mut snapshot = Vec::with_capacity(copy_rows * copy_cols);
+        for r in st..(st + copy_rows) {
+            snapshot.extend_from_slice(&scr.lines[r].cells[sl..(sl + copy_cols)]);
+        }
+        for dr in 0..copy_rows {
+            let dst_r = dt + dr;
+            let dst_l = dl;
+            let dst_right = dl + copy_cols - 1;
+            Self::clear_wide_pair_if_split(scr, dst_r, dst_l);
+            if dst_right != dst_l {
+                Self::clear_wide_pair_if_split(scr, dst_r, dst_right);
+            }
+            let src_slice = &snapshot[dr * copy_cols..(dr + 1) * copy_cols];
+            scr.lines[dst_r].cells[dst_l..=dst_right].copy_from_slice(src_slice);
+            scr.lines[dst_r].repair_wide_edges(dst_l, dst_right, Cell::EMPTY);
+            scr.lines[dst_r].dirty = true;
+        }
+    }
+
+    fn handle_decrqcra(&mut self, params: &CsiParams) {
+        let pid = params.get(0);
+        // params[1] = page
+        let Some((top, left, bottom, right)) = self.resolve_rect(
+            params.param(2, 1),
+            params.param(3, 1),
+            params.get(4),
+            params.get(5),
+        ) else {
+            self.emit_response(&format!("\x1bP{pid}!~0000\x1b\\"));
+            return;
+        };
+        let scr = self.active_screen();
+        let mut checksum: u16 = 0;
+        for r in top..=bottom {
+            for c in left..=right {
+                let cell = scr.lines[r].cells[c];
+                if cell.is_wide_spacer() {
+                    continue;
+                }
+                if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                    for ch in self.graphemes.get(cell.codepoint).chars() {
+                        checksum = checksum.wrapping_add((ch as u32 & 0xFFFF) as u16);
+                    }
+                } else {
+                    let v = if cell.codepoint == 0 {
+                        b' ' as u16
+                    } else {
+                        (cell.codepoint & 0xFFFF) as u16
+                    };
+                    checksum = checksum.wrapping_add(v);
+                }
+            }
+        }
+        self.emit_response(&format!("\x1bP{pid}!~{checksum:04X}\x1b\\"));
     }
 
     // --- Erase Helpers ------------------------------------------------------
@@ -595,6 +1005,7 @@ impl Terminal {
         let scr = self.active_screen_mut();
         scr.cursor.style = style;
         scr.cursor.style_id = style_id;
+        self.maybe_compact_tables();
     }
 
     // --- DEC Private Modes, Kitty Keyboard Protocol & Cursor Shape ----------
@@ -665,6 +1076,8 @@ impl Terminal {
                         MouseEncoding::X10
                     };
                 }
+                1007 => self.modes.alternate_scroll = enabled,
+                1016 => self.modes.sgr_pixel_mouse = enabled,
                 1048 => {
                     if enabled {
                         self.save_cursor();
@@ -676,6 +1089,7 @@ impl Terminal {
                 2004 => self.modes.bracketed_paste = enabled,
                 2026 => self.set_synchronized_output(enabled),
                 2027 => self.modes.grapheme_cluster_mode = enabled,
+                2031 => self.modes.color_scheme_updates = enabled,
                 2048 => self.modes.in_band_resize = enabled,
                 _ => {}
             }
@@ -730,20 +1144,39 @@ impl Terminal {
 
     fn handle_decrqm(&mut self, mode: usize, is_private: bool) {
         if !is_private {
+            let enabled = match mode {
+                4 => Some(self.modes.insert_mode),
+                20 => Some(self.modes.line_feed_new_line_mode),
+                _ => None,
+            };
+            let state = match enabled {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            };
+            self.emit_response(&format!("\x1b[{mode};{state}$y"));
             return;
         }
         let enabled = match mode {
             1 => Some(self.modes.application_cursor_keys),
             6 => Some(self.modes.origin_mode),
             7 => Some(self.modes.auto_wrap),
+            9 => Some(self.modes.mouse_tracking == MouseTrackingMode::X10),
+            12 => Some(self.modes.cursor_blink),
             25 => Some(self.modes.cursor_visible),
+            47 | 1047 | 1049 => Some(self.modes.alternate_screen),
             69 => Some(self.modes.left_right_margin_mode),
+            1000 => Some(self.modes.mouse_tracking == MouseTrackingMode::Normal),
+            1002 => Some(self.modes.mouse_tracking == MouseTrackingMode::ButtonEvent),
+            1003 => Some(self.modes.mouse_tracking == MouseTrackingMode::AnyEvent),
             1004 => Some(self.modes.focus_events),
             1006 => Some(self.modes.mouse_encoding == MouseEncoding::Sgr),
-            1049 => Some(self.modes.alternate_screen),
+            1007 => Some(self.modes.alternate_scroll),
+            1016 => Some(self.modes.sgr_pixel_mouse),
             2004 => Some(self.modes.bracketed_paste),
             2026 => Some(self.modes.synchronized_output),
             2027 => Some(self.modes.grapheme_cluster_mode),
+            2031 => Some(self.modes.color_scheme_updates),
             2048 => Some(self.modes.in_band_resize),
             _ => None,
         };
@@ -792,11 +1225,15 @@ impl Terminal {
         self.modes.auto_wrap = true;
         self.modes.cursor_visible = true;
         self.modes.left_right_margin_mode = false;
+        self.modes.modify_other_keys = 0;
+        self.modes.rect_attr_extent = false;
+        self.charsets = CharsetState::default();
         let scr = self.active_screen_mut();
         scr.cursor.style = CellStyle::DEFAULT;
         scr.cursor.style_id = 0;
         scr.cursor.visible = true;
         scr.cursor.hyperlink_id = 0;
+        scr.cursor.protected = false;
         scr.reset_margins();
     }
 }

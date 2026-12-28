@@ -26,24 +26,96 @@ pub fn cell_width(ch: char) -> usize {
 }
 
 /// Returns `true` if `v` is a zero-width combining mark, invisible formatter, variation selector,
-/// ZWJ, or emoji Fitzpatrick skin-tone modifier.
+/// ZWJ, emoji Fitzpatrick skin-tone modifier, or emoji tag character.
 #[inline(always)]
 pub fn is_zero_width(v: u32) -> bool {
     matches!(
         v,
         0x0300..=0x036F       // Combining Diacritical Marks
+            | 0x0483..=0x0489 // Cyrillic combining marks
+            | 0x0591..=0x05BD // Hebrew accents / points
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A // Arabic honorifics
+            | 0x064B..=0x065F // Arabic harakat
+            | 0x0670          // Arabic superscript alef
+            | 0x06D6..=0x06DC // Arabic small high marks
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0902 // Devanagari combining signs
+            | 0x093A
+            | 0x093C
+            | 0x0941..=0x0948
+            | 0x094D          // Devanagari virama
+            | 0x0951..=0x0957
+            | 0x0E31          // Thai combining vowels/tones
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
             | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
             | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
             | 0x200B..=0x200F // ZWSP, ZWNJ, ZWJ, LRM, RLM
             | 0x202A..=0x202E // Bidi embeddings
             | 0x2060..=0x206F // Word joiner & invisible operators
-            | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
+            | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols (incl. U+20E3 keycap)
             | 0xFE00..=0xFE0F // Variation Selectors (VS1..VS16)
             | 0xFE20..=0xFE2F // Combining Half Marks
             | 0xFEFF          // BOM / ZWNBSP
             | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin-tone modifiers
+            | 0xE0020..=0xE007F // Emoji Tag characters (subdivision flags)
             | 0xE0100..=0xE01EF // Variation Selectors Supplement
     )
+}
+
+/// Returns `true` if `ch` is a Unicode Regional Indicator Symbol (`U+1F1E6..=U+1F1FF`),
+/// pairs of which combine into a single 2-column flag emoji grapheme cluster.
+#[inline(always)]
+pub fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// Returns `true` if `ch` is a single-width Unicode emoji-capable symbol whose display
+/// width upgrades from 1 to 2 columns when followed by Variation Selector-16 (`U+FE0F`)
+/// under Mode 2027 grapheme cluster rules.
+#[inline(always)]
+pub fn is_vs16_upgradable(ch: char) -> bool {
+    let v = ch as u32;
+    matches!(
+        v,
+        0x0023 | 0x002A | 0x0030..=0x0039 // #, *, 0..9 (keycap sequences)
+            | 0x00A9 | 0x00AE             // © ®
+            | 0x203C | 0x2049             // ‼ ⁉
+            | 0x2122 | 0x2139             // ™ ℹ
+            | 0x2194..=0x2199             // ↔..↙
+            | 0x21A9..=0x21AA             // ↩ ↪
+            | 0x2328 | 0x23CF             // ⌨ ⏏
+            | 0x23ED..=0x23EF | 0x23F1..=0x23F2 | 0x23F8..=0x23FA
+            | 0x24C2                      // Ⓜ
+            | 0x25AA..=0x25AB | 0x25B6 | 0x25C0 | 0x25FB..=0x25FC
+            | 0x2600..=0x2604 | 0x260E | 0x2611 | 0x2618 | 0x261D | 0x2620
+            | 0x2622..=0x2623 | 0x2626 | 0x262A | 0x262E..=0x262F
+            | 0x2638..=0x263A | 0x2640 | 0x2642
+            | 0x265F..=0x2660 | 0x2663 | 0x2665..=0x2666 | 0x2668 | 0x267B | 0x267E
+            | 0x2692 | 0x2694..=0x2697 | 0x2699 | 0x269B..=0x269C
+            | 0x26A0 | 0x26A7 | 0x26B0..=0x26B1 | 0x26C8 | 0x26CF
+            | 0x26D1 | 0x26D3 | 0x26E9 | 0x26F0..=0x26F1 | 0x26F4 | 0x26F7..=0x26F9
+            | 0x2702 | 0x2708..=0x2709 | 0x270C..=0x270D | 0x270F | 0x2712
+            | 0x2714 | 0x2716 | 0x271D | 0x2721 | 0x2733..=0x2734
+            | 0x2744 | 0x2747 | 0x2763..=0x2764
+            | 0x27A1 | 0x2934..=0x2935 | 0x2B05..=0x2B07
+            | 0x3030 | 0x303D | 0x3297 | 0x3299
+    )
+}
+
+/// Returns `true` if `ch` can join onto a preceding grapheme cluster ending in ZWJ (`U+200D`).
+#[inline(always)]
+pub fn can_join_after_zwj(ch: char) -> bool {
+    let v = ch as u32;
+    // Extended pictographics, gender/symbol pictographs, and non-ASCII script joiners
+    // (e.g., family/profession emoji sequences, Devanagari/Arabic ZWJ sequences).
+    v >= 0x0600 && !ch.is_whitespace() && !ch.is_control()
 }
 
 /// Returns `true` if `v` is an East Asian Wide/Fullwidth or default-emoji-presentation

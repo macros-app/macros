@@ -330,10 +330,15 @@ impl RemoteTerminalState {
                     crate::terminal::TermUnderline::None
                 };
 
-                for ch in run.text.chars() {
-                    let w = ch.width().unwrap_or(1);
+                for g in
+                    unicode_segmentation::UnicodeSegmentation::graphemes(run.text.as_str(), true)
+                {
+                    let ch = g.chars().next().unwrap_or(' ');
+                    let w = unicode_width::UnicodeWidthStr::width(g).clamp(1, 2);
                     let wide = w == 2;
+                    let grapheme = (g.chars().count() > 1).then(|| g.to_string());
                     if ch != ' '
+                        || grapheme.is_some()
                         || bg.is_some()
                         || underline_style != crate::terminal::TermUnderline::None
                         || strikethrough
@@ -343,6 +348,7 @@ impl RemoteTerminalState {
                             col,
                             row: row_idx,
                             ch,
+                            grapheme,
                             fg,
                             bg,
                             bold,
@@ -354,7 +360,7 @@ impl RemoteTerminalState {
                             wide,
                         });
                     }
-                    col += w.max(1);
+                    col += w;
                 }
             }
         }

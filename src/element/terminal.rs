@@ -529,15 +529,17 @@ impl Element for TerminalElement {
                         };
                         let span = if wide { 2 } else { 1 };
                         let cell_bounds = cell_grid.cell_bounds(r, c, span);
-                        let display_ch = if emit_procedural_glyph(
-                            ch,
-                            cell_bounds,
-                            color,
-                            font_size,
-                            scale,
-                            &mut glyph_quads,
-                            &mut glyph_paths,
-                        ) {
+                        let grapheme_str = cell.and_then(|cell| cell.grapheme.as_deref());
+                        let display_ch = if grapheme_str.is_none()
+                            && emit_procedural_glyph(
+                                ch,
+                                cell_bounds,
+                                color,
+                                font_size,
+                                scale,
+                                &mut glyph_quads,
+                                &mut glyph_paths,
+                            ) {
                             ' '
                         } else {
                             ch
@@ -549,8 +551,9 @@ impl Element for TerminalElement {
                         if italic {
                             f.style = FontStyle::Italic;
                         }
+                        let run_len = grapheme_str.map_or_else(|| display_ch.len_utf8(), str::len);
                         let run = TextRun {
-                            len: display_ch.len_utf8(),
+                            len: run_len,
                             font: f,
                             color,
                             background_color: None,
@@ -561,9 +564,9 @@ impl Element for TerminalElement {
                             }),
                             letter_spacing: None,
                         };
-                        if wide || !display_ch.is_ascii() {
+                        if wide || grapheme_str.is_some() || !display_ch.is_ascii() {
                             // Flush any preceding ASCII segment, then anchor this
-                            // non-ASCII / wide glyph to its exact grid column so
+                            // non-ASCII / grapheme / wide glyph to its exact grid column so
                             // fallback fonts with non-`em` advances never drift
                             // subsequent columns off the monospace grid.
                             if !text.is_empty() {
@@ -575,11 +578,14 @@ impl Element for TerminalElement {
                                 shaped_rows
                                     .push((shaped, point(origin_x + em * seg_col as f32, y)));
                             }
-                            let shaped = window.text_system().shape_line(
-                                SharedString::from(display_ch.to_string()),
-                                font_size,
-                                &[run],
-                            );
+                            let cell_text = match grapheme_str {
+                                Some(s) => SharedString::from(s.to_string()),
+                                None => SharedString::from(display_ch.to_string()),
+                            };
+                            let shaped =
+                                window
+                                    .text_system()
+                                    .shape_line(cell_text, font_size, &[run]);
                             shaped_rows.push((shaped, point(origin_x + em * c as f32, y)));
                             if wide {
                                 skip_spacer = true;

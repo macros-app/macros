@@ -1139,3 +1139,213 @@ fn shell_integration_supports_pwsh_nushell_and_emits_osc133b_and_helpers() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn mode_2027_zwj_flags_vs16_and_combining_cap() {
+    let mut term = Terminal::new(20, 4, 10);
+
+    // ZWJ family emoji stays in a single 2-column cell.
+    term.feed_str("👨‍👩‍👧‍👦X");
+    assert_eq!(term.active_screen().cursor.col, 3);
+    let snap = term.snapshot(false);
+    let cell = snap.cell(0, 0, false).unwrap();
+    assert_eq!(cell.width, 2);
+    assert_eq!(cell.text, "👨‍👩‍👧‍👦");
+    assert_eq!(snap.cell(2, 0, false).unwrap().text, "X");
+
+    // Regional indicator flag pair combines into a single 2-column cell.
+    term.feed_str("\r\n🇺🇸Y");
+    assert_eq!(term.active_screen().cursor.col, 3);
+    let snap = term.snapshot(false);
+    let flag = snap.cell(0, 1, false).unwrap();
+    assert_eq!(flag.width, 2);
+    assert_eq!(flag.text, "🇺🇸");
+    assert_eq!(snap.cell(2, 1, false).unwrap().text, "Y");
+
+    // VS16 upgrades warning sign (⚠ U+26A0) from width 1 to width 2.
+    term.feed_str("\r\n⚠\u{FE0F}Z");
+    assert_eq!(term.active_screen().cursor.col, 3);
+    let snap = term.snapshot(false);
+    let warn = snap.cell(0, 2, false).unwrap();
+    assert_eq!(warn.width, 2);
+    assert_eq!(warn.text, "⚠\u{FE0F}");
+    assert_eq!(snap.cell(2, 2, false).unwrap().text, "Z");
+
+    // Combining mark bomb is capped at MAX_GRAPHEME_BYTES without panicking.
+    term.feed_str("\r\na");
+    for _ in 0..200 {
+        term.feed_str("\u{0301}");
+    }
+    let snap = term.snapshot(false);
+    let capped = snap.cell(0, 3, false).unwrap();
+    assert!(capped.text.len() <= 64);
+}
+
+#[test]
+fn dec_special_graphics_charsets_and_shift_controls() {
+    let mut term = Terminal::new(20, 4, 10);
+    // Designate G0 as DEC Special Graphics and draw a top border.
+    term.feed_str("\x1b(0lqqk\x1b(B ok");
+    assert_eq!(term.snapshot(false).row_text(0), "┌──┐ ok");
+
+    // G1 + SO/SI switching + DECSC/DECRC preservation (DECRC restores col 1 and G1).
+    term.feed_str("\r\n\x1b)0\x0ex\x1b7\x0fA\x1b8\x1b[Cx\x0fB");
+    assert_eq!(term.snapshot(false).row_text(1), "│A│B");
+
+    // UK charset maps '#' -> '£', and SS2 shifts a single char from G2.
+    term.feed_str("\r\n\x1b*A\x1bN##");
+    assert_eq!(term.snapshot(false).row_text(2), "£#");
+}
+
+#[test]
+fn decsca_selective_erase_and_rectangular_ops() {
+    let mut term = Terminal::new(10, 4, 10);
+    let replies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rcb = Arc::clone(&replies);
+    term.callbacks.on_response_bytes = Some(Box::new(move |b| {
+        rcb.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&b).into_owned());
+    }));
+
+    // Write unprotected "AB", protected "CD", unprotected "EF", then selective erase line.
+    term.feed_str("AB\x1b[1\"qCD\x1b[2\"qEF\x1b[?2K");
+    assert_eq!(term.snapshot(false).row_text(0), "  CD");
+
+    // DECFRA fills a 2x3 rectangle at rows 2..3, cols 2..4 with '#'.
+    term.feed_str("\x1b[35;2;2;3;4$x");
+    assert_eq!(term.snapshot(false).row_text(1), " ###");
+    assert_eq!(term.snapshot(false).row_text(2), " ###");
+
+    // DECCRA copies rows 2..3, cols 2..4 to row 2, col 6.
+    term.feed_str("\x1b[2;2;3;4;1;2;6;1$v");
+    assert_eq!(term.snapshot(false).row_text(1), " ### ###");
+    assert_eq!(term.snapshot(false).row_text(2), " ### ###");
+
+    // DECRQCRA checksum for row 2, cols 2..4 ('#' = 0x23 * 3 = 0x69).
+    term.feed_str("\x1b[7;1;2;2;2;4*y");
+    // DECERA erases rows 2..3, cols 2..4.
+    term.feed_str("\x1b[2;2;3;4$z");
+    assert_eq!(term.snapshot(false).row_text(1), "     ###");
+
+    let out = replies.lock().unwrap().join("");
+    assert!(
+        out.contains("\x1bP7!~0069\x1b\\"),
+        "expected DECRQCRA checksum 0069, got {out:?}"
+    );
+}
+
+#[test]
+fn decic_decdc_column_insert_delete_respects_wide_chars() {
+    let mut term = Terminal::new(8, 2, 10);
+    term.feed_str("A日B\r\nC한D");
+    // Cursor at row 1, col 1 -> insert 1 column across both rows.
+    term.feed_str("\x1b[1;2H\x1b[1'}");
+    assert_eq!(term.snapshot(false).row_text(0), "A 日B");
+    assert_eq!(term.snapshot(false).row_text(1), "C 한D");
+
+    // Delete 1 column at col 1 -> restores original alignment.
+    term.feed_str("\x1b[1'~");
+    assert_eq!(term.snapshot(false).row_text(0), "A日B");
+    assert_eq!(term.snapshot(false).row_text(1), "C한D");
+}
+
+#[test]
+fn decrqm_decrqss_xtgettcap_color_scheme_title_stack_and_modify_other_keys() {
+    let mut term = Terminal::new(80, 24, 10);
+    let replies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rcb = Arc::clone(&replies);
+    term.callbacks.on_response_bytes = Some(Box::new(move |b| {
+        rcb.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&b).into_owned());
+    }));
+
+    // ANSI DECRQM (IRM=4) + private DECRQM (2031, 1007).
+    term.feed_str("\x1b[4h\x1b[4$p\x1b[?2031h\x1b[?2031$p\x1b[?1007$p");
+    // Color scheme DSR (default dark background -> 1).
+    term.feed_str("\x1b[?996n");
+    // SGR + DECRQSS "m" + DECSCA + DECRQSS "\"q".
+    term.feed_str("\x1b[1;3;4:3;38:2::10:20:30m\x1bP$qm\x1b\\\x1b[1\"q\x1bP$q\"q\x1b\\");
+    // XTGETTCAP for Smulx (536d756c78) and Su (5375).
+    term.feed_str("\x1bP+q5375;536d756c78\x1b\\");
+
+    let joined = replies.lock().unwrap().join("");
+    assert!(
+        joined.contains("\x1b[4;1$y"),
+        "ANSI DECRQM missing: {joined:?}"
+    );
+    assert!(
+        joined.contains("\x1b[?2031;1$y"),
+        "2031 DECRQM missing: {joined:?}"
+    );
+    assert!(
+        joined.contains("\x1b[?1007;2$y"),
+        "1007 DECRQM missing: {joined:?}"
+    );
+    assert!(
+        joined.contains("\x1b[?997;1n"),
+        "996n dark reply missing: {joined:?}"
+    );
+    assert!(
+        joined.contains("\x1bP1$r0;1;3;4:3;38:2::10:20:30m\x1b\\"),
+        "DECRQSS m reply mismatch: {joined:?}"
+    );
+    assert!(
+        joined.contains("\x1bP1$r1\"q\x1b\\"),
+        "DECRQSS DECSCA reply mismatch: {joined:?}"
+    );
+    assert!(
+        joined.contains("\x1bP1+r5375=31\x1b\\"),
+        "XTGETTCAP Su missing: {joined:?}"
+    );
+    assert!(
+        joined.contains("\x1bP1+r536d756c78="),
+        "XTGETTCAP Smulx missing: {joined:?}"
+    );
+
+    // XTWINOPS 22/23 title stack.
+    term.feed_str("\x1b]2;Outer\x07\x1b[22;2t\x1b]2;Inner\x07");
+    assert_eq!(term.title, "Inner");
+    term.feed_str("\x1b[23;2t");
+    assert_eq!(term.title, "Outer");
+
+    // XTMODKEYS (`CSI > 4 ; 2 m`) + InputEncoder fallback.
+    term.feed_str("\x1b[>4;2m");
+    assert_eq!(term.modes.modify_other_keys, 2);
+    let ev = KeyEvent::new(TerminalKey::Enter, KeyModifiers::SHIFT);
+    assert_eq!(
+        InputEncoder::encode_key(&ev, &term.modes, KittyKeyboardFlags::EMPTY),
+        b"\x1b[27;2;13~"
+    );
+    term.feed_str("\x1b[>4m");
+    assert_eq!(term.modes.modify_other_keys, 0);
+}
+
+#[test]
+fn table_compaction_reclaims_dead_entries_and_preserves_live_cells() {
+    let mut term = Terminal::new(20, 4, 4);
+    for i in 0..5000 {
+        term.feed_str(&format!(
+            "\x1b]8;;https://example.com/{i}\x07e\u{0301}\x1b]8;;\x07\r\n"
+        ));
+    }
+    // Live grid + scrollback has at most 8 lines (8 graphemes + 8 links), so automatic GC
+    // must keep tables well below the 5000 total entries ever created.
+    assert!(
+        term.graphemes.len() < 2000,
+        "graphemes not compacted: {}",
+        term.graphemes.len()
+    );
+    assert!(
+        term.hyperlinks.len() < 2000,
+        "hyperlinks not compacted: {}",
+        term.hyperlinks.len()
+    );
+    // Live last row still holds its grapheme and hyperlink intact.
+    let snap = term.snapshot(false);
+    let last_link_row = snap.rows - 2;
+    let cell = snap.cell(0, last_link_row, false).unwrap();
+    assert_eq!(cell.text, "e\u{0301}");
+    assert!(cell.hyperlink.is_some());
+}

@@ -94,6 +94,14 @@ impl GraphemeTable {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.len() <= 1
+    }
+
     pub fn store(&mut self, text: String) -> u32 {
         let id = self.entries.len() as u32;
         self.entries.push(text);
@@ -155,6 +163,14 @@ impl HyperlinkTable {
             links: vec![None],
             index_map: HashMap::new(),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.links.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.links.len() <= 1
     }
 
     pub fn intern(&mut self, link: Hyperlink) -> u16 {

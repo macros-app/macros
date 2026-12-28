@@ -18,7 +18,7 @@ use crate::event::ProgressState;
 use crate::grid::{CursorShape, PromptMark};
 use crate::kitty_graphics::KittyGraphicsCommand;
 use crate::parser::CsiParams;
-use crate::style::TerminalRgb;
+use crate::style::{CellStyle, StyleFlags, TerminalColor, TerminalRgb, UnderlineStyle};
 use crate::terminal::Terminal;
 
 impl Terminal {
@@ -127,12 +127,21 @@ impl Terminal {
         if intermediates == *b"$" && final_byte == b'q' {
             let selector = String::from_utf8_lossy(payload);
             match selector.as_ref() {
-                "m" => self.emit_response("\x1bP1$r0m\x1b\\"),
+                "m" => {
+                    let sgr = format_sgr_style(self.active_screen().cursor.style);
+                    self.emit_response(&format!("\x1bP1$r{sgr}m\x1b\\"));
+                }
                 "r" => {
                     let scr = self.active_screen();
                     let top = scr.scroll_top + 1;
                     let bot = scr.scroll_bottom + 1;
                     self.emit_response(&format!("\x1bP1$r{top};{bot}r\x1b\\"));
+                }
+                "s" => {
+                    let scr = self.active_screen();
+                    let left = scr.scroll_left + 1;
+                    let right = scr.scroll_right + 1;
+                    self.emit_response(&format!("\x1bP1$r{left};{right}s\x1b\\"));
                 }
                 " q" => {
                     let cur = self.active_screen().cursor;
@@ -145,6 +154,14 @@ impl Terminal {
                         (CursorShape::Bar, false) => 6,
                     };
                     self.emit_response(&format!("\x1bP1$r{code} q\x1b\\"));
+                }
+                "\"q" => {
+                    let code = if self.active_screen().cursor.protected {
+                        1
+                    } else {
+                        2
+                    };
+                    self.emit_response(&format!("\x1bP1$r{code}\"q\x1b\\"));
                 }
                 _ => self.emit_response("\x1bP0$r\x1b\\"),
             }
@@ -192,6 +209,7 @@ impl Terminal {
         }
         let id = self.hyperlinks.intern(Hyperlink::new(link_id, uri));
         self.active_screen_mut().cursor.hyperlink_id = id;
+        self.maybe_compact_tables();
     }
 
     /// Handle ConEmu / Windows Terminal / Ghostty `OSC 9;4;<state>[;<progress>]`
@@ -621,11 +639,81 @@ fn parse_x11_channel(s: &str) -> Option<u8> {
     }
 }
 
+fn format_sgr_style(style: CellStyle) -> String {
+    let mut parts: Vec<String> = vec!["0".to_string()];
+    if style.flags.contains(StyleFlags::BOLD) {
+        parts.push("1".to_string());
+    }
+    if style.flags.contains(StyleFlags::FAINT) {
+        parts.push("2".to_string());
+    }
+    if style.flags.contains(StyleFlags::ITALIC) {
+        parts.push("3".to_string());
+    }
+    match style.underline_style {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => parts.push("4".to_string()),
+        UnderlineStyle::Double => parts.push("4:2".to_string()),
+        UnderlineStyle::Curly => parts.push("4:3".to_string()),
+        UnderlineStyle::Dotted => parts.push("4:4".to_string()),
+        UnderlineStyle::Dashed => parts.push("4:5".to_string()),
+    }
+    if style.flags.contains(StyleFlags::BLINK) {
+        parts.push("5".to_string());
+    }
+    if style.flags.contains(StyleFlags::INVERSE) {
+        parts.push("7".to_string());
+    }
+    if style.flags.contains(StyleFlags::INVISIBLE) {
+        parts.push("8".to_string());
+    }
+    if style.flags.contains(StyleFlags::STRIKETHROUGH) {
+        parts.push("9".to_string());
+    }
+    if style.flags.contains(StyleFlags::OVERLINE) {
+        parts.push("53".to_string());
+    }
+    match style.foreground {
+        TerminalColor::Default => {}
+        TerminalColor::Palette(idx @ 0..=7) => parts.push(format!("{}", 30 + idx)),
+        TerminalColor::Palette(idx @ 8..=15) => parts.push(format!("{}", 90 + (idx - 8))),
+        TerminalColor::Palette(idx) => parts.push(format!("38:5:{idx}")),
+        TerminalColor::Rgb(r, g, b) => parts.push(format!("38:2::{r}:{g}:{b}")),
+    }
+    match style.background {
+        TerminalColor::Default => {}
+        TerminalColor::Palette(idx @ 0..=7) => parts.push(format!("{}", 40 + idx)),
+        TerminalColor::Palette(idx @ 8..=15) => parts.push(format!("{}", 100 + (idx - 8))),
+        TerminalColor::Palette(idx) => parts.push(format!("48:5:{idx}")),
+        TerminalColor::Rgb(r, g, b) => parts.push(format!("48:2::{r}:{g}:{b}")),
+    }
+    match style.underline_color {
+        TerminalColor::Default => {}
+        TerminalColor::Palette(idx) => parts.push(format!("58:5:{idx}")),
+        TerminalColor::Rgb(r, g, b) => parts.push(format!("58:2::{r}:{g}:{b}")),
+    }
+    parts.join(";")
+}
+
 fn terminfo_capability(name: &str) -> Option<&'static str> {
     match name {
         "TN" => Some("xterm-256color"),
-        "RGB" | "Tc" => Some(""),
+        "RGB" | "Tc" | "Sync" => Some(""),
+        "Su" => Some("1"),
         "colors" => Some("256"),
+        "Smulx" => Some("\x1b[4:%p1%dm"),
+        "Setulc" => Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm"),
+        "Ms" => Some("\x1b]52;%p1%s;%p2%s\x07"),
+        "Smxx" => Some("\x1b[9m"),
+        "Rmxx" => Some("\x1b[29m"),
+        "sitm" => Some("\x1b[3m"),
+        "ritm" => Some("\x1b[23m"),
+        "Ss" => Some("\x1b[%p1%d q"),
+        "Se" => Some("\x1b[2 q"),
+        "Cs" => Some("\x1b]12;%p1%s\x07"),
+        "Cr" => Some("\x1b]112\x07"),
+        "kbs" => Some("\x7f"),
+        "query-os-name" => Some(std::env::consts::OS),
         _ => None,
     }
 }

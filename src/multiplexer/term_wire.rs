@@ -193,16 +193,18 @@ pub fn snapshot_rows_and_marks(
                 continue;
             }
             let style = snap.styles.get(cell.style_id);
-            let ch = if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
-                ' '
+            let cluster = if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
+                " "
             } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
-                snap.graphemes
-                    .get(cell.codepoint)
-                    .chars()
-                    .next()
-                    .unwrap_or(' ')
+                let s = snap.graphemes.get(cell.codepoint);
+                if s.is_empty() { " " } else { s }
             } else {
+                ""
+            };
+            let single_ch = if cluster.is_empty() {
                 char::from_u32(cell.codepoint).unwrap_or(' ')
+            } else {
+                ' '
             };
 
             let (fg, fg_ansi) = encode_term_color(snap, style.foreground);
@@ -224,7 +226,7 @@ pub fn snapshot_rows_and_marks(
                 | (u8::from(style.flags.contains(StyleFlags::INVERSE)) << 4)
                 | (u8::from(style.flags.contains(StyleFlags::STRIKETHROUGH)) << 5);
 
-            let is_plain_blank = ch == ' '
+            let is_plain_blank = (cluster == " " || (cluster.is_empty() && single_ch == ' '))
                 && bg.is_none()
                 && bg_ansi.is_none()
                 && underline_style == 0
@@ -239,11 +241,15 @@ pub fn snapshot_rows_and_marks(
                 push_term_run(&mut runs, &pad, None, None, None, None, 0, 0, None, false);
                 pending_spaces = 0;
             }
-            let mut s = String::new();
-            s.push(ch);
+            let mut single_buf = [0u8; 4];
+            let cell_str = if cluster.is_empty() {
+                single_ch.encode_utf8(&mut single_buf)
+            } else {
+                cluster
+            };
             push_term_run(
                 &mut runs,
-                &s,
+                cell_str,
                 fg,
                 bg,
                 fg_ansi,

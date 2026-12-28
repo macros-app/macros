@@ -292,6 +292,99 @@ impl ScrollbackRing {
         }
         out
     }
+
+    /// Visits every live scrollback row mutably in chronological order.
+    pub fn for_each_mut(&mut self, mut f: impl FnMut(&mut GridRow)) {
+        for i in 0..self.count {
+            if let Some(row) = self.get_mut(i) {
+                f(row);
+            }
+        }
+    }
+}
+
+/// Active G0–G3 character set designation (VT100 / VT220).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Charset {
+    #[default]
+    Ascii,
+    /// DEC Special Character and Line Drawing Set (`ESC ( 0`).
+    DecSpecialGraphics,
+    /// UK National Replacement Character Set (`ESC ( A`, maps `#` to `£`).
+    Uk,
+}
+
+impl Charset {
+    /// Translates an ASCII printable character through this character set.
+    #[inline(always)]
+    pub const fn map(self, ch: char) -> char {
+        match self {
+            Self::Ascii => ch,
+            Self::Uk => {
+                if ch == '#' {
+                    '£'
+                } else {
+                    ch
+                }
+            }
+            Self::DecSpecialGraphics => match ch {
+                '_' => ' ',
+                '`' => '◆',
+                'a' => '▒',
+                'b' => '␉',
+                'c' => '␌',
+                'd' => '␍',
+                'e' => '␊',
+                'f' => '°',
+                'g' => '±',
+                'h' => '␤',
+                'i' => '␋',
+                'j' => '┘',
+                'k' => '┐',
+                'l' => '┌',
+                'm' => '└',
+                'n' => '┼',
+                'o' => '⎺',
+                'p' => '⎻',
+                'q' => '─',
+                'r' => '⎼',
+                's' => '⎽',
+                't' => '├',
+                'u' => '┤',
+                'v' => '┴',
+                'w' => '┬',
+                'x' => '│',
+                'y' => '≤',
+                'z' => '≥',
+                '{' => 'π',
+                '|' => '≠',
+                '}' => '£',
+                '~' => '·',
+                _ => ch,
+            },
+        }
+    }
+}
+
+/// G0–G3 character set bank, active GL slot (`SO`/`SI`/`LS2`/`LS3`), and single shift (`SS2`/`SS3`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CharsetState {
+    pub g: [Charset; 4],
+    pub active: u8,
+    pub single_shift: Option<u8>,
+}
+
+impl CharsetState {
+    #[inline(always)]
+    pub const fn is_plain_ascii(self) -> bool {
+        self.single_shift.is_none() && matches!(self.g[(self.active & 3) as usize], Charset::Ascii)
+    }
+
+    #[inline(always)]
+    pub fn map_char(&mut self, ch: char) -> char {
+        let slot = self.single_shift.take().unwrap_or(self.active) & 3;
+        self.g[slot as usize].map(ch)
+    }
 }
 
 /// Terminal cursor visual shape (`DECSCUSR`).
@@ -344,6 +437,7 @@ pub struct SavedCursor {
     pub pending_wrap: bool,
     pub origin_mode: bool,
     pub auto_wrap: bool,
+    pub charsets: CharsetState,
 }
 
 /// Manages one terminal screen (primary screen with scrollback + reflow, or alternate screen

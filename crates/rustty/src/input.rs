@@ -249,6 +249,13 @@ impl InputEncoder {
         let mod_code = mods.xterm_code();
         let has_mods = !mods.is_empty();
 
+        // xterm `modifyOtherKeys` (`CSI > 4 ; m`) fallback when Kitty Keyboard is inactive.
+        if modes.modify_other_keys > 0 && has_mods {
+            if let Some(bytes) = Self::encode_modify_other_keys(event, modes.modify_other_keys) {
+                return bytes;
+            }
+        }
+
         let encode_cursor = |letter: char| -> Vec<u8> {
             if has_mods {
                 format!("\x1b[1;{mod_code}{letter}").into_bytes()
@@ -453,6 +460,46 @@ impl InputEncoder {
         } else {
             b"\x1b[O".to_vec()
         }
+    }
+
+    fn encode_modify_other_keys(event: &KeyEvent, level: u8) -> Option<Vec<u8>> {
+        let mods = event.modifiers;
+        let mod_code = mods.xterm_code();
+        let non_shift = mods.difference(KeyModifiers::SHIFT);
+        match event.key {
+            TerminalKey::Enter if !mods.is_empty() => {
+                Some(format!("\x1b[27;{mod_code};13~").into_bytes())
+            }
+            TerminalKey::Tab if !non_shift.is_empty() => {
+                Some(format!("\x1b[27;{mod_code};9~").into_bytes())
+            }
+            TerminalKey::Escape if !mods.is_empty() => {
+                Some(format!("\x1b[27;{mod_code};27~").into_bytes())
+            }
+            TerminalKey::Backspace if level >= 2 && !mods.is_empty() => {
+                Some(format!("\x1b[27;{mod_code};127~").into_bytes())
+            }
+            TerminalKey::Char(ch) if !non_shift.is_empty() => {
+                if level >= 2
+                    || (mods.contains(KeyModifiers::CONTROL) && mods.contains(KeyModifiers::SHIFT))
+                    || (mods.contains(KeyModifiers::CONTROL) && !ch.is_ascii_alphabetic())
+                {
+                    Some(format!("\x1b[27;{mod_code};{}~", ch as u32).into_bytes())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Encodes a DECSET 2031 color scheme update notification (`CSI ? 997 ; 1/2 n`).
+    pub fn encode_color_scheme(is_dark: bool, modes: &TerminalModes) -> Vec<u8> {
+        if !modes.color_scheme_updates {
+            return Vec::new();
+        }
+        let code = if is_dark { 1 } else { 2 };
+        format!("\x1b[?997;{code}n").into_bytes()
     }
 
     /// Encodes Mode 2048 in-band resize notification (`CSI 48 ; rows ; cols ; pxH ; pxW t`).

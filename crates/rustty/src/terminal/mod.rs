@@ -6,7 +6,7 @@ mod osc;
 use crate::cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::{ClipboardPolicy, TerminalConfiguration, TerminalTheme};
 use crate::event::{ProgressState, ShellEnv};
-use crate::grid::{GridRow, PromptMark, SavedCursor, ScreenBuffer};
+use crate::grid::{Charset, CharsetState, GridRow, PromptMark, SavedCursor, ScreenBuffer};
 use crate::input::{InputEncoder, KittyKeyboardFlags, KittyKeyboardStack};
 use crate::kitty_graphics::KittyGraphicsStore;
 use crate::modes::TerminalModes;
@@ -14,8 +14,17 @@ use crate::parser::{CsiParams, VtActionHandler, VtParser};
 use crate::selection::GridPoint;
 use crate::snapshot::TerminalSnapshot;
 use crate::style::{CellStyle, ColorPalette, StyleTable, TerminalColor};
-use crate::unicode_width::cell_width;
+use crate::unicode_width::{
+    can_join_after_zwj, cell_width, is_regional_indicator, is_vs16_upgradable,
+};
 use crate::url_detector::{SearchMatch, UrlDetector};
+
+/// Maximum UTF-8 byte length of a single cell's grapheme cluster (guards against combining-mark bombs).
+const MAX_GRAPHEME_BYTES: usize = 64;
+/// Maximum title stack depth for XTWINOPS `22`/`23`.
+const MAX_TITLE_STACK: usize = 32;
+/// Initial entry watermark before automatic table compaction runs.
+const INITIAL_GC_THRESHOLD: usize = 4096;
 
 type BytesCallback = Box<dyn FnMut(Vec<u8>) + Send>;
 type StringCallback = Box<dyn FnMut(String) + Send>;
@@ -76,6 +85,12 @@ pub struct Terminal {
 
     pub title: String,
     pub icon_title: String,
+    pub(crate) title_stack: Vec<String>,
+    pub(crate) icon_title_stack: Vec<String>,
+    pub(crate) charsets: CharsetState,
+    pub(crate) grapheme_gc_threshold: usize,
+    pub(crate) hyperlink_gc_threshold: usize,
+    pub(crate) style_gc_threshold: usize,
     pub working_directory: Option<String>,
     pub working_directory_host: Option<String>,
     pub last_command: Option<String>,
@@ -125,6 +140,12 @@ impl Terminal {
             alternate_kitty_keyboard: KittyKeyboardStack::new(),
             title: String::new(),
             icon_title: String::new(),
+            title_stack: Vec::new(),
+            icon_title_stack: Vec::new(),
+            charsets: CharsetState::default(),
+            grapheme_gc_threshold: INITIAL_GC_THRESHOLD,
+            hyperlink_gc_threshold: INITIAL_GC_THRESHOLD,
+            style_gc_threshold: INITIAL_GC_THRESHOLD * 2,
             working_directory: None,
             working_directory_host: None,
             last_command: None,
@@ -634,6 +655,12 @@ impl Terminal {
         self.graphics.clear();
         self.primary_kitty_keyboard.reset();
         self.alternate_kitty_keyboard.reset();
+        self.title_stack.clear();
+        self.icon_title_stack.clear();
+        self.charsets = CharsetState::default();
+        self.grapheme_gc_threshold = INITIAL_GC_THRESHOLD;
+        self.hyperlink_gc_threshold = INITIAL_GC_THRESHOLD;
+        self.style_gc_threshold = INITIAL_GC_THRESHOLD * 2;
         self.tab_stops = Self::default_tab_stops(c);
         self.last_printed_char = None;
         self.frozen_sync = None;
@@ -942,9 +969,139 @@ impl Terminal {
         }
     }
 
+    /// Compacts `styles`, `graphemes`, and `hyperlinks` by sweeping all live cells across
+    /// primary viewport, scrollback, alternate viewport, and cursors, freeing orphaned entries
+    /// so long-running sessions stay bounded in memory.
+    pub fn compact_tables(&mut self) {
+        let mut new_styles = StyleTable::new();
+        let mut new_graphemes = GraphemeTable::new();
+        let mut new_hyperlinks = HyperlinkTable::new();
+        let mut grapheme_map: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+
+        let remap_cell =
+            |cell: &mut Cell,
+             old_styles: &StyleTable,
+             old_graphemes: &GraphemeTable,
+             old_hyperlinks: &HyperlinkTable,
+             new_styles: &mut StyleTable,
+             new_graphemes: &mut GraphemeTable,
+             new_hyperlinks: &mut HyperlinkTable,
+             grapheme_map: &mut std::collections::HashMap<u32, u32>| {
+                if cell.style_id != 0 {
+                    let s = old_styles.get(cell.style_id);
+                    cell.style_id = new_styles.intern(s);
+                }
+                if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                    let old_id = cell.codepoint;
+                    let new_id = *grapheme_map.entry(old_id).or_insert_with(|| {
+                        let cluster = old_graphemes.get(old_id).to_string();
+                        new_graphemes.store(cluster)
+                    });
+                    cell.codepoint = new_id;
+                }
+                if cell.hyperlink_id != 0 {
+                    if let Some(link) = old_hyperlinks.get(cell.hyperlink_id) {
+                        cell.hyperlink_id = new_hyperlinks.intern(link.clone());
+                    } else {
+                        cell.hyperlink_id = 0;
+                        cell.flags.remove(CellFlags::HAS_HYPERLINK);
+                    }
+                }
+            };
+
+        let remap_screen =
+            |scr: &mut ScreenBuffer,
+             old_styles: &StyleTable,
+             old_graphemes: &GraphemeTable,
+             old_hyperlinks: &HyperlinkTable,
+             new_styles: &mut StyleTable,
+             new_graphemes: &mut GraphemeTable,
+             new_hyperlinks: &mut HyperlinkTable,
+             grapheme_map: &mut std::collections::HashMap<u32, u32>| {
+                scr.scrollback.for_each_mut(|row| {
+                    for cell in &mut row.cells {
+                        remap_cell(
+                            cell,
+                            old_styles,
+                            old_graphemes,
+                            old_hyperlinks,
+                            new_styles,
+                            new_graphemes,
+                            new_hyperlinks,
+                            grapheme_map,
+                        );
+                    }
+                });
+                for row in &mut scr.lines {
+                    for cell in &mut row.cells {
+                        remap_cell(
+                            cell,
+                            old_styles,
+                            old_graphemes,
+                            old_hyperlinks,
+                            new_styles,
+                            new_graphemes,
+                            new_hyperlinks,
+                            grapheme_map,
+                        );
+                    }
+                }
+                scr.cursor.style_id = new_styles.intern(scr.cursor.style);
+                if scr.cursor.hyperlink_id != 0 {
+                    if let Some(link) = old_hyperlinks.get(scr.cursor.hyperlink_id) {
+                        scr.cursor.hyperlink_id = new_hyperlinks.intern(link.clone());
+                    } else {
+                        scr.cursor.hyperlink_id = 0;
+                    }
+                }
+            };
+
+        remap_screen(
+            &mut self.primary_screen,
+            &self.styles,
+            &self.graphemes,
+            &self.hyperlinks,
+            &mut new_styles,
+            &mut new_graphemes,
+            &mut new_hyperlinks,
+            &mut grapheme_map,
+        );
+        remap_screen(
+            &mut self.alternate_screen,
+            &self.styles,
+            &self.graphemes,
+            &self.hyperlinks,
+            &mut new_styles,
+            &mut new_graphemes,
+            &mut new_hyperlinks,
+            &mut grapheme_map,
+        );
+
+        self.styles = new_styles;
+        self.graphemes = new_graphemes;
+        self.hyperlinks = new_hyperlinks;
+        self.grapheme_gc_threshold = (self.graphemes.len() * 2).max(INITIAL_GC_THRESHOLD);
+        self.hyperlink_gc_threshold = (self.hyperlinks.len() * 2)
+            .max(INITIAL_GC_THRESHOLD)
+            .min(60_000);
+        self.style_gc_threshold = (self.styles.len() * 2).max(INITIAL_GC_THRESHOLD * 2);
+    }
+
+    #[inline(always)]
+    pub(crate) fn maybe_compact_tables(&mut self) {
+        if self.graphemes.len() >= self.grapheme_gc_threshold
+            || self.hyperlinks.len() >= self.hyperlink_gc_threshold
+            || self.styles.len() >= self.style_gc_threshold
+        {
+            self.compact_tables();
+        }
+    }
+
     pub(crate) fn save_cursor(&mut self) {
         let origin = self.modes.origin_mode;
         let wrap = self.modes.auto_wrap;
+        let charsets = self.charsets;
         let scr = self.active_screen_mut();
         scr.saved_cursor = Some(SavedCursor {
             row: scr.cursor.row,
@@ -953,6 +1110,7 @@ impl Terminal {
             pending_wrap: scr.cursor.pending_wrap,
             origin_mode: origin,
             auto_wrap: wrap,
+            charsets,
         });
     }
 
@@ -970,6 +1128,7 @@ impl Terminal {
         scr.cursor.pending_wrap = saved.pending_wrap;
         self.modes.origin_mode = saved.origin_mode;
         self.modes.auto_wrap = saved.auto_wrap;
+        self.charsets = saved.charsets;
     }
 
     /// Background Color Erase (BCE): blank cells inherit non-default background color.
@@ -1054,33 +1213,47 @@ impl Terminal {
         }
     }
 
+    fn prev_cell_col(&self) -> Option<(usize, usize)> {
+        let scr = self.active_screen();
+        let row = scr.cursor.row;
+        let mut target_col = if scr.cursor.pending_wrap {
+            scr.cursor.col
+        } else {
+            scr.cursor.col.checked_sub(1)?
+        };
+        if target_col >= scr.cols() {
+            return None;
+        }
+        if scr.lines[row].cells[target_col].is_wide_spacer() && target_col > 0 {
+            target_col -= 1;
+        }
+        Some((row, target_col))
+    }
+
     fn attach_combining_char(&mut self, ch: char) {
+        let Some((row, target_col)) = self.prev_cell_col() else {
+            return;
+        };
+        let grapheme_mode = self.modes.grapheme_cluster_mode;
+        let lr_mode = self.modes.left_right_margin_mode;
         let scr = if self.modes.alternate_screen {
             &mut self.alternate_screen
         } else {
             &mut self.primary_screen
         };
-        let row = scr.cursor.row;
-        let mut target_col = if scr.cursor.pending_wrap {
-            scr.cursor.col
-        } else {
-            match scr.cursor.col.checked_sub(1) {
-                Some(c) => c,
-                None => return,
-            }
-        };
-        if target_col >= scr.cols() {
-            return;
-        }
-        if scr.lines[row].cells[target_col].is_wide_spacer() && target_col > 0 {
-            target_col -= 1;
-        }
+        let (_, right_edge) = scr.horizontal_bounds(lr_mode);
         let mut cell = scr.lines[row].cells[target_col];
         if cell.is_empty() {
             return;
         }
-        if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+        let base_first_char = if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+            let existing = self.graphemes.get(cell.codepoint);
+            if existing.len() + ch.len_utf8() > MAX_GRAPHEME_BYTES {
+                return;
+            }
+            let first = existing.chars().next();
             self.graphemes.append(ch, cell.codepoint);
+            first
         } else if let Some(base_ch) = char::from_u32(cell.codepoint) {
             let mut cluster = String::with_capacity(base_ch.len_utf8() + ch.len_utf8());
             cluster.push(base_ch);
@@ -1088,8 +1261,42 @@ impl Terminal {
             cell.codepoint = self.graphemes.store(cluster);
             cell.flags.insert(CellFlags::HAS_GRAPHEME);
             scr.lines[row].cells[target_col] = cell;
+            Some(base_ch)
+        } else {
+            None
+        };
+
+        // Mode 2027: Variation Selector-16 (`U+FE0F`) promotes single-width emoji-capable
+        // symbols (e.g. `⚠`, `❤`, `☀`) to 2 columns when space permits.
+        if grapheme_mode
+            && ch == '\u{FE0F}'
+            && !cell.is_wide()
+            && target_col < right_edge
+            && base_first_char.is_some_and(is_vs16_upgradable)
+        {
+            Self::clear_wide_pair_if_split(scr, row, target_col + 1);
+            let mut lead = scr.lines[row].cells[target_col];
+            lead.flags.insert(CellFlags::WIDE);
+            scr.lines[row].cells[target_col] = lead;
+            let spacer_flags = lead
+                .flags
+                .difference(CellFlags::WIDE)
+                .difference(CellFlags::HAS_GRAPHEME)
+                .union(CellFlags::WIDE_SPACER);
+            scr.lines[row].cells[target_col + 1] =
+                Cell::new(0, lead.style_id, spacer_flags, lead.hyperlink_id);
+            if scr.cursor.col == target_col + 1 && !scr.cursor.pending_wrap {
+                if target_col + 1 >= right_edge {
+                    scr.cursor.col = right_edge;
+                    scr.cursor.pending_wrap = true;
+                } else {
+                    scr.cursor.col = target_col + 2;
+                }
+            }
         }
+
         scr.lines[row].dirty = true;
+        self.maybe_compact_tables();
     }
 
     pub(crate) fn emit_response(&mut self, s: &str) {
@@ -1121,6 +1328,12 @@ impl VtActionHandler for Terminal {
     /// Ultra-fast batch writer for contiguous ASCII bytes (`0x20..=0x7E`) in ground state.
     fn print_ascii(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
+            return;
+        }
+        if !self.charsets.is_plain_ascii() {
+            for &b in bytes {
+                self.print_char(b as char);
+            }
             return;
         }
         let auto_wrap = self.modes.auto_wrap;
@@ -1199,10 +1412,51 @@ impl VtActionHandler for Terminal {
     }
 
     fn print_char(&mut self, ch: char) {
+        let ch = if ch.is_ascii() && !self.charsets.is_plain_ascii() {
+            self.charsets.map_char(ch)
+        } else {
+            ch
+        };
         let width = cell_width(ch);
         if width == 0 {
             self.attach_combining_char(ch);
             return;
+        }
+
+        // Mode 2027 grapheme cluster continuation:
+        // 1) ZWJ (`U+200D`) joins the next pictograph/script scalar into the preceding cluster.
+        // 2) Two consecutive Regional Indicators (`U+1F1E6..=U+1F1FF`) pair into one 2-col flag.
+        if self.modes.grapheme_cluster_mode
+            && let Some((prev_row, prev_col)) = self.prev_cell_col()
+        {
+            let prev_cell = self.active_screen().lines[prev_row].cells[prev_col];
+            if prev_cell.flags.contains(CellFlags::HAS_GRAPHEME) && can_join_after_zwj(ch) {
+                let cluster = self.graphemes.get(prev_cell.codepoint);
+                if cluster.ends_with('\u{200D}')
+                    && cluster.len() + ch.len_utf8() <= MAX_GRAPHEME_BYTES
+                {
+                    self.graphemes.append(ch, prev_cell.codepoint);
+                    self.active_screen_mut().lines[prev_row].dirty = true;
+                    return;
+                }
+            } else if is_regional_indicator(ch)
+                && !prev_cell.flags.contains(CellFlags::HAS_GRAPHEME)
+                && char::from_u32(prev_cell.codepoint).is_some_and(is_regional_indicator)
+            {
+                let first = char::from_u32(prev_cell.codepoint).unwrap();
+                let mut flag = String::with_capacity(first.len_utf8() + ch.len_utf8());
+                flag.push(first);
+                flag.push(ch);
+                let id = self.graphemes.store(flag);
+                let scr = self.active_screen_mut();
+                scr.lines[prev_row].cells[prev_col].codepoint = id;
+                scr.lines[prev_row].cells[prev_col]
+                    .flags
+                    .insert(CellFlags::HAS_GRAPHEME);
+                scr.lines[prev_row].dirty = true;
+                self.maybe_compact_tables();
+                return;
+            }
         }
 
         let auto_wrap = self.modes.auto_wrap;
@@ -1317,6 +1571,14 @@ impl VtActionHandler for Terminal {
                 scr.cursor.col = if lr { scr.scroll_left } else { 0 };
                 scr.cursor.pending_wrap = false;
             }
+            0x0E => {
+                // SO (Shift Out -> invoke G1 into GL)
+                self.charsets.active = 1;
+            }
+            0x0F => {
+                // SI (Shift In -> invoke G0 into GL)
+                self.charsets.active = 0;
+            }
             _ => {}
         }
     }
@@ -1343,11 +1605,29 @@ impl VtActionHandler for Terminal {
                     }
                 }
                 0x4D => self.reverse_index(),                  // 'M' RI
+                0x4E => self.charsets.single_shift = Some(2),  // 'N' SS2
+                0x4F => self.charsets.single_shift = Some(3),  // 'O' SS3
                 0x63 => self.hard_reset(),                     // 'c' RIS
+                0x6E => self.charsets.active = 2,              // 'n' LS2
+                0x6F => self.charsets.active = 3,              // 'o' LS3
                 0x3D => self.modes.application_keypad = true,  // '=' DECKPAM
                 0x3E => self.modes.application_keypad = false, // '>' DECKPNM
                 _ => {}
             }
+        } else if intermediates.len() == 1 && matches!(intermediates[0], b'(' | b')' | b'*' | b'+')
+        {
+            let bank = match intermediates[0] {
+                b'(' => 0,
+                b')' => 1,
+                b'*' => 2,
+                _ => 3,
+            };
+            let charset = match final_byte {
+                b'0' => Charset::DecSpecialGraphics,
+                b'A' => Charset::Uk,
+                _ => Charset::Ascii,
+            };
+            self.charsets.g[bank] = charset;
         } else if intermediates == *b"#" && final_byte == b'8' {
             // ESC # 8 (DECALN screen alignment test)
             let scr = self.active_screen_mut();
