@@ -346,6 +346,11 @@ struct Document {
     /// this buffer finishes while the buffer is not focused. Cleared once the
     /// user focuses this buffer or starts new processing in it.
     has_unread_completion: bool,
+    /// Set once an OS notification banner has been sent for this buffer while
+    /// Macros was unfocused. Cleared only when the user focuses/interacts with
+    /// the buffer or explicitly starts a new bound process, preventing repeat
+    /// OS banner spam from oscillating background agents or watchers.
+    banner_sent_since_focus: bool,
     /// `read-only-mode`: the text can't be changed (set on visiting a file we
     /// can't write).
     read_only: bool,
@@ -2930,6 +2935,7 @@ fn blank_document(
         highlighter: None,
         modified: false,
         has_unread_completion: false,
+        banner_sent_since_focus: false,
         read_only: false,
         hooks_ran: false,
         init_minors_done: std::collections::HashSet::new(),

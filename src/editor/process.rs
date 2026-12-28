@@ -38,6 +38,12 @@ pub(super) struct ProcessHandle {
     stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     /// Buffer whose kill also kills this process (`set-process-buffer`).
     buffer: Option<String>,
+    /// Wall-clock start time, used to enforce `terminal-notify-min-seconds`
+    /// for OS completion banners on bound subprocesses.
+    started_at: Instant,
+    /// Set when the process was explicitly killed/cancelled by the user so its
+    /// exit does not fire a completion notification.
+    killed: bool,
 }
 
 /// Lock a shared child, ignoring poison (a panicked holder can't corrupt it).
@@ -94,6 +100,7 @@ impl Editor {
     pub(super) fn set_process_buffer(&mut self, id: u64, name: String) {
         if let Some(doc) = self.doc_mut(&name) {
             doc.has_unread_completion = false;
+            doc.banner_sent_since_focus = false;
         }
         if let Some(h) = self.processes.get_mut(&id) {
             h.buffer = Some(name);
@@ -110,8 +117,9 @@ impl Editor {
     /// Terminate every process bound to buffer `name` (it's being killed). The
     /// exit callbacks still fire as each one is reaped.
     pub(super) fn kill_processes_for_buffer(&mut self, name: &str) {
-        for h in self.processes.values() {
+        for h in self.processes.values_mut() {
             if h.buffer.as_deref() == Some(name) {
+                h.killed = true;
                 terminate_gracefully(&h.child);
             }
         }
@@ -233,6 +241,8 @@ impl Editor {
                 child,
                 stdin,
                 buffer: None,
+                started_at: Instant::now(),
+                killed: false,
             },
         );
 
@@ -270,14 +280,26 @@ impl Editor {
                         ChildMsg::Exited(code) => {
                             // Already reaped by the worker: dropping the handle
                             // is a no-op signal-wise.
-                            let finished_buf = editor
+                            let finished = editor
                                 .processes
                                 .remove(&id)
-                                .and_then(|mut h| h.buffer.take());
-                            if let Some(buf_name) = finished_buf
+                                .map(|mut h| (h.buffer.take(), h.started_at, h.killed));
+                            if let Some((Some(buf_name), started_at, killed)) = finished
+                                && !killed
+                                && buf_name != "*shell*"
                                 && !editor.has_running_process_for_buffer(&buf_name)
                             {
-                                editor.on_buffer_processing_finished(&buf_name, cx);
+                                let min_secs = cx
+                                    .global::<crate::settings::Settings>()
+                                    .terminal_notify_min_seconds();
+                                let allow_os_banner = min_secs == 0
+                                    || started_at.elapsed() >= Duration::from_secs(min_secs as u64);
+                                editor.on_buffer_processing_finished_with_options(
+                                    &buf_name,
+                                    None,
+                                    allow_os_banner,
+                                    cx,
+                                );
                             }
                             if let Some(cb) = &on_exit {
                                 // Same as the Line branch: a process whose
@@ -314,7 +336,8 @@ impl Editor {
 
     /// Kill a live process; its reader thread then reports exit (Emacs `kill-process`).
     pub(super) fn kill_process(&mut self, id: u64) {
-        if let Some(handle) = self.processes.get(&id) {
+        if let Some(handle) = self.processes.get_mut(&id) {
+            handle.killed = true;
             // The child got its own process group at spawn — signal the group,
             // so a wrapper shell's children die too (not just the shell).
             handle.kill_now();
@@ -386,6 +409,8 @@ mod process_tests {
             child: child.clone(),
             stdin: None,
             buffer: Some("*shell*".into()),
+            started_at: Instant::now(),
+            killed: false,
         };
         assert!(!handle.exited());
         drop(handle);

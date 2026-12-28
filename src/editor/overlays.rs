@@ -618,7 +618,8 @@ impl Editor {
         self.blink.window_active = active;
         self.sync_terminal_focus();
         if active {
-            if std::mem::replace(&mut self.active.has_unread_completion, false) {
+            let had_banner = std::mem::replace(&mut self.active.banner_sent_since_focus, false);
+            if std::mem::replace(&mut self.active.has_unread_completion, false) || had_banner {
                 crate::notify::dismiss_completion_banner(cx, &self.active.name);
             }
             self.reset_blink(cx); // shown + restart the blink chain

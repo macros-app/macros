@@ -112,6 +112,10 @@ impl SettingsWindow {
                 settings.terminal_scrollback().to_string(),
             ),
             (
+                FieldId::TerminalNotifyMinSeconds,
+                settings.terminal_notify_min_seconds().to_string(),
+            ),
+            (
                 FieldId::TerminalPassthroughKeys,
                 settings.terminal_passthrough_keys().to_string(),
             ),
@@ -455,7 +459,28 @@ impl SettingsWindow {
             ),
         );
 
-        let interaction_rows = vec![clipboard_row, passthrough_row, split_row];
+        let notify_min_secs_row = setting_row(
+            p,
+            "Notification Min Duration (s)",
+            "Minimum shell command or build duration before sending an OS notification (0 – 3,600; 0 = always)",
+            self.is_overridden("terminal-notify-min-seconds", cx),
+            self.terminal_field_reset_btn(p, "terminal-notify-min-seconds", cx),
+            text_input(
+                self,
+                p,
+                FieldId::TerminalNotifyMinSeconds,
+                "10",
+                Some(120.),
+                cx,
+            ),
+        );
+
+        let interaction_rows = vec![
+            clipboard_row,
+            passthrough_row,
+            split_row,
+            notify_min_secs_row,
+        ];
 
         div()
             .flex()
@@ -508,6 +533,7 @@ mod tests {
             assert_eq!(view.fields[&FieldId::TerminalShell].text, "");
             assert_eq!(view.fields[&FieldId::TerminalTerm].text, "xterm-256color");
             assert_eq!(view.fields[&FieldId::TerminalScrollback].text, "10000");
+            assert_eq!(view.fields[&FieldId::TerminalNotifyMinSeconds].text, "10");
             assert_eq!(
                 view.fields[&FieldId::TerminalPassthroughKeys].text,
                 "alt-x alt-:"
@@ -534,6 +560,21 @@ mod tests {
                 .insert(FieldId::TerminalScrollback, TextFieldState::new("25000"));
             view.commit_field(FieldId::TerminalScrollback, cx);
             assert_eq!(cx.global::<Settings>().terminal_scrollback(), 25_000);
+
+            view.fields
+                .insert(FieldId::TerminalNotifyMinSeconds, TextFieldState::new("30"));
+            view.commit_field(FieldId::TerminalNotifyMinSeconds, cx);
+            assert_eq!(cx.global::<Settings>().terminal_notify_min_seconds(), 30);
+
+            // Out-of-range notification min duration reverts cleanly.
+            view.fields.insert(
+                FieldId::TerminalNotifyMinSeconds,
+                TextFieldState::new("9999"),
+            );
+            view.commit_field(FieldId::TerminalNotifyMinSeconds, cx);
+            assert_eq!(cx.global::<Settings>().terminal_notify_min_seconds(), 30);
+            assert_eq!(view.fields[&FieldId::TerminalNotifyMinSeconds].text, "30");
+            assert!(view.status_note.is_some());
 
             view.fields.insert(
                 FieldId::TerminalPassthroughKeys,

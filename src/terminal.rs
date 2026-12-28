@@ -377,6 +377,9 @@ pub struct Terminal {
     /// `running: true -> false` completion transitions reliably across both
     /// PTY events and quiet-idle timers.
     last_running_activity: bool,
+    /// Timestamp when [`Self::last_running_activity`] most recently transitioned
+    /// to `true`, providing a fallback duration for non-`OSC 133` commands.
+    running_started_at: Option<std::time::Instant>,
     /// Set once the child process has exited.
     pub exited: bool,
     session: TerminalSession,
@@ -384,6 +387,11 @@ pub struct Terminal {
     size: TermSize,
     /// Active OSC 99 notification focus policies keyed by notification id.
     osc99_focus_on_activate: HashMap<String, bool>,
+    /// `true` once the currently active AI agent has emitted a Kitty `OSC 99`
+    /// desktop notification, so Macros does not stack a duplicate generic
+    /// completion banner on top of the agent's own notifications. Reset when
+    /// the active agent changes or exits.
+    agent_uses_osc99: bool,
     image_cache: Mutex<HashMap<ImageCacheKey, CachedKittyImage>>,
     retired_images: Mutex<Vec<Arc<RenderImage>>>,
 }
@@ -526,6 +534,7 @@ impl Terminal {
             last_agent_text_hash: 0,
             last_fg_poll: Some(std::time::Instant::now()),
             last_running_activity: false,
+            running_started_at: None,
             exited: false,
             session,
             _observation: observation,
@@ -534,12 +543,16 @@ impl Terminal {
                 screen_lines,
             },
             osc99_focus_on_activate: HashMap::new(),
+            agent_uses_osc99: false,
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
         };
         term.record_foreground_command();
         term.sync_active_agent();
         term.last_running_activity = term.is_running_activity();
+        if term.last_running_activity {
+            term.running_started_at = Some(std::time::Instant::now());
+        }
         Ok(term)
     }
 
@@ -583,6 +596,8 @@ impl Terminal {
             PromptMark::CommandExecuted => {
                 self.command_running = true;
                 self.command_started_at = Some(std::time::Instant::now());
+                self.last_command_duration = None;
+                self.last_command_exit_code = None;
                 self.refresh_foreground_args(true);
                 None
             }
@@ -600,6 +615,14 @@ impl Terminal {
                 })
             }
             PromptMark::PromptStart => {
+                // If `CommandExecuted` fired without a matching `CommandFinished`
+                // (e.g. an interrupted prompt), clear stale command timing so we
+                // never reuse an earlier command's duration.
+                if self.command_running {
+                    self.command_started_at = None;
+                    self.last_command_duration = None;
+                    self.last_command_exit_code = None;
+                }
                 self.command_running = false;
                 self.current_command_reported = false;
                 self.refresh_foreground_args(true);
@@ -661,10 +684,13 @@ impl Terminal {
         self.agent_prompt.sync_agent(agent);
         self.agent_activity
             .sync_agent(agent, std::time::Instant::now());
-        if agent != prev && agent.is_some() {
-            let (out_gen, text_hash) = self.session.output_fingerprint();
-            self.last_agent_output_gen = out_gen;
-            self.last_agent_text_hash = text_hash;
+        if agent != prev {
+            self.agent_uses_osc99 = false;
+            if agent.is_some() {
+                let (out_gen, text_hash) = self.session.output_fingerprint();
+                self.last_agent_output_gen = out_gen;
+                self.last_agent_text_hash = text_hash;
+            }
         }
     }
 
@@ -761,12 +787,40 @@ impl Terminal {
     }
 
     /// Update the cached running state and return the transition when it
-    /// flips (`Some(true)` on idle → running, `Some(false)` on running → idle).
-    pub fn poll_running_transition(&mut self, now: std::time::Instant) -> Option<bool> {
+    /// flips (`Some((true, None))` on idle → running, `Some((false, elapsed))`
+    /// on running → idle with the elapsed wall time spent running).
+    pub fn poll_running_transition_with_elapsed(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<(bool, Option<std::time::Duration>)> {
         let now_running = self.is_running_activity_at(now);
         let prev = self.last_running_activity;
         self.last_running_activity = now_running;
-        (now_running != prev).then_some(now_running)
+        if now_running == prev {
+            return None;
+        }
+        if now_running {
+            self.running_started_at = Some(now);
+            Some((true, None))
+        } else {
+            let elapsed = self
+                .running_started_at
+                .take()
+                .map(|started| now.saturating_duration_since(started));
+            Some((false, elapsed))
+        }
+    }
+
+    /// Consume whether the latest AI agent completion transition was backed by
+    /// an explicit completion signal rather than a quiet-idle timeout.
+    pub fn take_agent_explicit_completion(&mut self) -> bool {
+        self.agent_activity.take_explicit_completion()
+    }
+
+    /// Whether the currently active AI agent has emitted `OSC 99` desktop
+    /// notifications in this session.
+    pub fn agent_uses_osc99(&self) -> bool {
+        self.agent_uses_osc99
     }
 
     /// Remaining duration before an active AI agent's quiet-idle deadline
@@ -892,7 +946,14 @@ impl Terminal {
         self.session.respond_to_clipboard_query(selection, text);
     }
 
+    pub fn mark_agent_uses_osc99(&mut self) {
+        if self.active_agent().is_some() {
+            self.agent_uses_osc99 = true;
+        }
+    }
+
     pub fn record_osc99_notification(&mut self, notif: &rustty::DesktopNotification) {
+        self.mark_agent_uses_osc99();
         if !notif.id.is_empty() {
             self.osc99_focus_on_activate
                 .insert(notif.id.clone(), notif.focus_on_activate);

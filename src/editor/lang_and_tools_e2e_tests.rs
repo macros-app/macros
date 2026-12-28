@@ -1215,6 +1215,185 @@ fn unread_completion_dot_and_os_notification_banner(cx: &mut TestAppContext) {
     settle(&ed, cx);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn os_notifications_dedupe_osc99_oscillation_and_short_commands(cx: &mut TestAppContext) {
+    let ed = setup(cx, "");
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"(make-terminal "" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let id = ed.read_with(cx, |e, _| *e.terminals.keys().next().expect("a terminal"));
+
+    // Put terminal into an idle AI-agent state.
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Command("claude".into()), cx);
+        e.on_terminal_event(id, TermEvent::Title("✳ Claude Code".into()), cx);
+        e.sync_terminal_activity_timer(id, cx);
+    });
+
+    // 1. Oscillating explicit completions while unfocused must fire only ONE OS
+    //    banner until the user focuses the buffer again.
+    ed.update(cx, |e, cx| {
+        e.set_window_active(false, cx);
+        e.on_terminal_event(
+            id,
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
+            cx,
+        );
+        e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
+        // Second cycle while still unfocused must NOT fire another OS banner.
+        e.on_terminal_event(
+            id,
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
+            cx,
+        );
+        e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
+        // Idle BEL while still unfocused must NOT fire another OS banner either.
+        e.on_terminal_event(id, TermEvent::Bell, cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        1,
+        "oscillating background agent must only emit one OS banner before refocus"
+    );
+
+    // Refocusing clears banner_sent_since_focus and dismisses the banner.
+    ed.update(cx, |e, cx| e.set_window_active(true, cx));
+    assert!(cx.delivered_system_notifications().is_empty());
+
+    // 2. OSC 99 while Macros is focused must NOT pop an OS banner (even with
+    //    default `Always` occasion), and suppresses duplicate generic completion
+    //    banners for that agent once unfocused.
+    let osc99_always = rustty::DesktopNotification {
+        id: "turn-1".into(),
+        title: "Claude".into(),
+        body: "Needs approval".into(),
+        occasion: rustty::NotificationOccasion::Always,
+        ..Default::default()
+    };
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Notification(osc99_always.clone()), cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        1,
+        "focused OSC 99 must not emit an OS notification banner"
+    );
+
+    // Now unfocus Macros: since this agent already emitted OSC 99, a generic
+    // OSC 9;4 / BEL completion must NOT fire a duplicate generic banner, while
+    // the agent's own OSC 99 banner DOES fire once.
+    ed.update(cx, |e, cx| {
+        e.set_window_active(false, cx);
+        e.on_terminal_event(
+            id,
+            TermEvent::Progress(rustty::ProgressState::Indeterminate),
+            cx,
+        );
+        e.on_terminal_event(id, TermEvent::Progress(rustty::ProgressState::Hidden), cx);
+        e.on_terminal_event(id, TermEvent::Bell, cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        1,
+        "generic completion banner must be suppressed for an OSC 99-capable agent"
+    );
+
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Notification(osc99_always.clone()), cx);
+    });
+    let notes = cx.shown_system_notifications();
+    assert_eq!(
+        notes.len(),
+        2,
+        "unfocused OSC 99 must deliver its OS banner"
+    );
+    assert_eq!(
+        crate::notify::parse_osc99_tag(notes[1].tag.as_ref()),
+        Some((id, "turn-1"))
+    );
+
+    // 3. `notify-on-finish = false` must also suppress OSC 99 OS banners.
+    ed.update(cx, |e, cx| {
+        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+            s.set(
+                "notify-on-finish".into(),
+                crate::settings::OptionValue::Bool(false),
+            );
+        });
+        e.on_terminal_event(id, TermEvent::Notification(osc99_always), cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        2,
+        "notify-on-finish = false must suppress OSC 99 banners too"
+    );
+
+    // 4. Short non-agent shell commands (including those without OSC 133;D
+    //    duration) must NOT bypass `terminal-notify-min-seconds` (default 10s).
+    ed.update(cx, |e, cx| {
+        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+            s.set(
+                "notify-on-finish".into(),
+                crate::settings::OptionValue::Bool(true),
+            );
+        });
+        e.set_window_active(true, cx);
+        e.on_terminal_event(id, TermEvent::Exit, cx);
+    });
+    settle(&ed, cx);
+
+    // Spawn a shell-like terminal and run a sub-second OSC 133 command while unfocused.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(r#"(make-terminal "" "/bin/sh" (list) "/tmp")"#, cx);
+    });
+    settle(&ed, cx);
+    let sh_id = ed.read_with(cx, |e, _| {
+        *e.terminals
+            .keys()
+            .find(|&&k| k != id)
+            .expect("shell terminal")
+    });
+    ed.update(cx, |e, cx| {
+        e.set_window_active(false, cx);
+        e.on_terminal_event(sh_id, TermEvent::Command("ls".into()), cx);
+        e.on_terminal_event(
+            sh_id,
+            TermEvent::Prompt(rustty::PromptMark::CommandExecuted),
+            cx,
+        );
+        e.on_terminal_event(
+            sh_id,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            cx,
+        );
+        // PromptStart without CommandFinished after a quick command must also not fire.
+        e.on_terminal_event(
+            sh_id,
+            TermEvent::Prompt(rustty::PromptMark::CommandExecuted),
+            cx,
+        );
+        e.on_terminal_event(
+            sh_id,
+            TermEvent::Prompt(rustty::PromptMark::PromptStart),
+            cx,
+        );
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        2,
+        "sub-second shell commands must not emit OS notification banners"
+    );
+
+    // Clean up shell terminal.
+    ed.update(cx, |e, cx| e.on_terminal_event(sh_id, TermEvent::Exit, cx));
+    settle(&ed, cx);
+}
+
 /// Lisp reindent leaves multi-line string content alone — including a docstring
 /// line that starts with `(`, which must not be taken for a top-level form.
 #[gpui::test]

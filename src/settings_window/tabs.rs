@@ -74,6 +74,7 @@ impl SettingsWindow {
         let split_action = settings.split_action_for(None);
         let magit_display_mode = settings.magit_display_mode().to_string();
         let auto_update = settings.auto_update();
+        let notify_on_finish = settings.notify_on_finish();
         let server = settings.server();
         let auto_revert = settings.auto_revert();
 
@@ -264,6 +265,14 @@ impl SettingsWindow {
         );
 
         let services_rows = vec![
+            self.bool_row(
+                p,
+                "notify-on-finish",
+                "Desktop Notifications",
+                "Send OS notification banners when background builds, long commands, or agents finish while Macros is unfocused",
+                notify_on_finish,
+                cx,
+            ),
             self.bool_row(
                 p,
                 "auto-update",

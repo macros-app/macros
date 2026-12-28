@@ -1520,6 +1520,10 @@ pub struct AgentActivityTracker {
     suppress_output_until: Option<Instant>,
     startup_grace_until: Option<Instant>,
     burst_first_at: Option<Instant>,
+    /// `true` when the most recent transition to idle was driven by an explicit
+    /// completion signal (`OSC 9;4` clearing, title spinner stopping / idle
+    /// marker, or `BEL`), as opposed to the 2s heuristic quiet timeout.
+    last_completion_explicit: bool,
 }
 
 impl AgentActivityTracker {
@@ -1535,6 +1539,7 @@ impl AgentActivityTracker {
             self.suppress_output_until = None;
             self.burst_first_at = None;
             self.startup_grace_until = agent.map(|_| now + AGENT_STARTUP_GRACE);
+            self.last_completion_explicit = false;
         }
     }
 
@@ -1545,6 +1550,7 @@ impl AgentActivityTracker {
         self.suppress_output_until = None;
         self.startup_grace_until = None;
         self.burst_first_at = None;
+        self.last_completion_explicit = false;
     }
 
     /// Record an `OSC 9;4` terminal progress state change.
@@ -1557,12 +1563,14 @@ impl AgentActivityTracker {
             self.suppress_output_until = None;
             self.startup_grace_until = None;
             self.burst_first_at = None;
+            self.last_completion_explicit = false;
         } else {
             self.osc_progress_active = false;
             self.title_spinner_active = false;
             self.active_until = None;
             self.burst_first_at = None;
             self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
+            self.last_completion_explicit = true;
         }
     }
 
@@ -1576,12 +1584,14 @@ impl AgentActivityTracker {
             self.suppress_output_until = None;
             self.startup_grace_until = None;
             self.burst_first_at = None;
+            self.last_completion_explicit = false;
         } else {
             let was_spinning = std::mem::replace(&mut self.title_spinner_active, false);
             if was_spinning || title_has_idle_marker(title) {
                 self.active_until = None;
                 self.burst_first_at = None;
                 self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
+                self.last_completion_explicit = true;
             }
         }
     }
@@ -1596,6 +1606,14 @@ impl AgentActivityTracker {
         self.active_until = None;
         self.burst_first_at = None;
         self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
+        self.last_completion_explicit = true;
+    }
+
+    /// Consume whether the latest completion transition came from an explicit
+    /// completion signal (`OSC 9;4`, title spinner/idle marker, or `BEL`)
+    /// rather than the 2s heuristic output-quiet timeout.
+    pub fn take_explicit_completion(&mut self) -> bool {
+        std::mem::replace(&mut self.last_completion_explicit, false)
     }
 
     /// Record user keyboard input processed by [`AgentPromptTracker`].
@@ -1608,6 +1626,7 @@ impl AgentActivityTracker {
             self.startup_grace_until = None;
             self.burst_first_at = None;
             self.active_until = Some(now + AGENT_IDLE_TIMEOUT);
+            self.last_completion_explicit = false;
         } else if outcome.empty_or_short_submit {
             // Do not immediately flash dots on a blank Enter or `n` rejection,
             // but lift echo suppression so subsequent agent streaming after a
@@ -1653,6 +1672,7 @@ impl AgentActivityTracker {
         }
         if self.active_until.is_some_and(|until| now < until) {
             self.active_until = Some(now + AGENT_IDLE_TIMEOUT);
+            self.last_completion_explicit = false;
             return;
         }
         if self.startup_grace_until.is_some_and(|until| now < until) {
@@ -1663,6 +1683,7 @@ impl AgentActivityTracker {
                 if now.saturating_duration_since(first) >= AGENT_BURST_MIN_SPACING {
                     self.burst_first_at = None;
                     self.active_until = Some(now + AGENT_IDLE_TIMEOUT);
+                    self.last_completion_explicit = false;
                 }
             }
             _ => {
@@ -2418,5 +2439,43 @@ mod tests {
             Some(AiAgent::Antigravity)
         );
         assert_eq!(detect_agent_from_program("htop"), None);
+    }
+
+    #[test]
+    fn agent_activity_distinguishes_explicit_completion_from_quiet_timeout() {
+        let t0 = Instant::now();
+        let mut activity = AgentActivityTracker::default();
+        activity.sync_agent(Some(AiAgent::Claude), t0);
+
+        // Heuristic burst activity that merely times out after AGENT_IDLE_TIMEOUT
+        // must NOT report an explicit completion signal.
+        let t_burst = t0 + AGENT_STARTUP_GRACE + Duration::from_millis(100);
+        activity.on_output(t_burst);
+        activity.on_output(t_burst + AGENT_BURST_MIN_SPACING + Duration::from_millis(10));
+        assert!(activity.is_processing(t_burst + Duration::from_millis(200)));
+        assert!(!activity.is_processing(t_burst + AGENT_IDLE_TIMEOUT + Duration::from_secs(1)));
+        assert!(!activity.take_explicit_completion());
+
+        // Explicit OSC 9;4 completion sets explicit completion once.
+        let t_osc = t_burst + Duration::from_secs(5);
+        activity.on_osc_progress(rustty::ProgressState::Indeterminate, t_osc);
+        activity.on_osc_progress(
+            rustty::ProgressState::Hidden,
+            t_osc + Duration::from_secs(1),
+        );
+        assert!(activity.take_explicit_completion());
+        assert!(!activity.take_explicit_completion());
+
+        // Title spinner → idle title sets explicit completion.
+        let t_title = t_osc + Duration::from_secs(5);
+        activity.on_title_changed("⠋ Working", t_title);
+        activity.on_title_changed("✳ Done", t_title + Duration::from_secs(1));
+        assert!(activity.take_explicit_completion());
+
+        // BEL while processing sets explicit completion.
+        let t_bell = t_title + Duration::from_secs(5);
+        activity.on_title_changed("⠋ Working", t_bell);
+        activity.on_bell(t_bell + Duration::from_secs(1));
+        assert!(activity.take_explicit_completion());
     }
 }

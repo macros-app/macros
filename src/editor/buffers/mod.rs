@@ -219,6 +219,7 @@ impl Editor {
         let left = std::mem::replace(&mut self.active, doc).name;
         if self.blink.window_active {
             self.active.has_unread_completion = false;
+            self.active.banner_sent_since_focus = false;
         }
         // A keyboard selection belongs to the buffer just left.
         self.special_select_drop();

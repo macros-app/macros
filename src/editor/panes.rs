@@ -942,6 +942,7 @@ impl Editor {
             }
         }
         self.active.has_unread_completion = false;
+        self.active.banner_sent_since_focus = false;
         crate::notify::dismiss_completion_banner(cx, name);
         cx.notify();
         true

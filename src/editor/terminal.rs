@@ -379,7 +379,11 @@ impl Editor {
             t.selection_clear(); // typing dismisses any mouse selection
             t.scroll_to_bottom();
             let agent_cmd_changed = t.record_input_bytes(&bytes);
+            let buf_name = t.buffer_name.clone();
             t.input(bytes);
+            if let Some(doc) = self.doc_mut(&buf_name) {
+                doc.banner_sent_since_focus = false;
+            }
             if agent_cmd_changed {
                 self.maybe_auto_rename_terminal(id);
             }
@@ -1088,41 +1092,57 @@ impl Editor {
             })
     }
 
+    /// Whether any Macros window (this editor, another workspace window,
+    /// Settings, About, …) currently has OS focus.
+    pub(super) fn is_app_active(&self, cx: &gpui::App) -> bool {
+        self.blink.window_active
+            || cx
+                .active_window()
+                .is_some_and(|active| Some(active) != self.window_handle)
+    }
+
     /// Mark `buffer_name` as having an unread completion when it is not
     /// currently focused, and send an OS notification banner (without any
-    /// Dock/taskbar bounce) when the Macros window itself is inactive.
+    /// Dock/taskbar bounce) when Macros itself is unfocused.
+    #[cfg(test)]
     pub(super) fn on_buffer_processing_finished(
         &mut self,
         buffer_name: &str,
         cx: &mut Context<Self>,
     ) {
-        self.on_buffer_processing_finished_with_body(buffer_name, None, cx);
+        self.on_buffer_processing_finished_with_options(buffer_name, None, true, cx);
     }
 
-    fn on_buffer_processing_finished_with_body(
+    pub(super) fn on_buffer_processing_finished_with_options(
         &mut self,
         buffer_name: &str,
         custom_body: Option<String>,
+        allow_os_banner: bool,
         cx: &mut Context<Self>,
     ) {
         let window_active = self.blink.window_active;
         if window_active && self.active.name == buffer_name {
             return;
         }
+        let app_active = self.is_app_active(cx);
         let Some(doc) = self.doc_mut(buffer_name) else {
             return;
         };
         let newly_unread = !doc.has_unread_completion;
+        let already_notified = doc.banner_sent_since_focus;
         doc.has_unread_completion = true;
         let display_name = doc
             .remote
             .as_deref()
             .map_or(doc.name.as_str(), |r| r.remote_name.as_str())
             .to_string();
-        if newly_unread
-            && !window_active
+        if allow_os_banner
+            && newly_unread
+            && !already_notified
+            && !app_active
             && cx.global::<crate::settings::Settings>().notify_on_finish()
         {
+            doc.banner_sent_since_focus = true;
             let body = custom_body.unwrap_or_else(|| format!("{display_name} finished"));
             crate::notify::send_completion_banner(cx, buffer_name, crate::notify::APP_NAME, &body);
         }
@@ -1132,41 +1152,62 @@ impl Editor {
     /// Observe any running-state transition on terminal `id`:
     /// - idle → running clears any stale unread completion dot on its buffer;
     /// - running → idle marks an unread completion (and fires an OS banner if
-    ///   the Macros window is unfocused). For normal shell commands, respects
-    ///   `terminal-notify-min-seconds` and formats command + status + duration.
+    ///   Macros is unfocused). Normal shell commands require a known duration
+    ///   meeting `terminal-notify-min-seconds`; AI agents only fire OS banners
+    ///   on explicit completion signals (`OSC 9;4`, title spinner/idle marker,
+    ///   or `BEL`) and defer to `OSC 99` when the agent emits its own banners.
     fn reconcile_terminal_activity(&mut self, id: u64, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let min_secs = cx
             .global::<crate::settings::Settings>()
             .terminal_notify_min_seconds();
-        let (buf_name, transition, is_agent, cmd, exit_code, duration) = {
+        let (
+            buf_name,
+            transition,
+            is_agent,
+            explicit_completion,
+            agent_uses_osc99,
+            cmd,
+            exit_code,
+            duration,
+        ) = {
             let Some(t) = self.terminals.get_mut(&id) else {
                 return;
             };
-            let tr = t.poll_running_transition(now);
+            let tr = t.poll_running_transition_with_elapsed(now);
+            let is_agent = t.active_agent().is_some();
+            let explicit = if is_agent && matches!(tr, Some((false, _))) {
+                t.take_agent_explicit_completion()
+            } else {
+                false
+            };
             (
                 t.buffer_name.clone(),
                 tr,
-                t.active_agent().is_some(),
+                is_agent,
+                explicit,
+                t.agent_uses_osc99(),
                 t.last_command.clone(),
                 t.last_command_exit_code,
                 t.last_command_duration,
             )
         };
         match transition {
-            Some(true) => {
+            Some((true, _)) => {
+                let app_active = self.is_app_active(cx);
                 let was_unread = self
                     .doc_mut(&buf_name)
                     .is_some_and(|doc| std::mem::replace(&mut doc.has_unread_completion, false));
-                if was_unread {
+                if was_unread && app_active {
                     crate::notify::dismiss_completion_banner(cx, &buf_name);
                 }
             }
-            Some(false) => {
+            Some((false, running_elapsed)) => {
+                let effective_dur = duration.or(running_elapsed);
                 if !is_agent
-                    && let Some(dur) = duration
                     && min_secs > 0
-                    && dur < std::time::Duration::from_secs(min_secs as u64)
+                    && !effective_dur
+                        .is_some_and(|d| d >= std::time::Duration::from_secs(min_secs as u64))
                 {
                     return;
                 }
@@ -1176,14 +1217,20 @@ impl Editor {
                         Some(code) => format!("✗ exit {code}"),
                         None => "finished".to_string(),
                     };
-                    let dur_part = duration
+                    let dur_part = effective_dur
                         .map(|d| format!(" ({}s)", d.as_secs()))
                         .unwrap_or_default();
                     Some(format!("{cmd} — {status}{dur_part}"))
                 } else {
                     None
                 };
-                self.on_buffer_processing_finished_with_body(&buf_name, custom_body, cx);
+                let allow_os_banner = !is_agent || (explicit_completion && !agent_uses_osc99);
+                self.on_buffer_processing_finished_with_options(
+                    &buf_name,
+                    custom_body,
+                    allow_os_banner,
+                    cx,
+                );
             }
             None => {}
         }
@@ -1327,19 +1374,25 @@ impl Editor {
                 }
             }
             TermEvent::Bell => {
-                let mut idle_agent_buf: Option<String> = None;
+                let mut idle_agent: Option<(String, bool)> = None;
                 if let Some(t) = self.terminals.get_mut(&id) {
                     let was_running = t.is_running_activity();
                     t.record_bell();
                     // An AI agent ringing BEL while already idle (e.g. awaiting
                     // approval) should still surface an unread completion dot
-                    // and OS notification banner when unfocused.
+                    // and (unless the agent manages its own OSC 99 banners) an
+                    // OS notification banner when unfocused.
                     if !was_running && !t.exited && t.active_agent().is_some() {
-                        idle_agent_buf = Some(t.buffer_name.clone());
+                        idle_agent = Some((t.buffer_name.clone(), !t.agent_uses_osc99()));
                     }
                 }
-                if let Some(buf_name) = idle_agent_buf {
-                    self.on_buffer_processing_finished(&buf_name, cx);
+                if let Some((buf_name, allow_os_banner)) = idle_agent {
+                    self.on_buffer_processing_finished_with_options(
+                        &buf_name,
+                        None,
+                        allow_os_banner,
+                        cx,
+                    );
                 }
             }
             TermEvent::WorkingDirectory(dir) => {
@@ -1414,21 +1467,37 @@ impl Editor {
                 }
             }
             TermEvent::Notification(notif) => {
-                let window_active = self.blink.window_active;
-                let is_active_term = self.active_terminal_id() == Some(id);
-                let should_show = match notif.occasion {
-                    rustty::NotificationOccasion::Always => true,
-                    rustty::NotificationOccasion::Unfocused => !window_active,
-                    rustty::NotificationOccasion::Invisible => !window_active || !is_active_term,
-                };
-                if should_show && let Some(t) = self.terminals.get_mut(&id) {
-                    t.record_osc99_notification(&notif);
-                    let fallback = if t.title.is_empty() {
-                        crate::notify::APP_NAME
+                let app_active = self.is_app_active(cx);
+                let is_active_term =
+                    self.blink.window_active && self.active_terminal_id() == Some(id);
+                let should_show_os =
+                    !app_active && cx.global::<crate::settings::Settings>().notify_on_finish();
+                let Some((buf_name, fallback)) = self.terminals.get_mut(&id).map(|t| {
+                    if should_show_os {
+                        t.record_osc99_notification(&notif);
                     } else {
-                        t.title.as_str()
+                        t.mark_agent_uses_osc99();
+                    }
+                    let fallback = if t.title.is_empty() {
+                        crate::notify::APP_NAME.to_string()
+                    } else {
+                        t.title.clone()
                     };
-                    crate::notify::send_terminal_notification(cx, id, &notif, fallback);
+                    (t.buffer_name.clone(), fallback)
+                }) else {
+                    return;
+                };
+                if !is_active_term && let Some(doc) = self.doc_mut(&buf_name) {
+                    doc.has_unread_completion = true;
+                }
+                if should_show_os {
+                    if let Some(doc) = self.doc_mut(&buf_name) {
+                        doc.banner_sent_since_focus = true;
+                    }
+                    // Replace any earlier generic completion banner for this
+                    // terminal so the richer OSC 99 banner never stacks with it.
+                    crate::notify::dismiss_completion_banner(cx, &buf_name);
+                    crate::notify::send_terminal_notification(cx, id, &notif, &fallback);
                 }
             }
             TermEvent::NotificationClose(notif_id) => {

@@ -1112,6 +1112,7 @@ pub(super) enum FieldId {
     TerminalShell,
     TerminalTerm,
     TerminalScrollback,
+    TerminalNotifyMinSeconds,
     TerminalPassthroughKeys,
     LspFilter,
     LspCommand,
@@ -1142,6 +1143,7 @@ impl FieldId {
             Self::TerminalShell => "terminal-shell".into(),
             Self::TerminalTerm => "terminal-term".into(),
             Self::TerminalScrollback => "terminal-scrollback".into(),
+            Self::TerminalNotifyMinSeconds => "terminal-notify-min-seconds".into(),
             Self::TerminalPassthroughKeys => "terminal-passthrough-keys".into(),
             Self::LspFilter => "lsp-filter".into(),
             Self::LspCommand => "lsp-command".into(),
@@ -1985,6 +1987,28 @@ impl SettingsWindow {
                     let cur = cx.global::<Settings>().terminal_scrollback();
                     self.fields.insert(
                         FieldId::TerminalScrollback,
+                        TextFieldState::new(cur.to_string()),
+                    );
+                }
+            }
+            FieldId::TerminalNotifyMinSeconds => {
+                if let Ok(secs) = value.parse::<i64>()
+                    && (0..=3_600).contains(&secs)
+                {
+                    apply_option_all_windows(
+                        "terminal-notify-min-seconds",
+                        OptionValue::Int(secs),
+                        cx,
+                    );
+                    self.status_note = None;
+                } else {
+                    self.status_note = Some(StatusNote::Info(
+                        "Notification minimum duration must be a number between 0 and 3,600 seconds"
+                            .into(),
+                    ));
+                    let cur = cx.global::<Settings>().terminal_notify_min_seconds();
+                    self.fields.insert(
+                        FieldId::TerminalNotifyMinSeconds,
                         TextFieldState::new(cur.to_string()),
                     );
                 }
