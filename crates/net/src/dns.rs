@@ -89,7 +89,7 @@ pub fn dns_resolve_impl(host: &str, rtype: &str) -> Result<Vec<String>, String> 
 /// Read a (possibly compression-pointer-following) domain name starting at
 /// `pos`; returns the dotted name and the offset just past the name *in the
 /// original stream* (pointers don't advance the outer cursor past the pointer).
-fn dns_read_name(msg: &[u8], mut pos: usize) -> Result<(String, usize), String> {
+pub fn dns_read_name(msg: &[u8], mut pos: usize) -> Result<(String, usize), String> {
     let mut labels = Vec::new();
     let mut jumped = false;
     let mut next = pos;
@@ -132,7 +132,7 @@ fn dns_read_name(msg: &[u8], mut pos: usize) -> Result<(String, usize), String> 
 /// Parse the answer section, returning the records matching `qtype` formatted
 /// as text (A/AAAA as addresses; CNAME/NS/PTR as names; MX/SRV keep their
 /// numeric fields; TXT concatenates its character-strings).
-fn dns_parse_answers(msg: &[u8], qtype: u16) -> Result<Vec<String>, String> {
+pub fn dns_parse_answers(msg: &[u8], qtype: u16) -> Result<Vec<String>, String> {
     if msg.len() < 12 {
         return Err("short response".into());
     }

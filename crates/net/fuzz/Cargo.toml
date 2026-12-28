@@ -1,0 +1,36 @@
+[package]
+name = "net-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+net = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "dns_parser"
+path = "fuzz_targets/dns_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_parser"
+path = "fuzz_targets/http_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_framing"
+path = "fuzz_targets/ws_framing.rs"
+test = false
+doc = false
+bench = false

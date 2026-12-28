@@ -101,7 +101,7 @@ pub fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
 }
 
 /// Resolve a `Location` redirect header against the current URL.
-fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, String> {
+pub fn resolve_redirect(base: &ParsedUrl, location: &str) -> Result<String, String> {
     let loc = location.trim();
     if loc.contains("://") {
         return Ok(loc.to_string());
@@ -281,70 +281,89 @@ impl HttpAgent {
         // streams that pause between chunks are not aborted.
         let _ = sock.tcp().set_read_timeout(None);
 
-        let mut lines = head_str.split("\r\n");
-        let status_line = lines.next().ok_or("empty HTTP response")?;
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
-
-        let mut resp_headers = Vec::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                resp_headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-            }
-        }
-
-        let is_chunked = resp_headers
-            .iter()
-            .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
-        let is_gzip = resp_headers
-            .iter()
-            .any(|(k, v)| k == "content-encoding" && v.to_ascii_lowercase().contains("gzip"));
-        let content_length = if is_chunked {
-            None
-        } else {
-            resp_headers
-                .iter()
-                .find(|(k, _)| k == "content-length")
-                .and_then(|(_, v)| v.parse::<u64>().ok())
-        };
-
-        let no_body = method.eq_ignore_ascii_case("HEAD")
-            || (100..200).contains(&status)
-            || status == 204
-            || status == 304;
-
-        let prefixed = PrefixedReader {
-            prefix: leftover,
-            pos: 0,
-            inner: sock,
-        };
-
-        let raw_body: Box<dyn Read + Send> = if no_body {
-            Box::new(io::empty())
-        } else if is_chunked {
-            Box::new(ChunkedReader::new(prefixed))
-        } else if let Some(len) = content_length {
-            Box::new(prefixed.take(len))
-        } else {
-            Box::new(prefixed)
-        };
-
-        let reader: Box<dyn Read + Send> = if is_gzip && !no_body {
-            Box::new(flate2::read::GzDecoder::new(raw_body))
-        } else {
-            raw_body
-        };
-
-        Ok(HttpResponse {
-            status,
-            headers: resp_headers,
-            content_length: if is_gzip { None } else { content_length },
-            reader,
-        })
+        parse_response_from_head(method, &head_str, leftover, sock)
     }
+}
+
+/// Parse an HTTP/1.1 response (status line, headers, and streaming body) from
+/// any `Read + Send + 'static` stream.
+pub fn read_response<R: Read + Send + 'static>(
+    method: &str,
+    mut reader: R,
+) -> Result<HttpResponse, String> {
+    let (head_str, leftover) = read_response_head(&mut reader)?;
+    parse_response_from_head(method, &head_str, leftover, reader)
+}
+
+fn parse_response_from_head<R: Read + Send + 'static>(
+    method: &str,
+    head_str: &str,
+    leftover: Vec<u8>,
+    inner: R,
+) -> Result<HttpResponse, String> {
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().ok_or("empty HTTP response")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+
+    let mut resp_headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+
+    let is_chunked = resp_headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    let is_gzip = resp_headers
+        .iter()
+        .any(|(k, v)| k == "content-encoding" && v.to_ascii_lowercase().contains("gzip"));
+    let content_length = if is_chunked {
+        None
+    } else {
+        resp_headers
+            .iter()
+            .find(|(k, _)| k == "content-length")
+            .and_then(|(_, v)| v.parse::<u64>().ok())
+    };
+
+    let no_body = method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304;
+
+    let prefixed = PrefixedReader {
+        prefix: leftover,
+        pos: 0,
+        inner,
+    };
+
+    let raw_body: Box<dyn Read + Send> = if no_body {
+        Box::new(io::empty())
+    } else if is_chunked {
+        Box::new(ChunkedReader::new(prefixed))
+    } else if let Some(len) = content_length {
+        Box::new(prefixed.take(len))
+    } else {
+        Box::new(prefixed)
+    };
+
+    let reader: Box<dyn Read + Send> = if is_gzip && !no_body {
+        Box::new(flate2::read::GzDecoder::new(raw_body))
+    } else {
+        raw_body
+    };
+
+    Ok(HttpResponse {
+        status,
+        headers: resp_headers,
+        content_length: if is_gzip { None } else { content_length },
+        reader,
+    })
 }
 
 /// An HTTP/1.1 response with streaming body reader.
