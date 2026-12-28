@@ -145,15 +145,19 @@ pub fn configure_window_options(opts: &mut WindowOptions, glass: bool) {
 }
 
 /// Apply the current `liquid-glass` backdrop mode (and dark/light appearance
-/// polarity for native macOS Liquid Glass / vibrancy) live to an open
-/// [`Window`].
+/// polarity for native macOS Liquid Glass / vibrancy and Windows DWM Mica)
+/// live to an open [`Window`].
 pub fn apply_window_background(window: &Window, glass: bool, dark: bool) {
     window.set_background_appearance(window_background_appearance(glass));
     #[cfg(target_os = "macos")]
     {
         macos::sync_backdrop(window, glass, dark);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::sync_backdrop(window, glass, dark);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = dark;
     }
@@ -1064,6 +1068,95 @@ mod macos {
         effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
         effect.setState(NSVisualEffectState::FollowsWindowActiveState);
         Retained::into_super(effect)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::ffi::c_void;
+
+    use gpui::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    /// Windows 10 20H1 (build 19041) and Windows 11 immersive dark mode attribute.
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    /// Windows 10 1809–1909 fallback attribute ID before 20H1.
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    /// Windows 11 22H2+ (build 22621) system backdrop attribute.
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    /// `DWMSBT_NONE`: disable the system backdrop material.
+    const DWMSBT_NONE: u32 = 1;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    /// Sync Windows DWM dark-mode polarity (and backdrop teardown when Liquid
+    /// Glass is disabled) with the active Macros theme.
+    ///
+    /// `gpui_ce_windows` sets `DWMWA_USE_IMMERSIVE_DARK_MODE` solely from the
+    /// Windows OS light/dark preference. When Windows is in Light Mode and
+    /// Macros uses a dark theme (or vice versa), Windows 11 Mica renders with
+    /// the opposite polarity (`#F3F3F3` Light Mica behind dark translucent
+    /// chrome, washing the title bar and bottom status line out to light gray).
+    /// Matching `DWMWA_USE_IMMERSIVE_DARK_MODE` to `dark` keeps Mica and the
+    /// native 1px window border aligned with Macros's active theme.
+    pub(super) fn sync_backdrop(window: &Window, glass: bool, dark: bool) {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as *mut c_void;
+        let dark_flag: i32 = i32::from(dark);
+
+        // SAFETY: `gpui_ce_windows` returns the live Win32 `HWND` for the open
+        // window; `dark_flag` is a valid 4-byte Win32 `BOOL` (`i32`) matching
+        // `cb_attribute = size_of::<i32>()`.
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark_flag).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if hr < 0 {
+            // Older Windows 10 (1809–1909) used attribute 19 before 20 was standardized.
+            // SAFETY: Same live `HWND` and 4-byte `BOOL` argument as above.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&raw const dark_flag).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+
+        if !glass {
+            // `gpui_ce_windows`'s `WindowBackgroundAppearance::Opaque` only
+            // resets the legacy `SetWindowCompositionAttribute`, leaving
+            // `DWMWA_SYSTEMBACKDROP_TYPE` set to Mica if glass was toggled off
+            // live. Clear it explicitly (harmless E_INVALIDARG on < 22621).
+            let none = DWMSBT_NONE;
+            // SAFETY: Live `HWND` and 4-byte `DWM_SYSTEMBACKDROP_TYPE` (`u32`).
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&raw const none).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
     }
 }
 

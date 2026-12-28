@@ -399,8 +399,14 @@ impl Render for Workspace {
         if self.window_appearance_observer.is_none() {
             self.window_appearance_observer = Some(cx.observe_window_appearance(
                 window,
-                |_workspace, window, cx| {
+                |workspace, window, cx| {
+                    // On Windows, `gpui_ce_windows` resets DWM dark mode to the
+                    // OS preference right after notifying appearance observers,
+                    // so invalidate `last_glass` and repaint to re-sync DWM
+                    // polarity with the active Macros theme.
+                    workspace.last_glass = None;
                     crate::settings_window::sync_system_theme_all_windows(window.appearance(), cx);
+                    cx.notify();
                 },
             ));
         }

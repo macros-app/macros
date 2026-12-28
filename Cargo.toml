@@ -176,6 +176,12 @@ objc2-app-kit = { version = "0.3", features = ["NSSpellChecker", "NSApplication"
 raw-window-handle = "0.6"
 block2 = "0.6"
 
+# Windows-only: raw HWND access so `src/glass.rs` can sync DWM dark-mode
+# polarity (`DWMWA_USE_IMMERSIVE_DARK_MODE`) and system backdrop teardown with
+# the active Macros theme. Already in the tree transitively via gpui.
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+
 # Lint policy. Every `unsafe` block must say why it is sound (`// SAFETY:`),
 # and debugging leftovers (`dbg!`, `todo!`) never reach main.
 [lints.rust]
