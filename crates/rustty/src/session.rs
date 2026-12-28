@@ -590,11 +590,71 @@ impl TerminalSession {
         row: usize,
         modifiers: KeyModifiers,
     ) {
-        let modes = self.inner.with_terminal_locked(|t| t.modes);
-        let bytes = InputEncoder::encode_mouse(button, kind, col, row, modifiers, &modes);
+        let (modes, cell_px) = self
+            .inner
+            .with_terminal_locked(|t| (t.modes, t.cell_pixel_size()));
+        let (px_x, px_y) = if modes.sgr_pixel_mouse {
+            (
+                Some(col.saturating_mul(cell_px.0).saturating_add(cell_px.0 / 2)),
+                Some(row.saturating_mul(cell_px.1).saturating_add(cell_px.1 / 2)),
+            )
+        } else {
+            (None, None)
+        };
+        let bytes = InputEncoder::encode_mouse_with_pixels(
+            button, kind, col, row, px_x, px_y, modifiers, &modes,
+        );
         if !bytes.is_empty() {
             self.inner.pty.write(bytes);
         }
+    }
+
+    /// Sends a mouse event with exact 0-based viewport pixel coordinates `(pixel_x, pixel_y)`
+    /// (used when Mode 1016 `sgr_pixel_mouse` is active).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_mouse_pixels(
+        &self,
+        button: MouseButton,
+        kind: MouseEventKind,
+        col: usize,
+        row: usize,
+        pixel_x: usize,
+        pixel_y: usize,
+        modifiers: KeyModifiers,
+    ) {
+        let modes = self.inner.with_terminal_locked(|t| t.modes);
+        let bytes = InputEncoder::encode_mouse_with_pixels(
+            button,
+            kind,
+            col,
+            row,
+            Some(pixel_x),
+            Some(pixel_y),
+            modifiers,
+            &modes,
+        );
+        if !bytes.is_empty() {
+            self.inner.pty.write(bytes);
+        }
+    }
+
+    /// Translates wheel scrolling into Up/Down arrow keys on the alternate screen when Mode 1007
+    /// (`alternate_scroll`) is enabled and mouse tracking is off. Returns `true` if handled.
+    pub fn send_alternate_scroll(&self, lines: i32) -> bool {
+        let modes = self.inner.with_terminal_locked(|t| t.modes);
+        let bytes = InputEncoder::encode_alternate_scroll(lines, &modes);
+        if bytes.is_empty() {
+            return false;
+        }
+        self.inner.pty.write(bytes);
+        true
+    }
+
+    /// Updates the terminal's dark/light appearance and emits a Mode 2031 (`CSI ? 997 ; 1/2 n`)
+    /// notification to the PTY when the running application subscribed to color scheme updates.
+    pub fn notify_color_scheme(&self, is_dark: bool) {
+        self.inner
+            .with_terminal_locked(|t| t.set_color_scheme(is_dark));
     }
 
     pub fn send_focus(&self, focused: bool) {

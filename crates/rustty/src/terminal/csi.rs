@@ -32,15 +32,7 @@ impl Terminal {
                     b'K' => self.selective_erase_in_line(params.get(0)),
                     b'S' => self.handle_xtsmgraphics(params),
                     b'n' if params.get(0) == 996 => {
-                        let bg = self
-                            .palette
-                            .bg_override
-                            .unwrap_or(self.palette.default_background);
-                        let luma = (299u32 * u32::from(bg.r)
-                            + 587u32 * u32::from(bg.g)
-                            + 114u32 * u32::from(bg.b))
-                            / 1000;
-                        let code = if luma < 128 { 1 } else { 2 };
+                        let code = if self.is_dark_color_scheme() { 1 } else { 2 };
                         self.emit_response(&format!("\x1b[?997;{code}n"));
                     }
                     _ => {}

@@ -60,19 +60,14 @@ fn named_key_to_terminal_key(key: &str) -> Option<(TerminalKey, KeyModifiers)> {
         "end" => TerminalKey::End,
         "pageup" => TerminalKey::PageUp,
         "pagedown" => TerminalKey::PageDown,
-        "f1" => TerminalKey::F(1),
-        "f2" => TerminalKey::F(2),
-        "f3" => TerminalKey::F(3),
-        "f4" => TerminalKey::F(4),
-        "f5" => TerminalKey::F(5),
-        "f6" => TerminalKey::F(6),
-        "f7" => TerminalKey::F(7),
-        "f8" => TerminalKey::F(8),
-        "f9" => TerminalKey::F(9),
-        "f10" => TerminalKey::F(10),
-        "f11" => TerminalKey::F(11),
-        "f12" => TerminalKey::F(12),
-        _ => return None,
+        _ => {
+            if let Some(num) = key.strip_prefix('f').and_then(|s| s.parse::<u8>().ok())
+                && (1..=35).contains(&num)
+            {
+                return Some((TerminalKey::F(num), KeyModifiers::EMPTY));
+            }
+            return None;
+        }
     };
     Some((k, KeyModifiers::EMPTY))
 }
@@ -106,17 +101,42 @@ pub(super) fn keystroke_to_event(ks: &Keystroke) -> Option<KeyEvent> {
             k if k.chars().count() == 1 => k.chars().next()?,
             _ => return None,
         };
-        return Some(KeyEvent::new(TerminalKey::Char(ch), mods));
+        let mut ev = KeyEvent::new(TerminalKey::Char(ch), mods);
+        if m.shift {
+            if let Some(shifted) = ks
+                .key_char
+                .as_deref()
+                .and_then(|t| (t.chars().count() == 1).then(|| t.chars().next()).flatten())
+                .filter(|&c| c != ch)
+            {
+                ev.shifted_key = Some(shifted);
+            } else if ch.is_ascii_lowercase() {
+                ev.shifted_key = Some(ch.to_ascii_uppercase());
+            }
+        }
+        return Some(ev);
     }
 
+    let key_single = (key.chars().count() == 1)
+        .then(|| key.chars().next())
+        .flatten();
     let text = ks
         .key_char
         .clone()
         .filter(|t| !t.is_empty())
-        .or_else(|| (key.chars().count() == 1).then(|| key.to_string()))?;
-    let ch = text.chars().next()?;
-    let mut ev = KeyEvent::new(TerminalKey::Char(ch), mods);
+        .or_else(|| key_single.map(|c| c.to_string()))?;
+    let text_ch = text.chars().next()?;
+    let (base_ch, shifted_key) = if m.shift
+        && let Some(unshifted) = key_single
+        && unshifted != text_ch
+    {
+        (unshifted, Some(text_ch))
+    } else {
+        (text_ch, None)
+    };
+    let mut ev = KeyEvent::new(TerminalKey::Char(base_ch), mods);
     ev.text = Some(text);
+    ev.shifted_key = shifted_key;
     Some(ev)
 }
 
@@ -204,6 +224,10 @@ impl Editor {
                 } else {
                     name
                 };
+                let is_dark =
+                    crate::glass::is_dark(cx.global::<crate::theme::Theme>().background());
+                terminal.notify_color_scheme(is_dark);
+                self.last_terminal_is_dark = Some(is_dark);
                 self.terminals.insert(id, terminal);
                 // A read-only special buffer drives input routing and the mode
                 // line; its rope text is unused (the grid is rendered directly).
@@ -480,6 +504,7 @@ impl Editor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn terminal_send_mouse_event(
         &mut self,
         id: u64,
@@ -487,12 +512,14 @@ impl Editor {
         kind: TermMouseEventKind,
         col: usize,
         row: usize,
+        pixel_x: usize,
+        pixel_y: usize,
         modifiers: KeyModifiers,
     ) {
         if let Some(t) = self.terminals.get_mut(&id) {
             if !t.exited {
                 t.record_local_interaction();
-                t.send_mouse(button, kind, col, row, modifiers);
+                t.send_mouse_pixels(button, kind, col, row, pixel_x, pixel_y, modifiers);
             }
         } else {
             self.multiplexer_client_send_term_mouse(id, button, kind, col, row, modifiers);
@@ -526,13 +553,15 @@ impl Editor {
         let Some(btn) = Self::gpui_button_to_term(button) else {
             return true;
         };
-        if let Some((row, col, _)) = self.terminal_cell_at(tid, pos) {
+        if let Some((row, col, _, px_x, px_y)) = self.terminal_cell_and_pixel_at(tid, pos) {
             self.terminal_send_mouse_event(
                 tid,
                 btn,
                 TermMouseEventKind::Press,
                 col,
                 row,
+                px_x,
+                px_y,
                 Self::gpui_mods_to_term(mods),
             );
             self.terminal_mouse_button = Some((tid, btn));
@@ -555,7 +584,7 @@ impl Editor {
             if matches!(
                 mode,
                 MouseTrackingMode::ButtonEvent | MouseTrackingMode::AnyEvent
-            ) && let Some((row, col, _)) = self.terminal_cell_at(tid, pos)
+            ) && let Some((row, col, _, px_x, px_y)) = self.terminal_cell_and_pixel_at(tid, pos)
             {
                 self.terminal_send_mouse_event(
                     tid,
@@ -563,6 +592,8 @@ impl Editor {
                     TermMouseEventKind::Move,
                     col,
                     row,
+                    px_x,
+                    px_y,
                     Self::gpui_mods_to_term(mods),
                 );
             }
@@ -575,7 +606,7 @@ impl Editor {
             return false;
         };
         if self.terminal_mouse_tracking_mode(tid) == MouseTrackingMode::AnyEvent
-            && let Some((row, col, _)) = self.terminal_cell_at(tid, pos)
+            && let Some((row, col, _, px_x, px_y)) = self.terminal_cell_and_pixel_at(tid, pos)
         {
             self.terminal_send_mouse_event(
                 tid,
@@ -583,6 +614,8 @@ impl Editor {
                 TermMouseEventKind::Move,
                 col,
                 row,
+                px_x,
+                px_y,
                 Self::gpui_mods_to_term(mods),
             );
             return true;
@@ -595,21 +628,23 @@ impl Editor {
         let Some((tid, btn)) = self.terminal_mouse_button.take() else {
             return false;
         };
-        if let Some((row, col, _)) = self.terminal_cell_at(tid, pos) {
+        if let Some((row, col, _, px_x, px_y)) = self.terminal_cell_and_pixel_at(tid, pos) {
             self.terminal_send_mouse_event(
                 tid,
                 btn,
                 TermMouseEventKind::Release,
                 col,
                 row,
+                px_x,
+                px_y,
                 Self::gpui_mods_to_term(mods),
             );
         }
         true
     }
 
-    /// Forward wheel scrolling to a terminal with mouse tracking active (unless
-    /// Shift is held to scroll the local scrollback buffer instead).
+    /// Forward wheel scrolling to a terminal with mouse tracking or Mode 1007
+    /// alternate-scroll active (unless Shift is held to force local scrollback).
     pub(super) fn terminal_mouse_wheel(
         &mut self,
         tid: u64,
@@ -621,9 +656,24 @@ impl Editor {
             return false;
         }
         if self.terminal_mouse_tracking_mode(tid) == MouseTrackingMode::None {
+            if let Some(t) = self.terminals.get_mut(&tid) {
+                if !t.exited && t.send_alternate_scroll(lines) {
+                    t.record_local_interaction();
+                    return true;
+                }
+            } else if let Some(rt) = self.multiplexer_clients.remote_terminals.get(&tid)
+                && !rt.exited
+            {
+                let (modes, _) = rustty_modes_from_wire(rt.snapshot.modes);
+                let bytes = InputEncoder::encode_alternate_scroll(lines, &modes);
+                if !bytes.is_empty() {
+                    self.multiplexer_client_send_term_input(tid, bytes);
+                    return true;
+                }
+            }
             return false;
         }
-        let Some((row, col, _)) = self.terminal_cell_at(tid, pos) else {
+        let Some((row, col, _, px_x, px_y)) = self.terminal_cell_and_pixel_at(tid, pos) else {
             return true;
         };
         let btn = if lines > 0 {
@@ -640,10 +690,27 @@ impl Editor {
                 TermMouseEventKind::Press,
                 col,
                 row,
+                px_x,
+                px_y,
                 term_mods,
             );
         }
         true
+    }
+
+    /// Push dark/light appearance updates (`DECSET 2031`) to every live embedded
+    /// terminal whenever the active Macros theme flips between dark and light.
+    pub(super) fn sync_terminal_color_scheme(&mut self, cx: &gpui::App) {
+        let is_dark = crate::glass::is_dark(cx.global::<crate::theme::Theme>().background());
+        if self.last_terminal_is_dark == Some(is_dark) {
+            return;
+        }
+        self.last_terminal_is_dark = Some(is_dark);
+        for t in self.terminals.values() {
+            if !t.exited {
+                t.notify_color_scheme(is_dark);
+            }
+        }
     }
 
     /// Synchronize Mode 1004 focus reporting (`CSI I` / `CSI O`) whenever the
@@ -703,6 +770,34 @@ impl Editor {
         );
     }
 
+    /// Map a window position to `(row, col, side, pixel_x, pixel_y)` in terminal `id`,
+    /// clamped to the grid and viewport pixel bounds. `None` if geometry isn't known yet.
+    pub(super) fn terminal_cell_and_pixel_at(
+        &self,
+        id: u64,
+        pos: Point<Pixels>,
+    ) -> Option<(usize, usize, Side, usize, usize)> {
+        let g = self.terminal_geom.get(&id)?;
+        let cw = f32::from(g.cell_w).max(1.0);
+        let ch = f32::from(g.cell_h).max(1.0);
+        let raw_px_x = (f32::from(pos.x) - f32::from(g.origin.x)).max(0.0);
+        let raw_px_y = (f32::from(pos.y) - f32::from(g.origin.y)).max(0.0);
+        let max_px_x = (g.cols.saturating_mul(usize::from(g.cell_w))).saturating_sub(1);
+        let max_px_y = (g.rows.saturating_mul(usize::from(g.cell_h))).saturating_sub(1);
+        let px_x = (raw_px_x.floor() as usize).min(max_px_x);
+        let px_y = (raw_px_y.floor() as usize).min(max_px_y);
+        let relx = raw_px_x / cw;
+        let rely = raw_px_y / ch;
+        let col = (relx.floor() as usize).min(g.cols.saturating_sub(1));
+        let row = (rely.floor() as usize).min(g.rows.saturating_sub(1));
+        let side = if relx - relx.floor() >= 0.5 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        Some((row, col, side, px_x, px_y))
+    }
+
     /// Map a window position to a `(row, col, right_half)` cell in terminal `id`,
     /// clamped to the grid. `None` if the geometry isn't known yet.
     pub(super) fn terminal_cell_at(
@@ -710,18 +805,7 @@ impl Editor {
         id: u64,
         pos: Point<Pixels>,
     ) -> Option<(usize, usize, Side)> {
-        let g = self.terminal_geom.get(&id)?;
-        let cw = f32::from(g.cell_w).max(1.0);
-        let ch = f32::from(g.cell_h).max(1.0);
-        let relx = (f32::from(pos.x) - f32::from(g.origin.x)) / cw;
-        let rely = (f32::from(pos.y) - f32::from(g.origin.y)) / ch;
-        let col = (relx.floor().max(0.0) as usize).min(g.cols.saturating_sub(1));
-        let row = (rely.floor().max(0.0) as usize).min(g.rows.saturating_sub(1));
-        let side = if relx - relx.floor() >= 0.5 {
-            Side::Right
-        } else {
-            Side::Left
-        };
+        let (row, col, side, _, _) = self.terminal_cell_and_pixel_at(id, pos)?;
         Some((row, col, side))
     }
 

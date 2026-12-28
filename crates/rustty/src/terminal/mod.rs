@@ -114,6 +114,8 @@ pub struct Terminal {
     pub progress: ProgressState,
     pub(crate) last_exit_code: Option<i32>,
     pub callbacks: TerminalCallbacks,
+    /// Optional host-reported dark/light appearance (`DECSET 2031` / `CSI ? 996 n`).
+    color_scheme_dark: Option<bool>,
     pixel_width: usize,
     pixel_height: usize,
     display_offset: usize,
@@ -177,6 +179,7 @@ impl Terminal {
             progress: ProgressState::Hidden,
             last_exit_code: None,
             callbacks,
+            color_scheme_dark: None,
             pixel_width: 0,
             pixel_height: 0,
             display_offset: 0,
@@ -1067,6 +1070,34 @@ impl Terminal {
     /// Returns the delay in milliseconds until the next active Kitty animation frame, if any.
     pub fn next_animation_delay_ms(&self) -> Option<u64> {
         self.graphics.next_animation_delay_ms()
+    }
+
+    /// Returns whether the terminal's current color scheme is dark (`true`) or light (`false`),
+    /// preferring an explicit host-reported scheme and falling back to background luminance.
+    pub fn is_dark_color_scheme(&self) -> bool {
+        if let Some(dark) = self.color_scheme_dark {
+            return dark;
+        }
+        let bg = self
+            .palette
+            .bg_override
+            .unwrap_or(self.palette.default_background);
+        let luma =
+            (299u32 * u32::from(bg.r) + 587u32 * u32::from(bg.g) + 114u32 * u32::from(bg.b)) / 1000;
+        luma < 128
+    }
+
+    /// Updates the host-reported dark/light color scheme and emits a `DECSET 2031`
+    /// notification (`CSI ? 997 ; 1/2 n`) when Mode 2031 is enabled.
+    pub fn set_color_scheme(&mut self, is_dark: bool) {
+        let changed = self.color_scheme_dark != Some(is_dark);
+        self.color_scheme_dark = Some(is_dark);
+        if changed && self.modes.color_scheme_updates {
+            let bytes = InputEncoder::encode_color_scheme(is_dark, &self.modes);
+            if !bytes.is_empty() {
+                self.emit_response_bytes(bytes);
+            }
+        }
     }
 
     /// Reports that the user clicked/activated an `OSC 99` notification, emitting the

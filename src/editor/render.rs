@@ -35,6 +35,7 @@ impl Render for Editor {
         }
         let theme = cx.global::<Theme>();
         let foreground = theme.foreground();
+        self.sync_terminal_color_scheme(cx);
         // Font size / line height are Scheme-configurable via `(set-option ...)`;
         // the custom element inherits them from `window.text_style()`.
         let settings = cx.global::<crate::settings::Settings>();

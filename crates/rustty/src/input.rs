@@ -74,20 +74,36 @@ impl KittyKeyboardStack {
 }
 
 define_flags! {
-    /// Modifier keys for terminal input encoding.
+    /// Modifier keys for terminal input encoding (Kitty Keyboard Protocol bit positions).
     pub struct KeyModifiers(u8) {
         const SHIFT = 1 << 0;
         const ALT = 1 << 1;
         const CONTROL = 1 << 2;
         const SUPER = 1 << 3;
+        const HYPER = 1 << 4;
+        const META = 1 << 5;
+        const CAPS_LOCK = 1 << 6;
+        const NUM_LOCK = 1 << 7;
     }
 }
 
 impl KeyModifiers {
-    /// 1-based xterm / Kitty wire modifier value (`1 + bitmask`).
+    /// 1-based Kitty wire modifier value (`1 + bitmask`, `1..=256`).
     #[inline(always)]
-    pub const fn xterm_code(self) -> u8 {
-        1 + self.bits()
+    pub const fn xterm_code(self) -> u16 {
+        1 + (self.bits() as u16)
+    }
+
+    /// 1-based legacy xterm modifier value (`SHIFT`/`ALT`/`CONTROL`/`SUPER` only, `1..=16`).
+    #[inline(always)]
+    pub const fn legacy_xterm_code(self) -> u8 {
+        1 + (self.bits() & 0x0F)
+    }
+
+    /// Mask containing only primary modifier keys (excluding lock states).
+    #[inline(always)]
+    pub const fn without_locks(self) -> Self {
+        Self::from_bits(self.bits() & !(Self::CAPS_LOCK.bits() | Self::NUM_LOCK.bits()))
     }
 }
 
@@ -119,7 +135,7 @@ pub enum TerminalKey {
     Delete,
     PageUp,
     PageDown,
-    /// F1..=F12
+    /// F1..=F35
     F(u8),
 }
 
@@ -130,6 +146,10 @@ pub struct KeyEvent {
     pub modifiers: KeyModifiers,
     pub event_type: KeyEventType,
     pub text: Option<String>,
+    /// Shifted Unicode scalar when `SHIFT` changed the key (Kitty `REPORT_ALTERNATE_KEYS`).
+    pub shifted_key: Option<char>,
+    /// Base PC-101 layout key when using a non-Latin layout (Kitty `REPORT_ALTERNATE_KEYS`).
+    pub base_layout_key: Option<char>,
 }
 
 impl KeyEvent {
@@ -139,7 +159,29 @@ impl KeyEvent {
             modifiers,
             event_type: KeyEventType::Press,
             text: None,
+            shifted_key: None,
+            base_layout_key: None,
         }
+    }
+
+    pub fn with_event_type(mut self, event_type: KeyEventType) -> Self {
+        self.event_type = event_type;
+        self
+    }
+
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    pub fn with_shifted_key(mut self, shifted: char) -> Self {
+        self.shifted_key = Some(shifted);
+        self
+    }
+
+    pub fn with_base_layout_key(mut self, base: char) -> Self {
+        self.base_layout_key = Some(base);
+        self
     }
 }
 
@@ -189,24 +231,58 @@ impl InputEncoder {
 
     fn encode_kitty_key(event: &KeyEvent, flags: KittyKeyboardFlags) -> Option<Vec<u8>> {
         let want_events = flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES);
+        let want_alt = flags.contains(KittyKeyboardFlags::REPORT_ALTERNATE_KEYS);
         let want_all = flags.contains(KittyKeyboardFlags::REPORT_ALL_KEYS);
         let want_text = flags.contains(KittyKeyboardFlags::REPORT_ASSOCIATED_TEXT);
         let has_mods = !event.modifiers.is_empty();
+        let has_primary_mods = !event.modifiers.without_locks().is_empty();
         let needs_event_suffix = want_events && event.event_type != KeyEventType::Press;
 
-        let csi_u = |codepoint: u32, associated_text: Option<&str>| -> Vec<u8> {
+        let mod_code = event.modifiers.xterm_code();
+        let format_mod_param = |seq: &mut String| {
+            seq.push(';');
+            seq.push_str(&mod_code.to_string());
+            if needs_event_suffix {
+                seq.push(':');
+                seq.push_str(&(event.event_type as u8).to_string());
+            }
+        };
+
+        let csi_u = |codepoint: u32,
+                     shifted: Option<char>,
+                     base: Option<char>,
+                     associated_text: Option<&str>|
+         -> Vec<u8> {
             let mut seq = format!("\x1b[{codepoint}");
-            let mod_code = event.modifiers.xterm_code();
+            if want_alt {
+                let shifted_cp = shifted
+                    .filter(|_| event.modifiers.contains(KeyModifiers::SHIFT))
+                    .map(|c| c as u32)
+                    .filter(|&cp| cp != codepoint);
+                let base_cp = base.map(|c| c as u32).filter(|&cp| cp != codepoint);
+                match (shifted_cp, base_cp) {
+                    (Some(s), Some(b)) => {
+                        seq.push(':');
+                        seq.push_str(&s.to_string());
+                        seq.push(':');
+                        seq.push_str(&b.to_string());
+                    }
+                    (Some(s), None) => {
+                        seq.push(':');
+                        seq.push_str(&s.to_string());
+                    }
+                    (None, Some(b)) => {
+                        seq.push_str("::");
+                        seq.push_str(&b.to_string());
+                    }
+                    (None, None) => {}
+                }
+            }
             let emit_mods = has_mods
                 || needs_event_suffix
                 || (want_text && associated_text.is_some_and(|t| !t.is_empty()));
             if emit_mods {
-                seq.push(';');
-                seq.push_str(&mod_code.to_string());
-                if needs_event_suffix {
-                    seq.push(':');
-                    seq.push_str(&(event.event_type as u8).to_string());
-                }
+                format_mod_param(&mut seq);
             }
             if want_text
                 && let Some(txt) = associated_text
@@ -221,21 +297,79 @@ impl InputEncoder {
             seq.into_bytes()
         };
 
+        let csi_letter = |letter: char| -> Option<Vec<u8>> {
+            if !has_mods && !needs_event_suffix {
+                return None;
+            }
+            let mut seq = String::from("\x1b[1");
+            format_mod_param(&mut seq);
+            seq.push(letter);
+            Some(seq.into_bytes())
+        };
+
+        let csi_tilde = |code: u8| -> Option<Vec<u8>> {
+            if !has_mods && !needs_event_suffix {
+                return None;
+            }
+            let mut seq = format!("\x1b[{code}");
+            format_mod_param(&mut seq);
+            seq.push('~');
+            Some(seq.into_bytes())
+        };
+
         match event.key {
-            TerminalKey::Escape => Some(csi_u(27, None)),
-            TerminalKey::Enter if has_mods || want_all || needs_event_suffix => {
-                Some(csi_u(13, None))
+            TerminalKey::Escape => Some(csi_u(27, None, None, None)),
+            TerminalKey::Enter if has_primary_mods || want_all || needs_event_suffix => {
+                Some(csi_u(13, None, None, None))
             }
-            TerminalKey::Tab if has_mods || want_all || needs_event_suffix => Some(csi_u(9, None)),
-            TerminalKey::Backspace if has_mods || want_all || needs_event_suffix => {
-                Some(csi_u(127, None))
+            TerminalKey::Tab if has_primary_mods || want_all || needs_event_suffix => {
+                Some(csi_u(9, None, None, None))
             }
+            TerminalKey::Backspace if has_primary_mods || want_all || needs_event_suffix => {
+                Some(csi_u(127, None, None, None))
+            }
+            TerminalKey::Up => csi_letter('A'),
+            TerminalKey::Down => csi_letter('B'),
+            TerminalKey::Right => csi_letter('C'),
+            TerminalKey::Left => csi_letter('D'),
+            TerminalKey::Home => csi_letter('H'),
+            TerminalKey::End => csi_letter('F'),
+            TerminalKey::Insert => csi_tilde(2),
+            TerminalKey::Delete => csi_tilde(3),
+            TerminalKey::PageUp => csi_tilde(5),
+            TerminalKey::PageDown => csi_tilde(6),
+            TerminalKey::F(n) => match n {
+                1 => csi_letter('P'),
+                2 => csi_letter('Q'),
+                // Per Kitty spec, F3 uses CSI 13 ~ when modified/event-typed to avoid
+                // colliding with CPR (`CSI row ; col R`).
+                3 => csi_tilde(13),
+                4 => csi_letter('S'),
+                5 => csi_tilde(15),
+                6 => csi_tilde(17),
+                7 => csi_tilde(18),
+                8 => csi_tilde(19),
+                9 => csi_tilde(20),
+                10 => csi_tilde(21),
+                11 => csi_tilde(23),
+                12 => csi_tilde(24),
+                13..=35 => Some(csi_u(57376 + u32::from(n - 13), None, None, None)),
+                _ => None,
+            },
             TerminalKey::Char(ch) => {
-                let non_shift = event.modifiers.difference(KeyModifiers::SHIFT);
+                let non_shift = event
+                    .modifiers
+                    .without_locks()
+                    .difference(KeyModifiers::SHIFT);
                 if !non_shift.is_empty() || want_all || needs_event_suffix {
                     let fallback = ch.to_string();
                     let assoc = event.text.as_deref().unwrap_or(fallback.as_str());
-                    Some(csi_u(ch as u32, Some(assoc)))
+                    Some(csi_u(
+                        ch as u32,
+                        event.shifted_key,
+                        event.base_layout_key,
+                        Some(assoc),
+                    ))
                 } else {
                     None
                 }
@@ -245,9 +379,9 @@ impl InputEncoder {
     }
 
     fn encode_legacy_key(event: &KeyEvent, modes: &TerminalModes) -> Vec<u8> {
-        let mods = event.modifiers;
-        let mod_code = mods.xterm_code();
-        let has_mods = !mods.is_empty();
+        let mods = event.modifiers.without_locks();
+        let mod_code = mods.legacy_xterm_code();
+        let has_mods = mod_code > 1;
 
         // xterm `modifyOtherKeys` (`CSI > 4 ; m`) fallback when Kitty Keyboard is inactive.
         if modes.modify_other_keys > 0
@@ -384,6 +518,23 @@ impl InputEncoder {
         modifiers: KeyModifiers,
         modes: &TerminalModes,
     ) -> Vec<u8> {
+        Self::encode_mouse_with_pixels(button, kind, col, row, None, None, modifiers, modes)
+    }
+
+    /// Encodes a mouse event with optional 0-based viewport pixel coordinates `(pixel_x, pixel_y)`.
+    /// When Mode 1016 (`sgr_pixel_mouse`) is enabled, emits SGR pixel coordinates (`1`-based);
+    /// otherwise falls back to SGR 1006 / X10 cell coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mouse_with_pixels(
+        button: MouseButton,
+        kind: MouseEventKind,
+        col: usize,
+        row: usize,
+        pixel_x: Option<usize>,
+        pixel_y: Option<usize>,
+        modifiers: KeyModifiers,
+        modes: &TerminalModes,
+    ) -> Vec<u8> {
         match modes.mouse_tracking {
             MouseTrackingMode::None => return Vec::new(),
             MouseTrackingMode::X10 if kind != MouseEventKind::Press => return Vec::new(),
@@ -407,6 +558,17 @@ impl InputEncoder {
         }
         if modifiers.contains(KeyModifiers::CONTROL) {
             cb |= 16;
+        }
+
+        if modes.sgr_pixel_mouse {
+            let px = pixel_x.unwrap_or(col).saturating_add(1);
+            let py = pixel_y.unwrap_or(row).saturating_add(1);
+            let suffix = if kind == MouseEventKind::Release {
+                'm'
+            } else {
+                'M'
+            };
+            return format!("\x1b[<{cb};{px};{py}{suffix}").into_bytes();
         }
 
         let x = col.saturating_add(1);
@@ -433,6 +595,30 @@ impl InputEncoder {
                 vec![0x1B, 0x5B, 0x4D, code + 32, (x as u8) + 32, (y as u8) + 32]
             }
         }
+    }
+
+    /// Encodes wheel scrolling on the alternate screen as Up/Down arrow keys when Mode 1007
+    /// (`alternate_scroll`) is enabled and mouse tracking is inactive. `lines > 0` scrolls up.
+    pub fn encode_alternate_scroll(lines: i32, modes: &TerminalModes) -> Vec<u8> {
+        if lines == 0
+            || !modes.alternate_screen
+            || !modes.alternate_scroll
+            || modes.mouse_tracking != MouseTrackingMode::None
+        {
+            return Vec::new();
+        }
+        let seq: &[u8] = match (lines > 0, modes.application_cursor_keys) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        let steps = lines.unsigned_abs().min(32) as usize;
+        let mut out = Vec::with_capacity(seq.len() * steps);
+        for _ in 0..steps {
+            out.extend_from_slice(seq);
+        }
+        out
     }
 
     /// Encodes pasted text, wrapping in `CSI 200~ ... CSI 201~` if bracketed paste mode (`2004`)
@@ -464,8 +650,8 @@ impl InputEncoder {
     }
 
     fn encode_modify_other_keys(event: &KeyEvent, level: u8) -> Option<Vec<u8>> {
-        let mods = event.modifiers;
-        let mod_code = mods.xterm_code();
+        let mods = event.modifiers.without_locks();
+        let mod_code = mods.legacy_xterm_code();
         let non_shift = mods.difference(KeyModifiers::SHIFT);
         match event.key {
             TerminalKey::Enter if !mods.is_empty() => {

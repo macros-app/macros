@@ -178,7 +178,7 @@ fuzz_target!(|input: FuzzInput| {
 
     let key_event = KeyEvent {
         key: input.key.into(),
-        modifiers: KeyModifiers::from_bits(input.key_mods & 0x0F),
+        modifiers: KeyModifiers::from_bits(input.key_mods),
         event_type: match input.event_type {
             FuzzEventType::Press => KeyEventType::Press,
             FuzzEventType::Repeat => KeyEventType::Repeat,
@@ -187,9 +187,12 @@ fuzz_target!(|input: FuzzInput| {
         text: input
             .key_text
             .map(|t| t.chars().take(64).collect::<String>()),
+        shifted_key: None,
+        base_layout_key: None,
     };
     let kitty = KittyKeyboardFlags::from_bits(input.kitty_flags & 0x1F);
     let _ = InputEncoder::encode_key(&key_event, &modes, kitty);
+    let _ = InputEncoder::encode_alternate_scroll(input.mouse_row as i32 - 128, &modes);
 
     let button = match input.mouse_button {
         FuzzMouseButton::Left => MouseButton::Left,

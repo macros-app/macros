@@ -1120,6 +1120,8 @@ pub struct Editor {
     terminal_mouse_button: Option<(u64, rustty::MouseButton)>,
     /// Last terminal that received a Mode 1004 focus-in notification (`CSI I`).
     last_focused_terminal: Option<u64>,
+    /// Last dark/light theme polarity pushed to embedded terminals (`DECSET 2031`).
+    last_terminal_is_dark: Option<bool>,
     /// Editor-wide hex buffer state: pane geometry for mouse hits, the drag
     /// in progress, and wheel scrolling (see [`hexbuf::HexUi`]).
     hex_ui: hexbuf::HexUi,
@@ -1947,6 +1949,7 @@ impl Editor {
             terminal_click_origin: None,
             terminal_mouse_button: None,
             last_focused_terminal: None,
+            last_terminal_is_dark: None,
             hex_ui: Default::default(),
             hex_forced: Default::default(),
             grid_ui: Default::default(),

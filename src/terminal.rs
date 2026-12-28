@@ -894,6 +894,33 @@ impl Terminal {
         self.session.send_mouse(button, kind, col, row, modifiers);
     }
 
+    /// Forward a pointer event with exact viewport pixel coordinates (for Mode 1016).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_mouse_pixels(
+        &self,
+        button: rustty::MouseButton,
+        kind: rustty::MouseEventKind,
+        col: usize,
+        row: usize,
+        pixel_x: usize,
+        pixel_y: usize,
+        modifiers: rustty::KeyModifiers,
+    ) {
+        self.session
+            .send_mouse_pixels(button, kind, col, row, pixel_x, pixel_y, modifiers);
+    }
+
+    /// Translate wheel scrolling into Up/Down arrow keys on the alternate screen
+    /// when Mode 1007 (`alternate_scroll`) is enabled. Returns `true` if handled.
+    pub fn send_alternate_scroll(&self, lines: i32) -> bool {
+        self.session.send_alternate_scroll(lines)
+    }
+
+    /// Notify the terminal of dark/light theme changes (`DECSET 2031` / `CSI ? 996 n`).
+    pub fn notify_color_scheme(&self, is_dark: bool) {
+        self.session.notify_color_scheme(is_dark);
+    }
+
     /// Forward focus-in / focus-out (`CSI I` / `CSI O`) when Mode 1004 is enabled.
     pub fn send_focus(&self, focused: bool) {
         self.session.send_focus(focused);

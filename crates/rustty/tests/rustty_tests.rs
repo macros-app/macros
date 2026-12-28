@@ -171,6 +171,8 @@ fn kitty_keyboard_protocol_and_input_encoder() {
         modifiers: KeyModifiers::SHIFT.union(KeyModifiers::CONTROL),
         event_type: KeyEventType::Release,
         text: None,
+        shifted_key: None,
+        base_layout_key: None,
     };
     let kitty_bytes = InputEncoder::encode_key(&ev, &term.modes, term.active_kitty_keyboard());
     assert_eq!(String::from_utf8(kitty_bytes).unwrap(), "\x1b[97;6:3u");
@@ -1942,4 +1944,117 @@ fn osc66_text_sizing_params_grid_reservation_snapshot_and_gc() {
     let remapped = term.primary_screen.lines[0].cells[4];
     assert!(remapped.is_scaled_lead());
     assert_eq!(term.scaled_runs.get(remapped.codepoint).unwrap().text, "!");
+}
+
+#[test]
+fn modes_1007_1016_2031_and_kitty_keyboard_completeness() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = Arc::clone(&responses);
+    let mut term = Terminal::new(80, 24, 1000);
+    term.callbacks.on_response_bytes = Some(Box::new(move |b| {
+        r.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&b).into_owned());
+    }));
+
+    // 1. Mode 1016 SGR-pixel mouse encoding emits 1-based pixel coordinates.
+    term.feed_str("\x1b[?1000h\x1b[?1016h");
+    assert!(term.modes.sgr_pixel_mouse);
+    let px_press = InputEncoder::encode_mouse_with_pixels(
+        MouseButton::Left,
+        MouseEventKind::Press,
+        4,
+        2,
+        Some(123),
+        Some(45),
+        KeyModifiers::CONTROL,
+        &term.modes,
+    );
+    assert_eq!(String::from_utf8(px_press).unwrap(), "\x1b[<16;124;46M");
+    let px_release = InputEncoder::encode_mouse_with_pixels(
+        MouseButton::Left,
+        MouseEventKind::Release,
+        4,
+        2,
+        Some(123),
+        Some(45),
+        KeyModifiers::EMPTY,
+        &term.modes,
+    );
+    assert_eq!(String::from_utf8(px_release).unwrap(), "\x1b[<0;124;46m");
+    term.feed_str("\x1b[?1000l\x1b[?1016l");
+
+    // 2. Mode 1007 alternate scroll translates wheel on alt screen when mouse tracking is off.
+    term.feed_str("\x1b[?1049h\x1b[?1007h");
+    assert_eq!(
+        InputEncoder::encode_alternate_scroll(2, &term.modes),
+        b"\x1b[A\x1b[A"
+    );
+    term.feed_str("\x1b[?1h"); // DECCKM application cursor keys
+    assert_eq!(
+        InputEncoder::encode_alternate_scroll(-1, &term.modes),
+        b"\x1bOB"
+    );
+    // Disabled when mouse tracking is active or on primary screen.
+    term.feed_str("\x1b[?1000h");
+    assert!(InputEncoder::encode_alternate_scroll(1, &term.modes).is_empty());
+    term.feed_str("\x1b[?1000l\x1b[?1049l");
+    assert!(InputEncoder::encode_alternate_scroll(1, &term.modes).is_empty());
+
+    // 3. Mode 2031 dark/light color scheme notifications and CSI ? 996 n query.
+    term.feed_str("\x1b[?2031h");
+    term.set_color_scheme(false);
+    assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b[?997;2n");
+    // Repeated identical scheme does not re-emit.
+    let count_before = responses.lock().unwrap().len();
+    term.set_color_scheme(false);
+    assert_eq!(responses.lock().unwrap().len(), count_before);
+    // Explicit query reflects the host-reported light scheme.
+    term.feed_str("\x1b[?996n");
+    assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b[?997;2n");
+    // Switching back to dark emits CSI ? 997 ; 1 n.
+    term.set_color_scheme(true);
+    assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b[?997;1n");
+
+    // 4. Kitty Keyboard Protocol: REPORT_ALTERNATE_KEYS, functional keys with events, F13..F35.
+    let flags = KittyKeyboardFlags::DISAMBIGUATE
+        .union(KittyKeyboardFlags::REPORT_EVENT_TYPES)
+        .union(KittyKeyboardFlags::REPORT_ALTERNATE_KEYS)
+        .union(KittyKeyboardFlags::REPORT_ALL_KEYS);
+
+    // Shift+Ctrl+a with shifted_key='A' and base_layout_key='q' -> 97:65:113
+    let alt_ev = KeyEvent::new(
+        TerminalKey::Char('a'),
+        KeyModifiers::SHIFT.union(KeyModifiers::CONTROL),
+    )
+    .with_shifted_key('A')
+    .with_base_layout_key('q');
+    assert_eq!(
+        String::from_utf8(InputEncoder::encode_key(&alt_ev, &term.modes, flags)).unwrap(),
+        "\x1b[97:65:113;6u"
+    );
+
+    // Functional keys with REPORT_EVENT_TYPES (release & repeat) + F3 CSI 13 ~ rule.
+    let up_release =
+        KeyEvent::new(TerminalKey::Up, KeyModifiers::EMPTY).with_event_type(KeyEventType::Release);
+    assert_eq!(
+        String::from_utf8(InputEncoder::encode_key(&up_release, &term.modes, flags)).unwrap(),
+        "\x1b[1;1:3A"
+    );
+    let f3_shift =
+        KeyEvent::new(TerminalKey::F(3), KeyModifiers::SHIFT).with_event_type(KeyEventType::Repeat);
+    assert_eq!(
+        String::from_utf8(InputEncoder::encode_key(&f3_shift, &term.modes, flags)).unwrap(),
+        "\x1b[13;2:2~"
+    );
+    let f13 = KeyEvent::new(TerminalKey::F(13), KeyModifiers::EMPTY);
+    assert_eq!(
+        String::from_utf8(InputEncoder::encode_key(&f13, &term.modes, flags)).unwrap(),
+        "\x1b[57376u"
+    );
+    let caps_a = KeyEvent::new(TerminalKey::Char('a'), KeyModifiers::CAPS_LOCK);
+    assert_eq!(
+        String::from_utf8(InputEncoder::encode_key(&caps_a, &term.modes, flags)).unwrap(),
+        "\x1b[97;65u"
+    );
 }
