@@ -29,7 +29,6 @@ actions!(
         OpenInitScm,
         Quit,
         NewWindow,
-        NewBuffer,
         OpenFileDialog,
         SaveFile,
         SaveFileAs,
@@ -159,7 +158,6 @@ fn macos_app_menus() -> Vec<Menu> {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Window", NewWindow),
-                MenuItem::action("New Buffer", NewBuffer),
                 MenuItem::separator(),
                 MenuItem::action("Open…", OpenFileDialog),
                 MenuItem::separator(),
@@ -214,7 +212,6 @@ fn desktop_app_menus() -> Vec<Menu> {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Window", NewWindow),
-                MenuItem::action("New Buffer", NewBuffer),
                 MenuItem::separator(),
                 MenuItem::action("Open…", OpenFileDialog),
                 MenuItem::separator(),
@@ -594,15 +591,6 @@ pub fn register_menu_actions(
     cx.on_action::<NewWindow>(move |_, cx| {
         open_window(cx, false);
     });
-    cx.on_action::<NewBuffer>(move |_, cx| {
-        let window = active_workspace_window(cx).unwrap_or_else(|| open_window(cx, false));
-        let _ = window.update(cx, |workspace, window, cx| {
-            workspace
-                .editor()
-                .update(cx, |editor, cx| editor.new_empty_buffer(cx));
-            window.activate();
-        });
-    });
     cx.on_action::<OpenFileDialog>(move |_, cx| {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -813,6 +801,7 @@ mod tests {
         assert!(has_item("Macros", "Secrets…"));
         assert!(has_item("Macros", "Quit Macros"));
         assert!(has_item("File", "New Window"));
+        assert!(!has_item("File", "New Buffer"));
         assert!(has_item("File", "Open…"));
         assert!(has_item("File", "Save As…"));
         assert!(has_item("Edit", "Undo"));
@@ -856,6 +845,7 @@ mod tests {
                 .is_some_and(|m| contains_label(&m.items, item_label))
         };
 
+        assert!(!has_item("File", "New Buffer"));
         assert!(has_item("File", "Preferences"));
         assert!(has_item("File", "Settings…"));
         assert!(has_item("File", "Languages & LSP…"));
