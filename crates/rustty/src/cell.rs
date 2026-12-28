@@ -17,6 +17,10 @@ define_flags! {
         const HAS_HYPERLINK = 1 << 3;
         /// Protected cell (`DECSCA`) ignored by selective erase (`DECSED`/`DECSEL`).
         const PROTECTED = 1 << 4;
+        /// Anchor (top-left) cell of an `OSC 66` scaled text block; `codepoint` indexes `ScaledTextTable`.
+        const SCALED_LEAD = 1 << 5;
+        /// Continuation cell covered by an `OSC 66` scaled text block.
+        const SCALED_SPACER = 1 << 6;
     }
 }
 
@@ -60,7 +64,9 @@ impl Cell {
 
     #[inline(always)]
     pub const fn is_empty(self) -> bool {
-        self.codepoint == 0 && !self.flags.contains(CellFlags::WIDE_SPACER)
+        self.codepoint == 0
+            && !self.flags.contains(CellFlags::WIDE_SPACER)
+            && !self.flags.contains(CellFlags::SCALED_SPACER)
     }
 
     #[inline(always)]
@@ -71,6 +77,16 @@ impl Cell {
     #[inline(always)]
     pub const fn is_wide_spacer(self) -> bool {
         self.flags.contains(CellFlags::WIDE_SPACER)
+    }
+
+    #[inline(always)]
+    pub const fn is_scaled_lead(self) -> bool {
+        self.flags.contains(CellFlags::SCALED_LEAD)
+    }
+
+    #[inline(always)]
+    pub const fn is_scaled_spacer(self) -> bool {
+        self.flags.contains(CellFlags::SCALED_SPACER)
     }
 }
 

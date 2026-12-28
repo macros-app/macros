@@ -37,6 +37,7 @@ pub mod sixel;
 pub mod snapshot;
 pub mod style;
 pub mod terminal;
+pub mod text_sizing;
 pub mod unicode_width;
 pub mod url_detector;
 
@@ -44,7 +45,7 @@ pub use cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
 pub use config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
 pub use event::{ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
 pub use grid::{
-    Charset, CharsetState, CursorShape, CursorState, GridRow, PromptMark, SavedCursor,
+    Charset, CharsetState, CursorShape, CursorState, GridRow, LineSize, PromptMark, SavedCursor,
     ScreenBuffer, ScrollbackRing,
 };
 pub use input::{
@@ -80,5 +81,6 @@ pub use style::{
     CellStyle, ColorPalette, StyleFlags, StyleTable, TerminalColor, TerminalRgb, UnderlineStyle,
 };
 pub use terminal::{Terminal, TerminalCallbacks};
+pub use text_sizing::{MAX_OSC66_TEXT_BYTES, Osc66Params, ScaledTextRun, ScaledTextTable};
 pub use unicode_width::{Utf8StreamDecoder, cell_width};
 pub use url_detector::{DetectedUrl, SearchMatch, UrlDetector};

@@ -1815,3 +1815,131 @@ fn kitty_animations_transmit_compose_control_tick_and_delete_frames() {
     term.feed_str("\x1b_Ga=d,d=f,i=20;\x1b\\");
     assert_eq!(term.graphics.images.get(&20).unwrap().total_frames(), 1);
 }
+
+#[test]
+fn decdwl_decdhl_decswl_line_sizes_wrapping_clamping_and_resize() {
+    let mut term = Terminal::new(10, 6, 20);
+    // Row 0: double-width (`ESC # 6`), effective width = 5 cols.
+    term.feed_str("\x1b#6ABCDEF");
+    assert_eq!(
+        term.primary_screen.lines[0].line_size,
+        rustty::LineSize::DoubleWidth
+    );
+    assert_eq!(term.primary_screen.lines[0].effective_cols(), 5);
+    assert_eq!(term.row_plain_text(&term.primary_screen.lines[0]), "ABCDE");
+    // Wrapped onto row 1 as normal single-width line.
+    assert_eq!(
+        term.primary_screen.lines[1].line_size,
+        rustty::LineSize::Single
+    );
+    assert_eq!(term.row_plain_text(&term.primary_screen.lines[1]), "F");
+
+    // Rows 2 & 3: double-height top (`ESC # 3`) and bottom (`ESC # 4`).
+    term.feed_str("\x1b[3;1H\x1b#3BIG\x1b[4;1H\x1b#4BIG");
+    assert_eq!(
+        term.primary_screen.lines[2].line_size,
+        rustty::LineSize::DoubleHeightTop
+    );
+    assert_eq!(
+        term.primary_screen.lines[3].line_size,
+        rustty::LineSize::DoubleHeightBottom
+    );
+
+    // Switching a populated line from Single to DoubleWidth truncates cells past cols/2 and clamps cursor.
+    term.feed_str("\x1b[5;1H012345678\x1b#6");
+    assert_eq!(
+        term.primary_screen.lines[4].line_size,
+        rustty::LineSize::DoubleWidth
+    );
+    assert_eq!(term.row_plain_text(&term.primary_screen.lines[4]), "01234");
+    assert_eq!(term.primary_screen.cursor.col, 4);
+
+    // Resize preserves DoubleHeightTop/Bottom attributes without soft-wrap merging.
+    term.resize(12, 6, 0, 0);
+    assert_eq!(
+        term.primary_screen.lines[2].line_size,
+        rustty::LineSize::DoubleHeightTop
+    );
+    assert_eq!(
+        term.primary_screen.lines[3].line_size,
+        rustty::LineSize::DoubleHeightBottom
+    );
+
+    // ESC # 5 resets back to Single; ED 2 clears line_size back to Single.
+    term.feed_str("\x1b[3;1H\x1b#5");
+    assert_eq!(
+        term.primary_screen.lines[2].line_size,
+        rustty::LineSize::Single
+    );
+    term.feed_str("\x1b[2J");
+    assert_eq!(
+        term.primary_screen.lines[0].line_size,
+        rustty::LineSize::Single
+    );
+    assert_eq!(
+        term.primary_screen.lines[3].line_size,
+        rustty::LineSize::Single
+    );
+}
+
+#[test]
+fn osc66_text_sizing_params_grid_reservation_snapshot_and_gc() {
+    // Parameter parser checks.
+    let p = rustty::Osc66Params::parse("s=2:w=3:n=1:d=2:v=2:h=1").unwrap();
+    assert_eq!(p.scale, 2);
+    assert_eq!(p.width, 3);
+    assert_eq!(p.frac_num, 1);
+    assert_eq!(p.frac_den, 2);
+    assert_eq!(p.v_align, 2);
+    assert_eq!(p.h_align, 1);
+    assert!((p.font_scale() - 1.0).abs() < 1e-5);
+    assert!(rustty::Osc66Params::parse("s=0").is_none());
+    assert!(rustty::Osc66Params::parse("s=8").is_none());
+    assert!(rustty::Osc66Params::parse("n=3:d=2").is_none());
+    assert!(rustty::Osc66Params::parse("v=3").is_none());
+    assert!(rustty::Osc66Params::parse("h=3").is_none());
+
+    let mut term = Terminal::new(20, 8, 10);
+    // Write 2x scaled text "Hi" (auto width 2 -> 4x2 cell box).
+    term.feed_str("\x1b]66;s=2:v=2:h=2;Hi\x1b\\");
+    assert_eq!(term.primary_screen.cursor.row, 0);
+    assert_eq!(term.primary_screen.cursor.col, 4);
+
+    let lead = term.primary_screen.lines[0].cells[0];
+    assert!(lead.is_scaled_lead());
+    let run = term.scaled_runs.get(lead.codepoint).unwrap();
+    assert_eq!(run.text, "Hi");
+    assert_eq!(run.scale, 2);
+    assert_eq!((run.span_cols, run.span_rows), (4, 2));
+    assert_eq!((run.v_align, run.h_align), (2, 2));
+
+    // Remaining cells in 2x4 rectangle are SCALED_SPACER.
+    assert!(term.primary_screen.lines[0].cells[1].is_scaled_spacer());
+    assert!(term.primary_screen.lines[0].cells[3].is_scaled_spacer());
+    assert!(term.primary_screen.lines[1].cells[0].is_scaled_spacer());
+    assert!(term.primary_screen.lines[1].cells[3].is_scaled_spacer());
+    assert!(!term.primary_screen.lines[0].cells[4].is_scaled_spacer());
+
+    // Side-by-side OSC 66 text with fractional scale (`s=2:n=3:d=4` -> 1.5x).
+    term.feed_str("\x1b]66;s=2:n=3:d=4:w=2;!\x1b\\");
+    let lead2 = term.primary_screen.lines[0].cells[4];
+    assert!(lead2.is_scaled_lead());
+    let run2 = term.scaled_runs.get(lead2.codepoint).unwrap();
+    assert_eq!(run2.text, "!");
+    assert!((run2.font_scale() - 1.5).abs() < 1e-5);
+    assert_eq!((run2.span_cols, run2.span_rows), (4, 2));
+
+    // Snapshot row_text resolves SCALED_LEAD and skips SCALED_SPACER.
+    let snap = term.snapshot(false);
+    assert_eq!(snap.row_text(0), "Hi!");
+    assert_eq!(snap.row_text(1), "");
+
+    // Overwrite first scaled text and run compact_tables(): dead entry reclaimed, live remapped.
+    term.feed_str("\x1b[1;1HXXXX");
+    let before = term.scaled_runs.len();
+    term.compact_tables();
+    assert!(term.scaled_runs.len() < before);
+    let remapped = term.primary_screen.lines[0].cells[4];
+    assert!(remapped.is_scaled_lead());
+    assert_eq!(term.scaled_runs.get(remapped.codepoint).unwrap().text, "!");
+}

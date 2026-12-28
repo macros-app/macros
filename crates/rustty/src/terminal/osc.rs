@@ -71,6 +71,7 @@ impl Terminal {
             12 => self.handle_osc_dynamic_color(12, body),
             51 => self.handle_osc51_shell_action(body),
             52 => self.handle_osc52_clipboard(body),
+            66 => self.handle_osc66_text_sizing(body),
             99 => self.handle_osc99_notification(body),
             104 => {
                 let base = self.theme().palette.colors;
@@ -270,6 +271,16 @@ impl Terminal {
                 scr.cursor.pending_wrap = false;
             }
         }
+    }
+
+    fn handle_osc66_text_sizing(&mut self, body: &str) {
+        let Some((meta, text)) = body.split_once(';') else {
+            return;
+        };
+        let Some(params) = crate::text_sizing::Osc66Params::parse(meta) else {
+            return;
+        };
+        self.write_osc66_scaled_text(params, text);
     }
 
     fn handle_osc1337_iterm2(&mut self, body: &str) {

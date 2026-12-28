@@ -17,6 +17,7 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::RenderImage;
 pub use rustty::ClipboardPolicy;
 pub use rustty::CursorShape as TermCursorShape;
+pub use rustty::LineSize as TermLineSize;
 pub use rustty::Side;
 pub use rustty::UnderlineStyle as TermUnderline;
 use rustty::{
@@ -1123,9 +1124,13 @@ impl Terminal {
             let cols = snap.cols;
 
             let mut cells = Vec::new();
+            let mut scaled_texts = Vec::new();
             for (r, row) in snap.lines.iter().enumerate().take(rows) {
                 for (c, &cell) in row.cells.iter().enumerate().take(cols) {
-                    if cell.is_wide_spacer() || rustty::is_placeholder_cell(cell, &snap.graphemes) {
+                    if cell.is_wide_spacer()
+                        || cell.is_scaled_spacer()
+                        || rustty::is_placeholder_cell(cell, &snap.graphemes)
+                    {
                         continue;
                     }
                     let style = snap.styles.get(cell.style_id);
@@ -1171,6 +1176,35 @@ impl Terminal {
                     };
                     let strikethrough = style.flags.contains(StyleFlags::STRIKETHROUGH);
                     let has_hyperlink = cell.hyperlink_id != 0;
+
+                    if cell.is_scaled_lead() {
+                        if let Some(run) = snap.scaled_runs.get(cell.codepoint)
+                            && !style.flags.contains(StyleFlags::INVISIBLE)
+                        {
+                            let span_cols =
+                                (run.span_cols as usize).min(cols.saturating_sub(c)).max(1);
+                            let span_rows =
+                                (run.span_rows as usize).min(rows.saturating_sub(r)).max(1);
+                            scaled_texts.push(TermScaledText {
+                                row: r,
+                                col: c,
+                                span_cols,
+                                span_rows,
+                                text: run.text.clone(),
+                                font_scale: run.font_scale(),
+                                v_align: run.v_align,
+                                h_align: run.h_align,
+                                fg: fg_rgb.to_hex(),
+                                bg: paint_bg.then(|| bg_rgb.to_hex()),
+                                bold: style.flags.contains(StyleFlags::BOLD),
+                                italic: style.flags.contains(StyleFlags::ITALIC),
+                                underline_style,
+                                underline_color,
+                                strikethrough,
+                            });
+                        }
+                        continue;
+                    }
 
                     let (ch, grapheme) =
                         if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
@@ -1341,10 +1375,19 @@ impl Terminal {
                 }
             }
 
+            let row_line_sizes: Vec<TermLineSize> = snap
+                .lines
+                .iter()
+                .take(rows)
+                .map(|row| row.line_size)
+                .collect();
+
             TermSnapshot {
                 cols,
                 rows,
                 cells,
+                row_line_sizes,
+                scaled_texts,
                 cursor,
                 selection,
                 prompt_marks,
@@ -1832,6 +1875,10 @@ pub struct TermSnapshot {
     /// Only the cells worth drawing (non-blank glyph, non-default background, or
     /// underline). Everything else is the terminal background.
     pub cells: Vec<TermCell>,
+    /// Per-row DEC VT100 line-size attribute (`DECSWL` / `DECDWL` / `DECDHL`).
+    pub row_line_sizes: Vec<TermLineSize>,
+    /// Visible Kitty `OSC 66` scaled text blocks.
+    pub scaled_texts: Vec<TermScaledText>,
     pub cursor: Option<TermCursor>,
     /// The active mouse selection, if any (viewport rows; may extend off-screen).
     pub selection: Option<TermSelection>,
@@ -1843,6 +1890,25 @@ pub struct TermSnapshot {
     pub display_offset: usize,
     /// Total scrollback lines available above the live screen.
     pub scrollback_count: usize,
+}
+
+/// One Kitty `OSC 66` scaled text block anchored at `(row, col)` spanning `span_cols × span_rows`.
+pub struct TermScaledText {
+    pub row: usize,
+    pub col: usize,
+    pub span_cols: usize,
+    pub span_rows: usize,
+    pub text: String,
+    pub font_scale: f32,
+    pub v_align: u8,
+    pub h_align: u8,
+    pub fg: u32,
+    pub bg: Option<u32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline_style: TermUnderline,
+    pub underline_color: Option<u32>,
+    pub strikethrough: bool,
 }
 
 /// A selection region in viewport coordinates. Rows are `i32` because the

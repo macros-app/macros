@@ -16,6 +16,28 @@ pub enum PromptMark {
     CommandFinished { exit_code: Option<i32> },
 }
 
+/// DEC VT100 line-size attribute (`DECSWL` / `DECDWL` / `DECDHL`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LineSize {
+    /// `ESC # 5` (`DECSWL`): normal single-width, single-height line.
+    #[default]
+    Single = 0,
+    /// `ESC # 6` (`DECDWL`): double-width, single-height line (effective columns = `cols / 2`).
+    DoubleWidth = 1,
+    /// `ESC # 3` (`DECDHL` top): top half of a double-width, double-height line.
+    DoubleHeightTop = 2,
+    /// `ESC # 4` (`DECDHL` bottom): bottom half of a double-width, double-height line.
+    DoubleHeightBottom = 3,
+}
+
+impl LineSize {
+    #[inline(always)]
+    pub const fn is_double_width(self) -> bool {
+        !matches!(self, Self::Single)
+    }
+}
+
 /// A single row in the terminal grid or scrollback ring buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridRow {
@@ -24,6 +46,8 @@ pub struct GridRow {
     pub is_wrapped: bool,
     /// Dirty flag consumed by renderers for incremental damage-rect redraws.
     pub dirty: bool,
+    /// DEC VT100 line-size attribute (`DECSWL` / `DECDWL` / `DECDHL`).
+    pub line_size: LineSize,
     /// Optional OSC 133 shell integration mark on this row.
     pub prompt_mark: Option<PromptMark>,
     /// Exit code of the command launched from this prompt row (attached on `OSC 133;D;<code>`).
@@ -40,6 +64,7 @@ impl GridRow {
             cells: vec![fill; cols.max(1)],
             is_wrapped: false,
             dirty: true,
+            line_size: LineSize::Single,
             prompt_mark: None,
             command_exit_code: None,
             command_executed: false,
@@ -52,6 +77,7 @@ impl GridRow {
             cells,
             is_wrapped,
             dirty: true,
+            line_size: LineSize::Single,
             prompt_mark,
             command_exit_code: None,
             command_executed: false,
@@ -63,10 +89,21 @@ impl GridRow {
         self.cells.fill(fill);
         self.is_wrapped = false;
         self.dirty = true;
+        self.line_size = LineSize::Single;
         self.prompt_mark = None;
         self.command_exit_code = None;
         self.command_executed = false;
         self.command_start_col = None;
+    }
+
+    /// Number of usable logical columns on this row (`cols / 2` for double-width/height lines).
+    #[inline(always)]
+    pub fn effective_cols(&self) -> usize {
+        if self.line_size.is_double_width() {
+            (self.cells.len() / 2).max(1)
+        } else {
+            self.cells.len()
+        }
     }
 
     /// Repairs any wide-character pairs split across `[left..=right]` horizontal edit edges.
@@ -126,7 +163,7 @@ impl GridRow {
 
         let mut out = String::with_capacity(hi - lo + 1);
         for cell in &self.cells[lo..=hi] {
-            if cell.is_wide_spacer() {
+            if cell.is_wide_spacer() || cell.is_scaled_spacer() || cell.is_scaled_lead() {
                 continue;
             }
             if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
@@ -155,7 +192,10 @@ impl GridRow {
         let mut out = String::with_capacity(len);
         let mut cols = Vec::with_capacity(len);
         for (col, &cell) in self.cells.iter().enumerate().take(len) {
-            if cell.flags.contains(CellFlags::WIDE_SPACER) {
+            if cell.flags.contains(CellFlags::WIDE_SPACER)
+                || cell.is_scaled_spacer()
+                || cell.is_scaled_lead()
+            {
                 continue;
             }
             if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
@@ -686,6 +726,15 @@ impl ScreenBuffer {
             for r in 0..target_rows {
                 if let Some(mut row) = self.lines.get(r).cloned() {
                     row.cells.resize(target_cols, Cell::EMPTY);
+                    if row.line_size.is_double_width() {
+                        let eff = row.effective_cols();
+                        if eff < target_cols {
+                            row.cells[eff..].fill(Cell::EMPTY);
+                            if eff > 0 && row.cells[eff - 1].is_wide() {
+                                row.cells[eff - 1] = Cell::EMPTY;
+                            }
+                        }
+                    }
                     if let Some(last) = row.cells.last_mut()
                         && last.is_wide()
                     {
@@ -731,6 +780,41 @@ impl ScreenBuffer {
 
         let mut idx = 0;
         while idx < active_input.len() {
+            let first_row = &active_input[idx];
+            let preserve_in_place = first_row.line_size != LineSize::Single
+                || first_row
+                    .cells
+                    .iter()
+                    .any(|c| c.is_scaled_lead() || c.is_scaled_spacer());
+            if preserve_in_place {
+                let mut row = first_row.clone();
+                row.is_wrapped = false;
+                row.cells.resize(target_cols, Cell::EMPTY);
+                if row.line_size.is_double_width() {
+                    let eff = row.effective_cols();
+                    if eff < target_cols {
+                        row.cells[eff..].fill(Cell::EMPTY);
+                        if eff > 0 && row.cells[eff - 1].is_wide() {
+                            row.cells[eff - 1] = Cell::EMPTY;
+                        }
+                    }
+                }
+                if let Some(last) = row.cells.last_mut()
+                    && last.is_wide()
+                {
+                    *last = Cell::EMPTY;
+                }
+                row.dirty = true;
+                if idx == abs_cursor_row {
+                    new_abs_cursor_row = reflowed.len();
+                    let max_col = row.effective_cols().saturating_sub(1);
+                    new_abs_cursor_col = abs_cursor_col.min(max_col);
+                }
+                reflowed.push(row);
+                idx += 1;
+                continue;
+            }
+
             let mut logical_cells: Vec<Cell> = Vec::new();
             let mut logical_mark = active_input[idx].prompt_mark;
             let mut logical_exit_code = active_input[idx].command_exit_code;
@@ -752,7 +836,14 @@ impl ScreenBuffer {
                 if row_len > 0 {
                     logical_cells.extend_from_slice(&row.cells[..row_len]);
                 }
-                if !row.is_wrapped || line_end + 1 >= active_input.len() {
+                let next_is_special = active_input.get(line_end + 1).is_some_and(|next| {
+                    next.line_size != LineSize::Single
+                        || next
+                            .cells
+                            .iter()
+                            .any(|c| c.is_scaled_lead() || c.is_scaled_spacer())
+                });
+                if !row.is_wrapped || line_end + 1 >= active_input.len() || next_is_special {
                     break;
                 }
                 line_end += 1;

@@ -6,7 +6,7 @@ use gpui::{
     ColorExt, Corners, CursorStyle, Hitbox, HitboxBehavior, Path, RenderImage, StrikethroughStyle,
 };
 
-use crate::terminal::{TermCursorShape, TermPromptMark, TermUnderline};
+use crate::terminal::{TermCursorShape, TermLineSize, TermPromptMark, TermUnderline};
 
 use super::terminal_glyphs::{CellGrid, emit_procedural_glyph};
 use super::*;
@@ -83,6 +83,8 @@ pub struct TerminalPrepaint {
     /// Procedurally rendered box-drawing arcs and diagonals.
     glyph_paths: Vec<(Path<Pixels>, Hsla)>,
     rows: Vec<(ShapedLine, Point<Pixels>)>,
+    /// Clipped scaled text runs (`DECDHL` top/bottom halves and Kitty `OSC 66` scaled text blocks).
+    clipped_rows: Vec<(Bounds<Pixels>, ShapedLine, Point<Pixels>, Pixels)>,
     /// Custom underline quads (`Double`, `Dotted`, `Dashed`) not covered by GPUI's `UnderlineStyle`.
     decorations: Vec<PaintQuad>,
     images_above: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
@@ -255,6 +257,7 @@ impl Element for TerminalElement {
         let mut glyph_quads = Vec::new();
         let mut glyph_paths = Vec::new();
         let mut shaped_rows = Vec::new();
+        let mut clipped_rows = Vec::new();
         let mut decorations = Vec::new();
         let mut cursor = None;
         let mut hover_hitbox = None;
@@ -398,6 +401,94 @@ impl Element for TerminalElement {
                 };
                 for (r, row_cells) in grid.chunks(cols).enumerate() {
                     let y = bounds.top() + line_height * r as f32;
+                    let line_size = snapshot
+                        .row_line_sizes
+                        .get(r)
+                        .copied()
+                        .unwrap_or(TermLineSize::Single);
+
+                    if line_size != TermLineSize::Single {
+                        let eff_cols = (cols / 2).max(1);
+                        let row_clip =
+                            Bounds::new(point(origin_x, y), size(em * cols as f32, line_height));
+                        let is_double_height = matches!(
+                            line_size,
+                            TermLineSize::DoubleHeightTop | TermLineSize::DoubleHeightBottom
+                        );
+                        let glyph_font_size = if is_double_height {
+                            font_size * 2.0
+                        } else {
+                            font_size
+                        };
+                        let glyph_lh = if is_double_height {
+                            line_height * 2.0
+                        } else {
+                            line_height
+                        };
+                        let glyph_y = if line_size == TermLineSize::DoubleHeightBottom {
+                            y - line_height
+                        } else {
+                            y
+                        };
+                        for (c, cell) in row_cells.iter().enumerate().take(eff_cols) {
+                            let Some(cell) = cell else {
+                                continue;
+                            };
+                            let span = if cell.wide { 2 } else { 1 };
+                            if let Some(bg) = cell.bg {
+                                let cell_bounds = cell_grid.cell_bounds(r, c * 2, span * 2);
+                                cell_backgrounds.push(
+                                    PaintQuad::new(cell_bounds).background(Hsla::from(rgb(bg))),
+                                );
+                            }
+                            let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                            let grapheme_str = cell.grapheme.as_deref();
+                            if ch == ' ' && grapheme_str.is_none() {
+                                continue;
+                            }
+                            let fg = Hsla::from(rgb(cell.fg));
+                            let mut f = term_font.clone();
+                            if cell.bold {
+                                f.weight = FontWeight::BOLD;
+                            }
+                            if cell.italic {
+                                f.style = FontStyle::Italic;
+                            }
+                            let cell_text = match grapheme_str {
+                                Some(s) => SharedString::from(s.to_string()),
+                                None => SharedString::from(ch.to_string()),
+                            };
+                            let run = TextRun {
+                                len: cell_text.len(),
+                                font: f,
+                                color: fg,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: cell.strikethrough.then(|| StrikethroughStyle {
+                                    thickness: px(1.),
+                                    color: Some(fg),
+                                }),
+                                letter_spacing: None,
+                            };
+                            let shaped =
+                                window
+                                    .text_system()
+                                    .shape_line(cell_text, glyph_font_size, &[run]);
+                            let cell_x = origin_x + em * (c * 2) as f32;
+                            if is_double_height {
+                                clipped_rows.push((
+                                    row_clip,
+                                    shaped,
+                                    point(cell_x, glyph_y),
+                                    glyph_lh,
+                                ));
+                            } else {
+                                shaped_rows.push((shaped, point(cell_x, y)));
+                            }
+                        }
+                        continue;
+                    }
+
                     // Background fills first, snapped to physical pixels so adjacent
                     // cells and procedural block/box elements share exact edges.
                     for (c, cell) in row_cells.iter().enumerate() {
@@ -609,6 +700,74 @@ impl Element for TerminalElement {
                 }
             }
 
+            // Kitty `OSC 66` scaled text blocks.
+            for st in &snapshot.scaled_texts {
+                let box_x = origin_x + em * st.col as f32;
+                let box_y = bounds.top() + line_height * st.row as f32;
+                let box_w = em * st.span_cols as f32;
+                let box_h = line_height * st.span_rows as f32;
+                let box_bounds = Bounds::new(point(box_x, box_y), size(box_w, box_h));
+                if let Some(bg) = st.bg {
+                    cell_backgrounds
+                        .push(PaintQuad::new(box_bounds).background(Hsla::from(rgb(bg))));
+                }
+                let fg = Hsla::from(rgb(st.fg));
+                let ul_col = st
+                    .underline_color
+                    .map(|hex| Hsla::from(rgb(hex)))
+                    .unwrap_or(fg);
+                let gpui_underline = match st.underline_style {
+                    TermUnderline::None => None,
+                    TermUnderline::Curly => Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(ul_col),
+                        wavy: true,
+                    }),
+                    _ => Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(ul_col),
+                        wavy: false,
+                    }),
+                };
+                let mut f = term_font.clone();
+                if st.bold {
+                    f.weight = FontWeight::BOLD;
+                }
+                if st.italic {
+                    f.style = FontStyle::Italic;
+                }
+                let scaled_font_size = font_size * st.font_scale;
+                let scaled_lh = line_height * st.font_scale;
+                let run = TextRun {
+                    len: st.text.len(),
+                    font: f,
+                    color: fg,
+                    background_color: None,
+                    underline: gpui_underline,
+                    strikethrough: st.strikethrough.then(|| StrikethroughStyle {
+                        thickness: px(1.),
+                        color: Some(fg),
+                    }),
+                    letter_spacing: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(st.text.clone()),
+                    scaled_font_size,
+                    &[run],
+                );
+                let text_x = match st.h_align {
+                    1 => box_x + (box_w - shaped.width).max(px(0.)),
+                    2 => box_x + (box_w - shaped.width).max(px(0.)) * 0.5,
+                    _ => box_x,
+                };
+                let text_y = match st.v_align {
+                    1 => box_y + (box_h - scaled_lh).max(px(0.)),
+                    2 => box_y + (box_h - scaled_lh).max(px(0.)) * 0.5,
+                    _ => box_y,
+                };
+                clipped_rows.push((box_bounds, shaped, point(text_x, text_y), scaled_lh));
+            }
+
             // Selection highlight: one quad per visible row the range covers.
             if let Some(sel) = &snapshot.selection {
                 for (r, c0, c1) in terminal_selection_spans(sel, rows, cols) {
@@ -673,6 +832,7 @@ impl Element for TerminalElement {
             glyph_quads,
             glyph_paths,
             rows: shaped_rows,
+            clipped_rows,
             decorations,
             images_above,
             cursor,
@@ -761,6 +921,18 @@ impl Element for TerminalElement {
                 for (line, origin) in prepaint.rows.drain(..) {
                     line.paint(origin, line_height, TextAlign::Left, None, window, cx)
                         .ok();
+                }
+                for (clip, line, origin, lh) in prepaint.clipped_rows.drain(..) {
+                    window.with_content_mask(
+                        Some(ContentMask {
+                            bounds: clip,
+                            ..Default::default()
+                        }),
+                        |window| {
+                            line.paint(origin, lh, TextAlign::Left, None, window, cx)
+                                .ok();
+                        },
+                    );
                 }
                 for quad in prepaint.decorations.drain(..) {
                     window.paint_quad(quad);

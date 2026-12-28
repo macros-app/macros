@@ -11,6 +11,7 @@ use crate::selection::TerminalSelection;
 use crate::style::{
     ColorPalette, StyleFlags, StyleTable, TerminalColor, TerminalRgb, UnderlineStyle,
 };
+use crate::text_sizing::ScaledTextTable;
 
 /// Immutable snapshot of a terminal's viewport and metadata for zero-lock rendering or scripting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub struct TerminalSnapshot {
     pub palette: ColorPalette,
     pub theme: TerminalTheme,
     pub graphemes: GraphemeTable,
+    pub scaled_runs: ScaledTextTable,
     pub hyperlinks: HyperlinkTable,
     pub graphics: KittyGraphicsStore,
     pub modes: TerminalModes,
@@ -39,12 +41,37 @@ pub struct TerminalSnapshot {
 }
 
 impl TerminalSnapshot {
-    /// Extracts the plain UTF-8 text of a viewport row (`0..rows`), trimming trailing spaces.
+    /// Extracts the plain UTF-8 text of a viewport row (`0..rows`), trimming trailing spaces
+    /// and including any `OSC 66` scaled text runs anchored on that row.
     pub fn row_text(&self, row: usize) -> String {
-        self.lines
-            .get(row)
-            .map(|r| r.plain_text(None, &self.graphemes, true))
-            .unwrap_or_default()
+        let Some(grid_row) = self.lines.get(row) else {
+            return String::new();
+        };
+        let len = grid_row.trimmed_len();
+        if len == 0 {
+            return String::new();
+        }
+        let mut out = String::with_capacity(len);
+        for &cell in &grid_row.cells[..len] {
+            if cell.is_wide_spacer() || cell.is_scaled_spacer() {
+                continue;
+            }
+            if cell.is_scaled_lead() {
+                if let Some(run) = self.scaled_runs.get(cell.codepoint) {
+                    out.push_str(&run.text);
+                }
+            } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                out.push_str(self.graphemes.get(cell.codepoint));
+            } else if cell.codepoint == 0 {
+                out.push(' ');
+            } else if let Some(ch) = char::from_u32(cell.codepoint) {
+                out.push(ch);
+            }
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out
     }
 
     /// Returns the plain text of all visible viewport rows separated by `\n`.
@@ -338,8 +365,16 @@ impl TerminalSnapshot {
             self.palette.resolve(style.underline_color, true)
         };
 
-        let text = if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
+        let text = if cell.is_empty()
+            || cell.is_scaled_spacer()
+            || style.flags.contains(StyleFlags::INVISIBLE)
+        {
             String::new()
+        } else if cell.is_scaled_lead() {
+            self.scaled_runs
+                .get(cell.codepoint)
+                .map(|r| r.text.clone())
+                .unwrap_or_default()
         } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
             self.graphemes.get(cell.codepoint).to_string()
         } else if let Some(ch) = char::from_u32(cell.codepoint) {

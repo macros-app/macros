@@ -423,6 +423,8 @@ impl RemoteTerminalState {
             cols,
             rows,
             cells,
+            row_line_sizes: vec![crate::terminal::TermLineSize::Single; rows],
+            scaled_texts: Vec::new(),
             cursor,
             selection: self.selection,
             prompt_marks,
