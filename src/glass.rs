@@ -164,6 +164,25 @@ pub fn is_dark(color: Hsla) -> bool {
     color.lightness < 0.5
 }
 
+fn frame_alpha(dark: bool) -> f32 {
+    if cfg!(target_os = "macos") {
+        if dark { 0.62 } else { 0.66 }
+    } else if cfg!(target_os = "windows") {
+        // Keep enough opacity that title-bar controls stay legible even over
+        // bright wallpapers or on systems without Mica, while still letting
+        // Windows 11 DWM Mica tint breathe through softly.
+        if dark { 0.72 } else { 0.76 }
+    } else if has_native_window_backdrop() {
+        // Linux compositors vary widely in backdrop blur strength (and some
+        // composite translucent windows without blurring), so keep the outer
+        // chrome more opaque than macOS vibrancy to avoid distracting
+        // wallpaper bleed behind title-bar tabs and buttons.
+        if dark { 0.86 } else { 0.88 }
+    } else {
+        1.0
+    }
+}
+
 /// Outer window chrome / title-bar fill.
 ///
 /// On macOS (native `NSGlassEffectView` / `NSVisualEffectView`), Windows 11
@@ -175,17 +194,7 @@ pub fn frame_fill(base: Hsla, glass: bool) -> Background {
         return base.into();
     }
     let dark = is_dark(base);
-    let alpha = if cfg!(target_os = "macos") {
-        if dark { 0.62 } else { 0.66 }
-    } else if cfg!(target_os = "windows") {
-        // Windows 11 Mica is subtler than macOS vibrancy; lower alpha lets
-        // the desktop wallpaper tint read through the title bar and chrome.
-        if dark { 0.56 } else { 0.62 }
-    } else if has_native_window_backdrop() {
-        if dark { 0.72 } else { 0.76 }
-    } else {
-        1.0
-    };
+    let alpha = frame_alpha(dark);
     let mut top = base.opacity(alpha);
     let mut bottom = base.opacity(alpha);
     if dark {
@@ -216,15 +225,7 @@ pub fn frame_bg(base: Hsla, glass: bool) -> Hsla {
     } else {
         c.lightness = (c.lightness + 0.012).min(1.0);
     }
-    if cfg!(target_os = "macos") {
-        c.opacity(if dark { 0.62 } else { 0.66 })
-    } else if cfg!(target_os = "windows") {
-        c.opacity(if dark { 0.56 } else { 0.62 })
-    } else if has_native_window_backdrop() {
-        c.opacity(if dark { 0.72 } else { 0.76 })
-    } else {
-        c
-    }
+    c.opacity(frame_alpha(dark))
 }
 
 /// Translucent/sheened tint for sidebars (e.g. the Settings navigation sidebar).
@@ -242,9 +243,9 @@ pub fn sidebar_bg(base: Hsla, glass: bool) -> Hsla {
     if cfg!(target_os = "macos") {
         c.opacity(if dark { 0.56 } else { 0.62 })
     } else if cfg!(target_os = "windows") {
-        c.opacity(if dark { 0.50 } else { 0.56 })
-    } else if has_native_window_backdrop() {
         c.opacity(if dark { 0.68 } else { 0.72 })
+    } else if has_native_window_backdrop() {
+        c.opacity(if dark { 0.82 } else { 0.84 })
     } else {
         c
     }
@@ -1083,6 +1084,21 @@ mod tests {
             assert!(frame_bg(dark, true).alpha < 1.0);
             assert!(frame_bg(light, true).alpha < 1.0);
             assert!(sidebar_bg(dark, true).alpha < 1.0);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!((frame_bg(dark, true).alpha - 0.62).abs() < 1e-5);
+            assert!((frame_bg(light, true).alpha - 0.66).abs() < 1e-5);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(frame_bg(dark, true).alpha >= 0.70 && frame_bg(dark, true).alpha < 0.85);
+            assert!(frame_bg(light, true).alpha >= 0.74 && frame_bg(light, true).alpha < 0.88);
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            assert!(frame_bg(dark, true).alpha >= 0.84 && frame_bg(dark, true).alpha < 0.93);
+            assert!(frame_bg(light, true).alpha >= 0.86 && frame_bg(light, true).alpha < 0.95);
         }
 
         assert_eq!(
