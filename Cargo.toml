@@ -176,6 +176,20 @@ objc2-app-kit = { version = "0.3", features = ["NSSpellChecker", "NSApplication"
 raw-window-handle = "0.6"
 block2 = "0.6"
 
+# Windows-only: Win32 DWM bindings for native Desktop Acrylic window backdrops
+# and dark-mode frame polarity sync (`src/glass.rs`). Both crates are already
+# in the tree transitively via gpui_ce_windows, so these add no new compilation
+# units.
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls",
+] }
+
 # Lint policy. Every `unsafe` block must say why it is sound (`// SAFETY:`),
 # and debugging leftovers (`dbg!`, `todo!`) never reach main.
 [lints.rust]

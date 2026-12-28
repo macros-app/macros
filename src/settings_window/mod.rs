@@ -1478,6 +1478,7 @@ impl SettingsWindow {
         let window_activation_sub = cx.observe_window_activation(window, |_, _, cx| cx.notify());
         let window_appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
             this.window_appearance = window.appearance();
+            this.last_glass = None;
             sync_system_theme_all_windows(this.window_appearance, cx);
             cx.notify();
         });

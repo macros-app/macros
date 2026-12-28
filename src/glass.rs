@@ -5,7 +5,8 @@
 //! continuous squircle corners (`rounded_smoothing_ios`), diagonal 135° Oklab
 //! Fresnel specular rims, tileable frosted micro-grain overlays, and OS-native
 //! behind-the-window translucency (macOS 26+ `NSGlassEffectView` Liquid Glass /
-//! `< 26` `NSVisualEffectView` vibrancy, Windows 11 Mica, Linux compositor blur).
+//! `< 26` `NSVisualEffectView` vibrancy, Windows 11 Desktop Acrylic / Windows 10
+//! Acrylic, Linux compositor blur).
 //!
 //! Controlled live by the `liquid-glass` option (default `#t`), toggleable from
 //! Settings → Appearance or `(set-option "liquid-glass" #f)` in `init.scm`.
@@ -73,12 +74,19 @@ pub const fn has_native_window_backdrop() -> bool {
 
 /// Target OS-level [`WindowBackgroundAppearance`] when `liquid-glass` is `on`.
 ///
-/// On macOS we intentionally request [`WindowBackgroundAppearance::Transparent`]
-/// rather than `Blurred` to bypass `gpui_ce_macos 0.3.0`'s built-in
-/// `BlurredView` (whose `blurred_view_update_layer` triggers an `objc2` encoding
-/// panic in `setBackgroundColor: NIL`), and attach our own native
-/// `NSGlassEffectView` (macOS 26+) or `NSVisualEffectView` (`< 26`) behind
-/// GPUI's Metal view in [`apply_window_background`].
+/// - On macOS we intentionally request [`WindowBackgroundAppearance::Transparent`]
+///   rather than `Blurred` to bypass `gpui_ce_macos 0.3.0`'s built-in
+///   `BlurredView` (whose `blurred_view_update_layer` triggers an `objc2` encoding
+///   panic in `setBackgroundColor: NIL`), and attach our own native
+///   `NSGlassEffectView` (macOS 26+) or `NSVisualEffectView` (`< 26`) behind
+///   GPUI's Metal view in [`apply_window_background`].
+/// - On Windows 11 22H2+ (build >= 22621) we request `MicaBackdrop` so
+///   `gpui_ce_windows` clears the DirectComposition swapchain transparently
+///   without calling the legacy `SetWindowCompositionAttribute` API, and then
+///   extend the DWM frame into the client area and switch the window to native
+///   Desktop Acrylic (`DWMSBT_TRANSIENTWINDOW`) with theme-synced dark mode in
+///   [`apply_window_background`]. On Windows 10 / older Windows 11 we fall back
+///   to `Blurred` (`SetWindowCompositionAttribute` Acrylic).
 pub fn window_background_appearance(glass: bool) -> WindowBackgroundAppearance {
     if !glass {
         return WindowBackgroundAppearance::Opaque;
@@ -89,7 +97,11 @@ pub fn window_background_appearance(glass: bool) -> WindowBackgroundAppearance {
     }
     #[cfg(target_os = "windows")]
     {
-        WindowBackgroundAppearance::MicaBackdrop
+        if windows::supports_dwm_system_backdrop() {
+            WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            WindowBackgroundAppearance::Blurred
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
@@ -119,10 +131,12 @@ pub fn configure_window_options(opts: &mut WindowOptions, glass: bool) {
     }
     #[cfg(target_os = "windows")]
     {
-        opts.windows_window_background = if glass {
+        opts.windows_window_background = if !glass {
+            gpui::WindowsWindowBackground::Opaque
+        } else if windows::supports_dwm_system_backdrop() {
             gpui::WindowsWindowBackground::MicaBackdrop
         } else {
-            gpui::WindowsWindowBackground::Opaque
+            gpui::WindowsWindowBackground::Blurred
         };
     }
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -145,15 +159,19 @@ pub fn configure_window_options(opts: &mut WindowOptions, glass: bool) {
 }
 
 /// Apply the current `liquid-glass` backdrop mode (and dark/light appearance
-/// polarity for native macOS Liquid Glass / vibrancy) live to an open
-/// [`Window`].
+/// polarity for native macOS Liquid Glass / vibrancy and Windows DWM Acrylic)
+/// live to an open [`Window`].
 pub fn apply_window_background(window: &Window, glass: bool, dark: bool) {
     window.set_background_appearance(window_background_appearance(glass));
     #[cfg(target_os = "macos")]
     {
         macos::sync_backdrop(window, glass, dark);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::sync_backdrop(window, glass, dark);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = dark;
     }
@@ -167,13 +185,11 @@ pub fn is_dark(color: Hsla) -> bool {
 /// Default outer window chrome / title-bar alpha when `liquid-glass` is on
 /// and no explicit `title-bar-opacity` override is configured.
 pub fn default_frame_alpha(dark: bool) -> f32 {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        // Match macOS vibrancy and Windows Desktop Acrylic translucency so
+        // behind-the-window colors and depth breathe softly through the title
+        // bar and outer chrome while keeping controls crisp.
         if dark { 0.62 } else { 0.66 }
-    } else if cfg!(target_os = "windows") {
-        // Keep enough opacity that title-bar controls stay legible even over
-        // bright wallpapers or on systems without Mica, while still letting
-        // Windows 11 DWM Mica tint breathe through softly.
-        if dark { 0.72 } else { 0.76 }
     } else if has_native_window_backdrop() {
         // Linux compositors vary widely in backdrop blur strength (and some
         // composite translucent windows without blurring), so keep the outer
@@ -195,12 +211,13 @@ pub fn uses_window_backdrop(glass: bool, title_bar_opacity: Option<f32>) -> bool
 
 /// Outer window chrome / title-bar fill.
 ///
-/// On macOS (native `NSGlassEffectView` / `NSVisualEffectView`), Windows 11
-/// (DWM Mica), and Linux (compositor blur), translucent alpha lets real
-/// behind-the-window refraction and vibrancy breathe softly through the title
-/// bar, sidebars, and outer bevel margins. When `opacity_override` is `Some`,
-/// it overrides the platform/theme default alpha across the full `0.0..=1.0`
-/// range (both with `liquid-glass` enabled and, for `< 1.0`, disabled).
+/// On macOS (native `NSGlassEffectView` / `NSVisualEffectView`), Windows
+/// (DWM Desktop Acrylic / Acrylic blur), and Linux (compositor blur),
+/// translucent alpha lets real behind-the-window refraction and vibrancy
+/// breathe softly through the title bar, sidebars, and outer bevel margins.
+/// When `opacity_override` is `Some`, it overrides the platform/theme default
+/// alpha across the full `0.0..=1.0` range (both with `liquid-glass` enabled
+/// and, for `< 1.0`, disabled).
 pub fn frame_fill(base: Hsla, glass: bool, opacity_override: Option<f32>) -> Background {
     if !glass {
         return match opacity_override {
@@ -217,7 +234,16 @@ pub fn frame_fill(base: Hsla, glass: bool, opacity_override: Option<f32>) -> Bac
     let mut top = base.opacity(alpha);
     let mut bottom = base.opacity(alpha);
     if dark {
-        top.lightness = (top.lightness + 0.036).min(1.0);
+        // Windows 11 Dark Acrylic applies a slightly brighter built-in
+        // luminosity floor than macOS Dark Aqua vibrancy, so keep the top
+        // catchlight lift minimal on Windows to prevent the title bar from
+        // washing out into a lighter gray.
+        let top_lift = if cfg!(target_os = "windows") {
+            0.006
+        } else {
+            0.036
+        };
+        top.lightness = (top.lightness + top_lift).min(1.0);
         bottom.lightness = (bottom.lightness - 0.018).max(0.0);
     } else {
         top.lightness = (top.lightness + 0.028).min(1.0);
@@ -243,7 +269,12 @@ pub fn frame_bg(base: Hsla, glass: bool, opacity_override: Option<f32>) -> Hsla 
     let dark = is_dark(base);
     let mut c = base;
     if dark {
-        c.lightness = (c.lightness + 0.02).min(1.0);
+        let lift = if cfg!(target_os = "windows") {
+            0.004
+        } else {
+            0.02
+        };
+        c.lightness = (c.lightness + lift).min(1.0);
     } else {
         c.lightness = (c.lightness + 0.012).min(1.0);
     }
@@ -268,7 +299,7 @@ pub fn sidebar_bg(base: Hsla, glass: bool) -> Hsla {
     if cfg!(target_os = "macos") {
         c.opacity(if dark { 0.56 } else { 0.62 })
     } else if cfg!(target_os = "windows") {
-        c.opacity(if dark { 0.68 } else { 0.72 })
+        c.opacity(if dark { 0.58 } else { 0.64 })
     } else if has_native_window_backdrop() {
         c.opacity(if dark { 0.82 } else { 0.84 })
     } else {
@@ -1067,6 +1098,116 @@ mod macos {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::sync::OnceLock;
+
+    use gpui::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    };
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use windows::Win32::UI::Controls::MARGINS;
+    use windows::core::BOOL;
+
+    /// Windows 11 22H2 (build 22621) introduced `DWMWA_SYSTEMBACKDROP_TYPE`
+    /// (`DWMSBT_TRANSIENTWINDOW` = Desktop Acrylic).
+    const WIN11_22H2_BUILD: u32 = 22621;
+
+    /// Whether the running Windows build supports `DWMWA_SYSTEMBACKDROP_TYPE`.
+    pub(super) fn supports_dwm_system_backdrop() -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut info = OSVERSIONINFOW {
+                dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info` is a properly sized, initialized `OSVERSIONINFOW`
+            // buffer on the stack; `RtlGetVersion` writes OS build fields into
+            // it without retaining the pointer.
+            let status = unsafe { RtlGetVersion(&mut info) };
+            status.is_ok() && info.dwBuildNumber >= WIN11_22H2_BUILD
+        })
+    }
+
+    /// Synchronize the Win32 DWM dark-mode frame polarity, client-area frame
+    /// extension, and Desktop Acrylic system backdrop with Macros's active
+    /// `liquid-glass` setting and dark/light theme.
+    ///
+    /// `gpui_ce_windows 0.3.0` collapses the non-client top caption in
+    /// `WM_NCCALCSIZE` without calling `DwmExtendFrameIntoClientArea`, and
+    /// derives `DWMWA_USE_IMMERSIVE_DARK_MODE` strictly from the Windows OS
+    /// theme rather than the app theme. Extending the frame into the client
+    /// area (`-1` margins), syncing `DWMWA_USE_IMMERSIVE_DARK_MODE` to `dark`,
+    /// and selecting `DWMSBT_TRANSIENTWINDOW` (Desktop Acrylic) gives smooth,
+    /// theme-accurate behind-the-window translucency matching macOS.
+    pub(super) fn sync_backdrop(window: &Window, glass: bool, dark: bool) {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+
+        let dark_mode = BOOL::from(dark);
+        // SAFETY: `hwnd` is the live Win32 window handle returned by GPUI for
+        // this open window, and `dark_mode` is a stack `BOOL` whose size matches
+        // `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark_mode).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        };
+
+        if !supports_dwm_system_backdrop() {
+            return;
+        }
+
+        let margins = if glass {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            }
+        };
+        // SAFETY: `hwnd` is a valid open window handle and `margins` is a valid
+        // stack `MARGINS` struct read synchronously by DWM.
+        let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+
+        let backdrop: DWM_SYSTEMBACKDROP_TYPE = if glass {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        // SAFETY: `hwnd` is a valid open window handle and `backdrop` is a
+        // stack `DWM_SYSTEMBACKDROP_TYPE` matching `DWMWA_SYSTEMBACKDROP_TYPE`.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop).cast(),
+                std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            )
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,7 +1237,10 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(appearance, WindowBackgroundAppearance::Transparent);
         #[cfg(target_os = "windows")]
-        assert_eq!(appearance, WindowBackgroundAppearance::MicaBackdrop);
+        assert!(matches!(
+            appearance,
+            WindowBackgroundAppearance::MicaBackdrop | WindowBackgroundAppearance::Blurred
+        ));
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         assert_eq!(appearance, WindowBackgroundAppearance::Blurred);
     }
@@ -1123,13 +1267,9 @@ mod tests {
         }
         #[cfg(target_os = "windows")]
         {
-            assert!(
-                frame_bg(dark, true, None).alpha >= 0.70 && frame_bg(dark, true, None).alpha < 0.85
-            );
-            assert!(
-                frame_bg(light, true, None).alpha >= 0.74
-                    && frame_bg(light, true, None).alpha < 0.88
-            );
+            assert!((frame_bg(dark, true, None).alpha - 0.62).abs() < 1e-5);
+            assert!((frame_bg(light, true, None).alpha - 0.66).abs() < 1e-5);
+            assert!(frame_bg(dark, true, None).lightness <= dark.lightness + 0.01);
         }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {

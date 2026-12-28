@@ -4907,6 +4907,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.3",
  "uuid",
+ "windows 0.62.2",
  "winresource",
 ]
 

@@ -399,8 +399,14 @@ impl Render for Workspace {
         if self.window_appearance_observer.is_none() {
             self.window_appearance_observer = Some(cx.observe_window_appearance(
                 window,
-                |_workspace, window, cx| {
+                |workspace, window, cx| {
+                    // Re-sync native backdrop dark/light polarity on the next
+                    // frame after the OS theme changes (Windows DWM resets
+                    // `DWMWA_USE_IMMERSIVE_DARK_MODE` to the OS theme after
+                    // dispatching this callback).
+                    workspace.last_glass = None;
                     crate::settings_window::sync_system_theme_all_windows(window.appearance(), cx);
+                    cx.notify();
                 },
             ));
         }

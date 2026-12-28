@@ -85,6 +85,7 @@ pub struct AboutWindow {
     focus_handle: FocusHandle,
     update_state: AboutUpdateState,
     window_activation_observer: Option<gpui::Subscription>,
+    window_appearance_observer: Option<gpui::Subscription>,
     last_glass: Option<(bool, bool)>,
 }
 
@@ -94,6 +95,7 @@ impl AboutWindow {
             focus_handle: cx.focus_handle(),
             update_state: AboutUpdateState::Idle,
             window_activation_observer: None,
+            window_appearance_observer: None,
             last_glass: None,
         }
     }
@@ -167,6 +169,13 @@ impl Render for AboutWindow {
         if self.window_activation_observer.is_none() {
             self.window_activation_observer =
                 Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        }
+        if self.window_appearance_observer.is_none() {
+            self.window_appearance_observer =
+                Some(cx.observe_window_appearance(window, |this, _window, cx| {
+                    this.last_glass = None;
+                    cx.notify();
+                }));
         }
         let (glass, title_bar_opacity) = cx
             .try_global::<crate::settings::Settings>()
