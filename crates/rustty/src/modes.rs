@@ -68,6 +68,8 @@ pub struct TerminalModes {
     pub in_band_resize: bool,
     /// DECSET 8452: position cursor to the right of Sixel graphics instead of next line.
     pub sixel_cursor_to_right: bool,
+    /// DECSET 9001: Windows Terminal Win32 Input Mode.
+    pub win32_input_mode: bool,
 
     /// Keypad application mode (`DECKPAM` / `DECKPNM`).
     pub application_keypad: bool,
@@ -103,6 +105,7 @@ impl Default for TerminalModes {
             color_scheme_updates: false,
             in_band_resize: false,
             sixel_cursor_to_right: false,
+            win32_input_mode: false,
             application_keypad: false,
             modify_other_keys: 0,
             rect_attr_extent: false,

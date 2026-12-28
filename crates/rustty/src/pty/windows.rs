@@ -23,6 +23,22 @@ const INFINITE: DWORD = 0xFFFF_FFFF;
 const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
 const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
+const MAX_PATH: usize = 260;
+
+#[repr(C)]
+struct PROCESSENTRY32W {
+    dwSize: DWORD,
+    cntUsage: DWORD,
+    th32ProcessID: DWORD,
+    th32DefaultHeapID: usize,
+    th32ModuleID: DWORD,
+    cntThreads: DWORD,
+    th32ParentProcessID: DWORD,
+    pcPriClassBase: i32,
+    dwFlags: DWORD,
+    szExeFile: [u16; MAX_PATH],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -106,6 +122,9 @@ unsafe extern "system" {
     ) -> HRESULT;
     fn ResizePseudoConsole(hPC: HPCON, size: COORD) -> HRESULT;
     fn ClosePseudoConsole(hPC: HPCON);
+    fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
+    fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+    fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
     fn InitializeProcThreadAttributeList(
         lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST,
         dwAttributeCount: DWORD,
@@ -218,10 +237,18 @@ impl PtyProcess {
         self.child_pid.load(Ordering::Acquire)
     }
 
-    /// Foreground child argv inspection is Unix-only; ConPTY falls back to
-    /// terminal window titles and the launched program name.
+    /// Inspects the active descendant process tree rooted at `child_pid` via the
+    /// Win32 Toolhelp32 process snapshot API, returning the leaf foreground
+    /// executable name (e.g. `["claude.exe"]` or `["cargo.exe"]`) for terminal
+    /// auto-naming and AI agent detection on Windows ConPTY.
     pub fn foreground_process_args(&self) -> Vec<String> {
-        Vec::new()
+        let root_pid = self.child_pid();
+        if root_pid <= 0 || !self.is_running() {
+            return Vec::new();
+        }
+        windows_leaf_child_exe(root_pid as DWORD)
+            .map(|exe| vec![exe])
+            .unwrap_or_default()
     }
 
     pub fn start(&self, config: &PtySpawnConfig, callbacks: PtyCallbacks) -> Result<(), PtyError> {
@@ -483,6 +510,80 @@ fn writer_loop(in_write: OwnedHandle, rx: mpsc::Receiver<Vec<u8>>) {
             offset += written as usize;
         }
     }
+}
+
+/// Walks the live Windows process snapshot rooted at `root_pid` and returns the
+/// executable name of the deepest non-conhost descendant (or the root process
+/// itself if no child is running).
+fn windows_leaf_child_exe(root_pid: DWORD) -> Option<String> {
+    // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes no pointers.
+    let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw_snap.is_null() || raw_snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snap = OwnedHandle(raw_snap);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as DWORD,
+        cntUsage: 0,
+        th32ProcessID: 0,
+        th32DefaultHeapID: 0,
+        th32ModuleID: 0,
+        cntThreads: 0,
+        th32ParentProcessID: 0,
+        pcPriClassBase: 0,
+        dwFlags: 0,
+        szExeFile: [0u16; MAX_PATH],
+    };
+
+    let mut procs: Vec<(DWORD, DWORD, String)> = Vec::new();
+    // SAFETY: `snap.raw()` is a live Toolhelp32 snapshot handle and `entry.dwSize` is set.
+    let mut ok = unsafe { Process32FirstW(snap.raw(), &mut entry) };
+    while ok != 0 {
+        let nul = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(MAX_PATH);
+        let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+        procs.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+        // SAFETY: `snap.raw()` is still live and `entry` is valid writable storage.
+        ok = unsafe { Process32NextW(snap.raw(), &mut entry) };
+    }
+
+    let is_console_helper = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        lower == "conhost.exe" || lower == "openconsole.exe"
+    };
+
+    // Breadth-first walk from `root_pid`, keeping the deepest non-helper descendant.
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root_pid, 0usize));
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root_pid);
+
+    let mut best: Option<(usize, String)> = procs
+        .iter()
+        .find(|(pid, _, _)| *pid == root_pid)
+        .filter(|(_, _, name)| !name.is_empty() && !is_console_helper(name))
+        .map(|(_, _, name)| (0, name.clone()));
+
+    while let Some((parent, depth)) = queue.pop_front() {
+        for (pid, ppid, name) in &procs {
+            if *ppid == parent && visited.insert(*pid) {
+                let next_depth = depth + 1;
+                if !name.is_empty()
+                    && !is_console_helper(name)
+                    && best.as_ref().is_none_or(|(d, _)| next_depth >= *d)
+                {
+                    best = Some((next_depth, name.clone()));
+                }
+                queue.push_back((*pid, next_depth));
+            }
+        }
+    }
+
+    best.map(|(_, name)| name)
 }
 
 fn create_pipe() -> Result<(OwnedHandle, OwnedHandle), PtyError> {

@@ -1093,6 +1093,7 @@ impl Terminal {
                 2031 => self.modes.color_scheme_updates = enabled,
                 2048 => self.modes.in_band_resize = enabled,
                 8452 => self.modes.sixel_cursor_to_right = enabled,
+                9001 => self.modes.win32_input_mode = enabled,
                 _ => {}
             }
         }
@@ -1183,6 +1184,7 @@ impl Terminal {
             2031 => Some(self.modes.color_scheme_updates),
             2048 => Some(self.modes.in_band_resize),
             8452 => Some(self.modes.sixel_cursor_to_right),
+            9001 => Some(self.modes.win32_input_mode),
             _ => None,
         };
         let state = match enabled {

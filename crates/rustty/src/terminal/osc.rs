@@ -17,7 +17,7 @@ use crate::config::ClipboardPolicy;
 use crate::event::ProgressState;
 use crate::grid::{CursorShape, PromptMark};
 use crate::kitty_graphics::{KittyGraphicsCommand, KittyImageFormat};
-use crate::notification::NotificationAction;
+use crate::notification::{DesktopNotification, NotificationAction, NotificationOccasion};
 use crate::parser::CsiParams;
 use crate::sixel::{SixelPalette, decode_sixel};
 use crate::style::{CellStyle, StyleFlags, TerminalColor, TerminalRgb, UnderlineStyle};
@@ -100,6 +100,7 @@ impl Terminal {
             }
             133 => self.handle_osc133_prompt_mark(body),
             633 => self.handle_osc633_shell_integration(body),
+            777 => self.handle_osc777_notification(body),
             1337 => self.handle_osc1337_iterm2(body),
             _ => {}
         }
@@ -333,37 +334,76 @@ impl Terminal {
     }
 
     /// Handle ConEmu / Windows Terminal / Ghostty `OSC 9;4;<state>[;<progress>]`
-    /// progress sequences, ignoring unrelated `OSC 9;<notification>` messages.
+    /// progress sequences, and route plain iTerm2 / ConEmu `OSC 9;<message>` desktop
+    /// notifications through the `on_notification` callback.
     fn handle_osc9(&mut self, body: &str) {
         let rest = if body == "4" {
-            ""
-        } else if let Some(after) = body.strip_prefix("4;") {
-            after
+            Some("")
         } else {
+            body.strip_prefix("4;")
+        };
+
+        if let Some(rest) = rest {
+            let mut parts = rest.split(';');
+            let state_code = parts.next().unwrap_or("").trim();
+            let pct = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u16>().ok())
+                .map(|v| v.min(100) as u8);
+
+            let next = match state_code {
+                "" | "0" => ProgressState::Hidden,
+                "1" => ProgressState::Normal(pct.unwrap_or(0)),
+                "2" => ProgressState::Error(pct),
+                "3" => ProgressState::Indeterminate,
+                "4" => ProgressState::Paused(pct),
+                _ => return,
+            };
+
+            self.progress = next;
+            if let Some(ref mut cb) = self.callbacks.on_progress_change {
+                cb(next);
+            }
+            return;
+        }
+
+        let msg: String = body.trim().chars().take(4096).collect();
+        if msg.is_empty() {
+            return;
+        }
+        if let Some(ref mut cb) = self.callbacks.on_notification {
+            cb(DesktopNotification {
+                body: msg,
+                occasion: NotificationOccasion::Unfocused,
+                ..DesktopNotification::default()
+            });
+        }
+    }
+
+    /// Handle rxvt-unicode / VTE / Ghostty / WezTerm `OSC 777;notify;<title>[;<body>]`
+    /// desktop notifications.
+    fn handle_osc777_notification(&mut self, body: &str) {
+        let Some(rest) = body.strip_prefix("notify;") else {
             return;
         };
-
-        let mut parts = rest.split(';');
-        let state_code = parts.next().unwrap_or("").trim();
-        let pct = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<u16>().ok())
-            .map(|v| v.min(100) as u8);
-
-        let next = match state_code {
-            "" | "0" => ProgressState::Hidden,
-            "1" => ProgressState::Normal(pct.unwrap_or(0)),
-            "2" => ProgressState::Error(pct),
-            "3" => ProgressState::Indeterminate,
-            "4" => ProgressState::Paused(pct),
-            _ => return,
+        let (raw_title, raw_body) = match rest.split_once(';') {
+            Some((t, b)) => (t, b),
+            None => (rest, ""),
         };
-
-        self.progress = next;
-        if let Some(ref mut cb) = self.callbacks.on_progress_change {
-            cb(next);
+        let title: String = raw_title.trim().chars().take(4096).collect();
+        let body_text: String = raw_body.trim().chars().take(4096).collect();
+        if title.is_empty() && body_text.is_empty() {
+            return;
+        }
+        if let Some(ref mut cb) = self.callbacks.on_notification {
+            cb(DesktopNotification {
+                title,
+                body: body_text,
+                occasion: NotificationOccasion::Unfocused,
+                ..DesktopNotification::default()
+            });
         }
     }
 
