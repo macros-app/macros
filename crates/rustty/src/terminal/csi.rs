@@ -59,15 +59,13 @@ impl Terminal {
             } else if final_byte == b'q' {
                 let ver = env!("CARGO_PKG_VERSION");
                 self.emit_response(&format!("\x1bP>|Rustty {ver}\x1b\\"));
-            } else if final_byte == b'm' {
-                if params.is_empty() || params.get(0) == 4 {
-                    let level = if params.len() >= 2 {
-                        params.get(1).min(2) as u8
-                    } else {
-                        0
-                    };
-                    self.modes.modify_other_keys = level;
-                }
+            } else if final_byte == b'm' && (params.is_empty() || params.get(0) == 4) {
+                let level = if params.len() >= 2 {
+                    params.get(1).min(2) as u8
+                } else {
+                    0
+                };
+                self.modes.modify_other_keys = level;
             }
             return;
         }
@@ -799,8 +797,8 @@ impl Terminal {
 
         let scr = self.active_screen_mut();
         let mut snapshot = Vec::with_capacity(copy_rows * copy_cols);
-        for r in st..(st + copy_rows) {
-            snapshot.extend_from_slice(&scr.lines[r].cells[sl..(sl + copy_cols)]);
+        for row in &scr.lines[st..(st + copy_rows)] {
+            snapshot.extend_from_slice(&row.cells[sl..(sl + copy_cols)]);
         }
         for dr in 0..copy_rows {
             let dst_r = dt + dr;
@@ -831,9 +829,8 @@ impl Terminal {
         };
         let scr = self.active_screen();
         let mut checksum: u16 = 0;
-        for r in top..=bottom {
-            for c in left..=right {
-                let cell = scr.lines[r].cells[c];
+        for row in &scr.lines[top..=bottom] {
+            for &cell in &row.cells[left..=right] {
                 if cell.is_wide_spacer() {
                     continue;
                 }

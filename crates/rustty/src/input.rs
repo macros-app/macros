@@ -250,10 +250,11 @@ impl InputEncoder {
         let has_mods = !mods.is_empty();
 
         // xterm `modifyOtherKeys` (`CSI > 4 ; m`) fallback when Kitty Keyboard is inactive.
-        if modes.modify_other_keys > 0 && has_mods {
-            if let Some(bytes) = Self::encode_modify_other_keys(event, modes.modify_other_keys) {
-                return bytes;
-            }
+        if modes.modify_other_keys > 0
+            && has_mods
+            && let Some(bytes) = Self::encode_modify_other_keys(event, modes.modify_other_keys)
+        {
+            return bytes;
         }
 
         let encode_cursor = |letter: char| -> Vec<u8> {

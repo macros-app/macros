@@ -1082,9 +1082,8 @@ impl Terminal {
         self.graphemes = new_graphemes;
         self.hyperlinks = new_hyperlinks;
         self.grapheme_gc_threshold = (self.graphemes.len() * 2).max(INITIAL_GC_THRESHOLD);
-        self.hyperlink_gc_threshold = (self.hyperlinks.len() * 2)
-            .max(INITIAL_GC_THRESHOLD)
-            .min(60_000);
+        self.hyperlink_gc_threshold =
+            (self.hyperlinks.len() * 2).clamp(INITIAL_GC_THRESHOLD, 60_000);
         self.style_gc_threshold = (self.styles.len() * 2).max(INITIAL_GC_THRESHOLD * 2);
     }
 
