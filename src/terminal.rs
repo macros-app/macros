@@ -285,7 +285,10 @@ pub enum TermLinkTarget {
     },
 }
 
-/// Decoded Kitty Graphics image ready for GPUI painting, cached by `(id, revision)`.
+/// Cache key for decoded terminal images: `(image_id, (src_x, src_y, src_w, src_h))`.
+type ImageCacheKey = (u32, (u32, u32, u32, u32));
+
+/// Decoded Kitty / iTerm2 Graphics image ready for GPUI painting, cached by `(id, crop, revision)`.
 struct CachedKittyImage {
     revision: u64,
     render_image: Arc<RenderImage>,
@@ -293,7 +296,7 @@ struct CachedKittyImage {
     pixel_height: u32,
 }
 
-/// One visible Kitty Graphics image placement in viewport grid coordinates.
+/// One visible Kitty / iTerm2 Graphics image placement in viewport grid coordinates.
 #[derive(Clone)]
 pub struct TermImagePlacement {
     pub image: Arc<RenderImage>,
@@ -304,6 +307,9 @@ pub struct TermImagePlacement {
     pub rows: Option<usize>,
     pub pixel_width: u32,
     pub pixel_height: u32,
+    /// Sub-cell pixel offset within the anchor cell (`X=`, `Y=`).
+    pub cell_x_offset: u32,
+    pub cell_y_offset: u32,
     pub z_index: i32,
 }
 
@@ -377,7 +383,7 @@ pub struct Terminal {
     size: TermSize,
     /// Active OSC 99 notification focus policies keyed by notification id.
     osc99_focus_on_activate: HashMap<String, bool>,
-    image_cache: Mutex<HashMap<u32, CachedKittyImage>>,
+    image_cache: Mutex<HashMap<ImageCacheKey, CachedKittyImage>>,
     retired_images: Mutex<Vec<Arc<RenderImage>>>,
 }
 
@@ -450,6 +456,7 @@ impl Terminal {
             term_program: "Macros".to_string(),
             term_program_version: env!("CARGO_PKG_VERSION").to_string(),
             clipboard_policy: launch.clipboard_policy,
+            ..TerminalConfiguration::default()
         };
 
         let session = TerminalSession::new(config);
@@ -1235,12 +1242,12 @@ impl Terminal {
                 })
             });
 
-            // Sync Kitty Graphics image cache and resolve visible placements.
+            // Sync Kitty / iTerm2 Graphics image cache and resolve visible placements.
             let mut images = Vec::new();
             {
                 let mut cache = self.image_cache.lock().unwrap();
                 let mut retired = self.retired_images.lock().unwrap();
-                cache.retain(|id, entry| {
+                cache.retain(|(id, _crop), entry| {
                     let keep = snap
                         .graphics
                         .images
@@ -1258,14 +1265,16 @@ impl Terminal {
                     let Some(img) = snap.graphics.images.get(&pl.image_id) else {
                         continue;
                     };
-                    let cached = match cache.get(&pl.image_id) {
+                    let crop = (pl.src_x, pl.src_y, pl.src_w, pl.src_h);
+                    let cache_key = (pl.image_id, crop);
+                    let cached = match cache.get(&cache_key) {
                         Some(entry) if entry.revision == img.revision => entry,
                         _ => {
-                            let Some(decoded) = decode_kitty_image(img) else {
+                            let Some(decoded) = decode_kitty_image(img, crop) else {
                                 continue;
                             };
-                            cache.insert(pl.image_id, decoded);
-                            cache.get(&pl.image_id).unwrap()
+                            cache.insert(cache_key, decoded);
+                            cache.get(&cache_key).unwrap()
                         }
                     };
                     let vrow = if snap.is_alternate_screen {
@@ -1283,6 +1292,8 @@ impl Terminal {
                         rows: pl.rows,
                         pixel_width: cached.pixel_width,
                         pixel_height: cached.pixel_height,
+                        cell_x_offset: pl.cell_x_offset,
+                        cell_y_offset: pl.cell_y_offset,
                         z_index: pl.z_index,
                     });
                 }
@@ -1406,6 +1417,13 @@ pub fn encode_kitty_image_png(img: &KittyImage) -> Option<(Vec<u8>, u32, u32)> {
             };
             Some((img.data.to_vec(), w, h))
         }
+        KittyImageFormat::Encoded => {
+            let decoded = image::load_from_memory(&img.data).ok()?;
+            let (w, h) = (decoded.width(), decoded.height());
+            let mut out = std::io::Cursor::new(Vec::new());
+            decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
+            Some((out.into_inner(), w, h))
+        }
         KittyImageFormat::Rgba32 => {
             let w = u32::try_from(img.pixel_width).ok()?;
             let h = u32::try_from(img.pixel_height).ok()?;
@@ -1443,10 +1461,13 @@ pub fn encode_kitty_image_png(img: &KittyImage) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
-/// Decode a [`KittyImage`] (`Png`, `Rgba32`, or `Rgb24`) into a BGRA8 GPUI [`RenderImage`].
-fn decode_kitty_image(img: &KittyImage) -> Option<CachedKittyImage> {
-    let rgba: image::RgbaImage = match img.format {
-        KittyImageFormat::Png => image::load_from_memory(&img.data).ok()?.into_rgba8(),
+/// Decode a [`KittyImage`] (`Png`, `Encoded`, `Rgba32`, or `Rgb24`) into a BGRA8 GPUI [`RenderImage`],
+/// applying an optional `(src_x, src_y, src_w, src_h)` pixel crop rectangle.
+fn decode_kitty_image(img: &KittyImage, crop: (u32, u32, u32, u32)) -> Option<CachedKittyImage> {
+    let mut rgba: image::RgbaImage = match img.format {
+        KittyImageFormat::Png | KittyImageFormat::Encoded => {
+            image::load_from_memory(&img.data).ok()?.into_rgba8()
+        }
         KittyImageFormat::Rgba32 => {
             let w = u32::try_from(img.pixel_width).ok()?;
             let h = u32::try_from(img.pixel_height).ok()?;
@@ -1470,6 +1491,26 @@ fn decode_kitty_image(img: &KittyImage) -> Option<CachedKittyImage> {
             image::RgbaImage::from_raw(w, h, out)?
         }
     };
+    let (src_x, src_y, src_w, src_h) = crop;
+    if src_x > 0 || src_y > 0 || src_w > 0 || src_h > 0 {
+        let (img_w, img_h) = rgba.dimensions();
+        let x0 = src_x.min(img_w);
+        let y0 = src_y.min(img_h);
+        let cw = if src_w > 0 {
+            src_w.min(img_w.saturating_sub(x0))
+        } else {
+            img_w.saturating_sub(x0)
+        };
+        let ch = if src_h > 0 {
+            src_h.min(img_h.saturating_sub(y0))
+        } else {
+            img_h.saturating_sub(y0)
+        };
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        rgba = image::imageops::crop_imm(&rgba, x0, y0, cw, ch).to_image();
+    }
     let (pixel_width, pixel_height) = rgba.dimensions();
     let mut bgra = rgba;
     for px in bgra.as_chunks_mut::<4>().0 {
@@ -2164,27 +2205,29 @@ mod tests {
     fn decodes_kitty_rgb_rgba_and_png_images() {
         let rgb_img = KittyImage {
             id: 1,
+            image_number: 0,
             format: KittyImageFormat::Rgb24,
             pixel_width: 2,
             pixel_height: 1,
             data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
             revision: 1,
         };
-        let dec = decode_kitty_image(&rgb_img).expect("rgb decode");
+        let dec = decode_kitty_image(&rgb_img, (0, 0, 0, 0)).expect("rgb decode");
         assert_eq!((dec.pixel_width, dec.pixel_height), (2, 1));
 
         let rgba_img = KittyImage {
             id: 2,
+            image_number: 0,
             format: KittyImageFormat::Rgba32,
             pixel_width: 1,
             pixel_height: 1,
             data: Arc::new(vec![10, 20, 30, 255]),
             revision: 2,
         };
-        let dec = decode_kitty_image(&rgba_img).expect("rgba decode");
+        let dec = decode_kitty_image(&rgba_img, (0, 0, 0, 0)).expect("rgba decode");
         assert_eq!((dec.pixel_width, dec.pixel_height), (1, 1));
 
-        // 1x1 PNG encoded on the fly via the `image` crate.
+        // 2x2 PNG encoded on the fly via the `image` crate (tested uncropped & cropped).
         let mut png_bytes = Vec::new();
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
         image::DynamicImage::ImageRgba8(img)
@@ -2195,14 +2238,17 @@ mod tests {
             .unwrap();
         let png_img = KittyImage {
             id: 3,
+            image_number: 0,
             format: KittyImageFormat::Png,
             pixel_width: 0,
             pixel_height: 0,
             data: Arc::new(png_bytes),
             revision: 3,
         };
-        let dec = decode_kitty_image(&png_img).expect("png decode");
+        let dec = decode_kitty_image(&png_img, (0, 0, 0, 0)).expect("png decode");
         assert_eq!((dec.pixel_width, dec.pixel_height), (2, 2));
+        let cropped = decode_kitty_image(&png_img, (1, 0, 1, 2)).expect("png crop");
+        assert_eq!((cropped.pixel_width, cropped.pixel_height), (1, 2));
     }
 
     #[test]

@@ -1,18 +1,30 @@
 //! Kitty Graphics Protocol (`ESC _ G key=val,...;base64 ESC \`) parser, chunked transfer
-//! reassembly, image store, and viewport placement tracking.
+//! reassembly, zlib decompression (`o=z`), local file/temp/shm transfers (`t=f/t/s`),
+//! image store, and viewport placement tracking (shared with iTerm2 `OSC 1337` images).
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use flate2::read::ZlibDecoder;
 
 use crate::base64;
 
-/// Pixel format for Kitty Graphics Protocol images (`f=24`, `f=32`, `f=100`).
+/// Maximum raw or decompressed payload accepted for a single image (64 MiB zip-bomb cap).
+const MAX_IMAGE_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum file / shared-memory transfer read size (32 MiB).
+const MAX_LOCAL_TRANSFER_BYTES: usize = 32 * 1024 * 1024;
+
+/// Pixel / container format for stored terminal images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum KittyImageFormat {
     Rgb24 = 24,
     Rgba32 = 32,
     Png = 100,
+    /// Encoded raster image container (PNG, JPEG, GIF, WebP — e.g. from iTerm2 `OSC 1337`).
+    Encoded = 101,
 }
 
 impl KittyImageFormat {
@@ -26,10 +38,26 @@ impl KittyImageFormat {
     }
 }
 
-/// Decoded image stored by the Kitty Graphics Protocol.
+/// Kitty Graphics transmission medium (`t=d|f|t|s`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KittyTransmissionMedium {
+    /// Direct inline base64 data (`t=d`, default).
+    #[default]
+    Direct,
+    /// Regular local file path (`t=f`).
+    File,
+    /// Temporary local file unlinked after reading (`t=t`, path must contain `tty-graphics-protocol`).
+    TempFile,
+    /// POSIX shared memory object unlinked after reading (`t=s`).
+    SharedMemory,
+}
+
+/// Decoded or container-encoded image stored in [`KittyGraphicsStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyImage {
     pub id: u32,
+    /// Optional Kitty client image number (`I=`).
+    pub image_number: u32,
     pub format: KittyImageFormat,
     pub pixel_width: usize,
     pub pixel_height: usize,
@@ -50,10 +78,27 @@ pub struct KittyImagePlacement {
     pub columns: Option<usize>,
     pub rows: Option<usize>,
     pub z_index: i32,
+    /// Source rectangle crop in image pixels (`src_w == 0` or `src_h == 0` means uncropped).
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    /// Sub-cell pixel offset within the anchor cell (`X=`, `Y=`).
+    pub cell_x_offset: u32,
+    pub cell_y_offset: u32,
     pub is_alternate_screen: bool,
     /// Primary scrollback eviction count at placement time so scrolled-off placements
     /// stay anchored to their logical line even after the ring buffer wraps.
     pub evicted_base: usize,
+}
+
+/// Outcome of executing a graphics placement command.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GraphicsCommandOutcome {
+    /// Optional Kitty protocol response bytes to write back to the PTY.
+    pub reply: Option<String>,
+    /// Optional `(cols_span, rows_span)` cursor advance when placement moved the cursor (`C != 1`).
+    pub cursor_advance: Option<(usize, usize)>,
 }
 
 /// Parsed Kitty Graphics Protocol command (`ESC _ G key=val,...;base64 ESC \`).
@@ -61,13 +106,26 @@ pub struct KittyImagePlacement {
 pub struct KittyGraphicsCommand {
     pub action: char,
     pub format: KittyImageFormat,
+    pub transmission: KittyTransmissionMedium,
+    pub compression: Option<char>,
     pub image_id: u32,
+    pub image_number: u32,
     pub placement_id: u32,
     pub pixel_width: usize,
     pub pixel_height: usize,
+    pub data_size: Option<usize>,
+    pub data_offset: usize,
     pub columns: Option<usize>,
     pub rows: Option<usize>,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub cell_x_offset: u32,
+    pub cell_y_offset: u32,
     pub z_index: i32,
+    /// `C=1` suppresses advancing the cursor after displaying an image.
+    pub do_not_move_cursor: bool,
     /// `0` = respond, `1` = suppress OK, `2` = suppress all.
     pub quiet: u8,
     pub more_chunks: bool,
@@ -92,13 +150,25 @@ impl KittyGraphicsCommand {
         let header = String::from_utf8_lossy(header_bytes);
         let mut action = 't';
         let mut format = KittyImageFormat::Rgba32;
+        let mut transmission = KittyTransmissionMedium::Direct;
+        let mut compression = None;
         let mut image_id = 0u32;
+        let mut image_number = 0u32;
         let mut placement_id = 0u32;
         let mut pixel_width = 0usize;
         let mut pixel_height = 0usize;
+        let mut data_size = None;
+        let mut data_offset = 0usize;
         let mut columns = None;
         let mut rows = None;
+        let mut src_x = 0u32;
+        let mut src_y = 0u32;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        let mut cell_x_offset = 0u32;
+        let mut cell_y_offset = 0u32;
         let mut z_index = 0i32;
+        let mut do_not_move_cursor = false;
         let mut quiet = 0u8;
         let mut more_chunks = false;
         let mut delete_target = None;
@@ -121,9 +191,23 @@ impl KittyGraphicsCommand {
                             format = fmt;
                         }
                     }
+                    "t" => {
+                        transmission = match val {
+                            "f" => KittyTransmissionMedium::File,
+                            "t" => KittyTransmissionMedium::TempFile,
+                            "s" => KittyTransmissionMedium::SharedMemory,
+                            _ => KittyTransmissionMedium::Direct,
+                        };
+                    }
+                    "o" => compression = val.chars().next(),
                     "i" => {
                         if let Ok(n) = val.parse::<u32>() {
                             image_id = n;
+                        }
+                    }
+                    "I" => {
+                        if let Ok(n) = val.parse::<u32>() {
+                            image_number = n;
                         }
                     }
                     "p" => {
@@ -141,13 +225,50 @@ impl KittyGraphicsCommand {
                             pixel_height = n;
                         }
                     }
-                    "c" => columns = val.parse::<usize>().ok(),
-                    "r" => rows = val.parse::<usize>().ok(),
+                    "S" => data_size = val.parse::<usize>().ok(),
+                    "O" => {
+                        if let Ok(n) = val.parse::<usize>() {
+                            data_offset = n;
+                        }
+                    }
+                    "c" => columns = val.parse::<usize>().ok().filter(|&n| n > 0),
+                    "r" => rows = val.parse::<usize>().ok().filter(|&n| n > 0),
+                    "x" => {
+                        if let Ok(n) = val.parse::<u32>() {
+                            src_x = n;
+                        }
+                    }
+                    "y" => {
+                        if let Ok(n) = val.parse::<u32>() {
+                            src_y = n;
+                        }
+                    }
+                    "w" => {
+                        if let Ok(n) = val.parse::<u32>() {
+                            src_w = n;
+                        }
+                    }
+                    "h" => {
+                        if let Ok(n) = val.parse::<u32>() {
+                            src_h = n;
+                        }
+                    }
+                    "X" => {
+                        if let Ok(n) = val.parse::<u32>() {
+                            cell_x_offset = n;
+                        }
+                    }
+                    "Y" => {
+                        if let Ok(n) = val.parse::<u32>() {
+                            cell_y_offset = n;
+                        }
+                    }
                     "z" => {
                         if let Ok(n) = val.parse::<i32>() {
                             z_index = n;
                         }
                     }
+                    "C" => do_not_move_cursor = val == "1",
                     "q" => {
                         if let Ok(n) = val.parse::<u8>() {
                             quiet = n;
@@ -169,13 +290,25 @@ impl KittyGraphicsCommand {
         Some(Self {
             action,
             format,
+            transmission,
+            compression,
             image_id,
+            image_number,
             placement_id,
             pixel_width,
             pixel_height,
+            data_size,
+            data_offset,
             columns,
             rows,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            cell_x_offset,
+            cell_y_offset,
             z_index,
+            do_not_move_cursor,
             quiet,
             more_chunks,
             delete_target,
@@ -184,11 +317,14 @@ impl KittyGraphicsCommand {
     }
 }
 
-/// Manages chunked Kitty Graphics Protocol uploads, decoded images, and active viewport placements.
+/// Manages chunked Kitty Graphics Protocol uploads, decoded images, and active viewport placements
+/// (also backing iTerm2 `OSC 1337` inline images).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyGraphicsStore {
     pub images: HashMap<u32, KittyImage>,
     pub placements: Vec<KittyImagePlacement>,
+    /// Whether local file (`t=f`), temp-file (`t=t`), and shared-memory (`t=s`) transfers are allowed.
+    pub allow_local_transfers: bool,
     next_auto_id: u32,
     next_revision: u64,
     pending_command: Option<KittyGraphicsCommand>,
@@ -206,6 +342,7 @@ impl KittyGraphicsStore {
         Self {
             images: HashMap::new(),
             placements: Vec::new(),
+            allow_local_transfers: true,
             next_auto_id: 1,
             next_revision: 1,
             pending_command: None,
@@ -239,18 +376,42 @@ impl KittyGraphicsStore {
         is_alternate_screen: bool,
         evicted_base: usize,
     ) -> Option<String> {
+        self.process_with_metrics(
+            cmd,
+            cursor_row,
+            cursor_col,
+            is_alternate_screen,
+            evicted_base,
+            (8, 16),
+        )
+        .reply
+    }
+
+    /// Processes a Kitty graphics command with cell pixel metrics, returning both the optional
+    /// PTY reply and any cursor advance `(cols_span, rows_span)`.
+    pub fn process_with_metrics(
+        &mut self,
+        cmd: KittyGraphicsCommand,
+        cursor_row: usize,
+        cursor_col: usize,
+        is_alternate_screen: bool,
+        evicted_base: usize,
+        cell_px: (usize, usize),
+    ) -> GraphicsCommandOutcome {
         // Chunked transfer reassembly (`m=1` ... `m=0`) before base64 decoding.
         if self.pending_command.is_some() || cmd.more_chunks {
             if self.pending_command.is_none() {
                 self.pending_base64 = cmd.base64_payload.clone();
                 self.pending_command = Some(cmd.clone());
-            } else {
+            } else if self.pending_base64.len() < MAX_IMAGE_PAYLOAD_BYTES * 2 {
                 self.pending_base64.push_str(&cmd.base64_payload);
             }
             if cmd.more_chunks {
-                return None;
+                return GraphicsCommandOutcome::default();
             }
-            let base = self.pending_command.take()?;
+            let Some(base) = self.pending_command.take() else {
+                return GraphicsCommandOutcome::default();
+            };
             let combined = std::mem::take(&mut self.pending_base64);
             let decoded = base64::decode(combined.as_bytes()).unwrap_or_default();
             return self.execute_complete(
@@ -260,6 +421,7 @@ impl KittyGraphicsStore {
                 cursor_col,
                 is_alternate_screen,
                 evicted_base,
+                cell_px,
             );
         }
 
@@ -275,9 +437,97 @@ impl KittyGraphicsStore {
             cursor_col,
             is_alternate_screen,
             evicted_base,
+            cell_px,
         )
     }
 
+    /// Inserts an already-decoded encoded image (e.g. from iTerm2 `OSC 1337` or Sixel)
+    /// and creates an immediate placement at `(cursor_row, cursor_col)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_inline_image(
+        &mut self,
+        format: KittyImageFormat,
+        data: Vec<u8>,
+        pixel_width: usize,
+        pixel_height: usize,
+        cursor_row: usize,
+        cursor_col: usize,
+        columns: Option<usize>,
+        rows: Option<usize>,
+        is_alternate_screen: bool,
+        evicted_base: usize,
+    ) -> u32 {
+        let (pw, ph) = if pixel_width > 0 && pixel_height > 0 {
+            (pixel_width, pixel_height)
+        } else {
+            sniff_image_dimensions(&data).unwrap_or((pixel_width, pixel_height))
+        };
+        let id = self.alloc_auto_id();
+        let rev = self.alloc_revision();
+        self.images.insert(
+            id,
+            KittyImage {
+                id,
+                image_number: 0,
+                format,
+                pixel_width: pw,
+                pixel_height: ph,
+                data: Arc::new(data),
+                revision: rev,
+            },
+        );
+        self.placements.push(KittyImagePlacement {
+            image_id: id,
+            placement_id: 0,
+            row: cursor_row,
+            col: cursor_col,
+            columns,
+            rows,
+            z_index: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
+            is_alternate_screen,
+            evicted_base,
+        });
+        id
+    }
+
+    fn alloc_auto_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_auto_id;
+            self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
+            if !self.images.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.wrapping_add(1).max(1);
+        rev
+    }
+
+    fn resolve_image_id(&self, cmd: &KittyGraphicsCommand) -> Option<u32> {
+        if cmd.image_id != 0 {
+            return Some(cmd.image_id);
+        }
+        if cmd.image_number != 0 {
+            return self
+                .images
+                .values()
+                .filter(|img| img.image_number == cmd.image_number)
+                .max_by_key(|img| img.revision)
+                .map(|img| img.id);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_complete(
         &mut self,
         cmd: &KittyGraphicsCommand,
@@ -286,35 +536,132 @@ impl KittyGraphicsStore {
         cursor_col: usize,
         is_alternate_screen: bool,
         evicted_base: usize,
-    ) -> Option<String> {
+        cell_px: (usize, usize),
+    ) -> GraphicsCommandOutcome {
+        let format_reply = |id: u32, num: u32, p: u32, status: &str| -> String {
+            let mut hdr = String::new();
+            if id != 0 {
+                hdr.push_str(&format!("i={id}"));
+            }
+            if num != 0 {
+                if !hdr.is_empty() {
+                    hdr.push(',');
+                }
+                hdr.push_str(&format!("I={num}"));
+            }
+            if p != 0 {
+                if !hdr.is_empty() {
+                    hdr.push(',');
+                }
+                hdr.push_str(&format!("p={p}"));
+            }
+            if hdr.is_empty() {
+                hdr.push_str("i=1");
+            }
+            format!("\x1b_G{hdr};{status}\x1b\\")
+        };
+
         match cmd.action {
             'q' => {
                 let id = if cmd.image_id != 0 { cmd.image_id } else { 1 };
-                (cmd.quiet == 0).then(|| format!("\x1b_Gi={id};OK\x1b\\"))
+                GraphicsCommandOutcome {
+                    reply: (cmd.quiet == 0)
+                        .then(|| format_reply(id, cmd.image_number, cmd.placement_id, "OK")),
+                    cursor_advance: None,
+                }
             }
             't' | 'T' => {
+                let raw_bytes = match self.load_transmission_payload(cmd, decoded_payload) {
+                    Ok(bytes) => bytes,
+                    Err(err_code) => {
+                        let reply = ((cmd.image_id != 0 || cmd.image_number != 0) && cmd.quiet < 2)
+                            .then(|| {
+                                format_reply(
+                                    cmd.image_id,
+                                    cmd.image_number,
+                                    cmd.placement_id,
+                                    err_code,
+                                )
+                            });
+                        return GraphicsCommandOutcome {
+                            reply,
+                            cursor_advance: None,
+                        };
+                    }
+                };
+
+                let final_bytes = match cmd.compression {
+                    None => raw_bytes,
+                    Some('z') => match decompress_zlib(&raw_bytes) {
+                        Ok(b) => b,
+                        Err(err_code) => {
+                            let reply = ((cmd.image_id != 0 || cmd.image_number != 0)
+                                && cmd.quiet < 2)
+                                .then(|| {
+                                    format_reply(
+                                        cmd.image_id,
+                                        cmd.image_number,
+                                        cmd.placement_id,
+                                        err_code,
+                                    )
+                                });
+                            return GraphicsCommandOutcome {
+                                reply,
+                                cursor_advance: None,
+                            };
+                        }
+                    },
+                    Some(_) => {
+                        let reply = ((cmd.image_id != 0 || cmd.image_number != 0) && cmd.quiet < 2)
+                            .then(|| {
+                                format_reply(
+                                    cmd.image_id,
+                                    cmd.image_number,
+                                    cmd.placement_id,
+                                    "EINVAL:unsupported compression",
+                                )
+                            });
+                        return GraphicsCommandOutcome {
+                            reply,
+                            cursor_advance: None,
+                        };
+                    }
+                };
+
+                let (pw, ph) = if cmd.pixel_width > 0 && cmd.pixel_height > 0 {
+                    (cmd.pixel_width, cmd.pixel_height)
+                } else if matches!(
+                    cmd.format,
+                    KittyImageFormat::Png | KittyImageFormat::Encoded
+                ) {
+                    sniff_image_dimensions(&final_bytes)
+                        .unwrap_or((cmd.pixel_width, cmd.pixel_height))
+                } else {
+                    (cmd.pixel_width, cmd.pixel_height)
+                };
+
                 let assigned_id = if cmd.image_id != 0 {
                     cmd.image_id
                 } else {
-                    let id = self.next_auto_id;
-                    self.next_auto_id = self.next_auto_id.wrapping_add(1).max(1);
-                    id
+                    self.alloc_auto_id()
                 };
-                let rev = self.next_revision;
-                self.next_revision = self.next_revision.wrapping_add(1).max(1);
+                let rev = self.alloc_revision();
                 self.images.insert(
                     assigned_id,
                     KittyImage {
                         id: assigned_id,
+                        image_number: cmd.image_number,
                         format: cmd.format,
-                        pixel_width: cmd.pixel_width,
-                        pixel_height: cmd.pixel_height,
-                        data: Arc::new(decoded_payload),
+                        pixel_width: pw,
+                        pixel_height: ph,
+                        data: Arc::new(final_bytes),
                         revision: rev,
                     },
                 );
+
+                let mut cursor_advance = None;
                 if cmd.action == 'T' {
-                    self.placements.push(KittyImagePlacement {
+                    self.push_or_replace_placement(KittyImagePlacement {
                         image_id: assigned_id,
                         placement_id: cmd.placement_id,
                         row: cursor_row,
@@ -322,60 +669,573 @@ impl KittyGraphicsStore {
                         columns: cmd.columns,
                         rows: cmd.rows,
                         z_index: cmd.z_index,
+                        src_x: cmd.src_x,
+                        src_y: cmd.src_y,
+                        src_w: cmd.src_w,
+                        src_h: cmd.src_h,
+                        cell_x_offset: cmd.cell_x_offset,
+                        cell_y_offset: cmd.cell_y_offset,
                         is_alternate_screen,
                         evicted_base,
                     });
+                    if !cmd.do_not_move_cursor {
+                        cursor_advance = compute_placement_cell_span(
+                            pw,
+                            ph,
+                            cmd.src_w,
+                            cmd.src_h,
+                            cmd.columns,
+                            cmd.rows,
+                            cell_px,
+                        );
+                    }
                 }
                 // Per the Kitty Graphics Protocol spec, terminals must not send
-                // a response when the client did not supply an explicit image id.
-                (cmd.image_id != 0 && cmd.quiet == 0)
-                    .then(|| format!("\x1b_Gi={assigned_id};OK\x1b\\"))
+                // a response when the client supplied neither `i=` nor `I=`.
+                let reply = ((cmd.image_id != 0 || cmd.image_number != 0) && cmd.quiet == 0)
+                    .then(|| format_reply(assigned_id, cmd.image_number, cmd.placement_id, "OK"));
+                GraphicsCommandOutcome {
+                    reply,
+                    cursor_advance,
+                }
             }
             'p' => {
-                if !self.images.contains_key(&cmd.image_id) {
-                    return (cmd.quiet < 2)
-                        .then(|| format!("\x1b_Gi={};ENOENT:image not found\x1b\\", cmd.image_id));
-                }
-                self.placements.push(KittyImagePlacement {
-                    image_id: cmd.image_id,
+                let Some(target_id) = self.resolve_image_id(cmd) else {
+                    return GraphicsCommandOutcome {
+                        reply: (cmd.quiet < 2).then(|| {
+                            format_reply(
+                                cmd.image_id,
+                                cmd.image_number,
+                                cmd.placement_id,
+                                "ENOENT:image not found",
+                            )
+                        }),
+                        cursor_advance: None,
+                    };
+                };
+                let Some(img) = self.images.get(&target_id) else {
+                    return GraphicsCommandOutcome {
+                        reply: (cmd.quiet < 2).then(|| {
+                            format_reply(
+                                target_id,
+                                cmd.image_number,
+                                cmd.placement_id,
+                                "ENOENT:image not found",
+                            )
+                        }),
+                        cursor_advance: None,
+                    };
+                };
+                let (pw, ph) = (img.pixel_width, img.pixel_height);
+                self.push_or_replace_placement(KittyImagePlacement {
+                    image_id: target_id,
                     placement_id: cmd.placement_id,
                     row: cursor_row,
                     col: cursor_col,
                     columns: cmd.columns,
                     rows: cmd.rows,
                     z_index: cmd.z_index,
+                    src_x: cmd.src_x,
+                    src_y: cmd.src_y,
+                    src_w: cmd.src_w,
+                    src_h: cmd.src_h,
+                    cell_x_offset: cmd.cell_x_offset,
+                    cell_y_offset: cmd.cell_y_offset,
                     is_alternate_screen,
                     evicted_base,
                 });
-                (cmd.quiet == 0).then(|| format!("\x1b_Gi={};OK\x1b\\", cmd.image_id))
+                let cursor_advance = if !cmd.do_not_move_cursor {
+                    compute_placement_cell_span(
+                        pw,
+                        ph,
+                        cmd.src_w,
+                        cmd.src_h,
+                        cmd.columns,
+                        cmd.rows,
+                        cell_px,
+                    )
+                } else {
+                    None
+                };
+                let reply = (cmd.quiet == 0)
+                    .then(|| format_reply(target_id, cmd.image_number, cmd.placement_id, "OK"));
+                GraphicsCommandOutcome {
+                    reply,
+                    cursor_advance,
+                }
             }
             'd' => {
-                let target = cmd.delete_target.unwrap_or('a');
-                match target {
-                    'a' | 'A' => {
-                        self.placements.clear();
-                        if target == 'A' {
-                            self.images.clear();
-                        }
-                    }
-                    'i' | 'I' => {
-                        self.placements.retain(|p| p.image_id != cmd.image_id);
-                        if target == 'I' {
-                            self.images.remove(&cmd.image_id);
-                        }
-                    }
-                    'c' | 'C' => {
-                        self.placements.retain(|p| {
-                            !(p.is_alternate_screen == is_alternate_screen
-                                && p.row == cursor_row
-                                && p.col == cursor_col)
-                        });
-                    }
-                    _ => self.placements.clear(),
-                }
-                None
+                self.execute_delete(cmd, cursor_row, cursor_col, is_alternate_screen);
+                GraphicsCommandOutcome::default()
             }
-            _ => None,
+            _ => GraphicsCommandOutcome::default(),
         }
     }
+
+    fn push_or_replace_placement(&mut self, pl: KittyImagePlacement) {
+        if pl.placement_id != 0 {
+            self.placements
+                .retain(|p| !(p.image_id == pl.image_id && p.placement_id == pl.placement_id));
+        }
+        self.placements.push(pl);
+    }
+
+    fn execute_delete(
+        &mut self,
+        cmd: &KittyGraphicsCommand,
+        cursor_row: usize,
+        cursor_col: usize,
+        is_alternate_screen: bool,
+    ) {
+        let target = cmd.delete_target.unwrap_or('a');
+        let free_data = target.is_ascii_uppercase();
+        let kind = target.to_ascii_lowercase();
+        let mut removed_ids: Vec<u32> = Vec::new();
+
+        match kind {
+            'a' => {
+                self.placements.retain(|p| {
+                    if p.is_alternate_screen == is_alternate_screen {
+                        removed_ids.push(p.image_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if free_data && self.placements.is_empty() {
+                    self.images.clear();
+                    return;
+                }
+            }
+            'i' => {
+                self.placements.retain(|p| {
+                    let matches = p.image_id == cmd.image_id
+                        && (cmd.placement_id == 0 || p.placement_id == cmd.placement_id);
+                    if matches {
+                        removed_ids.push(p.image_id);
+                    }
+                    !matches
+                });
+                if free_data && cmd.placement_id == 0 {
+                    self.images.remove(&cmd.image_id);
+                    return;
+                }
+            }
+            'n' => {
+                let matching_ids: Vec<u32> = self
+                    .images
+                    .values()
+                    .filter(|img| img.image_number == cmd.image_number)
+                    .map(|img| img.id)
+                    .collect();
+                self.placements.retain(|p| {
+                    let matches = matching_ids.contains(&p.image_id)
+                        && (cmd.placement_id == 0 || p.placement_id == cmd.placement_id);
+                    if matches {
+                        removed_ids.push(p.image_id);
+                    }
+                    !matches
+                });
+            }
+            'c' => {
+                self.placements.retain(|p| {
+                    let matches = p.is_alternate_screen == is_alternate_screen
+                        && placement_intersects_cell(p, cursor_row, cursor_col);
+                    if matches {
+                        removed_ids.push(p.image_id);
+                    }
+                    !matches
+                });
+            }
+            'p' | 'q' => {
+                let target_col = (cmd.src_x as usize).saturating_sub(1);
+                let target_row = (cmd.src_y as usize).saturating_sub(1);
+                self.placements.retain(|p| {
+                    let z_ok = kind != 'q' || p.z_index == cmd.z_index;
+                    let matches = p.is_alternate_screen == is_alternate_screen
+                        && z_ok
+                        && placement_intersects_cell(p, target_row, target_col);
+                    if matches {
+                        removed_ids.push(p.image_id);
+                    }
+                    !matches
+                });
+            }
+            'x' => {
+                let target_col = (cmd.src_x as usize).saturating_sub(1);
+                self.placements.retain(|p| {
+                    let c_span = p.columns.unwrap_or(1).max(1);
+                    let matches = p.is_alternate_screen == is_alternate_screen
+                        && target_col >= p.col
+                        && target_col < p.col.saturating_add(c_span);
+                    if matches {
+                        removed_ids.push(p.image_id);
+                    }
+                    !matches
+                });
+            }
+            'y' => {
+                let target_row = (cmd.src_y as usize).saturating_sub(1);
+                self.placements.retain(|p| {
+                    let r_span = p.rows.unwrap_or(1).max(1);
+                    let matches = p.is_alternate_screen == is_alternate_screen
+                        && target_row >= p.row
+                        && target_row < p.row.saturating_add(r_span);
+                    if matches {
+                        removed_ids.push(p.image_id);
+                    }
+                    !matches
+                });
+            }
+            'z' => {
+                self.placements.retain(|p| {
+                    let matches =
+                        p.is_alternate_screen == is_alternate_screen && p.z_index == cmd.z_index;
+                    if matches {
+                        removed_ids.push(p.image_id);
+                    }
+                    !matches
+                });
+            }
+            'r' => {
+                let lo = cmd.src_x;
+                let hi = cmd.src_y;
+                if lo > 0 && lo <= hi {
+                    self.placements.retain(|p| {
+                        let matches = p.image_id >= lo && p.image_id <= hi;
+                        if matches {
+                            removed_ids.push(p.image_id);
+                        }
+                        !matches
+                    });
+                    if free_data {
+                        self.images.retain(|&id, _| {
+                            !(id >= lo && id <= hi)
+                                || self.placements.iter().any(|p| p.image_id == id)
+                        });
+                        return;
+                    }
+                }
+            }
+            _ => {
+                self.placements.clear();
+            }
+        }
+
+        if free_data {
+            for id in removed_ids {
+                if !self.placements.iter().any(|p| p.image_id == id) {
+                    self.images.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn load_transmission_payload(
+        &self,
+        cmd: &KittyGraphicsCommand,
+        decoded_payload: Vec<u8>,
+    ) -> Result<Vec<u8>, &'static str> {
+        match cmd.transmission {
+            KittyTransmissionMedium::Direct => {
+                if decoded_payload.len() > MAX_IMAGE_PAYLOAD_BYTES {
+                    return Err("EFBIG:payload too large");
+                }
+                Ok(decoded_payload)
+            }
+            KittyTransmissionMedium::File => {
+                if !self.allow_local_transfers {
+                    return Err("EACCES:file transfer disabled");
+                }
+                let path = parse_safe_path(&decoded_payload)?;
+                read_regular_file_bounded(&path, cmd.data_offset, cmd.data_size)
+            }
+            KittyTransmissionMedium::TempFile => {
+                if !self.allow_local_transfers {
+                    return Err("EACCES:file transfer disabled");
+                }
+                let path = parse_safe_path(&decoded_payload)?;
+                let is_valid_temp = is_allowed_kitty_temp_file(&path);
+                let data = read_regular_file_bounded(&path, cmd.data_offset, cmd.data_size);
+                if is_valid_temp {
+                    let _ = std::fs::remove_file(&path);
+                }
+                data
+            }
+            KittyTransmissionMedium::SharedMemory => {
+                if !self.allow_local_transfers {
+                    return Err("EACCES:shared memory transfer disabled");
+                }
+                read_shared_memory_bounded(&decoded_payload, cmd.data_offset, cmd.data_size)
+            }
+        }
+    }
+}
+
+fn placement_intersects_cell(p: &KittyImagePlacement, row: usize, col: usize) -> bool {
+    let r_span = p.rows.unwrap_or(1).max(1);
+    let c_span = p.columns.unwrap_or(1).max(1);
+    row >= p.row
+        && row < p.row.saturating_add(r_span)
+        && col >= p.col
+        && col < p.col.saturating_add(c_span)
+}
+
+fn compute_placement_cell_span(
+    pixel_width: usize,
+    pixel_height: usize,
+    src_w: u32,
+    src_h: u32,
+    columns: Option<usize>,
+    rows: Option<usize>,
+    cell_px: (usize, usize),
+) -> Option<(usize, usize)> {
+    let eff_w = if src_w > 0 {
+        src_w as usize
+    } else {
+        pixel_width
+    };
+    let eff_h = if src_h > 0 {
+        src_h as usize
+    } else {
+        pixel_height
+    };
+    let cell_w = cell_px.0.max(1);
+    let cell_h = cell_px.1.max(1);
+    let cols_span = match columns {
+        Some(c) => c,
+        None if eff_w > 0 => eff_w.div_ceil(cell_w),
+        None => 0,
+    };
+    let rows_span = match rows {
+        Some(r) => r,
+        None if eff_h > 0 => eff_h.div_ceil(cell_h),
+        None => 0,
+    };
+    if cols_span == 0 && rows_span == 0 {
+        None
+    } else {
+        Some((cols_span.max(1), rows_span.max(1)))
+    }
+}
+
+fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut decoder = ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    let limit = (MAX_IMAGE_PAYLOAD_BYTES as u64) + 1;
+    decoder
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|_| "EINVAL:invalid zlib stream")?;
+    if out.len() > MAX_IMAGE_PAYLOAD_BYTES {
+        return Err("EFBIG:decompressed payload too large");
+    }
+    Ok(out)
+}
+
+fn parse_safe_path(bytes: &[u8]) -> Result<PathBuf, &'static str> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err("EINVAL:invalid path");
+    }
+    let s = std::str::from_utf8(bytes).map_err(|_| "EINVAL:non-utf8 path")?;
+    let p = PathBuf::from(s);
+    if !p.is_absolute() {
+        return Err("EINVAL:path must be absolute");
+    }
+    Ok(p)
+}
+
+fn is_allowed_kitty_temp_file(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    if !s.contains("tty-graphics-protocol") {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(tmp_dir) = std::fs::canonicalize(std::env::temp_dir()) else {
+        return false;
+    };
+    canon.starts_with(&tmp_dir)
+        || canon.starts_with(Path::new("/tmp"))
+        || canon.starts_with(Path::new("/private/tmp"))
+        || canon.starts_with(Path::new("/dev/shm"))
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    offset: usize,
+    size: Option<usize>,
+) -> Result<Vec<u8>, &'static str> {
+    use std::io::{Seek, SeekFrom};
+
+    let meta = std::fs::metadata(path).map_err(|_| "ENOENT:file not found")?;
+    if !meta.is_file() {
+        return Err("EINVAL:not a regular file");
+    }
+    let file_len = meta.len() as usize;
+    if offset > file_len {
+        return Err("EINVAL:offset past EOF");
+    }
+    let avail = file_len - offset;
+    let to_read = size.unwrap_or(avail).min(avail);
+    if to_read > MAX_LOCAL_TRANSFER_BYTES {
+        return Err("EFBIG:file exceeds transfer limit");
+    }
+    let mut file = std::fs::File::open(path).map_err(|_| "EACCES:cannot open file")?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(|_| "EIO:seek failed")?;
+    }
+    let mut buf = vec![0u8; to_read];
+    file.read_exact(&mut buf).map_err(|_| "EIO:read failed")?;
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn read_shared_memory_bounded(
+    name_bytes: &[u8],
+    offset: usize,
+    size: Option<usize>,
+) -> Result<Vec<u8>, &'static str> {
+    use std::ffi::CString;
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::io::FromRawFd;
+
+    if name_bytes.is_empty() || name_bytes.contains(&0) {
+        return Err("EINVAL:invalid shm name");
+    }
+    let c_name = CString::new(name_bytes).map_err(|_| "EINVAL:invalid shm name")?;
+    // SAFETY: `c_name` is a valid NUL-terminated C string; `shm_open` opens a POSIX shared memory object read-only.
+    let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+    if fd < 0 {
+        return Err("ENOENT:shm object not found");
+    }
+    // Always unlink the shm object once opened per Kitty spec so temporary shm objects don't leak.
+    // SAFETY: `c_name` is a valid NUL-terminated C string.
+    unsafe {
+        libc::shm_unlink(c_name.as_ptr());
+    }
+    // SAFETY: `fd` is a valid, freshly opened file descriptor owned exclusively by us.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|_| "EIO:shm fstat failed")?;
+    let shm_len = meta.len() as usize;
+    if offset > shm_len {
+        return Err("EINVAL:offset past shm end");
+    }
+    let avail = shm_len - offset;
+    let to_read = size.unwrap_or(avail).min(avail);
+    if to_read > MAX_LOCAL_TRANSFER_BYTES {
+        return Err("EFBIG:shm exceeds transfer limit");
+    }
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(|_| "EIO:shm seek failed")?;
+    }
+    let mut buf = vec![0u8; to_read];
+    file.read_exact(&mut buf)
+        .map_err(|_| "EIO:shm read failed")?;
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_shared_memory_bounded(
+    _name_bytes: &[u8],
+    _offset: usize,
+    _size: Option<usize>,
+) -> Result<Vec<u8>, &'static str> {
+    Err("ENOTSUP:shared memory transfer not supported on this platform")
+}
+
+/// Sniffs `(width, height)` in pixels from PNG, GIF, JPEG, or WebP headers without external crates.
+pub fn sniff_image_dimensions(data: &[u8]) -> Option<(usize, usize)> {
+    // PNG: 8-byte signature + IHDR chunk (width at 16..20, height at 20..24, big-endian u32)
+    if data.len() >= 24 && &data[..8] == b"\x89PNG\r\n\x1a\n" && &data[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as usize;
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]) as usize;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // GIF87a / GIF89a: width at 6..8, height at 8..10 (little-endian u16)
+    if data.len() >= 10 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([data[6], data[7]]) as usize;
+        let h = u16::from_le_bytes([data[8], data[9]]) as usize;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+
+    // WebP: RIFF....WEBP + VP8X / VP8L / VP8 chunk
+    if data.len() >= 30 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        match &data[12..16] {
+            b"VP8X" => {
+                let w = 1
+                    + (u32::from(data[24])
+                        | (u32::from(data[25]) << 8)
+                        | (u32::from(data[26]) << 16)) as usize;
+                let h = 1
+                    + (u32::from(data[27])
+                        | (u32::from(data[28]) << 8)
+                        | (u32::from(data[29]) << 16)) as usize;
+                return Some((w, h));
+            }
+            b"VP8L" if data[20] == 0x2F => {
+                let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+                let w = ((bits & 0x3FFF) + 1) as usize;
+                let h = (((bits >> 14) & 0x3FFF) + 1) as usize;
+                return Some((w, h));
+            }
+            b"VP8 " if &data[23..26] == b"\x9d\x01\x2a" => {
+                let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as usize;
+                let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as usize;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            _ => {}
+        }
+    }
+
+    // JPEG: SOI (FF D8) followed by marker segments until SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut i = 2;
+        while i + 3 < data.len() {
+            if data[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < data.len() && data[i] == 0xFF {
+                i += 1;
+            }
+            if i >= data.len() {
+                break;
+            }
+            let marker = data[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > data.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > data.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as usize;
+                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as usize;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+
+    None
 }

@@ -173,6 +173,9 @@ pub struct TerminalConfiguration {
     pub term_program: String,
     pub term_program_version: String,
     pub clipboard_policy: ClipboardPolicy,
+    /// Allow Kitty Graphics local file (`t=f`), temp-file (`t=t`), and shared-memory (`t=s`) transfers.
+    /// Disable for untrusted or remote sessions.
+    pub allow_file_graphics_transfer: bool,
 }
 
 impl Default for TerminalConfiguration {
@@ -187,6 +190,7 @@ impl Default for TerminalConfiguration {
             term_program: "Rustty".to_string(),
             term_program_version: env!("CARGO_PKG_VERSION").to_string(),
             clipboard_policy: ClipboardPolicy::WriteOnly,
+            allow_file_graphics_transfer: true,
         }
     }
 }

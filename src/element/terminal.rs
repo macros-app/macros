@@ -316,8 +316,10 @@ impl Element for TerminalElement {
                         }
                         (None, None) => (nat_w, nat_h),
                     };
-                    let x = origin_x + em * pl.col as f32;
-                    let y = bounds.top() + line_height * pl.row as f32;
+                    let x = origin_x + em * pl.col as f32 + px(pl.cell_x_offset as f32 / scale);
+                    let y = bounds.top()
+                        + line_height * pl.row as f32
+                        + px(pl.cell_y_offset as f32 / scale);
                     let img_bounds = Bounds::new(point(x, y), size(w, h));
                     // Skip images completely above or below the viewport.
                     if img_bounds.bottom() < bounds.top() || img_bounds.top() > bounds.bottom() {

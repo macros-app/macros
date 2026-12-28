@@ -411,6 +411,8 @@ impl RemoteTerminalState {
                         } else {
                             cached.height
                         },
+                        cell_x_offset: 0,
+                        cell_y_offset: 0,
                         z_index: pl.z_index,
                     });
                 }

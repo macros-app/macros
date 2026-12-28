@@ -98,6 +98,7 @@ impl Terminal {
             }
             133 => self.handle_osc133_prompt_mark(body),
             633 => self.handle_osc633_shell_integration(body),
+            1337 => self.handle_osc1337_iterm2(body),
             _ => {}
         }
     }
@@ -175,6 +176,7 @@ impl Terminal {
             return;
         };
         let is_alt = self.modes.alternate_screen;
+        let cell_px = self.cell_pixel_size();
         let (row, col, evicted_base) = {
             let scr = self.active_screen();
             let cur = scr.cursor;
@@ -185,11 +187,42 @@ impl Terminal {
             };
             (row, cur.col, scr.scrollback.total_evicted())
         };
-        if let Some(reply) = self
-            .graphics
-            .process_on_screen(cmd, row, col, is_alt, evicted_base)
-        {
+        let outcome =
+            self.graphics
+                .process_with_metrics(cmd, row, col, is_alt, evicted_base, cell_px);
+        if let Some((c_span, r_span)) = outcome.cursor_advance {
+            self.advance_cursor_for_image(c_span, r_span);
+        }
+        if let Some(reply) = outcome.reply {
             self.emit_response(&reply);
+        }
+    }
+
+    fn handle_osc1337_iterm2(&mut self, body: &str) {
+        let is_alt = self.modes.alternate_screen;
+        let cell_px = self.cell_pixel_size();
+        let grid_size = (self.cols(), self.rows());
+        let (row, col, evicted_base) = {
+            let scr = self.active_screen();
+            let cur = scr.cursor;
+            let row = if is_alt {
+                cur.row
+            } else {
+                scr.scrollback.len() + cur.row
+            };
+            (row, cur.col, scr.scrollback.total_evicted())
+        };
+        if let Some((c_span, r_span)) = self.iterm2_graphics.process(
+            body,
+            &mut self.graphics,
+            row,
+            col,
+            is_alt,
+            evicted_base,
+            grid_size,
+            cell_px,
+        ) {
+            self.advance_cursor_for_image(c_span, r_span);
         }
     }
 

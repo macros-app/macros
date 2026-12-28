@@ -8,6 +8,7 @@ use crate::config::{ClipboardPolicy, TerminalConfiguration, TerminalTheme};
 use crate::event::{ProgressState, ShellEnv};
 use crate::grid::{Charset, CharsetState, GridRow, PromptMark, SavedCursor, ScreenBuffer};
 use crate::input::{InputEncoder, KittyKeyboardFlags, KittyKeyboardStack};
+use crate::iterm2_graphics::Iterm2GraphicsState;
 use crate::kitty_graphics::KittyGraphicsStore;
 use crate::modes::TerminalModes;
 use crate::notification::{DesktopNotification, NotificationStore};
@@ -85,6 +86,7 @@ pub struct Terminal {
     pub graphemes: GraphemeTable,
     pub hyperlinks: HyperlinkTable,
     pub graphics: KittyGraphicsStore,
+    pub(crate) iterm2_graphics: Iterm2GraphicsState,
     pub notifications: NotificationStore,
 
     pub primary_kitty_keyboard: KittyKeyboardStack,
@@ -132,6 +134,9 @@ impl Terminal {
         primary_screen.cursor.shape = configuration.cursor_shape;
         alternate_screen.cursor.shape = configuration.cursor_shape;
 
+        let mut graphics = KittyGraphicsStore::new();
+        graphics.allow_local_transfers = configuration.allow_file_graphics_transfer;
+
         Self {
             primary_screen,
             alternate_screen,
@@ -142,7 +147,8 @@ impl Terminal {
             clipboard_policy: configuration.clipboard_policy,
             graphemes: GraphemeTable::new(),
             hyperlinks: HyperlinkTable::new(),
-            graphics: KittyGraphicsStore::new(),
+            graphics,
+            iterm2_graphics: Iterm2GraphicsState::new(),
             notifications: NotificationStore::new(),
             primary_kitty_keyboard: KittyKeyboardStack::new(),
             alternate_kitty_keyboard: KittyKeyboardStack::new(),
@@ -661,6 +667,7 @@ impl Terminal {
         self.graphemes = GraphemeTable::new();
         self.hyperlinks = HyperlinkTable::new();
         self.graphics.clear();
+        self.iterm2_graphics.clear();
         self.notifications.clear();
         self.primary_kitty_keyboard.reset();
         self.alternate_kitty_keyboard.reset();
@@ -975,6 +982,41 @@ impl Terminal {
             scr.scroll_down(1, fill);
         } else if scr.cursor.row > 0 {
             scr.cursor.row -= 1;
+        }
+    }
+
+    /// Current estimated cell pixel dimensions `(cell_w, cell_h)` derived from viewport pixel
+    /// metrics, falling back to `(8, 16)` when pixel geometry has not yet been reported.
+    pub(crate) fn cell_pixel_size(&self) -> (usize, usize) {
+        let cell_w = if self.pixel_width > 0 {
+            (self.pixel_width / self.cols().max(1)).max(1)
+        } else {
+            8
+        };
+        let cell_h = if self.pixel_height > 0 {
+            (self.pixel_height / self.rows().max(1)).max(1)
+        } else {
+            16
+        };
+        (cell_w, cell_h)
+    }
+
+    /// Advances the cursor past a placed inline image occupying `(cols_span, rows_span)` cells.
+    pub(crate) fn advance_cursor_for_image(&mut self, cols_span: usize, rows_span: usize) {
+        let max_lines = self.rows().saturating_mul(2).max(1);
+        let extra_rows = rows_span.saturating_sub(1).min(max_lines);
+        for _ in 0..extra_rows {
+            self.line_feed();
+        }
+        let scr = self.active_screen_mut();
+        let max_col = scr.cols().saturating_sub(1);
+        let next_col = scr.cursor.col.saturating_add(cols_span);
+        if next_col > max_col {
+            scr.cursor.col = max_col;
+            scr.cursor.pending_wrap = true;
+        } else {
+            scr.cursor.col = next_col;
+            scr.cursor.pending_wrap = false;
         }
     }
 

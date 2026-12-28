@@ -1432,3 +1432,155 @@ fn osc99_notifications_chunking_base64_queries_and_reporting() {
         "\x1b]99;i=build-3:p=close;\x1b\\"
     );
 }
+
+#[test]
+fn kitty_graphics_zlib_file_temp_crop_cursor_and_delete_matrix() {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let mut term = Terminal::new(80, 24, 10);
+    let replies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rcb = Arc::clone(&replies);
+    term.callbacks.on_response_bytes = Some(Box::new(move |b| {
+        rcb.lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&b).into_owned());
+    }));
+
+    // 1. zlib compression (`o=z`) + crop (`x,y,w,h`) + sub-cell offset (`X,Y`) + `C=1` no cursor move.
+    let raw_rgba = vec![
+        10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
+    ];
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw_rgba).unwrap();
+    let compressed = enc.finish().unwrap();
+    let b64 = base64::encode(&compressed);
+
+    term.feed_str(&format!(
+        "\x1b_Ga=T,f=32,s=2,v=2,o=z,i=10,I=77,p=1,x=1,y=0,w=1,h=2,X=3,Y=4,c=4,r=2,C=1;{b64}\x1b\\"
+    ));
+    assert_eq!(term.active_screen().cursor.row, 0);
+    assert_eq!(term.active_screen().cursor.col, 0);
+    let img = term.graphics.images.get(&10).expect("zlib image stored");
+    assert_eq!(img.data.as_slice(), raw_rgba.as_slice());
+    assert_eq!(img.image_number, 77);
+    let pl = &term.graphics.placements[0];
+    assert_eq!((pl.src_x, pl.src_y, pl.src_w, pl.src_h), (1, 0, 1, 2));
+    assert_eq!((pl.cell_x_offset, pl.cell_y_offset), (3, 4));
+    assert!(
+        replies
+            .lock()
+            .unwrap()
+            .join("")
+            .contains("\x1b_Gi=10,I=77,p=1;OK\x1b\\")
+    );
+
+    // 2. Default cursor advance (`C=0`) moves cursor down `r - 1` rows and right `c` cols.
+    term.feed_str("\x1b_Ga=p,I=77,p=2,c=5,r=3,z=-5;\x1b\\");
+    assert_eq!(term.active_screen().cursor.row, 2);
+    assert_eq!(term.active_screen().cursor.col, 5);
+    assert_eq!(term.graphics.placements.len(), 2);
+
+    // 3. Delete by z-index (`d=z`) removes only the z=-5 placement.
+    term.feed_str("\x1b_Ga=d,d=z,z=-5;\x1b\\");
+    assert_eq!(term.graphics.placements.len(), 1);
+    assert_eq!(term.graphics.placements[0].placement_id, 1);
+
+    // 4. Local file transfer (`t=f`) with offset `O` and size `S`, plus temp file (`t=t`) auto-unlink.
+    let tmp_regular =
+        std::env::temp_dir().join(format!("rustty-regular-file-{}.bin", std::process::id()));
+    let mut file_bytes = vec![0xAA, 0xBB];
+    file_bytes.extend_from_slice(&raw_rgba);
+    file_bytes.push(0xCC);
+    std::fs::write(&tmp_regular, &file_bytes).unwrap();
+    let path_b64 = base64::encode(tmp_regular.to_string_lossy().as_bytes());
+    term.feed_str(&format!(
+        "\x1b_Ga=t,t=f,f=32,s=2,v=2,O=2,S=16,i=11;{path_b64}\x1b\\"
+    ));
+    assert_eq!(
+        term.graphics.images.get(&11).unwrap().data.as_slice(),
+        raw_rgba.as_slice()
+    );
+    assert!(tmp_regular.exists(), "t=f must not unlink regular file");
+    let _ = std::fs::remove_file(&tmp_regular);
+
+    let tmp_ephemeral = std::env::temp_dir().join(format!(
+        "tty-graphics-protocol-rustty-test-{}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_ephemeral, &raw_rgba).unwrap();
+    let tmp_b64 = base64::encode(tmp_ephemeral.to_string_lossy().as_bytes());
+    term.feed_str(&format!("\x1b_Ga=t,t=t,f=32,s=2,v=2,i=12;{tmp_b64}\x1b\\"));
+    assert_eq!(
+        term.graphics.images.get(&12).unwrap().data.as_slice(),
+        raw_rgba.as_slice()
+    );
+    assert!(
+        !tmp_ephemeral.exists(),
+        "t=t must unlink temp file containing tty-graphics-protocol"
+    );
+
+    // 5. Disabling local file transfers rejects `t=f` with EACCES.
+    term.graphics.allow_local_transfers = false;
+    replies.lock().unwrap().clear();
+    term.feed_str(&format!("\x1b_Ga=t,t=f,f=32,s=2,v=2,i=13;{path_b64}\x1b\\"));
+    assert!(!term.graphics.images.contains_key(&13));
+    assert!(replies.lock().unwrap().join("").contains("EACCES"));
+
+    // 6. Delete range uppercase (`d=R,x=10,y=12`) frees images 10..=12.
+    term.feed_str("\x1b_Ga=d,d=R,x=10,y=12;\x1b\\");
+    assert!(term.graphics.images.is_empty());
+    assert!(term.graphics.placements.is_empty());
+}
+
+#[test]
+fn iterm2_osc1337_inline_and_multipart_images_and_dimension_sniffing() {
+    // Minimal valid 24-byte PNG header (16x8).
+    let mut png_header = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png_header.extend_from_slice(&13u32.to_be_bytes());
+    png_header.extend_from_slice(b"IHDR");
+    png_header.extend_from_slice(&16u32.to_be_bytes());
+    png_header.extend_from_slice(&8u32.to_be_bytes());
+    assert_eq!(rustty::sniff_image_dimensions(&png_header), Some((16, 8)));
+
+    // Minimal GIF89a header (32x12).
+    let mut gif = b"GIF89a".to_vec();
+    gif.extend_from_slice(&32u16.to_le_bytes());
+    gif.extend_from_slice(&12u16.to_le_bytes());
+    assert_eq!(rustty::sniff_image_dimensions(&gif), Some((32, 12)));
+
+    let mut term = Terminal::new(80, 24, 10);
+    let b64 = base64::encode(&png_header);
+
+    // Non-inline file download (`inline=0`) is ignored.
+    term.feed_str(&format!("\x1b]1337;File=inline=0;width=4:{b64}\x07"));
+    assert!(term.graphics.placements.is_empty());
+
+    // Inline single-shot transfer with explicit cell size + cursor advance.
+    term.feed_str(&format!(
+        "\x1b]1337;File=inline=1;width=6;height=2:{b64}\x07"
+    ));
+    assert_eq!(term.graphics.placements.len(), 1);
+    let pl = &term.graphics.placements[0];
+    assert_eq!(pl.columns, Some(6));
+    assert_eq!(pl.rows, Some(2));
+    assert_eq!(term.active_screen().cursor.row, 1);
+    assert_eq!(term.active_screen().cursor.col, 6);
+    let img = term.graphics.images.get(&pl.image_id).unwrap();
+    assert_eq!(img.format, rustty::KittyImageFormat::Encoded);
+    assert_eq!((img.pixel_width, img.pixel_height), (16, 8));
+
+    // Multipart chunked transfer with `doNotMoveCursor=1`.
+    let mid = b64.len() / 2;
+    let row_before = term.active_screen().cursor.row;
+    let col_before = term.active_screen().cursor.col;
+    term.feed_str("\x1b]1337;MultipartFile=inline=1;width=50%;doNotMoveCursor=1\x07");
+    term.feed_str(&format!("\x1b]1337;FilePart={}\x07", &b64[..mid]));
+    term.feed_str(&format!("\x1b]1337;FilePart={}\x07", &b64[mid..]));
+    term.feed_str("\x1b]1337;FileEnd\x07");
+    assert_eq!(term.graphics.placements.len(), 2);
+    assert_eq!(term.graphics.placements[1].columns, Some(40));
+    assert_eq!(term.active_screen().cursor.row, row_before);
+    assert_eq!(term.active_screen().cursor.col, col_before);
+}

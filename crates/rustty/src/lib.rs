@@ -22,6 +22,7 @@ pub mod event;
 mod flags;
 pub mod grid;
 pub mod input;
+pub mod iterm2_graphics;
 pub mod kitty_graphics;
 pub mod modes;
 pub mod notification;
@@ -47,8 +48,10 @@ pub use input::{
     InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, KittyKeyboardStack,
     MouseButton, MouseEventKind, TerminalKey,
 };
+pub use iterm2_graphics::{Iterm2Dimension, Iterm2FileArgs, Iterm2GraphicsState};
 pub use kitty_graphics::{
-    KittyGraphicsCommand, KittyGraphicsStore, KittyImage, KittyImageFormat, KittyImagePlacement,
+    GraphicsCommandOutcome, KittyGraphicsCommand, KittyGraphicsStore, KittyImage, KittyImageFormat,
+    KittyImagePlacement, KittyTransmissionMedium, sniff_image_dimensions,
 };
 pub use modes::{MouseEncoding, MouseTrackingMode, TerminalModes};
 pub use notification::{
