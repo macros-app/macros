@@ -732,7 +732,71 @@ impl Terminal {
             .collect()
     }
 
-    /// Searches scrollback + viewport rows for `query`, returning full [`SearchMatch`] spans.
+    /// Builds a logical wrapped line starting at `start_line`, returning `(text, positions, next_line)`
+    /// where each entry in `positions` corresponds 1-to-1 with a `char` in `text` as `(abs_line, start_col, width)`.
+    fn collect_logical_line(
+        &self,
+        start_line: usize,
+        max_rows: usize,
+    ) -> (String, Vec<(usize, usize, usize)>, usize) {
+        let scr = self.active_screen();
+        let total = scr.total_lines();
+        let mut text = String::new();
+        let mut positions: Vec<(usize, usize, usize)> = Vec::new();
+        let mut line = start_line;
+        let mut rows_taken = 0usize;
+
+        while line < total && rows_taken < max_rows {
+            let Some(row) = scr.row_at_absolute_line(line) else {
+                break;
+            };
+            let (row_text, char_cols) = row.plain_text_with_cols(&self.graphemes);
+            for (ch, col) in row_text.chars().zip(char_cols) {
+                let w = 1 + usize::from(row.cells.get(col).is_some_and(|cell| cell.is_wide()));
+                text.push(ch);
+                positions.push((line, col, w));
+            }
+            let wrapped = row.is_wrapped;
+            line += 1;
+            rows_taken += 1;
+            if !wrapped {
+                break;
+            }
+        }
+        (text, positions, line)
+    }
+
+    /// Converts a `[char_start..char_end)` match over `positions` into one [`SearchMatch`] per
+    /// physical row covered by the match.
+    fn push_span_matches(
+        positions: &[(usize, usize, usize)],
+        char_start: usize,
+        char_end: usize,
+        out: &mut Vec<SearchMatch>,
+    ) {
+        if char_start >= char_end || char_end > positions.len() {
+            return;
+        }
+        let mut idx = char_start;
+        while idx < char_end {
+            let (line, start_col, first_w) = positions[idx];
+            let mut end_col = start_col + first_w - 1;
+            idx += 1;
+            while idx < char_end && positions[idx].0 == line {
+                let (_, col, w) = positions[idx];
+                end_col = end_col.max(col + w - 1);
+                idx += 1;
+            }
+            out.push(SearchMatch {
+                line,
+                start_col,
+                length: end_col.saturating_sub(start_col) + 1,
+            });
+        }
+    }
+
+    /// Searches scrollback + viewport logical lines (joining soft-wrapped rows) for `query`,
+    /// returning full [`SearchMatch`] spans (one span per physical row for wrapped matches).
     pub fn search_matches(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
         if query.is_empty() {
             return Vec::new();
@@ -743,47 +807,67 @@ impl Terminal {
             query.to_lowercase()
         };
         let needle_chars = needle.chars().count();
-        let scr = self.active_screen();
+        let total = self.active_screen().total_lines();
         let mut hits = Vec::new();
 
-        for line_idx in 0..scr.total_lines() {
-            let Some(row) = scr.row_at_absolute_line(line_idx) else {
-                continue;
-            };
-            let (text, char_cols) = row.plain_text_with_cols(&self.graphemes);
+        let mut line_idx = 0;
+        while line_idx < total {
+            let (text, positions, next_line) = self.collect_logical_line(line_idx, 64);
+            line_idx = next_line.max(line_idx + 1);
             if text.is_empty() {
                 continue;
             }
-            let haystack = if case_sensitive {
-                text
+            let (haystack, map_pos): (String, Vec<(usize, usize, usize)>) = if case_sensitive {
+                (text, positions)
             } else {
-                text.to_lowercase()
+                let mut lowered = String::with_capacity(text.len());
+                let mut mapped = Vec::with_capacity(positions.len());
+                for (ch, pos) in text.chars().zip(positions) {
+                    for lc in ch.to_lowercase() {
+                        lowered.push(lc);
+                        mapped.push(pos);
+                    }
+                }
+                (lowered, mapped)
             };
             let mut byte_start = 0;
             while let Some(rel) = haystack[byte_start..].find(&needle) {
                 let abs_byte = byte_start + rel;
                 let char_start = haystack[..abs_byte].chars().count();
-                let char_end = (char_start + needle_chars).saturating_sub(1);
-                let start_col = char_cols.get(char_start).copied().unwrap_or(char_start);
-                let end_col = char_cols
-                    .get(char_end)
-                    .copied()
-                    .map(|c| {
-                        let extra =
-                            usize::from(row.cells.get(c).is_some_and(|cell| cell.is_wide()));
-                        c + extra
-                    })
-                    .unwrap_or(start_col + needle_chars.saturating_sub(1));
-                let length = end_col.saturating_sub(start_col) + 1;
-                hits.push(SearchMatch {
-                    line: line_idx,
-                    start_col,
-                    length,
-                });
+                let char_end = char_start + needle_chars;
+                Self::push_span_matches(&map_pos, char_start, char_end, &mut hits);
                 byte_start = abs_byte + needle.len();
             }
         }
         hits
+    }
+
+    /// Searches scrollback + viewport logical lines (joining soft-wrapped rows) with a linear-time
+    /// regular expression (`pattern`), returning [`SearchMatch`] spans.
+    pub fn search_regex(
+        &self,
+        pattern: &str,
+        case_sensitive: bool,
+    ) -> Result<Vec<SearchMatch>, String> {
+        if pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Validate pattern once up front even on an empty terminal.
+        let _ = crate::url_detector::regex_char_spans("", pattern, case_sensitive)?;
+        let total = self.active_screen().total_lines();
+        let mut hits = Vec::new();
+        let mut line_idx = 0;
+        while line_idx < total {
+            let (text, positions, next_line) = self.collect_logical_line(line_idx, 64);
+            line_idx = next_line.max(line_idx + 1);
+            if text.is_empty() {
+                continue;
+            }
+            for (sc, ec) in crate::url_detector::regex_char_spans(&text, pattern, case_sensitive)? {
+                Self::push_span_matches(&positions, sc, ec, &mut hits);
+            }
+        }
+        Ok(hits)
     }
 
     pub fn row_plain_text(&self, row: &GridRow) -> String {
@@ -853,25 +937,43 @@ impl Terminal {
             }
             return Some((link.uri.clone(), start, end));
         }
-        let row = self.active_screen().row_at_absolute_line(point.line)?;
-        let (text, char_cols) = row.plain_text_with_cols(&self.graphemes);
-        if char_cols.is_empty() {
+        let scr = self.active_screen();
+        scr.row_at_absolute_line(point.line)?;
+        // Walk back to the start of the soft-wrapped logical line (bounded at 16 rows).
+        let mut start_line = point.line;
+        let mut back = 0usize;
+        while start_line > 0 && back < 16 {
+            let Some(prev) = scr.row_at_absolute_line(start_line - 1) else {
+                break;
+            };
+            if !prev.is_wrapped {
+                break;
+            }
+            start_line -= 1;
+            back += 1;
+        }
+        let (text, positions, _) = self.collect_logical_line(start_line, 32);
+        if positions.is_empty() {
             return None;
         }
-        // Map grid column `point.col` back to the char index in `text`.
-        let char_idx = char_cols.iter().position(|&c| {
-            c == point.col
-                || (c + 1 == point.col && row.cells.get(c).is_some_and(|cell| cell.is_wide()))
+        // Map `(point.line, point.col)` back to the char index in the logical line.
+        let char_idx = positions.iter().position(|&(ln, col, w)| {
+            ln == point.line && point.col >= col && point.col < col + w
         })?;
-        UrlDetector::url_at(char_idx, &text, point.line).map(|d| {
-            let start_col = char_cols.get(d.start_col).copied().unwrap_or(d.start_col);
-            let end_col = char_cols
-                .get(d.end_col)
-                .copied()
-                .map(|c| c + usize::from(row.cells.get(c).is_some_and(|cell| cell.is_wide())))
-                .unwrap_or(d.end_col);
-            (d.url, start_col, end_col)
-        })
+        UrlDetector::detect_url_char_spans(&text)
+            .into_iter()
+            .find(|&(_, sc, ec)| char_idx >= sc && char_idx <= ec)
+            .and_then(|(url, sc, ec)| {
+                let mut start_col = usize::MAX;
+                let mut end_col = 0usize;
+                for &(ln, col, w) in &positions[sc..=ec] {
+                    if ln == point.line {
+                        start_col = start_col.min(col);
+                        end_col = end_col.max(col + w - 1);
+                    }
+                }
+                (start_col <= end_col).then_some((url, start_col, end_col))
+            })
     }
 
     /// Returns the output text of the most recently executed (or completed) OSC 133 command.

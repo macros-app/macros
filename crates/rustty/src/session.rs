@@ -716,6 +716,15 @@ impl TerminalSession {
             .with_terminal_locked(|t| t.search_matches(query, case_sensitive))
     }
 
+    pub fn search_regex(
+        &self,
+        pattern: &str,
+        case_sensitive: bool,
+    ) -> Result<Vec<SearchMatch>, String> {
+        self.inner
+            .with_terminal_locked(|t| t.search_regex(pattern, case_sensitive))
+    }
+
     pub fn extract_selection(&self, selection: &TerminalSelection) -> String {
         self.inner
             .with_terminal_locked(|t| selection.extract_text(t.active_screen(), &t.graphemes))
