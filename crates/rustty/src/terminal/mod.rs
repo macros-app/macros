@@ -21,7 +21,7 @@ use crate::snapshot::TerminalSnapshot;
 use crate::style::{CellStyle, ColorPalette, StyleTable, TerminalColor};
 use crate::text_sizing::{MAX_OSC66_TEXT_BYTES, Osc66Params, ScaledTextRun, ScaledTextTable};
 use crate::unicode_width::{
-    can_join_after_zwj, cell_width, is_regional_indicator, is_vs16_upgradable,
+    cell_width, is_vs15_narrowable, is_vs16_upgradable, should_join_grapheme_cluster,
 };
 use crate::url_detector::{SearchMatch, UrlDetector};
 
@@ -1573,7 +1573,8 @@ impl Terminal {
         };
 
         // Mode 2027: Variation Selector-16 (`U+FE0F`) promotes single-width emoji-capable
-        // symbols (e.g. `⚠`, `❤`, `☀`) to 2 columns when space permits.
+        // symbols (e.g. `⚠`, `❤`, `☀`, `🖥`) to 2 columns when space permits; Variation
+        // Selector-15 (`U+FE0E`) narrows default-emoji 2-column symbols back to 1 column.
         if grapheme_mode
             && ch == '\u{FE0F}'
             && !cell.is_wide()
@@ -1598,6 +1599,26 @@ impl Terminal {
                 } else {
                     scr.cursor.col = target_col + 2;
                 }
+            }
+        } else if grapheme_mode
+            && ch == '\u{FE0E}'
+            && cell.is_wide()
+            && base_first_char.is_some_and(is_vs15_narrowable)
+        {
+            let fill = Cell::new(0, scr.cursor.style_id, CellFlags::EMPTY, 0);
+            let mut lead = scr.lines[row].cells[target_col];
+            lead.flags.remove(CellFlags::WIDE);
+            scr.lines[row].cells[target_col] = lead;
+            if target_col + 1 < scr.lines[row].cells.len()
+                && scr.lines[row].cells[target_col + 1].is_wide_spacer()
+            {
+                scr.lines[row].cells[target_col + 1] = fill;
+            }
+            if scr.cursor.pending_wrap && target_col + 1 == right_edge {
+                scr.cursor.pending_wrap = false;
+                scr.cursor.col = target_col + 1;
+            } else if scr.cursor.col == target_col + 2 {
+                scr.cursor.col = target_col + 1;
             }
         }
 
@@ -1732,41 +1753,41 @@ impl VtActionHandler for Terminal {
             return;
         }
 
-        // Mode 2027 grapheme cluster continuation:
-        // 1) ZWJ (`U+200D`) joins the next pictograph/script scalar into the preceding cluster.
-        // 2) Two consecutive Regional Indicators (`U+1F1E6..=U+1F1FF`) pair into one 2-col flag.
+        // Mode 2027 UAX #29 grapheme cluster continuation (ZWJ GB11, Regional Indicator pairs
+        // GB12/GB13, Indic conjuncts GB9c, and Hangul Jamo composition GB6).
         if self.modes.grapheme_cluster_mode
             && let Some((prev_row, prev_col)) = self.prev_cell_col()
         {
             let prev_cell = self.active_screen().lines[prev_row].cells[prev_col];
-            if prev_cell.flags.contains(CellFlags::HAS_GRAPHEME) && can_join_after_zwj(ch) {
-                let cluster = self.graphemes.get(prev_cell.codepoint);
-                if cluster.ends_with('\u{200D}')
-                    && cluster.len() + ch.len_utf8() <= MAX_GRAPHEME_BYTES
-                {
-                    self.graphemes.append(ch, prev_cell.codepoint);
-                    self.active_screen_mut().lines[prev_row].dirty = true;
-                    return;
-                }
-            } else if is_regional_indicator(ch)
-                && !prev_cell.flags.contains(CellFlags::HAS_GRAPHEME)
-                && !prev_cell.is_scaled_lead()
-                && !prev_cell.is_scaled_spacer()
-                && char::from_u32(prev_cell.codepoint).is_some_and(is_regional_indicator)
+            if !prev_cell.is_empty() && !prev_cell.is_scaled_lead() && !prev_cell.is_scaled_spacer()
             {
-                let first = char::from_u32(prev_cell.codepoint).unwrap();
-                let mut flag = String::with_capacity(first.len_utf8() + ch.len_utf8());
-                flag.push(first);
-                flag.push(ch);
-                let id = self.graphemes.store(flag);
-                let scr = self.active_screen_mut();
-                scr.lines[prev_row].cells[prev_col].codepoint = id;
-                scr.lines[prev_row].cells[prev_col]
-                    .flags
-                    .insert(CellFlags::HAS_GRAPHEME);
-                scr.lines[prev_row].dirty = true;
-                self.maybe_compact_tables();
-                return;
+                if prev_cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                    let cluster = self.graphemes.get(prev_cell.codepoint);
+                    if cluster.len() + ch.len_utf8() <= MAX_GRAPHEME_BYTES
+                        && should_join_grapheme_cluster(cluster, ch)
+                    {
+                        self.graphemes.append(ch, prev_cell.codepoint);
+                        self.active_screen_mut().lines[prev_row].dirty = true;
+                        return;
+                    }
+                } else if let Some(first) = char::from_u32(prev_cell.codepoint) {
+                    let mut buf = [0u8; 4];
+                    let first_str = first.encode_utf8(&mut buf);
+                    if should_join_grapheme_cluster(first_str, ch) {
+                        let mut joined = String::with_capacity(first_str.len() + ch.len_utf8());
+                        joined.push(first);
+                        joined.push(ch);
+                        let id = self.graphemes.store(joined);
+                        let scr = self.active_screen_mut();
+                        scr.lines[prev_row].cells[prev_col].codepoint = id;
+                        scr.lines[prev_row].cells[prev_col]
+                            .flags
+                            .insert(CellFlags::HAS_GRAPHEME);
+                        scr.lines[prev_row].dirty = true;
+                        self.maybe_compact_tables();
+                        return;
+                    }
+                }
             }
         }
 
