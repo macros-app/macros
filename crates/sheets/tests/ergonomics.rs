@@ -123,3 +123,32 @@ fn a1_and_sidecar_helpers_are_ergonomic() {
     assert_eq!(Sidecar::load_in(&dir, &csv_path), Some(sc));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tall_sparse_broadcast_formula_evaluates_quickly_and_accurately() {
+    let mut wb = Workbook::from_cells(
+        "Sheet1",
+        vec![
+            (0, 0, "10".into()),
+            (0, 1, "20".into()),
+            (1, 0, "apple".into()),
+            (1, 1, "TRUE".into()),
+        ],
+    );
+    // Regression for fuzzer-found pathological broadcast chains over tall sparse ranges.
+    wb.set_cell(
+        0,
+        0,
+        2,
+        &store_formula("=COUNTA(2:50000&\"x\"&100:50000<8<88)"),
+    );
+    let mut engine = FormulaEngine::new();
+    let src = WorkbookSource::new(&wb, 0);
+    engine.rebuild(&src);
+    engine.recalc(&src, None);
+    // Every cell in the 49,999 x 3 broadcast evaluates to a boolean or #N/A, all non-empty.
+    assert_eq!(
+        engine.result(0, 2),
+        Some(&Value::Number((49_999 * 3) as f64))
+    );
+}

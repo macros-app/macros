@@ -292,17 +292,46 @@ fn is_multi(ev: &Ev) -> bool {
     }
 }
 
+/// Bit-exact value identity used to memoize consecutive identical elements in
+/// `map1`/`map2` (preserving `-0.0` vs `+0.0` and using O(1) `Arc::ptr_eq` on
+/// repeated strings produced by prior broadcast stages).
+#[inline]
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Empty, Value::Empty) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x.to_bits() == y.to_bits(),
+        (Value::Text(x), Value::Text(y)) => Arc::ptr_eq(x, y) || x == y,
+        (Value::Error(x), Value::Error(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn map1(ev: Ev, ctx: &mut dyn Ctx, f: impl Fn(Value) -> Value) -> Ev {
     if !is_multi(&ev) {
         return Ev::V(f(to_scalar(ev, ctx)));
     }
     let o = origin(&ev);
     let (rows, cols, data) = materialize(ev, ctx);
+    let mut prev: Option<(Value, Value)> = None;
+    let out = data
+        .into_iter()
+        .map(|v| {
+            if let Some((px, pr)) = &prev
+                && same_value(px, &v)
+            {
+                return pr.clone();
+            }
+            let r = f(v.clone());
+            prev = Some((v, r.clone()));
+            r
+        })
+        .collect();
     Ev::A(
         Array {
             rows,
             cols,
-            data: data.into_iter().map(f).collect(),
+            data: out,
         },
         o,
     )
@@ -311,18 +340,97 @@ fn map1(ev: Ev, ctx: &mut dyn Ctx, f: impl Fn(Value) -> Value) -> Ev {
 /// Element-wise binary op with Excel's broadcasting: a 1-wide/1-tall side
 /// repeats along that axis; past the end of a mismatched axis is `#N/A`.
 fn map2(a: Ev, b: Ev, ctx: &mut dyn Ctx, f: impl Fn(Value, Value) -> Value) -> Ev {
-    map_n(vec![a, b], ctx, |v| {
-        let [x, y] = <[Value; 2]>::try_from(v).unwrap_or_else(|_| unreachable!());
-        f(x, y)
-    })
+    if !is_multi(&a) && !is_multi(&b) {
+        let x = to_scalar(a, ctx);
+        let y = to_scalar(b, ctx);
+        return Ev::V(f(x, y));
+    }
+    let o = origin(&a).or_else(|| origin(&b));
+    let (ar, ac, ad) = materialize(a, ctx);
+    let (br, bc, bd) = materialize(b, ctx);
+    let rows = ar.max(br);
+    let cols = ac.max(bc);
+    // Broadcasting a tall column against a wide row multiplies their sizes
+    // (`A1:A1000000*A1:XFD1`): cap the result like any dense array.
+    if func::dense_cells(rows, cols).is_err() {
+        return Ev::V(Value::Error(ErrorKind::Num));
+    }
+    let mut data = Vec::with_capacity(rows * cols);
+    // Fast paths with 1-entry run-length memoization: tall sparse ranges and
+    // chained broadcasts repeat identical values across millions of rows, so
+    // reusing the last pure result avoids millions of redundant `format!`/`Arc`
+    // allocations while remaining bit-exact.
+    if br == 1 && bc == 1 {
+        let y = &bd[0];
+        let mut prev: Option<(Value, Value)> = None;
+        for x in ad {
+            if let Some((px, pr)) = &prev
+                && same_value(px, &x)
+            {
+                data.push(pr.clone());
+                continue;
+            }
+            let r = f(x.clone(), y.clone());
+            prev = Some((x, r.clone()));
+            data.push(r);
+        }
+        return Ev::A(Array { rows, cols, data }, o);
+    }
+    if ar == 1 && ac == 1 {
+        let x = &ad[0];
+        let mut prev: Option<(Value, Value)> = None;
+        for y in bd {
+            if let Some((py, pr)) = &prev
+                && same_value(py, &y)
+            {
+                data.push(pr.clone());
+                continue;
+            }
+            let r = f(x.clone(), y.clone());
+            prev = Some((y, r.clone()));
+            data.push(r);
+        }
+        return Ev::A(Array { rows, cols, data }, o);
+    }
+    let na = Value::Error(ErrorKind::NA);
+    let mut prev: Option<(Value, Value, Value)> = None;
+    for r in 0..rows {
+        let ra = if ar == 1 { 0 } else { r };
+        let rb = if br == 1 { 0 } else { r };
+        for c in 0..cols {
+            let ca = if ac == 1 { 0 } else { c };
+            let cb = if bc == 1 { 0 } else { c };
+            let x = if ra >= ar || ca >= ac {
+                &na
+            } else {
+                &ad[ra * ac + ca]
+            };
+            let y = if rb >= br || cb >= bc {
+                &na
+            } else {
+                &bd[rb * bc + cb]
+            };
+            if let Some((px, py, pr)) = &prev
+                && same_value(px, x)
+                && same_value(py, y)
+            {
+                data.push(pr.clone());
+                continue;
+            }
+            let res = f(x.clone(), y.clone());
+            prev = Some((x.clone(), y.clone(), res.clone()));
+            data.push(res);
+        }
+    }
+    Ev::A(Array { rows, cols, data }, o)
 }
 
 /// Element-wise op over any number of intermediates, broadcast like
 /// [`map2`]; `f` gets one value from each, in order.
-fn map_n(evs: Vec<Ev>, ctx: &mut dyn Ctx, f: impl Fn(Vec<Value>) -> Value) -> Ev {
+fn map_n(evs: Vec<Ev>, ctx: &mut dyn Ctx, f: impl Fn(&[Value]) -> Value) -> Ev {
     if !evs.iter().any(is_multi) {
-        let vals = evs.into_iter().map(|e| to_scalar(e, ctx)).collect();
-        return Ev::V(f(vals));
+        let vals: Vec<Value> = evs.into_iter().map(|e| to_scalar(e, ctx)).collect();
+        return Ev::V(f(&vals));
     }
     let o = evs.iter().find_map(origin);
     let mats: Vec<(usize, usize, Vec<Value>)> =
@@ -344,9 +452,14 @@ fn map_n(evs: Vec<Ev>, ctx: &mut dyn Ctx, f: impl Fn(Vec<Value>) -> Value) -> Ev
         }
     };
     let mut data = Vec::with_capacity(rows * cols);
+    let mut args = Vec::with_capacity(mats.len());
     for r in 0..rows {
         for c in 0..cols {
-            data.push(f(mats.iter().map(|m| pick(r, c, m)).collect()));
+            args.clear();
+            for m in &mats {
+                args.push(pick(r, c, m));
+            }
+            data.push(f(&args));
         }
     }
     Ev::A(Array { rows, cols, data }, o)
@@ -396,13 +509,10 @@ fn call(name: &str, args: &[Expr], ctx: &mut dyn Ctx) -> Ev {
                 } else {
                     Ev::V(Value::Empty)
                 };
-                return map_n(vec![cond, yes, no], ctx, |v| {
-                    let [c, y, n] = <[Value; 3]>::try_from(v).unwrap_or_else(|_| unreachable!());
-                    match c.to_bool() {
-                        Err(e) => Value::Error(e),
-                        Ok(true) => y,
-                        Ok(false) => n,
-                    }
+                return map_n(vec![cond, yes, no], ctx, |v| match v[0].to_bool() {
+                    Err(e) => Value::Error(e),
+                    Ok(true) => v[1].clone(),
+                    Ok(false) => v[2].clone(),
                 });
             }
             match to_scalar(cond, ctx).to_bool() {
