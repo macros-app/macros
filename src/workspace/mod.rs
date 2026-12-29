@@ -132,9 +132,6 @@ pub struct Workspace {
     new_tab_hold_pending: bool,
     /// Monotonic token cancelling stale `+` hold-click timers.
     new_tab_hold_seq: u64,
-    /// True after a press-and-hold on `+` opened the dropdown and before the
-    /// mouse button has been released (enables press-drag-release selection).
-    new_tab_menu_opened_by_hold: bool,
     /// Index of the title-bar tab whose hover popover is currently shown.
     hovered_tab_popover: Option<usize>,
     /// Whether the pointer is currently over the hovered tab pill itself.
@@ -174,7 +171,6 @@ impl Workspace {
             new_buffer_menu_item_bounds: Rc::new(RefCell::new(HashMap::new())),
             new_tab_hold_pending: false,
             new_tab_hold_seq: 0,
-            new_tab_menu_opened_by_hold: false,
             hovered_tab_popover: None,
             tab_pill_hovered: None,
             tab_popover_hovered: false,
@@ -700,7 +696,7 @@ impl Render for Workspace {
                 .flex()
                 .items_center()
                 .child(self.render_new_workspace_tab_button(&new_buffer_menu, colors, cx));
-            if new_buffer_menu.open {
+            if new_buffer_menu.open && new_buffer_menu.is_new_workspace_tab() {
                 new_tab_slot =
                     new_tab_slot.child(self.render_new_buffer_menu(&new_buffer_menu, colors, cx));
             }
@@ -752,11 +748,15 @@ impl Render for Workspace {
             .bg(frame_fill)
             .on_mouse_up(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _ev, _window, _cx| {
-                    // Cancel any pending `+` hold timer if the pointer dragged
-                    // off the `+` button and released elsewhere in the window.
+                cx.listener(|this, _ev, _window, cx| {
+                    // Cancel any pending `+` or pane split hold timer if the
+                    // pointer dragged off the trigger button and released
+                    // elsewhere in the window.
                     this.cancel_new_tab_hold();
-                    this.new_tab_menu_opened_by_hold = false;
+                    this.editor.update(cx, |editor, _| {
+                        editor.cancel_split_button_hold();
+                        editor.clear_new_buffer_menu_opened_by_hold();
+                    });
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
@@ -766,7 +766,6 @@ impl Render for Workspace {
                 } else if ev.keystroke.key == "escape"
                     && this.editor.read(cx).new_buffer_menu_is_open()
                 {
-                    this.new_tab_menu_opened_by_hold = false;
                     this.editor
                         .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
                     cx.stop_propagation();
@@ -804,6 +803,18 @@ impl Render for Workspace {
             root = root.child(self.render_app_menubar_backdrop(cx));
         } else if buffer_switcher.open || new_buffer_menu.open {
             root = root.child(self.render_titlebar_dropdown_backdrop(cx));
+            if new_buffer_menu.open
+                && let crate::editor::NewBufferMenuTarget::SplitPane { anchor, .. } =
+                    new_buffer_menu.target
+            {
+                root = root.child(self.render_split_new_buffer_menu(
+                    &new_buffer_menu,
+                    anchor,
+                    window.viewport_size(),
+                    colors,
+                    cx,
+                ));
+            }
         } else if let Some(popover) = self.render_tab_hover_popover(&titlebar_tabs, colors, cx) {
             root = root.child(popover);
         }

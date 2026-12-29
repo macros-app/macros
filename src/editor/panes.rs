@@ -102,8 +102,8 @@ fn pane_text_tooltip(
 }
 
 /// The axis a split divides its area along.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SplitAxis {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitAxis {
     /// Side by side (split right, `C-x 3`): children share the width.
     Horizontal,
     /// Stacked (split below, `C-x 2`): children share the height.
@@ -1504,6 +1504,7 @@ impl Editor {
     /// split-pane layout and focused buffer.
     pub fn switch_workspace_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.cancel_split_button_hold();
         self.buffer_switcher_fold_menu();
         let Some(target_idx) = self.workspace_tabs.iter().position(|w| w.id == tab_id) else {
             return;
@@ -2315,6 +2316,18 @@ impl Editor {
         }
         self.pane_bounds.retain(|(id, _)| *id != pane_id);
         self.pane_card_bounds.borrow_mut().remove(&pane_id);
+        self.split_button_bounds
+            .borrow_mut()
+            .retain(|&(id, _), _| id != pane_id);
+        if self.split_hold_pending.is_some_and(|(id, _)| id == pane_id) {
+            self.cancel_split_button_hold();
+        }
+        if matches!(
+            self.new_buffer_menu.target,
+            NewBufferMenuTarget::SplitPane { pane_id: pid, .. } if pid == pane_id
+        ) {
+            self.new_buffer_menu_fold();
+        }
         if self.hovered_pane_title == Some(pane_id) {
             self.hovered_pane_title = None;
         }
@@ -2444,6 +2457,18 @@ impl Editor {
         self.pane_card_bounds
             .borrow_mut()
             .retain(|&id, _| id == keep);
+        self.split_button_bounds
+            .borrow_mut()
+            .retain(|&(id, _), _| id == keep);
+        if self.split_hold_pending.is_some_and(|(id, _)| id != keep) {
+            self.cancel_split_button_hold();
+        }
+        if matches!(
+            self.new_buffer_menu.target,
+            NewBufferMenuTarget::SplitPane { pane_id: pid, .. } if pid != keep
+        ) {
+            self.new_buffer_menu_fold();
+        }
         if self.hovered_pane_title != Some(keep) {
             self.hovered_pane_title = None;
         }
@@ -2464,6 +2489,49 @@ impl Editor {
         if self.layout.resize(self.selected_pane, axis, delta) || was_zoomed {
             cx.notify();
         }
+    }
+
+    /// Cancel any in-flight split-button press-and-hold timer.
+    pub fn cancel_split_button_hold(&mut self) {
+        self.split_hold_pending = None;
+        self.split_hold_seq = self.split_hold_seq.wrapping_add(1);
+    }
+
+    /// Last painted window bounds of a pane header split button (for tests).
+    #[cfg(test)]
+    pub(crate) fn split_button_bounds_for_test(
+        &self,
+        pane_id: usize,
+        axis: SplitAxis,
+    ) -> Option<Bounds<Pixels>> {
+        self.split_button_bounds
+            .borrow()
+            .get(&(pane_id, axis))
+            .copied()
+    }
+
+    /// Active pane ids in the current workspace tab (for tests).
+    #[cfg(test)]
+    pub(crate) fn pane_ids_for_test(&self) -> Vec<usize> {
+        self.layout.leaves()
+    }
+
+    /// Currently selected pane id (for tests).
+    #[cfg(test)]
+    pub(crate) fn selected_pane_for_test(&self) -> usize {
+        self.selected_pane
+    }
+
+    /// Painted window bounds of a pane card (for tests).
+    #[cfg(test)]
+    pub(crate) fn pane_card_bounds_for_test(&self, pane_id: usize) -> Option<Bounds<Pixels>> {
+        self.pane_card_bounds.borrow().get(&pane_id).copied()
+    }
+
+    /// Number of workspace tab groups (for tests).
+    #[cfg(test)]
+    pub(crate) fn workspace_tab_count_for_test(&self) -> usize {
+        self.workspace_tabs.len()
     }
 
     /// Split a specific pane along `axis` (invoked from its header button),
@@ -2556,6 +2624,98 @@ impl Editor {
         }
     }
 
+    /// Split `pane_id` along `axis` and open the buffer described by `action`
+    /// in the new split pane (invoked from a split button's press-and-hold
+    /// new-buffer dropdown menu).
+    pub(super) fn pane_header_split_with_action(
+        &mut self,
+        pane_id: usize,
+        axis: SplitAxis,
+        action: NewBufferMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pane(pane_id).is_none() || !self.layout.contains(pane_id) {
+            return;
+        }
+        self.select_pane(pane_id, cx);
+        let remote_action = match &action {
+            NewBufferMenuAction::NewEmptyBuffer => "empty".to_string(),
+            NewBufferMenuAction::Terminal => "term".to_string(),
+            NewBufferMenuAction::NewGridBuffer => "grid".to_string(),
+            NewBufferMenuAction::NewProseBuffer => "prose".to_string(),
+            NewBufferMenuAction::Scratch => "scratch".to_string(),
+            NewBufferMenuAction::Welcome => "welcome".to_string(),
+            NewBufferMenuAction::TermProgram(prog) => format!("program:{prog}"),
+            NewBufferMenuAction::Command { name, arg } => match arg {
+                Some(a) => format!("{name}\0{a}"),
+                None => name.clone(),
+            },
+        };
+        if self.multiplexer_client_split_pane(Some(pane_id), axis, None, Some(&remote_action)) {
+            cx.notify();
+            return;
+        }
+        // When `*welcome*` is the sole disposable startup screen, replace it
+        // in place instead of stranding `*welcome*` beside a new split.
+        let replace_welcome = self.panes.len() == 1 && self.active.name == "*welcome*";
+        let target_id = if replace_welcome {
+            self.mark_pane_ephemeral(pane_id);
+            pane_id
+        } else {
+            let new_id = self.next_pane_id;
+            self.split_window(axis, cx);
+            self.mark_pane_ephemeral(new_id);
+            self.select_pane(new_id, cx);
+            new_id
+        };
+        match action {
+            NewBufferMenuAction::NewEmptyBuffer => {
+                self.new_empty_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+            }
+            NewBufferMenuAction::NewGridBuffer => {
+                self.new_grid_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+            }
+            NewBufferMenuAction::NewProseBuffer => {
+                self.new_prose_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+            }
+            NewBufferMenuAction::Scratch => {
+                self.open_scratch_buffer(cx);
+                self.clear_pane_ephemeral(target_id);
+            }
+            NewBufferMenuAction::Welcome => {
+                if self.has_buffer("*welcome*") {
+                    self.switch_to_buffer_in_current_pane("*welcome*", true, cx);
+                } else {
+                    self.switch_to_doc(make_special_document(
+                        "*welcome*".into(),
+                        "welcome-mode",
+                        "",
+                    ));
+                    self.after_activation(true, cx);
+                }
+                self.clear_pane_ephemeral(target_id);
+                self.script.dispatch_action("welcome", None);
+            }
+            NewBufferMenuAction::Terminal => {
+                self.publish_point();
+                self.script.dispatch_action("term", None);
+            }
+            NewBufferMenuAction::TermProgram(program) => {
+                self.publish_point();
+                self.script.dispatch_action("term-open", Some(&program));
+            }
+            NewBufferMenuAction::Command { name, arg } => {
+                self.publish_point();
+                self.script.dispatch_action(&name, arg.as_deref());
+            }
+        }
+        self.sync_tab_groups();
+        cx.notify();
+    }
+
     /// Toggle `pane_id` between raw text view and `grid-mode` (invoked from the
     /// pane header's grid icon button — same as `C-c C-t` / `grid-toggle-view`).
     pub(super) fn pane_header_toggle_grid(&mut self, pane_id: usize, cx: &mut Context<Self>) {
@@ -2629,6 +2789,18 @@ impl Editor {
         self.panes.retain(|p| p.id != removed);
         self.pane_bounds.retain(|(id, _)| *id != removed);
         self.pane_card_bounds.borrow_mut().remove(&removed);
+        self.split_button_bounds
+            .borrow_mut()
+            .retain(|&(id, _), _| id != removed);
+        if self.split_hold_pending.is_some_and(|(id, _)| id == removed) {
+            self.cancel_split_button_hold();
+        }
+        if matches!(
+            self.new_buffer_menu.target,
+            NewBufferMenuTarget::SplitPane { pane_id: pid, .. } if pid == removed
+        ) {
+            self.new_buffer_menu_fold();
+        }
         if self.last_pane == Some(removed) {
             self.last_pane = None;
         }
@@ -3428,16 +3600,165 @@ impl Editor {
                 && self.doc_supports_prose_toggle(pane_doc);
             let is_prose_active = pane_doc.prose.is_some();
 
+            let split_menu_target = if self.new_buffer_menu.open {
+                match self.new_buffer_menu.target {
+                    NewBufferMenuTarget::SplitPane {
+                        pane_id: target_pane,
+                        axis: target_axis,
+                        ..
+                    } if target_pane == pane_id => Some(target_axis),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
             // Reclaim horizontal room in unfocused or narrow split headers by
             // showing secondary split/zoom controls on header hover while
             // keeping zoom + close accessible on focused narrow splits.
-            let show_split_buttons =
-                is_header_hovered || (is_selected && tier >= modeline::HeaderWidthTier::Medium);
+            let show_split_buttons = is_header_hovered
+                || split_menu_target.is_some()
+                || (is_selected && tier >= modeline::HeaderWidthTier::Medium);
             let show_zoom_button = is_header_hovered || is_selected || is_zoomed;
             let show_grid_button =
                 show_grid_toggle && (is_header_hovered || is_selected || is_grid_active);
             let show_prose_button =
                 show_prose_toggle && (is_header_hovered || is_selected || is_prose_active);
+
+            let split_btn = |id_tag: &'static str,
+                             icon: &'static str,
+                             tooltip_label: &'static str,
+                             axis: SplitAxis| {
+                let is_menu_active = split_menu_target == Some(axis);
+                let color = if is_menu_active {
+                    icon_hover_fg
+                } else {
+                    icon_fg
+                };
+                let group: SharedString = format!("pane-hdr-{pane_id}-{id_tag}").into();
+                let svg = gpui::svg()
+                    .path(icon)
+                    .size(px(13.))
+                    .text_color(color)
+                    .group_hover(group.clone(), move |s| s.text_color(icon_hover_fg));
+                let bounds_tracker = {
+                    let bounds_map = self.split_button_bounds.clone();
+                    gpui::canvas(
+                        move |bounds, _window, _cx| {
+                            bounds_map.borrow_mut().insert((pane_id, axis), bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                };
+                let mut btn = div()
+                    .id((id_tag, pane_id))
+                    .group(group)
+                    .relative()
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .tooltip(pane_icon_tooltip(tooltip_label))
+                    .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                    .hover(move |s| s.bg(icon_hover_bg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                            if this.new_buffer_menu_is_open() {
+                                this.cancel_split_button_hold();
+                                this.new_buffer_menu_close(cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            this.titlebar_dropdown_close(cx);
+                            this.split_hold_seq = this.split_hold_seq.wrapping_add(1);
+                            let seq = this.split_hold_seq;
+                            this.split_hold_pending = Some((pane_id, axis));
+                            let fallback_pos = ev.position;
+                            let timer = cx.background_executor().timer(NEW_BUFFER_MENU_HOLD_DELAY);
+                            cx.spawn(async move |ed, cx| {
+                                timer.await;
+                                let _ = ed.update(cx, |this, cx| {
+                                    if this.split_hold_pending == Some((pane_id, axis))
+                                        && this.split_hold_seq == seq
+                                    {
+                                        this.split_hold_pending = None;
+                                        let anchor = this
+                                            .split_button_bounds
+                                            .borrow()
+                                            .get(&(pane_id, axis))
+                                            .copied()
+                                            .unwrap_or_else(|| {
+                                                Bounds::new(
+                                                    fallback_pos,
+                                                    gpui::size(px(0.), px(0.)),
+                                                )
+                                            });
+                                        this.new_buffer_menu_open_for_split(
+                                            pane_id, axis, anchor, true, cx,
+                                        );
+                                    }
+                                });
+                            })
+                            .detach();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _window, cx| {
+                            if this.split_hold_pending == Some((pane_id, axis)) {
+                                this.cancel_split_button_hold();
+                                this.pane_header_split(pane_id, axis, cx);
+                            } else if this.new_buffer_menu_opened_by_hold() {
+                                // Released directly on the split button after
+                                // the hold menu opened: keep the menu open for
+                                // clicking or keyboard selection.
+                                this.clear_new_buffer_menu_opened_by_hold();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                            this.cancel_split_button_hold();
+                            if matches!(
+                                this.new_buffer_menu.target,
+                                NewBufferMenuTarget::SplitPane {
+                                    pane_id: pid,
+                                    axis: a,
+                                    ..
+                                } if this.new_buffer_menu.open && pid == pane_id && a == axis
+                            ) {
+                                this.new_buffer_menu_close(cx);
+                            } else {
+                                let anchor = this
+                                    .split_button_bounds
+                                    .borrow()
+                                    .get(&(pane_id, axis))
+                                    .copied()
+                                    .unwrap_or_else(|| {
+                                        Bounds::new(ev.position, gpui::size(px(0.), px(0.)))
+                                    });
+                                this.new_buffer_menu_open_for_split(
+                                    pane_id, axis, anchor, false, cx,
+                                );
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(bounds_tracker)
+                    .child(svg);
+                if is_menu_active {
+                    btn = btn.bg(active_btn_bg);
+                }
+                btn
+            };
 
             if show_grid_button {
                 actions = actions.child(icon_btn(
@@ -3479,23 +3800,17 @@ impl Editor {
             }
             if show_split_buttons {
                 actions = actions
-                    .child(icon_btn(
+                    .child(split_btn(
                         "pane-split-right",
                         "icons/split-right.svg",
                         "Split Right",
-                        icon_fg,
-                        false,
-                        true,
-                        |this, id, cx| this.pane_header_split(id, SplitAxis::Horizontal, cx),
+                        SplitAxis::Horizontal,
                     ))
-                    .child(icon_btn(
+                    .child(split_btn(
                         "pane-split-down",
                         "icons/split-down.svg",
                         "Split Down",
-                        icon_fg,
-                        false,
-                        true,
-                        |this, id, cx| this.pane_header_split(id, SplitAxis::Vertical, cx),
+                        SplitAxis::Vertical,
                     ));
             }
             if show_zoom_button {
@@ -5631,6 +5946,69 @@ mod tests {
             let cards = e.pane_card_bounds.borrow();
             assert!(cards.contains_key(&left_id));
             assert!(cards.contains_key(&right_id));
+        });
+    }
+
+    #[gpui::test]
+    fn pane_header_split_with_action_creates_requested_buffer_types(cx: &mut gpui::TestAppContext) {
+        use crate::editor::{Editor, NewBufferMenuAction, make_document};
+
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Sole `*welcome*` is replaced in place rather than stranding it beside a split.
+            e.switch_to_doc(crate::editor::make_special_document(
+                "*welcome*".into(),
+                "welcome-mode",
+                "",
+            ));
+            let solo = e.selected_pane;
+            e.pane_header_split_with_action(
+                solo,
+                SplitAxis::Horizontal,
+                NewBufferMenuAction::NewGridBuffer,
+                cx,
+            );
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "[Spreadsheet]");
+
+            // Splitting a normal buffer opens the requested type in a new pane.
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            let orig = e.selected_pane;
+
+            e.pane_header_split_with_action(
+                orig,
+                SplitAxis::Horizontal,
+                NewBufferMenuAction::NewEmptyBuffer,
+                cx,
+            );
+            assert_eq!(e.layout.leaves().len(), 2);
+            assert_eq!(e.active.name, "[No Name]");
+
+            let second = e.selected_pane;
+            e.pane_header_split_with_action(
+                second,
+                SplitAxis::Vertical,
+                NewBufferMenuAction::NewProseBuffer,
+                cx,
+            );
+            assert_eq!(e.layout.leaves().len(), 3);
+            assert_eq!(e.active.name, "untitled.md");
+            assert!(e.active.prose.is_some());
+
+            let third = e.selected_pane;
+            e.pane_header_split_with_action(
+                third,
+                SplitAxis::Horizontal,
+                NewBufferMenuAction::Scratch,
+                cx,
+            );
+            assert_eq!(e.layout.leaves().len(), 4);
+            assert_eq!(e.active.name, "*scratch*");
+
+            // Original pane still shows `main.rs`.
+            assert_eq!(e.pane(orig).unwrap().buffer, "main.rs");
+            assert_eq!(e.workspace_tabs.len(), 1);
         });
     }
 }

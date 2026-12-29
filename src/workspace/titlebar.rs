@@ -10,8 +10,9 @@ use gpui::{
 
 use crate::editor::{
     BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT, BUFFER_SWITCHER_ROW_HEIGHT,
-    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus, BufferSwitcherView, NewBufferMenuRow,
-    NewBufferMenuView, TitlebarTab, TitlebarTabTarget,
+    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherHostStatus, BufferSwitcherView,
+    NEW_BUFFER_MENU_HOLD_DELAY, NewBufferMenuRow, NewBufferMenuTarget, NewBufferMenuView,
+    TitlebarTab, TitlebarTabTarget,
 };
 
 use super::*;
@@ -26,7 +27,7 @@ const TITLEBAR_TAB_GAP: f32 = 4.0;
 const TITLEBAR_TAB_STRIP_PAD_X: f32 = 2.0;
 /// Press-and-hold duration before the title-bar `+` button unfolds the
 /// new-buffer dropdown menu instead of immediately creating a default tab.
-const NEW_TAB_HOLD_DELAY: Duration = Duration::from_millis(280);
+const NEW_TAB_HOLD_DELAY: Duration = NEW_BUFFER_MENU_HOLD_DELAY;
 
 impl Workspace {
     /// Shared glass capsule Oklab gradient and shadows for title-bar pill controls.
@@ -363,7 +364,8 @@ impl Workspace {
         let pill_bg = theme.title_bar_pill_bg();
         let dark = pill_bg.lightness < 0.5;
         let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
-        let icon_color = if menu.open {
+        let plus_menu_open = menu.open && menu.is_new_workspace_tab();
+        let icon_color = if plus_menu_open {
             foreground
         } else {
             foreground.opacity(0.75)
@@ -385,7 +387,6 @@ impl Workspace {
             this.dismiss_tab_hover_popover();
             if this.editor.read(cx).new_buffer_menu_is_open() {
                 this.cancel_new_tab_hold();
-                this.new_tab_menu_opened_by_hold = false;
                 this.editor
                     .update(cx, |editor, cx| editor.new_buffer_menu_close(cx));
                 cx.stop_propagation();
@@ -396,17 +397,14 @@ impl Workspace {
             this.new_tab_hold_seq = this.new_tab_hold_seq.wrapping_add(1);
             let seq = this.new_tab_hold_seq;
             this.new_tab_hold_pending = true;
-            this.new_tab_menu_opened_by_hold = false;
             let timer = cx.background_executor().timer(NEW_TAB_HOLD_DELAY);
             cx.spawn(async move |ws, cx| {
                 timer.await;
                 let _ = ws.update(cx, |this, cx| {
                     if this.new_tab_hold_pending && this.new_tab_hold_seq == seq {
                         this.new_tab_hold_pending = false;
-                        let opened = this
-                            .editor
-                            .update(cx, |editor, cx| editor.new_buffer_menu_open(cx));
-                        this.new_tab_menu_opened_by_hold = opened;
+                        this.editor
+                            .update(cx, |editor, cx| editor.new_buffer_menu_open_by_hold(cx));
                         cx.notify();
                     }
                 });
@@ -418,13 +416,14 @@ impl Workspace {
         let on_left_up = cx.listener(|this, _ev, _window, cx| {
             if this.new_tab_hold_pending {
                 this.cancel_new_tab_hold();
-                this.new_tab_menu_opened_by_hold = false;
                 this.editor
                     .update(cx, |editor, cx| editor.new_workspace_tab(cx));
-            } else if this.new_tab_menu_opened_by_hold {
+            } else if this.editor.read(cx).new_buffer_menu_opened_by_hold() {
                 // Released right on `+` after the menu unfolded: keep the menu
                 // open so the user can click an item or use arrow keys.
-                this.new_tab_menu_opened_by_hold = false;
+                this.editor.update(cx, |editor, _| {
+                    editor.clear_new_buffer_menu_opened_by_hold()
+                });
             }
             cx.stop_propagation();
         });
@@ -433,7 +432,6 @@ impl Workspace {
             this.dismiss_app_menu();
             this.dismiss_tab_hover_popover();
             this.cancel_new_tab_hold();
-            this.new_tab_menu_opened_by_hold = false;
             if this.editor.read(cx).new_buffer_menu_is_open() {
                 this.editor
                     .update(cx, |editor, cx| editor.new_buffer_menu_close(cx));
@@ -467,7 +465,7 @@ impl Workspace {
                         .size(px(15.))
                         .text_color(icon_color),
                 );
-            if menu.open {
+            if plus_menu_open {
                 inner = inner.bg(pill_fill);
             }
             let mut btn = div()
@@ -488,7 +486,7 @@ impl Workspace {
                 .on_mouse_down(gpui::MouseButton::Right, on_right_down)
                 .child(bounds_tracker)
                 .child(inner);
-            if menu.open {
+            if plus_menu_open {
                 btn = btn.bg(active_rim).shadow(shadows);
             }
             return btn;
@@ -524,17 +522,15 @@ impl Workspace {
                     .size(px(15.))
                     .text_color(icon_color),
             );
-        if menu.open {
+        if plus_menu_open {
             btn = btn.bg(pill_fill).border_color(pill_border).shadow(shadows);
         }
         btn
     }
 
-    /// Floating dropdown menu anchored directly beneath the title-bar `+`
-    /// button when opened via press-and-hold (or right-click), listing
-    /// Scheme-configurable buffer types, horizontal group dividers, and
-    /// detected AI coding agents.
-    pub(super) fn render_new_buffer_menu(
+    /// Build the floating new-buffer dropdown menu panel shared by the
+    /// title-bar `+` button and pane header split buttons.
+    fn build_new_buffer_menu_panel(
         &self,
         view: &NewBufferMenuView,
         colors: Colors,
@@ -574,7 +570,9 @@ impl Workspace {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
-                    this.new_tab_menu_opened_by_hold = false;
+                    this.editor.update(cx, |editor, _| {
+                        editor.clear_new_buffer_menu_opened_by_hold()
+                    });
                     cx.stop_propagation();
                 }),
             );
@@ -629,7 +627,6 @@ impl Workspace {
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |this, _ev, _window, cx| {
-                                this.new_tab_menu_opened_by_hold = false;
                                 this.editor.update(cx, |editor, cx| {
                                     editor.new_buffer_menu_activate(sel_idx, cx)
                                 });
@@ -639,8 +636,7 @@ impl Workspace {
                         .on_mouse_up(
                             gpui::MouseButton::Left,
                             cx.listener(move |this, _ev, _window, cx| {
-                                if this.new_tab_menu_opened_by_hold {
-                                    this.new_tab_menu_opened_by_hold = false;
+                                if this.editor.read(cx).new_buffer_menu_opened_by_hold() {
                                     this.editor.update(cx, |editor, cx| {
                                         editor.new_buffer_menu_activate(sel_idx, cx)
                                     });
@@ -672,11 +668,25 @@ impl Workspace {
             }
         }
 
-        let panel_shell = if glass {
+        if glass {
             crate::glass::floating_glass_panel(panel, colors.mode_line_bg, px(12.), dark)
+                .into_any_element()
         } else {
-            panel
-        };
+            panel.into_any_element()
+        }
+    }
+
+    /// Floating dropdown menu anchored directly beneath the title-bar `+`
+    /// button when opened via press-and-hold (or right-click), listing
+    /// Scheme-configurable buffer types, horizontal group dividers, and
+    /// detected AI coding agents.
+    pub(super) fn render_new_buffer_menu(
+        &self,
+        view: &NewBufferMenuView,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let panel_shell = self.build_new_buffer_menu_panel(view, colors, cx);
 
         gpui::deferred(
             div()
@@ -685,6 +695,54 @@ impl Workspace {
                 .top(TITLE_BAR_HEIGHT - px(2.))
                 .right_0()
                 .child(panel_shell),
+        )
+        .priority(2)
+        .into_any_element()
+    }
+
+    /// Floating dropdown menu anchored beneath (or above, when near the bottom
+    /// viewport edge) a pane header's Split Right / Split Down button when
+    /// opened via press-and-hold (or right-click).
+    pub(super) fn render_split_new_buffer_menu(
+        &self,
+        view: &NewBufferMenuView,
+        anchor: Bounds<Pixels>,
+        viewport: gpui::Size<Pixels>,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let panel_shell = self.build_new_buffer_menu_panel(view, colors, cx);
+        let est_height: f32 = view
+            .rows
+            .iter()
+            .map(|row| match row {
+                NewBufferMenuRow::Separator => 9.0,
+                NewBufferMenuRow::Item { .. } => 28.0,
+            })
+            .sum::<f32>()
+            + 12.0;
+        let gap = 4.0_f32;
+        let margin = 8.0_f32;
+        let room_below = f32::from(viewport.height) - f32::from(anchor.bottom()) - gap - margin;
+        let room_above = f32::from(anchor.top()) - gap - margin;
+        let (corner, pos) = if room_below >= est_height || room_below >= room_above {
+            (
+                gpui::Anchor::TopRight,
+                point(anchor.right(), anchor.bottom() + px(gap)),
+            )
+        } else {
+            (
+                gpui::Anchor::BottomRight,
+                point(anchor.right(), anchor.top() - px(gap)),
+            )
+        };
+
+        gpui::deferred(
+            gpui::anchored()
+                .anchor(corner)
+                .position(pos)
+                .snap_to_window_with_margin(px(margin))
+                .child(div().occlude().child(panel_shell)),
         )
         .priority(2)
         .into_any_element()
@@ -1729,7 +1787,6 @@ impl Workspace {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
-                    this.new_tab_menu_opened_by_hold = false;
                     this.editor
                         .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
                     cx.stop_propagation();
@@ -1738,16 +1795,31 @@ impl Workspace {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseUpEvent, _window, cx| {
-                    if this.new_tab_menu_opened_by_hold {
-                        this.new_tab_menu_opened_by_hold = false;
-                        // Releasing right on the `+` button itself keeps the
-                        // menu open for subsequent clicking or arrow-key nav;
-                        // releasing anywhere else off-menu dismisses it.
-                        let released_on_plus = this
-                            .new_tab_button_bounds
-                            .borrow()
-                            .is_some_and(|b| b.contains(&ev.position));
-                        if !released_on_plus {
+                    let (opened_by_hold, target) = {
+                        let editor = this.editor.read(cx);
+                        (
+                            editor.new_buffer_menu_opened_by_hold(),
+                            editor.new_buffer_menu_target(),
+                        )
+                    };
+                    if opened_by_hold {
+                        this.editor.update(cx, |editor, _| {
+                            editor.clear_new_buffer_menu_opened_by_hold()
+                        });
+                        // Releasing right on the trigger button (`+` or the
+                        // pressed pane split button) keeps the menu open for
+                        // subsequent clicking or arrow-key nav; releasing
+                        // anywhere else off-menu dismisses it.
+                        let released_on_trigger = match target {
+                            NewBufferMenuTarget::NewWorkspaceTab => this
+                                .new_tab_button_bounds
+                                .borrow()
+                                .is_some_and(|b| b.contains(&ev.position)),
+                            NewBufferMenuTarget::SplitPane { anchor, .. } => {
+                                anchor.contains(&ev.position)
+                            }
+                        };
+                        if !released_on_trigger {
                             this.editor
                                 .update(cx, |editor, cx| editor.titlebar_dropdown_close(cx));
                         }
@@ -2423,5 +2495,368 @@ mod tests {
             1,
             "double-clicking empty title-bar space should run titlebar_double_click, not start a drag"
         );
+    }
+
+    #[gpui::test]
+    fn split_buttons_quick_click_vs_hold_click_menu(cx: &mut TestAppContext) {
+        use crate::editor::SplitAxis;
+
+        crate::editor::test_context(cx);
+        cx.update(|cx| {
+            cx.bind_keys(crate::editor::key_bindings());
+            cx.global_mut::<crate::settings::Settings>().set(
+                "split-action".into(),
+                crate::settings::OptionValue::Str("scratch".into()),
+            );
+        });
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        let pane0 = ws.update(vcx, |w, cx| {
+            w.mark_config_loaded(cx);
+            w.editor.update(cx, |e, cx| {
+                e.new_buffer_menu_set_detected_agents_for_test(vec![(
+                    crate::terminal_name::AiAgent::Claude,
+                    "claude".to_string(),
+                )]);
+                e.new_empty_buffer(cx);
+                e.selected_pane_for_test()
+            })
+        });
+        ws.update_in(vcx, |w, window, cx| w.focus_editor(window, cx));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let split_right_bounds = ws
+            .read_with(vcx, |w, cx| {
+                w.editor
+                    .read(cx)
+                    .split_button_bounds_for_test(pane0, SplitAxis::Horizontal)
+            })
+            .expect("Split Right button bounds recorded");
+
+        // 1. Regular quick click on Split Right (down + immediate up before hold delay):
+        //    does NOT open the menu; opens the default split buffer (`*scratch*`) in a new split.
+        vcx.simulate_event(MouseDownEvent {
+            position: split_right_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: split_right_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let (menu_open, active_name, pane_ids, pane1, tab_count) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.new_buffer_menu_is_open(),
+                e.buffer_name().to_string(),
+                e.pane_ids_for_test(),
+                e.selected_pane_for_test(),
+                e.workspace_tab_count_for_test(),
+            )
+        });
+        assert!(!menu_open, "quick click on split button must not open menu");
+        assert_eq!(active_name, "*scratch*");
+        assert_eq!(pane_ids.len(), 2, "quick click should create a split pane");
+        assert_ne!(pane1, pane0);
+        assert_eq!(
+            tab_count, 1,
+            "splitting must stay in the same workspace tab"
+        );
+
+        // Verify horizontal split geometry: pane1 is to the right of pane0.
+        let (b0, b1) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.pane_card_bounds_for_test(pane0).unwrap(),
+                e.pane_card_bounds_for_test(pane1).unwrap(),
+            )
+        });
+        assert!(b1.left() >= b0.right() - px(1.));
+
+        // 2. Press-and-hold on Split Down of pane1, release on the button -> menu stays open;
+        //    clicking "Spreadsheet" (selectable_index 2) creates a vertical split with `[Spreadsheet]`.
+        let split_down_bounds = ws
+            .read_with(vcx, |w, cx| {
+                w.editor
+                    .read(cx)
+                    .split_button_bounds_for_test(pane1, SplitAxis::Vertical)
+            })
+            .expect("Split Down button bounds recorded for pane1");
+
+        vcx.simulate_event(MouseDownEvent {
+            position: split_down_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let (menu_open, target) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (e.new_buffer_menu_is_open(), e.new_buffer_menu_target())
+        });
+        assert!(
+            menu_open,
+            "holding Split Down past threshold should open menu"
+        );
+        assert!(matches!(
+            target,
+            NewBufferMenuTarget::SplitPane {
+                pane_id,
+                axis: SplitAxis::Vertical,
+                ..
+            } if pane_id == pane1
+        ));
+
+        // Release right on the Split Down button keeps the menu open.
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: split_down_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        assert!(
+            ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()),
+            "releasing on the split button after hold should leave the menu open"
+        );
+
+        // Click "Spreadsheet" (selectable_index 2).
+        let sheet_bounds = ws
+            .read_with(vcx, |w, _| {
+                w.new_buffer_menu_item_bounds.borrow().get(&2).copied()
+            })
+            .expect("Spreadsheet row bounds recorded");
+        vcx.simulate_event(MouseDownEvent {
+            position: sheet_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let (menu_open, active_name, pane_ids, pane2, tab_count) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.new_buffer_menu_is_open(),
+                e.buffer_name().to_string(),
+                e.pane_ids_for_test(),
+                e.selected_pane_for_test(),
+                e.workspace_tab_count_for_test(),
+            )
+        });
+        assert!(!menu_open);
+        assert_eq!(active_name, "[Spreadsheet]");
+        assert_eq!(pane_ids.len(), 3);
+        assert_eq!(tab_count, 1);
+        let (b1_after, b2) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.pane_card_bounds_for_test(pane1).unwrap(),
+                e.pane_card_bounds_for_test(pane2).unwrap(),
+            )
+        });
+        assert!(
+            b2.top() >= b1_after.bottom() - px(1.),
+            "Split Down menu selection should open below the source pane"
+        );
+
+        // 3. Press-hold-drag-release onto "Writer" (selectable_index 3) from Split Right of pane2.
+        let split_right_pane2 = ws
+            .read_with(vcx, |w, cx| {
+                w.editor
+                    .read(cx)
+                    .split_button_bounds_for_test(pane2, SplitAxis::Horizontal)
+            })
+            .expect("Split Right button bounds recorded for pane2");
+        vcx.simulate_event(MouseDownEvent {
+            position: split_right_pane2.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let writer_bounds = ws
+            .read_with(vcx, |w, _| {
+                w.new_buffer_menu_item_bounds.borrow().get(&3).copied()
+            })
+            .expect("Writer row bounds recorded");
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: writer_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let (menu_open, active_name, pane_count, pane3) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.new_buffer_menu_is_open(),
+                e.buffer_name().to_string(),
+                e.pane_ids_for_test().len(),
+                e.selected_pane_for_test(),
+            )
+        });
+        assert!(!menu_open);
+        assert_eq!(active_name, "untitled.md");
+        assert_eq!(pane_count, 4);
+
+        // 4. Press-and-hold, then drag off-menu and release -> dismisses without splitting.
+        let split_right_pane3 = ws
+            .read_with(vcx, |w, cx| {
+                w.editor
+                    .read(cx)
+                    .split_button_bounds_for_test(pane3, SplitAxis::Horizontal)
+            })
+            .expect("Split Right button bounds recorded for pane3");
+        vcx.simulate_event(MouseDownEvent {
+            position: split_right_pane3.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        assert!(ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()));
+
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: point(px(30.), px(200.)),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let (menu_open, pane_count) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (e.new_buffer_menu_is_open(), e.pane_ids_for_test().len())
+        });
+        assert!(
+            !menu_open,
+            "releasing off-menu after hold should dismiss it"
+        );
+        assert_eq!(pane_count, 4, "dismissed menu must not create a split");
+
+        // 5. Press down on split button, drag off BEFORE hold threshold, release ->
+        //    cancels pending timer without splitting or opening the menu.
+        vcx.simulate_event(MouseDownEvent {
+            position: split_right_pane3.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: point(px(30.), px(200.)),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let (menu_open, pane_count) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (e.new_buffer_menu_is_open(), e.pane_ids_for_test().len())
+        });
+        assert!(
+            !menu_open,
+            "releasing off-button before hold must cancel menu"
+        );
+        assert_eq!(
+            pane_count, 4,
+            "releasing off-button before hold must not split"
+        );
+
+        // 6. Right-click on Split Down opens the split dropdown; Escape dismisses it;
+        //    right-click again + keyboard selection creates a split with the chosen type.
+        let split_down_pane3 = ws
+            .read_with(vcx, |w, cx| {
+                w.editor
+                    .read(cx)
+                    .split_button_bounds_for_test(pane3, SplitAxis::Vertical)
+            })
+            .expect("Split Down button bounds recorded for pane3");
+        vcx.simulate_event(MouseDownEvent {
+            position: split_down_pane3.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Right,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        assert!(ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()));
+        vcx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            !ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()),
+            "Escape should close the split new-buffer dropdown"
+        );
+        assert_eq!(
+            ws.read_with(vcx, |w, cx| w.editor.read(cx).pane_ids_for_test().len()),
+            4
+        );
+
+        // Right-click again, then select "New Text Buffer" (index 0) via keyboard Enter.
+        vcx.simulate_event(MouseDownEvent {
+            position: split_down_pane3.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Right,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        assert!(ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()));
+        vcx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx);
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+        });
+        vcx.run_until_parked();
+        let (menu_open, active_name, pane_count) = ws.read_with(vcx, |w, cx| {
+            let e = w.editor.read(cx);
+            (
+                e.new_buffer_menu_is_open(),
+                e.buffer_name().to_string(),
+                e.pane_ids_for_test().len(),
+            )
+        });
+        assert!(!menu_open);
+        assert_eq!(active_name, "[No Name]<2>");
+        assert_eq!(pane_count, 5);
     }
 }

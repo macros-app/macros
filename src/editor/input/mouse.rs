@@ -458,6 +458,19 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(pending) = self.split_hold_pending {
+            // `on_mouse_up_out` fires during capture when an occluded pane
+            // header sits above the editor's hitbox; leave a release inside the
+            // pressed split button itself for the button's own `on_mouse_up`.
+            let released_on_split_btn = self
+                .split_button_bounds
+                .borrow()
+                .get(&pending)
+                .is_some_and(|b| b.contains(&event.position));
+            if !released_on_split_btn {
+                self.cancel_split_button_hold();
+            }
+        }
         if let Some(drag) = self.pane_drag.take() {
             if drag.active
                 && let Some((target_pane, zone)) = drag.target

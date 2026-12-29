@@ -3742,11 +3742,41 @@ impl Editor {
                     ed.new_empty_buffer(cx);
                     ed.multiplexer_host_on_buffer_added(ed.active.id);
                 }
+                "grid" => {
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    ed.new_grid_buffer(cx);
+                    ed.multiplexer_host_on_buffer_added(ed.active.id);
+                }
+                "prose" | "writer" => {
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    ed.new_prose_buffer(cx);
+                    ed.multiplexer_host_on_buffer_added(ed.active.id);
+                }
                 "scratch" => {
                     let new_id = ed.next_pane_id;
                     ed.split_window_ratio_local(axis, split_ratio, cx);
                     ed.select_pane(new_id, cx);
                     ed.open_scratch_buffer(cx);
+                }
+                "welcome" => {
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    if ed.has_buffer("*welcome*") {
+                        ed.switch_to_buffer_in_current_pane("*welcome*", true, cx);
+                    } else {
+                        ed.switch_to_doc(make_special_document(
+                            "*welcome*".into(),
+                            "welcome-mode",
+                            "",
+                        ));
+                        ed.after_activation(true, cx);
+                    }
+                    ed.script.dispatch_action("welcome", None);
                 }
                 "" | "term" | "terminal" | "new-terminal" => {
                     let start_dir = ed
@@ -3759,15 +3789,34 @@ impl Editor {
                     ed.select_pane(new_id, cx);
                     ed.switch_to_buffer_in_current_pane(&term_name, true, cx);
                 }
+                cmd if cmd.starts_with("program:") => {
+                    let prog = cmd.trim_start_matches("program:").trim();
+                    if prog.is_empty() {
+                        return Err("program split action requires an argument".into());
+                    }
+                    let start_dir = ed
+                        .doc_directory(&ed.active)
+                        .map(|p| p.to_string_lossy().into_owned());
+                    let (_, term_name) =
+                        ed.multiplexer_create_inactive_terminal(None, Some(prog), start_dir, cx)?;
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    ed.switch_to_buffer_in_current_pane(&term_name, true, cx);
+                }
                 cmd => {
                     if !can_eval {
                         return Err("command split action requires owner permissions".into());
                     }
+                    let (name, arg) = match cmd.split_once('\0') {
+                        Some((n, a)) => (n, Some(a)),
+                        None => (cmd, None),
+                    };
                     let new_id = ed.next_pane_id;
                     ed.split_window_ratio_local(axis, split_ratio, cx);
                     ed.select_pane(new_id, cx);
                     ed.publish_point();
-                    ed.script.dispatch_action(cmd, None);
+                    ed.script.dispatch_action(name, arg);
                 }
             }
             Ok(())

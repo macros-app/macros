@@ -141,7 +141,7 @@ use lisp_indent::{
 use minibuffer::MinibufferHistory;
 use modeline::{MlSeg, default_mode_line_format, parse_mode_line_format};
 use overlays::{Overlays, shift_line_map};
-use panes::{Child, SplitAxis, WindowLayout, union_bounds};
+use panes::{Child, WindowLayout, union_bounds};
 use process::ProcessHandle;
 use session::BoundedRing;
 pub use structural::StructuralOp;
@@ -1069,6 +1069,14 @@ pub struct Editor {
     /// Each pane card's full painted screen bounds (including header and
     /// borders), updated during paint for pane drag-and-drop hit testing.
     pane_card_bounds: std::rc::Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Painted window bounds of each pane header split button (`(pane_id, axis)`),
+    /// used to anchor the hold-click new-buffer dropdown directly beneath the
+    /// pressed button and distinguish release-on-trigger vs. off-menu release.
+    split_button_bounds: SplitButtonBoundsMap,
+    /// Split button currently pressed while waiting for the hold-click menu timer.
+    split_hold_pending: Option<(usize, SplitAxis)>,
+    /// Monotonic token cancelling stale split-button hold-click timers.
+    split_hold_seq: u64,
     /// Pane whose buffer-title pill is currently hovered (swaps the tab icon
     /// to the 4-way move arrows icon and reveals the hover pill).
     hovered_pane_title: Option<usize>,
@@ -1224,14 +1232,17 @@ pub struct TransientView {
 }
 
 pub use context_menu::{ContextMenuDot, ContextMenuRow, ContextMenuView};
+pub use panes::SplitAxis;
+type SplitButtonBoundsMap =
+    std::rc::Rc<std::cell::RefCell<HashMap<(usize, SplitAxis), Bounds<Pixels>>>>;
 pub(crate) use titlebar_menu::{
     BUFFER_SWITCHER_GROUP_GAP, BUFFER_SWITCHER_HEADER_HEIGHT, BUFFER_SWITCHER_ROW_HEIGHT,
-    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState, NewBufferMenuState,
-    buffer_switcher_max_viewport_height,
+    BUFFER_SWITCHER_SEARCH_HEIGHT, BufferSwitcherState, NEW_BUFFER_MENU_HOLD_DELAY,
+    NewBufferMenuState, buffer_switcher_max_viewport_height,
 };
 pub use titlebar_menu::{
     BufferSwitcherHostStatus, BufferSwitcherView, NewBufferMenuAction, NewBufferMenuRow,
-    NewBufferMenuView, TitlebarTab, TitlebarTabTarget,
+    NewBufferMenuTarget, NewBufferMenuView, TitlebarTab, TitlebarTabTarget,
 };
 
 /// A message from an async worker (HTTP stream, socket, …): one output line,
@@ -2010,6 +2021,9 @@ impl Editor {
             next_pane_id: 1,
             pane_bounds: Vec::new(),
             pane_card_bounds: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            split_button_bounds: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            split_hold_pending: None,
+            split_hold_seq: 0,
             hovered_pane_title: None,
             hovered_pane_header: None,
             pane_drag: None,

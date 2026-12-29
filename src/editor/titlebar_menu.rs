@@ -26,6 +26,11 @@ pub(crate) const BUFFER_SWITCHER_ROW_HEIGHT: f32 = 26.0;
 pub(crate) const BUFFER_SWITCHER_GROUP_GAP: f32 = 4.0;
 /// Vertical chrome overhead (px) for the buffer switcher panel (borders + bottom margin).
 const BUFFER_SWITCHER_CHROME_PADDING: f32 = 24.0;
+/// Press-and-hold duration before the title-bar `+` button or a pane header
+/// split button unfolds the new-buffer dropdown menu instead of immediately
+/// executing its default quick-click action.
+pub(crate) const NEW_BUFFER_MENU_HOLD_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(280);
 
 /// Label for the default (local) tab group in the title-bar switcher.
 pub(crate) fn local_computer_label() -> &'static str {
@@ -370,12 +375,36 @@ pub enum NewBufferMenuRow {
     },
 }
 
-/// Persistent editor state for the title-bar `+` hold-click dropdown menu.
+/// Where an open [`NewBufferMenuView`] was triggered from and what selecting an
+/// item in it should do.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum NewBufferMenuTarget {
+    /// Opened from the title-bar `+` button: creates a new workspace tab group.
+    #[default]
+    NewWorkspaceTab,
+    /// Opened from a pane header's Split Right / Split Down button: splits
+    /// `pane_id` along `axis` with the chosen buffer type.
+    SplitPane {
+        pane_id: usize,
+        axis: SplitAxis,
+        /// Window bounds of the split button that opened the menu, used to
+        /// anchor the floating dropdown and detect release-on-trigger after hold.
+        anchor: Bounds<Pixels>,
+    },
+}
+
+/// Persistent editor state for the hold-click new-buffer dropdown menu (shared
+/// by the title-bar `+` button and pane header split buttons).
 #[derive(Default)]
 pub(crate) struct NewBufferMenuState {
     pub(crate) open: bool,
     /// Keyboard-selected index into the selectable rows.
     pub(crate) selected: Option<usize>,
+    /// Whether the menu creates a new workspace tab (`+`) or splits a specific pane.
+    pub(crate) target: NewBufferMenuTarget,
+    /// True after a press-and-hold opened the dropdown and before the mouse
+    /// button has been released (enables press-drag-release selection).
+    pub(crate) opened_by_hold: bool,
     /// Cached installed AI coding agents `(agent, executable)` refreshed when
     /// the menu opens (never runs `PATH` lookup inside `render`).
     pub(crate) detected_agents: Vec<(AiAgent, String)>,
@@ -385,12 +414,20 @@ pub(crate) struct NewBufferMenuState {
     pub(crate) test_agents_override: Option<Vec<(AiAgent, String)>>,
 }
 
-/// Render snapshot of the title-bar `+` hold-click dropdown menu.
+/// Render snapshot of the hold-click new-buffer dropdown menu.
 #[derive(Debug, Clone)]
 pub struct NewBufferMenuView {
     pub open: bool,
     pub selected: Option<usize>,
+    pub target: NewBufferMenuTarget,
     pub rows: Vec<NewBufferMenuRow>,
+}
+
+impl NewBufferMenuView {
+    /// Whether this menu is targeting the title-bar `+` button (new workspace tab).
+    pub fn is_new_workspace_tab(&self) -> bool {
+        matches!(self.target, NewBufferMenuTarget::NewWorkspaceTab)
+    }
 }
 
 enum ParsedMenuItem {
@@ -941,9 +978,11 @@ impl Editor {
         self.buffer_switcher.special_expanded = false;
     }
 
-    fn new_buffer_menu_fold(&mut self) {
+    pub(super) fn new_buffer_menu_fold(&mut self) {
         self.new_buffer_menu.open = false;
         self.new_buffer_menu.selected = None;
+        self.new_buffer_menu.target = NewBufferMenuTarget::NewWorkspaceTab;
+        self.new_buffer_menu.opened_by_hold = false;
     }
 
     pub(super) fn buffer_switcher_fold_menu(&mut self) {
@@ -2745,14 +2784,34 @@ impl Editor {
         self.new_buffer_menu.test_agents_override = Some(agents);
     }
 
-    /// Whether the title-bar `+` new-buffer dropdown menu is currently open.
+    /// Whether the new-buffer dropdown menu is currently open (from either the
+    /// title-bar `+` button or a pane header split button).
     pub fn new_buffer_menu_is_open(&self) -> bool {
         self.new_buffer_menu.open
     }
 
-    /// Open the title-bar `+` hold-click new-buffer dropdown menu. Returns
-    /// `true` if the menu opened (i.e. it contains at least one selectable item).
-    pub fn new_buffer_menu_open(&mut self, cx: &mut Context<Self>) -> bool {
+    /// The current target of the new-buffer dropdown menu.
+    pub fn new_buffer_menu_target(&self) -> NewBufferMenuTarget {
+        self.new_buffer_menu.target
+    }
+
+    /// Whether the currently open new-buffer dropdown was opened by a
+    /// press-and-hold gesture whose mouse button has not yet been released.
+    pub fn new_buffer_menu_opened_by_hold(&self) -> bool {
+        self.new_buffer_menu.open && self.new_buffer_menu.opened_by_hold
+    }
+
+    /// Clear the press-and-hold flag once the mouse button is released.
+    pub fn clear_new_buffer_menu_opened_by_hold(&mut self) {
+        self.new_buffer_menu.opened_by_hold = false;
+    }
+
+    fn new_buffer_menu_open_with_target(
+        &mut self,
+        target: NewBufferMenuTarget,
+        opened_by_hold: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.context_menu = None;
         self.buffer_switcher_fold();
         self.new_buffer_menu_refresh_agents();
@@ -2768,11 +2827,49 @@ impl Editor {
         }
         self.new_buffer_menu.open = true;
         self.new_buffer_menu.selected = None;
+        self.new_buffer_menu.target = target;
+        self.new_buffer_menu.opened_by_hold = opened_by_hold;
         cx.notify();
         true
     }
 
-    /// Close the title-bar `+` new-buffer dropdown menu if open.
+    /// Open the title-bar `+` new-buffer dropdown menu. Returns `true` if the
+    /// menu opened (i.e. it contains at least one selectable item).
+    pub fn new_buffer_menu_open(&mut self, cx: &mut Context<Self>) -> bool {
+        self.new_buffer_menu_open_with_target(NewBufferMenuTarget::NewWorkspaceTab, false, cx)
+    }
+
+    /// Open the title-bar `+` new-buffer dropdown menu via press-and-hold so
+    /// dragging onto a row and releasing activates it immediately.
+    pub fn new_buffer_menu_open_by_hold(&mut self, cx: &mut Context<Self>) -> bool {
+        self.new_buffer_menu_open_with_target(NewBufferMenuTarget::NewWorkspaceTab, true, cx)
+    }
+
+    /// Open the new-buffer dropdown menu anchored to a pane header split button
+    /// so selecting an item splits `pane_id` along `axis` with that buffer type.
+    pub(super) fn new_buffer_menu_open_for_split(
+        &mut self,
+        pane_id: usize,
+        axis: SplitAxis,
+        anchor: Bounds<Pixels>,
+        opened_by_hold: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pane(pane_id).is_none() || !self.layout.contains(pane_id) {
+            return false;
+        }
+        self.new_buffer_menu_open_with_target(
+            NewBufferMenuTarget::SplitPane {
+                pane_id,
+                axis,
+                anchor,
+            },
+            opened_by_hold,
+            cx,
+        )
+    }
+
+    /// Close the new-buffer dropdown menu if open.
     pub fn new_buffer_menu_close(&mut self, cx: &mut Context<Self>) {
         if self.new_buffer_menu.open {
             self.new_buffer_menu_fold();
@@ -2780,12 +2877,13 @@ impl Editor {
         }
     }
 
-    /// Build the render snapshot for the title-bar `+` hold-click menu.
+    /// Build the render snapshot for the hold-click new-buffer dropdown menu.
     pub fn new_buffer_menu_view(&self, cx: &gpui::App) -> NewBufferMenuView {
         if !self.new_buffer_menu.open {
             return NewBufferMenuView {
                 open: false,
                 selected: None,
+                target: NewBufferMenuTarget::NewWorkspaceTab,
                 rows: Vec::new(),
             };
         }
@@ -2804,12 +2902,14 @@ impl Editor {
         NewBufferMenuView {
             open: true,
             selected,
+            target: self.new_buffer_menu.target,
             rows,
         }
     }
 
-    /// Activate selectable row `selectable_index` in the `+` new-buffer menu,
-    /// closing the menu and creating the chosen buffer in a new workspace tab.
+    /// Activate selectable row `selectable_index` in the new-buffer menu,
+    /// closing the menu and creating the chosen buffer in either a new
+    /// workspace tab (`+`) or a new split of the originating pane.
     pub fn new_buffer_menu_activate(&mut self, selectable_index: usize, cx: &mut Context<Self>) {
         let spec = cx
             .global::<crate::settings::Settings>()
@@ -2820,8 +2920,16 @@ impl Editor {
             self.new_buffer_menu_close(cx);
             return;
         };
+        let target = self.new_buffer_menu.target;
         self.new_buffer_menu_fold();
-        self.new_workspace_tab_with_action(action, cx);
+        match target {
+            NewBufferMenuTarget::NewWorkspaceTab => {
+                self.new_workspace_tab_with_action(action, cx);
+            }
+            NewBufferMenuTarget::SplitPane { pane_id, axis, .. } => {
+                self.pane_header_split_with_action(pane_id, axis, action, cx);
+            }
+        }
     }
 
     /// Typed text while the buffer switcher is open (routed from the IME).
