@@ -373,6 +373,62 @@ mod dired_subtree_lib {
             "toggle when open must kill *dired-sidebar* and its pane"
         );
     }
+
+    /// Opening `dired-sidebar` fresh from the leftmost pane hops to the split
+    /// neighbor and back so `last_pane` points to the displaced origin pane;
+    /// opening from another pane relies on `(select-window leftmost)` recording
+    /// that pane as `last_pane` without hopping.
+    #[test]
+    fn sidebar_open_tracks_origin_pane_as_last_pane() {
+        let (engine, _rx) = ScriptEngine::new();
+        for src in crate::runtime::script_with_deps("dired-sidebar") {
+            engine.eval(src).unwrap();
+        }
+        engine.set_buffer_names(vec!["left.rs".into(), "right.rs".into()]);
+
+        // Case 1: invoked from leftmost pane (0 == car(window-list)).
+        engine.set_snapshot(EditorSnapshot {
+            name: "left.rs".into(),
+            directory: ".".into(),
+            windows: vec![0, 1],
+            selected_window: 0,
+            window_buffers: vec![(0, "left.rs".into()), (1, "right.rs".into())],
+            ..Default::default()
+        });
+        let from_left = engine.eval("(dired-sidebar)").unwrap().commands;
+        let split_pos = from_left
+            .iter()
+            .position(|c| matches!(c, EditorCommand::SplitWindowRightRatio(_)))
+            .expect("must split leftmost pane");
+        let after_split = &from_left[split_pos + 1..];
+        let ow_pos = after_split
+            .iter()
+            .position(|c| matches!(c, EditorCommand::OtherWindow))
+            .expect("must hop to displaced neighbor when opened from leftmost pane");
+        assert!(
+            after_split[ow_pos + 1..]
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SelectWindow(0))),
+            "must select sidebar pane back after hopping to displaced neighbor"
+        );
+
+        // Case 2: invoked from non-leftmost pane (1 != car(window-list)).
+        engine.set_snapshot(EditorSnapshot {
+            name: "right.rs".into(),
+            directory: ".".into(),
+            windows: vec![0, 1],
+            selected_window: 1,
+            window_buffers: vec![(0, "left.rs".into()), (1, "right.rs".into())],
+            ..Default::default()
+        });
+        let from_right = engine.eval("(dired-sidebar)").unwrap().commands;
+        assert!(
+            !from_right
+                .iter()
+                .any(|c| matches!(c, EditorCommand::OtherWindow)),
+            "must not hop via other-window when opened from a non-leftmost pane"
+        );
+    }
 }
 
 mod dired_file_ops {

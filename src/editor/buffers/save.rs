@@ -209,18 +209,30 @@ impl Editor {
 
     /// Open `path` in a window *other* than the selected one — the sidebar
     /// pattern (dired-sidebar/dired): `RET` on a file keeps the tree and shows the
-    /// file in the main editor. Uses the first other pane, or splits if the
-    /// selected pane is the only one. Focus moves to the file's window.
+    /// file in the previously focused editing pane (falling back to the first
+    /// other non-sidebar pane, or splitting if the selected pane is the only one).
+    /// Focus moves to the file's window.
     pub(in crate::editor) fn open_file_other_window(
         &mut self,
         path: String,
         cx: &mut Context<Self>,
     ) {
+        let leaves = self.layout.leaves();
+        let is_sidebar_pane = |id: usize| -> bool {
+            self.pane(id)
+                .and_then(|p| self.doc(&p.buffer))
+                .is_some_and(panes::is_dired_file_tree_doc)
+        };
         let other = self
-            .layout
-            .leaves()
-            .into_iter()
-            .find(|&id| id != self.selected_pane);
+            .last_pane
+            .filter(|&id| id != self.selected_pane && leaves.contains(&id) && !is_sidebar_pane(id))
+            .or_else(|| {
+                leaves
+                    .iter()
+                    .copied()
+                    .find(|&id| id != self.selected_pane && !is_sidebar_pane(id))
+            })
+            .or_else(|| leaves.iter().copied().find(|&id| id != self.selected_pane));
         let target = match other {
             Some(id) => id,
             None => {

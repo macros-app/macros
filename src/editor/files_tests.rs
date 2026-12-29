@@ -251,6 +251,162 @@ fn other_window_commands_show_things_beside_the_selected_window(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn dired_sidebar_opens_files_in_previously_focused_pane(cx: &mut TestAppContext) {
+    let (ed, dir) = setup(cx);
+    let left_file = dir.join("left.txt");
+    let right_file = dir.join("right.txt");
+    let picked1 = dir.join("picked1.txt");
+    let picked2 = dir.join("picked2.txt");
+    let picked3 = dir.join("picked3.txt");
+    let picked4 = dir.join("picked4.txt");
+    for (p, body) in [
+        (&left_file, "left\n"),
+        (&right_file, "right\n"),
+        (&picked1, "p1\n"),
+        (&picked2, "p2\n"),
+        (&picked3, "p3\n"),
+        (&picked4, "p4\n"),
+    ] {
+        std::fs::write(p, body).unwrap();
+    }
+
+    // Two editing panes: left_pane shows left.txt, right_pane shows right.txt.
+    visit(&ed, cx, &left_file);
+    run(&ed, cx, EditorCommand::SplitWindowRight);
+    run(&ed, cx, EditorCommand::OtherWindow);
+    visit(&ed, cx, &right_file);
+    let (left_pane_initial, right_pane) = ed.read_with(cx, |e, _| {
+        let leaves = e.layout.leaves();
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(e.selected_pane, leaves[1]);
+        (leaves[0], leaves[1])
+    });
+
+    // 1. Fresh open of dired-sidebar while focused in right_pane: visiting a
+    //    file must open it inside right_pane, NOT the first non-sidebar pane.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(dired-sidebar)", cx);
+    });
+    settle(&ed, cx);
+    let (sidebar_pane, displaced_left_pane) = ed.read_with(cx, |e, _| {
+        let leaves = e.layout.leaves();
+        assert_eq!(leaves.len(), 3);
+        assert_eq!(e.active.name, "*dired-sidebar*");
+        assert_eq!(e.selected_pane, left_pane_initial);
+        assert_eq!(leaves[2], right_pane);
+        (leaves[0], leaves[1])
+    });
+
+    run(
+        &ed,
+        cx,
+        EditorCommand::OpenFileOtherWindow(picked1.to_string_lossy().into()),
+    );
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.selected_pane, right_pane,
+            "file opened from sidebar must land in previously focused right pane"
+        );
+        assert_eq!(e.active.name, "picked1.txt");
+        assert_eq!(
+            e.pane(displaced_left_pane).unwrap().buffer,
+            "left.txt",
+            "first non-sidebar pane must remain untouched"
+        );
+        assert_eq!(e.pane(sidebar_pane).unwrap().buffer, "*dired-sidebar*");
+    });
+
+    // 2. With sidebar already open, switching from displaced_left_pane into the
+    //    sidebar and opening a file must target displaced_left_pane.
+    ed.update(cx, |e, cx| {
+        e.select_pane(displaced_left_pane, cx);
+        e.select_pane(sidebar_pane, cx);
+    });
+    settle(&ed, cx);
+    run(
+        &ed,
+        cx,
+        EditorCommand::OpenFileOtherWindow(picked2.to_string_lossy().into()),
+    );
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.selected_pane, displaced_left_pane,
+            "file opened after focusing sidebar from left pane must land in left pane"
+        );
+        assert_eq!(e.active.name, "picked2.txt");
+        assert_eq!(
+            e.pane(right_pane).unwrap().buffer,
+            "picked1.txt",
+            "right pane must remain untouched"
+        );
+    });
+
+    // 3. When called from a non-sidebar pane whose `last_pane` happens to be
+    //    `*dired-sidebar*`, open_file_other_window must skip the sidebar and
+    //    use another editing pane instead of overwriting `*dired-sidebar*`.
+    ed.update(cx, |e, cx| {
+        e.select_pane(sidebar_pane, cx);
+        e.select_pane(right_pane, cx);
+    });
+    settle(&ed, cx);
+    run(
+        &ed,
+        cx,
+        EditorCommand::OpenFileOtherWindow(picked4.to_string_lossy().into()),
+    );
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.selected_pane, displaced_left_pane,
+            "non-sidebar caller must not clobber *dired-sidebar*"
+        );
+        assert_eq!(e.active.name, "picked4.txt");
+        assert_eq!(e.pane(sidebar_pane).unwrap().buffer, "*dired-sidebar*");
+    });
+
+    // 4. Close the sidebar, bounce focus right -> left (so `last_pane` is
+    //    right_pane while `selected_pane` is the leftmost pane), then open the
+    //    sidebar fresh. Opening a file must target the displaced leftmost pane,
+    //    NOT stale `right_pane`.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(dired-sidebar-quit)", cx);
+    });
+    settle(&ed, cx);
+    ed.update(cx, |e, cx| {
+        let leaves = e.layout.leaves();
+        assert_eq!(leaves.len(), 2);
+        e.select_pane(leaves[1], cx);
+        e.select_pane(leaves[0], cx);
+    });
+    settle(&ed, cx);
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(dired-sidebar)", cx);
+    });
+    settle(&ed, cx);
+    let (new_sidebar, displaced_origin, untouched_right) = ed.read_with(cx, |e, _| {
+        let leaves = e.layout.leaves();
+        assert_eq!(leaves.len(), 3);
+        assert_eq!(e.active.name, "*dired-sidebar*");
+        (leaves[0], leaves[1], leaves[2])
+    });
+    run(
+        &ed,
+        cx,
+        EditorCommand::OpenFileOtherWindow(picked3.to_string_lossy().into()),
+    );
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.selected_pane, displaced_origin,
+            "fresh sidebar opened from leftmost pane must target its displaced neighbor"
+        );
+        assert_eq!(e.active.name, "picked3.txt");
+        assert_eq!(e.pane(untouched_right).unwrap().buffer, "picked1.txt");
+        assert_eq!(e.pane(new_sidebar).unwrap().buffer, "*dired-sidebar*");
+    });
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[gpui::test]
 fn the_first_save_of_a_session_keeps_a_backup(cx: &mut TestAppContext) {
     let (ed, dir) = setup(cx);
     let backups = dir.join("backups");

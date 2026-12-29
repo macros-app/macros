@@ -320,9 +320,11 @@
         (begin (set! *dired-sidebar-window* existing)
                (select-window existing)
                (dired-sidebar-render))
-        ;; Read the visited file BEFORE the split — afterward the tree buffer is
-        ;; active and buffer-file-name no longer points at the file we came from.
-        (let ((file (buffer-file-name)))
+        ;; Read the visited file and originating pane BEFORE the split —
+        ;; afterward the tree buffer is active and buffer-file-name /
+        ;; selected-window no longer point at what we came from.
+        (let ((file (buffer-file-name))
+              (origin (selected-window)))
           (set! *dired-sidebar-root* (dired-subtree-default-root))
           ;; Reveal the current file: open its ancestor dirs so it shows in the tree
           ;; ('() when there's no file, or it's outside the root).
@@ -337,8 +339,17 @@
           ;; renders; the right 80% keeps its buffer.
           (let ((win (car (window-list))))
             (select-window win)
-            (set! *dired-sidebar-window* win))
-          (split-window-right-ratio 0.2)
+            (set! *dired-sidebar-window* win)
+            (split-window-right-ratio 0.2)
+            ;; When opened from the leftmost pane itself, the split moved its
+            ;; buffer into the newly created neighbor (right after `win` in
+            ;; window order). Hop there and back so `last_pane` points at that
+            ;; displaced origin pane rather than a stale earlier window; when
+            ;; opened from any other pane, `(select-window win)` already
+            ;; recorded `origin` as `last_pane`.
+            (when (= origin win)
+              (other-window)
+              (select-window win)))
           (dired-sidebar-render)
           ;; Land point on the revealed file (no-op if it isn't under the root).
           (when (not (equal? file ""))
