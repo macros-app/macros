@@ -312,10 +312,11 @@ fn install_encodings_and_utils(vm: &mut VM) {
                     vm.current_span(),
                 ));
             }
+            vm.reserve_memory_budget(32usize.saturating_add(count as usize), &[])?;
             let mut bytes = vec![0u8; count as usize];
             fill_os_random(&mut bytes)
                 .map_err(|e| vm.runtime_error(format!("crypto-random-bytes: {e}")))?;
-            vm.alloc_with_gc(|h| h.make_bytevector(bytes.clone()))
+            vm.alloc_bytevector(bytes)
         },
     );
 }

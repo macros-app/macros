@@ -333,6 +333,30 @@ impl VM {
         }
     }
 
+    /// Checks that `additional_bytes` fits within the configured heap memory budget,
+    /// running a GC pass once if needed before rejecting with `MemoryLimitExceeded`.
+    /// Any heap values in `roots` are kept alive across a triggered GC pass.
+    /// Call this before eagerly allocating large Rust buffers (e.g. `make-vector`,
+    /// `make-string`, `string-append`, `string-replace`) so untrusted inputs cannot
+    /// bypass the sandbox heap cap or trigger a `capacity overflow` panic.
+    pub fn reserve_memory_budget(
+        &mut self,
+        additional_bytes: usize,
+        roots: &[Value],
+    ) -> SchemeResult<()> {
+        if self.heap.check_memory_budget(additional_bytes).is_err() {
+            for &v in roots {
+                self.heap.push_temp_root(v);
+            }
+            self.collect_garbage();
+            for _ in roots {
+                self.heap.pop_temp_root();
+            }
+            self.heap.check_memory_budget(additional_bytes)?;
+        }
+        Ok(())
+    }
+
     /// Allocates an owned `HeapObject` without cloning on retry (collects garbage preemptively if budget would exceed limit).
     pub fn alloc_heap_object(&mut self, object: HeapObject) -> SchemeResult<Value> {
         let bytes = object.estimated_bytes();

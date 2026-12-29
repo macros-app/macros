@@ -381,7 +381,17 @@ fn install_vectors_and_bytevectors(vm: &mut VM) {
             } else {
                 Value::VOID
             };
-            vm.alloc_with_gc(|h| h.make_vector(vec![fill; len]))
+            let estimated =
+                32usize.saturating_add(len.saturating_mul(std::mem::size_of::<Value>()));
+            vm.reserve_memory_budget(estimated, &[fill])?;
+            let mut items = Vec::new();
+            items.try_reserve_exact(len).map_err(|_| {
+                vm.runtime_error(format!(
+                    "make-vector: cannot allocate vector of length {len}"
+                ))
+            })?;
+            items.resize(len, fill);
+            vm.alloc_heap_object(HeapObject::Vector(items))
         },
     );
     vm.register_native(

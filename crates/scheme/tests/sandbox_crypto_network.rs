@@ -344,3 +344,73 @@ fn json_regex_and_datetime_stdlib() {
     assert!(engine.eval("(date-format-iso8601 (/ 1.0 0.0))").is_err());
     assert!(engine.eval("(date-components (/ 0.0 0.0))").is_err());
 }
+
+#[test]
+fn prealloc_natives_respect_heap_budget_and_avoid_capacity_overflow() {
+    let sandbox = SandboxConfig::strict(50_000, 2 * 1024 * 1024, 64, SandboxCapabilities::NONE);
+    let mut engine = Engine::with_config(sandbox, JITTieringConfig::DISABLED);
+
+    // Regression: fuzz crash `(make-vector 4555555555555555555)` previously panicked with
+    // `capacity overflow` before Heap::check_memory_budget ran.
+    assert!(matches!(
+        engine.eval("(make-vector 4555555555555555555)"),
+        Err(SchemeError::MemoryLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        engine.eval("(make-vector 1000000)"),
+        Err(SchemeError::MemoryLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        engine.eval(r#"(make-string 4555555555555555555 #\a)"#),
+        Err(SchemeError::MemoryLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        engine.eval(r#"(make-string 3000000 #\a)"#),
+        Err(SchemeError::MemoryLimitExceeded { .. })
+    ));
+    // `string-append` and `string-replace` must also check heap budget before allocating.
+    assert!(matches!(
+        engine.eval(
+            r#"
+            (let ((chunk (make-string 600000 #\a)))
+              (string-append chunk chunk chunk chunk))
+            "#
+        ),
+        Err(SchemeError::MemoryLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        engine.eval(
+            r#"
+            (let ((chunk (make-string 5000 #\a)))
+              (string-replace chunk "a" chunk))
+            "#
+        ),
+        Err(SchemeError::MemoryLimitExceeded { .. })
+    ));
+
+    // Engine remains healthy and preserves GC-rooted fill values across triggered collections.
+    let fill_ok: bool = engine
+        .eval_as(
+            r#"
+            (let ((v (make-vector 1000 (string-append "hello" "-world"))))
+              (and (= (vector-length v) 1000)
+                   (string=? (vector-ref v 0) "hello-world")
+                   (string=? (vector-ref v 999) "hello-world")))
+            "#,
+        )
+        .unwrap();
+    assert!(fill_ok);
+
+    // Unsandboxed mode must still return a clean SchemeError instead of panicking on overflow.
+    let mut unsandboxed = Engine::new();
+    assert!(
+        unsandboxed
+            .eval("(make-vector 4555555555555555555)")
+            .is_err()
+    );
+    assert!(
+        unsandboxed
+            .eval(r#"(make-string 4555555555555555555 #\a)"#)
+            .is_err()
+    );
+}

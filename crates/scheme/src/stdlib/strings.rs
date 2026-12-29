@@ -55,9 +55,16 @@ fn install_strings(vm: &mut VM) {
         |vm, args| {
             let mut total_bytes = 0usize;
             for &arg in args {
-                total_bytes += vm.expect_str(arg, "string-append")?.len();
+                total_bytes =
+                    total_bytes.saturating_add(vm.expect_str(arg, "string-append")?.len());
             }
-            let mut out = String::with_capacity(total_bytes);
+            vm.reserve_memory_budget(32usize.saturating_add(total_bytes), args)?;
+            let mut out = String::new();
+            out.try_reserve_exact(total_bytes).map_err(|_| {
+                vm.runtime_error(format!(
+                    "string-append: cannot allocate string of {total_bytes} bytes"
+                ))
+            })?;
             for &arg in args {
                 out.push_str(vm.expect_str(arg, "string-append")?);
             }
@@ -132,7 +139,20 @@ fn install_strings(vm: &mut VM) {
             } else {
                 ' '
             };
-            let s: String = std::iter::repeat_n(ch, len).collect();
+            let byte_len_sat = len.saturating_mul(ch.len_utf8());
+            vm.reserve_memory_budget(32usize.saturating_add(byte_len_sat), &[])?;
+            let byte_len = len.checked_mul(ch.len_utf8()).ok_or_else(|| {
+                vm.runtime_error(format!(
+                    "make-string: cannot allocate string of length {len}"
+                ))
+            })?;
+            let mut s = String::new();
+            s.try_reserve_exact(byte_len).map_err(|_| {
+                vm.runtime_error(format!(
+                    "make-string: cannot allocate string of length {len}"
+                ))
+            })?;
+            s.extend(std::iter::repeat_n(ch, len));
             vm.alloc_string(s)
         },
     );
@@ -249,6 +269,21 @@ fn install_strings(vm: &mut VM) {
         ControlPrimitiveKind::None,
         None,
         |vm, args| {
+            let out_len = {
+                let s = vm.expect_str(args[0], "string-replace")?;
+                let from = vm.expect_str(args[1], "string-replace")?;
+                let to = vm.expect_str(args[2], "string-replace")?;
+                if from.is_empty() {
+                    let insertions = s.chars().count().saturating_add(1);
+                    s.len().saturating_add(insertions.saturating_mul(to.len()))
+                } else {
+                    let matches = s.matches(from).count();
+                    let removed = matches.saturating_mul(from.len());
+                    let added = matches.saturating_mul(to.len());
+                    s.len().saturating_sub(removed).saturating_add(added)
+                }
+            };
+            vm.reserve_memory_budget(32usize.saturating_add(out_len), args)?;
             let out = {
                 let s = vm.expect_str(args[0], "string-replace")?;
                 let from = vm.expect_str(args[1], "string-replace")?;
