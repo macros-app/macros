@@ -76,7 +76,8 @@ export function DashboardsSection() {
         <div className={s.sectionHeader}>
           <div className={s.kicker}>02 · Text-based dashboards with AI</div>
           <h2 id="dashboards-title">
-            Build rich text dashboards with familiar and new libraries.
+            Build rich text-based applications or dashboards with familiar and
+            new libraries.
           </h2>
           <p className={s.sectionLead}>
             Describe a workflow or telemetry view and let AI build a live,
