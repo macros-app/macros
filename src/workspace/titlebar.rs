@@ -2243,4 +2243,174 @@ mod tests {
         );
         assert_eq!(active_name, "[No Name]<2>");
     }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn titlebar_plus_hold_drag_does_not_start_window_drag_on_macos(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let (ws, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        ws.update(vcx, |w, cx| {
+            w.editor.update(cx, |e, cx| {
+                e.new_buffer_menu_set_detected_agents_for_test(vec![]);
+                e.new_empty_buffer(cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+
+        let (plus_bounds, switcher_bounds, tab_bounds) = ws.read_with(vcx, |w, _| {
+            (
+                w.new_tab_button_bounds
+                    .borrow()
+                    .expect("+ button bounds recorded"),
+                w.switcher_trigger_bounds
+                    .borrow()
+                    .expect("switcher trigger bounds recorded"),
+                *w.tab_pill_bounds
+                    .borrow()
+                    .get(&0)
+                    .expect("first tab bounds recorded"),
+            )
+        });
+
+        // 1. Hold-clicking `+` and dragging down into the dropdown menu must
+        //    never trigger a window drag.
+        let plus_center = plus_bounds.center();
+        vcx.simulate_event(MouseDownEvent {
+            position: plus_center,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.background_executor
+            .advance_clock(NEW_TAB_HOLD_DELAY + Duration::from_millis(50));
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        assert!(ws.read_with(vcx, |w, cx| w.editor.read(cx).new_buffer_menu_is_open()));
+
+        let sheet_bounds = ws
+            .read_with(vcx, |w, _| {
+                w.new_buffer_menu_item_bounds.borrow().get(&2).copied()
+            })
+            .expect("Spreadsheet row bounds recorded");
+        vcx.simulate_event(MouseMoveEvent {
+            position: sheet_bounds.center(),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: sheet_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            ws.read_with(vcx, |w, _| w.titlebar_drag_starts.get()),
+            0,
+            "hold-dragging on `+` must not initiate a window drag"
+        );
+        assert_eq!(
+            ws.read_with(vcx, |w, cx| w.editor.read(cx).buffer_name().to_string()),
+            "[Spreadsheet]"
+        );
+
+        // 2. Clicking on the workspace switcher pill or a buffer tab pill must
+        //    not initiate a window drag either.
+        vcx.simulate_event(MouseDownEvent {
+            position: tab_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: tab_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.simulate_event(MouseDownEvent {
+            position: switcher_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: switcher_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        // Close the switcher dropdown before testing empty title-bar space.
+        vcx.simulate_event(MouseDownEvent {
+            position: switcher_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: switcher_bounds.center(),
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            ws.read_with(vcx, |w, _| w.titlebar_drag_starts.get()),
+            0,
+            "clicking interactive title-bar pills must not initiate a window drag"
+        );
+
+        // 3. Single-clicking empty title-bar space (the spacer just to the left
+        //    of `+`) DOES initiate a window drag, while double-clicking takes
+        //    the title-bar double-click path instead.
+        let empty_titlebar = point(plus_bounds.origin.x - px(20.), plus_center.y);
+        vcx.simulate_event(MouseDownEvent {
+            position: empty_titlebar,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: empty_titlebar,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        assert_eq!(
+            ws.read_with(vcx, |w, _| w.titlebar_drag_starts.get()),
+            1,
+            "single-clicking empty title-bar space should initiate a window drag"
+        );
+
+        vcx.simulate_event(MouseDownEvent {
+            position: empty_titlebar,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.simulate_event(gpui::MouseUpEvent {
+            position: empty_titlebar,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        assert_eq!(
+            ws.read_with(vcx, |w, _| w.titlebar_drag_starts.get()),
+            1,
+            "double-clicking empty title-bar space should run titlebar_double_click, not start a drag"
+        );
+    }
 }

@@ -93,6 +93,10 @@ pub struct Workspace {
     /// rather than the press, since handing the pointer to the compositor
     /// swallows the release — and with it, double-click-to-maximize.
     title_drag_pending: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Test counter for macOS title-bar drag starts (`TestWindow::start_window_move`
+    /// is unimplemented in headless GPUI tests).
+    #[cfg(all(test, target_os = "macos"))]
+    titlebar_drag_starts: std::rc::Rc<std::cell::Cell<usize>>,
     /// Last `(liquid-glass, dark)` state applied to this window's OS backdrop,
     /// so toggling it in Settings or switching dark/light themes updates the
     /// native backdrop live.
@@ -155,6 +159,8 @@ impl Workspace {
             open_app_menu: None,
             open_app_submenu: None,
             title_drag_pending: Default::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            titlebar_drag_starts: Default::default(),
             last_glass: None,
             window_activation_observer: None,
             window_appearance_observer: None,
@@ -564,6 +570,32 @@ impl Render for Workspace {
                 .on_mouse_down(gpui::MouseButton::Right, |e, window, _| {
                     window.show_window_menu(e.position)
                 });
+        }
+        #[cfg(target_os = "macos")]
+        if client_tiling.is_none() {
+            // With `app_owns_titlebar_drag: true` (see `main.rs`), AppKit
+            // no longer intercepts title-bar drags over interactive controls
+            // (`+`, buffer tabs, workspace switcher, update pill). Empty
+            // title-bar clicks land here on `drag_layer`: single clicks hand
+            // the original `LeftMouseDown` event straight to
+            // `-[NSWindow performWindowDragWithEvent:]` via
+            // `start_window_move()`, while double-clicks run the system
+            // title-bar action (Zoom / Fill / Minimize / None).
+            #[cfg(test)]
+            let drag_starts = self.titlebar_drag_starts.clone();
+            drag_layer = drag_layer.on_mouse_down(gpui::MouseButton::Left, move |e, window, _| {
+                if e.click_count >= 2 {
+                    window.titlebar_double_click();
+                } else {
+                    #[cfg(test)]
+                    {
+                        drag_starts.set(drag_starts.get() + 1);
+                        let _ = window;
+                    }
+                    #[cfg(not(test))]
+                    window.start_window_move();
+                }
+            });
         }
         let mut title_bar = div()
             .w_full()

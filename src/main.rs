@@ -89,9 +89,12 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
         // The window/title-bar name.
         // `appears_transparent` hides the system-drawn title bar so
         // we can paint our own strip in the theme's color (see
-        // `Workspace::render`). The window stays a titled window, so
-        // the top strip is still OS-draggable and the macOS traffic
-        // lights still render in their default position.
+        // `Workspace::render`). On macOS we also set `app_owns_titlebar_drag`
+        // so AppKit doesn't intercept drags over interactive title-bar
+        // controls (such as press-and-hold on `+`, buffer tabs, or the
+        // workspace switcher); `Workspace::render` handles empty-space
+        // dragging via `window.start_window_move()` and double-click via
+        // `window.titlebar_double_click()`.
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("Macros".into()),
             appears_transparent: true,
@@ -99,6 +102,7 @@ fn open_workspace_window(cx: &mut App, run_update_check: bool) -> WindowHandle<W
             // the 40px custom title bar (`(40 - 12) / 2 = 14`).
             traffic_light_position: Some(gpui::point(px(15.), px(17.))),
         }),
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
         // Linux ignores `appears_transparent`; the equivalent is asking
         // to draw our own decorations. `Workspace::render` then paints
         // the title bar, caption buttons, and resize border, and falls
