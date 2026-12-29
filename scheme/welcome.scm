@@ -631,6 +631,7 @@
         ((or (equal? choice "terminal") (equal? choice "term")) (term))
         ((equal? choice "scratch") #f)
         ((or (equal? choice "empty") (equal? choice "new")) (new-empty-buffer))
+        ((or (equal? choice "prose") (equal? choice "writer")) (new-prose-buffer))
         (else (welcome))))))
 
 (add-hook "after-init-hook" 'startup-open-initial-buffer)

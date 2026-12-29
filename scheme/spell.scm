@@ -714,6 +714,7 @@
 (add-hook "find-file-hook" "spell--maybe-auto-enable")
 (add-hook "org-mode-hook" "spell--maybe-auto-enable-prose")
 (add-hook "markdown-mode-hook" "spell--maybe-auto-enable-prose")
+(add-hook "prose-mode-hook" "spell--maybe-auto-enable-prose")
 
 ;; Modal keys go on BOTH Normal maps: `evil-normal` alone left Helix users with
 ;; no spell keys at all (the two styles have separate keymaps — see

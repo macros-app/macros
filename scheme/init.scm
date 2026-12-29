@@ -58,7 +58,7 @@
 ;; "find-file", "switch-buffer").
 (set-option "split-action" "term")
 ;; Initial buffer opened when Macros launches with no files and no restored
-;; session: "welcome" (default), "terminal", "scratch", or "empty".
+;; session: "welcome" (default), "terminal", "prose", "scratch", or "empty".
 (set-option "startup-buffer" "welcome")
 ;; Items shown when press-and-holding the title-bar "+" button. Each entry is:
 ;;   - (list label icon command [arg]) or (list label command)

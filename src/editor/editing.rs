@@ -138,6 +138,7 @@ impl Editor {
     }
 
     pub(super) fn ensure_cursor_visible(&mut self) {
+        self.prose_note_activity();
         // Point moved (or a command asked to reveal it): let the post-paint
         // `reconcile_cursor_scroll` fine-tune against the exact shaped caret
         // position if the platform shaper differs from the wrap estimate.

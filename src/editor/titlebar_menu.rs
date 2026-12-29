@@ -342,6 +342,8 @@ pub enum NewBufferMenuAction {
     Terminal,
     /// Create a fresh empty spreadsheet (`[Spreadsheet]`) grid buffer in a new workspace tab.
     NewGridBuffer,
+    /// Create a fresh empty Prose Writer (`untitled.md`) buffer in a new workspace tab.
+    NewProseBuffer,
     /// Open (or create) `*scratch*` in a new workspace tab.
     Scratch,
     /// Open (or refresh) `*welcome*` in a new workspace tab.
@@ -448,6 +450,9 @@ fn action_from_command(name: &str, arg: Option<String>) -> Option<NewBufferMenuA
         "new-grid-buffer" | "grid-new" | "new-spreadsheet" | "spreadsheet" => {
             NewBufferMenuAction::NewGridBuffer
         }
+        "new-prose-buffer" | "prose-new" | "new-writer-buffer" | "prose" | "writer" => {
+            NewBufferMenuAction::NewProseBuffer
+        }
         "scratch" => NewBufferMenuAction::Scratch,
         "welcome" => NewBufferMenuAction::Welcome,
         _ => NewBufferMenuAction::Command {
@@ -462,6 +467,7 @@ fn infer_icon_for_action(action: &NewBufferMenuAction) -> TabIcon {
         NewBufferMenuAction::NewEmptyBuffer => TabIcon::File,
         NewBufferMenuAction::Terminal => TabIcon::Terminal,
         NewBufferMenuAction::NewGridBuffer => TabIcon::Grid,
+        NewBufferMenuAction::NewProseBuffer => TabIcon::Text,
         NewBufferMenuAction::Scratch | NewBufferMenuAction::Welcome => TabIcon::Macros,
         NewBufferMenuAction::TermProgram(prog) => detect_agent_from_program(prog)
             .map(TabIcon::from_agent)
@@ -552,6 +558,11 @@ pub(crate) fn resolve_new_buffer_menu_rows(
                 label: "Spreadsheet".to_string(),
                 icon: TabIcon::Grid,
                 action: NewBufferMenuAction::NewGridBuffer,
+            });
+            parsed.push(ParsedMenuItem::Entry {
+                label: "Writer".to_string(),
+                icon: TabIcon::Text,
+                action: NewBufferMenuAction::NewProseBuffer,
             });
             parsed.push(ParsedMenuItem::Entry {
                 label: "Scratch".to_string(),
@@ -3987,14 +3998,14 @@ mod tests {
 
     #[test]
     fn new_buffer_menu_defaults_core_buffers_and_separated_agents() {
-        // With installed agents: core 4 buffers, one horizontal separator, then agents.
+        // With installed agents: core 5 buffers, one horizontal separator, then agents.
         let agents = vec![
             (AiAgent::Claude, "claude".to_string()),
             (AiAgent::Codex, "codex".to_string()),
         ];
         let (rows, actions) = resolve_new_buffer_menu_rows(None, &agents);
-        assert_eq!(rows.len(), 7);
-        assert_eq!(actions.len(), 6);
+        assert_eq!(rows.len(), 8);
+        assert_eq!(actions.len(), 7);
         assert!(matches!(
             &rows[0],
             NewBufferMenuRow::Item { label, icon: TabIcon::File, selectable_index: 0, action: NewBufferMenuAction::NewEmptyBuffer }
@@ -4012,25 +4023,30 @@ mod tests {
         ));
         assert!(matches!(
             &rows[3],
-            NewBufferMenuRow::Item { label, icon: TabIcon::Macros, selectable_index: 3, action: NewBufferMenuAction::Scratch }
+            NewBufferMenuRow::Item { label, icon: TabIcon::Text, selectable_index: 3, action: NewBufferMenuAction::NewProseBuffer }
+            if label.as_ref() == "Writer"
+        ));
+        assert!(matches!(
+            &rows[4],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Macros, selectable_index: 4, action: NewBufferMenuAction::Scratch }
             if label.as_ref() == "Scratch"
         ));
-        assert_eq!(rows[4], NewBufferMenuRow::Separator);
+        assert_eq!(rows[5], NewBufferMenuRow::Separator);
         assert!(matches!(
-            &rows[5],
-            NewBufferMenuRow::Item { label, icon: TabIcon::Claude, selectable_index: 4, action: NewBufferMenuAction::TermProgram(p) }
+            &rows[6],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Claude, selectable_index: 5, action: NewBufferMenuAction::TermProgram(p) }
             if label.as_ref() == "Claude" && p == "claude"
         ));
         assert!(matches!(
-            &rows[6],
-            NewBufferMenuRow::Item { label, icon: TabIcon::Codex, selectable_index: 5, action: NewBufferMenuAction::TermProgram(p) }
+            &rows[7],
+            NewBufferMenuRow::Item { label, icon: TabIcon::Codex, selectable_index: 6, action: NewBufferMenuAction::TermProgram(p) }
             if label.as_ref() == "Codex" && p == "codex"
         ));
 
         // With no installed agents: trailing separator is stripped automatically.
         let (rows_no_agents, actions_no_agents) = resolve_new_buffer_menu_rows(None, &[]);
-        assert_eq!(rows_no_agents.len(), 4);
-        assert_eq!(actions_no_agents.len(), 4);
+        assert_eq!(rows_no_agents.len(), 5);
+        assert_eq!(actions_no_agents.len(), 5);
         assert!(
             rows_no_agents
                 .iter()
@@ -4120,13 +4136,13 @@ mod tests {
                 cx,
             );
             let extended = e.new_buffer_menu_view(cx);
-            // [New Text Buffer, Terminal, Spreadsheet, Scratch, Sep, Antigravity, Sep, Git Status]
-            assert_eq!(extended.rows.len(), 8);
-            assert_eq!(extended.rows[4], NewBufferMenuRow::Separator);
-            assert_eq!(extended.rows[6], NewBufferMenuRow::Separator);
+            // [New Text Buffer, Terminal, Spreadsheet, Prose Writer, Scratch, Sep, Antigravity, Sep, Git Status]
+            assert_eq!(extended.rows.len(), 9);
+            assert_eq!(extended.rows[5], NewBufferMenuRow::Separator);
+            assert_eq!(extended.rows[7], NewBufferMenuRow::Separator);
             assert!(matches!(
-                &extended.rows[7],
-                NewBufferMenuRow::Item { label, icon: TabIcon::Git, selectable_index: 5, action: NewBufferMenuAction::Command { name, arg: None } }
+                &extended.rows[8],
+                NewBufferMenuRow::Item { label, icon: TabIcon::Git, selectable_index: 6, action: NewBufferMenuAction::Command { name, arg: None } }
                 if label.as_ref() == "Git Status" && name == "magit-status"
             ));
         });
@@ -4166,17 +4182,24 @@ mod tests {
             assert_eq!(e.workspace_tabs.len(), 3);
             assert_eq!(e.active.name, "[No Name]");
 
-            // Open menu and activate "Scratch" (index 3).
+            // Open menu and activate "Writer" (index 3).
             assert!(e.new_buffer_menu_open(cx));
             e.new_buffer_menu_activate(3, cx);
             assert_eq!(e.workspace_tabs.len(), 4);
+            assert_eq!(e.active.name, "untitled.md");
+            assert!(e.active.prose.is_some());
+
+            // Open menu and activate "Scratch" (index 4).
+            assert!(e.new_buffer_menu_open(cx));
+            e.new_buffer_menu_activate(4, cx);
+            assert_eq!(e.workspace_tabs.len(), 5);
             assert_eq!(e.active.name, "*scratch*");
 
             // Opening menu and closing via `titlebar_dropdown_close` leaves tabs untouched.
             assert!(e.new_buffer_menu_open(cx));
             e.titlebar_dropdown_close(cx);
             assert!(!e.new_buffer_menu_is_open());
-            assert_eq!(e.workspace_tabs.len(), 4);
+            assert_eq!(e.workspace_tabs.len(), 5);
         });
     }
 

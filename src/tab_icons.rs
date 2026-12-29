@@ -1386,7 +1386,7 @@ fn icon_from_special_or_mode(mode: &str) -> Option<TabIcon> {
         "sql" => Some(TabIcon::Sql),
         "markdown" | "gfm" | "md" => Some(TabIcon::Markdown),
         "bash" | "sh" | "zsh" | "fish" | "powershell" => Some(TabIcon::Terminal),
-        "text" => Some(TabIcon::Text),
+        "text" | "prose" | "writer" => Some(TabIcon::Text),
         "ocaml" | "haskell" | "elixir" | "r" | "swift" | "csharp" | "php" | "dart" | "nix"
         | "perl" | "erlang" | "julia" | "nim" => Some(TabIcon::Code),
         _ => None,

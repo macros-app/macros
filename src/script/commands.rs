@@ -152,6 +152,12 @@ pub enum EditorCommand {
     HexOp(crate::hexview::cmd::HexOp),
     /// `(hex-find-file path)`: visit a file as hex, whatever it holds.
     HexFindFile(String),
+    /// A prose-buffer command (`scheme/prose.scm`); see [`crate::prose::cmd`].
+    Prose(crate::prose::cmd::ProseCmd),
+    /// A parameterized prose operation from the Scheme API.
+    ProseOp(crate::prose::cmd::ProseOp),
+    /// `(prose-find-file path)`: visit a Markdown/text file directly in prose mode.
+    ProseFindFile(String),
     /// Mark ring, text scale, overwrite-mode, `C-q`, `C-x z`, …; see
     /// `crate::editor::emacs_input`.
     EmacsInput(crate::editor::EmacsInputCmd),

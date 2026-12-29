@@ -84,6 +84,7 @@ prims_modules! {
         editing,
         grid,
         hexbuf,
+        prose,
         prompts,
         keymaps,
         languages,

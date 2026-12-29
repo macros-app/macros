@@ -1097,6 +1097,12 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
             .iter()
             .map(|&(name, cmd)| (name, Hex(cmd), "Hex buffer command.")),
     );
+    // Prose / writer buffer commands (scheme/prose.scm binds them).
+    out.extend(
+        crate::prose::cmd::PROSE_COMMANDS
+            .iter()
+            .map(|&(name, cmd)| (name, Prose(cmd), "Prose buffer command.")),
+    );
     out.extend(
         crate::editor::EMACS_INPUT_COMMANDS
             .iter()

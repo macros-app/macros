@@ -34,6 +34,7 @@ mod multiplexer;
 mod notify;
 mod plugins;
 mod process;
+mod prose;
 mod rect;
 mod remote;
 mod runtime;

@@ -3894,6 +3894,33 @@ impl Editor {
                 self.multiplexer_host_on_buffer_added(new_id);
                 Ok(name)
             }
+            "prose" | "writer" => {
+                let mut n = 1usize;
+                let name = loop {
+                    let candidate = if n == 1 {
+                        "untitled.md".to_string()
+                    } else {
+                        format!("untitled<{n}>.md")
+                    };
+                    if !self.has_buffer(&candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                let mut doc = make_document(name.clone(), None, "");
+                let mut pdoc = prosebuf::ProseDoc::new(
+                    "markdown".to_string(),
+                    crate::prose::ProseView::default(),
+                );
+                pdoc.sync("");
+                doc.prose = Some(Box::new(pdoc));
+                doc.modes =
+                    crate::mode::ModeStack::with_major(crate::mode::Mode::new("prose-mode"));
+                let new_id = doc.id;
+                self.inactive.push(doc);
+                self.multiplexer_host_on_buffer_added(new_id);
+                Ok(name)
+            }
             "scratch" => {
                 if !self.has_buffer("*scratch*") {
                     let doc = make_document("*scratch*".into(), None, "");

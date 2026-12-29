@@ -127,6 +127,7 @@ impl SettingsWindow {
             "terminal" | "term" => "Terminal",
             "scratch" => "Scratch Buffer",
             "empty" | "new" => "Empty Buffer",
+            "prose" | "writer" => "Writer",
             _ => "Welcome Screen",
         };
         let startup_row = setting_row(
@@ -148,6 +149,10 @@ impl SettingsWindow {
                     DropdownItem {
                         value: "terminal".into(),
                         label: "Terminal".into(),
+                    },
+                    DropdownItem {
+                        value: "prose".into(),
+                        label: "Writer".into(),
                     },
                     DropdownItem {
                         value: "scratch".into(),
@@ -179,6 +184,7 @@ impl SettingsWindow {
         let split_label = match split_action.as_str() {
             "same" | "clone" => "Same Buffer",
             "new" | "empty" => "New Empty Buffer",
+            "prose" | "writer" => "Writer",
             "scratch" => "Scratch Buffer",
             _ => "Terminal",
         };
@@ -205,6 +211,10 @@ impl SettingsWindow {
                     DropdownItem {
                         value: "new".into(),
                         label: "New Empty Buffer".into(),
+                    },
+                    DropdownItem {
+                        value: "prose".into(),
+                        label: "Writer".into(),
                     },
                     DropdownItem {
                         value: "scratch".into(),

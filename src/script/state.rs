@@ -247,6 +247,9 @@ pub struct EditorSnapshot {
     /// The active hex buffer's state, for the `hex-*` reads; `None` when the
     /// active buffer isn't a hex buffer.
     pub hex: Option<HexSnapshot>,
+    /// The active prose buffer's state, for the `prose-*` reads; `None` when
+    /// the active buffer isn't a prose buffer.
+    pub prose: Option<ProseSnapshot>,
     /// Active terminal's reported project/toolchain environment label (e.g. `"venv:.venv"`),
     /// for `(terminal-shell-env)`.
     pub terminal_shell_env: String,
@@ -266,6 +269,28 @@ pub struct HexSnapshot {
     pub selection: Option<(usize, usize)>,
     /// The byte at point (`None` at the append slot after the last byte).
     pub byte: Option<u8>,
+}
+
+/// What Scheme can read about the active prose buffer.
+#[derive(Default, Clone)]
+pub struct ProseSnapshot {
+    pub words: usize,
+    pub chars: usize,
+    pub sentences: usize,
+    pub paragraphs: usize,
+    pub reading_minutes: usize,
+    pub word_goal: usize,
+    pub focus: String,
+    pub lens: String,
+    pub typewriter: bool,
+    pub outline: bool,
+    pub margin_notes: bool,
+    pub toolbar: bool,
+    pub book_indent: bool,
+    pub font_size: f32,
+    pub column_width: f32,
+    /// `(level, title, start_offset, section_words)` for every heading.
+    pub headings: Vec<(u8, String, usize, usize)>,
 }
 
 /// What Scheme can read about the active grid without a round trip: small,

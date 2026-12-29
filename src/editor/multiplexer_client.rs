@@ -729,6 +729,64 @@ async fn drain_multiplexer_client(
     }
 }
 
+/// Whether a remote buffer's `major_mode` names the Prose Writer buffer type.
+pub(super) fn is_prose_major_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim(),
+        "prose-mode" | "prose" | "writer-mode" | "writer"
+    )
+}
+
+/// Synchronize a remote proxy [`Document`]'s [`ProseDoc`] state with the host's
+/// reported `major_mode`, attaching/detaching prose rendering cleanly while
+/// preserving stashed prose preferences and buffer-local minor modes.
+fn sync_remote_prose_mode(doc: &mut Document, major_mode: &str) {
+    if is_prose_major_mode(major_mode) {
+        if doc.prose.is_none() {
+            let (view, prev_major) = match doc.prose_stash.take() {
+                Some(stash) => (stash.view, stash.prev_major),
+                None => (
+                    crate::prose::ProseView::default(),
+                    doc.modes.major().to_string(),
+                ),
+            };
+            let mut pdoc = prosebuf::ProseDoc::new(prev_major, view);
+            pdoc.sync(&doc.buffer.full_text());
+            doc.prose = Some(Box::new(pdoc));
+            let minors = doc.modes.minor_modes_cloned();
+            let mut stack =
+                crate::mode::ModeStack::with_major(crate::mode::Mode::new("prose-mode"));
+            for m in minors {
+                stack.push(m);
+            }
+            doc.modes = stack;
+        } else if let Some(p) = doc.prose.as_deref_mut() {
+            p.sync(&doc.buffer.full_text());
+        }
+    } else if let Some(pdoc) = doc.prose.take() {
+        let prev_major = if major_mode.trim().is_empty() {
+            pdoc.prev_major.clone()
+        } else {
+            major_mode.trim().to_string()
+        };
+        doc.prose_stash = Some(Box::new(prosebuf::ProseStash {
+            view: pdoc.view,
+            prev_major: prev_major.clone(),
+        }));
+        let mode = if prev_major == "markdown" {
+            crate::mode::Mode::new("markdown").with_language("markdown")
+        } else {
+            crate::mode::Mode::new(prev_major)
+        };
+        let minors = doc.modes.minor_modes_cloned();
+        let mut stack = crate::mode::ModeStack::with_major(mode);
+        for m in minors {
+            stack.push(m);
+        }
+        doc.modes = stack;
+    }
+}
+
 impl Editor {
     // ── Public / Scheme-triggered client lifecycle ──────────────────────────
 
@@ -1033,6 +1091,9 @@ impl Editor {
         if summary.kind == BufferKind::Text {
             let hint = summary.path.as_deref().unwrap_or(&summary.name);
             attach_remote_language(&mut doc, hint);
+            if is_prose_major_mode(&summary.major_mode) {
+                sync_remote_prose_mode(&mut doc, &summary.major_mode);
+            }
         }
         doc.read_only = summary.read_only || summary.kind == BufferKind::Special;
         doc.modified = summary.modified;
@@ -1738,6 +1799,8 @@ impl Editor {
                 let r = d.remote.as_deref()?;
                 let (top_line, h_scroll) = if let Some(h) = d.hex.as_deref() {
                     (h.view.top as f32, None)
+                } else if let Some(p) = d.prose.as_deref() {
+                    (p.view.scroll_y, None)
                 } else {
                     let g = d.grid.as_deref()?;
                     (g.view.scroll_y as f32, Some(g.view.scroll_x as f32))
@@ -1936,6 +1999,7 @@ impl Editor {
             NewBufferMenuAction::Terminal => ("terminal".to_string(), None),
             NewBufferMenuAction::NewEmptyBuffer => ("empty".to_string(), None),
             NewBufferMenuAction::NewGridBuffer => ("grid".to_string(), None),
+            NewBufferMenuAction::NewProseBuffer => ("prose".to_string(), None),
             NewBufferMenuAction::Scratch => ("scratch".to_string(), None),
             NewBufferMenuAction::Welcome => ("welcome".to_string(), None),
             NewBufferMenuAction::TermProgram(prog) => ("program".to_string(), Some(prog.clone())),
@@ -3482,6 +3546,9 @@ impl Editor {
                     let old_name = std::mem::replace(&mut doc.name, full_new.clone());
                     doc.modified = summary.modified;
                     doc.read_only = summary.read_only || summary.kind == BufferKind::Special;
+                    if summary.kind == BufferKind::Text {
+                        sync_remote_prose_mode(doc, &summary.major_mode);
+                    }
                     if let Some(r) = doc.remote.as_deref_mut() {
                         r.remote_name = summary.name;
                     }
@@ -3529,6 +3596,9 @@ impl Editor {
                         attach_remote_language(doc, hint);
                     } else if let Some(h) = doc.highlighter.as_mut() {
                         h.set_text(doc.buffer.rope());
+                    }
+                    if meta.special_mode.is_none() {
+                        sync_remote_prose_mode(doc, &meta.major_mode);
                     }
                     if let Some(r) = doc.remote.as_deref_mut() {
                         r.suppress_send = false;

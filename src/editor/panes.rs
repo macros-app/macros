@@ -1405,6 +1405,7 @@ impl Editor {
             "terminal" | "term" => NewBufferMenuAction::Terminal,
             "scratch" => NewBufferMenuAction::Scratch,
             "empty" | "new" => NewBufferMenuAction::NewEmptyBuffer,
+            "prose" | "writer" => NewBufferMenuAction::NewProseBuffer,
             _ => NewBufferMenuAction::Welcome,
         };
         self.new_workspace_tab_with_action_in_dir(action, dir, cx);
@@ -1441,6 +1442,10 @@ impl Editor {
             }
             NewBufferMenuAction::NewGridBuffer => {
                 self.new_grid_buffer(cx);
+                self.clear_pane_ephemeral(0);
+            }
+            NewBufferMenuAction::NewProseBuffer => {
+                self.new_prose_buffer(cx);
                 self.clear_pane_ephemeral(0);
             }
             NewBufferMenuAction::Terminal => {
@@ -2503,6 +2508,20 @@ impl Editor {
                     self.new_window_buffer(axis, cx);
                 }
             }
+            "prose" | "writer" => {
+                if replace_welcome {
+                    self.mark_pane_ephemeral(pane_id);
+                    self.new_prose_buffer(cx);
+                    self.clear_pane_ephemeral(pane_id);
+                } else {
+                    let new_id = self.next_pane_id;
+                    self.split_window(axis, cx);
+                    self.mark_pane_ephemeral(new_id);
+                    self.select_pane(new_id, cx);
+                    self.new_prose_buffer(cx);
+                    self.clear_pane_ephemeral(new_id);
+                }
+            }
             "scratch" => {
                 if replace_welcome {
                     self.mark_pane_ephemeral(pane_id);
@@ -2547,6 +2566,11 @@ impl Editor {
         } else {
             self.grid_mode_from_text(cx);
         }
+    }
+
+    pub(super) fn pane_header_toggle_prose(&mut self, pane_id: usize, cx: &mut Context<Self>) {
+        self.select_pane(pane_id, cx);
+        self.prose_toggle_view(cx);
     }
 
     /// The currently zoomed pane in the active tab group, if zoom is active
@@ -3400,6 +3424,10 @@ impl Editor {
             let show_grid_toggle =
                 self.pane_terminal_id(pane_id).is_none() && self.doc_supports_grid_toggle(pane_doc);
             let is_grid_active = pane_doc.grid.is_some();
+            let show_prose_toggle = self.pane_terminal_id(pane_id).is_none()
+                && !show_grid_toggle
+                && self.doc_supports_prose_toggle(pane_doc);
+            let is_prose_active = pane_doc.prose.is_some();
 
             // Reclaim horizontal room in unfocused or narrow split headers by
             // showing secondary split/zoom controls on header hover while
@@ -3409,6 +3437,8 @@ impl Editor {
             let show_zoom_button = is_header_hovered || is_selected || is_zoomed;
             let show_grid_button =
                 show_grid_toggle && (is_header_hovered || is_selected || is_grid_active);
+            let show_prose_button =
+                show_prose_toggle && (is_header_hovered || is_selected || is_prose_active);
 
             if show_grid_button {
                 actions = actions.child(icon_btn(
@@ -3427,6 +3457,25 @@ impl Editor {
                     is_grid_active,
                     true,
                     Self::pane_header_toggle_grid,
+                ));
+            }
+            if show_prose_button {
+                actions = actions.child(icon_btn(
+                    "pane-prose-toggle",
+                    "icons/file-text.svg",
+                    if is_prose_active {
+                        "View as Raw Markdown"
+                    } else {
+                        "View in Writer"
+                    },
+                    if is_prose_active {
+                        icon_hover_fg
+                    } else {
+                        icon_fg
+                    },
+                    is_prose_active,
+                    true,
+                    Self::pane_header_toggle_prose,
                 ));
             }
             if show_split_buttons {
@@ -3624,6 +3673,12 @@ impl Editor {
                     .into_any_element()
                 } else if self.pane_hex(*id).is_some() {
                     super::hexbuf_element::HexElement {
+                        editor: cx.entity(),
+                        pane: *id,
+                    }
+                    .into_any_element()
+                } else if self.pane_prose(*id).is_some() {
+                    super::prose_element::ProseElement {
                         editor: cx.entity(),
                         pane: *id,
                     }

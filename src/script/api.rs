@@ -97,6 +97,7 @@ sections! {
     Prompts = "prompts", "Messages, minibuffer reads, pickers (helm), y-or-n-p, transients";
     Grid = "grid", "Grid (CSV) buffers: read cells and state, edit, view, and style";
     Hex = "hex", "Hex buffers: binary files as bytes — point, size, goto, search, fill";
+    Prose = "prose", "Prose / Writer buffers: typographic Markdown surface, focus, craft lenses, and writing stats";
     Ui = "ui", "Mode line and titlebar";
     Keymaps = "keymaps", "Key bindings and the command list";
     Modal = "modal", "Evil/Helix state: marks, ex, counts, search query";

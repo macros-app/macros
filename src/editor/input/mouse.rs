@@ -58,6 +58,16 @@ impl Editor {
         if self.hex_mouse_down(event.position, event.button, event.modifiers.shift, cx) {
             return;
         }
+        // A click in a prose pane: outline/frontmatter/margin/footer or prose text.
+        if self.prose_mouse_down(
+            event.position,
+            event.button,
+            event.click_count,
+            event.modifiers.shift,
+            cx,
+        ) {
+            return;
+        }
         // A click in a terminal pane: Cmd/Ctrl-click opens hyperlinks/URLs/files;
         // when the running app enabled mouse tracking (and Shift isn't held to
         // force selection), forward the pointer event to the PTY; otherwise
@@ -206,7 +216,9 @@ impl Editor {
             self.open_context_menu(event.position, None, cx);
             return;
         }
-        let offset = if self.lines.is_empty() {
+        let offset = if self.is_prose() {
+            self.prose_offset_at(self.selected_pane, event.position)
+        } else if self.lines.is_empty() {
             None
         } else {
             Some(self.offset_for_position(event.position))
@@ -288,7 +300,7 @@ impl Editor {
     /// Visual, so `d`/`y`/`c`/… act on the highlighted text instead of starting
     /// a Normal-state operator (`dd` would otherwise delete the cursor's line).
     /// Helix keeps selections in Normal, so it's left alone there.
-    fn evil_sync_mouse_selection(&mut self) {
+    pub(in crate::editor) fn evil_sync_mouse_selection(&mut self) {
         if !matches!(self.evil, EvilState::Normal) || self.active.selected_range.is_empty() {
             return;
         }
@@ -375,7 +387,10 @@ impl Editor {
         if self.terminal_mouse_move(event.position, link_mod, cx) {
             return;
         }
-        if self.grid_mouse_move(event.position, cx) || self.hex_mouse_move(event.position, cx) {
+        if self.grid_mouse_move(event.position, cx)
+            || self.hex_mouse_move(event.position, cx)
+            || self.prose_mouse_move(event.position, cx)
+        {
             return;
         }
         if self.is_selecting {
@@ -454,6 +469,7 @@ impl Editor {
         }
         self.grid_mouse_up(cx);
         self.hex_mouse_up();
+        self.prose_mouse_up();
         self.is_selecting = false;
         // A special-buffer press that never became a drag is a click: run its
         // `mouse-1` binding now. Selecting has already stopped, so a binding
@@ -609,6 +625,10 @@ impl Editor {
         }
         // Over a hex pane, the wheel scrolls its rows.
         if self.hex_scroll(event.position, f32::from(pixel_delta.y), cx) {
+            return;
+        }
+        // Over a prose pane, smooth pixel scrolling.
+        if self.prose_scroll(event.position, f32::from(pixel_delta.y), cx) {
             return;
         }
         // Over a terminal pane, forward wheel events when mouse tracking is

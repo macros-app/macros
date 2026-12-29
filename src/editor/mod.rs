@@ -98,6 +98,10 @@ mod net;
 mod overlays;
 mod panes;
 mod process;
+mod prose_element;
+mod prosebuf;
+#[cfg(test)]
+mod prosebuf_tests;
 mod rectangle;
 #[cfg(test)]
 mod rectangle_tests;
@@ -401,6 +405,12 @@ struct Document {
     /// For a hex buffer (a binary file shown as bytes): its data and view.
     /// The rope above stays empty; see [`Document::save_bytes`].
     hex: Option<Box<hexbuf::HexDoc>>,
+    /// For a prose / writer buffer (Markdown rendered on a typographic writing
+    /// surface): its view settings, parsed blocks, and writing telemetry. The
+    /// rope above remains the single source of truth.
+    prose: Option<Box<prosebuf::ProseDoc>>,
+    /// Stashed prose settings saved across a `C-c C-t` toggle to raw Markdown.
+    prose_stash: Option<Box<prosebuf::ProseStash>>,
     /// For the ANVIL REPL buffer: where its editable input region starts (see
     /// [`anvil_repl`]). Moves with edits like a marker.
     repl_input: Option<usize>,
@@ -1142,6 +1152,13 @@ pub struct Editor {
     /// Identities of files whose pending read should open as hex whatever
     /// they hold (`hex-find-file`).
     hex_forced: std::collections::HashSet<PathBuf>,
+    /// Per-pane last painted geometry for prose buffers (mouse hits, visual
+    /// wrapped-line up/down navigation, and smooth pixel scrolling).
+    prose_geom: HashMap<usize, prosebuf::ProseGeom>,
+    /// True while dragging a mouse selection inside a prose pane.
+    prose_selecting: bool,
+    /// True while the pointer hovers the ghost top formatting toolbar.
+    prose_hover_toolbar: bool,
     /// Editor-wide grid state: settings, mouse and echo bookkeeping, the
     /// `ge` popup (see [`grid::GridUi`]).
     grid_ui: grid::GridUi,
@@ -2020,6 +2037,9 @@ impl Editor {
             last_terminal_is_dark: None,
             hex_ui: Default::default(),
             hex_forced: Default::default(),
+            prose_geom: HashMap::new(),
+            prose_selecting: false,
+            prose_hover_toolbar: false,
             grid_ui: Default::default(),
             grid_fns: Default::default(),
             macro_recording: None,
@@ -2775,6 +2795,23 @@ impl Editor {
             mode_stack: self.active.modes.names().join(" "),
             grid: self.active.grid.as_deref().map(|g| g.snapshot()),
             hex: self.active.hex.as_deref().map(|h| h.snapshot()),
+            prose: self.active.prose.as_deref().map(|p| {
+                let mut tmp = p.snapshot();
+                let text = self.active.buffer.full_text();
+                let parsed = crate::prose::parse::parse_markdown(&text);
+                let stats = crate::prose::stats::compute_stats(&text, &parsed);
+                tmp.words = stats.words;
+                tmp.chars = stats.chars;
+                tmp.sentences = stats.sentences;
+                tmp.paragraphs = stats.paragraphs;
+                tmp.reading_minutes = stats.reading_minutes;
+                tmp.headings = parsed
+                    .headings
+                    .iter()
+                    .map(|h| (h.level, h.title.clone(), h.start, h.section_words))
+                    .collect();
+                tmp
+            }),
             terminal_shell_env: self
                 .active_terminal_id()
                 .and_then(|tid| self.terminals.get(&tid))
@@ -2851,6 +2888,30 @@ impl Editor {
     /// avy's jump hints to the visible region. Uses the painted layout when
     /// available so wrapped/folded buffers resolve to the exact visible lines.
     fn visible_line_range(&self) -> (usize, usize) {
+        if self.active.prose.is_some() {
+            if let Some(geom) = self.prose_geom.get(&self.selected_pane) {
+                let top = geom.y_top - 40.0;
+                let bot = geom.y_bot + 40.0;
+                let mut first = None;
+                let mut last = 0usize;
+                for line in &geom.lines {
+                    let ly = f32::from(line.origin.y);
+                    let lh = f32::from(line.total_height);
+                    if ly + lh < top || ly > bot {
+                        continue;
+                    }
+                    let idx = self.active.buffer.line_index_at_byte(line.range.start);
+                    if first.is_none() {
+                        first = Some(idx);
+                    }
+                    last = idx + 1;
+                }
+                if let Some(f) = first {
+                    return (f, last.min(self.active.buffer.line_count()));
+                }
+            }
+            return (0, self.active.buffer.line_count());
+        }
         if let (Some(first), Some(last)) = (self.lines.first(), self.lines.last()) {
             let f = self.active.buffer.line_index_at_byte(first.range.start);
             let l = self.active.buffer.line_index_at_byte(last.range.start) + 1;
@@ -3024,6 +3085,8 @@ fn blank_document(
         grid: None,
         grid_stash: None,
         hex: None,
+        prose: None,
+        prose_stash: None,
         repl_input: None,
         narrow: None,
         remote: None,

@@ -57,6 +57,7 @@ impl Editor {
     const COMMAND_HANDLERS: &[CommandHandler] = &[
         Self::cmd_hex,
         Self::cmd_grid,
+        Self::cmd_prose,
         Self::cmd_motion,
         Self::cmd_narrow,
         Self::cmd_edit,

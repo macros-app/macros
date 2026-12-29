@@ -602,6 +602,7 @@
     (list "New Text Buffer" "file"     'new-empty-buffer)
     (list "Terminal"        "terminal" 'term)
     (list "Spreadsheet"     "grid"     'new-grid-buffer)
+    (list "Writer"          "text"     'new-prose-buffer)
     (list "Scratch"         "macros"   'scratch)
     'separator
     'agents))

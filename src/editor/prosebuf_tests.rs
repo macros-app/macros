@@ -1,0 +1,543 @@
+//! Prose / Writer buffers end to end: a real `Editor` on GPUI's headless test
+//! platform with the bundled Scheme (`scheme/prose.scm`). Exercises entering
+//! prose mode, toggling raw Markdown (`C-c C-t`) while preserving edits &
+//! view preferences, Emacs/Evil typing & saving, focus/lens/typewriter/outline
+//! toggles, heading jumps, Scheme primitives, and `M-x prose-demo`.
+
+use gpui::{Entity, TestAppContext};
+
+use crate::prose::{FocusMode, ProseLens};
+
+use super::test_harness::{KeyStyle, TempFile, boot_startup, headless_settle, parse_keystroke};
+use super::*;
+
+fn setup(
+    cx: &mut TestAppContext,
+    name: &str,
+    text: &str,
+    mode: &str,
+) -> (Entity<Editor>, TempFile) {
+    test_context(cx);
+    let file = TempFile::new("prose", name, text.as_bytes());
+    let editor = cx.new(Editor::new);
+    let style = KeyStyle::from_str(mode);
+    editor.update(cx, |e, cx| boot_startup(e, style, cx));
+    let p = file.to_string_lossy().into_owned();
+    editor.update(cx, |e, cx| e.find_file(&p, cx));
+    settle(&editor, cx);
+    (editor, file)
+}
+
+fn settle(editor: &Entity<Editor>, cx: &mut TestAppContext) {
+    headless_settle(editor, cx, 6);
+}
+
+fn keys(editor: &Entity<Editor>, cx: &mut TestAppContext, seq: &str) {
+    for k in seq.split(' ').filter(|k| !k.is_empty()) {
+        editor.update(cx, |e, cx| {
+            let ks = parse_keystroke(k);
+            e.dispatch_keystroke(&ks, cx);
+        });
+        settle(editor, cx);
+    }
+}
+
+const SAMPLE_POST: &str = "\
+---
+title: Quiet Tools
+date: 2026-12-29
+draft: true
+tags: [writing, rust]
+---
+
+# First Section
+
+A quiet paragraph with **bold** and *italic* words[^1].
+
+## Second Section
+
+\"Hello there,\" she said. It was very luminous and luminous.
+
+[^1]: Margin footnote text.
+";
+
+#[gpui::test]
+fn markdown_toggles_into_prose_mode_and_back_preserving_settings(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "post.md", SAMPLE_POST, "emacs");
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.is_none());
+        assert_eq!(e.active.modes.major(), "markdown");
+    });
+
+    // C-c C-t enters prose mode from Markdown; pane header toggle icon is supported both ways.
+    assert!(ed.read_with(cx, |e, _| e.doc_supports_prose_toggle(&e.active)));
+    keys(&ed, cx, "ctrl-c ctrl-t");
+    ed.read_with(cx, |e, _| {
+        let p = e.active.prose.as_ref().expect("in prose mode");
+        assert_eq!(e.active.modes.major(), "prose-mode");
+        assert!(
+            p.view.show_toolbar,
+            "ghost formatting toolbar should be on by default"
+        );
+        assert!(e.doc_supports_prose_toggle(&e.active));
+    });
+
+    // Clicking the pane header toggle icon flips out of Writer mode and back in.
+    ed.update(cx, |e, cx| {
+        let pane = e.selected_pane;
+        e.pane_header_toggle_prose(pane, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.is_none());
+        assert!(e.doc_supports_prose_toggle(&e.active));
+    });
+    ed.update(cx, |e, cx| {
+        let pane = e.selected_pane;
+        e.pane_header_toggle_prose(pane, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.is_some());
+    });
+
+    // C-c C-b toggles the ghost top formatting toolbar off and back on.
+    keys(&ed, cx, "ctrl-c ctrl-b");
+    ed.read_with(cx, |e, _| {
+        assert!(!e.active.prose.as_ref().unwrap().view.show_toolbar);
+    });
+    keys(&ed, cx, "ctrl-c ctrl-b");
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.as_ref().unwrap().view.show_toolbar);
+    });
+
+    // Customize view settings: Focus -> Sentence, Lens -> Dialogue, Typewriter -> true, Book indent -> true.
+    keys(
+        &ed,
+        cx,
+        "ctrl-c ctrl-f ctrl-c ctrl-l ctrl-c ctrl-z ctrl-c ctrl-i",
+    );
+    ed.read_with(cx, |e, _| {
+        let v = &e.active.prose.as_ref().unwrap().view;
+        assert_eq!(v.focus, FocusMode::Sentence);
+        assert_eq!(v.lens, ProseLens::Dialogue);
+        assert!(v.typewriter);
+        assert!(v.book_indent);
+    });
+
+    // C-c C-t returns to raw Markdown; text and edits stay intact.
+    keys(&ed, cx, "ctrl-c ctrl-t");
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.is_none());
+        assert_eq!(e.active.modes.major(), "markdown");
+        assert_eq!(e.active.buffer.full_text(), SAMPLE_POST);
+    });
+
+    // C-c C-t back into prose mode restores stashed view settings!
+    keys(&ed, cx, "ctrl-c ctrl-t");
+    ed.read_with(cx, |e, _| {
+        let v = &e.active.prose.as_ref().unwrap().view;
+        assert_eq!(v.focus, FocusMode::Sentence);
+        assert_eq!(v.lens, ProseLens::Dialogue);
+        assert!(v.typewriter);
+        assert!(v.book_indent);
+    });
+}
+
+#[gpui::test]
+fn editing_and_saving_in_prose_mode_writes_clean_markdown(cx: &mut TestAppContext) {
+    let (ed, file) = setup(
+        cx,
+        "chapter.md",
+        "# Chapter One\n\nOnce upon a time.\n",
+        "emacs",
+    );
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    ed.update(cx, |e, cx| {
+        let end = e.active.buffer.len();
+        e.goto(end, cx);
+        e.type_text(None, "And then it rained.", cx);
+    });
+    settle(&ed, cx);
+
+    // Save with C-x C-s.
+    keys(&ed, cx, "ctrl-x ctrl-s");
+    let on_disk = std::fs::read_to_string(file.as_path()).expect("read saved file");
+    assert_eq!(
+        on_disk,
+        "# Chapter One\n\nOnce upon a time.\nAnd then it rained."
+    );
+    ed.read_with(cx, |e, _| assert!(!e.active.modified));
+}
+
+#[gpui::test]
+fn heading_navigation_and_scheme_primitives_work(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "story.md", SAMPLE_POST, "emacs");
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    // Jump to first and second headings using C-c ].
+    keys(&ed, cx, "ctrl-c ]");
+    let first_pos = ed.read_with(cx, |e, _| e.point());
+    let first_line = ed.read_with(cx, |e, _| {
+        e.active
+            .buffer
+            .line(e.active.buffer.line_index_at_byte(first_pos))
+            .1
+    });
+    assert_eq!(first_line, "# First Section");
+
+    keys(&ed, cx, "ctrl-c ]");
+    let second_pos = ed.read_with(cx, |e, _| e.point());
+    let second_line = ed.read_with(cx, |e, _| {
+        e.active
+            .buffer
+            .line(e.active.buffer.line_index_at_byte(second_pos))
+            .1
+    });
+    assert_eq!(second_line, "## Second Section");
+
+    keys(&ed, cx, "ctrl-c [");
+    assert_eq!(ed.read_with(cx, |e, _| e.point()), first_pos);
+
+    // Exercise Scheme reads & setters.
+    ed.update(cx, |e, cx| {
+        e.run_script(
+            "(begin
+               (prose-set-word-goal 600)
+               (prose-set-focus \"paragraph\")
+               (prose-set-lens \"rhythm\")
+               (prose-set-font-size 19))",
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    ed.read_with(cx, |e, _| {
+        let p = e.active.prose.as_ref().unwrap();
+        assert_eq!(p.view.word_goal, 600);
+        assert_eq!(p.view.focus, FocusMode::Paragraph);
+        assert_eq!(p.view.lens, ProseLens::Rhythm);
+        assert!((p.view.font_size.unwrap() - 19.0).abs() < 0.01);
+        assert_eq!(p.parsed.headings.len(), 2);
+        assert!(p.stats.words > 15);
+    });
+}
+
+#[gpui::test]
+fn prose_demo_opens_populated_showcase_buffer(cx: &mut TestAppContext) {
+    test_context(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+    ed.update(cx, |e, cx| e.run_script("(prose-demo)", cx));
+    settle(&ed, cx);
+
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "*Prose Demo*");
+        let p = e.active.prose.as_ref().expect("demo is in prose mode");
+        assert_eq!(p.view.word_goal, 400);
+        assert!(p.parsed.headings.len() >= 3);
+        assert!(p.parsed.footnotes.contains_key("1"));
+        assert!(p.parsed.footnotes.contains_key("2"));
+        assert!(p.stats.words > 150);
+        assert!(
+            e.active.modes.minor("spell-mode"),
+            "spell-mode should auto-enable in prose-mode"
+        );
+    });
+}
+
+#[gpui::test]
+fn prose_element_paints_cleanly_in_gpui_window(cx: &mut TestAppContext) {
+    test_context(cx);
+    let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+    let handle = vcx.window_handle();
+    vcx.simulate_window_resize(handle, gpui::size(px(1280.), px(800.)));
+    ed.update(vcx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+    ed.update(vcx, |e, cx| e.run_script_blocking("(prose-demo)", cx));
+    vcx.run_until_parked();
+
+    // Trigger full GPUI layout + prepaint + paint pass (catches lifecycle asserts
+    // such as calling `insert_hitbox` outside `prepaint`).
+    vcx.refresh().expect("initial prose paint");
+    vcx.run_until_parked();
+
+    // Also paint across every focus mode and craft lens.
+    for _ in 0..4 {
+        ed.update(vcx, |e, cx| {
+            e.dispatch_keystroke(&parse_keystroke("ctrl-c"), cx);
+            e.dispatch_keystroke(&parse_keystroke("ctrl-f"), cx);
+            e.dispatch_keystroke(&parse_keystroke("ctrl-c"), cx);
+            e.dispatch_keystroke(&parse_keystroke("ctrl-l"), cx);
+        });
+        vcx.refresh().expect("prose lens/focus repaint");
+        vcx.run_until_parked();
+    }
+
+    ed.read_with(vcx, |e, _| {
+        let geom = e
+            .prose_geom
+            .get(&e.selected_pane)
+            .expect("ProseElement populated pane geometry");
+        assert!(!geom.lines.is_empty());
+        assert!(!geom.targets.is_empty());
+        assert!(geom.toolbar_bounds.is_some());
+        assert!(geom.content_height > 0.0);
+    });
+}
+
+#[gpui::test]
+fn formatting_commands_toggle_headings_inline_and_blocks(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "draft.md", "Hello world", "emacs");
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    // Heading H2 toggle on and off.
+    keys(&ed, cx, "ctrl-c 2");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "## Hello world"
+    );
+    keys(&ed, cx, "ctrl-c 2");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Hello world"
+    );
+
+    // Bullet -> Task -> off.
+    keys(&ed, cx, "ctrl-c u");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "- Hello world"
+    );
+    keys(&ed, cx, "ctrl-c x");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "- [ ] Hello world"
+    );
+    keys(&ed, cx, "ctrl-c x");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Hello world"
+    );
+
+    // Select "world" and toggle bold on, then off.
+    ed.update(cx, |e, cx| {
+        e.active.selected_range = 6..11;
+        e.active.selection_reversed = false;
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::FormatBold),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Hello **world**"
+    );
+    ed.update(cx, |e, cx| {
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::FormatBold),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Hello world"
+    );
+
+    // Smart Backspace at start of a heading removes the hidden `# ` prefix in one press.
+    keys(&ed, cx, "ctrl-c 1");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "# Hello world"
+    );
+    ed.update(cx, |e, cx| {
+        e.move_to(2, cx);
+        e.apply_command(EditorCommand::DeleteBackwardChar, cx);
+    });
+    settle(&ed, cx);
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Hello world"
+    );
+}
+
+#[gpui::test]
+fn startup_buffer_prose_and_titlebar_menu_open_prose_tab(cx: &mut TestAppContext) {
+    test_context(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+
+    // Set `startup-buffer` to "prose" and open a new workspace tab (+ button).
+    cx.update(|cx| {
+        cx.global_mut::<crate::settings::Settings>().set(
+            "startup-buffer".into(),
+            crate::settings::OptionValue::Str("prose".into()),
+        );
+    });
+    ed.update(cx, |e, cx| e.new_workspace_tab(cx));
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.active.prose.is_some(),
+            "new tab should open in prose-mode"
+        );
+        assert_eq!(e.active.modes.major(), "prose-mode");
+        assert_eq!(e.active.name, "untitled.md");
+    });
+
+    // Also test choosing "Prose Writer" directly from the titlebar `+` menu.
+    ed.update(cx, |e, cx| {
+        e.new_workspace_tab_with_action(titlebar_menu::NewBufferMenuAction::NewProseBuffer, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.is_some());
+        assert_eq!(e.active.name, "untitled<2>.md");
+    });
+}
+
+#[gpui::test]
+fn prose_honors_global_font_size_and_per_buffer_text_scaling(cx: &mut TestAppContext) {
+    test_context(cx);
+    let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+    let handle = vcx.window_handle();
+    vcx.simulate_window_resize(handle, gpui::size(px(1000.), px(700.)));
+    ed.update(vcx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+    ed.update(vcx, |e, cx| {
+        e.prose_open_buffer("essay.md".into(), "A simple paragraph of prose.".into(), cx);
+    });
+    vcx.refresh().expect("paint at default font size");
+    vcx.run_until_parked();
+
+    let lh_initial = ed.read_with(vcx, |e, _| {
+        f32::from(e.prose_geom[&e.selected_pane].lines[0].line_height)
+    });
+
+    // Global font-size increase (`(set-option "font-size" 24)` / Settings / Cmd+=).
+    ed.update(vcx, |e, cx| {
+        e.run_script_blocking(r#"(set-option "font-size" 24)"#, cx);
+    });
+    vcx.refresh().expect("paint at 24px global font size");
+    vcx.run_until_parked();
+
+    let lh_larger = ed.read_with(vcx, |e, _| {
+        f32::from(e.prose_geom[&e.selected_pane].lines[0].line_height)
+    });
+    assert!(
+        lh_larger > lh_initial * 1.4,
+        "prose line height should grow with global font-size ({lh_initial} -> {lh_larger})"
+    );
+
+    // Per-buffer text-scale (`C-x C-+` / `prose-font-larger`).
+    ed.update(vcx, |e, cx| {
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::FontLarger),
+            cx,
+        );
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::FontLarger),
+            cx,
+        );
+    });
+    vcx.refresh().expect("paint after per-buffer zoom");
+    vcx.run_until_parked();
+
+    let lh_zoomed = ed.read_with(vcx, |e, _| {
+        f32::from(e.prose_geom[&e.selected_pane].lines[0].line_height)
+    });
+    assert!(
+        lh_zoomed > lh_larger,
+        "prose line height should grow with per-buffer text scaling ({lh_larger} -> {lh_zoomed})"
+    );
+}
+
+#[gpui::test]
+fn multiplexer_syncs_prose_mode_between_host_and_client(cx: &mut TestAppContext) {
+    use crate::multiplexer::protocol::{BufferKind, BufferSummary, ServerMsg, TextMeta};
+
+    test_context(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+
+    let summary = BufferSummary {
+        buf_id: 42,
+        name: "post.md".into(),
+        path: Some("/tmp/post.md".into()),
+        kind: BufferKind::Text,
+        major_mode: "prose-mode".into(),
+        special_mode: None,
+        modified: false,
+        read_only: false,
+        rev: 1,
+        size_hint: 15,
+    };
+
+    // Simulate a remote proxy doc created from a host buffer in prose-mode.
+    ed.update(cx, |e, cx| {
+        let mut doc = make_document("host:post.md".into(), None, "# Remote Prose\n");
+        doc.remote = Some(Box::new(multiplexer_client::RemoteDocHandle {
+            host_alias: "host".into(),
+            remote_buf_id: summary.buf_id,
+            remote_name: summary.name.clone(),
+            kind: BufferKind::Text,
+            rev: 1,
+            inflight: None,
+            pending: Vec::new(),
+            remote_peers: Vec::new(),
+            disconnected: false,
+            suppress_send: false,
+            last_sent_scroll: None,
+        }));
+        e.switch_to_doc(doc);
+        e.handle_remote_server_msg(
+            "host",
+            ServerMsg::TextSnapshot {
+                buf_id: 42,
+                rev: 1,
+                text: "# Remote Prose\n\nHello from host.".into(),
+                meta: Box::new(TextMeta {
+                    name: "post.md".into(),
+                    path: Some("/tmp/post.md".into()),
+                    major_mode: "prose-mode".into(),
+                    special_mode: None,
+                    modified: false,
+                    read_only: false,
+                    ..Default::default()
+                }),
+                decorations: Box::default(),
+            },
+            cx,
+        );
+    });
+
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.active.prose.is_some(),
+            "remote TextSnapshot with major_mode=prose-mode should attach ProseDoc"
+        );
+        assert_eq!(e.active.modes.major(), "prose-mode");
+        assert_eq!(e.active.prose.as_ref().unwrap().stats.words, 5);
+    });
+
+    // When the host flips back to raw Markdown, BufferUpdated detaches ProseDoc.
+    let mut raw_summary = summary.clone();
+    raw_summary.major_mode = "markdown".into();
+    ed.update(cx, |e, cx| {
+        e.handle_remote_server_msg(
+            "host",
+            ServerMsg::BufferUpdated {
+                summary: raw_summary,
+            },
+            cx,
+        );
+    });
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.active.prose.is_none(),
+            "BufferUpdated with major_mode=markdown should switch client back to raw Markdown"
+        );
+        assert_eq!(e.active.modes.major(), "markdown");
+    });
+}
