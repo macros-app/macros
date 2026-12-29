@@ -137,14 +137,14 @@ fuzz_target!(|input: FuzzInput| {
         }
     }
 
-    // 3. URL detector invariants: spans in bounds and non-empty URLs.
+    // 3. URL detector invariants: display-column spans in bounds and non-empty URLs.
     let url_sample: String = input.url_text.chars().take(1024).collect();
-    let char_len = url_sample.chars().count();
+    let display_width: usize = url_sample.chars().map(cell_width).sum();
     let urls = UrlDetector::detect_urls(&url_sample, 0);
     for u in urls {
         assert!(!u.url.is_empty());
         assert!(u.start_col <= u.end_col);
-        assert!(u.end_col < char_len);
+        assert!(u.end_col < display_width);
     }
 
     // 3b. OSC 66 text-sizing metadata parser invariants.
