@@ -1,7 +1,8 @@
 //! Bundled assets (icons), embedded at compile time and served to GPUI's SVG
 //! renderer. `window.paint_svg` resolves a path like `"icons/folder.svg"`
-//! through this source. Icons are Lucide (MIT) — single-stroke, so they render
-//! monochrome and tint with whatever color the element passes.
+//! through this source. Icons are Lucide (ISC License, with portions from
+//! Feather under MIT) — single-stroke, so they render monochrome and tint with
+//! whatever color the element passes.
 
 use std::borrow::Cow;
 use std::io::Read;
@@ -98,6 +99,7 @@ mod tests {
         assert!(registry.load("icons/laptop.svg").is_some());
         assert!(registry.load("icons/layers.svg").is_some());
         assert!(registry.load("icons/globe.svg").is_some());
+        assert!(registry.load("icons/network.svg").is_some());
         assert!(registry.load("icons/search.svg").is_some());
         assert!(registry.load("icons/plus.svg").is_some());
         assert!(registry.load("icons/zap-off.svg").is_some());

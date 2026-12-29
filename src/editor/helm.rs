@@ -831,6 +831,11 @@ impl Editor {
                     // helm M-x (help.scm): note the command for `C-x z`.
                     if function == "execute-command" {
                         self.emacs_note_mx(target);
+                        if !multiplexer_client::is_client_local_mx_command(target)
+                            && self.multiplexer_client_eval_command(target, Vec::new(), cx)
+                        {
+                            continue;
+                        }
                         if Self::is_new_term_command(target) {
                             self.split_right_for_minibuffer_open(cx);
                         }
@@ -842,6 +847,11 @@ impl Editor {
             }
             HelmAction::ExecuteCommand => {
                 self.note_command(&candidate);
+                if !multiplexer_client::is_client_local_mx_command(&candidate)
+                    && self.multiplexer_client_eval_command(&candidate, Vec::new(), cx)
+                {
+                    return;
+                }
                 if Self::is_new_term_command(&candidate) {
                     self.split_right_for_minibuffer_open(cx);
                 }

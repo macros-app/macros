@@ -295,7 +295,9 @@ pub(crate) fn doc_tab_tier(doc: &Document) -> BufferTabTier {
 }
 
 /// Classify a remote [`BufferSummary`] into its [`BufferTabTier`].
-fn remote_summary_tab_tier(summary: &crate::multiplexer::protocol::BufferSummary) -> BufferTabTier {
+pub(super) fn remote_summary_tab_tier(
+    summary: &crate::multiplexer::protocol::BufferSummary,
+) -> BufferTabTier {
     if matches!(
         summary.kind,
         crate::multiplexer::BufferKind::Grid | crate::multiplexer::BufferKind::Hex
@@ -819,6 +821,10 @@ pub enum TitlebarTabTarget {
         alias: String,
         buf_id: u64,
         remote_name: String,
+    },
+    RemoteTabGroup {
+        alias: String,
+        group_id: u64,
     },
     LocalProxy {
         full_name: String,
@@ -1459,7 +1465,7 @@ impl Editor {
     }
 
     /// Directory associated with `doc` (terminal CWD or file's parent directory).
-    fn doc_directory(&self, doc: &Document) -> Option<std::path::PathBuf> {
+    pub(super) fn doc_directory(&self, doc: &Document) -> Option<std::path::PathBuf> {
         if buffers::is_terminal_doc(doc)
             && doc.remote.is_none()
             && let Some(cwd) = self
@@ -1521,29 +1527,39 @@ impl Editor {
     ///   with `" (2)"`, … on duplicates) and its panes' live buffers in pane
     ///   creation order.
     pub(in crate::editor) fn tab_group_snapshots(&self) -> Vec<crate::script::TabGroupSnap> {
-        if self.workspace_tabs.is_empty() {
+        let local_count = self.local_workspace_tab_count();
+        if local_count == 0 {
             return Vec::new();
         }
-        let single_pane_single_ws = self.workspace_tabs.len() == 1 && self.panes.len() == 1;
+        let single_pane_single_ws =
+            local_count == 1 && self.active_remote_tab_group().is_none() && self.panes.len() == 1;
         if single_pane_single_ws {
             let buffers: Vec<String> = self
                 .docs()
                 .filter(|d| d.remote.is_none())
                 .map(|d| d.name.clone())
                 .collect();
+            let first_local_id = self
+                .workspace_tabs
+                .iter()
+                .find(|w| w.remote_group.is_none())
+                .map(|w| w.id)
+                .unwrap_or(1);
             return vec![crate::script::TabGroupSnap {
-                id: self.workspace_tabs[0].id,
+                id: first_local_id,
                 label: local_computer_label().to_string(),
                 active: true,
                 buffers,
             }];
         }
 
-        let mut raw_groups: Vec<(u64, String, bool, Vec<String>)> =
-            Vec::with_capacity(self.workspace_tabs.len());
+        let mut raw_groups: Vec<(u64, String, bool, Vec<String>)> = Vec::with_capacity(local_count);
         let mut label_counts: HashMap<String, usize> = HashMap::new();
 
         for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+            if ws.remote_group.is_some() {
+                continue;
+            }
             let is_active_ws = ws_idx == self.active_workspace_idx;
             let panes_slice = if is_active_ws { &self.panes } else { &ws.panes };
             if panes_slice.is_empty() {
@@ -1644,6 +1660,217 @@ impl Editor {
             let alias = &active_remote.host_alias;
             let conn = self.multiplexer_clients.connections.get(alias);
             let connected = conn.is_some_and(|c| c.connected);
+
+            // When the connected remote host advertises structured tab groups
+            // (multiple tab groups or any multi-pane split tab group), render
+            // one pill tab per remote tab group with stacked icons, directory
+            // label/subtitle, and a hover popover listing every pane — matching
+            // local multi-pane/multi-workspace mode.
+            if let Some(c) = conn
+                && c.connected
+                && c.has_structured_tab_groups()
+            {
+                let active_remote_gid = self
+                    .active_remote_tab_group()
+                    .filter(|(a, _)| *a == alias.as_str())
+                    .map(|(_, gid)| gid);
+                let fallback_active_gid = if active_remote_gid.is_none() {
+                    c.remote_tab_groups
+                        .iter()
+                        .filter(|g| {
+                            g.layout
+                                .find_buffer_pane(active_remote.remote_buf_id)
+                                .is_some()
+                        })
+                        .min_by_key(|g| !g.active)
+                        .map(|g| g.id)
+                } else {
+                    None
+                };
+
+                let mut tabs = Vec::new();
+                for group in &c.remote_tab_groups {
+                    let mut leaves = group.layout.leaves();
+                    leaves.sort_by_key(|&(pid, _)| pid);
+
+                    let ordered_panes: Vec<(
+                        usize,
+                        &crate::multiplexer::protocol::BufferSummary,
+                        Option<&Document>,
+                        BufferTabTier,
+                    )> = leaves
+                        .into_iter()
+                        .filter_map(|(pid, bid)| {
+                            let summary = c.remote_buffers.iter().find(|b| b.buf_id == bid)?;
+                            let proxy = self.docs().find(|d| {
+                                d.remote.as_deref().is_some_and(|r| {
+                                    r.host_alias == *alias && r.remote_buf_id == bid
+                                })
+                            });
+                            let tier = proxy
+                                .map(doc_tab_tier)
+                                .unwrap_or_else(|| remote_summary_tab_tier(summary));
+                            Some((pid, summary, proxy, tier))
+                        })
+                        .collect();
+                    if ordered_panes.is_empty() {
+                        continue;
+                    }
+
+                    let has_non_placeholder = ordered_panes
+                        .iter()
+                        .any(|(_, _, _, tier)| *tier != BufferTabTier::Placeholder);
+                    let visible_panes: Vec<_> = if has_non_placeholder {
+                        ordered_panes
+                            .into_iter()
+                            .filter(|(_, _, _, tier)| *tier != BufferTabTier::Placeholder)
+                            .collect()
+                    } else {
+                        ordered_panes
+                    };
+
+                    let any_primary = visible_panes
+                        .iter()
+                        .any(|(_, _, _, tier)| *tier == BufferTabTier::Primary);
+                    if !any_primary {
+                        continue;
+                    }
+
+                    let is_active_group = active_remote_gid
+                        .or(fallback_active_gid)
+                        .is_some_and(|gid| gid == group.id);
+
+                    let materialized_selected = self
+                        .workspace_tabs
+                        .iter()
+                        .enumerate()
+                        .find(|(_, w)| {
+                            w.remote_group
+                                .as_ref()
+                                .is_some_and(|(a, gid)| a == alias && *gid == group.id)
+                        })
+                        .map(|(ws_idx, ws)| {
+                            if ws_idx == self.active_workspace_idx {
+                                self.selected_pane
+                            } else {
+                                ws.selected_pane
+                            }
+                        });
+                    let focused_pane_id = materialized_selected
+                        .filter(|pid| visible_panes.iter().any(|(p, _, _, _)| p == pid))
+                        .or_else(|| {
+                            (is_active_group && active_remote_gid.is_none()).then(|| {
+                                visible_panes
+                                    .iter()
+                                    .find(|(_, s, _, _)| s.buf_id == active_remote.remote_buf_id)
+                                    .map(|(p, _, _, _)| *p)
+                            })?
+                        })
+                        .unwrap_or(group.selected_pane);
+
+                    let mut items = Vec::with_capacity(visible_panes.len());
+                    let mut any_modified = false;
+                    let mut any_unread = false;
+                    for &(pid, summary, proxy, _) in &visible_panes {
+                        let modified = proxy.map_or(summary.modified, |d| d.modified);
+                        let unread = proxy.is_some_and(|d| d.has_unread_completion);
+                        if modified {
+                            any_modified = true;
+                        }
+                        if unread {
+                            any_unread = true;
+                        }
+                        let icon = proxy
+                            .map(|d| self.tab_icon_for_doc(d))
+                            .unwrap_or_else(|| self.tab_icon_for_remote_summary(summary));
+                        items.push(TitlebarTabBufferItem {
+                            title: SharedString::from(summary.name.clone()),
+                            icon,
+                            active: pid == focused_pane_id,
+                            running: proxy.is_some_and(|d| self.doc_is_running(d)),
+                            unread,
+                            pane_id: Some(pid),
+                        });
+                    }
+
+                    let mut prioritized = visible_panes.clone();
+                    prioritized.sort_by_key(|&(pid, _, _, tier)| (tier, pid));
+
+                    let mut icon_order = visible_panes.clone();
+                    icon_order
+                        .sort_by_key(|&(pid, _, _, tier)| (pid != focused_pane_id, tier, pid));
+                    let icons: Vec<TabIcon> = icon_order
+                        .iter()
+                        .take(2)
+                        .map(|&(_, summary, proxy, _)| {
+                            proxy
+                                .map(|d| self.tab_icon_for_doc(d))
+                                .unwrap_or_else(|| self.tab_icon_for_remote_summary(summary))
+                        })
+                        .collect();
+
+                    let dir_path: Option<std::path::PathBuf> = group
+                        .directory
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| {
+                            prioritized.iter().find_map(|(_, s, _, _)| {
+                                s.path
+                                    .as_deref()
+                                    .and_then(|p| std::path::Path::new(p).parent())
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .map(std::path::Path::to_path_buf)
+                            })
+                        });
+
+                    let primary_icon = icons.first().copied().unwrap_or(TabIcon::File);
+                    let lead_name = &prioritized[0].1.name;
+                    let (label, subtitle) = if visible_panes.len() >= 2 {
+                        if let Some(dir) = &dir_path {
+                            let folder = dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| lead_name.clone());
+                            (
+                                SharedString::from(folder),
+                                Some(SharedString::from(shorten_home_path(dir))),
+                            )
+                        } else {
+                            (
+                                SharedString::from(lead_name.clone()),
+                                Some(SharedString::from(format!(
+                                    "{} panels",
+                                    visible_panes.len()
+                                ))),
+                            )
+                        }
+                    } else {
+                        (SharedString::from(lead_name.clone()), None)
+                    };
+
+                    tabs.push(TitlebarTab {
+                        label,
+                        subtitle,
+                        icon: primary_icon,
+                        icons,
+                        buffers: items,
+                        active: is_active_group,
+                        modified: any_modified,
+                        unread: any_unread,
+                        dimmed: false,
+                        target: TitlebarTabTarget::RemoteTabGroup {
+                            alias: alias.clone(),
+                            group_id: group.id,
+                        },
+                    });
+                }
+
+                return tabs;
+            }
+
             let mut tabs = Vec::new();
             let mut seen_remote_ids: HashSet<u64> = HashSet::new();
 
@@ -1726,7 +1953,9 @@ impl Editor {
             // Simple single-workspace, single-pane mode: preserve stable
             // document-id ordering across open Primary local buffers (files,
             // grids, hex, terminals, and interactive first-class tools).
-            let single_pane_single_ws = self.workspace_tabs.len() == 1 && self.panes.len() == 1;
+            let single_pane_single_ws = self.local_workspace_tab_count() == 1
+                && self.active_remote_tab_group().is_none()
+                && self.panes.len() == 1;
             if single_pane_single_ws {
                 let mut local_docs: Vec<&Document> = self
                     .docs()
@@ -1765,6 +1994,9 @@ impl Editor {
             let mut tabs = Vec::new();
 
             for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+                if ws.remote_group.is_some() {
+                    continue;
+                }
                 let is_active_ws = ws_idx == self.active_workspace_idx;
                 let (panes_slice, selected_pane) = if is_active_ws {
                     (&self.panes, self.selected_pane)
@@ -1906,6 +2138,9 @@ impl Editor {
             } => {
                 self.multiplexer_open_remote_buffer(alias, remote_name, cx);
             }
+            TitlebarTabTarget::RemoteTabGroup { alias, group_id } => {
+                self.multiplexer_open_remote_tab_group(alias, *group_id, None, cx);
+            }
         }
     }
 
@@ -1925,6 +2160,9 @@ impl Editor {
                 full_name: name, ..
             } => {
                 self.kill_buffer_named_confirming(name, cx);
+            }
+            TitlebarTabTarget::RemoteTabGroup { alias, group_id } => {
+                self.multiplexer_close_remote_tab_group(alias, *group_id, cx);
             }
             TitlebarTabTarget::Remote {
                 alias,
@@ -1995,6 +2233,26 @@ impl Editor {
             TitlebarTabTarget::Remote {
                 alias, remote_name, ..
             } => self.remote_buffer_context_target(alias, remote_name),
+            TitlebarTabTarget::RemoteTabGroup { alias, group_id } => {
+                let remote_name = self
+                    .multiplexer_clients
+                    .connections
+                    .get(alias)
+                    .and_then(|c| {
+                        let g = c.remote_tab_groups.iter().find(|g| g.id == *group_id)?;
+                        let leaves = g.layout.leaves();
+                        let bid = leaves
+                            .iter()
+                            .find(|&&(pid, _)| pid == g.selected_pane)
+                            .or_else(|| leaves.first())
+                            .map(|&(_, bid)| bid)?;
+                        c.remote_buffers
+                            .iter()
+                            .find(|b| b.buf_id == bid)
+                            .map(|b| b.name.clone())
+                    });
+                remote_name.and_then(|n| self.remote_buffer_context_target(alias, &n))
+            }
             TitlebarTabTarget::LocalProxy {
                 full_name,
                 remote_name,
@@ -2057,6 +2315,12 @@ impl Editor {
         self.buffer_switcher_fold();
         match host_alias {
             None => {
+                if self.active_remote_tab_group().is_some()
+                    && let Some(local_ws_id) = self.preferred_local_workspace_id()
+                {
+                    self.switch_workspace_tab(local_ws_id, cx);
+                    return;
+                }
                 let local_name = if self.active.remote.is_some() {
                     self.docs()
                         .find(|d| d.remote.is_none() && doc_tab_tier(d) == BufferTabTier::Primary)
@@ -2083,6 +2347,19 @@ impl Editor {
                     .get(alias)
                     .is_some_and(|c| c.connected);
                 if conn_connected {
+                    // When the remote host advertises structured tab groups,
+                    // switch straight into its preferred remote tab group
+                    // (recreating its split-pane layout on the client).
+                    if let Some(gid) = self
+                        .multiplexer_clients
+                        .connections
+                        .get(alias)
+                        .filter(|c| c.has_structured_tab_groups())
+                        .and_then(|c| c.preferred_tab_group_id())
+                        && self.multiplexer_open_remote_tab_group(alias, gid, None, cx)
+                    {
+                        return;
+                    }
                     // Prefer the most recently visited Primary proxy buffer for this host.
                     let existing_proxy = self
                         .docs()
@@ -2653,6 +2930,8 @@ mod tests {
                         },
                     )
                     .collect(),
+                remote_tab_groups: Vec::new(),
+                last_active_remote_group_id: None,
                 connected: true,
                 last_error: None,
             },
@@ -2673,6 +2952,7 @@ mod tests {
                 remote_peers: Vec::new(),
                 disconnected: false,
                 suppress_send: false,
+                last_sent_scroll: None,
             },
         ));
         doc
@@ -3193,6 +3473,8 @@ mod tests {
                             size_hint: 0,
                         },
                     ],
+                    remote_tab_groups: Vec::new(),
+                    last_active_remote_group_id: None,
                     connected: true,
                     last_error: None,
                 },

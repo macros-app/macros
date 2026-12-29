@@ -163,6 +163,88 @@ pub struct BufferSummary {
     pub size_hint: usize,
 }
 
+/// Recursive binary split-pane layout tree for a host workspace tab group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WirePaneLayout {
+    Leaf {
+        pane_id: usize,
+        buf_id: BufferId,
+    },
+    Split {
+        /// `true` = stacked top/bottom (`SplitAxis::Vertical`);
+        /// `false` = side by side (`SplitAxis::Horizontal`).
+        vertical: bool,
+        /// Fraction `[0.1, 0.9]` of extent given to child `a`.
+        ratio: f32,
+        a: Box<WirePaneLayout>,
+        b: Box<WirePaneLayout>,
+    },
+}
+
+impl WirePaneLayout {
+    /// In-order `(pane_id, buf_id)` leaves of this split tree.
+    pub fn leaves(&self) -> Vec<(usize, BufferId)> {
+        let mut out = Vec::new();
+        self.collect_leaves(&mut out);
+        out
+    }
+
+    fn collect_leaves(&self, out: &mut Vec<(usize, BufferId)>) {
+        match self {
+            Self::Leaf { pane_id, buf_id } => out.push((*pane_id, *buf_id)),
+            Self::Split { a, b, .. } => {
+                a.collect_leaves(out);
+                b.collect_leaves(out);
+            }
+        }
+    }
+
+    /// Number of leaf panes in this layout tree.
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 1,
+            Self::Split { a, b, .. } => a.leaf_count() + b.leaf_count(),
+        }
+    }
+
+    /// Whether this layout tree contains `pane_id`.
+    pub fn contains_pane(&self, pane_id: usize) -> bool {
+        match self {
+            Self::Leaf { pane_id: id, .. } => *id == pane_id,
+            Self::Split { a, b, .. } => a.contains_pane(pane_id) || b.contains_pane(pane_id),
+        }
+    }
+
+    /// First pane displaying `buf_id`, if present.
+    pub fn find_buffer_pane(&self, buf_id: BufferId) -> Option<usize> {
+        match self {
+            Self::Leaf {
+                pane_id,
+                buf_id: id,
+            } => (*id == buf_id).then_some(*pane_id),
+            Self::Split { a, b, .. } => a
+                .find_buffer_pane(buf_id)
+                .or_else(|| b.find_buffer_pane(buf_id)),
+        }
+    }
+}
+
+/// One workspace tab group on the host, including its split-pane layout tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireTabGroup {
+    pub id: u64,
+    pub active: bool,
+    pub selected_pane: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_pane: Option<usize>,
+    pub layout: WirePaneLayout,
+    /// Workspace directory (e.g. from terminal CWD or lead file parent) used to
+    /// label multi-pane tab groups consistently with the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+}
+
 /// Host session summary returned by `GET /v1/session`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -1100,10 +1182,70 @@ pub enum ClientMsg {
         buf_id: BufferId,
         name: String,
     },
+    /// Synchronize a buffer's scroll position from client to host.
+    BufferScroll {
+        buf_id: BufferId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_group_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<usize>,
+        /// Top visible line/row (fractional lines for text/special, top row for
+        /// hex, or vertical scroll pixels for grid).
+        top_line: f32,
+        /// Optional horizontal scroll offset in pixels (text/grid).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        h_scroll: Option<f32>,
+    },
+    /// Split a pane inside a host workspace tab group.
+    SplitPane {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_group_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buf_id: Option<BufferId>,
+        /// `true` = stacked top/bottom (`SplitAxis::Vertical`);
+        /// `false` = side by side (`SplitAxis::Horizontal`).
+        vertical: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratio: Option<f32>,
+        /// What to place in the newly created split pane: `"same"` / `"clone"`,
+        /// `"new"` / `"empty"`, `"term"` / `"terminal"`, `"scratch"`, or
+        /// `None` / `"default"` (use host's split action).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+    },
+    /// Close a split pane inside a host workspace tab group.
+    ClosePane {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_group_id: Option<u64>,
+        pane_id: usize,
+    },
+    /// Create a new workspace tab group on the host (e.g. from the client's
+    /// title-bar `+` button or `+` hold-click new-buffer menu).
+    NewTabGroup {
+        /// Initial buffer action: `"terminal"`, `"empty"`, `"grid"`,
+        /// `"scratch"`, `"welcome"`, `"program"`, `"command"`, or `None`
+        /// (honor host's `startup-buffer` setting).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+    },
     EvalCommand {
         command: String,
         #[serde(default)]
         args: Vec<String>,
+        /// Optional remote buffer ID the client is currently viewing so
+        /// `(current-buffer)` / `(project-directory)` resolve on the host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buf_id: Option<BufferId>,
+        /// Optional remote tab group ID so commands opening panes (such as
+        /// `compile`) split inside that tab group on the host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_group_id: Option<u64>,
     },
     Ping {
         seq: u64,
@@ -1129,6 +1271,13 @@ pub enum ServerMsg {
     },
     BufferList {
         buffers: Vec<BufferSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tab_groups: Vec<WireTabGroup>,
+    },
+    /// Broadcast to `"tab_groups"`-capable clients whenever the host's
+    /// workspace tab groups or split-pane layouts change.
+    TabGroupsUpdated {
+        tab_groups: Vec<WireTabGroup>,
     },
     BufferAdded {
         summary: BufferSummary,
@@ -1264,8 +1413,14 @@ pub enum ServerMsg {
         buf_id: BufferId,
         kind: PromptKind,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial: Option<String>,
         #[serde(default)]
         candidates: Vec<String>,
+    },
+    /// Status/echo message produced by a remote `EvalCommand`.
+    Echo {
+        message: String,
     },
     /// Open or refresh a remote transient popup menu for the requesting client.
     TransientOpen {
@@ -1554,6 +1709,7 @@ mod tests {
             buf_id: 5,
             kind: PromptKind::Choice,
             prompt: "Checkout: ".into(),
+            initial: None,
             candidates: vec!["main".into(), "feat/ios".into()],
         };
         let choice_json = serde_json::to_value(&choice_msg).unwrap();
@@ -1735,10 +1891,93 @@ mod tests {
                 },
                 window: GridViewportData::default(),
             },
+            ServerMsg::BufferList {
+                buffers: vec![],
+                tab_groups: vec![WireTabGroup {
+                    id: 1,
+                    active: true,
+                    selected_pane: 1,
+                    zoomed_pane: None,
+                    layout: WirePaneLayout::Split {
+                        vertical: false,
+                        ratio: 0.5,
+                        a: Box::new(WirePaneLayout::Leaf {
+                            pane_id: 0,
+                            buf_id: 10,
+                        }),
+                        b: Box::new(WirePaneLayout::Leaf {
+                            pane_id: 1,
+                            buf_id: 20,
+                        }),
+                    },
+                    directory: Some("/work/macros".into()),
+                }],
+            },
+            ServerMsg::TabGroupsUpdated {
+                tab_groups: vec![WireTabGroup {
+                    id: 2,
+                    active: false,
+                    selected_pane: 0,
+                    zoomed_pane: Some(0),
+                    layout: WirePaneLayout::Leaf {
+                        pane_id: 0,
+                        buf_id: 30,
+                    },
+                    directory: None,
+                }],
+            },
+            ServerMsg::Echo {
+                message: "Compilation finished".into(),
+            },
         ];
         for m in server_msgs {
             let s = serde_json::to_string(&m).unwrap();
             assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), m);
+        }
+
+        // Legacy `BufferList` JSON without `tab_groups` still deserializes cleanly.
+        let legacy_bl: ServerMsg =
+            serde_json::from_str(r#"{"type":"buffer_list","buffers":[]}"#).unwrap();
+        assert!(
+            matches!(legacy_bl, ServerMsg::BufferList { buffers, tab_groups } if buffers.is_empty() && tab_groups.is_empty())
+        );
+
+        // ClientMsg tab-group & pane mutation round-trips.
+        let layout_msgs = [
+            ClientMsg::SplitPane {
+                tab_group_id: Some(1),
+                pane_id: Some(0),
+                buf_id: Some(10),
+                vertical: false,
+                ratio: Some(0.5),
+                action: Some("term".into()),
+            },
+            ClientMsg::ClosePane {
+                tab_group_id: Some(1),
+                pane_id: 1,
+            },
+            ClientMsg::NewTabGroup {
+                action: Some("terminal".into()),
+                arg: None,
+                directory: Some("/tmp".into()),
+            },
+            ClientMsg::BufferScroll {
+                buf_id: 10,
+                tab_group_id: Some(1),
+                pane_id: Some(0),
+                top_line: 24.5,
+                h_scroll: Some(12.0),
+            },
+            ClientMsg::EvalCommand {
+                command: "compile".into(),
+                args: vec![],
+                buf_id: Some(10),
+                tab_group_id: Some(1),
+            },
+        ];
+        for m in layout_msgs {
+            let s = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), m);
         }
     }
 }

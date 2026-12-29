@@ -25,7 +25,7 @@ use super::config::format_pair_uri;
 use super::protocol::{
     BIN_TAG_TERM_INPUT, BufferSummary, ClientMsg, CursorState, ErrorCode, PairExchangeRequest,
     PairExchangeResponse, ServerMsg, SessionInfo, SpecialInput, UploadResponse, ViewportHint,
-    WireTermDelta, decode_binary_frame, encode_server_ws_message,
+    WireTabGroup, WireTermDelta, decode_binary_frame, encode_server_ws_message,
 };
 use super::tokens::PairedTokenStore;
 use super::transport::{
@@ -179,10 +179,19 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "lsp".into(),
             "prompts".into(),
             "transients".into(),
+            "tab_groups".into(),
             "deflate".into(),
         ]
     }
     fn list_buffers(&self) -> Vec<BufferSummary>;
+    /// Current host workspace tab groups and their split-pane layouts.
+    fn list_tab_groups(&self) -> Vec<WireTabGroup> {
+        Vec::new()
+    }
+    /// Atomically snapshot both buffers and workspace tab groups together.
+    fn list_buffers_and_tab_groups(&self) -> (Vec<BufferSummary>, Vec<WireTabGroup>) {
+        (self.list_buffers(), self.list_tab_groups())
+    }
     /// Subscribe `client_id` to `buf_id` and return the initial snapshot (or
     /// incremental catch-up frames if `last_seen_rev` is in the revision ring).
     fn subscribe(
@@ -294,9 +303,19 @@ impl ClientOutbox {
         if inner.closed {
             return false;
         }
-        // Coalesce latest-wins frames (`PresenceUpdate`, `DecorationsDelta`) and
-        // merge incremental `TermOutput` rows when queued ahead.
+        // Coalesce latest-wins frames (`PresenceUpdate`, `DecorationsDelta`,
+        // `TabGroupsUpdated`) and merge incremental `TermOutput` rows when queued ahead.
         match msg {
+            ServerMsg::TabGroupsUpdated { .. } => {
+                if let Some(i) = inner
+                    .frames
+                    .iter()
+                    .rposition(|m| matches!(m, ServerMsg::TabGroupsUpdated { .. }))
+                {
+                    inner.frames[i] = msg;
+                    return true;
+                }
+            }
             ServerMsg::PresenceUpdate { buf_id, .. } => {
                 if let Some(i) = inner.frames.iter().position(
                     |m| matches!(m, ServerMsg::PresenceUpdate { buf_id: b, .. } if *b == buf_id),
@@ -395,6 +414,7 @@ struct ClientSlot {
     peer_label: String,
     permissions: PeerPermissions,
     paired_token_id: Option<String>,
+    allow_tab_groups: bool,
     subscriptions: HashSet<BufferId>,
     outbox: Arc<ClientOutbox>,
     connected_since: Instant,
@@ -432,7 +452,14 @@ impl MultiplexerHub {
         permissions: PeerPermissions,
         allow_deflate: bool,
     ) -> Result<(ClientId, Arc<ClientOutbox>), ()> {
-        self.register_client_with_token(client_name, peer_label, permissions, None, allow_deflate)
+        self.register_client_with_token(
+            client_name,
+            peer_label,
+            permissions,
+            None,
+            allow_deflate,
+            false,
+        )
     }
 
     pub(crate) fn register_client_with_token(
@@ -442,6 +469,7 @@ impl MultiplexerHub {
         permissions: PeerPermissions,
         paired_token_id: Option<String>,
         _allow_deflate: bool,
+        allow_tab_groups: bool,
     ) -> Result<(ClientId, Arc<ClientOutbox>), ()> {
         let mut guard = self.clients.lock().unwrap();
         if guard.len() >= MAX_CLIENTS {
@@ -457,6 +485,7 @@ impl MultiplexerHub {
                 peer_label,
                 permissions,
                 paired_token_id,
+                allow_tab_groups,
                 subscriptions: HashSet::new(),
                 outbox: outbox.clone(),
                 connected_since: Instant::now(),
@@ -566,6 +595,26 @@ impl MultiplexerHub {
             .filter(|c| c.subscriptions.contains(&buf_id) && exclude_client != Some(c.client_id))
             .map(|c| c.outbox.clone())
             .collect();
+        for outbox in targets {
+            let _ = outbox.try_push(msg.clone());
+        }
+    }
+
+    /// Broadcast updated host workspace tab groups to all connected clients
+    /// that advertised the `"tab_groups"` capability during `Hello`.
+    pub fn broadcast_tab_groups(&self, tab_groups: Vec<WireTabGroup>) {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.allow_tab_groups)
+            .map(|c| c.outbox.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let msg = ServerMsg::TabGroupsUpdated { tab_groups };
         for outbox in targets {
             let _ = outbox.try_push(msg.clone());
         }
@@ -1630,7 +1679,7 @@ fn serve_websocket(
         .get_ref()
         .inner
         .set_read_timeout(Some(Duration::from_secs(10)));
-    let (client_name, allow_deflate) = match ws.read() {
+    let (client_name, allow_deflate, allow_tab_groups) = match ws.read() {
         Ok(Message::Text(txt)) => match serde_json::from_str::<ClientMsg>(&txt) {
             Ok(ClientMsg::Hello {
                 protocol_min,
@@ -1653,7 +1702,8 @@ fn serve_websocket(
                     return;
                 }
                 let deflate = capabilities.iter().any(|c| c == "deflate");
-                (client_name, deflate)
+                let tab_groups = capabilities.iter().any(|c| c == "tab_groups");
+                (client_name, deflate, tab_groups)
             }
             _ => {
                 let _ = ws.close();
@@ -1669,6 +1719,7 @@ fn serve_websocket(
         perms.clone(),
         paired_token_id,
         allow_deflate,
+        allow_tab_groups,
     ) else {
         let err = ServerMsg::Error {
             code: ErrorCode::Forbidden,
@@ -1839,8 +1890,10 @@ fn dispatch_client_msg(
             let _ = outbox.try_push(ServerMsg::Pong { seq });
         }
         ClientMsg::ListBuffers => {
+            let (buffers, tab_groups) = backend.list_buffers_and_tab_groups();
             let _ = outbox.try_push(ServerMsg::BufferList {
-                buffers: backend.list_buffers(),
+                buffers,
+                tab_groups,
             });
         }
         ClientMsg::Subscribe {
@@ -1891,6 +1944,10 @@ fn dispatch_client_msg(
                 | ClientMsg::TermMouse { .. }
                 | ClientMsg::TermFocus { .. }
                 | ClientMsg::SpawnTerminal { .. }
+                | ClientMsg::BufferScroll { .. }
+                | ClientMsg::SplitPane { .. }
+                | ClientMsg::ClosePane { .. }
+                | ClientMsg::NewTabGroup { .. }
                 | ClientMsg::PromptResponse { .. }
                 | ClientMsg::TransientInvoke { .. }
                 | ClientMsg::TransientDismiss { .. }

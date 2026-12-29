@@ -533,6 +533,20 @@ impl Editor {
         if deliberate && self.switch_to_other_tab_group_for_buffer(name, true, cx) {
             return;
         }
+        // When currently viewing a remote tab group workspace and deliberately
+        // switching to a local buffer not shown in any local pane, return to a
+        // local workspace tab first so the remote tab group's split is preserved.
+        if deliberate
+            && self.active_remote_tab_group().is_some()
+            && self.doc_by_name(name).is_some_and(|d| d.remote.is_none())
+            && let Some(local_ws_id) = self.preferred_local_workspace_id()
+        {
+            self.switch_workspace_tab(local_ws_id, cx);
+            if self.active.name == name {
+                cx.notify();
+                return;
+            }
+        }
         self.switch_to_buffer_in_current_pane(name, deliberate, cx);
     }
 

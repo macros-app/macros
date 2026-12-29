@@ -1365,6 +1365,7 @@ impl Editor {
         {
             let len = h.data.len();
             h.view.scroll(rows as isize, len);
+            self.multiplexer_client_sync_pane_scroll(pane);
             cx.notify();
         }
         true

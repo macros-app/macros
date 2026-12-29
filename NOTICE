@@ -17,6 +17,17 @@ They therefore carry no separate license — like the rest of Macros they are
 covered by the MIT License. They are named here only to credit the projects
 that inspired them.
 
+## Lucide icons
+
+Macros bundles UI SVG icons from **Lucide** (<https://lucide.dev>,
+<https://github.com/lucide-icons/lucide>) under `assets/icons/`. Lucide is
+licensed under the **ISC License**:
+
+- Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part
+  of Feather (**MIT License**).
+- All other copyright (c) for Lucide are held by Lucide Contributors 2026
+  (**ISC License**).
+
 ## Lilex font
 
 Macros bundles the **Lilex** typeface (Copyright 2019 The Lilex Project

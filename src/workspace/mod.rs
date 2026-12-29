@@ -692,24 +692,19 @@ impl Render for Workspace {
             if let Some(pill) = update_pill {
                 row = row.child(pill);
             }
-            if !buffer_switcher.trigger_remote {
-                let mut new_tab_slot = div()
-                    .occlude()
-                    .flex_none()
-                    .relative()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .child(self.render_new_workspace_tab_button(&new_buffer_menu, colors, cx));
-                if new_buffer_menu.open {
-                    new_tab_slot = new_tab_slot.child(self.render_new_buffer_menu(
-                        &new_buffer_menu,
-                        colors,
-                        cx,
-                    ));
-                }
-                row = row.child(new_tab_slot);
+            let mut new_tab_slot = div()
+                .occlude()
+                .flex_none()
+                .relative()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(self.render_new_workspace_tab_button(&new_buffer_menu, colors, cx));
+            if new_buffer_menu.open {
+                new_tab_slot =
+                    new_tab_slot.child(self.render_new_buffer_menu(&new_buffer_menu, colors, cx));
             }
+            row = row.child(new_tab_slot);
             if cfg!(target_os = "windows") {
                 row = row.child(
                     div()

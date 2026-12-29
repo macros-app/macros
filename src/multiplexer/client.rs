@@ -518,7 +518,7 @@ fn complete_hello_handshake(
         protocol_min: super::PROTOCOL_MIN_VERSION,
         protocol_max: super::PROTOCOL_VERSION,
         client_name: client_name.to_string(),
-        capabilities: vec!["deflate".to_string()],
+        capabilities: vec!["deflate".to_string(), "tab_groups".to_string()],
     };
     let json = serde_json::to_string(&hello).map_err(|e| format!("serialize Hello: {e}"))?;
     ws.send(Message::Text(json))

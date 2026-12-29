@@ -31,9 +31,9 @@ use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta,
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
     RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, ViewportHint, WireCellStyle,
-    WireDiagnostic, WireGridCell, WireLineImage, WireTermDelta, WireTermImagePlacement,
-    WireTermPromptMark, WireTermRow, WireTermSearchMatch, WireTermSnapshot, WireTransientColumn,
-    WireTransientRow, parse_transient_switch,
+    WireDiagnostic, WireGridCell, WireLineImage, WirePaneLayout, WireTabGroup, WireTermDelta,
+    WireTermImagePlacement, WireTermPromptMark, WireTermRow, WireTermSearchMatch, WireTermSnapshot,
+    WireTransientColumn, WireTransientRow, parse_transient_switch,
 };
 use crate::multiplexer::server::{
     ActivePairing, ConnectedClientInfo, MultiplexerBackend, MultiplexerHub, MultiplexerServer,
@@ -64,6 +64,8 @@ type ReadBytesResult = Result<(Vec<u8>, usize), (ErrorCode, String)>;
 /// Work a background `MultiplexerServer` thread asks the GPUI foreground [`Editor`] to do.
 pub(crate) enum MultiplexerHostRequest {
     ListBuffers(Sender<Vec<BufferSummary>>),
+    ListTabGroups(Sender<Vec<WireTabGroup>>),
+    ListBuffersAndTabGroups(Sender<(Vec<BufferSummary>, Vec<WireTabGroup>)>),
     Subscribe {
         client_id: ClientId,
         buf_id: BufferId,
@@ -115,12 +117,16 @@ enum PendingRemotePrompt {
     Minibuffer {
         client_id: ClientId,
         buf_id: BufferId,
+        tab_group_id: Option<u64>,
+        allow_layout_changes: bool,
         kind: PromptKind,
         callback: String,
     },
     HelmChoice {
         client_id: ClientId,
         buf_id: BufferId,
+        tab_group_id: Option<u64>,
+        allow_layout_changes: bool,
         candidate_callbacks: HashMap<String, String>,
         default_callback: String,
         execute_command: bool,
@@ -172,6 +178,12 @@ pub(crate) struct HostSyncStore {
     /// Active remote transient menus (`transient_id -> PendingRemoteTransient`).
     pending_transients: HashMap<u64, PendingRemoteTransient>,
     next_transient_id: u64,
+    /// Allowed buffer IDs already announced to connected clients via `BufferList`
+    /// or `BufferAdded`, so `TabGroupsUpdated` never references an unannounced buffer.
+    announced_buffers: HashSet<BufferId>,
+    /// Last workspace tab-group snapshot broadcast via `TabGroupsUpdated`
+    /// (used to avoid redundant broadcasts on non-layout updates).
+    last_broadcast_tab_groups: Option<Vec<WireTabGroup>>,
     /// Guard flag: while applying a remote edit on the foreground, suppress
     /// re-broadcasting it as a host-originated edit.
     suppress_host_broadcast: bool,
@@ -212,6 +224,8 @@ impl HostSyncStore {
             next_prompt_id: 1,
             pending_transients: HashMap::new(),
             next_transient_id: 1,
+            announced_buffers: HashSet::new(),
+            last_broadcast_tab_groups: None,
             suppress_host_broadcast: false,
         }
     }
@@ -315,6 +329,16 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
 
     fn list_buffers(&self) -> Vec<BufferSummary> {
         self.ask(MultiplexerHostRequest::ListBuffers)
+            .unwrap_or_default()
+    }
+
+    fn list_tab_groups(&self) -> Vec<WireTabGroup> {
+        self.ask(MultiplexerHostRequest::ListTabGroups)
+            .unwrap_or_default()
+    }
+
+    fn list_buffers_and_tab_groups(&self) -> (Vec<BufferSummary>, Vec<WireTabGroup>) {
+        self.ask(MultiplexerHostRequest::ListBuffersAndTabGroups)
             .unwrap_or_default()
     }
 
@@ -540,12 +564,18 @@ impl Editor {
             TerminalResizePolicy::parse(settings.multiplexer_terminal_resize_policy());
         let extra_excludes = settings.multiplexer_exclude_patterns().to_string();
 
-        let sync = Arc::new(Mutex::new(HostSyncStore::new(
+        let mut sync_store = HostSyncStore::new(
             host_name,
             self.process_cwd.clone(),
             &extra_excludes,
             resize_policy,
-        )));
+        );
+        for doc in std::iter::once(&self.active).chain(self.inactive.iter()) {
+            if sync_store.is_buffer_allowed(doc) {
+                sync_store.announced_buffers.insert(doc.id);
+            }
+        }
+        let sync = Arc::new(Mutex::new(sync_store));
         let hub = Arc::new(MultiplexerHub::new());
         let backend: Arc<dyn MultiplexerBackend> = Arc::new(EditorMultiplexerBackend {
             sync: sync.clone(),
@@ -605,11 +635,14 @@ impl Editor {
         }
         if share {
             if let Some(summary) = self.multiplexer_summary_for_id(buf_id) {
+                host.sync.lock().unwrap().announced_buffers.insert(buf_id);
                 hub.broadcast_all(ServerMsg::BufferAdded { summary });
             }
         } else {
+            host.sync.lock().unwrap().announced_buffers.remove(&buf_id);
             hub.broadcast_all(ServerMsg::BufferRemoved { buf_id });
         }
+        self.multiplexer_host_on_tab_groups_changed();
         self.multiplexer_ui_changed(cx);
         true
     }
@@ -957,7 +990,9 @@ impl Editor {
         if let Some(summary) = self.multiplexer_summary_for_id(buf_id)
             && let Some(host) = &self.multiplexer_host
         {
+            host.sync.lock().unwrap().announced_buffers.insert(buf_id);
             host.hub.broadcast_all(ServerMsg::BufferAdded { summary });
+            self.multiplexer_host_on_tab_groups_changed();
         }
     }
 
@@ -971,9 +1006,49 @@ impl Editor {
 
     pub(super) fn multiplexer_host_on_buffer_removed(&self, buf_id: BufferId) {
         if let Some(host) = &self.multiplexer_host {
-            host.sync.lock().unwrap().buffers.remove(&buf_id);
+            {
+                let mut sync = host.sync.lock().unwrap();
+                sync.buffers.remove(&buf_id);
+                sync.announced_buffers.remove(&buf_id);
+            }
             host.hub.broadcast_all(ServerMsg::BufferRemoved { buf_id });
+            self.multiplexer_host_on_tab_groups_changed();
         }
+    }
+
+    /// Broadcast updated workspace tab groups to `"tab_groups"`-capable clients
+    /// whenever the host's tab groups or split-pane layouts actually changed.
+    pub(super) fn multiplexer_host_on_tab_groups_changed(&self) {
+        let Some(host) = &self.multiplexer_host else {
+            return;
+        };
+        let tab_groups = self.multiplexer_list_tab_groups();
+        let mut missing_bufs: Vec<BufferId> = Vec::new();
+        {
+            let mut sync = host.sync.lock().unwrap();
+            if sync.suppress_host_broadcast {
+                return;
+            }
+            for g in &tab_groups {
+                for (_, buf_id) in g.layout.leaves() {
+                    if sync.announced_buffers.insert(buf_id) {
+                        missing_bufs.push(buf_id);
+                    }
+                }
+            }
+            if missing_bufs.is_empty()
+                && sync.last_broadcast_tab_groups.as_ref() == Some(&tab_groups)
+            {
+                return;
+            }
+            sync.last_broadcast_tab_groups = Some(tab_groups.clone());
+        }
+        for buf_id in missing_bufs {
+            if let Some(summary) = self.multiplexer_summary_for_id(buf_id) {
+                host.hub.broadcast_all(ServerMsg::BufferAdded { summary });
+            }
+        }
+        host.hub.broadcast_tab_groups(tab_groups);
     }
 
     pub(super) fn doc_by_name(&self, name: &str) -> Option<&Document> {
@@ -995,6 +1070,15 @@ impl Editor {
             MultiplexerHostRequest::ListBuffers(reply) => {
                 let list = self.multiplexer_list_buffers();
                 let _ = reply.send(list);
+            }
+            MultiplexerHostRequest::ListTabGroups(reply) => {
+                let groups = self.multiplexer_list_tab_groups();
+                let _ = reply.send(groups);
+            }
+            MultiplexerHostRequest::ListBuffersAndTabGroups(reply) => {
+                let list = self.multiplexer_list_buffers();
+                let groups = self.multiplexer_list_tab_groups();
+                let _ = reply.send((list, groups));
             }
             MultiplexerHostRequest::Subscribe {
                 client_id,
@@ -1116,6 +1200,127 @@ impl Editor {
             if sync.is_buffer_allowed(doc) {
                 out.push(self.multiplexer_summary_of(doc, sync.current_rev(doc.id)));
             }
+        }
+        out
+    }
+
+    fn build_wire_pane_layout(
+        &self,
+        layout: &WindowLayout,
+        panes: &[Pane],
+        sync: &HostSyncStore,
+        is_active_ws: bool,
+    ) -> Option<WirePaneLayout> {
+        match layout {
+            WindowLayout::Leaf(pane_id) => {
+                let buf_name = if is_active_ws && *pane_id == self.selected_pane {
+                    self.active.name.as_str()
+                } else {
+                    panes.iter().find(|p| p.id == *pane_id)?.buffer.as_str()
+                };
+                let doc = self.doc_by_name(buf_name)?;
+                if !sync.is_buffer_allowed(doc) {
+                    return None;
+                }
+                Some(WirePaneLayout::Leaf {
+                    pane_id: *pane_id,
+                    buf_id: doc.id,
+                })
+            }
+            WindowLayout::Split {
+                axis, ratio, a, b, ..
+            } => {
+                let wa = self.build_wire_pane_layout(a, panes, sync, is_active_ws);
+                let wb = self.build_wire_pane_layout(b, panes, sync, is_active_ws);
+                match (wa, wb) {
+                    (Some(a), Some(b)) => Some(WirePaneLayout::Split {
+                        vertical: axis.is_vertical(),
+                        ratio: *ratio,
+                        a: Box::new(a),
+                        b: Box::new(b),
+                    }),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    /// Snapshot all local host workspace tab groups and their split-pane layouts,
+    /// pruning any excluded/private buffers.
+    pub(super) fn multiplexer_list_tab_groups(&self) -> Vec<WireTabGroup> {
+        let Some(host) = &self.multiplexer_host else {
+            return Vec::new();
+        };
+        let sync = host.sync.lock().unwrap();
+        let mut out = Vec::new();
+        for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+            // Never re-export remote tab groups hosted on another machine.
+            if ws.remote_group.is_some() {
+                continue;
+            }
+            let is_active_ws = ws_idx == self.active_workspace_idx;
+            let (layout_ref, panes_ref, raw_selected, raw_zoomed) = if is_active_ws {
+                (
+                    &self.layout,
+                    self.panes.as_slice(),
+                    self.selected_pane,
+                    self.zoomed_pane(),
+                )
+            } else {
+                (
+                    &ws.layout,
+                    ws.panes.as_slice(),
+                    ws.selected_pane,
+                    ws.zoomed_pane,
+                )
+            };
+            let Some(wire_layout) =
+                self.build_wire_pane_layout(layout_ref, panes_ref, &sync, is_active_ws)
+            else {
+                continue;
+            };
+            let leaves = wire_layout.leaves();
+            let Some(&(first_pane_id, _)) = leaves.first() else {
+                continue;
+            };
+            let selected_pane = if wire_layout.contains_pane(raw_selected) {
+                raw_selected
+            } else {
+                first_pane_id
+            };
+            let zoomed_pane = raw_zoomed
+                .filter(|&z| wire_layout.leaf_count() > 1 && wire_layout.contains_pane(z));
+
+            // Compute workspace directory (matching local `titlebar_tabs` priority).
+            let mut prioritized: Vec<(usize, &Document, titlebar_menu::BufferTabTier)> = leaves
+                .iter()
+                .filter_map(|&(pid, bid)| {
+                    let doc = self.doc_by_id(bid)?;
+                    Some((pid, doc, titlebar_menu::doc_tab_tier(doc)))
+                })
+                .collect();
+            let has_non_placeholder = prioritized
+                .iter()
+                .any(|(_, _, tier)| *tier != titlebar_menu::BufferTabTier::Placeholder);
+            if has_non_placeholder {
+                prioritized
+                    .retain(|(_, _, tier)| *tier != titlebar_menu::BufferTabTier::Placeholder);
+            }
+            prioritized.sort_by_key(|(pid, _, tier)| (*tier, *pid));
+            let directory = prioritized
+                .iter()
+                .find_map(|(_, doc, _)| self.doc_directory(doc))
+                .map(|p| p.to_string_lossy().into_owned());
+
+            out.push(WireTabGroup {
+                id: ws.id,
+                active: is_active_ws,
+                selected_pane,
+                zoomed_pane,
+                layout: wire_layout,
+                directory,
+            });
         }
         out
     }
@@ -1447,6 +1652,10 @@ impl Editor {
                         client_op_id: None,
                     }];
                 };
+                if perms.can_edit {
+                    t.session().set_display_offset(display_offset);
+                    cx.notify();
+                }
                 let snap = t.session().snapshot_at_offset(display_offset);
                 let (lines, prompt_marks) = snapshot_rows_and_marks(&snap);
                 vec![ServerMsg::TermScrollbackPage {
@@ -1607,6 +1816,53 @@ impl Editor {
                 self.multiplexer_spawn_terminal_inactive(name, directory, cx)
             }
 
+            ClientMsg::BufferScroll {
+                buf_id,
+                tab_group_id,
+                pane_id,
+                top_line,
+                h_scroll,
+            } => {
+                self.multiplexer_handle_buffer_scroll(
+                    buf_id,
+                    tab_group_id,
+                    pane_id,
+                    top_line,
+                    h_scroll,
+                    cx,
+                );
+                Vec::new()
+            }
+
+            ClientMsg::SplitPane {
+                tab_group_id,
+                pane_id,
+                buf_id,
+                vertical,
+                ratio,
+                action,
+            } => self.multiplexer_handle_split_pane(
+                perms,
+                tab_group_id,
+                pane_id,
+                buf_id,
+                vertical,
+                ratio,
+                action,
+                cx,
+            ),
+
+            ClientMsg::ClosePane {
+                tab_group_id,
+                pane_id,
+            } => self.multiplexer_handle_close_pane(tab_group_id, pane_id, cx),
+
+            ClientMsg::NewTabGroup {
+                action,
+                arg,
+                directory,
+            } => self.multiplexer_handle_new_tab_group(perms, action, arg, directory, cx),
+
             ClientMsg::SpecialAction {
                 buf_id,
                 action,
@@ -1699,15 +1955,29 @@ impl Editor {
                 vec![ServerMsg::LspResponse { req_id, result }]
             }
 
-            ClientMsg::EvalCommand { command, args } if perms.can_eval_commands => {
+            ClientMsg::EvalCommand {
+                command,
+                args,
+                buf_id,
+                tab_group_id,
+            } if perms.can_eval_commands => {
                 let expr = if args.is_empty() {
                     format!("({command})")
                 } else {
                     let quoted: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
                     format!("({command} {})", quoted.join(" "))
                 };
-                let buf_id = self.active.id;
-                self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                let target_buf_id = buf_id.unwrap_or(self.active.id);
+                self.multiplexer_eval_and_intercept_ex(
+                    client_id,
+                    target_buf_id,
+                    None,
+                    &expr,
+                    None,
+                    tab_group_id,
+                    true,
+                    cx,
+                )
             }
 
             _ => Vec::new(),
@@ -2419,6 +2689,72 @@ impl Editor {
         invoked_transient: Option<(u64, bool)>,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
+        self.multiplexer_eval_and_intercept_ex(
+            client_id,
+            buf_id,
+            point_override,
+            expr,
+            invoked_transient,
+            None,
+            false,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn multiplexer_eval_and_intercept_ex(
+        &mut self,
+        client_id: ClientId,
+        buf_id: BufferId,
+        point_override: Option<usize>,
+        expr: &str,
+        invoked_transient: Option<(u64, bool)>,
+        tab_group_id: Option<u64>,
+        allow_layout_changes: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        if allow_layout_changes {
+            let target_ws_id = self
+                .multiplexer_resolve_host_tab_group(tab_group_id, (buf_id != 0).then_some(buf_id));
+            let res = self.with_target_tab_group(target_ws_id, cx, |ed, cx| {
+                Ok(ed.multiplexer_eval_and_intercept_inner(
+                    client_id,
+                    buf_id,
+                    point_override,
+                    expr,
+                    invoked_transient,
+                    target_ws_id,
+                    true,
+                    cx,
+                ))
+            });
+            self.sync_tab_groups();
+            return res.unwrap_or_default();
+        }
+        self.multiplexer_eval_and_intercept_inner(
+            client_id,
+            buf_id,
+            point_override,
+            expr,
+            invoked_transient,
+            tab_group_id,
+            false,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn multiplexer_eval_and_intercept_inner(
+        &mut self,
+        client_id: ClientId,
+        buf_id: BufferId,
+        point_override: Option<usize>,
+        expr: &str,
+        invoked_transient: Option<(u64, bool)>,
+        tab_group_id: Option<u64>,
+        allow_layout_changes: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
         let target_name = if buf_id != 0 {
             self.doc_by_id(buf_id).and_then(|doc| {
                 let allowed = self
@@ -2438,6 +2774,7 @@ impl Editor {
         let saved_completing = std::mem::take(&mut self.completing_candidates);
         let saved_helm = self.helm.take();
         let saved_transient = self.transient.take();
+        let prev_echo_count = self.echo_count;
 
         if let Some(point) = point_override
             && target_name.is_some()
@@ -2453,7 +2790,16 @@ impl Editor {
             .iter()
             .find(|p| p.id == self.selected_pane)
             .cloned();
-        let saved_active = if !target_is_active
+        let saved_active = if allow_layout_changes {
+            if !target_is_active && let Some(name) = &target_name {
+                if let Some(pid) = self.pane_showing_buffer(name) {
+                    self.select_pane(pid, cx);
+                } else {
+                    self.switch_to_buffer_in_current_pane(name, false, cx);
+                }
+            }
+            None
+        } else if !target_is_active
             && let Some(name) = &target_name
             && let Some(idx) = self.inactive_index(name)
         {
@@ -2464,7 +2810,7 @@ impl Editor {
         };
 
         self.publish_point();
-        let (cmds, _err) = self
+        let (cmds, eval_err) = self
             .script
             .eval_collecting_within(expr, Duration::from_secs(3));
         let mut saw_transient_quit = false;
@@ -2472,21 +2818,25 @@ impl Editor {
             if matches!(cmd, crate::script::EditorCommand::TransientQuit) {
                 saw_transient_quit = true;
             }
-            // Pane splits and window focus are client-local — never let a
-            // remote action (e.g. OpenMagit, RET, or q in *magit*) mutate the
-            // host's local split layout.
-            let cmd = match cmd {
-                crate::script::EditorCommand::SplitWindowBelow
-                | crate::script::EditorCommand::SplitWindowRight
-                | crate::script::EditorCommand::SplitWindowRightRatio(_)
-                | crate::script::EditorCommand::OtherWindow
-                | crate::script::EditorCommand::SelectWindow(_)
-                | crate::script::EditorCommand::DeleteWindow
-                | crate::script::EditorCommand::DeleteOtherWindows => continue,
-                crate::script::EditorCommand::KillBufferAndWindow => {
-                    crate::script::EditorCommand::KillBuffer
+            // Pane splits and window focus stay isolated for SpecialAction /
+            // OpenMagit, while explicit `EvalCommand` invocations (like
+            // `compile`) are allowed to split/display inside their tab group.
+            let cmd = if allow_layout_changes {
+                cmd
+            } else {
+                match cmd {
+                    crate::script::EditorCommand::SplitWindowBelow
+                    | crate::script::EditorCommand::SplitWindowRight
+                    | crate::script::EditorCommand::SplitWindowRightRatio(_)
+                    | crate::script::EditorCommand::OtherWindow
+                    | crate::script::EditorCommand::SelectWindow(_)
+                    | crate::script::EditorCommand::DeleteWindow
+                    | crate::script::EditorCommand::DeleteOtherWindows => continue,
+                    crate::script::EditorCommand::KillBufferAndWindow => {
+                        crate::script::EditorCommand::KillBuffer
+                    }
+                    other => other,
                 }
-                other => other,
             };
             self.apply_command(cmd, cx);
         }
@@ -2586,6 +2936,8 @@ impl Editor {
                         PendingRemotePrompt::Minibuffer {
                             client_id,
                             buf_id,
+                            tab_group_id,
+                            allow_layout_changes,
                             kind,
                             callback,
                         },
@@ -2596,6 +2948,7 @@ impl Editor {
                     buf_id,
                     kind,
                     prompt: mb.prompt.to_string(),
+                    initial: (!mb.input.is_empty()).then(|| mb.input.clone()),
                     candidates,
                 });
             }
@@ -2615,6 +2968,8 @@ impl Editor {
                     PendingRemotePrompt::HelmChoice {
                         client_id,
                         buf_id,
+                        tab_group_id,
+                        allow_layout_changes,
                         candidate_callbacks: choice.candidate_callbacks,
                         default_callback: choice.default_callback,
                         execute_command: choice.execute_command,
@@ -2625,48 +2980,64 @@ impl Editor {
                     buf_id,
                     kind,
                     prompt: choice.prompt,
+                    initial: None,
                     candidates: choice.candidates,
                 });
             }
         }
 
-        // Restore host-local UI panels and active buffer/pane focus.
+        if allow_layout_changes && replies.is_empty() {
+            if let Some(err) = eval_err {
+                replies.push(ServerMsg::Echo {
+                    message: format!("remote eval error: {err}"),
+                });
+            } else if self.echo_count != prev_echo_count && !self.status.is_empty() {
+                replies.push(ServerMsg::Echo {
+                    message: self.status.to_string(),
+                });
+            }
+        }
+
+        // Restore host-local UI panels and active buffer/pane focus (unless
+        // `allow_layout_changes` requested keeping the command's layout effect).
         self.minibuffer = saved_mb;
         self.completing_candidates = saved_completing;
         self.helm = saved_helm;
         self.transient = saved_transient;
 
-        if let Some(orig_active) = saved_active {
-            let orig_id = orig_active.id;
-            if self.active.id != orig_id {
-                let mutated_target = std::mem::replace(&mut self.active, orig_active);
-                if !self.inactive.iter().any(|d| d.id == mutated_target.id) {
-                    self.inactive.push(mutated_target);
+        if !allow_layout_changes {
+            if let Some(orig_active) = saved_active {
+                let orig_id = orig_active.id;
+                if self.active.id != orig_id {
+                    let mutated_target = std::mem::replace(&mut self.active, orig_active);
+                    if !self.inactive.iter().any(|d| d.id == mutated_target.id) {
+                        self.inactive.push(mutated_target);
+                    }
                 }
-            }
-            if let Some(prev_pane) = saved_pane
-                && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
-            {
-                *pane = prev_pane;
-            }
-            self.publish_point();
-        } else if self.active.id != orig_active_id {
-            // Even when the remote command ran against the host's active buffer
-            // (or `buf_id == 0`), restore the host user's original active buffer
-            // and pane if Scheme switched buffers (e.g. `(magit-status-in ...)`).
-            if let Some(idx) = self.inactive.iter().position(|d| d.id == orig_active_id) {
-                let orig_active = self.inactive.remove(idx);
-                let opened = std::mem::replace(&mut self.active, orig_active);
-                if !self.inactive.iter().any(|d| d.id == opened.id) {
-                    self.inactive.push(opened);
+                if let Some(prev_pane) = saved_pane
+                    && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
+                {
+                    *pane = prev_pane;
                 }
+                self.publish_point();
+            } else if self.active.id != orig_active_id {
+                // Even when the remote command ran against the host's active buffer
+                // (or `buf_id == 0`), restore the host user's original active buffer
+                // and pane if Scheme switched buffers (e.g. `(magit-status-in ...)`).
+                if let Some(idx) = self.inactive.iter().position(|d| d.id == orig_active_id) {
+                    let orig_active = self.inactive.remove(idx);
+                    let opened = std::mem::replace(&mut self.active, orig_active);
+                    if !self.inactive.iter().any(|d| d.id == opened.id) {
+                        self.inactive.push(opened);
+                    }
+                }
+                if let Some(prev_pane) = saved_pane
+                    && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
+                {
+                    *pane = prev_pane;
+                }
+                self.publish_point();
             }
-            if let Some(prev_pane) = saved_pane
-                && let Some(pane) = self.panes.iter_mut().find(|p| p.id == self.selected_pane)
-            {
-                *pane = prev_pane;
-            }
-            self.publish_point();
         }
         cx.notify();
         replies
@@ -2828,6 +3199,8 @@ impl Editor {
         match entry {
             PendingRemotePrompt::Minibuffer {
                 buf_id,
+                tab_group_id,
+                allow_layout_changes,
                 kind,
                 callback,
                 ..
@@ -2848,10 +3221,21 @@ impl Editor {
                     ans
                 };
                 let expr = format!("({callback} {final_ans:?})");
-                self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                self.multiplexer_eval_and_intercept_ex(
+                    client_id,
+                    buf_id,
+                    None,
+                    &expr,
+                    None,
+                    tab_group_id,
+                    allow_layout_changes,
+                    cx,
+                )
             }
             PendingRemotePrompt::HelmChoice {
                 buf_id,
+                tab_group_id,
+                allow_layout_changes,
                 candidate_callbacks,
                 default_callback,
                 execute_command,
@@ -2859,10 +3243,28 @@ impl Editor {
             } => {
                 if let Some(cb) = candidate_callbacks.get(&ans) {
                     let expr = format!("({cb} {ans:?})");
-                    self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                    self.multiplexer_eval_and_intercept_ex(
+                        client_id,
+                        buf_id,
+                        None,
+                        &expr,
+                        None,
+                        tab_group_id,
+                        allow_layout_changes,
+                        cx,
+                    )
                 } else if !default_callback.is_empty() {
                     let expr = format!("({default_callback} {ans:?})");
-                    self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                    self.multiplexer_eval_and_intercept_ex(
+                        client_id,
+                        buf_id,
+                        None,
+                        &expr,
+                        None,
+                        tab_group_id,
+                        allow_layout_changes,
+                        cx,
+                    )
                 } else if execute_command {
                     if !perms.can_eval_commands {
                         return vec![ServerMsg::Error {
@@ -2872,7 +3274,16 @@ impl Editor {
                         }];
                     }
                     let expr = format!("({ans})");
-                    self.multiplexer_eval_and_intercept(client_id, buf_id, None, &expr, None, cx)
+                    self.multiplexer_eval_and_intercept_ex(
+                        client_id,
+                        buf_id,
+                        None,
+                        &expr,
+                        None,
+                        tab_group_id,
+                        allow_layout_changes,
+                        cx,
+                    )
                 } else {
                     Vec::new()
                 }
@@ -2987,14 +3398,15 @@ impl Editor {
         Vec::new()
     }
 
-    /// Spawn a new local terminal buffer on the host without switching the host
-    /// user's active buffer or pane focus, then broadcast `BufferAdded`.
-    fn multiplexer_spawn_terminal_inactive(
+    /// Spawn a new local terminal buffer into `self.inactive` without changing
+    /// host focus, broadcast `BufferAdded`, and return `(buf_id, buffer_name)`.
+    fn multiplexer_create_inactive_terminal(
         &mut self,
         requested_name: Option<String>,
+        program: Option<&str>,
         directory: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Vec<ServerMsg> {
+    ) -> Result<(BufferId, String), String> {
         let explicit_name = requested_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -3043,45 +3455,533 @@ impl Editor {
             cx.global::<crate::settings::Settings>(),
         );
         let env = crate::process::EnvOverrides::default();
-        match crate::terminal::Terminal::new(
+        let program_spec = program.and_then(|s| {
+            let mut parts = s.split_whitespace();
+            let cmd = parts.next()?.to_string();
+            let args: Vec<String> = parts.map(str::to_string).collect();
+            Some((cmd, args))
+        });
+        let mut terminal = crate::terminal::Terminal::new(
             id,
             explicit_unique.clone().unwrap_or_default(),
             80,
             24,
             8,
             16,
-            None,
+            program_spec,
             cwd,
             &env,
             launch,
             self.term_events_tx.clone(),
-        ) {
-            Ok(mut terminal) => {
-                let term_name = match explicit_unique {
-                    Some(name) => name,
-                    None => {
-                        let desired = terminal.desired_name();
-                        let unique = self.unique_terminal_buffer_name(&desired, None);
-                        terminal.buffer_name = unique.clone();
-                        unique
-                    }
-                };
-                self.terminals.insert(id, terminal);
-                let mut doc = make_document(term_name, None, "");
-                doc.special = Some("term".to_string());
-                doc.read_only = true;
-                let new_id = doc.id;
-                self.inactive.push(doc);
-                self.multiplexer_host_on_buffer_added(new_id);
-                cx.notify();
-                Vec::new()
+        )
+        .map_err(|e| format!("spawn terminal failed: {e}"))?;
+
+        let term_name = match explicit_unique {
+            Some(name) => name,
+            None => {
+                let desired = terminal.desired_name();
+                let unique = self.unique_terminal_buffer_name(&desired, None);
+                terminal.buffer_name = unique.clone();
+                unique
             }
-            Err(e) => vec![ServerMsg::Error {
+        };
+        self.terminals.insert(id, terminal);
+        let mut doc = make_document(term_name.clone(), None, "");
+        doc.special = Some("term".to_string());
+        doc.read_only = true;
+        let new_id = doc.id;
+        self.inactive.push(doc);
+        self.multiplexer_host_on_buffer_added(new_id);
+        cx.notify();
+        Ok((new_id, term_name))
+    }
+
+    /// Spawn a new local terminal buffer on the host without switching the host
+    /// user's active buffer or pane focus, then broadcast `BufferAdded`.
+    fn multiplexer_spawn_terminal_inactive(
+        &mut self,
+        requested_name: Option<String>,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        match self.multiplexer_create_inactive_terminal(requested_name, None, directory, cx) {
+            Ok(_) => Vec::new(),
+            Err(message) => vec![ServerMsg::Error {
                 code: ErrorCode::Internal,
-                message: format!("spawn terminal failed: {e}"),
+                message,
                 client_op_id: None,
             }],
         }
+    }
+
+    /// Handle `ClientMsg::BufferScroll`: apply the client's vertical (and
+    /// optional horizontal) scroll position to the host document and any panes
+    /// displaying it.
+    fn multiplexer_handle_buffer_scroll(
+        &mut self,
+        buf_id: BufferId,
+        tab_group_id: Option<u64>,
+        pane_id: Option<usize>,
+        top_line: f32,
+        h_scroll: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.doc_by_id(buf_id) else {
+            return;
+        };
+        if !self
+            .multiplexer_host
+            .as_ref()
+            .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+        {
+            return;
+        }
+        let top_line = if top_line.is_finite() {
+            top_line.max(0.0)
+        } else {
+            0.0
+        };
+        let doc_name = doc.name.clone();
+        let is_hex = doc.hex.is_some();
+        let is_grid = doc.grid.is_some();
+
+        if is_hex {
+            if let Some(d) = self.doc_by_id_mut(buf_id)
+                && let Some(h) = d.hex.as_deref_mut()
+            {
+                let len = h.data.len();
+                h.view.top = top_line.round() as usize;
+                h.view.clamp_top(len);
+            }
+            cx.notify();
+            return;
+        }
+
+        if is_grid {
+            if let Some(d) = self.doc_by_id_mut(buf_id)
+                && let Some(g) = d.grid.as_deref_mut()
+            {
+                g.view.scroll_y = f64::from(top_line);
+                if let Some(hx) = h_scroll.filter(|v| v.is_finite()) {
+                    g.view.scroll_x = f64::from(hx.max(0.0));
+                }
+                g.view.clamp_scroll();
+            }
+            cx.notify();
+            return;
+        }
+
+        // Text / Special buffer: convert fractional lines into host pixels.
+        let lh = f32::from(self.line_height).max(1.0);
+        let desired_px = (top_line * lh).max(0.0);
+        let applied_px = if self.active.id == buf_id {
+            let vh = f32::from(self.viewport_height);
+            let max = self.max_scroll_offset(vh);
+            let clamped = if max > 0.0 || vh > 0.0 {
+                desired_px.clamp(0.0, max)
+            } else {
+                desired_px
+            };
+            self.active.scroll_offset = px(clamped);
+            if let Some(hx) = h_scroll.filter(|v| v.is_finite())
+                && !self.word_wrap
+            {
+                self.h_scroll_offset = px(hx.max(0.0));
+            }
+            clamped
+        } else {
+            if let Some(d) = self.doc_by_id_mut(buf_id) {
+                let line_count = d.buffer.line_count().max(1);
+                let max_est = (line_count.saturating_sub(1) as f32 * lh).max(0.0);
+                let clamped = desired_px.min(max_est);
+                d.scroll_offset = px(clamped);
+                clamped
+            } else {
+                desired_px
+            }
+        };
+
+        // Keep matching pane scroll state in sync (both active and background tab groups).
+        let active_ws_id = self.active_tab_group_id();
+        let active_matches_group = tab_group_id.is_none_or(|gid| active_ws_id == Some(gid));
+        let mut updated_specific = false;
+        if active_matches_group
+            && let Some(pid) = pane_id
+            && let Some(p) = self
+                .panes
+                .iter_mut()
+                .find(|p| p.id == pid && p.buffer == doc_name)
+        {
+            p.scroll = px(applied_px);
+            updated_specific = true;
+        }
+        if !updated_specific {
+            for p in &mut self.panes {
+                if p.buffer == doc_name {
+                    p.scroll = px(applied_px);
+                }
+            }
+        }
+        for (ws_idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
+            if ws_idx == self.active_workspace_idx || ws.remote_group.is_some() {
+                continue;
+            }
+            if tab_group_id.is_some_and(|gid| ws.id != gid) {
+                continue;
+            }
+            for p in &mut ws.panes {
+                if p.buffer == doc_name && pane_id.is_none_or(|pid| p.id == pid) {
+                    p.scroll = px(applied_px);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resolve a local host workspace tab group id from an explicit
+    /// `tab_group_id`, a `buf_id` currently displayed in a pane, or the active
+    /// local workspace tab.
+    fn multiplexer_resolve_host_tab_group(
+        &self,
+        tab_group_id: Option<u64>,
+        buf_id: Option<BufferId>,
+    ) -> Option<u64> {
+        if let Some(gid) = tab_group_id
+            && self
+                .workspace_tabs
+                .iter()
+                .any(|w| w.id == gid && w.remote_group.is_none())
+        {
+            return Some(gid);
+        }
+        if let Some(bid) = buf_id
+            && let Some(doc_name) = self.doc_by_id(bid).map(|d| d.name.as_str())
+        {
+            if self.active_remote_tab_group().is_none()
+                && self.panes.iter().any(|p| p.buffer == doc_name)
+            {
+                return self.active_tab_group_id();
+            }
+            for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
+                if ws.remote_group.is_some() || ws_idx == self.active_workspace_idx {
+                    continue;
+                }
+                if ws.panes.iter().any(|p| p.buffer == doc_name) {
+                    return Some(ws.id);
+                }
+            }
+        }
+        self.preferred_local_workspace_id()
+    }
+
+    /// Handle `ClientMsg::SplitPane`: split the requested pane inside the
+    /// target host workspace tab group (without stealing host focus if it is a
+    /// background tab group) and broadcast updated tab groups to all clients.
+    #[allow(clippy::too_many_arguments)]
+    fn multiplexer_handle_split_pane(
+        &mut self,
+        perms: &PeerPermissions,
+        tab_group_id: Option<u64>,
+        pane_id: Option<usize>,
+        buf_id: Option<BufferId>,
+        vertical: bool,
+        ratio: Option<f32>,
+        action: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let Some(target_ws_id) = self.multiplexer_resolve_host_tab_group(tab_group_id, buf_id)
+        else {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "no host tab group available to split".into(),
+                client_op_id: None,
+            }];
+        };
+        let axis = SplitAxis::from_vertical(vertical);
+        let split_ratio = ratio.unwrap_or(0.5);
+        let buf_name_hint = buf_id.and_then(|bid| self.doc_by_id(bid).map(|d| d.name.clone()));
+        let can_eval = perms.can_eval_commands;
+
+        let res = self.with_target_tab_group(Some(target_ws_id), cx, |ed, cx| {
+            let src_pane = pane_id
+                .filter(|&pid| ed.layout.contains(pid) && ed.pane(pid).is_some())
+                .or_else(|| {
+                    buf_name_hint.as_deref().and_then(|name| {
+                        ed.panes
+                            .iter()
+                            .find(|p| p.buffer == name && ed.layout.contains(p.id))
+                            .map(|p| p.id)
+                    })
+                })
+                .unwrap_or(ed.selected_pane);
+
+            ed.select_pane(src_pane, cx);
+
+            let eff_action = match action.as_deref().map(str::trim) {
+                Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("default") => s.to_string(),
+                _ => {
+                    let major = if ed.pane_terminal_id(src_pane).is_some() {
+                        Some("term".to_string())
+                    } else {
+                        ed.pane_major_mode(src_pane).map(str::to_string)
+                    };
+                    cx.global::<crate::settings::Settings>()
+                        .split_action_for(major.as_deref())
+                        .to_string()
+                }
+            };
+
+            match eff_action.trim() {
+                "same" | "clone" => {
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                }
+                "new" | "empty" => {
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    ed.new_empty_buffer(cx);
+                    ed.multiplexer_host_on_buffer_added(ed.active.id);
+                }
+                "scratch" => {
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    ed.open_scratch_buffer(cx);
+                }
+                "" | "term" | "terminal" | "new-terminal" => {
+                    let start_dir = ed
+                        .doc_directory(&ed.active)
+                        .map(|p| p.to_string_lossy().into_owned());
+                    let (_, term_name) =
+                        ed.multiplexer_create_inactive_terminal(None, None, start_dir, cx)?;
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    ed.switch_to_buffer_in_current_pane(&term_name, true, cx);
+                }
+                cmd => {
+                    if !can_eval {
+                        return Err("command split action requires owner permissions".into());
+                    }
+                    let new_id = ed.next_pane_id;
+                    ed.split_window_ratio_local(axis, split_ratio, cx);
+                    ed.select_pane(new_id, cx);
+                    ed.publish_point();
+                    ed.script.dispatch_action(cmd, None);
+                }
+            }
+            Ok(())
+        });
+
+        self.sync_tab_groups();
+        cx.notify();
+        match res {
+            Ok(()) => Vec::new(),
+            Err(message) => vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message,
+                client_op_id: None,
+            }],
+        }
+    }
+
+    /// Handle `ClientMsg::ClosePane`: remove a non-sole split pane from the
+    /// target host workspace tab group and broadcast updated tab groups.
+    fn multiplexer_handle_close_pane(
+        &mut self,
+        tab_group_id: Option<u64>,
+        pane_id: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let Some(target_ws_id) = self.multiplexer_resolve_host_tab_group(tab_group_id, None) else {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "no host tab group available".into(),
+                client_op_id: None,
+            }];
+        };
+        let _ = self.with_target_tab_group(Some(target_ws_id), cx, |ed, cx| {
+            ed.close_pane_if_not_sole(pane_id, cx);
+            Ok(())
+        });
+        self.sync_tab_groups();
+        cx.notify();
+        Vec::new()
+    }
+
+    /// Handle `ClientMsg::NewTabGroup`: create a new local workspace tab group
+    /// on the host (without stealing the host user's active tab group) and
+    /// broadcast `BufferAdded` + `TabGroupsUpdated`.
+    fn multiplexer_handle_new_tab_group(
+        &mut self,
+        perms: &PeerPermissions,
+        action: Option<String>,
+        arg: Option<String>,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let choice = match action.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("default") => {
+                s.to_ascii_lowercase()
+            }
+            _ => cx
+                .global::<crate::settings::Settings>()
+                .startup_buffer()
+                .trim()
+                .to_ascii_lowercase(),
+        };
+
+        let home_or_dir = directory
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .or_else(|| crate::runtime::home_dir().map(|p| p.to_string_lossy().into_owned()));
+
+        let created_buf_name: Result<String, (ErrorCode, String)> = match choice.as_str() {
+            "terminal" | "term" => self
+                .multiplexer_create_inactive_terminal(None, None, home_or_dir, cx)
+                .map(|(_, name)| name)
+                .map_err(|e| (ErrorCode::Internal, e)),
+            "program" => {
+                let Some(prog) = arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "program action requires an argument".into(),
+                        client_op_id: None,
+                    }];
+                };
+                self.multiplexer_create_inactive_terminal(None, Some(prog), home_or_dir, cx)
+                    .map(|(_, name)| name)
+                    .map_err(|e| (ErrorCode::Internal, e))
+            }
+            "empty" | "new" => {
+                let mut n = 1usize;
+                let name = loop {
+                    let candidate = if n == 1 {
+                        "[No Name]".to_string()
+                    } else {
+                        format!("[No Name]<{n}>")
+                    };
+                    if !self.has_buffer(&candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                let doc = make_document(name.clone(), None, "");
+                let new_id = doc.id;
+                self.inactive.push(doc);
+                self.multiplexer_host_on_buffer_added(new_id);
+                Ok(name)
+            }
+            "grid" => {
+                let mut n = 1usize;
+                let name = loop {
+                    let candidate = if n == 1 {
+                        "[Spreadsheet]".to_string()
+                    } else {
+                        format!("[Spreadsheet]<{n}>")
+                    };
+                    if !self.has_buffer(&candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                let wb = sheets::grid::model::Workbook::from_cells("Sheet1", Vec::new());
+                let grid_doc = grid::GridDoc::new(wb, Some("csv".into()), 0, &self.grid_ui.opts);
+                let mut doc = make_document(name.clone(), None, "");
+                doc.grid = Some(Box::new(grid_doc));
+                let new_id = doc.id;
+                self.inactive.push(doc);
+                self.multiplexer_host_on_buffer_added(new_id);
+                Ok(name)
+            }
+            "scratch" => {
+                if !self.has_buffer("*scratch*") {
+                    let doc = make_document("*scratch*".into(), None, "");
+                    let new_id = doc.id;
+                    self.inactive.push(doc);
+                    self.multiplexer_host_on_buffer_added(new_id);
+                }
+                Ok("*scratch*".to_string())
+            }
+            "welcome" => {
+                if !self.has_buffer("*welcome*") {
+                    let doc = make_special_document("*welcome*".into(), "welcome-mode", "");
+                    let new_id = doc.id;
+                    self.inactive.push(doc);
+                    self.multiplexer_host_on_buffer_added(new_id);
+                }
+                Ok("*welcome*".to_string())
+            }
+            "command" => {
+                if !perms.can_eval_commands {
+                    Err((
+                        ErrorCode::Forbidden,
+                        "command new-tab action requires owner permissions".into(),
+                    ))
+                } else {
+                    let mut n = 1usize;
+                    let name = loop {
+                        let candidate = if n == 1 {
+                            "[No Name]".to_string()
+                        } else {
+                            format!("[No Name]<{n}>")
+                        };
+                        if !self.has_buffer(&candidate) {
+                            break candidate;
+                        }
+                        n += 1;
+                    };
+                    let doc = make_document(name.clone(), None, "");
+                    let new_id = doc.id;
+                    self.inactive.push(doc);
+                    self.multiplexer_host_on_buffer_added(new_id);
+                    Ok(name)
+                }
+            }
+            _ => self
+                .multiplexer_create_inactive_terminal(None, None, home_or_dir, cx)
+                .map(|(_, name)| name)
+                .map_err(|e| (ErrorCode::Internal, e)),
+        };
+
+        let buf_name = match created_buf_name {
+            Ok(name) => name,
+            Err((code, message)) => {
+                return vec![ServerMsg::Error {
+                    code,
+                    message,
+                    client_op_id: None,
+                }];
+            }
+        };
+
+        let ws_id = self.next_workspace_id;
+        self.next_workspace_id += 1;
+        self.workspace_tabs.push(WorkspaceTab {
+            id: ws_id,
+            remote_group: None,
+            panes: vec![Pane::new(0, buf_name, 0, px(0.))],
+            layout: WindowLayout::Leaf(0),
+            selected_pane: 0,
+            zoomed_pane: None,
+            last_pane: None,
+            next_pane_id: 1,
+            winner: winner::Winner::default(),
+        });
+
+        if choice == "command"
+            && let Some(cmd_name) = arg.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let _ = self.with_target_tab_group(Some(ws_id), cx, |ed, _cx| {
+                ed.publish_point();
+                ed.script.dispatch_action(cmd_name, None);
+                Ok(())
+            });
+        }
+
+        self.sync_buffers();
+        cx.notify();
+        Vec::new()
     }
 
     /// Open (or refresh) `*magit*` on the host for the git repository enclosing
@@ -3723,7 +4623,7 @@ mod tests {
             .unwrap();
             let bl: ServerMsg =
                 serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-            let ServerMsg::BufferList { buffers } = bl else {
+            let ServerMsg::BufferList { buffers, .. } = bl else {
                 panic!("expected BufferList, got {bl:?}");
             };
             assert!(
@@ -4277,6 +5177,7 @@ mod tests {
                     buf_id: 4,
                     kind: PromptKind::Choice,
                     prompt: "Checkout: ".into(),
+                    initial: None,
                     candidates: vec!["main".into(), "feat/ios".into()],
                 },
                 cx,
@@ -5227,6 +6128,7 @@ mod tests {
                 remote_peers: vec![],
                 disconnected: false,
                 suppress_send: false,
+                last_sent_scroll: None,
             }));
             let tid = multiplexer_client::REMOTE_TERM_ID_BIT | doc.id;
             e.multiplexer_clients.remote_terminals.insert(

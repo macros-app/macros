@@ -1387,14 +1387,18 @@ impl Editor {
             }
             ContextMenuAction::BufferOpenSplit { target, axis } => {
                 let new_id = self.next_pane_id;
-                self.split_window(axis, cx);
+                self.split_window_ratio_local(axis, 0.5, cx);
                 self.select_pane(new_id, cx);
                 match target {
                     BufferSplitTarget::Local(name) => {
                         self.switch_to_buffer_in_current_pane(&name, true, cx);
                     }
                     BufferSplitTarget::Remote { alias, remote_name } => {
-                        self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
+                        self.multiplexer_open_remote_buffer_in_current_pane(
+                            &alias,
+                            &remote_name,
+                            cx,
+                        );
                     }
                 }
             }
@@ -1914,6 +1918,8 @@ mod tests {
                         special_mode: None,
                         size_hint: 100,
                     }],
+                    remote_tab_groups: Vec::new(),
+                    last_active_remote_group_id: None,
                     connected: true,
                     last_error: None,
                 },

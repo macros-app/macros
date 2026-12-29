@@ -173,9 +173,11 @@ impl Editor {
     }
 
     /// Publish the current workspace tab groups to Scheme without firing
-    /// `buffer-list-update-hook`.
+    /// `buffer-list-update-hook`, and notify connected multiplexer clients if
+    /// the host's workspace tab groups changed.
     pub(super) fn sync_tab_groups(&self) {
         self.script.set_tab_groups(self.tab_group_snapshots());
+        self.multiplexer_host_on_tab_groups_changed();
     }
 
     pub fn buffer_name(&self) -> &str {
@@ -362,9 +364,14 @@ impl Editor {
             self.cycle_to(target, true, cx);
             return;
         }
-        if self.workspace_tabs.len() > 1 {
-            let next_idx = (self.active_workspace_idx + 1) % self.workspace_tabs.len();
-            let id = self.workspace_tabs[next_idx].id;
+        let same_host_tabs: Vec<u64> = self.same_host_workspace_tab_ids();
+        if same_host_tabs.len() > 1 {
+            let active_id = self.workspace_tabs[self.active_workspace_idx].id;
+            let pos = same_host_tabs
+                .iter()
+                .position(|&id| id == active_id)
+                .unwrap_or(0);
+            let id = same_host_tabs[(pos + 1) % same_host_tabs.len()];
             self.switch_workspace_tab(id, cx);
             let name = self.active.name.clone();
             self.echo(name, cx);
@@ -391,10 +398,15 @@ impl Editor {
             self.cycle_to(target, false, cx);
             return;
         }
-        if self.workspace_tabs.len() > 1 {
-            let len = self.workspace_tabs.len();
-            let prev_idx = (self.active_workspace_idx + len - 1) % len;
-            let id = self.workspace_tabs[prev_idx].id;
+        let same_host_tabs: Vec<u64> = self.same_host_workspace_tab_ids();
+        if same_host_tabs.len() > 1 {
+            let active_id = self.workspace_tabs[self.active_workspace_idx].id;
+            let pos = same_host_tabs
+                .iter()
+                .position(|&id| id == active_id)
+                .unwrap_or(0);
+            let len = same_host_tabs.len();
+            let id = same_host_tabs[(pos + len - 1) % len];
             self.switch_workspace_tab(id, cx);
             let name = self.active.name.clone();
             self.echo(name, cx);

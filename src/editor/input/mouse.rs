@@ -558,6 +558,7 @@ impl Editor {
             return false;
         }
         self.active.scroll_offset = px(next);
+        self.multiplexer_client_sync_active_scroll();
         // The pointer sits past the edge, so this hit-tests to the first/last
         // visible line; after the scroll + repaint that line has moved, so the
         // selection grows by roughly the scrolled distance each tick.
@@ -624,6 +625,7 @@ impl Editor {
             let h = (f32::from(self.h_scroll_offset) - f32::from(pixel_delta.x)).max(0.0);
             self.h_scroll_offset = px(h);
         }
+        self.multiplexer_client_sync_active_scroll();
         cx.notify();
     }
 

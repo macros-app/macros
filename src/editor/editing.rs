@@ -173,6 +173,7 @@ impl Editor {
         let max = self.max_scroll_offset(vh);
         self.active.scroll_offset = px(scroll.clamp(0.0, max));
         self.ensure_cursor_visible_horizontal();
+        self.multiplexer_client_sync_active_scroll();
     }
 
     /// Correct the vertical scroll against the cursor's *real* painted position.
@@ -927,6 +928,7 @@ impl Editor {
         };
         let max = self.max_scroll_offset(vh);
         self.active.scroll_offset = px(desired.clamp(0.0, max));
+        self.multiplexer_client_sync_active_scroll();
         cx.notify();
     }
 }

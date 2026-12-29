@@ -73,7 +73,7 @@ impl Workspace {
         theme.color("diagnostic-info", crate::theme::rgb(0x3794ff))
     }
 
-    /// The main title-bar workspace/host switcher pill: laptop or globe icon,
+    /// The main title-bar workspace/host switcher pill: layers or network icon,
     /// active tab group / host name ("Default" / remote host alias + optional host
     /// subtitle), and a chevron. Clicking unfolds
     /// [`Self::render_buffer_switcher_menu`].
@@ -101,7 +101,7 @@ impl Workspace {
         let hover_shadows = shadows.clone();
 
         let icon_path = if view.trigger_remote {
-            "icons/globe.svg"
+            "icons/network.svg"
         } else {
             "icons/layers.svg"
         };
@@ -1174,6 +1174,17 @@ impl Workspace {
                                 (TitlebarTabTarget::Workspace { id }, Some(pid)) => {
                                     editor.activate_workspace_pane(*id, pid, cx);
                                 }
+                                (
+                                    TitlebarTabTarget::RemoteTabGroup { alias, group_id },
+                                    Some(pid),
+                                ) => {
+                                    editor.multiplexer_open_remote_tab_group(
+                                        alias,
+                                        *group_id,
+                                        Some(pid),
+                                        cx,
+                                    );
+                                }
                                 _ => editor.titlebar_tab_activate(&target, cx),
                             });
                         cx.stop_propagation();
@@ -1424,7 +1435,7 @@ impl Workspace {
                     BufferSwitcherHostStatus::Special {
                         expanded: false, ..
                     } => "icons/chevron-right.svg",
-                    _ => "icons/globe.svg",
+                    _ => "icons/network.svg",
                 };
                 let host_alias = group.host_alias.clone();
                 let mut header = div()

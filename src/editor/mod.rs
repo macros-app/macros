@@ -1032,6 +1032,9 @@ pub struct Editor {
     workspace_tabs: Vec<WorkspaceTab>,
     /// Index into `workspace_tabs` of the currently displayed workspace.
     active_workspace_idx: usize,
+    /// Most recently active local (`remote_group.is_none()`) workspace tab id,
+    /// restored when switching back from a remote multiplexer host tab group.
+    last_local_workspace_id: Option<u64>,
     /// When `true`, `switch_to_visiting` stays in the current tab group rather
     /// than shifting to another tab group (set during background tab-group MCP
     /// mutations).
@@ -1262,6 +1265,9 @@ fn coalesce_inserts(commands: Vec<EditorCommand>) -> Vec<EditorCommand> {
 /// Saved layout snapshot for one title-bar workspace tab.
 struct WorkspaceTab {
     id: u64,
+    /// When `Some((alias, group_id))`, this workspace tab mirrors a remote
+    /// multiplexer host's tab group instead of being a local workspace tab.
+    remote_group: Option<(String, u64)>,
     panes: Vec<Pane>,
     layout: WindowLayout,
     selected_pane: usize,
@@ -1913,6 +1919,7 @@ impl Editor {
             mode_line_format: default_mode_line_format(),
             workspace_tabs: vec![WorkspaceTab {
                 id: 1,
+                remote_group: None,
                 panes: Vec::new(),
                 layout: WindowLayout::Leaf(0),
                 selected_pane: 0,
@@ -1922,6 +1929,7 @@ impl Editor {
                 winner: winner::Winner::default(),
             }],
             active_workspace_idx: 0,
+            last_local_workspace_id: Some(1),
             suppress_tab_group_shift: false,
             next_workspace_id: 2,
             panes: vec![Pane::new(0, "*scratch*".to_string(), 0, px(0.))],
@@ -2784,6 +2792,7 @@ impl Editor {
         let first = cursor.saturating_sub(row);
         let max = self.max_scroll_offset(vh);
         self.active.scroll_offset = px((first as f32 * lh).clamp(0.0, max));
+        self.multiplexer_client_sync_active_scroll();
         cx.notify();
     }
 

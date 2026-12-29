@@ -28,8 +28,8 @@ use crate::multiplexer::ot::{transform_batch, transform_pos};
 use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, CursorState, DecorationState, ErrorCode, GridAppliedDelta,
     GridMeta, GridMutation, GridViewportData, HexMutation, PromptKind, RemotePeerCursor, ServerMsg,
-    SessionInfo, SpecialInput, ViewportHint, WireGridCell, WireTermImagePlacement,
-    WireTermPromptMark, WireTermRow, WireTermSnapshot,
+    SessionInfo, SpecialInput, ViewportHint, WireGridCell, WirePaneLayout, WireTabGroup,
+    WireTermImagePlacement, WireTermPromptMark, WireTermRow, WireTermSnapshot,
 };
 use crate::multiplexer::term_wire::{
     rustty_mouse_to_wire, term_target_from_wire_link, u8_to_cursor_shape,
@@ -60,6 +60,86 @@ fn wire_cell_to_stored(cell: &WireGridCell) -> (String, bool) {
 /// Bit flag distinguishing synthetic remote terminal IDs from local PTY IDs.
 pub(crate) const REMOTE_TERM_ID_BIT: u64 = 1u64 << 62;
 
+/// Commands invoked via `M-x` that operate on the local client UI/connection
+/// and therefore should NOT be forwarded to the remote multiplexer host.
+pub(super) fn is_client_local_mx_command(name: &str) -> bool {
+    let n = name.trim();
+    n.is_empty()
+        || n == "multiplexer"
+        || n.starts_with("multiplexer-")
+        || n.starts_with("text-scale-")
+        || n.starts_with("zoom-")
+        || n.starts_with("windmove-")
+        || n.starts_with("split-window-")
+        || n.starts_with("describe-")
+        || matches!(
+            n,
+            "quit"
+                | "save-buffers-kill-emacs"
+                | "open-settings"
+                | "settings"
+                | "licenses"
+                | "about"
+                | "check-for-updates"
+                | "toggle-fullscreen"
+                | "toggle-theme"
+                | "load-theme"
+                | "set-theme"
+                | "helm-M-x"
+                | "helm-execute-command"
+                | "execute-extended-command"
+                | "keyboard-quit"
+                | "switch-to-buffer"
+                | "helm-buffers-list"
+                | "find-file"
+                | "helm-find-files"
+                | "ibuffer"
+                | "delete-window"
+                | "delete-other-windows"
+                | "other-window"
+                | "new-tab-group"
+                | "next-tab-group"
+                | "previous-tab-group"
+                | "close-tab-group"
+                | "recenter"
+                | "scroll-up"
+                | "scroll-down"
+        )
+}
+
+/// Keybound Scheme commands (like `C-c b` -> `(compile)`, `M-!` ->
+/// `(shell-command)`) that operate on the host's filesystem/processes and
+/// should execute on the remote server when viewing a remote buffer.
+pub(super) fn is_remote_keybound_command(name: &str) -> bool {
+    let n = name.trim();
+    n.starts_with("test-run-")
+        || n.starts_with("dap-")
+        || matches!(
+            n,
+            "compile"
+                | "recompile"
+                | "kill-compilation"
+                | "compile-first-error"
+                | "compile-next-error"
+                | "compile-previous-error"
+                | "project-compile"
+                | "shell-command"
+                | "async-shell-command"
+                | "shell"
+                | "eshell"
+                | "grep"
+                | "rg"
+                | "ripgrep"
+                | "projectile-grep"
+                | "project-grep"
+                | "test-run"
+                | "test-rerun"
+                | "dired"
+                | "dired-jump"
+                | "dired-sidebar-toggle"
+        )
+}
+
 /// Canonical remote buffer display name: `host:name` (e.g. `workstation:main.rs`).
 pub(crate) fn remote_buffer_name(host_alias: &str, remote_name: &str) -> String {
     format!("{host_alias}:{remote_name}")
@@ -83,6 +163,8 @@ pub(crate) struct RemoteDocHandle {
     pub disconnected: bool,
     /// Guard preventing echoed host deltas from re-sending back as local edits.
     pub suppress_send: bool,
+    /// Last `(top_line, h_scroll)` sent to the host via `ClientMsg::BufferScroll`.
+    pub last_sent_scroll: Option<(f32, Option<f32>)>,
 }
 
 /// Client-side state for a remote Terminal buffer (rendered by `TerminalElement`
@@ -445,8 +527,53 @@ pub(crate) struct MultiplexerHostConnection {
     pub last_session_id: Option<String>,
     pub session: Option<SessionInfo>,
     pub remote_buffers: Vec<BufferSummary>,
+    pub remote_tab_groups: Vec<WireTabGroup>,
+    pub last_active_remote_group_id: Option<u64>,
     pub connected: bool,
     pub last_error: Option<String>,
+}
+
+impl MultiplexerHostConnection {
+    /// True when the remote host advertises multi-pane or multi-tab-group
+    /// workspace layout structure (matching local multi-pane/multi-workspace
+    /// mode in [`Editor::titlebar_tabs`]).
+    pub(crate) fn has_structured_tab_groups(&self) -> bool {
+        self.remote_tab_groups.len() > 1
+            || self
+                .remote_tab_groups
+                .iter()
+                .any(|g| g.layout.leaf_count() >= 2)
+    }
+
+    /// Preferred remote tab group to activate when switching to this host:
+    /// the last group viewed on this client (if still present), else the
+    /// host's active group, else the first group containing a Primary buffer,
+    /// else the first group.
+    pub(crate) fn preferred_tab_group_id(&self) -> Option<u64> {
+        if let Some(last) = self.last_active_remote_group_id
+            && self.remote_tab_groups.iter().any(|g| g.id == last)
+        {
+            return Some(last);
+        }
+        let has_primary = |g: &WireTabGroup| {
+            g.layout.leaves().into_iter().any(|(_, bid)| {
+                self.remote_buffers
+                    .iter()
+                    .find(|b| b.buf_id == bid)
+                    .is_some_and(|s| {
+                        titlebar_menu::remote_summary_tab_tier(s)
+                            == titlebar_menu::BufferTabTier::Primary
+                    })
+            })
+        };
+        self.remote_tab_groups
+            .iter()
+            .find(|g| g.active && has_primary(g))
+            .or_else(|| self.remote_tab_groups.iter().find(|g| has_primary(g)))
+            .or_else(|| self.remote_tab_groups.iter().find(|g| g.active))
+            .or_else(|| self.remote_tab_groups.first())
+            .map(|g| g.id)
+    }
 }
 
 /// Internal events sent from background client/pair/blob workers into GPUI.
@@ -501,6 +628,13 @@ pub(crate) struct MultiplexerClientManager {
     /// Hosts with an in-flight `OpenMagit` request so `BufferAdded` for
     /// `*magit*` automatically opens/refreshes `host:*magit*`.
     pending_open_magit: HashSet<String>,
+    /// Hosts with an in-flight `NewTabGroup` request so `TabGroupsUpdated`
+    /// automatically switches the client into the newly created remote tab group.
+    pending_new_tab_group: HashSet<String>,
+    /// Hosts with an in-flight `SplitPane` request (`alias -> target group_id`)
+    /// so `TabGroupsUpdated` automatically materializes/updates the split and
+    /// focuses the newly created remote pane.
+    pending_split_pane: HashMap<String, Option<u64>>,
     /// Pending `(line, col)` jump targets for remote files opened via Cmd+Click
     /// in a remote terminal, keyed by `(host_alias, remote_path)`.
     pending_remote_gotos: HashMap<(String, String), (usize, Option<usize>)>,
@@ -660,6 +794,8 @@ impl Editor {
                 last_session_id: None,
                 session: None,
                 remote_buffers: Vec::new(),
+                remote_tab_groups: Vec::new(),
+                last_active_remote_group_id: None,
                 connected: false,
                 last_error: None,
             },
@@ -735,6 +871,8 @@ impl Editor {
             conn.handle.close();
             self.mark_host_docs_disconnected(alias, true);
             self.multiplexer_clients.pending_open_files.remove(alias);
+            self.multiplexer_clients.pending_new_tab_group.remove(alias);
+            self.multiplexer_clients.pending_split_pane.remove(alias);
             if self
                 .multiplexer_clients
                 .active_remote_prompt
@@ -859,9 +997,992 @@ impl Editor {
         self.echo(format!("multiplexer: opening {alias}:{trimmed}…"), cx);
     }
 
+    /// Ensure a local proxy [`Document`] exists for `summary` on host `alias`,
+    /// subscribing to it on the host if newly created. Returns the local proxy
+    /// buffer name (`alias:remote_name`).
+    fn ensure_remote_proxy_doc(
+        &mut self,
+        alias: &str,
+        summary: &BufferSummary,
+        connected: bool,
+        handle: &MultiplexerClientHandle,
+    ) -> String {
+        let full_name = remote_buffer_name(alias, &summary.name);
+        if self.active.name == full_name || self.inactive.iter().any(|d| d.name == full_name) {
+            return full_name;
+        }
+        let mut doc = make_document(full_name.clone(), None, "");
+        if summary.kind == BufferKind::Text {
+            let hint = summary.path.as_deref().unwrap_or(&summary.name);
+            attach_remote_language(&mut doc, hint);
+        }
+        doc.read_only = summary.read_only || summary.kind == BufferKind::Special;
+        doc.modified = summary.modified;
+        if summary.kind == BufferKind::Special {
+            doc.special = Some(summary.major_mode.clone());
+        }
+        doc.remote = Some(Box::new(RemoteDocHandle {
+            host_alias: alias.to_string(),
+            remote_buf_id: summary.buf_id,
+            remote_name: summary.name.clone(),
+            kind: summary.kind,
+            rev: summary.rev,
+            inflight: None,
+            pending: Vec::new(),
+            remote_peers: Vec::new(),
+            disconnected: !connected,
+            suppress_send: false,
+            last_sent_scroll: None,
+        }));
+        let doc_id = doc.id;
+        if summary.kind == BufferKind::Terminal {
+            let term_id = REMOTE_TERM_ID_BIT | doc_id;
+            self.multiplexer_clients.remote_terminals.insert(
+                term_id,
+                RemoteTerminalState::new(
+                    term_id,
+                    full_name.clone(),
+                    alias.to_string(),
+                    summary.buf_id,
+                    WireTermSnapshot {
+                        cols: 80,
+                        rows: 24,
+                        cursor_visible: true,
+                        title: summary.name.clone(),
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+        self.inactive.push(doc);
+        handle.send(ClientMsg::Subscribe {
+            buf_id: summary.buf_id,
+            last_seen_rev: None,
+            viewport: None,
+        });
+        full_name
+    }
+
+    fn build_window_layout_from_wire(
+        wire: &WirePaneLayout,
+        id_to_name: &HashMap<BufferId, String>,
+        prev_panes: &[Pane],
+        panes: &mut Vec<Pane>,
+        max_pane_id: &mut usize,
+    ) -> Option<WindowLayout> {
+        match wire {
+            WirePaneLayout::Leaf { pane_id, buf_id } => {
+                let name = id_to_name.get(buf_id)?.clone();
+                *max_pane_id = (*max_pane_id).max(*pane_id);
+                let pane = if let Some(existing) = prev_panes
+                    .iter()
+                    .find(|p| p.id == *pane_id && p.buffer == name)
+                {
+                    existing.clone()
+                } else {
+                    Pane::new(*pane_id, name, 0, px(0.))
+                };
+                panes.push(pane);
+                Some(WindowLayout::Leaf(*pane_id))
+            }
+            WirePaneLayout::Split {
+                vertical,
+                ratio,
+                a,
+                b,
+            } => {
+                let la = Self::build_window_layout_from_wire(
+                    a,
+                    id_to_name,
+                    prev_panes,
+                    panes,
+                    max_pane_id,
+                );
+                let lb = Self::build_window_layout_from_wire(
+                    b,
+                    id_to_name,
+                    prev_panes,
+                    panes,
+                    max_pane_id,
+                );
+                match (la, lb) {
+                    (Some(a), Some(b)) => {
+                        let r = if ratio.is_finite() {
+                            ratio.clamp(0.1, 0.9)
+                        } else {
+                            0.5
+                        };
+                        let default_ratio = ((r - 0.5).abs() > 1e-4).then_some(r);
+                        Some(WindowLayout::Split {
+                            axis: SplitAxis::from_vertical(*vertical),
+                            ratio: r,
+                            default_ratio,
+                            a: Box::new(a),
+                            b: Box::new(b),
+                        })
+                    }
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    fn layout_matches_wire(
+        layout: &WindowLayout,
+        panes: &[Pane],
+        wire: &WirePaneLayout,
+        id_to_name: &HashMap<BufferId, String>,
+    ) -> bool {
+        match (layout, wire) {
+            (WindowLayout::Leaf(pid), WirePaneLayout::Leaf { pane_id, buf_id }) => {
+                *pid == *pane_id
+                    && id_to_name.get(buf_id).is_some_and(|want| {
+                        panes
+                            .iter()
+                            .find(|p| p.id == *pid)
+                            .is_some_and(|p| p.buffer == *want)
+                    })
+            }
+            (
+                WindowLayout::Split {
+                    axis, a: la, b: lb, ..
+                },
+                WirePaneLayout::Split {
+                    vertical,
+                    a: wa,
+                    b: wb,
+                    ..
+                },
+            ) => {
+                axis.is_vertical() == *vertical
+                    && Self::layout_matches_wire(la, panes, wa, id_to_name)
+                    && Self::layout_matches_wire(lb, panes, wb, id_to_name)
+            }
+            _ => false,
+        }
+    }
+
+    /// Open (or switch to) remote workspace tab group `group_id` on host
+    /// `alias`, recreating its split-pane layout and subscribing to every
+    /// buffer displayed in its panes while preserving local workspace tabs.
+    pub(crate) fn multiplexer_open_remote_tab_group(
+        &mut self,
+        alias: &str,
+        group_id: u64,
+        focus_pane_id: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((connected, handle, group, summaries)) = self
+            .multiplexer_clients
+            .connections
+            .get(alias)
+            .and_then(|c| {
+                let g = c
+                    .remote_tab_groups
+                    .iter()
+                    .find(|g| g.id == group_id)?
+                    .clone();
+                let mut map: HashMap<BufferId, BufferSummary> = HashMap::new();
+                for (_, bid) in g.layout.leaves() {
+                    if let Some(s) = c.remote_buffers.iter().find(|b| b.buf_id == bid) {
+                        map.insert(bid, s.clone());
+                    }
+                }
+                Some((c.connected, c.handle.clone(), g, map))
+            })
+        else {
+            return false;
+        };
+
+        let mut id_to_name: HashMap<BufferId, String> = HashMap::new();
+        for (bid, summary) in &summaries {
+            let full = self.ensure_remote_proxy_doc(alias, summary, connected, &handle);
+            id_to_name.insert(*bid, full);
+        }
+        if id_to_name.is_empty() {
+            return false;
+        }
+
+        let existing_idx = self.workspace_tabs.iter().position(|w| {
+            w.remote_group
+                .as_ref()
+                .is_some_and(|(a, gid)| a == alias && *gid == group_id)
+        });
+
+        // If this remote tab group is already materialized and its layout still
+        // matches the host's layout, simply switch to it (preserving any local
+        // scroll/cursor/resize adjustments) and focus `focus_pane_id` if given.
+        if let Some(idx) = existing_idx {
+            let matches = if idx == self.active_workspace_idx {
+                Self::layout_matches_wire(&self.layout, &self.panes, &group.layout, &id_to_name)
+            } else {
+                let ws = &self.workspace_tabs[idx];
+                Self::layout_matches_wire(&ws.layout, &ws.panes, &group.layout, &id_to_name)
+            };
+            if matches {
+                if idx != self.active_workspace_idx {
+                    self.swap_workspace_tab_state(idx);
+                    self.sync_active_buffer_to_selected_pane(cx);
+                }
+                if let Some(pid) = focus_pane_id
+                    && self.pane(pid).is_some()
+                {
+                    self.select_pane(pid, cx);
+                }
+                if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
+                    conn.last_active_remote_group_id = Some(group_id);
+                }
+                self.sync_tab_groups();
+                self.publish_multiplexer_ui_snapshot();
+                cx.notify();
+                return true;
+            }
+        }
+
+        // Snapshot previous panes from this remote tab group (if already materialized)
+        // so matching panes preserve their cursor/scroll/history.
+        let (prev_panes, prev_selected) = match existing_idx {
+            Some(idx) if idx == self.active_workspace_idx => {
+                self.save_selected_pane();
+                (self.panes.clone(), Some(self.selected_pane))
+            }
+            Some(idx) => (
+                self.workspace_tabs[idx].panes.clone(),
+                Some(self.workspace_tabs[idx].selected_pane),
+            ),
+            None => (Vec::new(), None),
+        };
+
+        let mut new_panes = Vec::new();
+        let mut max_pane_id = 0usize;
+        let Some(new_layout) = Self::build_window_layout_from_wire(
+            &group.layout,
+            &id_to_name,
+            &prev_panes,
+            &mut new_panes,
+            &mut max_pane_id,
+        ) else {
+            return false;
+        };
+
+        let selected_pane = focus_pane_id
+            .filter(|&pid| new_layout.contains(pid))
+            .or_else(|| prev_selected.filter(|&pid| new_layout.contains(pid)))
+            .or_else(|| {
+                new_layout
+                    .contains(group.selected_pane)
+                    .then_some(group.selected_pane)
+            })
+            .or_else(|| new_panes.first().map(|p| p.id))
+            .unwrap_or(0);
+        let zoomed_pane = if focus_pane_id.is_some() {
+            None
+        } else {
+            group
+                .zoomed_pane
+                .filter(|&z| new_layout.leaves().len() > 1 && new_layout.contains(z))
+        };
+
+        let target_idx = if let Some(idx) = existing_idx {
+            idx
+        } else {
+            let ws_id = self.next_workspace_id;
+            self.next_workspace_id += 1;
+            self.workspace_tabs.push(WorkspaceTab {
+                id: ws_id,
+                remote_group: Some((alias.to_string(), group_id)),
+                panes: Vec::new(),
+                layout: WindowLayout::Leaf(0),
+                selected_pane: 0,
+                zoomed_pane: None,
+                last_pane: None,
+                next_pane_id: 1,
+                winner: winner::Winner::default(),
+            });
+            self.workspace_tabs.len() - 1
+        };
+
+        if target_idx != self.active_workspace_idx {
+            self.swap_workspace_tab_state(target_idx);
+        }
+        self.layout = new_layout;
+        self.panes = new_panes;
+        self.selected_pane = selected_pane;
+        self.zoomed_pane = zoomed_pane;
+        self.last_pane = None;
+        self.next_pane_id = max_pane_id.saturating_add(1);
+        self.pane_bounds.clear();
+        self.pane_card_bounds.borrow_mut().clear();
+        self.pane_drag = None;
+        self.hovered_pane_title = None;
+
+        self.sync_active_buffer_to_selected_pane(cx);
+        if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
+            conn.last_active_remote_group_id = Some(group_id);
+        }
+        self.sync_buffers();
+        self.publish_multiplexer_ui_snapshot();
+        cx.notify();
+        true
+    }
+
+    /// Next or previous visible remote tab group ID for `alias`, used by
+    /// `next_workspace_tab` / `previous_workspace_tab` while viewing a remote host.
+    pub(super) fn adjacent_remote_tab_group_id(
+        &self,
+        alias: &str,
+        current_group_id: u64,
+        step: isize,
+    ) -> Option<u64> {
+        let conn = self.multiplexer_clients.connections.get(alias)?;
+        let ids: Vec<u64> = conn
+            .remote_tab_groups
+            .iter()
+            .filter(|g| {
+                g.layout.leaves().into_iter().any(|(_, bid)| {
+                    conn.remote_buffers
+                        .iter()
+                        .find(|b| b.buf_id == bid)
+                        .is_some_and(|s| {
+                            titlebar_menu::remote_summary_tab_tier(s)
+                                == titlebar_menu::BufferTabTier::Primary
+                        })
+                })
+            })
+            .map(|g| g.id)
+            .collect();
+        if ids.len() <= 1 {
+            return None;
+        }
+        let pos = ids
+            .iter()
+            .position(|&id| id == current_group_id)
+            .unwrap_or(0);
+        let next = (pos as isize + step).rem_euclid(ids.len() as isize) as usize;
+        Some(ids[next])
+    }
+
+    /// Close a remote tab group pill: kills remote buffers exclusive to
+    /// `group_id` (confirming first if any non-terminal buffer is modified),
+    /// and removes the client's materialized workspace tab for `(alias, group_id)`.
+    pub(crate) fn multiplexer_close_remote_tab_group(
+        &mut self,
+        alias: &str,
+        group_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.multiplexer_clients.connections.get(alias) else {
+            return;
+        };
+        let Some(group) = conn.remote_tab_groups.iter().find(|g| g.id == group_id) else {
+            return;
+        };
+        let mut closing_ids: Vec<BufferId> = Vec::new();
+        for (_, bid) in group.layout.leaves() {
+            if !closing_ids.contains(&bid) {
+                closing_ids.push(bid);
+            }
+        }
+        let other_ids: HashSet<BufferId> = conn
+            .remote_tab_groups
+            .iter()
+            .filter(|g| g.id != group_id)
+            .flat_map(|g| g.layout.leaves().into_iter().map(|(_, bid)| bid))
+            .collect();
+        let exclusive: Vec<(BufferId, String, bool)> = closing_ids
+            .into_iter()
+            .filter(|bid| !other_ids.contains(bid))
+            .filter_map(|bid| {
+                let s = conn.remote_buffers.iter().find(|b| b.buf_id == bid)?;
+                let needs_confirm = s.modified && s.kind != BufferKind::Terminal;
+                Some((bid, s.name.clone(), needs_confirm))
+            })
+            .collect();
+
+        for (bid, remote_name, remote_modified) in &exclusive {
+            let full_name = remote_buffer_name(alias, remote_name);
+            let local_needs_confirm = self
+                .doc(&full_name)
+                .is_some_and(buffers::doc_needs_kill_confirm);
+            if *remote_modified || local_needs_confirm {
+                self.open_confirm(
+                    &format!("Buffer {full_name} modified; kill on host anyway?"),
+                    PendingAction::KillRemoteBuffer {
+                        alias: alias.to_string(),
+                        buf_id: *bid,
+                        full_name,
+                    },
+                    cx,
+                );
+                return;
+            }
+        }
+
+        // Remove any materialized remote workspace tab for `(alias, group_id)`
+        // before killing its exclusive buffers.
+        let neighbor_gid = self.adjacent_remote_tab_group_id(alias, group_id, -1);
+        if let Some(ws_idx) = self.workspace_tabs.iter().position(|w| {
+            w.remote_group
+                .as_ref()
+                .is_some_and(|(a, gid)| a == alias && *gid == group_id)
+        }) {
+            if ws_idx == self.active_workspace_idx {
+                if let Some(next_gid) = neighbor_gid {
+                    self.multiplexer_open_remote_tab_group(alias, next_gid, None, cx);
+                } else if let Some(local_id) = self.preferred_local_workspace_id() {
+                    self.switch_workspace_tab(local_id, cx);
+                }
+            }
+            if let Some(rm_idx) = self.workspace_tabs.iter().position(|w| {
+                w.remote_group
+                    .as_ref()
+                    .is_some_and(|(a, gid)| a == alias && *gid == group_id)
+            }) && rm_idx != self.active_workspace_idx
+            {
+                self.workspace_tabs.remove(rm_idx);
+                if rm_idx < self.active_workspace_idx {
+                    self.active_workspace_idx -= 1;
+                }
+            }
+        }
+
+        for (bid, remote_name, _) in exclusive {
+            let full_name = remote_buffer_name(alias, &remote_name);
+            self.multiplexer_kill_remote_buffer(alias, bid, &full_name, cx);
+        }
+        self.sync_tab_groups();
+        cx.notify();
+    }
+
+    /// Apply a fresh `tab_groups` snapshot from host `alias`, pruning deleted
+    /// remote workspace tabs and refreshing the currently active remote tab
+    /// group if its split layout changed on the host.
+    pub(super) fn apply_remote_tab_groups_update(
+        &mut self,
+        alias: &str,
+        tab_groups: Vec<WireTabGroup>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_groups = if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
+            std::mem::replace(&mut conn.remote_tab_groups, tab_groups)
+        } else {
+            return;
+        };
+
+        let live_ids: HashSet<u64> = self
+            .multiplexer_clients
+            .connections
+            .get(alias)
+            .map(|c| c.remote_tab_groups.iter().map(|g| g.id).collect())
+            .unwrap_or_default();
+
+        // Prune inactive materialized workspace tabs whose remote group was removed.
+        let active_id = self
+            .workspace_tabs
+            .get(self.active_workspace_idx)
+            .map(|w| w.id);
+        self.workspace_tabs.retain(|w| {
+            if Some(w.id) == active_id {
+                return true;
+            }
+            !w.remote_group
+                .as_ref()
+                .is_some_and(|(a, gid)| a == alias && !live_ids.contains(gid))
+        });
+        if let Some(aid) = active_id
+            && let Some(new_idx) = self.workspace_tabs.iter().position(|w| w.id == aid)
+        {
+            self.active_workspace_idx = new_idx;
+        }
+
+        // If the client just requested a new tab group on `alias`, switch into
+        // the newly added tab group automatically.
+        if self.multiplexer_clients.pending_new_tab_group.remove(alias) {
+            let prev_ids: HashSet<u64> = prev_groups.iter().map(|g| g.id).collect();
+            let new_gid = self
+                .multiplexer_clients
+                .connections
+                .get(alias)
+                .and_then(|c| {
+                    c.remote_tab_groups
+                        .iter()
+                        .find(|g| !prev_ids.contains(&g.id))
+                        .or_else(|| c.remote_tab_groups.last())
+                        .map(|g| g.id)
+                });
+            if let Some(gid) = new_gid {
+                self.multiplexer_open_remote_tab_group(alias, gid, None, cx);
+                return;
+            }
+        }
+
+        // If the client just requested a split pane on `alias`, materialize /
+        // refresh that remote tab group and focus the newly created pane.
+        if let Some(target_gid_hint) = self.multiplexer_clients.pending_split_pane.remove(alias) {
+            let active_remote_buf_id = self
+                .active
+                .remote
+                .as_deref()
+                .filter(|r| r.host_alias == alias)
+                .map(|r| r.remote_buf_id);
+            let split_target = self
+                .multiplexer_clients
+                .connections
+                .get(alias)
+                .and_then(|c| {
+                    let group = target_gid_hint
+                        .and_then(|gid| c.remote_tab_groups.iter().find(|g| g.id == gid))
+                        .or_else(|| {
+                            c.remote_tab_groups.iter().find(|g| {
+                                prev_groups
+                                    .iter()
+                                    .find(|p| p.id == g.id)
+                                    .is_none_or(|p| p.layout != g.layout)
+                            })
+                        })
+                        .or_else(|| {
+                            active_remote_buf_id.and_then(|bid| {
+                                c.remote_tab_groups
+                                    .iter()
+                                    .find(|g| g.layout.find_buffer_pane(bid).is_some())
+                            })
+                        })
+                        .or_else(|| c.remote_tab_groups.first())?;
+                    let prev_pane_ids: HashSet<usize> = prev_groups
+                        .iter()
+                        .find(|p| p.id == group.id)
+                        .map(|p| p.layout.leaves().into_iter().map(|(pid, _)| pid).collect())
+                        .unwrap_or_default();
+                    let new_pane_id = group
+                        .layout
+                        .leaves()
+                        .into_iter()
+                        .map(|(pid, _)| pid)
+                        .find(|pid| !prev_pane_ids.contains(pid))
+                        .or(Some(group.selected_pane));
+                    Some((group.id, new_pane_id))
+                });
+            if let Some((gid, focus_pid)) = split_target {
+                self.multiplexer_open_remote_tab_group(alias, gid, focus_pid, cx);
+                return;
+            }
+        }
+
+        // If the client is currently viewing a remote tab group for `alias`:
+        if let Some((active_alias, active_gid)) = self
+            .active_remote_tab_group()
+            .map(|(a, g)| (a.to_string(), g))
+            && active_alias == alias
+        {
+            if live_ids.contains(&active_gid) {
+                let layout_changed = {
+                    let prev_layout = prev_groups
+                        .iter()
+                        .find(|g| g.id == active_gid)
+                        .map(|g| &g.layout);
+                    let cur_layout = self
+                        .multiplexer_clients
+                        .connections
+                        .get(alias)
+                        .and_then(|c| c.remote_tab_groups.iter().find(|g| g.id == active_gid))
+                        .map(|g| &g.layout);
+                    prev_layout != cur_layout
+                };
+                if layout_changed {
+                    self.multiplexer_open_remote_tab_group(alias, active_gid, None, cx);
+                }
+            } else {
+                // Active remote tab group was closed on the host -> move to another
+                // group on the host (if any), else return to local workspace, and
+                // drop the stale remote workspace tab.
+                let fallback_gid = self
+                    .multiplexer_clients
+                    .connections
+                    .get(alias)
+                    .and_then(MultiplexerHostConnection::preferred_tab_group_id);
+                let switched = if let Some(next_gid) = fallback_gid {
+                    self.multiplexer_open_remote_tab_group(alias, next_gid, None, cx)
+                } else {
+                    false
+                };
+                if !switched && let Some(local_id) = self.preferred_local_workspace_id() {
+                    self.switch_workspace_tab(local_id, cx);
+                }
+                if let Some(rm_idx) = self.workspace_tabs.iter().position(|w| {
+                    w.remote_group
+                        .as_ref()
+                        .is_some_and(|(a, gid)| a == alias && *gid == active_gid)
+                }) && rm_idx != self.active_workspace_idx
+                {
+                    self.workspace_tabs.remove(rm_idx);
+                    if rm_idx < self.active_workspace_idx {
+                        self.active_workspace_idx -= 1;
+                    }
+                }
+            }
+        } else if let Some(active_buf_id) = self
+            .active
+            .remote
+            .as_deref()
+            .filter(|r| r.host_alias == alias)
+            .map(|r| r.remote_buf_id)
+        {
+            // Client is viewing a remote buffer on `alias` in single-pane mode
+            // and the host's tab group for that buffer just transitioned to a
+            // split layout (e.g. remote `compile` opened `*compilation*` below).
+            let newly_split_gid = self
+                .multiplexer_clients
+                .connections
+                .get(alias)
+                .and_then(|c| {
+                    let g = c
+                        .remote_tab_groups
+                        .iter()
+                        .find(|g| g.layout.find_buffer_pane(active_buf_id).is_some())?;
+                    let prev_leaves = prev_groups
+                        .iter()
+                        .find(|p| p.id == g.id)
+                        .map(|p| p.layout.leaf_count())
+                        .unwrap_or(1);
+                    (g.layout.leaf_count() >= 2 && g.layout.leaf_count() > prev_leaves)
+                        .then_some(g.id)
+                });
+            if let Some(gid) = newly_split_gid {
+                self.multiplexer_open_remote_tab_group(alias, gid, None, cx);
+            }
+        }
+    }
+
+    /// Synchronize the active remote text/special buffer's scroll position to
+    /// the connected host so scrolling on the client updates the server's view.
+    pub(super) fn multiplexer_client_sync_active_scroll(&mut self) {
+        let Some((alias, buf_id, prev_scroll)) = self
+            .active
+            .remote
+            .as_deref()
+            .map(|r| (r.host_alias.clone(), r.remote_buf_id, r.last_sent_scroll))
+        else {
+            return;
+        };
+        if !self.remote_host_supports_tab_groups(&alias) {
+            return;
+        }
+        let lh = f32::from(self.line_height).max(1.0);
+        let top_line = (f32::from(self.active.scroll_offset) / lh).max(0.0);
+        let h_scroll = (!self.word_wrap).then(|| f32::from(self.h_scroll_offset).max(0.0));
+        if let Some((prev_top, prev_h)) = prev_scroll
+            && (prev_top - top_line).abs() < 0.001
+            && prev_h
+                .zip(h_scroll)
+                .is_none_or(|(a, b)| (a - b).abs() < 0.5)
+            && prev_h.is_some() == h_scroll.is_some()
+        {
+            return;
+        }
+        if let Some(r) = self.active.remote.as_deref_mut() {
+            r.last_sent_scroll = Some((top_line, h_scroll));
+        }
+        let tab_group_id = self
+            .active_remote_tab_group()
+            .filter(|(a, _)| *a == alias.as_str())
+            .map(|(_, gid)| gid);
+        let pane_id = tab_group_id.map(|_| self.selected_pane);
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
+            conn.handle.send(ClientMsg::BufferScroll {
+                buf_id,
+                tab_group_id,
+                pane_id,
+                top_line,
+                h_scroll,
+            });
+        }
+    }
+
+    /// Synchronize a remote Hex or Grid pane's scroll position to the host.
+    pub(super) fn multiplexer_client_sync_pane_scroll(&mut self, pane_id: usize) {
+        let Some(buf_name) = self.pane(pane_id).map(|p| p.buffer.clone()) else {
+            return;
+        };
+        let Some((alias, buf_id, prev_scroll, top_line, h_scroll)) =
+            self.doc_by_name(&buf_name).and_then(|d| {
+                let r = d.remote.as_deref()?;
+                let (top_line, h_scroll) = if let Some(h) = d.hex.as_deref() {
+                    (h.view.top as f32, None)
+                } else {
+                    let g = d.grid.as_deref()?;
+                    (g.view.scroll_y as f32, Some(g.view.scroll_x as f32))
+                };
+                Some((
+                    r.host_alias.clone(),
+                    r.remote_buf_id,
+                    r.last_sent_scroll,
+                    top_line,
+                    h_scroll,
+                ))
+            })
+        else {
+            return;
+        };
+        if !self.remote_host_supports_tab_groups(&alias) {
+            return;
+        }
+        if let Some((prev_top, prev_h)) = prev_scroll
+            && (prev_top - top_line).abs() < 0.001
+            && prev_h
+                .zip(h_scroll)
+                .is_none_or(|(a, b)| (a - b).abs() < 0.5)
+            && prev_h.is_some() == h_scroll.is_some()
+        {
+            return;
+        }
+        if let Some(doc) =
+            self.doc_by_id_mut(self.doc_by_name(&buf_name).map(|d| d.id).unwrap_or(0))
+            && let Some(r) = doc.remote.as_deref_mut()
+        {
+            r.last_sent_scroll = Some((top_line, h_scroll));
+        }
+        let tab_group_id = self
+            .active_remote_tab_group()
+            .filter(|(a, _)| *a == alias.as_str())
+            .map(|(_, gid)| gid);
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
+            conn.handle.send(ClientMsg::BufferScroll {
+                buf_id,
+                tab_group_id,
+                pane_id: tab_group_id.map(|_| pane_id),
+                top_line,
+                h_scroll,
+            });
+        }
+    }
+
+    /// Forward an `M-x` or keybound Scheme command to the connected remote
+    /// host when viewing a remote buffer on a host with `can_eval_commands`.
+    /// Returns `true` if forwarded to the server.
+    pub(super) fn multiplexer_client_eval_command(
+        &mut self,
+        command: &str,
+        args: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some((alias, remote_buf_id)) = self
+            .active
+            .remote
+            .as_deref()
+            .map(|r| (r.host_alias.clone(), r.remote_buf_id))
+        else {
+            return false;
+        };
+        let can_eval = self
+            .multiplexer_clients
+            .connections
+            .get(&alias)
+            .is_some_and(|c| {
+                c.connected
+                    && c.session.as_ref().is_some_and(|s| {
+                        s.permissions.can_eval_commands
+                            && s.capabilities.iter().any(|cap| cap == "tab_groups")
+                    })
+            });
+        if !can_eval {
+            return false;
+        }
+        let tab_group_id = self
+            .active_remote_tab_group()
+            .filter(|(a, _)| *a == alias.as_str())
+            .map(|(_, gid)| gid);
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
+            conn.handle.send(ClientMsg::EvalCommand {
+                command: trimmed.to_string(),
+                args,
+                buf_id: Some(remote_buf_id),
+                tab_group_id,
+            });
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// True if connected host `alias` advertises `"tab_groups"` and permits edits.
+    pub(super) fn remote_host_supports_tab_groups(&self, alias: &str) -> bool {
+        self.multiplexer_clients
+            .connections
+            .get(alias)
+            .is_some_and(|c| {
+                c.connected
+                    && c.session.as_ref().is_some_and(|s| {
+                        s.permissions.can_edit
+                            && s.capabilities.iter().any(|cap| cap == "tab_groups")
+                    })
+            })
+    }
+
+    /// Forward a split-pane action to the connected remote host when the active
+    /// (or specified) pane displays a remote buffer on a `"tab_groups"`-capable
+    /// host. Returns `true` if forwarded to the server.
+    pub(super) fn multiplexer_client_split_pane(
+        &mut self,
+        pane_id: Option<usize>,
+        axis: SplitAxis,
+        ratio: Option<f32>,
+        action: Option<&str>,
+    ) -> bool {
+        let remote_info = pane_id
+            .and_then(|pid| self.pane(pid).map(|p| p.buffer.as_str()))
+            .and_then(|name| self.doc_by_name(name))
+            .unwrap_or(&self.active)
+            .remote
+            .as_deref()
+            .map(|r| (r.host_alias.clone(), r.remote_buf_id));
+        let Some((alias, buf_id)) = remote_info else {
+            return false;
+        };
+        if !self.remote_host_supports_tab_groups(&alias) {
+            return false;
+        }
+        let tab_group_id = self
+            .active_remote_tab_group()
+            .filter(|(a, _)| *a == alias.as_str())
+            .map(|(_, gid)| gid);
+        self.multiplexer_clients
+            .pending_split_pane
+            .insert(alias.clone(), tab_group_id);
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
+            conn.handle.send(ClientMsg::SplitPane {
+                tab_group_id,
+                pane_id: tab_group_id.and(pane_id),
+                buf_id: Some(buf_id),
+                vertical: axis.is_vertical(),
+                ratio,
+                action: action.map(str::to_string),
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Forward a close-pane action to the connected remote host when inside a
+    /// materialized remote tab group with multiple panes.
+    pub(super) fn multiplexer_client_close_pane(&mut self, pane_id: usize) -> bool {
+        let Some((alias, gid)) = self
+            .active_remote_tab_group()
+            .map(|(a, g)| (a.to_string(), g))
+        else {
+            return false;
+        };
+        if self.layout.leaves().len() < 2 || !self.remote_host_supports_tab_groups(&alias) {
+            return false;
+        }
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
+            conn.handle.send(ClientMsg::ClosePane {
+                tab_group_id: Some(gid),
+                pane_id,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Forward a new-tab-group request (`+` button or `+` hold-click menu) to
+    /// the connected remote host when viewing a remote buffer. Returns `true`
+    /// if forwarded to the server.
+    pub(super) fn multiplexer_client_new_tab_group(
+        &mut self,
+        action: &NewBufferMenuAction,
+        dir: Option<&Path>,
+    ) -> bool {
+        let Some(alias) = self.active.remote.as_deref().map(|r| r.host_alias.clone()) else {
+            return false;
+        };
+        if !self.remote_host_supports_tab_groups(&alias) {
+            return false;
+        }
+        let (act, arg) = match action {
+            NewBufferMenuAction::Terminal => ("terminal".to_string(), None),
+            NewBufferMenuAction::NewEmptyBuffer => ("empty".to_string(), None),
+            NewBufferMenuAction::NewGridBuffer => ("grid".to_string(), None),
+            NewBufferMenuAction::Scratch => ("scratch".to_string(), None),
+            NewBufferMenuAction::Welcome => ("welcome".to_string(), None),
+            NewBufferMenuAction::TermProgram(prog) => ("program".to_string(), Some(prog.clone())),
+            NewBufferMenuAction::Command { name, .. } => {
+                ("command".to_string(), Some(name.clone()))
+            }
+        };
+        self.multiplexer_clients
+            .pending_new_tab_group
+            .insert(alias.clone());
+        if let Some(conn) = self.multiplexer_clients.connections.get(&alias) {
+            conn.handle.send(ClientMsg::NewTabGroup {
+                action: Some(act),
+                arg,
+                directory: dir.map(|p| p.to_string_lossy().into_owned()),
+            });
+            return true;
+        }
+        false
+    }
+
     /// Open (or switch to) a remote buffer `remote_name` on connected host `alias`.
-    /// The local buffer is named `host:name` (`remote_buffer_name(alias, remote_name)`).
+    /// When the host has structured tab groups and `remote_name` belongs to one
+    /// of them, activates that remote tab group (preserving its split-pane
+    /// layout) and focuses the pane displaying `remote_name`.
     pub(crate) fn multiplexer_open_remote_buffer(
+        &mut self,
+        alias: &str,
+        remote_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.suppress_tab_group_shift {
+            let group_hit = self
+                .multiplexer_clients
+                .connections
+                .get(alias)
+                .filter(|c| c.connected && c.has_structured_tab_groups())
+                .and_then(|c| {
+                    let bid = c
+                        .remote_buffers
+                        .iter()
+                        .find(|b| b.name == remote_name)
+                        .map(|b| b.buf_id)?;
+                    let cur_gid = self
+                        .active_remote_tab_group()
+                        .filter(|(a, _)| *a == alias)
+                        .map(|(_, g)| g);
+                    // Prefer the currently active remote tab group if it contains
+                    // this buffer, else the host's active group, else first match.
+                    if let Some(gid) = cur_gid
+                        && let Some(pid) = c
+                            .remote_tab_groups
+                            .iter()
+                            .find(|g| g.id == gid)
+                            .and_then(|g| g.layout.find_buffer_pane(bid))
+                    {
+                        return Some((gid, pid));
+                    }
+                    c.remote_tab_groups
+                        .iter()
+                        .filter_map(|g| g.layout.find_buffer_pane(bid).map(|pid| (g, pid)))
+                        .min_by_key(|(g, _)| !g.active)
+                        .map(|(g, pid)| (g.id, pid))
+                });
+            if let Some((group_id, pane_id)) = group_hit
+                && self.multiplexer_open_remote_tab_group(alias, group_id, Some(pane_id), cx)
+            {
+                return;
+            }
+        }
+        self.multiplexer_open_remote_buffer_in_current_pane(alias, remote_name, cx);
+    }
+
+    /// Open (or switch to) remote buffer `remote_name` on host `alias` inside
+    /// the currently selected pane without shifting to a remote tab group.
+    pub(crate) fn multiplexer_open_remote_buffer_in_current_pane(
         &mut self,
         alias: &str,
         remote_name: &str,
@@ -887,63 +2008,14 @@ impl Editor {
 
         // If already open locally, just switch to it!
         if self.active.name == full_name || self.inactive.iter().any(|d| d.name == full_name) {
-            self.switch_to_buffer(&full_name, cx);
+            self.switch_to_buffer_in_current_pane(&full_name, true, cx);
             return;
         }
 
-        let mut doc = make_document(full_name.clone(), None, "");
-        if summary.kind == BufferKind::Text {
-            let hint = summary.path.as_deref().unwrap_or(&summary.name);
-            attach_remote_language(&mut doc, hint);
-        }
-        doc.read_only = summary.read_only || summary.kind == BufferKind::Special;
-        doc.modified = summary.modified;
-        if summary.kind == BufferKind::Special {
-            doc.special = Some(summary.major_mode.clone());
-        }
-        doc.remote = Some(Box::new(RemoteDocHandle {
-            host_alias: alias.to_string(),
-            remote_buf_id: summary.buf_id,
-            remote_name: summary.name.clone(),
-            kind: summary.kind,
-            rev: summary.rev,
-            inflight: None,
-            pending: Vec::new(),
-            remote_peers: Vec::new(),
-            disconnected: !conn.connected,
-            suppress_send: false,
-        }));
-        let doc_id = doc.id;
-
-        if summary.kind == BufferKind::Terminal {
-            let term_id = REMOTE_TERM_ID_BIT | doc_id;
-            self.multiplexer_clients.remote_terminals.insert(
-                term_id,
-                RemoteTerminalState::new(
-                    term_id,
-                    full_name.clone(),
-                    alias.to_string(),
-                    summary.buf_id,
-                    WireTermSnapshot {
-                        cols: 80,
-                        rows: 24,
-                        cursor_visible: true,
-                        title: summary.name.clone(),
-                        ..Default::default()
-                    },
-                ),
-            );
-        }
-
         let handle = conn.handle.clone();
-        self.switch_to_doc(doc);
-        self.after_activation(true, cx);
-
-        handle.send(ClientMsg::Subscribe {
-            buf_id: summary.buf_id,
-            last_seen_rev: None,
-            viewport: None,
-        });
+        let connected = conn.connected;
+        let full_name = self.ensure_remote_proxy_doc(alias, &summary, connected, &handle);
+        self.switch_to_buffer_in_current_pane(&full_name, true, cx);
         self.publish_multiplexer_ui_snapshot();
         cx.notify();
     }
@@ -1173,6 +2245,7 @@ impl Editor {
         let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) else {
             return false;
         };
+        let was_scrolled = rt.display_offset > 0;
         rt.selection_clear();
         rt.display_offset = 0;
         rt.latest_scroll_req_id = None;
@@ -1181,6 +2254,13 @@ impl Editor {
         let host_alias = rt.host_alias.clone();
         let remote_buf_id = rt.remote_buf_id;
         if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
+            if was_scrolled {
+                conn.handle.send(ClientMsg::TermScroll {
+                    buf_id: remote_buf_id,
+                    req_id: 0,
+                    display_offset: 0,
+                });
+            }
             conn.handle.send_term_input(remote_buf_id, bytes);
             return true;
         }
@@ -1301,17 +2381,27 @@ impl Editor {
         let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) else {
             return;
         };
+        let prev_offset = rt.display_offset;
         let clamped = offset.min(rt.snapshot.scrollback_count);
         rt.display_offset = clamped;
+        let host_alias = rt.host_alias.clone();
+        let remote_buf_id = rt.remote_buf_id;
         if clamped == 0 {
             rt.latest_scroll_req_id = None;
             rt.scrolled_lines = None;
             rt.scrolled_prompt_marks.clear();
+            if prev_offset != 0
+                && let Some(conn) = self.multiplexer_clients.connections.get(&host_alias)
+            {
+                conn.handle.send(ClientMsg::TermScroll {
+                    buf_id: remote_buf_id,
+                    req_id: 0,
+                    display_offset: 0,
+                });
+            }
             cx.notify();
             return;
         }
-        let host_alias = rt.host_alias.clone();
-        let remote_buf_id = rt.remote_buf_id;
         let req_id = self.multiplexer_clients.alloc_term_req_id();
         if let Some(rt) = self.multiplexer_clients.remote_terminals.get_mut(&term_id) {
             rt.latest_scroll_req_id = Some(req_id);
@@ -2079,6 +3169,10 @@ impl Editor {
                             conn.connected = false;
                             conn.last_error = Some(reason);
                         }
+                        self.multiplexer_clients
+                            .pending_new_tab_group
+                            .remove(&alias);
+                        self.multiplexer_clients.pending_split_pane.remove(&alias);
                         if self
                             .multiplexer_clients
                             .active_remote_prompt
@@ -2118,11 +3212,16 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         match msg {
-            ServerMsg::BufferList { buffers } => {
-                let first_to_open = if self.multiplexer_clients.auto_focus_on_attach
-                    && self.multiplexer_clients.focused_host.as_deref() == Some(alias)
-                {
+            ServerMsg::BufferList {
+                buffers,
+                tab_groups,
+            } => {
+                let auto_attach = self.multiplexer_clients.auto_focus_on_attach
+                    && self.multiplexer_clients.focused_host.as_deref() == Some(alias);
+                if auto_attach {
                     self.multiplexer_clients.auto_focus_on_attach = false;
+                }
+                let first_to_open = if auto_attach {
                     buffers
                         .iter()
                         .find(|b| !b.name.starts_with('*'))
@@ -2134,11 +3233,29 @@ impl Editor {
                 if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.remote_buffers = buffers;
                 }
+                self.apply_remote_tab_groups_update(alias, tab_groups, cx);
                 self.publish_multiplexer_ui_snapshot();
                 self.refresh_multiplexer_dashboard(cx);
-                if let Some(name) = first_to_open {
-                    self.multiplexer_open_remote_buffer(alias, &name, cx);
+                if auto_attach {
+                    let structured_gid = self
+                        .multiplexer_clients
+                        .connections
+                        .get(alias)
+                        .filter(|c| c.has_structured_tab_groups())
+                        .and_then(MultiplexerHostConnection::preferred_tab_group_id);
+                    let opened_group = structured_gid.is_some_and(|gid| {
+                        self.multiplexer_open_remote_tab_group(alias, gid, None, cx)
+                    });
+                    if !opened_group && let Some(name) = first_to_open {
+                        self.multiplexer_open_remote_buffer(alias, &name, cx);
+                    }
                 }
+            }
+            ServerMsg::TabGroupsUpdated { tab_groups } => {
+                self.apply_remote_tab_groups_update(alias, tab_groups, cx);
+                self.publish_multiplexer_ui_snapshot();
+                self.refresh_multiplexer_dashboard(cx);
+                cx.notify();
             }
             ServerMsg::BufferAdded { summary } => {
                 let mut open_name = {
@@ -2195,9 +3312,28 @@ impl Editor {
                     }
                     open_name = Some(summary.name.clone());
                 }
+                let added_buf_id = summary.buf_id;
+                let added_full_name = remote_buffer_name(alias, &summary.name);
                 if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {
                     conn.remote_buffers.retain(|b| b.buf_id != summary.buf_id);
                     conn.remote_buffers.push(summary);
+                }
+                // If the active remote tab group references this newly announced
+                // buffer but wasn't showing it yet (e.g. `TabGroupsUpdated` raced
+                // ahead of `BufferAdded`), refresh its layout now.
+                if let Some((active_alias, active_gid)) = self
+                    .active_remote_tab_group()
+                    .map(|(a, g)| (a.to_string(), g))
+                    && active_alias == alias
+                    && !self.panes.iter().any(|p| p.buffer == added_full_name)
+                    && self
+                        .multiplexer_clients
+                        .connections
+                        .get(alias)
+                        .and_then(|c| c.remote_tab_groups.iter().find(|g| g.id == active_gid))
+                        .is_some_and(|g| g.layout.find_buffer_pane(added_buf_id).is_some())
+                {
+                    self.multiplexer_open_remote_tab_group(alias, active_gid, None, cx);
                 }
                 self.publish_multiplexer_ui_snapshot();
                 self.refresh_multiplexer_dashboard(cx);
@@ -2866,6 +4002,7 @@ impl Editor {
                 buf_id: _,
                 kind,
                 prompt,
+                initial,
                 candidates,
             } => {
                 // Open the minibuffer/Helm FIRST so its stale-prompt cleanup cancels
@@ -2875,7 +4012,7 @@ impl Editor {
                         self.open_minibuffer(
                             &prompt,
                             MinibufferPurpose::SchemeYesNo("multiplexer--prompt-answer".into()),
-                            "",
+                            initial.as_deref().unwrap_or(""),
                             cx,
                         );
                     }
@@ -2898,19 +4035,23 @@ impl Editor {
                             preview: None,
                             tab_group_id: None,
                         };
-                        self.helm_open(prompt, vec![source], String::new(), cx);
+                        self.helm_open(prompt, vec![source], initial.unwrap_or_default(), cx);
                     }
                     PromptKind::Minibuffer | PromptKind::Choice => {
                         self.open_minibuffer(
                             &prompt,
                             MinibufferPurpose::SchemeCallback("multiplexer--prompt-answer".into()),
-                            "",
+                            initial.as_deref().unwrap_or(""),
                             cx,
                         );
                     }
                 }
                 self.multiplexer_clients.active_remote_prompt =
                     Some((alias.to_string(), prompt_id));
+                cx.notify();
+            }
+            ServerMsg::Echo { message } => {
+                self.echo(message, cx);
                 cx.notify();
             }
             ServerMsg::TransientOpen {
@@ -3952,6 +5093,283 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "client edit did not reach host");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Clean shutdown.
+        client_ed.update(cx, |e, cx| e.multiplexer_disconnect("workstation", cx));
+        host_ed.update(cx, |e, cx| e.stop_multiplexer_host("done", cx));
+    }
+
+    #[gpui::test]
+    fn multiplexer_syncs_tab_groups_split_panes_and_new_tab_group_bidirectionally(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        test_context(cx);
+        let host_ed = cx.new(Editor::new);
+        let client_ed = cx.new(Editor::new);
+
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+
+        // Host has a SINGLE tab group with a horizontal split pane containing two buffers.
+        let pair_uri = host_ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document(
+                "left.rs".into(),
+                Some(PathBuf::from("/work/proj/left.rs")),
+                "fn left() {}",
+            ));
+            let right_pane = e.next_pane_id;
+            e.split_window(SplitAxis::Horizontal, cx);
+            e.select_pane(right_pane, cx);
+            e.switch_to_doc(make_document(
+                "right.rs".into(),
+                Some(PathBuf::from("/work/proj/right.rs")),
+                &(0..80)
+                    .map(|i| format!("// line {i}\n"))
+                    .collect::<String>(),
+            ));
+            e.line_height = px(20.0);
+            e.viewport_height = px(200.0);
+            assert_eq!(e.workspace_tabs.len(), 1);
+            assert_eq!(e.layout.leaves().len(), 2);
+
+            e.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "pair-only".into(),
+                    level: AccessLevel::Owner,
+                },
+                "workstation".into(),
+                cx,
+            );
+            let (pairing, _) = e
+                .multiplexer_host_create_pairing(AccessLevel::Owner, cx)
+                .unwrap();
+            pairing.uri
+        });
+
+        // Client also has a local buffer so we can verify switching back to Default preserves it.
+        client_ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("local.rs".into(), None, "local"));
+            e.multiplexer_pair_and_connect(pair_uri, Some("workstation".into()), cx);
+        });
+
+        // Pump until client connects and receives BufferList with the host's tab group.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let ready = client_ed.read_with(cx, |e, _| {
+                e.multiplexer_clients
+                    .connections
+                    .get("workstation")
+                    .is_some_and(|c| c.connected && !c.remote_tab_groups.is_empty())
+            });
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "client did not receive host tab_groups"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Switching to the remote host honors the server's single tab group + split pane!
+        client_ed.update(cx, |e, cx| {
+            e.buffer_switcher_select_host(Some("workstation"), cx);
+            assert_eq!(
+                e.layout.leaves().len(),
+                2,
+                "client should mirror server's 2-pane split"
+            );
+            let pane_bufs: Vec<String> = e.panes.iter().map(|p| p.buffer.clone()).collect();
+            assert!(pane_bufs.contains(&"workstation:left.rs".to_string()));
+            assert!(pane_bufs.contains(&"workstation:right.rs".to_string()));
+
+            let tabs = e.titlebar_tabs();
+            assert_eq!(
+                tabs.len(),
+                1,
+                "client should show 1 tab group instead of 1 tab per buffer: {tabs:?}"
+            );
+            assert_eq!(tabs[0].label.as_ref(), "proj");
+            assert_eq!(tabs[0].icons.len(), 2);
+            assert_eq!(tabs[0].buffers.len(), 2);
+            assert!(matches!(
+                &tabs[0].target,
+                TitlebarTabTarget::RemoteTabGroup { alias, .. } if alias == "workstation"
+            ));
+        });
+
+        // Wait for both remote buffer snapshots to populate.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let synced = client_ed.read_with(cx, |e, _| {
+                e.doc_by_name("workstation:left.rs")
+                    .is_some_and(|d| d.buffer.full_text() == "fn left() {}")
+                    && e.doc_by_name("workstation:right.rs")
+                        .is_some_and(|d| d.buffer.full_text().starts_with("// line 0\n"))
+            });
+            if synced {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "split buffer snapshots did not arrive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Scrolling on the client updates the server's scroll position proportionally by line!
+        client_ed.update(cx, |e, _| {
+            assert_eq!(e.active.name, "workstation:right.rs");
+            e.line_height = px(16.0);
+            e.viewport_height = px(160.0);
+            e.active.scroll_offset = px(240.0); // 15 lines at 16px/line
+            e.multiplexer_client_sync_active_scroll();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let host_scroll = host_ed.read_with(cx, |e, _| f32::from(e.active.scroll_offset));
+            // Host line_height = 20px -> 15 lines = 300px.
+            if (host_scroll - 300.0).abs() < 1.0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "client scroll did not update server scroll (host_scroll={host_scroll})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Switching back to Default restores the local workspace intact.
+        client_ed.update(cx, |e, cx| {
+            e.buffer_switcher_select_host(None, cx);
+            assert_eq!(e.active.name, "local.rs");
+            assert_eq!(e.layout.leaves().len(), 1);
+            // Switching back to workstation restores the 2-pane remote split.
+            e.buffer_switcher_select_host(Some("workstation"), cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+        });
+
+        // Client adds a split pane -> server adds the split pane and broadcasts back!
+        client_ed.update(cx, |e, cx| {
+            e.new_window_buffer(SplitAxis::Vertical, cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let host_has_3 = host_ed.read_with(cx, |e, _| e.layout.leaves().len() == 3);
+            let client_has_3 = client_ed.read_with(cx, |e, _| e.layout.leaves().len() == 3);
+            if host_has_3 && client_has_3 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "client split pane did not sync to server and back (host_has_3={host_has_3}, client_has_3={client_has_3})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Client closes the newly added split pane -> server closes it and syncs back!
+        client_ed.update(cx, |e, cx| {
+            e.delete_window(cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let host_has_2 = host_ed.read_with(cx, |e, _| e.layout.leaves().len() == 2);
+            let client_has_2 = client_ed.read_with(cx, |e, _| e.layout.leaves().len() == 2);
+            if host_has_2 && client_has_2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "client close pane did not sync to server and back"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Client clicks '+' (new tab group) -> server creates a 2nd tab group without
+        // stealing host focus, and client switches to the new tab group!
+        let host_active_before = host_ed.read_with(cx, |e, _| e.active_workspace_idx);
+        client_ed.update(cx, |e, cx| {
+            e.new_workspace_tab_with_action(NewBufferMenuAction::NewEmptyBuffer, cx);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let host_tabs = host_ed.read_with(cx, |e, _| e.workspace_tabs.len());
+            let client_tabs = client_ed.read_with(cx, |e, _| e.titlebar_tabs().len());
+            let client_panes = client_ed.read_with(cx, |e, _| e.layout.leaves().len());
+            if host_tabs == 2 && client_tabs == 2 && client_panes == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "client '+' new tab group did not sync (host_tabs={host_tabs}, client_tabs={client_tabs}, client_panes={client_panes})"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Host's own active tab group was not hijacked.
+        assert_eq!(
+            host_ed.read_with(cx, |e, _| e.active_workspace_idx),
+            host_active_before
+        );
+
+        // Client switches back to Tab Group 1 via titlebar tab activation -> 2-pane split restored!
+        client_ed.update(cx, |e, cx| {
+            let tabs = e.titlebar_tabs();
+            assert_eq!(tabs.len(), 2);
+            assert!(!tabs[0].active);
+            assert!(tabs[1].active);
+            let first_target = tabs[0].target.clone();
+            e.titlebar_tab_activate(&first_target, cx);
+            assert_eq!(e.layout.leaves().len(), 2);
+            let tabs_after = e.titlebar_tabs();
+            assert!(tabs_after[0].active);
+            assert!(!tabs_after[1].active);
+        });
+
+        // Running a Scheme function (like `compile` or a custom server command)
+        // via M-x on the client executes ON THE SERVER and returns its echo / prompt!
+        host_ed.update(cx, |e, _| {
+            let _ = e.script.eval_collecting_within(
+                r#"(define (server-only-greet) (message (string-append "hello-from-server:" (current-buffer))))"#,
+                Duration::from_secs(2),
+            );
+        });
+        client_ed.update(cx, |e, cx| {
+            e.open_minibuffer(
+                "M-x ",
+                MinibufferPurpose::ExecuteCommand,
+                "server-only-greet",
+                cx,
+            );
+            e.mb_submit(cx);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let got_echo = client_ed.read_with(cx, |e, _| {
+                e.status.as_ref().starts_with("hello-from-server:")
+            });
+            if got_echo {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "remote M-x function did not execute on server (status={:?})",
+                client_ed.read_with(cx, |e, _| e.status.to_string())
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
 

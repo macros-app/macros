@@ -751,6 +751,54 @@ impl Editor {
             .map(|w| w.id)
     }
 
+    /// `(host_alias, remote_group_id)` if the currently active workspace tab
+    /// mirrors a remote multiplexer host's tab group.
+    pub(super) fn active_remote_tab_group(&self) -> Option<(&str, u64)> {
+        self.workspace_tabs
+            .get(self.active_workspace_idx)
+            .and_then(|w| w.remote_group.as_ref())
+            .map(|(alias, gid)| (alias.as_str(), *gid))
+    }
+
+    /// Preferred local (`remote_group.is_none()`) workspace tab id to restore
+    /// when switching back from a remote multiplexer host.
+    pub(super) fn preferred_local_workspace_id(&self) -> Option<u64> {
+        if let Some(id) = self.last_local_workspace_id
+            && self
+                .workspace_tabs
+                .iter()
+                .any(|w| w.id == id && w.remote_group.is_none())
+        {
+            return Some(id);
+        }
+        self.workspace_tabs
+            .iter()
+            .find(|w| w.remote_group.is_none())
+            .map(|w| w.id)
+    }
+
+    /// Workspace tab IDs belonging to the same host domain (local vs a given
+    /// remote host alias) as the currently active workspace tab.
+    pub(super) fn same_host_workspace_tab_ids(&self) -> Vec<u64> {
+        let cur_host = self
+            .workspace_tabs
+            .get(self.active_workspace_idx)
+            .and_then(|w| w.remote_group.as_ref().map(|(a, _)| a.as_str()));
+        self.workspace_tabs
+            .iter()
+            .filter(|w| w.remote_group.as_ref().map(|(a, _)| a.as_str()) == cur_host)
+            .map(|w| w.id)
+            .collect()
+    }
+
+    /// Count of local (`remote_group.is_none()`) workspace tabs.
+    pub(super) fn local_workspace_tab_count(&self) -> usize {
+        self.workspace_tabs
+            .iter()
+            .filter(|w| w.remote_group.is_none())
+            .count()
+    }
+
     /// Run `f` inside `target_tab_group_id` without switching the user's active
     /// tab group or stealing terminal focus when targeting a background tab
     /// group. When `target_tab_group_id` is `None` or already active, runs `f`
@@ -854,12 +902,15 @@ impl Editor {
 
     /// Snapshot live pane/layout state into the active workspace tab slot and
     /// load `target_idx`'s layout as the live view.
-    fn swap_workspace_tab_state(&mut self, target_idx: usize) {
+    pub(super) fn swap_workspace_tab_state(&mut self, target_idx: usize) {
         if target_idx == self.active_workspace_idx || target_idx >= self.workspace_tabs.len() {
             return;
         }
         self.save_selected_pane();
         let cur = self.active_workspace_idx;
+        if self.workspace_tabs[cur].remote_group.is_none() {
+            self.last_local_workspace_id = Some(self.workspace_tabs[cur].id);
+        }
         let saved_panes = std::mem::take(&mut self.panes);
         let saved_layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
         let saved_selected = self.selected_pane;
@@ -886,6 +937,9 @@ impl Editor {
         self.next_pane_id = self.workspace_tabs[target_idx].next_pane_id;
         self.winner = std::mem::take(&mut self.workspace_tabs[target_idx].winner);
         self.active_workspace_idx = target_idx;
+        if self.workspace_tabs[target_idx].remote_group.is_none() {
+            self.last_local_workspace_id = Some(self.workspace_tabs[target_idx].id);
+        }
         self.pane_bounds.clear();
         self.pane_card_bounds.borrow_mut().clear();
         self.pane_drag = None;
@@ -1058,7 +1112,7 @@ impl Editor {
 
     /// Restore `self.active` to match the currently selected pane's buffer,
     /// point, and scroll after switching workspace tabs.
-    fn sync_active_buffer_to_selected_pane(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_active_buffer_to_selected_pane(&mut self, cx: &mut Context<Self>) {
         self.sync_active_buffer_to_selected_pane_ex(false, cx);
     }
 
@@ -1092,14 +1146,18 @@ impl Editor {
     fn prepare_new_workspace_tab(&mut self) {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
+        let active_is_remote = self.active_remote_tab_group().is_some();
         let active_ws_has_primary = self.panes.iter().any(|p| {
             let doc = self.doc_by_name(&p.buffer).unwrap_or(&self.active);
             titlebar_menu::doc_tab_tier(doc) == titlebar_menu::BufferTabTier::Primary
         });
         let seed_buffer = self.active.name.clone();
-        if active_ws_has_primary {
+        if active_ws_has_primary || active_is_remote {
             self.save_selected_pane();
             let cur = self.active_workspace_idx;
+            if self.workspace_tabs[cur].remote_group.is_none() {
+                self.last_local_workspace_id = Some(self.workspace_tabs[cur].id);
+            }
             self.workspace_tabs[cur].panes = std::mem::take(&mut self.panes);
             self.workspace_tabs[cur].layout =
                 std::mem::replace(&mut self.layout, WindowLayout::Leaf(0));
@@ -1113,6 +1171,7 @@ impl Editor {
             self.next_workspace_id += 1;
             self.workspace_tabs.push(WorkspaceTab {
                 id,
+                remote_group: None,
                 panes: Vec::new(),
                 layout: WindowLayout::Leaf(0),
                 selected_pane: 0,
@@ -1122,6 +1181,7 @@ impl Editor {
                 winner: winner::Winner::default(),
             });
             self.active_workspace_idx = self.workspace_tabs.len() - 1;
+            self.last_local_workspace_id = Some(id);
         } else {
             self.winner = winner::Winner::default();
         }
@@ -1190,6 +1250,12 @@ impl Editor {
         dir: Option<&std::path::Path>,
         cx: &mut Context<Self>,
     ) {
+        if self.multiplexer_client_new_tab_group(&action, dir) {
+            self.context_menu = None;
+            self.buffer_switcher_fold_menu();
+            cx.notify();
+            return;
+        }
         self.prepare_new_workspace_tab();
         match action {
             NewBufferMenuAction::NewEmptyBuffer => {
@@ -1272,24 +1338,50 @@ impl Editor {
 
     /// Cycle to the next workspace tab group (wrapping).
     pub fn next_workspace_tab(&mut self, cx: &mut Context<Self>) {
-        if self.workspace_tabs.len() <= 1 {
+        if let Some((alias, group_id)) = self
+            .active_remote_tab_group()
+            .map(|(a, g)| (a.to_string(), g))
+        {
+            if let Some(next_id) = self.adjacent_remote_tab_group_id(&alias, group_id, 1) {
+                self.multiplexer_open_remote_tab_group(&alias, next_id, None, cx);
+                return;
+            }
             self.echo("Only one tab group", cx);
             return;
         }
-        let next_idx = (self.active_workspace_idx + 1) % self.workspace_tabs.len();
-        let id = self.workspace_tabs[next_idx].id;
+        let ids = self.same_host_workspace_tab_ids();
+        if ids.len() <= 1 {
+            self.echo("Only one tab group", cx);
+            return;
+        }
+        let active_id = self.workspace_tabs[self.active_workspace_idx].id;
+        let pos = ids.iter().position(|&id| id == active_id).unwrap_or(0);
+        let id = ids[(pos + 1) % ids.len()];
         self.switch_workspace_tab(id, cx);
     }
 
     /// Cycle to the previous workspace tab group (wrapping).
     pub fn previous_workspace_tab(&mut self, cx: &mut Context<Self>) {
-        let len = self.workspace_tabs.len();
+        if let Some((alias, group_id)) = self
+            .active_remote_tab_group()
+            .map(|(a, g)| (a.to_string(), g))
+        {
+            if let Some(prev_id) = self.adjacent_remote_tab_group_id(&alias, group_id, -1) {
+                self.multiplexer_open_remote_tab_group(&alias, prev_id, None, cx);
+                return;
+            }
+            self.echo("Only one tab group", cx);
+            return;
+        }
+        let ids = self.same_host_workspace_tab_ids();
+        let len = ids.len();
         if len <= 1 {
             self.echo("Only one tab group", cx);
             return;
         }
-        let prev_idx = (self.active_workspace_idx + len - 1) % len;
-        let id = self.workspace_tabs[prev_idx].id;
+        let active_id = self.workspace_tabs[self.active_workspace_idx].id;
+        let pos = ids.iter().position(|&id| id == active_id).unwrap_or(0);
+        let id = ids[(pos + len - 1) % len];
         self.switch_workspace_tab(id, cx);
     }
 
@@ -1321,7 +1413,18 @@ impl Editor {
         let Some(idx) = self.workspace_tabs.iter().position(|w| w.id == tab_id) else {
             return;
         };
-        if self.workspace_tabs.len() <= 1 {
+        let closing_host = self.workspace_tabs[idx]
+            .remote_group
+            .as_ref()
+            .map(|(a, _)| a.clone());
+        let same_host_indices: Vec<usize> = self
+            .workspace_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.remote_group.as_ref().map(|(a, _)| a) == closing_host.as_ref())
+            .map(|(i, _)| i)
+            .collect();
+        if same_host_indices.len() <= 1 {
             let name = self.active.name.clone();
             self.kill_buffer_named_confirming(&name, cx);
             return;
@@ -1373,7 +1476,15 @@ impl Editor {
         }
 
         if idx == self.active_workspace_idx {
-            let neighbor = if idx > 0 { idx - 1 } else { 1 };
+            let pos = same_host_indices
+                .iter()
+                .position(|&i| i == idx)
+                .unwrap_or(0);
+            let neighbor = if pos > 0 {
+                same_host_indices[pos - 1]
+            } else {
+                same_host_indices[1]
+            };
             self.swap_workspace_tab_state(neighbor);
             self.sync_active_buffer_to_selected_pane(cx);
         }
@@ -1644,6 +1755,7 @@ impl Editor {
         let layout = std::mem::replace(&mut self.layout, WindowLayout::Leaf(source_pane));
         self.layout = layout.move_to_split(source_pane, target_pane, zone);
         self.select_pane(source_pane, cx);
+        self.sync_tab_groups();
         cx.notify();
     }
 
@@ -1672,6 +1784,15 @@ impl Editor {
         ratio: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.multiplexer_client_split_pane(
+            Some(self.selected_pane),
+            axis,
+            Some(ratio),
+            Some("term"),
+        ) {
+            cx.notify();
+            return;
+        }
         if self.panes.len() == 1 && self.active.name == "*welcome*" {
             self.mark_pane_ephemeral(self.selected_pane);
             self.script.dispatch_action("term", None);
@@ -1693,6 +1814,29 @@ impl Editor {
     /// Like `split_window`, but the existing (selected) pane keeps `ratio` of the
     /// extent — e.g. 0.25 for a narrow sidebar created by `open-file-other-window`.
     pub(super) fn split_window_ratio(
+        &mut self,
+        axis: SplitAxis,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.suppress_tab_group_shift
+            && self.multiplexer_client_split_pane(
+                Some(self.selected_pane),
+                axis,
+                Some(ratio),
+                Some("same"),
+            )
+        {
+            cx.notify();
+            return;
+        }
+        self.split_window_ratio_local(axis, ratio, cx);
+    }
+
+    /// Always split the local pane tree directly without forwarding to a remote
+    /// multiplexer host (used by host-side split handling and local context-menu
+    /// "Open in Split").
+    pub(super) fn split_window_ratio_local(
         &mut self,
         axis: SplitAxis,
         ratio: f32,
@@ -1772,6 +1916,7 @@ impl Editor {
             self.move_to(point, cx);
             self.active.scroll_offset = scroll;
         }
+        self.multiplexer_host_on_tab_groups_changed();
         cx.notify();
     }
 
@@ -1877,7 +2022,11 @@ impl Editor {
 
     /// `C-w n` / `:new`: split and edit a new, empty buffer.
     pub(super) fn new_window_buffer(&mut self, axis: SplitAxis, cx: &mut Context<Self>) {
-        self.split_window(axis, cx);
+        if self.multiplexer_client_split_pane(Some(self.selected_pane), axis, None, Some("new")) {
+            cx.notify();
+            return;
+        }
+        self.split_window_ratio_local(axis, 0.5, cx);
         let mut n = 1;
         let name = loop {
             let candidate = if n == 1 {
@@ -2070,6 +2219,10 @@ impl Editor {
 
     /// `C-x 0`: delete the selected window, selecting a neighbor.
     pub(super) fn delete_window(&mut self, cx: &mut Context<Self>) {
+        if self.multiplexer_client_close_pane(self.selected_pane) {
+            cx.notify();
+            return;
+        }
         if !self.close_pane_if_not_sole(self.selected_pane, cx) {
             self.echo("Can't delete the sole window", cx);
         }
@@ -2124,7 +2277,12 @@ impl Editor {
         };
         let action = cx
             .global::<crate::settings::Settings>()
-            .split_action_for(major.as_deref());
+            .split_action_for(major.as_deref())
+            .to_string();
+        if self.multiplexer_client_split_pane(Some(pane_id), axis, None, Some(action.trim())) {
+            cx.notify();
+            return;
+        }
         // When `*welcome*` is the sole disposable startup screen, replace it
         // in place instead of stranding `*welcome*` beside a new split.
         let replace_welcome = self.panes.len() == 1 && self.active.name == "*welcome*";
@@ -2212,6 +2370,7 @@ impl Editor {
         }
         if self.zoomed_pane() == Some(pane_id) {
             self.clear_zoom();
+            self.multiplexer_host_on_tab_groups_changed();
             cx.notify();
             return;
         }
@@ -2227,6 +2386,7 @@ impl Editor {
         self.pane_card_bounds
             .borrow_mut()
             .retain(|&id, _| id == pane_id);
+        self.multiplexer_host_on_tab_groups_changed();
         cx.notify();
     }
 
@@ -2394,6 +2554,10 @@ impl Editor {
     /// - Otherwise, kill the buffer and collapse the split pane.
     pub(super) fn pane_header_close(&mut self, pane_id: usize, cx: &mut Context<Self>) {
         self.select_pane(pane_id, cx);
+        if self.multiplexer_client_close_pane(pane_id) {
+            cx.notify();
+            return;
+        }
         if self.layout.leaves().len() < 2 {
             self.kill_buffer(cx);
             return;

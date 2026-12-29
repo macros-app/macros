@@ -549,6 +549,7 @@ fn remote_terminal_exit_closes_buffer_and_split_panel(cx: &mut TestAppContext) {
             remote_peers: vec![],
             disconnected: false,
             suppress_send: false,
+            last_sent_scroll: None,
         }));
         let tid = super::multiplexer_client::REMOTE_TERM_ID_BIT | doc.id;
         e.multiplexer_clients.remote_terminals.insert(

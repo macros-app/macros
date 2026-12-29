@@ -40,6 +40,22 @@ impl Editor {
             self.apply_command(command, cx);
             return;
         }
+        // When viewing a remote multiplexer buffer, route host-environment
+        // keybound commands (such as `C-c b` -> `(compile)`, `M-!` ->
+        // `(shell-command)`, `grep`, `test-run-*`, `dired`) to the server.
+        if self.active.remote.is_some()
+            && let Some(cmd_name) = source
+                .trim()
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .map(str::trim)
+            && !cmd_name.is_empty()
+            && !cmd_name.contains(char::is_whitespace)
+            && multiplexer_client::is_remote_keybound_command(cmd_name)
+            && self.multiplexer_client_eval_command(cmd_name, Vec::new(), cx)
+        {
+            return;
+        }
         if let Some(commands) = self.script.builtins_for(source) {
             // One builtin: apply directly (motions/edits manage their own undo).
             // A sequence: group it so the compound binding undoes as one unit.

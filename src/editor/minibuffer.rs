@@ -610,6 +610,10 @@ impl Editor {
             MinibufferPurpose::ExecuteCommand => {
                 if input.is_empty() {
                     self.echo("", cx);
+                } else if !multiplexer_client::is_client_local_mx_command(&input)
+                    && self.multiplexer_client_eval_command(&input, Vec::new(), cx)
+                {
+                    self.note_command(&input);
                 } else if self.script.command_names().iter().any(|c| c == &input) {
                     self.note_command(&input);
                     if Self::is_new_term_command(&input) {

@@ -1123,6 +1123,7 @@ impl Editor {
             g.view.scroll_x -= dx as f64 / z;
             g.view.scroll_y -= dy as f64 / z;
             g.view.clamp_scroll();
+            self.multiplexer_client_sync_pane_scroll(pane);
         }
         cx.notify();
         true
