@@ -14,14 +14,14 @@
 use crate::base64;
 use crate::cell::Hyperlink;
 use crate::config::ClipboardPolicy;
-use crate::event::ProgressState;
+use crate::event::{PointerShape, ProgressState};
 use crate::grid::{CursorShape, PromptMark};
 use crate::kitty_graphics::{KittyGraphicsCommand, KittyImageFormat};
 use crate::notification::{DesktopNotification, NotificationAction, NotificationOccasion};
 use crate::parser::CsiParams;
 use crate::sixel::{SixelPalette, decode_sixel};
 use crate::style::{CellStyle, StyleFlags, TerminalColor, TerminalRgb, UnderlineStyle};
-use crate::terminal::Terminal;
+use crate::terminal::{MAX_POINTER_STACK, Terminal};
 
 impl Terminal {
     pub(crate) fn handle_osc(&mut self, payload: &[u8]) {
@@ -69,6 +69,7 @@ impl Terminal {
             10 => self.handle_osc_dynamic_color(10, body),
             11 => self.handle_osc_dynamic_color(11, body),
             12 => self.handle_osc_dynamic_color(12, body),
+            22 => self.handle_osc22_pointer_shape(body),
             51 => self.handle_osc51_shell_action(body),
             52 => self.handle_osc52_clipboard(body),
             66 => self.handle_osc66_text_sizing(body),
@@ -313,6 +314,68 @@ impl Terminal {
     }
 
     // --- OSC Parsing Helpers ------------------------------------------------
+
+    /// Handle Kitty `OSC 22` mouse pointer shape protocol (`set`, `>` push, `<` pop, `=` replace, `?` query).
+    fn handle_osc22_pointer_shape(&mut self, body: &str) {
+        let prev = self.pointer_shape();
+        if let Some(query) = body.strip_prefix('?') {
+            if query == "__current__" {
+                let name = prev.as_name();
+                self.emit_response(&format!("\x1b]22;{name}\x1b\\"));
+            } else {
+                let flags: Vec<&str> = query
+                    .split(',')
+                    .map(|name| {
+                        if !name.is_empty() && PointerShape::from_name(name).is_some() {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                    })
+                    .collect();
+                self.emit_response(&format!("\x1b]22;{}\x1b\\", flags.join(",")));
+            }
+            return;
+        }
+
+        let pick_shape = |list: &str| -> Option<PointerShape> {
+            if list.is_empty() {
+                return Some(PointerShape::Default);
+            }
+            list.split(',').find_map(PointerShape::from_name)
+        };
+
+        if let Some(rest) = body.strip_prefix('>') {
+            let shape = pick_shape(rest).unwrap_or(PointerShape::Default);
+            if self.pointer_shape_stack.len() >= MAX_POINTER_STACK {
+                self.pointer_shape_stack.remove(0);
+            }
+            self.pointer_shape_stack.push(shape);
+        } else if body.starts_with('<') {
+            self.pointer_shape_stack.pop();
+        } else if let Some(rest) = body.strip_prefix('=') {
+            if let Some(shape) = pick_shape(rest) {
+                if let Some(top) = self.pointer_shape_stack.last_mut() {
+                    *top = shape;
+                } else {
+                    self.pointer_shape_stack.push(shape);
+                }
+            }
+        } else if let Some(shape) = pick_shape(body) {
+            if let Some(top) = self.pointer_shape_stack.last_mut() {
+                *top = shape;
+            } else {
+                self.pointer_shape_stack.push(shape);
+            }
+        }
+
+        let next = self.pointer_shape();
+        if next != prev
+            && let Some(ref mut cb) = self.callbacks.on_pointer_shape_change
+        {
+            cb(next);
+        }
+    }
 
     fn handle_osc8_hyperlink(&mut self, body: &str) {
         let Some((params_part, uri)) = body.split_once(';') else {

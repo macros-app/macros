@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::grid::CursorShape;
 use crate::shell_integration::ShellIntegration;
@@ -178,6 +179,9 @@ pub struct TerminalConfiguration {
     pub allow_file_graphics_transfer: bool,
     /// When `true`, Unicode `East_Asian_Width=Ambiguous` characters occupy 2 columns instead of 1.
     pub ambiguous_width_is_wide: bool,
+    /// Maximum duration Mode 2026 Synchronized Output may hold the display frozen before
+    /// automatically unfreezing (`Duration::ZERO` disables the timeout). Defaults to 1 second.
+    pub sync_output_timeout: Duration,
 }
 
 impl Default for TerminalConfiguration {
@@ -194,6 +198,7 @@ impl Default for TerminalConfiguration {
             clipboard_policy: ClipboardPolicy::WriteOnly,
             allow_file_graphics_transfer: true,
             ambiguous_width_is_wide: false,
+            sync_output_timeout: Duration::from_secs(1),
         }
     }
 }

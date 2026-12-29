@@ -3,9 +3,11 @@
 mod csi;
 mod osc;
 
+use std::time::{Duration, Instant};
+
 use crate::cell::{Cell, CellFlags, CowTable, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::{ClipboardPolicy, TerminalConfiguration, TerminalTheme};
-use crate::event::{ProgressState, ShellEnv};
+use crate::event::{PointerShape, ProgressState, ShellEnv};
 use crate::grid::{
     Charset, CharsetState, GridRow, LineSize, PromptMark, SavedCursor, ScreenBuffer,
 };
@@ -30,6 +32,8 @@ use crate::url_detector::{SearchMatch, UrlDetector};
 const MAX_GRAPHEME_BYTES: usize = 64;
 /// Maximum title stack depth for XTWINOPS `22`/`23`.
 const MAX_TITLE_STACK: usize = 32;
+/// Maximum pointer shape stack depth for Kitty `OSC 22`.
+pub(crate) const MAX_POINTER_STACK: usize = 32;
 /// Initial entry watermark before automatic table compaction runs.
 const INITIAL_GC_THRESHOLD: usize = 4096;
 
@@ -42,6 +46,7 @@ type ProgressCallback = Box<dyn FnMut(ProgressState) + Send>;
 type ShellActionCallback = Box<dyn FnMut(String, Vec<String>) + Send>;
 type ShellEnvCallback = Box<dyn FnMut(ShellEnv) + Send>;
 type NotificationCallback = Box<dyn FnMut(DesktopNotification) + Send>;
+type PointerShapeCallback = Box<dyn FnMut(PointerShape) + Send>;
 
 /// Event callbacks emitted by [`Terminal`] during VT stream processing.
 #[derive(Default)]
@@ -64,6 +69,8 @@ pub struct TerminalCallbacks {
     pub on_notification: Option<NotificationCallback>,
     /// OSC 99 request to dismiss a notification by `id`.
     pub on_notification_close: Option<StringCallback>,
+    /// OSC 22 mouse pointer cursor shape changed.
+    pub on_pointer_shape_change: Option<PointerShapeCallback>,
 }
 
 /// Snapshot state held while Mode 2026 (Synchronized Output) is active so the
@@ -72,6 +79,7 @@ struct FrozenSyncState {
     live_snapshot: TerminalSnapshot,
     display_offset: usize,
     scrollback_cleared: bool,
+    started_at: Instant,
 }
 
 /// Core pure-Rust VT500 / xterm / Ghostty-compatible terminal emulator engine.
@@ -105,6 +113,7 @@ pub struct Terminal {
     pub icon_title: String,
     pub(crate) title_stack: Vec<String>,
     pub(crate) icon_title_stack: Vec<String>,
+    pub(crate) pointer_shape_stack: Vec<PointerShape>,
     pub(crate) charsets: CharsetState,
     pub(crate) grapheme_gc_threshold: usize,
     pub(crate) hyperlink_gc_threshold: usize,
@@ -131,6 +140,8 @@ pub struct Terminal {
 
     /// Cached state captured when Mode 2026 (Synchronized Output) begins.
     frozen_sync: Option<FrozenSyncState>,
+    /// Maximum duration Mode 2026 may freeze the viewport before auto-unfreezing (`Duration::ZERO` = unlimited).
+    pub sync_output_timeout: Duration,
 }
 
 impl Terminal {
@@ -171,6 +182,7 @@ impl Terminal {
             icon_title: String::new(),
             title_stack: Vec::new(),
             icon_title_stack: Vec::new(),
+            pointer_shape_stack: Vec::new(),
             charsets: CharsetState::default(),
             grapheme_gc_threshold: INITIAL_GC_THRESHOLD,
             hyperlink_gc_threshold: INITIAL_GC_THRESHOLD,
@@ -193,6 +205,7 @@ impl Terminal {
             generation: 0,
             output_generation: 0,
             frozen_sync: None,
+            sync_output_timeout: configuration.sync_output_timeout,
         }
     }
 
@@ -531,13 +544,46 @@ impl Terminal {
 
     // --- Snapshotting & Resizing --------------------------------------------
 
+    /// Current active mouse pointer shape requested via Kitty `OSC 22`.
+    #[inline(always)]
+    pub fn pointer_shape(&self) -> PointerShape {
+        self.pointer_shape_stack
+            .last()
+            .copied()
+            .unwrap_or(PointerShape::Default)
+    }
+
+    /// Expires Mode 2026 Synchronized Output if it has remained active for at least
+    /// `self.sync_output_timeout` as of `now`, preventing stalled/crashed apps from freezing
+    /// the display indefinitely. Returns `true` if sync output was forcibly ended.
+    pub fn expire_sync_output_if_timed_out(&mut self, now: Instant) -> bool {
+        if !self.modes.synchronized_output || self.sync_output_timeout.is_zero() {
+            return false;
+        }
+        let timed_out = self.frozen_sync.as_ref().is_some_and(|f| {
+            now.saturating_duration_since(f.started_at) >= self.sync_output_timeout
+        });
+        if timed_out {
+            self.modes.synchronized_output = false;
+            self.frozen_sync = None;
+            self.active_screen_mut().mark_all_dirty();
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Produces an immutable [`TerminalSnapshot`]. When Mode 2026 (Synchronized Output) is active
     /// and `respecting_sync_output` is `true`, serves the tear-free frozen live screen while still
-    /// honoring user scrollback offsets immediately.
+    /// honoring user scrollback offsets immediately (auto-unfreezing if `sync_output_timeout` has
+    /// elapsed).
     pub fn snapshot(&self, respecting_sync_output: bool) -> TerminalSnapshot {
         if respecting_sync_output
             && self.modes.synchronized_output
             && let Some(ref frozen) = self.frozen_sync
+            && (self.sync_output_timeout.is_zero()
+                || frozen.started_at.elapsed() < self.sync_output_timeout)
         {
             if frozen.live_snapshot.is_alternate_screen
                 || frozen.display_offset == 0
@@ -588,6 +634,7 @@ impl Terminal {
     /// atomically clears those flags on the active screen (unless the snapshot was served from
     /// a Mode 2026 synchronized-output frozen frame).
     pub fn take_snapshot(&mut self, respecting_sync_output: bool) -> TerminalSnapshot {
+        self.expire_sync_output_if_timed_out(Instant::now());
         let is_frozen =
             respecting_sync_output && self.modes.synchronized_output && self.frozen_sync.is_some();
         let snap = self.snapshot(respecting_sync_output);
@@ -642,6 +689,7 @@ impl Terminal {
             kitty_keyboard_flags: self.active_kitty_keyboard(),
             title: self.title.clone(),
             working_directory: self.working_directory.clone(),
+            pointer_shape: self.pointer_shape(),
             is_alternate_screen: self.modes.alternate_screen,
             generation: self.generation,
         }
@@ -653,6 +701,7 @@ impl Terminal {
                 live_snapshot: self.snapshot_at_offset(0),
                 display_offset: self.display_offset(),
                 scrollback_cleared: false,
+                started_at: Instant::now(),
             });
         } else if !enabled {
             self.frozen_sync = None;
@@ -683,10 +732,15 @@ impl Terminal {
             .display_offset
             .min(self.primary_screen.scrollback.len());
         if self.modes.synchronized_output {
+            let started_at = self
+                .frozen_sync
+                .as_ref()
+                .map_or_else(Instant::now, |f| f.started_at);
             self.frozen_sync = Some(FrozenSyncState {
                 live_snapshot: self.snapshot_at_offset(0),
                 display_offset: self.display_offset(),
                 scrollback_cleared: false,
+                started_at,
             });
         }
         self.tab_stops = Self::default_tab_stops(c);
@@ -725,6 +779,7 @@ impl Terminal {
         self.alternate_kitty_keyboard.reset();
         self.title_stack.clear();
         self.icon_title_stack.clear();
+        self.pointer_shape_stack.clear();
         self.charsets = CharsetState::default();
         self.grapheme_gc_threshold = INITIAL_GC_THRESHOLD;
         self.hyperlink_gc_threshold = INITIAL_GC_THRESHOLD;

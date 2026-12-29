@@ -16,6 +16,7 @@
 //!   lock-free snapshot delivery via [`TerminalSession`].
 
 pub mod base64;
+pub mod bidi;
 pub mod cell;
 pub mod config;
 pub mod event;
@@ -42,9 +43,10 @@ pub mod text_sizing;
 pub mod unicode_width;
 pub mod url_detector;
 
+pub use bidi::{BidiDirection, bidi_mirror_char, reorder_row_visual, row_has_rtl};
 pub use cell::{Cell, CellFlags, CowTable, GraphemeTable, Hyperlink, HyperlinkTable};
 pub use config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
-pub use event::{ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
+pub use event::{PointerShape, ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
 pub use grid::{
     Charset, CharsetState, CursorShape, CursorState, GridRow, LineSize, PromptMark, RowRef,
     RowRefMut, SavedCursor, ScreenBuffer, ScrollbackRing,

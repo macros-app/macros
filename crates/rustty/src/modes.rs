@@ -1,5 +1,7 @@
 //! ANSI and DEC private modes supported by Rustty (matching Ghostty and Swiftty).
 
+use crate::bidi::BidiDirection;
+
 /// Active mouse reporting mode set via DECSET `9`/`1000`/`1002`/`1003`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MouseTrackingMode {
@@ -29,6 +31,8 @@ pub enum MouseEncoding {
 pub struct TerminalModes {
     /// ANSI Mode 4 (`IRM`): insert mode vs replace mode.
     pub insert_mode: bool,
+    /// ANSI Mode 8 (`BI`): implicit Unicode UAX #9 Bidirectional reordering mode.
+    pub bidi_implicit_mode: bool,
     /// ANSI Mode 20 (`LNM`): linefeed/newline mode.
     pub line_feed_new_line_mode: bool,
 
@@ -66,6 +70,10 @@ pub struct TerminalModes {
     pub color_scheme_updates: bool,
     /// DECSET 2048: In-band terminal resize notifications (`CSI 48 ; rows ; cols ; pxH ; pxW t`).
     pub in_band_resize: bool,
+    /// DECSET 2501: auto-detect BiDi paragraph base direction from first strong character.
+    pub bidi_auto_direction: bool,
+    /// Explicit / auto BiDi base direction set via ECMA-48 `SPD` (`CSI ... SP S`) or `SCP` (`CSI ... SP k`).
+    pub bidi_base_direction: BidiDirection,
     /// DECSET 8452: position cursor to the right of Sixel graphics instead of next line.
     pub sixel_cursor_to_right: bool,
     /// DECSET 9001: Windows Terminal Win32 Input Mode.
@@ -86,6 +94,7 @@ impl Default for TerminalModes {
     fn default() -> Self {
         Self {
             insert_mode: false,
+            bidi_implicit_mode: true,
             line_feed_new_line_mode: false,
             application_cursor_keys: false,
             origin_mode: false,
@@ -104,6 +113,8 @@ impl Default for TerminalModes {
             grapheme_cluster_mode: true,
             color_scheme_updates: false,
             in_band_resize: false,
+            bidi_auto_direction: true,
+            bidi_base_direction: BidiDirection::Auto,
             sixel_cursor_to_right: false,
             win32_input_mode: false,
             application_keypad: false,

@@ -1,9 +1,12 @@
 //! Immutable render snapshots, resolved cells, and style-batched horizontal runs.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::bidi::{BidiDirection, reorder_row_visual};
 use crate::cell::{Cell, CellFlags, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::TerminalTheme;
+use crate::event::PointerShape;
 use crate::grid::{CursorState, GridRow};
 use crate::input::KittyKeyboardFlags;
 use crate::kitty_graphics::KittyGraphicsStore;
@@ -38,6 +41,7 @@ pub struct TerminalSnapshot {
     pub kitty_keyboard_flags: KittyKeyboardFlags,
     pub title: String,
     pub working_directory: Option<String>,
+    pub pointer_shape: PointerShape,
     pub is_alternate_screen: bool,
     pub generation: u64,
 }
@@ -55,6 +59,27 @@ impl TerminalSnapshot {
     /// Returns a per-row boolean mask (`0..rows`) indicating which viewport rows were marked dirty.
     pub fn dirty_row_mask(&self) -> Vec<bool> {
         self.lines.iter().map(|row| row.dirty).collect()
+    }
+
+    /// Returns viewport row `row` in visual left-to-right order, applying UAX #9 BiDi reordering
+    /// when `modes.bidi_implicit_mode` is enabled and the row contains RTL text (zero-copy
+    /// [`Cow::Borrowed`] fast path for pure-LTR rows).
+    pub fn visual_row(&self, row: usize) -> Option<Cow<'_, GridRow>> {
+        let grid_row = self.lines.get(row)?;
+        if !self.modes.bidi_implicit_mode {
+            return Some(Cow::Borrowed(grid_row));
+        }
+        let base_dir = if !self.modes.bidi_auto_direction
+            && self.modes.bidi_base_direction == BidiDirection::Auto
+        {
+            BidiDirection::Ltr
+        } else {
+            self.modes.bidi_base_direction
+        };
+        match reorder_row_visual(grid_row, &self.graphemes, base_dir) {
+            Some(reordered) => Some(Cow::Owned(reordered)),
+            None => Some(Cow::Borrowed(grid_row)),
+        }
     }
 
     /// Extracts the plain UTF-8 text of a viewport row (`0..rows`), trimming trailing spaces

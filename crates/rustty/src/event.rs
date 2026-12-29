@@ -47,6 +47,129 @@ impl ShellEnv {
     }
 }
 
+/// Mouse pointer cursor shape requested by a terminal application via Kitty `OSC 22`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerShape {
+    #[default]
+    Default,
+    Text,
+    Pointer,
+    Wait,
+    Progress,
+    Crosshair,
+    Cell,
+    Move,
+    Grab,
+    Grabbing,
+    NotAllowed,
+    NoDrop,
+    Help,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ColResize,
+    RowResize,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+    Alias,
+    Copy,
+    VerticalText,
+    ContextMenu,
+    NResize,
+    SResize,
+    EResize,
+    WResize,
+    NeResize,
+    NwResize,
+    SeResize,
+    SwResize,
+}
+
+impl PointerShape {
+    /// Parses a CSS / Kitty `OSC 22` pointer shape name (empty string maps to `Default`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "" | "default" => Some(Self::Default),
+            "text" => Some(Self::Text),
+            "pointer" => Some(Self::Pointer),
+            "wait" => Some(Self::Wait),
+            "progress" => Some(Self::Progress),
+            "crosshair" => Some(Self::Crosshair),
+            "cell" => Some(Self::Cell),
+            "move" => Some(Self::Move),
+            "grab" => Some(Self::Grab),
+            "grabbing" => Some(Self::Grabbing),
+            "not-allowed" => Some(Self::NotAllowed),
+            "no-drop" => Some(Self::NoDrop),
+            "help" => Some(Self::Help),
+            "ew-resize" => Some(Self::EwResize),
+            "ns-resize" => Some(Self::NsResize),
+            "nesw-resize" => Some(Self::NeswResize),
+            "nwse-resize" => Some(Self::NwseResize),
+            "col-resize" => Some(Self::ColResize),
+            "row-resize" => Some(Self::RowResize),
+            "all-scroll" => Some(Self::AllScroll),
+            "zoom-in" => Some(Self::ZoomIn),
+            "zoom-out" => Some(Self::ZoomOut),
+            "alias" => Some(Self::Alias),
+            "copy" => Some(Self::Copy),
+            "vertical-text" => Some(Self::VerticalText),
+            "context-menu" => Some(Self::ContextMenu),
+            "n-resize" => Some(Self::NResize),
+            "s-resize" => Some(Self::SResize),
+            "e-resize" => Some(Self::EResize),
+            "w-resize" => Some(Self::WResize),
+            "ne-resize" => Some(Self::NeResize),
+            "nw-resize" => Some(Self::NwResize),
+            "se-resize" => Some(Self::SeResize),
+            "sw-resize" => Some(Self::SwResize),
+            _ => None,
+        }
+    }
+
+    /// Canonical CSS / Kitty `OSC 22` name for this pointer shape.
+    pub const fn as_name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Text => "text",
+            Self::Pointer => "pointer",
+            Self::Wait => "wait",
+            Self::Progress => "progress",
+            Self::Crosshair => "crosshair",
+            Self::Cell => "cell",
+            Self::Move => "move",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+            Self::NotAllowed => "not-allowed",
+            Self::NoDrop => "no-drop",
+            Self::Help => "help",
+            Self::EwResize => "ew-resize",
+            Self::NsResize => "ns-resize",
+            Self::NeswResize => "nesw-resize",
+            Self::NwseResize => "nwse-resize",
+            Self::ColResize => "col-resize",
+            Self::RowResize => "row-resize",
+            Self::AllScroll => "all-scroll",
+            Self::ZoomIn => "zoom-in",
+            Self::ZoomOut => "zoom-out",
+            Self::Alias => "alias",
+            Self::Copy => "copy",
+            Self::VerticalText => "vertical-text",
+            Self::ContextMenu => "context-menu",
+            Self::NResize => "n-resize",
+            Self::SResize => "s-resize",
+            Self::EResize => "e-resize",
+            Self::WResize => "w-resize",
+            Self::NeResize => "ne-resize",
+            Self::NwResize => "nw-resize",
+            Self::SeResize => "se-resize",
+            Self::SwResize => "sw-resize",
+        }
+    }
+}
+
 /// High-level events emitted by [`TerminalSession`](crate::TerminalSession) to all registered
 /// observers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +203,8 @@ pub enum TerminalEvent {
     Notification(DesktopNotification),
     /// Request to dismiss an existing `OSC 99` desktop notification by `id`.
     NotificationClosed { id: String },
+    /// Mouse pointer cursor shape changed via Kitty `OSC 22`.
+    PointerShapeChanged(PointerShape),
     /// Terminal grid dimensions changed.
     Resized { cols: usize, rows: usize },
     /// Underlying PTY child process exited with `exit_code` (negative = terminating signal on Unix).

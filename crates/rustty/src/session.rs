@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::base64;
 use crate::cell::Hyperlink;
 use crate::config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
-use crate::event::{ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
+use crate::event::{PointerShape, ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
 use crate::grid::GridRow;
 use crate::input::{InputEncoder, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use crate::pty::{PtyCallbacks, PtyError, PtyProcess, PtySize, PtySpawnConfig};
@@ -93,6 +93,7 @@ impl TerminalSession {
         let weak_env = Arc::downgrade(&inner);
         let weak_notif = Arc::downgrade(&inner);
         let weak_notif_close = Arc::downgrade(&inner);
+        let weak_pointer = Arc::downgrade(&inner);
 
         let callbacks = TerminalCallbacks {
             on_response_bytes: Some(Box::new(move |bytes| {
@@ -181,6 +182,13 @@ impl TerminalSession {
                     && let Ok(mut q) = i.queued_events.lock()
                 {
                     q.push(TerminalEvent::NotificationClosed { id });
+                }
+            })),
+            on_pointer_shape_change: Some(Box::new(move |shape| {
+                if let Some(i) = weak_pointer.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::PointerShapeChanged(shape));
                 }
             })),
         };
@@ -346,6 +354,27 @@ impl TerminalSession {
 
     pub fn progress(&self) -> ProgressState {
         self.inner.with_terminal_locked(|t| t.progress)
+    }
+
+    /// Current mouse pointer cursor shape requested via Kitty `OSC 22`.
+    pub fn pointer_shape(&self) -> PointerShape {
+        self.inner.with_terminal_locked(|t| t.pointer_shape())
+    }
+
+    /// Expires Mode 2026 Synchronized Output if its watchdog timeout has elapsed, notifying
+    /// observers when the display unfreezes.
+    pub fn expire_sync_output_if_timed_out(&self) -> bool {
+        let unfroze_gen = self.inner.with_terminal_locked(|t| {
+            t.expire_sync_output_if_timed_out(std::time::Instant::now())
+                .then(|| t.generation())
+        });
+        if let Some(generation) = unfroze_gen {
+            self.inner
+                .broadcast(TerminalEvent::DidUpdate { generation });
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns `(output_generation, visible_text_hash)` under a single lock so

@@ -3,6 +3,7 @@
 //! private modes, Kitty Keyboard Protocol (`CSI ... u`), scroll regions, XTWINOPS, DECSCUSR,
 //! DECRQM, DA1/DA2/DSR/CPR, and XTVERSION.
 
+use crate::bidi::BidiDirection;
 use crate::cell::{Cell, CellFlags};
 use crate::grid::{CharsetState, CursorShape, CursorState};
 use crate::input::KittyKeyboardFlags;
@@ -111,9 +112,27 @@ impl Terminal {
             return;
         }
 
-        // DECSCUSR (`CSI n SP q`): cursor shape
-        if prefix == 0 && intermediates == *b" " && final_byte == b'q' {
-            self.handle_cursor_shape(params.param(0, 1));
+        // DECSCUSR (`CSI n SP q`), ECMA-48 SPD (`CSI Ps ; Ps SP S`), SCP (`CSI Ps ; Ps SP k`)
+        if prefix == 0 && intermediates == *b" " {
+            match final_byte {
+                b'q' => self.handle_cursor_shape(params.param(0, 1)),
+                b'S' => {
+                    // SPD (Select Presentation Directions): 0 = default/auto, 3 = RTL
+                    self.modes.bidi_base_direction = match params.get(0) {
+                        3 => BidiDirection::Rtl,
+                        _ => BidiDirection::Auto,
+                    };
+                }
+                b'k' => {
+                    // SCP (Select Character Path): 1 = LTR, 2 = RTL, 0 = Auto
+                    self.modes.bidi_base_direction = match params.get(0) {
+                        1 => BidiDirection::Ltr,
+                        2 => BidiDirection::Rtl,
+                        _ => BidiDirection::Auto,
+                    };
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -410,6 +429,7 @@ impl Terminal {
                 for i in 0..params.len() {
                     match params.get(i) {
                         4 => self.modes.insert_mode = enabled,
+                        8 => self.modes.bidi_implicit_mode = enabled,
                         20 => self.modes.line_feed_new_line_mode = enabled,
                         _ => {}
                     }
@@ -1197,6 +1217,7 @@ impl Terminal {
                 2027 => self.modes.grapheme_cluster_mode = enabled,
                 2031 => self.modes.color_scheme_updates = enabled,
                 2048 => self.modes.in_band_resize = enabled,
+                2501 => self.modes.bidi_auto_direction = enabled,
                 8452 => self.modes.sixel_cursor_to_right = enabled,
                 9001 => self.modes.win32_input_mode = enabled,
                 _ => {}
@@ -1254,6 +1275,7 @@ impl Terminal {
         if !is_private {
             let enabled = match mode {
                 4 => Some(self.modes.insert_mode),
+                8 => Some(self.modes.bidi_implicit_mode),
                 20 => Some(self.modes.line_feed_new_line_mode),
                 _ => None,
             };
@@ -1288,6 +1310,7 @@ impl Terminal {
             2027 => Some(self.modes.grapheme_cluster_mode),
             2031 => Some(self.modes.color_scheme_updates),
             2048 => Some(self.modes.in_band_resize),
+            2501 => Some(self.modes.bidi_auto_direction),
             8452 => Some(self.modes.sixel_cursor_to_right),
             9001 => Some(self.modes.win32_input_mode),
             _ => None,

@@ -3,10 +3,10 @@
 use std::sync::{Arc, Mutex};
 
 use rustty::{
-    DesktopNotification, InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags,
-    LineSize, MouseButton, MouseEncoding, MouseEventKind, MouseTrackingMode, NotificationOccasion,
-    ProgressState, StyleFlags, Terminal, TerminalCallbacks, TerminalKey, TerminalModes,
-    UnderlineStyle,
+    BidiDirection, DesktopNotification, InputEncoder, KeyEvent, KeyEventType, KeyModifiers,
+    KittyKeyboardFlags, LineSize, MouseButton, MouseEncoding, MouseEventKind, MouseTrackingMode,
+    NotificationOccasion, PointerShape, ProgressState, StyleFlags, Terminal, TerminalCallbacks,
+    TerminalKey, TerminalModes, UnderlineStyle,
 };
 
 #[test]
@@ -306,4 +306,77 @@ fn deccara_decrara_and_xtqmodkeys_respect_decsace() {
     assert!(!s_rev.flags.contains(StyleFlags::BOLD));
     assert!(s_rev.flags.contains(StyleFlags::INVERSE));
     assert_eq!(s_rev.underline_style, UnderlineStyle::Single);
+}
+
+#[test]
+fn mode_2026_watchdog_bidi_reordering_and_osc22_pointer_shapes() {
+    use std::time::{Duration, Instant};
+
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = Arc::clone(&responses);
+    let pointer_changes = Arc::new(Mutex::new(Vec::<PointerShape>::new()));
+    let p = Arc::clone(&pointer_changes);
+
+    let mut term = Terminal::new(20, 4, 100);
+    term.sync_output_timeout = Duration::from_millis(50);
+    term.callbacks = TerminalCallbacks {
+        on_response_bytes: Some(Box::new(move |b| {
+            r.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&b).into_owned());
+        })),
+        on_pointer_shape_change: Some(Box::new(move |shape| p.lock().unwrap().push(shape))),
+        ..Default::default()
+    };
+
+    // 1. Mode 2026 timeout watchdog auto-unfreezes a stalled sync frame.
+    term.feed_str("before");
+    term.feed_str("\x1b[?2026h\x1b[2;1Hafter");
+    assert_eq!(term.snapshot(true).row_text(1), "");
+    assert!(term.expire_sync_output_if_timed_out(Instant::now() + Duration::from_millis(100)));
+    assert!(!term.modes.synchronized_output);
+    assert_eq!(term.snapshot(true).row_text(1), "after");
+
+    // 2. UAX #9 BiDi visual reordering reverses Hebrew runs, keeps numbers LTR, mirrors parens.
+    let mut bidi_term = Terminal::new(20, 3, 100);
+    // Hebrew "שלום" (shin, lamed, vav, mem) inside LTR line:
+    bidi_term.feed_str("hi \u{05E9}\u{05DC}\u{05D5}\u{05DD}!");
+    let snap = bidi_term.snapshot(false);
+    let vis = snap.visual_row(0).unwrap();
+    let vis_text = vis.plain_text(None, &snap.graphemes, true);
+    assert_eq!(vis_text, "hi \u{05DD}\u{05D5}\u{05DC}\u{05E9}!");
+
+    // Explicit RTL direction via SCP (`CSI 2 SP k`) reverses brackets cleanly.
+    bidi_term.feed_str("\x1b[2 k\x1b[2;1H(\u{05D0}\u{05D1})");
+    assert_eq!(bidi_term.modes.bidi_base_direction, BidiDirection::Rtl);
+    let snap2 = bidi_term.snapshot(false);
+    let vis2 = snap2.visual_row(1).unwrap();
+    let vis2_text = vis2.plain_text(None, &snap2.graphemes, true);
+    assert!(vis2_text.trim().contains("(\u{05D1}\u{05D0})"));
+
+    // 3. Kitty OSC 22 pointer shape set / push / pop / query.
+    term.feed_str("\x1b]22;pointer\x07");
+    assert_eq!(term.pointer_shape(), PointerShape::Pointer);
+    term.feed_str("\x1b]22;>unknown,ew-resize\x1b\\");
+    assert_eq!(term.pointer_shape(), PointerShape::EwResize);
+    term.feed_str("\x1b]22;?pointer,bogus,text\x07");
+    assert_eq!(
+        responses.lock().unwrap().last().unwrap(),
+        "\x1b]22;1,0,1\x1b\\"
+    );
+    term.feed_str("\x1b]22;?__current__\x07");
+    assert_eq!(
+        responses.lock().unwrap().last().unwrap(),
+        "\x1b]22;ew-resize\x1b\\"
+    );
+    term.feed_str("\x1b]22;<\x07");
+    assert_eq!(term.pointer_shape(), PointerShape::Pointer);
+    assert_eq!(
+        *pointer_changes.lock().unwrap(),
+        vec![
+            PointerShape::Pointer,
+            PointerShape::EwResize,
+            PointerShape::Pointer
+        ]
+    );
 }
