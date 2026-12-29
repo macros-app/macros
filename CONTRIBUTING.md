@@ -89,3 +89,16 @@ If your contribution includes code you did not write (for example, a vendored
 library or a snippet from another project), it must be compatible with the MIT
 License, and you must clearly attribute it and note its license. Add the
 relevant license information to [`THIRD-PARTY-LICENSES.md`](THIRD-PARTY-LICENSES.md).
+
+## Running a Development Build
+
+By default, a running Macros instance starts an edit server and new `macros`
+launches (including `cargo run`) hand off to it instead of starting a second
+GUI process. To run a local build alongside an already-open Macros window,
+set `MACROS_NO_HANDOFF=1` or pass `--new-window` (`-N` / `--standalone`):
+
+```sh
+MACROS_NO_HANDOFF=1 cargo run
+# or
+cargo run -- --new-window
+```

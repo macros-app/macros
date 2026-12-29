@@ -31,6 +31,14 @@ cd macros
 cargo run --release
 ```
 
+If you already have Macros running, `cargo run` hands off to that instance's edit server by default. To launch a separate dev instance alongside it, bypass single-instance handoff with `MACROS_NO_HANDOFF=1` or `--new-window` (`-N`, `--standalone`):
+
+```sh
+MACROS_NO_HANDOFF=1 cargo run
+# or
+cargo run -- --new-window
+```
+
 On Debian or Ubuntu you'll also need a few system libraries first:
 
 ```sh

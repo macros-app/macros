@@ -5,13 +5,39 @@ description: Open files in the running editor from a terminal with macros --clie
 
 # Edit server
 
-A running Macros listens for files to open, like Emacs's `server-start`. `macros --client` is the `emacsclient` that talks to it: instead of starting a second editor, it hands its files to the one you already have open and brings that window to the front.
+A running Macros listens for files to open, like Emacs's `server-start`.
+
+By default, launching `macros` from a terminal when Macros is already running automatically hands off to that running instance instead of starting a second editor:
+
+- `macros notes.md` opens `notes.md` in the running editor and returns immediately (pass `-w` / `--wait` to block until <kbd>C-x #</kbd>).
+- `macros` with no arguments focuses the running editor and opens a new workspace tab group rooted at your shell's working directory (or opens a new buffer in the current tab group when run inside an embedded Macros terminal).
+
+`macros --client` is the explicit `emacsclient`-style interface that **waits by default** until you finish editing with <kbd>C-x #</kbd>:
 
 ```sh
 macros --client notes.md            # open, and wait until you're done with it
 macros --client -n +42 src/main.rs  # open at line 42 and return at once
 macros --client -n +42:7 a.rs b.rs  # line 42, column 7 of a.rs; b.rs as is
 ```
+
+## Starting a separate instance (bypassing handoff)
+
+To skip single-instance handoff and launch a fresh Macros GUI process alongside an already-running instance, pass `-N`, `--new-window`, or `--standalone` — or set the `MACROS_NO_HANDOFF=1` environment variable:
+
+```sh
+macros --new-window                 # also -N or --standalone
+MACROS_NO_HANDOFF=1 macros
+```
+
+This is especially useful when hacking on Macros itself with `cargo run` while another Macros window is already open:
+
+```sh
+MACROS_NO_HANDOFF=1 cargo run
+# or
+cargo run -- --new-window
+```
+
+Any non-empty or empty value for `MACROS_NO_HANDOFF` disables handoff (Macros checks whether the variable is present in the environment).
 
 ## Using it as `$EDITOR`
 

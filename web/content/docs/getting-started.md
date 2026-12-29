@@ -19,6 +19,8 @@ cd macros
 cargo run --release
 ```
 
+If you already have Macros running, `cargo run` hands off to that instance by default. Use `MACROS_NO_HANDOFF=1 cargo run` (or `cargo run -- --new-window`) to launch a separate instance alongside it.
+
 Macros runs on **macOS**, **Windows**, and **Linux**. It's native — built on Zed's GPUI framework — so there's no Electron and no web runtime.
 
 ## First launch
@@ -40,7 +42,7 @@ You can also browse commands from the native menu bar (**File**, **Edit**, **Vie
 
 Inside the editor, <kbd>C-x C-f</kbd> opens a file. From outside it:
 
-- **From a terminal:** `macros notes.md data.csv` opens each file, the last one in front. `macros --client notes.md` opens it in the Macros you already have running instead (see [Edit server](/docs/server)).
+- **From a terminal:** `macros notes.md data.csv` opens each file, the last one in front; when Macros is already running, it hands off to that instance by default. Use `macros --client notes.md` (or `macros -w notes.md`) to wait until you press <kbd>C-x #</kbd>, or pass `--new-window` / set `MACROS_NO_HANDOFF=1` to open a separate instance (see [Edit server](/docs/server)).
 - **By dragging:** drop files onto a window to open them in the pane you drop them on. Each opens in the right kind of buffer: CSV, TSV, and `.xlsx` as a [grid](/docs/grid), binary files in the [hex editor](/docs/hex), everything else as text. A dropped folder opens in [dired](/docs/dired). Dropping onto a running [terminal](/docs/terminal) instead inserts the shell-escaped path into the terminal (and for a [multiplexed](/docs/multiplexer) remote terminal, uploads the file to the host and inserts the staged remote path).
 - **From your file manager:** Macros is listed under **Open With** for every language it highlights, plus CSV and TSV files, Excel workbooks (`.xlsx`), plain text, Org, and Markdown. That's **Open With** in Finder on macOS, **Open with** in Explorer on Windows, and **Open With Other Application** (or similar) in your Linux file manager. This needs an installed build; a build run with `cargo run` isn't registered with the OS.
 
