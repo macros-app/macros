@@ -451,11 +451,11 @@ impl Workspace {
         }
 
         // The mode-line content is defined in Scheme (`scheme/modeline.scm`) as an
-        // ordered list of segments; the editor resolves it to `(text, face)` spans
-        // against live state. We paint each span as its own colored child so a
-        // segment can carry its own face (e.g. the modal tag or git slot), falling
-        // back to the default mode-line foreground.
-        let segments = editor.mode_line_segments();
+        // ordered list of segments; the editor resolves it to left/right `(text,
+        // face)` spans around `(ml-align-right)` against live state. We paint each
+        // span as its own colored child so a segment can carry its own face (e.g.
+        // the modal tag or git slot), falling back to the default mode-line foreground.
+        let (left_segments, right_segments) = editor.mode_line_segments_aligned();
         // Mode line: fixed-height strip carrying buffer/mode/diagnostic summary.
         // The echo message (e.g. the LSP diagnostic at point) lives on its own
         // wrapping row below, Emacs-style, so it no longer fights the mode line
@@ -472,20 +472,27 @@ impl Workspace {
             .bg(chrome_bg)
             .text_color(colors.mode_line_fg)
             .text_size(px(13.));
-        for (text, face) in segments {
+        let render_span = |(text, face): (SharedString, Option<SharedString>)| {
             let color = face
                 .as_ref()
                 .map(|f| theme.color(f, colors.mode_line_fg))
                 .unwrap_or(colors.mode_line_fg);
             let bold = face.as_ref().is_some_and(|f| theme.is_bold(f));
-            mode_line = mode_line.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .text_color(color)
-                    .when(bold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                    .child(text),
-            );
+            div()
+                .flex()
+                .flex_none()
+                .text_color(color)
+                .when(bold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                .child(text)
+        };
+        for seg in left_segments {
+            mode_line = mode_line.child(render_span(seg));
+        }
+        if !right_segments.is_empty() {
+            mode_line = mode_line.child(div().flex_1().min_w(px(12.)));
+            for seg in right_segments {
+                mode_line = mode_line.child(render_span(seg));
+            }
         }
         // The echo row is always present so the layout never shifts when a
         // pending-chord hint (or any status message) appears and clears. With

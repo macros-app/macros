@@ -2636,8 +2636,8 @@ impl Editor {
                     .map(|(_, b)| f32::from(b.size.width))
             })
             .unwrap_or(fallback_width);
-        let header_data = self.pane_header_data(pane_id, pane_width_px);
-        let tier = header_data.tier;
+        let header_layout = self.pane_header_layout(pane_id, pane_width_px);
+        let tier = header_layout.tier;
 
         let title_fg = foreground.opacity(if is_selected { 0.94 } else { 0.58 });
         let muted_fg = foreground.opacity(if is_selected {
@@ -2650,6 +2650,284 @@ impl Editor {
         let subtle_sep_fg = foreground.opacity(if dark { 0.16 } else { 0.14 });
         let error_fg = theme.color("diagnostic-error", foreground);
         let warning_fg = theme.color("diagnostic-warning", foreground);
+
+        let render_header_item = |side: &'static str,
+                                  idx: usize,
+                                  item: &modeline::HeaderItemKind|
+         -> gpui::AnyElement {
+            let item_id = (
+                SharedString::from(format!("pane-hdr-{side}-{idx}")),
+                pane_id,
+            );
+            match item {
+                modeline::HeaderItemKind::Pill {
+                    label,
+                    face,
+                    tooltip,
+                } => {
+                    let pill_color = face
+                        .as_ref()
+                        .map(|f| theme.color(f, warning_fg))
+                        .unwrap_or(warning_fg);
+                    let mut el = div()
+                        .id(item_id)
+                        .flex_none()
+                        .h(px(18.))
+                        .max_w(px(140.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(pill_color.opacity(if dark { 0.28 } else { 0.22 }))
+                        .bg(pill_color.opacity(if dark { 0.16 } else { 0.12 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(pill_color)
+                        .child(label.clone());
+                    if let Some(tip) = tooltip {
+                        el = el
+                            .tooltip(pane_text_tooltip(tip.clone()))
+                            .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    }
+                    el.into_any_element()
+                }
+                modeline::HeaderItemKind::Title {
+                    text,
+                    face,
+                    tooltip,
+                } => {
+                    let text_color = face
+                        .as_ref()
+                        .map(|f| {
+                            theme
+                                .color(f, title_fg)
+                                .opacity(if is_selected { 0.96 } else { 0.62 })
+                        })
+                        .unwrap_or(title_fg);
+                    let mut el = div()
+                        .id(item_id)
+                        .flex_initial()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .font_weight(if is_selected {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(text_color)
+                        .child(text.clone());
+                    if let Some(tip) = tooltip {
+                        el = el
+                            .tooltip(pane_text_tooltip(tip.clone()))
+                            .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    }
+                    el.into_any_element()
+                }
+                modeline::HeaderItemKind::Modified {
+                    modified,
+                    read_only,
+                } => {
+                    let mut group = div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.));
+                    if *read_only {
+                        group = group.child(
+                            div()
+                                .id(("pane-ro-lock", pane_id))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .tooltip(pane_icon_tooltip("Read-only buffer"))
+                                .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/lock.svg")
+                                        .size(px(11.))
+                                        .text_color(muted_fg),
+                                ),
+                        );
+                    }
+                    if *modified {
+                        let dot_color = warning_fg.opacity(if is_selected { 0.95 } else { 0.65 });
+                        group = group.child(
+                            div()
+                                .id(("pane-modified-dot", pane_id))
+                                .flex_none()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(dot_color)
+                                .tooltip(pane_icon_tooltip("Unsaved changes"))
+                                .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY),
+                        );
+                    }
+                    group.into_any_element()
+                }
+                modeline::HeaderItemKind::Diagnostics { errors, warnings } => {
+                    let mut tip_parts = Vec::new();
+                    if *errors > 0 {
+                        tip_parts.push(if *errors == 1 {
+                            "1 error".to_string()
+                        } else {
+                            format!("{errors} errors")
+                        });
+                    }
+                    if *warnings > 0 {
+                        tip_parts.push(if *warnings == 1 {
+                            "1 warning".to_string()
+                        } else {
+                            format!("{warnings} warnings")
+                        });
+                    }
+                    let mut diag_el = div()
+                        .id(item_id)
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .tooltip(pane_text_tooltip(SharedString::from(tip_parts.join(", "))))
+                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    if *errors > 0 {
+                        diag_el = diag_el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.5))
+                                .text_color(error_fg)
+                                .child(div().size(px(5.5)).rounded_full().bg(error_fg))
+                                .child(format!("{errors}")),
+                        );
+                    }
+                    if *warnings > 0 {
+                        diag_el = diag_el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.5))
+                                .text_color(warning_fg)
+                                .child(div().size(px(5.5)).rounded_full().bg(warning_fg))
+                                .child(format!("{warnings}")),
+                        );
+                    }
+                    diag_el.into_any_element()
+                }
+                modeline::HeaderItemKind::GitBranch {
+                    branch,
+                    face,
+                    max_width_px,
+                } => {
+                    let base = face
+                        .as_deref()
+                        .map(|f| theme.color(f, muted_fg))
+                        .unwrap_or_else(|| theme.color("magit-branch", muted_fg));
+                    let git_color = base.opacity(if dark { 0.76 } else { 0.82 });
+                    div()
+                        .id(item_id)
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.5))
+                        .text_size(px(11.))
+                        .tooltip(pane_text_tooltip(SharedString::from(format!(
+                            "Git branch: {branch}"
+                        ))))
+                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                        .child(
+                            gpui::svg()
+                                .path("icons/git-branch.svg")
+                                .size(px(11.))
+                                .text_color(git_color.opacity(0.85)),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(*max_width_px))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_color(git_color)
+                                .child(branch.clone()),
+                        )
+                        .into_any_element()
+                }
+                modeline::HeaderItemKind::LspReady { servers } => {
+                    let lsp_dot = theme.color("evil-insert", muted_fg).opacity(if dark {
+                        0.75
+                    } else {
+                        0.80
+                    });
+                    div()
+                        .id(item_id)
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(10.5))
+                        .text_color(muted_fg)
+                        .tooltip(pane_text_tooltip(SharedString::from(format!(
+                            "LSP ready: {servers}"
+                        ))))
+                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
+                        .child(div().size(px(5.)).rounded_full().bg(lsp_dot))
+                        .child("LSP")
+                        .into_any_element()
+                }
+                modeline::HeaderItemKind::Text {
+                    text,
+                    face,
+                    max_width_px,
+                    tooltip,
+                    muted,
+                } => {
+                    let text_color = match (face.as_deref(), *muted) {
+                        (Some(f), true) => {
+                            theme
+                                .color(f, muted_fg)
+                                .opacity(if dark { 0.78 } else { 0.84 })
+                        }
+                        (Some(f), false) => theme.color(f, title_fg),
+                        (None, true) => muted_fg,
+                        (None, false) => title_fg,
+                    };
+                    let bold = face.as_deref().is_some_and(|f| theme.is_bold(f));
+                    let mut el = div()
+                        .id(item_id)
+                        .flex_none()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.))
+                        .text_color(text_color)
+                        .when(bold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(text.clone());
+                    if let Some(w) = max_width_px {
+                        el = el.max_w(px(*w));
+                    }
+                    if let Some(tip) = tooltip {
+                        el = el
+                            .tooltip(pane_text_tooltip(tip.clone()))
+                            .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
+                    }
+                    el.into_any_element()
+                }
+            }
+        };
 
         let is_dragging_this = self
             .pane_drag
@@ -2751,87 +3029,8 @@ impl Editor {
                 .gap(px(6.))
                 .overflow_hidden();
 
-            if let Some(modal) = &header_data.modal {
-                let badge_color = theme.color(&modal.face, foreground);
-                identity_row = identity_row.child(
-                    div()
-                        .id(("pane-modal-badge", pane_id))
-                        .flex_none()
-                        .h(px(18.))
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(badge_color.opacity(if dark { 0.28 } else { 0.22 }))
-                        .bg(badge_color.opacity(if dark { 0.16 } else { 0.12 }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(badge_color)
-                        .tooltip(pane_text_tooltip(modal.tooltip.clone()))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
-                        .child(modal.label.clone()),
-                );
-            }
-
-            if !header_data.buffer_name.is_empty() {
-                let show_summary_tooltip = !header_data.summary_tooltip.is_empty()
-                    && (header_data.summary_tooltip != header_data.buffer_name
-                        || tier <= modeline::HeaderWidthTier::Narrow);
-                let mut name_el = div()
-                    .id(("pane-buf-name", pane_id))
-                    .flex_initial()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(12.))
-                    .font_weight(if is_selected {
-                        gpui::FontWeight::MEDIUM
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(title_fg)
-                    .child(header_data.buffer_name.clone());
-                if show_summary_tooltip {
-                    name_el = name_el
-                        .tooltip(pane_text_tooltip(header_data.summary_tooltip.clone()))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
-                }
-                identity_row = identity_row.child(name_el);
-            }
-
-            if header_data.read_only {
-                identity_row = identity_row.child(
-                    div()
-                        .id(("pane-ro-lock", pane_id))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .tooltip(pane_icon_tooltip("Read-only buffer"))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
-                        .child(
-                            gpui::svg()
-                                .path("icons/lock.svg")
-                                .size(px(11.))
-                                .text_color(muted_fg),
-                        ),
-                );
-            }
-
-            if header_data.modified {
-                let dot_color = warning_fg.opacity(if is_selected { 0.95 } else { 0.65 });
-                identity_row = identity_row.child(
-                    div()
-                        .id(("pane-modified-dot", pane_id))
-                        .flex_none()
-                        .size(px(6.5))
-                        .rounded_full()
-                        .bg(dot_color)
-                        .tooltip(pane_icon_tooltip("Unsaved changes"))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY),
-                );
+            for (idx, item) in header_layout.left.iter().enumerate() {
+                identity_row = identity_row.child(render_header_item("l", idx, item));
             }
 
             title_pill = title_pill
@@ -2856,238 +3055,11 @@ impl Editor {
             .items_center()
             .child(title_pill);
 
-        // Right-side contextual metadata (diagnostics, alerts, project/git, modes, LSP).
+        // Right-side Scheme-ordered contextual metadata.
         let mut meta_items: Vec<gpui::AnyElement> = Vec::new();
         if !minimal_header {
-            if let Some((errors, warnings)) = header_data.diagnostics {
-                let mut tip_parts = Vec::new();
-                if errors > 0 {
-                    tip_parts.push(if errors == 1 {
-                        "1 error".to_string()
-                    } else {
-                        format!("{errors} errors")
-                    });
-                }
-                if warnings > 0 {
-                    tip_parts.push(if warnings == 1 {
-                        "1 warning".to_string()
-                    } else {
-                        format!("{warnings} warnings")
-                    });
-                }
-                let mut diag_el = div()
-                    .id(("pane-diagnostics", pane_id))
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .tooltip(pane_text_tooltip(SharedString::from(tip_parts.join(", "))))
-                    .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
-                if errors > 0 {
-                    diag_el = diag_el.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(3.5))
-                            .text_color(error_fg)
-                            .child(div().size(px(5.5)).rounded_full().bg(error_fg))
-                            .child(format!("{errors}")),
-                    );
-                }
-                if warnings > 0 {
-                    diag_el = diag_el.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(3.5))
-                            .text_color(warning_fg)
-                            .child(div().size(px(5.5)).rounded_full().bg(warning_fg))
-                            .child(format!("{warnings}")),
-                    );
-                }
-                meta_items.push(diag_el.into_any_element());
-            }
-
-            for (idx, chip) in header_data.alert_chips.iter().enumerate() {
-                let chip_color = chip
-                    .face
-                    .as_ref()
-                    .map(|f| theme.color(f, warning_fg))
-                    .unwrap_or(warning_fg);
-                let mut el = div()
-                    .id((SharedString::from(format!("pane-alert-{idx}")), pane_id))
-                    .flex_none()
-                    .h(px(17.))
-                    .max_w(px(140.))
-                    .px(px(5.))
-                    .rounded(px(4.))
-                    .bg(chip_color.opacity(if dark { 0.16 } else { 0.12 }))
-                    .border_1()
-                    .border_color(chip_color.opacity(if dark { 0.26 } else { 0.20 }))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(chip_color)
-                    .child(chip.text.clone());
-                if let Some(tip) = &chip.tooltip {
-                    el = el
-                        .tooltip(pane_text_tooltip(tip.clone()))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
-                }
-                meta_items.push(el.into_any_element());
-            }
-
-            for (idx, chip) in header_data.context_chips.iter().enumerate() {
-                let chip_color = chip
-                    .face
-                    .as_ref()
-                    .map(|f| {
-                        theme
-                            .color(f, muted_fg)
-                            .opacity(if dark { 0.78 } else { 0.84 })
-                    })
-                    .unwrap_or(muted_fg);
-                let mut el = div()
-                    .id((SharedString::from(format!("pane-ctx-{idx}")), pane_id))
-                    .flex_none()
-                    .max_w(px(160.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(11.))
-                    .text_color(chip_color)
-                    .child(chip.text.clone());
-                if let Some(tip) = &chip.tooltip {
-                    el = el
-                        .tooltip(pane_text_tooltip(tip.clone()))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY);
-                }
-                meta_items.push(el.into_any_element());
-            }
-
-            if header_data.project.is_some() || header_data.git_branch.is_some() {
-                let mut repo_group = div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(11.));
-                if let Some(project) = &header_data.project {
-                    repo_group = repo_group.child(
-                        div()
-                            .flex_none()
-                            .max_w(px(110.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(muted_fg)
-                            .child(project.clone()),
-                    );
-                    if header_data.git_branch.is_some() {
-                        repo_group = repo_group.child(
-                            div()
-                                .flex_none()
-                                .text_color(foreground.opacity(if dark { 0.25 } else { 0.28 }))
-                                .child("·"),
-                        );
-                    }
-                }
-                if let Some(branch) = &header_data.git_branch {
-                    let git_color = theme.color("magit-branch", muted_fg).opacity(if dark {
-                        0.76
-                    } else {
-                        0.82
-                    });
-                    let max_branch_w = if tier >= modeline::HeaderWidthTier::Wide {
-                        px(210.)
-                    } else {
-                        px(125.)
-                    };
-                    repo_group = repo_group.child(
-                        div()
-                            .id(("pane-git-branch", pane_id))
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(3.5))
-                            .tooltip(pane_text_tooltip(SharedString::from(format!(
-                                "Git branch: {branch}"
-                            ))))
-                            .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
-                            .child(
-                                gpui::svg()
-                                    .path("icons/git-branch.svg")
-                                    .size(px(11.))
-                                    .text_color(git_color.opacity(0.85)),
-                            )
-                            .child(
-                                div()
-                                    .max_w(max_branch_w)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_color(git_color)
-                                    .child(branch.clone()),
-                            ),
-                    );
-                }
-                meta_items.push(repo_group.into_any_element());
-            }
-
-            if let Some(modes) = &header_data.modes {
-                meta_items.push(
-                    div()
-                        .id(("pane-modes", pane_id))
-                        .flex_none()
-                        .max_w(px(140.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(11.))
-                        .text_color(muted_fg)
-                        .tooltip(pane_text_tooltip(SharedString::from(format!(
-                            "Active modes: {modes}"
-                        ))))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
-                        .child(modes.clone())
-                        .into_any_element(),
-                );
-            }
-
-            if let Some(servers) = &header_data.lsp_servers {
-                let lsp_dot =
-                    theme
-                        .color("evil-insert", muted_fg)
-                        .opacity(if dark { 0.75 } else { 0.80 });
-                meta_items.push(
-                    div()
-                        .id(("pane-lsp", pane_id))
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_size(px(10.5))
-                        .text_color(muted_fg)
-                        .tooltip(pane_text_tooltip(SharedString::from(format!(
-                            "LSP ready: {servers}"
-                        ))))
-                        .tooltip_show_delay(PANE_ICON_TOOLTIP_DELAY)
-                        .child(div().size(px(5.)).rounded_full().bg(lsp_dot))
-                        .child("LSP")
-                        .into_any_element(),
-                );
+            for (idx, item) in header_layout.right.iter().enumerate() {
+                meta_items.push(render_header_item("r", idx, item));
             }
         }
 

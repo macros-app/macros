@@ -76,6 +76,50 @@ Line numbers are a per-mode option — toggle the current mode live with <kbd>M-
 
 Themes can also style the outer window chrome, title-bar hover pills, split dividers, and beveled buffer cards with `title-bar-bg`, `title-bar-active-bg`, `title-bar-fg`, `title-bar-pill-bg`, `title-bar-pill-border`, `window-divider`, `buffer-bevel-outer`, and `buffer-bevel-inner` (all optional, with automatic fallbacks). Use `(set-option "title-bar-opacity" 0.0–1.0)` (or **Settings › Appearance › Title Bar Opacity**) to override the title-bar and outer chrome opacity across the full `0.0` (transparent) to `1.0` (opaque) range — or pass `#f` / `"auto"` to return to the platform default.
 
+## Mode line & buffer header
+
+When `mode-line-position` is `"top"` (the default), each split pane gets a structured, width-responsive header bar:
+
+- **Left (identity)**: buffer icon (drag handle when split), tinted modal badge (`NORMAL` / `INSERT` / `VISUAL` when Evil or Helix is active), medium-weight buffer name with ellipsis truncation, read-only lock icon, and an amber modified dot (`●` — clean buffers show nothing).
+- **Right (context & status)**: colored diagnostic error/warning counts (omitting zeros), alert pills (`Narrow`, `Ovwrt`, active debugger / grid filters), contextual items (LSP indexing progress, grid cursor/range, shell environment, custom slots), project name and git branch (with branch icon and truncation), muted major/minor modes, and an idle `LSP` ready indicator — followed by a hairline divider and pane actions.
+- **Responsive splits**: as a split pane narrows, the header progressively sheds lower-priority metadata across four width tiers (`>= 680px`, `460–680px`, `300–460px`, `< 300px`), compacts the modal badge (`NORMAL` → `NOR` → `N`), dims unfocused split headers, and hover-reveals secondary split/zoom buttons on unfocused or narrow splits. Hovering the buffer name always shows the full summary tooltip (path, project, git branch, modes, LSP) even when shed.
+
+Switch to `(set-option "mode-line-position" "bottom")` (or <kbd>M-x</kbd> `toggle-mode-line-position`) for the classic single bottom Emacs mode line; it renders the same `*mode-line-format*` verbatim with `(ml-align-right)` separating left and right spans.
+
+### Customizing the mode line in Scheme
+
+Both the top pane header and the bottom mode line are driven in exact order by `*mode-line-format*` (defined in `scheme/modeline.scm`):
+
+| Helper | Purpose |
+| --- | --- |
+| `(ml-field 'name)` / `(ml-field* 'name face prefix suffix)` | Live editor field: `'evil-mode`, `'modified`, `'buffer-name`, `'modes`, `'diagnostics`, `'lsp`, `'grid`, `'grid-cell`, `'grid-filter`, `'shell-env` |
+| `(ml-slot "key")` / `(ml-slot* "key" face prefix suffix)` | Named slot updated via `(set-mode-line-slot "key" "value")` (built-ins: `"project"`, `"git"`, `"lsp-progress"`, `"multiplexer-focus"`, `"dap"`) |
+| `(ml-text "str")` / `(ml-text* "str" face)` | Static text span |
+| `(ml-align-right)` | Split left-aligned items from right-aligned items (like Emacs `mode-line-format-right-align`) |
+| `(ml-priority prio seg)` | Top-header responsive shedding priority: `'always` (`<300px+`), `'high` (`>=300px`), `'medium` (`>=460px`), or `'low` (`>=680px`) |
+| `(ml-style style seg)` | Top-header visual style: `'auto`, `'title`, `'pill`, `'text`, `'muted`, or `'git` |
+| `(set-mode-line-format list)` | Replace `*mode-line-format*` and apply it live |
+| `(mode-line-add-segment seg)` | Append a segment to the right group (idempotent) |
+| `(mode-line-add-left-segment seg)` | Insert a segment into the left group before `(ml-align-right)` (idempotent) |
+
+```scheme
+;; Add a high-priority tinted pill for a custom slot on the right:
+(mode-line-add-segment
+  (ml-priority 'high
+    (ml-style 'pill (ml-slot* "agent" "evil-insert" "  " ""))))
+(set-mode-line-slot "agent" "claude")
+
+;; Or replace the layout completely — e.g. move git branch to the left and hide modes:
+(set-mode-line-format
+  (list (ml-field* 'evil-mode "" "" "  ")
+        (ml-field 'modified)
+        (ml-field 'buffer-name)
+        (ml-priority 'high (ml-slot* "git" "magit-branch" "  git:" ""))
+        (ml-align-right)
+        (ml-field* 'diagnostics "" "  " "")
+        (ml-field* 'lsp "" "  lsp " "")))
+```
+
 ## Rainbow palette
 
 The rainbow-delimiter colors are registered as faces `rainbow-1` … `rainbow-N`, so a theme can style them and you can change the palette directly — see [Rainbow & tree-sitter](/docs/rainbow-delimiters).

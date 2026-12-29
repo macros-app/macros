@@ -89,7 +89,7 @@ Set options with `(set-option "name" value)`. Values are **typed** — pass a nu
 (set-option "magit-gutter-width"  2)      ; git gutter bar width in px
 (set-option "magit-gutter-deleted" #t)    ; show deleted-line markers in the git gutter
 (set-option "scroll-bar"          #t)
-(set-option "mode-line-position"  "top")  ; status bar placement: "top" (per-pane header) or "bottom" (classic mode line)
+(set-option "mode-line-position"  "top")  ; "top" (responsive per-pane header) or "bottom" (classic mode line); customize via *mode-line-format*
 (set-option "buffer-bevel"        #f)     ; beveled/floating cards for buffers, Helm, and minibuffer panels (M-x buffer-bevel-mode)
 (set-option "liquid-glass"        #t)     ; translucent glass chrome & frosted floating overlays
 ;; (set-option "title-bar-opacity" 0.8)   ; title-bar & outer chrome opacity (0.0–1.0, or #f / "auto" for platform default)
