@@ -2162,13 +2162,7 @@ impl Editor {
                 return false;
             };
             match target {
-                TermLinkTarget::Url(url) => {
-                    if let Err(e) = crate::update::open_url(&url) {
-                        self.echo(format!("Failed to open URL: {e}"), cx);
-                    } else {
-                        self.echo(format!("Opened {url}"), cx);
-                    }
-                }
+                TermLinkTarget::Url(url) => self.open_terminal_url(&url, cx),
                 TermLinkTarget::File { path, line, col } => {
                     self.open_file_at(path, line, col, cx);
                 }
@@ -2194,6 +2188,15 @@ impl Editor {
             return self.multiplexer_client_resolve_term_link(tid, row, col, true);
         }
         false
+    }
+
+    /// Open a terminal URL in the user's default browser and echo the result.
+    pub(super) fn open_terminal_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = crate::update::open_url(url) {
+            self.echo(format!("Failed to open URL: {e}"), cx);
+        } else {
+            self.echo(format!("Opened {url}"), cx);
+        }
     }
 
     /// Open `path` in the editor and jump to 1-based `(line, col)` once loaded.

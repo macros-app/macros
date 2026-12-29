@@ -573,6 +573,64 @@ impl Terminal {
         Ok(term)
     }
 
+    /// Construct an in-memory terminal with no backing PTY for unit tests.
+    #[cfg(test)]
+    pub fn new_for_test(
+        id: u64,
+        buffer_name: String,
+        columns: usize,
+        screen_lines: usize,
+        cwd: Option<PathBuf>,
+    ) -> Self {
+        let session = TerminalSession::with_size(columns, screen_lines, 100);
+        let observation = session.add_observer(|_| {});
+        Self {
+            id,
+            buffer_name,
+            auto_rename: false,
+            title: String::new(),
+            cwd,
+            remote_ssh_host: None,
+            remote_ssh_cwd: None,
+            shell_env: rustty::ShellEnv::default(),
+            command_started_at: None,
+            last_command_duration: None,
+            last_command_exit_code: None,
+            launched_executable: "test".to_string(),
+            launched_args: Vec::new(),
+            is_shell_launch: true,
+            foreground_args: Vec::new(),
+            last_command: None,
+            last_command_from_shell: false,
+            command_running: false,
+            current_command_reported: false,
+            agent_prompt: crate::terminal_name::AgentPromptTracker::default(),
+            agent_activity: crate::terminal_name::AgentActivityTracker::default(),
+            last_agent_output_gen: 0,
+            last_agent_text_hash: 0,
+            last_fg_poll: None,
+            last_running_activity: false,
+            running_started_at: None,
+            exited: false,
+            session,
+            _observation: observation,
+            size: TermSize {
+                columns,
+                screen_lines,
+            },
+            osc99_focus_on_activate: HashMap::new(),
+            agent_uses_osc99: false,
+            image_cache: Mutex::new(HashMap::new()),
+            retired_images: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Feed raw VT/text output directly into the test terminal grid.
+    #[cfg(test)]
+    pub fn feed_str_for_test(&self, s: &str) {
+        self.session.feed_str(s);
+    }
+
     /// Refresh the cached foreground process argv from the PTY, throttled so
     /// high-frequency terminal output never stalls on OS process queries.
     pub fn refresh_foreground_args(&mut self, force: bool) {

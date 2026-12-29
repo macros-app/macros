@@ -492,6 +492,25 @@ impl Editor {
         self.terminal_mouse_up(event.position, &event.modifiers);
     }
 
+    /// Update terminal link hover highlight immediately when Cmd (macOS) or
+    /// Ctrl (Linux/Windows) is pressed or released while pointing at a URL.
+    pub(in crate::editor) fn on_modifiers_changed(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_drag.is_some() || self.context_menu_open() {
+            return;
+        }
+        let link_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        self.terminal_mouse_move(window.mouse_position(), link_mod, cx);
+    }
+
     /// Per-tick vertical autoscroll velocity (signed pixels) for a drag-select,
     /// given the pointer position. Zero when the pointer is comfortably inside
     /// the text area; otherwise it ramps up the further past the edge the

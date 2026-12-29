@@ -650,14 +650,22 @@ pub(crate) struct MultiplexerClientManager {
     pending_term_searches: HashMap<u64, u64>,
     /// `req_id -> local term_id` for in-flight `TermPromptNav` requests.
     pending_term_prompt_navs: HashMap<u64, u64>,
-    /// `req_id -> (local term_id, row, col, open_on_resolve)` for in-flight `TermResolveLink`.
-    pending_term_links: HashMap<u64, (u64, usize, usize, bool)>,
+    /// `req_id -> (local term_id, row, col, purpose)` for in-flight `TermResolveLink`.
+    pending_term_links: HashMap<u64, (u64, usize, usize, RemoteTermLinkPurpose)>,
     /// Last `(term_id, row, col, display_offset)` queried for hover link resolution.
     pub last_hover_link_query: Option<(u64, usize, usize, usize)>,
     /// `(host_alias, prompt_id)` for an active remote prompt shown locally.
     pub active_remote_prompt: Option<(String, u64)>,
     /// `(host_alias, transient_id, remote_buf_id)` for an active remote transient shown locally.
     pub active_remote_transient: Option<(String, u64, BufferId)>,
+}
+
+/// Why an in-flight `TermResolveLink` query was issued for a remote terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteTermLinkPurpose {
+    Hover,
+    Open,
+    ContextMenu { seq: u64 },
 }
 
 impl MultiplexerClientManager {
@@ -2483,23 +2491,60 @@ impl Editor {
         col: usize,
         open_on_resolve: bool,
     ) -> bool {
+        let purpose = if open_on_resolve {
+            RemoteTermLinkPurpose::Open
+        } else {
+            RemoteTermLinkPurpose::Hover
+        };
+        self.multiplexer_client_resolve_term_link_with_purpose(term_id, row, col, purpose)
+    }
+
+    /// Resolve a link at `(row, col)` on a remote terminal to populate an open
+    /// right-click context menu (`seq`) once the host replies.
+    pub(super) fn multiplexer_client_resolve_term_link_for_context_menu(
+        &mut self,
+        term_id: u64,
+        row: usize,
+        col: usize,
+        seq: u64,
+    ) -> bool {
+        self.multiplexer_client_resolve_term_link_with_purpose(
+            term_id,
+            row,
+            col,
+            RemoteTermLinkPurpose::ContextMenu { seq },
+        )
+    }
+
+    fn multiplexer_client_resolve_term_link_with_purpose(
+        &mut self,
+        term_id: u64,
+        row: usize,
+        col: usize,
+        purpose: RemoteTermLinkPurpose,
+    ) -> bool {
         let Some(rt) = self.multiplexer_clients.remote_terminals.get(&term_id) else {
             return false;
         };
         let host_alias = rt.host_alias.clone();
         let remote_buf_id = rt.remote_buf_id;
         let display_offset = rt.display_offset;
-        if !open_on_resolve
-            && self.multiplexer_clients.last_hover_link_query
+        if purpose == RemoteTermLinkPurpose::Hover {
+            if self.multiplexer_clients.last_hover_link_query
                 == Some((term_id, row, col, display_offset))
-        {
-            return true;
+            {
+                return true;
+            }
+            self.multiplexer_clients.last_hover_link_query =
+                Some((term_id, row, col, display_offset));
+        } else if purpose == RemoteTermLinkPurpose::Open {
+            self.multiplexer_clients.last_hover_link_query =
+                Some((term_id, row, col, display_offset));
         }
-        self.multiplexer_clients.last_hover_link_query = Some((term_id, row, col, display_offset));
         let req_id = self.multiplexer_clients.alloc_term_req_id();
         self.multiplexer_clients
             .pending_term_links
-            .insert(req_id, (term_id, row, col, open_on_resolve));
+            .insert(req_id, (term_id, row, col, purpose));
         if let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) {
             conn.handle.send(ClientMsg::TermResolveLink {
                 buf_id: remote_buf_id,
@@ -2522,13 +2567,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         match target {
-            crate::terminal::TermLinkTarget::Url(url) => {
-                if let Err(e) = crate::update::open_url(&url) {
-                    self.echo(format!("Failed to open URL: {e}"), cx);
-                } else {
-                    self.echo(format!("Opened {url}"), cx);
-                }
-            }
+            crate::terminal::TermLinkTarget::Url(url) => self.open_terminal_url(&url, cx),
             crate::terminal::TermLinkTarget::File { path, line, col } => {
                 let path_str = path.to_string_lossy().into_owned();
                 if let Some(l) = line {
@@ -3853,53 +3892,65 @@ impl Editor {
                 end_col,
                 target,
             } => {
-                if let Some((term_id, _qrow, _qcol, open_on_resolve)) =
+                if let Some((term_id, _qrow, _qcol, purpose)) =
                     self.multiplexer_clients.pending_term_links.remove(&req_id)
                 {
-                    match target {
-                        Some(wire_target) => {
+                    match (purpose, target) {
+                        (RemoteTermLinkPurpose::Open, Some(wire_target)) => {
                             let term_target = term_target_from_wire_link(wire_target);
-                            if open_on_resolve {
-                                self.open_remote_term_link_target(alias, term_target, cx);
-                            } else {
-                                let label = match &term_target {
-                                    crate::terminal::TermLinkTarget::Url(u) => {
-                                        format!("Open URL: {u}")
-                                    }
-                                    crate::terminal::TermLinkTarget::File { path, line, col } => {
-                                        match (line, col) {
-                                            (Some(l), Some(c)) => {
-                                                format!("Open {alias}:{}:{l}:{c}", path.display())
-                                            }
-                                            (Some(l), None) => {
-                                                format!("Open {alias}:{}:{l}", path.display())
-                                            }
-                                            _ => format!("Open {alias}:{}", path.display()),
-                                        }
-                                    }
-                                };
-                                self.terminal_hover = Some(terminal::TerminalHoverLink {
-                                    term_id,
-                                    row,
-                                    start_col,
-                                    end_col,
-                                    target: term_target,
-                                });
-                                self.echo(label, cx);
-                                cx.notify();
-                            }
+                            self.open_remote_term_link_target(alias, term_target, cx);
                         }
-                        None => {
-                            if !open_on_resolve
-                                && self
-                                    .terminal_hover
-                                    .as_ref()
-                                    .is_some_and(|h| h.term_id == term_id)
+                        (RemoteTermLinkPurpose::ContextMenu { seq }, Some(wire_target)) => {
+                            let term_target = term_target_from_wire_link(wire_target);
+                            self.context_menu_set_terminal_link(
+                                seq,
+                                alias.to_string(),
+                                term_target,
+                                cx,
+                            );
+                        }
+                        (RemoteTermLinkPurpose::Hover, Some(wire_target)) => {
+                            let term_target = term_target_from_wire_link(wire_target);
+                            let label = match &term_target {
+                                crate::terminal::TermLinkTarget::Url(u) => {
+                                    format!("Open URL: {u}")
+                                }
+                                crate::terminal::TermLinkTarget::File { path, line, col } => {
+                                    match (line, col) {
+                                        (Some(l), Some(c)) => {
+                                            format!("Open {alias}:{}:{l}:{c}", path.display())
+                                        }
+                                        (Some(l), None) => {
+                                            format!("Open {alias}:{}:{l}", path.display())
+                                        }
+                                        _ => format!("Open {alias}:{}", path.display()),
+                                    }
+                                }
+                            };
+                            self.terminal_hover = Some(terminal::TerminalHoverLink {
+                                term_id,
+                                row,
+                                start_col,
+                                end_col,
+                                target: term_target,
+                            });
+                            self.echo(label, cx);
+                            cx.notify();
+                        }
+                        (RemoteTermLinkPurpose::Hover, None) => {
+                            if self
+                                .terminal_hover
+                                .as_ref()
+                                .is_some_and(|h| h.term_id == term_id)
                             {
                                 self.terminal_hover = None;
                                 cx.notify();
                             }
                         }
+                        (
+                            RemoteTermLinkPurpose::Open | RemoteTermLinkPurpose::ContextMenu { .. },
+                            None,
+                        ) => {}
                     }
                 }
             }

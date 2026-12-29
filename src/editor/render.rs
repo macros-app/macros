@@ -97,6 +97,7 @@ impl Render for Editor {
                 cx.listener(Self::on_terminal_aux_mouse_up),
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             // Open files dragged onto the window from the OS. gpui turns an
             // external file drop into an `ExternalPaths` drag, so a plain
             // `on_drop` of that type fires once the user releases over us.

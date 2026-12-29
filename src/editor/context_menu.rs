@@ -9,6 +9,9 @@
 //!   and diagnostic utilities when over a coding error/warning.
 //! - LSP navigation ("Go to Definition", "Find References") when a language
 //!   server is ready for the active buffer.
+//! - Terminal URLs / OSC 8 hyperlinks / `file:line[:col]` links ("Open URL in
+//!   Browser", "Copy URL", "Open File", "Copy File Path") when right-clicking a
+//!   link in a local or multiplexed terminal.
 //! - Standard edit actions (Cut, Copy, Paste, Select All) everywhere.
 
 use std::ops::Range;
@@ -142,6 +145,15 @@ pub(super) enum BufferSplitTarget {
     Remote { alias: String, remote_name: String },
 }
 
+/// Resolved terminal link (URL, OSC 8 hyperlink, or `file:line[:col]`) under
+/// the right-clicked cell in a local or remote multiplexed terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ContextMenuTerminalLink {
+    pub(super) target: crate::terminal::TermLinkTarget,
+    /// Host alias when the terminal is a remote multiplexed terminal.
+    pub(super) host_alias: Option<String>,
+}
+
 /// Executable action backing one clickable [`ContextMenuRow::Action`].
 #[derive(Clone, Debug)]
 pub(super) enum ContextMenuAction {
@@ -154,6 +166,13 @@ pub(super) enum ContextMenuAction {
     SpellIgnore(String),
     GrammarIgnore(String),
     ApplyCodeAction(lsp::CodeAction),
+    OpenTerminalUrl(String),
+    OpenTerminalFile {
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+        host_alias: Option<String>,
+    },
     CopyText {
         text: String,
         echo: &'static str,
@@ -210,6 +229,7 @@ pub(super) struct EditorContextMenuData {
     pub(super) buffer_tick: u64,
     pub(super) prose: ContextMenuProse,
     pub(super) diagnostic: Option<ContextMenuDiagnostic>,
+    pub(super) terminal_link: Option<ContextMenuTerminalLink>,
     pub(super) lsp_ready: bool,
     pub(super) read_only: bool,
     pub(super) is_terminal: bool,
@@ -246,6 +266,23 @@ fn truncate_heading(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Collapse whitespace/newlines to a single line and keep the trailing
+/// `max_chars` characters (prefixed with `…`) so deep file paths keep their
+/// filename and `:line:col` visible.
+fn truncate_heading_tail(text: &str, max_chars: usize) -> String {
+    let single = crate::util::single_line(text);
+    let trimmed = single.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let keep = max_chars.saturating_sub(1);
+        let skip = count.saturating_sub(keep);
+        let suffix: String = trimmed.chars().skip(skip).collect();
+        format!("…{suffix}")
+    }
+}
+
 fn severity_dot(sev: lsp::Severity) -> ContextMenuDot {
     match sev {
         lsp::Severity::Error => ContextMenuDot::Error,
@@ -269,6 +306,31 @@ fn edit_shortcut(mac: &'static str) -> Option<SharedString> {
         Some(SharedString::from(mac))
     } else {
         None
+    }
+}
+
+fn link_click_shortcut() -> Option<SharedString> {
+    if cfg!(target_os = "macos") {
+        Some(SharedString::from("⌘Click"))
+    } else {
+        Some(SharedString::from("Ctrl+Click"))
+    }
+}
+
+fn format_terminal_file_heading(
+    host_alias: Option<&str>,
+    path: &std::path::Path,
+    line: Option<usize>,
+    col: Option<usize>,
+) -> String {
+    let base = match (line, col) {
+        (Some(l), Some(c)) => format!("{}:{l}:{c}", path.display()),
+        (Some(l), None) => format!("{}:{l}", path.display()),
+        _ => path.display().to_string(),
+    };
+    match host_alias {
+        Some(alias) => format!("{alias}:{base}"),
+        None => base,
     }
 }
 
@@ -888,6 +950,79 @@ impl ContextMenuState {
             );
         }
 
+        // 3b. Terminal hyperlink / URL / file:line section.
+        if let Some(link) = &data.terminal_link {
+            if !rows.is_empty() {
+                rows.push(ContextMenuRow::Separator);
+            }
+            match &link.target {
+                crate::terminal::TermLinkTarget::Url(url) => {
+                    rows.push(ContextMenuRow::Heading {
+                        text: SharedString::from(truncate_heading(url, MAX_HEADING_CHARS)),
+                        dot: None,
+                    });
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Open URL in Browser".to_string(),
+                        link_click_shortcut(),
+                        false,
+                        true,
+                        ContextMenuAction::OpenTerminalUrl(url.clone()),
+                    );
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Copy URL".to_string(),
+                        None,
+                        false,
+                        false,
+                        ContextMenuAction::CopyText {
+                            text: url.clone(),
+                            echo: "Copied URL",
+                        },
+                    );
+                }
+                crate::terminal::TermLinkTarget::File { path, line, col } => {
+                    let heading =
+                        format_terminal_file_heading(link.host_alias.as_deref(), path, *line, *col);
+                    rows.push(ContextMenuRow::Heading {
+                        text: SharedString::from(truncate_heading_tail(
+                            &heading,
+                            MAX_HEADING_CHARS,
+                        )),
+                        dot: None,
+                    });
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Open File".to_string(),
+                        link_click_shortcut(),
+                        false,
+                        true,
+                        ContextMenuAction::OpenTerminalFile {
+                            path: path.clone(),
+                            line: *line,
+                            col: *col,
+                            host_alias: link.host_alias.clone(),
+                        },
+                    );
+                    push_action(
+                        &mut rows,
+                        &mut actions,
+                        "Copy File Path".to_string(),
+                        None,
+                        false,
+                        false,
+                        ContextMenuAction::CopyText {
+                            text: path.to_string_lossy().into_owned(),
+                            echo: "Copied file path",
+                        },
+                    );
+                }
+            }
+        }
+
         // 4. Standard edit actions.
         if !rows.is_empty() {
             rows.push(ContextMenuRow::Separator);
@@ -1074,17 +1209,61 @@ impl Editor {
         self.buffer_switcher_fold_menu();
         self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
         let seq = self.context_menu_seq;
-        let is_terminal = self.pane_terminal_id(self.selected_pane).is_some();
+        let terminal_id = self.pane_terminal_id(self.selected_pane);
+        let is_terminal = terminal_id.is_some();
         let read_only = is_terminal || self.active.special.is_some();
-        let has_selection = if is_terminal {
-            self.pane_terminal_id(self.selected_pane)
-                .and_then(|tid| self.terminals.get(&tid))
+        let has_selection = if let Some(tid) = terminal_id {
+            self.terminals
+                .get(&tid)
                 .and_then(|t| t.selection_text())
+                .or_else(|| {
+                    self.multiplexer_clients
+                        .remote_terminals
+                        .get(&tid)
+                        .and_then(|rt| rt.selection_text())
+                })
                 .is_some()
         } else {
             self.region().is_some()
         };
         let lsp_ready = !read_only && self.context_menu_lsp_ready();
+
+        // Check for a URL, OSC 8 hyperlink, or file:line target under the right-clicked
+        // cell in a terminal pane (local synchronously; remote via cached hover or async query).
+        let mut terminal_link = None;
+        let mut query_remote_term_link: Option<(u64, usize, usize)> = None;
+        if let Some(tid) = terminal_id
+            && let Some((row, col, _)) = self.terminal_cell_at(tid, position)
+        {
+            if let Some(t) = self.terminals.get(&tid) {
+                let fallback = PathBuf::from(&self.process_cwd);
+                if let Some((target, _, _)) = t.link_at_viewport(row, col, &fallback) {
+                    terminal_link = Some(ContextMenuTerminalLink {
+                        target,
+                        host_alias: None,
+                    });
+                }
+            } else if let Some(host_alias) = self
+                .multiplexer_clients
+                .remote_terminals
+                .get(&tid)
+                .map(|rt| rt.host_alias.clone())
+            {
+                if let Some(h) = self.terminal_hover.as_ref()
+                    && h.term_id == tid
+                    && h.row == row
+                    && col >= h.start_col
+                    && col <= h.end_col
+                {
+                    terminal_link = Some(ContextMenuTerminalLink {
+                        target: h.target.clone(),
+                        host_alias: Some(host_alias),
+                    });
+                } else {
+                    query_remote_term_link = Some((tid, row, col));
+                }
+            }
+        }
 
         // Check for a spell or grammar squiggle at the clicked offset.
         let mut prose = ContextMenuProse::None;
@@ -1129,6 +1308,7 @@ impl Editor {
                 buffer_tick: self.active.buffer.tick(),
                 prose,
                 diagnostic,
+                terminal_link,
                 lsp_ready,
                 read_only,
                 is_terminal,
@@ -1140,6 +1320,9 @@ impl Editor {
 
         // Kick off asynchronous lookups after installing the menu so immediate
         // replies (e.g. in tests or pipe cache) find the live menu entry.
+        if let Some((tid, row, col)) = query_remote_term_link {
+            self.multiplexer_client_resolve_term_link_for_context_menu(tid, row, col, seq);
+        }
         if let Some((is_grammar, start, end, text)) = query_prose {
             let flag = if is_grammar { "#t" } else { "#f" };
             let quoted = steel_quote(&text);
@@ -1244,6 +1427,34 @@ impl Editor {
             diag.loading_actions = false;
             diag.actions = actions;
         }
+        cx.notify();
+    }
+
+    /// Populate the open terminal context menu's link section once a remote
+    /// `TermResolveLink` reply arrives.
+    pub(super) fn context_menu_set_terminal_link(
+        &mut self,
+        seq: u64,
+        host_alias: String,
+        target: crate::terminal::TermLinkTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        if menu.seq != seq {
+            return;
+        }
+        let ContextMenuKind::Editor(data) = &mut menu.kind else {
+            return;
+        };
+        if !data.is_terminal || data.buffer_name != self.active.name {
+            return;
+        }
+        data.terminal_link = Some(ContextMenuTerminalLink {
+            target,
+            host_alias: Some(host_alias),
+        });
         cx.notify();
     }
 
@@ -1353,6 +1564,25 @@ impl Editor {
                     return;
                 }
                 self.apply_code_action(code_action, cx);
+            }
+            ContextMenuAction::OpenTerminalUrl(url) => {
+                self.open_terminal_url(&url, cx);
+            }
+            ContextMenuAction::OpenTerminalFile {
+                path,
+                line,
+                col,
+                host_alias,
+            } => {
+                if let Some(alias) = host_alias {
+                    self.open_remote_term_link_target(
+                        &alias,
+                        crate::terminal::TermLinkTarget::File { path, line, col },
+                        cx,
+                    );
+                } else {
+                    self.open_file_at(path, line, col, cx);
+                }
             }
             ContextMenuAction::CopyText { text, echo } => {
                 self.set_clipboard(&text, cx);
@@ -2154,6 +2384,231 @@ mod tests {
             assert_eq!(e.active.name, "*terminal*<2>");
             assert!(!e.has_buffer("*terminal*"));
             assert!(!e.panes.iter().any(|p| p.buffer == "*Messages*"));
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_right_click_url_and_plain_text(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            let term =
+                crate::terminal::Terminal::new_for_test(42, "*terminal*".into(), 80, 24, None);
+            term.feed_str_for_test("visit https://macros.dev/docs now\r\n");
+            e.terminals.insert(42, term);
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            e.set_terminal_geometry(42, point(px(0.), px(0.)), px(10.), px(20.), 80, 24);
+
+            // Right-click on the URL (column 10 -> x = 105, row 0 -> y = 10).
+            e.open_context_menu(point(px(105.), px(10.)), None, cx);
+            let view = e.context_menu_view().expect("context menu should open");
+            assert!(view.rows.iter().any(|r| matches!(
+                r,
+                ContextMenuRow::Heading { text, dot: None }
+                    if text.as_ref() == "https://macros.dev/docs"
+            )));
+            assert_eq!(
+                labels(&view),
+                vec!["Open URL in Browser", "Copy URL", "Copy", "Paste"]
+            );
+            // "Open URL in Browser" is primary and advertises Cmd/Ctrl+Click.
+            assert!(view.rows.iter().any(|r| matches!(
+                r,
+                ContextMenuRow::Action {
+                    label,
+                    shortcut: Some(_),
+                    disabled: false,
+                    primary: true,
+                    ..
+                } if label.as_ref() == "Open URL in Browser"
+            )));
+
+            // Clicking "Copy URL" copies the URL and closes the menu.
+            let copy_url = action_id(&view, "Copy URL").unwrap();
+            e.context_menu_click(copy_url, cx);
+            assert!(!e.context_menu_open());
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()),
+                Some("https://macros.dev/docs".to_string())
+            );
+            assert_eq!(e.status.as_ref(), "Copied URL");
+
+            // Right-click on plain non-URL text ("visit" at col 1 -> x = 15, row 0).
+            e.open_context_menu(point(px(15.), px(10.)), None, cx);
+            let plain_view = e.context_menu_view().unwrap();
+            assert_eq!(labels(&plain_view), vec!["Copy", "Paste"]);
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_right_click_osc8_url_validates_scheme(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            let term =
+                crate::terminal::Terminal::new_for_test(43, "*terminal*".into(), 80, 24, None);
+            // OSC 8 hyperlink with an unsupported scheme so clicking "Open URL in Browser"
+            // exercises `open_terminal_url` without spawning an external browser process.
+            term.feed_str_for_test("\x1b]8;;javascript:alert(1)\x07clickme\x1b]8;;\x07\r\n");
+            e.terminals.insert(43, term);
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            e.set_terminal_geometry(43, point(px(0.), px(0.)), px(10.), px(20.), 80, 24);
+
+            e.open_context_menu(point(px(25.), px(10.)), None, cx);
+            let view = e.context_menu_view().unwrap();
+            let open_id = action_id(&view, "Open URL in Browser").unwrap();
+            e.context_menu_click(open_id, cx);
+            assert!(!e.context_menu_open());
+            assert!(
+                e.status.as_ref().starts_with("Failed to open URL:"),
+                "unexpected status: {}",
+                e.status
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_right_click_file_link_copies_and_opens_at_line(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let dir = std::env::temp_dir().join(format!("macros-ctx-term-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("sample.rs");
+        std::fs::write(&file, "line1\nline2\nline3 target\n").unwrap();
+
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            let term = crate::terminal::Terminal::new_for_test(
+                44,
+                "*terminal*".into(),
+                80,
+                24,
+                Some(dir.clone()),
+            );
+            term.feed_str_for_test("error at sample.rs:3:7\r\n");
+            e.terminals.insert(44, term);
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            e.set_terminal_geometry(44, point(px(0.), px(0.)), px(10.), px(20.), 80, 24);
+
+            // Right-click on "sample.rs:3:7" (starts at col 9 -> x = 115, row 0 -> y = 10).
+            e.open_context_menu(point(px(115.), px(10.)), None, cx);
+            let view = e.context_menu_view().unwrap();
+            assert_eq!(
+                labels(&view),
+                vec!["Open File", "Copy File Path", "Copy", "Paste"]
+            );
+            assert!(view.rows.iter().any(|r| matches!(
+                r,
+                ContextMenuRow::Heading { text, dot: None }
+                    if text.ends_with("sample.rs:3:7")
+            )));
+
+            // Copy File Path puts the resolved path on the clipboard.
+            let copy_path = action_id(&view, "Copy File Path").unwrap();
+            e.context_menu_click(copy_path, cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()),
+                Some(file.to_string_lossy().into_owned())
+            );
+
+            // Reopen and click "Open File" to visit sample.rs at line 3, col 7.
+            e.open_context_menu(point(px(115.), px(10.)), None, cx);
+            let open_file = action_id(&e.context_menu_view().unwrap(), "Open File").unwrap();
+            e.context_menu_click(open_file, cx);
+        });
+        cx.run_until_parked();
+        ed.read_with(cx, |e, _| {
+            assert_eq!(e.active.name, "sample.rs");
+            let line = e.active.buffer.line_index_at_byte(e.cursor_offset());
+            assert_eq!(line, 2); // 0-based line 2 == 1-based line 3
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn terminal_link_hover_updates_when_link_modifier_toggles(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            let term =
+                crate::terminal::Terminal::new_for_test(46, "*terminal*".into(), 80, 24, None);
+            term.feed_str_for_test("see https://macros.dev/download\r\n");
+            e.terminals.insert(46, term);
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(800.), px(480.)));
+            e.pane_bounds = vec![(0, bounds)];
+            e.set_terminal_geometry(46, point(px(0.), px(0.)), px(10.), px(20.), 80, 24);
+
+            let url_pos = point(px(85.), px(10.));
+            assert!(e.terminal_hover_for(46).is_none());
+
+            // Pressing Cmd (macOS) / Ctrl (Linux/Windows) without moving the pointer highlights the link.
+            e.terminal_mouse_move(url_pos, true, cx);
+            let hover = e
+                .terminal_hover_for(46)
+                .expect("link should highlight when modifier is pressed");
+            assert_eq!(
+                hover.target,
+                crate::terminal::TermLinkTarget::Url("https://macros.dev/download".into())
+            );
+
+            // Releasing the modifier clears the highlight immediately.
+            e.terminal_mouse_move(url_pos, false, cx);
+            assert!(e.terminal_hover_for(46).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn remote_terminal_context_menu_populates_async_link_and_ignores_stale_seq(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            let term =
+                crate::terminal::Terminal::new_for_test(45, "*terminal*".into(), 80, 24, None);
+            e.terminals.insert(45, term);
+            e.switch_to_doc(make_special_document("*terminal*".into(), "term", ""));
+            e.set_terminal_geometry(45, point(px(0.), px(0.)), px(10.), px(20.), 80, 24);
+
+            // Open over empty cell -> only Copy/Paste initially.
+            e.open_context_menu(point(px(15.), px(10.)), None, cx);
+            let seq = e.context_menu.as_ref().unwrap().seq;
+            assert_eq!(
+                labels(&e.context_menu_view().unwrap()),
+                vec!["Copy", "Paste"]
+            );
+
+            // Stale seq is ignored.
+            e.context_menu_set_terminal_link(
+                seq + 1,
+                "devbox".into(),
+                crate::terminal::TermLinkTarget::Url("https://stale.example".into()),
+                cx,
+            );
+            assert_eq!(
+                labels(&e.context_menu_view().unwrap()),
+                vec!["Copy", "Paste"]
+            );
+
+            // Matching seq populates the link actions.
+            e.context_menu_set_terminal_link(
+                seq,
+                "devbox".into(),
+                crate::terminal::TermLinkTarget::Url("https://fresh.example".into()),
+                cx,
+            );
+            let view = e.context_menu_view().unwrap();
+            assert_eq!(
+                labels(&view),
+                vec!["Open URL in Browser", "Copy URL", "Copy", "Paste"]
+            );
+            let copy_id = action_id(&view, "Copy URL").unwrap();
+            e.context_menu_click(copy_id, cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()),
+                Some("https://fresh.example".to_string())
+            );
         });
     }
 }
