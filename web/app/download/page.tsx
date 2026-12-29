@@ -1,19 +1,29 @@
 import type { Metadata } from "next";
 import { Nav } from "../components/Nav";
 import { Footer } from "../components/Footer";
+import { JsonLd } from "../components/JsonLd";
+import {
+  APP_VERSION,
+  DOWNLOAD_BASE,
+  REPO_URL,
+  breadcrumbJsonLd,
+  buildPageMetadata,
+  softwareApplicationJsonLd,
+} from "@/lib/site";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: "Download",
-  description: "Download Macros for macOS, Windows, and Linux.",
-};
+  description:
+    "Download signed Macros builds for macOS (Apple Silicon), Windows (x64 .msi), and Linux (x86_64 .deb and .rpm), or build from Rust source.",
+  pathname: "/download",
+});
 
-const VERSION = process.env.NEXT_PUBLIC_APP_VERSION || "0.1.0";
-const REPO = "https://github.com/macros-app/macros";
+const VERSION = APP_VERSION;
+const REPO = REPO_URL;
 
 // Release artifacts live on R2 behind downloads.macros.dev. Filenames are fixed
 // by scripts/publish-release.mjs; the in-app updater resolves the same URLs from
 // /latest.json (web/scripts/gen-version.mjs), so keep all three in lockstep.
-const DOWNLOAD_BASE = "https://downloads.macros.dev";
 const dl = (file: string) => `${DOWNLOAD_BASE}/${file}`;
 
 type Platform = {
@@ -57,6 +67,15 @@ const PLATFORMS: Platform[] = [
 export default function DownloadPage() {
   return (
     <>
+      <JsonLd
+        data={[
+          softwareApplicationJsonLd(),
+          breadcrumbJsonLd([
+            { name: "Home", pathname: "/" },
+            { name: "Download", pathname: "/download" },
+          ]),
+        ]}
+      />
       <Nav />
       <main style={{ maxWidth: 780, margin: "0 auto", padding: "56px 28px 96px" }}>
         <div className="doc-eyebrow">Latest release · v{VERSION}</div>

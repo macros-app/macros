@@ -55,6 +55,12 @@ export function Footer() {
           >
             Issues
           </a>
+          <a className="nav-link" href="/feed.xml">
+            RSS
+          </a>
+          <a className="nav-link" href="/llms.txt">
+            llms.txt
+          </a>
           <ThemeToggle />
         </div>
       </div>

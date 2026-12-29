@@ -25,7 +25,7 @@ const BUFFERS: NativeBuffer[] = [
     key: "spreadsheets",
     title: "Spreadsheets",
     meta: "grid-mode · .csv / .xlsx",
-    body: "Open CSV, TSV, and .xlsx workbooks as native GPU-rendered grids with 150 Excel-compatible functions, live formula recalc, and instant toggling between calculated cells and raw text. Drag the divider to compare both views.",
+    body: "Open CSV, TSV, and .xlsx workbooks as native GPU-rendered grids with 155 Excel-compatible functions, live formula recalc, and instant toggling between calculated cells and raw text. Drag the divider to compare both views.",
     caption: "orders.csv · drag to compare Grid & Raw CSV",
     lightSrc: "/screenshots/grid-overview-light.png",
     darkSrc: "/screenshots/grid-overview.png",

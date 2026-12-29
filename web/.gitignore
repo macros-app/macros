@@ -29,5 +29,9 @@ next-env.d.ts
 # cloudflare / wrangler
 .wrangler/
 
-# generated update manifest (scripts/gen-version.mjs writes this on every build)
+# generated update manifest & GEO/LLM exports (written on every build)
 /public/latest.json
+/public/llms.txt
+/public/llms-full.txt
+/public/docs/
+/public/blog/*.md

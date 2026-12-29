@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "node scripts/gen-version.mjs && next dev -p 4001",
-    "build": "node scripts/gen-version.mjs && next build",
+    "dev": "node scripts/gen-version.mjs && node scripts/gen-llms.mjs && next dev -p 4001",
+    "build": "node scripts/gen-version.mjs && node scripts/gen-llms.mjs && next build",
     "start": "next start",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit"

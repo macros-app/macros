@@ -2,62 +2,98 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { plotFont } from "./fonts/plotFont";
 import { ThemeProvider } from "./components/ThemeProvider";
-
-const DESCRIPTION =
-  "Macros is an Emacs-like, GPU-rendered application with built-in native buffers for spreadsheets, prose writing, hex editing, and a modern terminal. Build interactive text dashboards with AI using Helm, Transient menus, and a built-in plot library, all running on a high-performance JIT-compiled R7RS Scheme.";
-
-const OG_IMAGE = {
-  url: "/og.png",
-  width: 1200,
-  height: 630,
-  alt: "Macros — Emacs ideas, a modern engine. An Emacs-style editor in Rust, scripted in R7RS Scheme.",
-};
+import { JsonLd } from "./components/JsonLd";
+import {
+  OG_IMAGE,
+  SITE_DESCRIPTION,
+  SITE_NAME,
+  SITE_TITLE,
+  SITE_URL,
+  organizationJsonLd,
+  websiteJsonLd,
+} from "@/lib/site";
 
 export const metadata: Metadata = {
-  metadataBase: new URL("https://macros.dev"),
+  metadataBase: new URL(SITE_URL),
   title: {
-    default: "Macros — Emacs ideas, a modern engine",
-    template: "%s — Macros",
+    default: SITE_TITLE,
+    template: `%s — ${SITE_NAME}`,
   },
-  description: DESCRIPTION,
-  applicationName: "Macros",
+  description: SITE_DESCRIPTION,
+  applicationName: SITE_NAME,
+  category: "developer tools",
   keywords: [
     "Macros",
+    "Macros editor",
     "text editor",
     "code editor",
     "Emacs",
+    "Emacs alternative",
     "Scheme",
-    "R7RS",
+    "R7RS Scheme",
     "JIT",
     "Lisp",
+    "Rust editor",
+    "GPUI",
+    "GPU rendered editor",
     "modal editing",
     "vim",
     "evil-mode",
+    "helix",
     "LSP",
+    "DAP",
     "magit",
-    "GPUI",
-    "GPU rendered",
+    "org-mode",
+    "MCP server",
+    "AI dashboards",
+    "spreadsheet editor",
+    "hex editor",
+    "terminal emulator",
     "macOS",
     "Windows",
     "Linux",
   ],
-  authors: [{ name: "The Macros team" }],
+  authors: [{ name: "The Macros team", url: SITE_URL }],
+  creator: "The Macros team",
+  publisher: SITE_NAME,
+  alternates: {
+    types: {
+      "application/rss+xml": `${SITE_URL}/feed.xml`,
+      "text/markdown": `${SITE_URL}/llms.txt`,
+    },
+  },
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: {
+      index: true,
+      follow: true,
+      "max-video-preview": -1,
+      "max-image-preview": "large",
+      "max-snippet": -1,
+    },
+  },
   openGraph: {
     type: "website",
-    siteName: "Macros",
-    title: "Macros — Emacs ideas, a modern engine",
-    description: DESCRIPTION,
-    url: "https://macros.dev",
+    locale: "en_US",
+    siteName: SITE_NAME,
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    url: `${SITE_URL}/`,
     images: [OG_IMAGE],
   },
   twitter: {
     card: "summary_large_image",
-    title: "Macros — Emacs ideas, a modern engine",
-    description: DESCRIPTION,
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
     images: [OG_IMAGE],
   },
   icons: {
-    icon: "/favicon-32.png",
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/favicon-32.png", sizes: "32x32", type: "image/png" },
+      { url: "/brand/icon-256.png", sizes: "256x256", type: "image/png" },
+    ],
     apple: "/brand/icon-256.png",
   },
 };
@@ -84,6 +120,7 @@ export default function RootLayout({
     <html lang="en" className={plotFont.variable} suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+        <JsonLd data={[organizationJsonLd(), websiteJsonLd()]} />
       </head>
       <body>
         <ThemeProvider>{children}</ThemeProvider>

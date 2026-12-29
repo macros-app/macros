@@ -1,15 +1,43 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { Footer } from "./components/Footer";
+import { JsonLd } from "./components/JsonLd";
 import { DownloadButton } from "./_home/DownloadButton";
 import { RotatingPhrase } from "./_home/RotatingPhrase";
 import { NativeBuffersSection } from "./_home/NativeBuffersSection";
 import { DashboardsSection } from "./_home/DashboardsSection";
 import { SchemeSection } from "./_home/SchemeSection";
+import { FAQ_ITEMS, FaqSection } from "./_home/FaqSection";
+import { SITE_URL, softwareApplicationJsonLd } from "@/lib/site";
 import s from "./_home/home.module.css";
+
+export const metadata: Metadata = {
+  alternates: {
+    canonical: `${SITE_URL}/`,
+    types: {
+      "application/rss+xml": `${SITE_URL}/feed.xml`,
+      "text/markdown": `${SITE_URL}/llms.txt`,
+    },
+  },
+};
+
+const faqJsonLd = {
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  mainEntity: FAQ_ITEMS.map((item) => ({
+    "@type": "Question",
+    name: item.question,
+    acceptedAnswer: {
+      "@type": "Answer",
+      text: item.answer,
+    },
+  })),
+};
 
 export default function Home() {
   return (
     <>
+      <JsonLd data={[softwareApplicationJsonLd(), faqJsonLd]} />
       <main>
         {/* ── Hero (no top nav) ────────────────────────────────────── */}
         <section className={s.hero}>
@@ -45,6 +73,9 @@ export default function Home() {
 
         {/* ── Section 3: High-Performance R7RS Scheme ──────────────── */}
         <SchemeSection />
+
+        {/* ── Section 4: Frequently Asked Questions ────────────────── */}
+        <FaqSection />
 
         {/* ── Open-Canvas Closing CTA ──────────────────────────────── */}
         <section className={s.closing} aria-labelledby="closing-title">

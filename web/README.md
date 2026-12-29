@@ -48,10 +48,11 @@ Docs are markdown files in `content/docs/<slug>.md`, rendered by
 `lib/docs.ts`. To add a page:
 
 1. Create `content/docs/<slug>.md` with `title` / `description` frontmatter.
-2. Add a `NavItem` to the right group in `NAV_GROUPS` in `lib/docs.ts`.
+2. Add a `NavItem` to the right group in `lib/docs-nav.json`.
 
-The side rail, the `/docs` overview, prev/next paging, and the static routes
-all read from `NAV_GROUPS`. `##`/`###` headings get anchor links and feed the
+The side rail, the `/docs` overview, prev/next paging, static routes,
+`sitemap.xml`, and `llms.txt` / `llms-full.txt` all read from
+`lib/docs-nav.json`. `##`/`###` headings get anchor links and feed the
 "On this page" table of contents automatically.
 
 ### Design

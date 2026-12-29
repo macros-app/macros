@@ -1,19 +1,46 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { NAV_GROUPS } from "@/lib/docs";
+import { JsonLd } from "../components/JsonLd";
+import {
+  SITE_URL,
+  breadcrumbJsonLd,
+  buildPageMetadata,
+  canonicalUrl,
+} from "@/lib/site";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: "Documentation",
   description:
-    "Documentation for Macros — install, configure, and master the editor's features, commands, and scripting API.",
-};
+    "Documentation for Macros — install, configure, and master the editor's native buffers, Emacs/Evil/Helix modes, MCP server, and R7RS Scheme API.",
+  pathname: "/docs",
+  markdownAlternate: "/llms.txt",
+});
 
 export default function DocsOverview() {
+  const collectionJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "CollectionPage",
+    name: "Macros Documentation",
+    description: metadata.description,
+    url: canonicalUrl("/docs"),
+    isPartOf: { "@id": `${SITE_URL}/#website` },
+  };
+
   return (
     <article
       className="doc-article"
       style={{ padding: "40px 44px 72px", maxWidth: 820 }}
     >
+      <JsonLd
+        data={[
+          collectionJsonLd,
+          breadcrumbJsonLd([
+            { name: "Home", pathname: "/" },
+            { name: "Documentation", pathname: "/docs" },
+          ]),
+        ]}
+      />
       <div className="doc-eyebrow">Documentation</div>
       <h1
         style={{

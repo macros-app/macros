@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { marked } from "marked";
-import { readMarkdown } from "./markdown";
+import { normalizeInternalHref, readMarkdown } from "./markdown";
 
 /* ── Blog posts ────────────────────────────────────────────────────────────
    One markdown file per post in content/blog/. The slug is the filename
@@ -51,7 +51,12 @@ export function allPosts(): PostMeta[] {
 export function getPost(slug: string): Post | null {
   const p = readPost(slug);
   if (!p) return null;
-  const html = marked.parse(p.content, { gfm: true, async: false }) as string;
+  const renderer = new marked.Renderer();
+  const defaultLink = renderer.link.bind(renderer);
+  renderer.link = function (token) {
+    return defaultLink({ ...token, href: normalizeInternalHref(token.href) });
+  };
+  const html = marked.parse(p.content, { renderer, gfm: true, async: false }) as string;
   return { ...p.meta, html };
 }
 

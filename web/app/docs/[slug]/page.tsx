@@ -8,6 +8,14 @@ import {
   navItem,
   NAV_GROUPS,
 } from "@/lib/docs";
+import { JsonLd } from "../../components/JsonLd";
+import {
+  SITE_NAME,
+  SITE_URL,
+  breadcrumbJsonLd,
+  buildPageMetadata,
+  canonicalUrl,
+} from "@/lib/site";
 
 export const dynamicParams = false;
 
@@ -23,7 +31,13 @@ export async function generateMetadata({
   const { slug } = await params;
   const doc = getDoc(slug);
   if (!doc) return { title: "Not found" };
-  return { title: doc.title, description: doc.description };
+  return buildPageMetadata({
+    title: doc.title,
+    description: doc.description,
+    pathname: `/docs/${slug}`,
+    type: "article",
+    markdownAlternate: `/docs/${slug}.md`,
+  });
 }
 
 export default async function DocPage({
@@ -40,9 +54,42 @@ export default async function DocPage({
   const prev = idx > 0 ? flat[idx - 1] : undefined;
   const next = idx >= 0 && idx < flat.length - 1 ? flat[idx + 1] : undefined;
   const item = navItem(slug);
+  const groupTitle = groupTitleFor(slug);
+  const docUrl = canonicalUrl(`/docs/${slug}`);
+
+  const articleJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    headline: doc.title,
+    description: doc.description,
+    url: docUrl,
+    mainEntityOfPage: {
+      "@type": "WebPage",
+      "@id": docUrl,
+    },
+    articleSection: groupTitle,
+    inLanguage: "en-US",
+    author: {
+      "@type": "Organization",
+      "@id": `${SITE_URL}/#organization`,
+      name: SITE_NAME,
+    },
+    publisher: { "@id": `${SITE_URL}/#organization` },
+    isPartOf: { "@id": `${SITE_URL}/#website` },
+  };
 
   return (
     <div style={{ display: "flex", alignItems: "flex-start" }}>
+      <JsonLd
+        data={[
+          articleJsonLd,
+          breadcrumbJsonLd([
+            { name: "Home", pathname: "/" },
+            { name: "Documentation", pathname: "/docs" },
+            { name: doc.title, pathname: `/docs/${slug}` },
+          ]),
+        ]}
+      />
       <article
         className="doc-article"
         style={{
@@ -53,9 +100,12 @@ export default async function DocPage({
         }}
       >
         {item && (
-          <div className="doc-eyebrow">
-            Docs / {groupTitleFor(slug)}
-          </div>
+          <nav aria-label="Breadcrumb" className="doc-eyebrow">
+            <Link href="/docs" style={{ color: "inherit", textDecoration: "none" }}>
+              Docs
+            </Link>{" "}
+            / {groupTitle}
+          </nav>
         )}
 
         <div className="prose" dangerouslySetInnerHTML={{ __html: doc.html }} />
