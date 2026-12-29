@@ -229,6 +229,11 @@ fn prose_demo_opens_populated_showcase_buffer(cx: &mut TestAppContext) {
     test_context(cx);
     let ed = cx.new(Editor::new);
     ed.update(cx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+    // Pin a no-op spell backend so auto-enable runs deterministically on every
+    // OS (including Linux CI runners without aspell).
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(set! *spell-backend* 'test)", cx);
+    });
     ed.update(cx, |e, cx| e.run_script("(prose-demo)", cx));
     settle(&ed, cx);
 
