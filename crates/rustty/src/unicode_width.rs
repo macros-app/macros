@@ -1,6 +1,9 @@
 //! Pure-Rust Unicode 16/17 display width calculation (East Asian Width + `Emoji_Presentation` +
-//! combining/default-ignorable marks), UAX #29 grapheme cluster boundary classification (Mode 2027),
-//! and zero-allocation streaming UTF-8 decoder for split PTY reads.
+//! combining/default-ignorable marks), O(1) packed BMP lookup table with configurable
+//! `East_Asian_Width=Ambiguous` width, UAX #29 grapheme cluster boundary classification (Mode
+//! 2027), and zero-allocation streaming UTF-8 decoder for split PTY reads.
+
+use std::sync::OnceLock;
 
 #[inline(always)]
 fn in_ranges(v: u32, ranges: &[(u32, u32)]) -> bool {
@@ -315,10 +318,132 @@ const WIDE_RANGES: &[(u32, u32)] = &[
     (0x30000, 0x3FFFD), // CJK Unified Extensions G..I
 ];
 
+/// Sorted inclusive BMP ranges with Unicode `East_Asian_Width=Ambiguous` (`A`) property
+/// (used when `ambiguous_width_is_wide` is enabled for CJK terminals).
+const AMBIGUOUS_RANGES: &[(u32, u32)] = &[
+    (0x00A1, 0x00A1), // ¡
+    (0x00A4, 0x00A4), // ¤
+    (0x00A7, 0x00A8), // § ¨
+    (0x00AA, 0x00AA), // ª
+    (0x00AE, 0x00AE), // ®
+    (0x00B0, 0x00B4), // ° ± ² ³ ´
+    (0x00B6, 0x00BA), // ¶..º
+    (0x00BC, 0x00BF), // ¼..¿
+    (0x00C6, 0x00C6), // Æ
+    (0x00D0, 0x00D0), // Ð
+    (0x00D7, 0x00D8), // × Ø
+    (0x00DE, 0x00E1), // Þ..á
+    (0x00E6, 0x00E6), // æ
+    (0x00E8, 0x00EA), // è..ê
+    (0x00EC, 0x00ED), // ì..í
+    (0x00F0, 0x00F0), // ð
+    (0x00F2, 0x00F3), // ò..ó
+    (0x00F7, 0x00FA), // ÷..ú
+    (0x00FC, 0x00FC), // ü
+    (0x00FE, 0x00FE), // þ
+    (0x0391, 0x03A1), // Greek uppercase Α..Ρ
+    (0x03A3, 0x03A9), // Σ..Ω
+    (0x03B1, 0x03C1), // Greek lowercase α..ρ
+    (0x03C3, 0x03C9), // σ..ω
+    (0x0401, 0x0401), // Cyrillic Ё
+    (0x0410, 0x044F), // Cyrillic А..я
+    (0x0451, 0x0451), // Cyrillic ё
+    (0x2010, 0x2010), // ‐
+    (0x2013, 0x2016), // –..‖
+    (0x2018, 0x2019), // ‘ ’
+    (0x201C, 0x201D), // “ ”
+    (0x2020, 0x2022), // † ‡ •
+    (0x2024, 0x2027), // ․..‧
+    (0x2030, 0x2030), // ‰
+    (0x2032, 0x2033), // ′ ″
+    (0x2035, 0x2035), // ‵
+    (0x203B, 0x203B), // ※
+    (0x203E, 0x203E), // ‾
+    (0x2103, 0x2103), // ℃
+    (0x2105, 0x2105), // ℅
+    (0x2109, 0x2109), // ℉
+    (0x2116, 0x2116), // №
+    (0x2121, 0x2122), // ℡ ™
+    (0x2160, 0x216B), // Roman numerals Ⅰ..Ⅻ
+    (0x2170, 0x2179), // ⅰ..ⅹ
+    (0x2190, 0x2199), // Arrows ←..↙
+    (0x2200, 0x22FF), // Mathematical Operators
+    (0x2460, 0x24E9), // Enclosed Alphanumerics
+    (0x2500, 0x257F), // Box Drawing
+    (0x2580, 0x259F), // Block Elements
+    (0x25A0, 0x25FF), // Geometric Shapes
+    (0x2605, 0x2606), // ★ ☆
+    (0x2609, 0x2609), // ☉
+    (0x260E, 0x260F), // ☎ ☏
+    (0x2640, 0x2640), // ♀
+    (0x2642, 0x2642), // ♂
+    (0x2660, 0x266A), // Card suits & music notes
+    (0x266C, 0x266D), // ♬ ♭
+    (0x266F, 0x266F), // ♯
+];
+
+/// Packed 2-bit-per-codepoint O(1) lookup table for all 65,536 BMP scalars (16 KiB total):
+/// `0` = zero-width, `1` = narrow, `2` = wide, `3` = East Asian Ambiguous.
+static BMP_WIDTH_LUT: OnceLock<Box<[u8; 16_384]>> = OnceLock::new();
+
+#[inline(always)]
+fn bmp_width_lut() -> &'static [u8; 16_384] {
+    BMP_WIDTH_LUT.get_or_init(|| {
+        let mut lut = Box::new([0x55u8; 16_384]); // default all 4 slots per byte to `1` (narrow)
+        let mut set = |cp: u32, tag: u8| {
+            let idx = (cp >> 2) as usize;
+            let shift = (cp & 3) * 2;
+            lut[idx] = (lut[idx] & !(0b11 << shift)) | ((tag & 0b11) << shift);
+        };
+        // Apply lowest-priority first: Ambiguous (3), then Wide (2), then Zero-width (0).
+        for &(lo, hi) in AMBIGUOUS_RANGES {
+            for cp in lo..=hi.min(0xFFFF) {
+                set(cp, 3);
+            }
+        }
+        for &(lo, hi) in WIDE_RANGES {
+            if lo > 0xFFFF {
+                break;
+            }
+            for cp in lo..=hi.min(0xFFFF) {
+                set(cp, 2);
+            }
+        }
+        for cp in 0x0000u32..0x0020 {
+            set(cp, 0);
+        }
+        for cp in 0x007Fu32..0x00A0 {
+            set(cp, 0);
+        }
+        for &(lo, hi) in ZERO_WIDTH_RANGES {
+            if lo > 0xFFFF {
+                break;
+            }
+            for cp in lo..=hi.min(0xFFFF) {
+                set(cp, 0);
+            }
+        }
+        for &cp in crate::kitty_placeholder::KITTY_DIACRITICS {
+            let v = cp as u32;
+            if v <= 0xFFFF {
+                set(v, 0);
+            }
+        }
+        lut
+    })
+}
+
 /// Returns the terminal column width of a Unicode scalar: `0` (combining/control/ZWJ/Jamo V+T),
 /// `1` (normal), or `2` (East Asian Wide/Fullwidth & `Emoji_Presentation=Yes`).
 #[inline(always)]
 pub fn cell_width(ch: char) -> usize {
+    cell_width_with_ambiguous(ch, false)
+}
+
+/// Like [`cell_width`], optionally treating Unicode `East_Asian_Width=Ambiguous` scalars as
+/// double-width (`2` columns) when `ambiguous_wide` is `true`.
+#[inline(always)]
+pub fn cell_width_with_ambiguous(ch: char, ambiguous_wide: bool) -> usize {
     let v = ch as u32;
     // Ultra-fast ASCII path
     if (0x20..0x7F).contains(&v) {
@@ -327,8 +452,15 @@ pub fn cell_width(ch: char) -> usize {
     if v < 0x20 || (0x7F..0xA0).contains(&v) {
         return 0;
     }
-    if v < 0x0300 {
-        return 1;
+    if v <= 0xFFFF {
+        let lut = bmp_width_lut();
+        let tag = (lut[(v >> 2) as usize] >> ((v & 3) * 2)) & 0b11;
+        return match tag {
+            0 => 0,
+            2 => 2,
+            3 if ambiguous_wide => 2,
+            _ => 1,
+        };
     }
     if is_zero_width(v) {
         return 0;
@@ -764,5 +896,31 @@ mod tests {
             "\u{1F1EF}\u{1F1F5}"
         );
         assert_eq!(term.primary_screen.lines[3].cells[4].codepoint, '!' as u32);
+    }
+
+    #[test]
+    fn bmp_lut_matches_binary_search_tables_exhaustively_and_supports_ambiguous_width() {
+        for v in 0u32..=0xFFFF {
+            let Some(ch) = char::from_u32(v) else {
+                continue;
+            };
+            let expected = if (0x20..0x7F).contains(&v) {
+                1
+            } else if v < 0x20 || (0x7F..0xA0).contains(&v) || is_zero_width(v) {
+                0
+            } else if is_wide(v) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(cell_width(ch), expected, "LUT mismatch at U+{v:04X}");
+        }
+
+        // East Asian Ambiguous characters expand from 1 to 2 columns when enabled.
+        assert_eq!(cell_width_with_ambiguous('α', false), 1);
+        assert_eq!(cell_width_with_ambiguous('α', true), 2);
+        assert_eq!(cell_width_with_ambiguous('─', false), 1);
+        assert_eq!(cell_width_with_ambiguous('─', true), 2);
+        assert_eq!(cell_width_with_ambiguous('A', true), 1);
     }
 }

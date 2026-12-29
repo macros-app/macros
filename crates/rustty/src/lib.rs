@@ -83,5 +83,5 @@ pub use style::{
 };
 pub use terminal::{Terminal, TerminalCallbacks};
 pub use text_sizing::{MAX_OSC66_TEXT_BYTES, Osc66Params, ScaledTextRun, ScaledTextTable};
-pub use unicode_width::{Utf8StreamDecoder, cell_width};
+pub use unicode_width::{Utf8StreamDecoder, cell_width, cell_width_with_ambiguous};
 pub use url_detector::{DetectedUrl, SearchMatch, UrlDetector};

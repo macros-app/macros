@@ -176,6 +176,8 @@ pub struct TerminalConfiguration {
     /// Allow Kitty Graphics local file (`t=f`), temp-file (`t=t`), and shared-memory (`t=s`) transfers.
     /// Disable for untrusted or remote sessions.
     pub allow_file_graphics_transfer: bool,
+    /// When `true`, Unicode `East_Asian_Width=Ambiguous` characters occupy 2 columns instead of 1.
+    pub ambiguous_width_is_wide: bool,
 }
 
 impl Default for TerminalConfiguration {
@@ -191,6 +193,7 @@ impl Default for TerminalConfiguration {
             term_program_version: env!("CARGO_PKG_VERSION").to_string(),
             clipboard_policy: ClipboardPolicy::WriteOnly,
             allow_file_graphics_transfer: true,
+            ambiguous_width_is_wide: false,
         }
     }
 }

@@ -134,7 +134,10 @@ pub(crate) fn scan_printable_ascii_swar(bytes: &[u8]) -> usize {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn scan_printable_ascii_neon(bytes: &[u8]) -> usize {
-    use std::arch::aarch64::{vcgeq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vsubq_u8};
+    use std::arch::aarch64::{
+        vcgeq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
+        vshrn_n_u16, vsubq_u8,
+    };
 
     let len = bytes.len();
     let mut i = 0;
@@ -146,8 +149,18 @@ unsafe fn scan_printable_ascii_neon(bytes: &[u8]) -> usize {
         // Wrapping `(b - 0x20) >= 0x5F` is true iff `b < 0x20 || b >= 0x7F`.
         let shifted = vsubq_u8(v, lo);
         let bad = vcgeq_u8(shifted, span);
-        if vmaxvq_u8(bad) != 0 {
-            return scan_printable_ascii_scalar(bytes, i);
+        // Narrow 16 byte masks (`0x00`/`0xFF`) into 16 4-bit nibbles inside a single `u64`.
+        let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(bad), 4);
+        let mask = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            {
+                return i + (mask.trailing_zeros() as usize >> 2);
+            }
+            #[cfg(target_endian = "big")]
+            {
+                return scan_printable_ascii_scalar(bytes, i);
+            }
         }
         i += 16;
     }
@@ -157,7 +170,10 @@ unsafe fn scan_printable_ascii_neon(bytes: &[u8]) -> usize {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn scan_non_control_neon(bytes: &[u8]) -> usize {
-    use std::arch::aarch64::{vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    use std::arch::aarch64::{
+        vceqq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
+        vreinterpretq_u16_u8, vshrn_n_u16,
+    };
 
     let len = bytes.len();
     let mut i = 0;
@@ -167,8 +183,17 @@ unsafe fn scan_non_control_neon(bytes: &[u8]) -> usize {
         // SAFETY: `i + 16 <= len` guarantees 16 readable bytes at `bytes.as_ptr().add(i)`.
         let v = unsafe { vld1q_u8(bytes.as_ptr().add(i)) };
         let bad = vorrq_u8(vcltq_u8(v, lo), vceqq_u8(v, del));
-        if vmaxvq_u8(bad) != 0 {
-            return scan_non_control_scalar_from(bytes, i);
+        let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(bad), 4);
+        let mask = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            {
+                return i + (mask.trailing_zeros() as usize >> 2);
+            }
+            #[cfg(target_endian = "big")]
+            {
+                return scan_non_control_scalar_from(bytes, i);
+            }
         }
         i += 16;
     }

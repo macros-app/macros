@@ -22,7 +22,7 @@ use crate::snapshot::TerminalSnapshot;
 use crate::style::{CellStyle, ColorPalette, StyleTable, TerminalColor};
 use crate::text_sizing::{MAX_OSC66_TEXT_BYTES, Osc66Params, ScaledTextRun, ScaledTextTable};
 use crate::unicode_width::{
-    cell_width, is_vs15_narrowable, is_vs16_upgradable, should_join_grapheme_cluster,
+    cell_width_with_ambiguous, is_vs15_narrowable, is_vs16_upgradable, should_join_grapheme_cluster,
 };
 use crate::url_detector::{SearchMatch, UrlDetector};
 
@@ -88,6 +88,8 @@ pub struct Terminal {
     pub palette: ColorPalette,
     theme: TerminalTheme,
     pub clipboard_policy: ClipboardPolicy,
+    /// When `true`, Unicode `East_Asian_Width=Ambiguous` scalars occupy 2 cells instead of 1.
+    pub ambiguous_width_is_wide: bool,
     pub graphemes: CowTable<GraphemeTable>,
     pub hyperlinks: CowTable<HyperlinkTable>,
     pub scaled_runs: CowTable<ScaledTextTable>,
@@ -155,6 +157,7 @@ impl Terminal {
             palette,
             theme: configuration.theme,
             clipboard_policy: configuration.clipboard_policy,
+            ambiguous_width_is_wide: configuration.ambiguous_width_is_wide,
             graphemes: CowTable::new(GraphemeTable::new()),
             hyperlinks: CowTable::new(HyperlinkTable::new()),
             scaled_runs: CowTable::new(ScaledTextTable::new()),
@@ -845,11 +848,58 @@ impl Terminal {
             query.to_lowercase()
         };
         let needle_chars = needle.chars().count();
-        let total = self.active_screen().total_lines();
+        let ascii_finder = needle
+            .is_ascii()
+            .then(|| memchr::memmem::Finder::new(needle.as_bytes()));
+        let mut scratch_ascii: Vec<u8> = Vec::with_capacity(256);
+        let scr = self.active_screen();
+        let total = scr.total_lines();
         let mut hits = Vec::new();
 
         let mut line_idx = 0;
         while line_idx < total {
+            // Zero-allocation SIMD pre-filter for unwrapped single-row ASCII lines: skip rows
+            // whose raw cell codepoints cannot contain `needle` before allocating String/Vecs.
+            if let Some(ref finder) = ascii_finder
+                && let Some(row) = scr.row_at_absolute_line(line_idx)
+                && !row.is_wrapped
+            {
+                scratch_ascii.clear();
+                let mut pure_single_scalar = true;
+                let trimmed = row.trimmed_len();
+                for &cell in &row.cells[..trimmed] {
+                    if cell.flags.contains(CellFlags::HAS_GRAPHEME)
+                        || cell.is_scaled_lead()
+                        || cell.is_scaled_spacer()
+                    {
+                        pure_single_scalar = false;
+                        break;
+                    }
+                    if cell.is_wide_spacer() {
+                        continue;
+                    }
+                    let cp = cell.codepoint;
+                    let b = if cp == 0 {
+                        b' '
+                    } else if cp < 0x80 {
+                        let raw = cp as u8;
+                        if case_sensitive {
+                            raw
+                        } else {
+                            raw.to_ascii_lowercase()
+                        }
+                    } else {
+                        // Sentinel non-matching high byte preserves ASCII needle boundaries.
+                        0xFF
+                    };
+                    scratch_ascii.push(b);
+                }
+                if pure_single_scalar && finder.find(&scratch_ascii).is_none() {
+                    line_idx += 1;
+                    continue;
+                }
+            }
+
             let (text, positions, next_line) = self.collect_logical_line(line_idx, 64);
             line_idx = next_line.max(line_idx + 1);
             if text.is_empty() {
@@ -1461,9 +1511,10 @@ impl Terminal {
         let single_width = if params.width > 0 {
             usize::from(params.width)
         } else {
+            let ambig = self.ambiguous_width_is_wide;
             clean
                 .chars()
-                .map(cell_width)
+                .map(|ch| cell_width_with_ambiguous(ch, ambig))
                 .fold(0usize, usize::saturating_add)
                 .max(1)
         };
@@ -1956,7 +2007,7 @@ impl VtActionHandler for Terminal {
         } else {
             ch
         };
-        let width = cell_width(ch);
+        let width = cell_width_with_ambiguous(ch, self.ambiguous_width_is_wide);
         if width == 0 {
             self.attach_combining_char(ch);
             return;
