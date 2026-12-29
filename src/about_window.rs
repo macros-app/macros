@@ -5,6 +5,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
 
+use crate::tab_icons::{TabIcon, render_tab_icon};
 use crate::theme::Theme;
 use crate::workspace::{Workspace, caption_buttons};
 
@@ -302,12 +303,7 @@ impl Render for AboutWindow {
                     .flex_col()
                     .items_center()
                     .gap(px(6.))
-                    .child(
-                        gpui::svg()
-                            .path("brand/logo.svg")
-                            .size(px(52.))
-                            .text_color(accent),
-                    )
+                    .child(render_tab_icon(TabIcon::Macros, 52.0, false))
                     .child(
                         div()
                             .mt(px(4.))
