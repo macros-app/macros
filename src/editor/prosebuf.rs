@@ -397,9 +397,18 @@ impl Editor {
         }
         self.prose_geom.insert(pane, geom);
         for path in images_to_load {
-            if self.image_cache.contains_key(&path) {
+            if self.image_cache.contains_key(&path) || self.image_loading.contains(&path) {
                 continue;
             }
+            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if self
+                .image_failed
+                .get(&path)
+                .is_some_and(|prev| *prev == mtime)
+            {
+                continue;
+            }
+            self.image_loading.insert(path.clone());
             let decode_path = path.clone();
             let decode = cx
                 .background_executor()
@@ -407,9 +416,13 @@ impl Editor {
             cx.spawn(async move |this, cx| {
                 let decoded = decode.await;
                 this.update(cx, |editor, cx| {
+                    editor.image_loading.remove(&path);
                     if let Some(img) = decoded {
+                        editor.image_failed.remove(&path);
                         editor.image_cache.insert(path, img);
                         cx.notify();
+                    } else {
+                        editor.image_failed.insert(path, mtime);
                     }
                 })
                 .ok();
@@ -658,6 +671,7 @@ impl Editor {
             ProseCmd::FormatStrike => self.prose_toggle_inline("~~", cx),
             ProseCmd::FormatInlineCode => self.prose_toggle_inline("`", cx),
             ProseCmd::FormatLink => self.prose_insert_link(cx),
+            ProseCmd::InsertImage => self.prose_insert_image_snippet(cx),
             ProseCmd::ToggleBullet => self.prose_toggle_line_prefix("- ", cx),
             ProseCmd::ToggleOrdered => self.prose_toggle_line_prefix("1. ", cx),
             ProseCmd::ToggleTask => self.prose_toggle_line_prefix("- [ ] ", cx),
@@ -825,6 +839,147 @@ impl Editor {
             self.move_to(p + 1, cx);
         }
         self.prose_note_activity();
+    }
+
+    /// Wrap selection as `![selection]()` or insert a standalone `![]()` block
+    /// with the cursor inside `()` ready for a path.
+    fn prose_insert_image_snippet(&mut self, cx: &mut Context<Self>) {
+        if self.active.read_only {
+            return;
+        }
+        let sel = self.active.selected_range.clone();
+        if sel.start < sel.end {
+            let alt = self.active.buffer.slice_to_string(sel.clone());
+            let alen = alt.len();
+            let replacement = format!("![{alt}]()");
+            self.edit(sel.clone(), &replacement);
+            self.move_to(sel.start + alen + 4, cx);
+            self.prose_note_activity();
+            return;
+        }
+        let (insert_range, prefix, suffix) = self.prose_standalone_block_slot(self.point());
+        let full = format!("{prefix}![](){suffix}");
+        self.edit(insert_range.clone(), &full);
+        self.move_to(insert_range.start + prefix.len() + 4, cx);
+        self.prose_note_activity();
+    }
+
+    /// Insert one or more dropped (or picked) image files into the active prose
+    /// buffer as standalone Markdown image blocks (`![](relative/path)`),
+    /// preferring relative paths when appropriate.
+    pub(in crate::editor) fn prose_drop_images(
+        &mut self,
+        paths: &[&PathBuf],
+        drop_pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active.read_only || paths.is_empty() {
+            return;
+        }
+        let anchor = drop_pos
+            .filter(|pos| {
+                self.prose_geom.get(&self.selected_pane).is_some_and(|g| {
+                    let y = f32::from(pos.y);
+                    y >= g.y_top && y <= g.y_bot
+                })
+            })
+            .and_then(|pos| self.prose_offset_at(self.selected_pane, pos))
+            .unwrap_or_else(|| self.point());
+
+        let doc_path = self.active.path.clone();
+        let mut formatted_srcs = Vec::with_capacity(paths.len());
+        let mut snippets = Vec::with_capacity(paths.len());
+        for path in paths {
+            let src = crate::prose::image::format_markdown_image_path(doc_path.as_deref(), path);
+            snippets.push(crate::prose::image::format_markdown_image("", &src));
+            formatted_srcs.push(src);
+        }
+
+        let (insert_range, prefix, suffix) = self.prose_standalone_block_slot(anchor);
+        let body = snippets.join("\n\n");
+        let full = format!("{prefix}{body}{suffix}");
+        self.edit(insert_range.clone(), &full);
+
+        // Single image: place cursor inside `![|](src)` so the user can type a
+        // caption right away; multiple images: place cursor after the last one.
+        let next_pos = if formatted_srcs.len() == 1 {
+            insert_range.start + prefix.len() + 2
+        } else {
+            insert_range.start + prefix.len() + body.len()
+        };
+        self.move_to(next_pos.min(self.active.buffer.len()), cx);
+        self.prose_note_activity();
+
+        if formatted_srcs.len() == 1 {
+            self.echo(format!("Inserted image: {}", formatted_srcs[0]), cx);
+        } else {
+            self.echo(format!("Inserted {} images", formatted_srcs.len()), cx);
+        }
+        cx.notify();
+    }
+
+    /// Insert an image file chosen by path (e.g. from `prose-insert-image-prompt`).
+    fn prose_insert_image_file(&mut self, input: &str, cx: &mut Context<Self>) {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(expand_path(trimmed));
+        self.prose_drop_images(&[&path], None, cx);
+    }
+
+    /// Compute `(replace_range, prefix, suffix)` to splice a standalone block
+    /// (such as an image) near `anchor` with clean single-blank-line padding
+    /// and never producing triple newlines.
+    fn prose_standalone_block_slot(
+        &self,
+        anchor: usize,
+    ) -> (Range<usize>, &'static str, &'static str) {
+        let buf_len = self.active.buffer.len();
+        let clamped = anchor.min(buf_len);
+        let lr = self.active.buffer.line_range_at(clamped);
+        let line = self.active.buffer.slice_to_string(lr.clone());
+        let insert_range = if line.trim().is_empty() {
+            lr.start..lr.end
+        } else {
+            lr.end..lr.end
+        };
+
+        let prefix = if insert_range.start == 0 {
+            ""
+        } else {
+            let prev_start = insert_range.start.saturating_sub(2);
+            let before = self
+                .active
+                .buffer
+                .slice_to_string(prev_start..insert_range.start);
+            if before == "\n\n" {
+                ""
+            } else if before.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            }
+        };
+
+        let suffix = if insert_range.end >= buf_len {
+            ""
+        } else {
+            let next_end = (insert_range.end + 2).min(buf_len);
+            let after = self
+                .active
+                .buffer
+                .slice_to_string(insert_range.end..next_end);
+            if after == "\n\n" || after == "\n" {
+                ""
+            } else if after.starts_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            }
+        };
+
+        (insert_range, prefix, suffix)
     }
 
     /// Toggle or swap a line-level Markdown prefix (`- `, `1. `, `- [ ] `, `> `),
@@ -1031,6 +1186,9 @@ impl Editor {
                     self.goto(off, cx);
                     self.prose_note_activity();
                 }
+            }
+            ProseOp::InsertImage(path) => {
+                self.prose_insert_image_file(&path, cx);
             }
             ProseOp::OpenBuffer { .. } => unreachable!(),
         }

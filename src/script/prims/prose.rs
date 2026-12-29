@@ -99,6 +99,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_unary(reg, queue, "prose-goto-heading", |idx: usize| {
         EditorCommand::ProseOp(ProseOp::GotoHeading(idx))
     });
+    register_unary(reg, queue, "prose-insert-image-file", |path: String| {
+        EditorCommand::ProseOp(ProseOp::InsertImage(path))
+    });
     register_unary(reg, queue, "prose-find-file", EditorCommand::ProseFindFile);
     register_binary(reg, queue, "prose-open-buffer", |name, text| {
         EditorCommand::ProseOp(ProseOp::OpenBuffer { name, text })

@@ -12,6 +12,7 @@
 //! can be unit-tested cleanly on their own.
 
 pub mod cmd;
+pub mod image;
 pub mod parse;
 pub mod stats;
 

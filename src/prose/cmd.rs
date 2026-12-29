@@ -55,6 +55,8 @@ pub enum ProseCmd {
     FormatInlineCode,
     /// Wrap selection or insert link (`[label](url)`).
     FormatLink,
+    /// Wrap selection or insert a standalone Markdown image (`![alt](path)`).
+    InsertImage,
     /// Toggle unordered bullet prefix (`- `) on the current line.
     ToggleBullet,
     /// Toggle ordered list prefix (`1. `) on the current line.
@@ -98,6 +100,7 @@ pub const PROSE_COMMANDS: &[(&str, ProseCmd)] = &[
     ("prose-strike", ProseCmd::FormatStrike),
     ("prose-code", ProseCmd::FormatInlineCode),
     ("prose-link", ProseCmd::FormatLink),
+    ("prose-insert-image", ProseCmd::InsertImage),
     ("prose-bullet-list", ProseCmd::ToggleBullet),
     ("prose-ordered-list", ProseCmd::ToggleOrdered),
     ("prose-task-list", ProseCmd::ToggleTask),
@@ -117,5 +120,6 @@ pub enum ProseOp {
     SetLens(String),
     SetWordGoal(usize),
     GotoHeading(usize),
+    InsertImage(String),
     OpenBuffer { name: String, text: String },
 }

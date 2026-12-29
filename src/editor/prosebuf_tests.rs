@@ -844,3 +844,244 @@ fn prose_font_size_primitive_reports_positive_effective_size(cx: &mut TestAppCon
         "expected prose-font-size to increase after prose-font-larger ({initial} -> {larger})"
     );
 }
+
+#[gpui::test]
+fn prose_drop_image_inserts_relative_markdown_renders_and_reveals_on_cursor(
+    cx: &mut TestAppContext,
+) {
+    test_context(cx);
+    let tmp = std::env::temp_dir().join(format!("macros-prose-drop-img-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let img_dir = tmp.join("images");
+    std::fs::create_dir_all(&img_dir).unwrap();
+
+    let md_path = tmp.join("post.md");
+    std::fs::write(&md_path, "# Draft\n\nOpening paragraph.\n").unwrap();
+
+    // Write two real PNGs: one plain, one portrait with spaces in the filename.
+    let plain_png = img_dir.join("diagram.png");
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([40, 120, 220, 255]))
+        .save_with_format(&plain_png, image::ImageFormat::Png)
+        .unwrap();
+    let spaced_png = img_dir.join("Screenshot 2026-12-28.png");
+    image::RgbaImage::from_pixel(200, 800, image::Rgba([220, 100, 40, 255]))
+        .save_with_format(&spaced_png, image::ImageFormat::Png)
+        .unwrap();
+    let sibling_md = tmp.join("other.md");
+    std::fs::write(&sibling_md, "# Other\n").unwrap();
+
+    let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+    let handle = vcx.window_handle();
+    vcx.simulate_window_resize(handle, gpui::size(px(1100.), px(760.)));
+    ed.update(vcx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+    let md_str = md_path.to_string_lossy().into_owned();
+    ed.update(vcx, |e, cx| e.prose_find_file(&md_str, cx));
+    vcx.run_until_parked();
+    vcx.refresh().expect("initial prose paint");
+    vcx.run_until_parked();
+
+    // Move cursor to end of buffer and drop `images/diagram.png` onto the window.
+    ed.update(vcx, |e, cx| {
+        let end = e.active.buffer.len();
+        e.goto(end, cx);
+    });
+    vcx.update(|window, cx| {
+        ed.update(cx, |e, cx| {
+            let paths = gpui::ExternalPaths(std::iter::once(plain_png.clone()).collect());
+            e.on_drop_files(&paths, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Should stay in prose-mode (not open PNG in hex), insert relative path,
+    // and place cursor inside `![|](images/diagram.png)` ready for a caption.
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(e.active.name, "post.md");
+        assert!(e.active.prose.is_some());
+        assert_eq!(
+            e.active.buffer.full_text(),
+            "# Draft\n\nOpening paragraph.\n\n![](images/diagram.png)"
+        );
+        let p = e.point();
+        let before = e.active.buffer.slice_to_string((p - 2)..p);
+        let after = e.active.buffer.slice_to_string(p..(p + 2));
+        assert_eq!(before, "![");
+        assert_eq!(after, "](");
+    });
+
+    // Type a caption right where the drop left the cursor!
+    ed.update(vcx, |e, cx| e.type_text(None, "System diagram", cx));
+    vcx.refresh().expect("paint active image line");
+    vcx.run_until_parked();
+    vcx.refresh().expect("paint decoded image");
+    vcx.run_until_parked();
+
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(
+            e.active.buffer.full_text(),
+            "# Draft\n\nOpening paragraph.\n\n![System diagram](images/diagram.png)"
+        );
+        let resolved =
+            crate::prose::image::resolve_image_path(e.active.path.as_deref(), "images/diagram.png")
+                .unwrap();
+        assert!(
+            e.image_cache.contains_key(&resolved),
+            "dropped relative image should decode into image_cache"
+        );
+        // Active image line must have NO concealment holes so syntax is editable.
+        let geom = &e.prose_geom[&e.selected_pane];
+        let img_hit = geom
+            .lines
+            .iter()
+            .find(|l| e.point() >= l.range.start && e.point() <= l.range.end)
+            .expect("image line hit");
+        assert!(
+            img_hit.holes.is_empty(),
+            "active image line should reveal raw markdown syntax"
+        );
+    });
+
+    // Move cursor back to line 0: image line collapses into clean typeset view.
+    ed.update(vcx, |e, cx| e.move_to(2, cx));
+    vcx.refresh().expect("paint collapsed image");
+    vcx.run_until_parked();
+    ed.read_with(vcx, |e, _| {
+        let geom = &e.prose_geom[&e.selected_pane];
+        let img_line_range = e.active.buffer.line_range(4);
+        let img_hit = geom
+            .lines
+            .iter()
+            .find(|l| l.range == img_line_range)
+            .expect("collapsed image line hit");
+        assert!(
+            !img_hit.holes.is_empty(),
+            "inactive image line should conceal raw markdown syntax"
+        );
+    });
+
+    // Drop a spaced portrait image via `prose_drop_images`: wrapped in `<...>`
+    // and decoded into `image_cache`.
+    ed.update(vcx, |e, cx| {
+        let end = e.active.buffer.len();
+        e.goto(end, cx);
+        e.prose_drop_images(&[&spaced_png], None, cx);
+    });
+    vcx.refresh().expect("paint spaced portrait image");
+    vcx.run_until_parked();
+    vcx.refresh().expect("paint decoded spaced portrait image");
+    vcx.run_until_parked();
+
+    ed.read_with(vcx, |e, _| {
+        assert!(
+            e.active
+                .buffer
+                .full_text()
+                .contains("![](<images/Screenshot 2026-12-28.png>)"),
+            "spaced image filename should use CommonMark angle brackets: {:?}",
+            e.active.buffer.full_text()
+        );
+        let resolved = crate::prose::image::resolve_image_path(
+            e.active.path.as_deref(),
+            "images/Screenshot 2026-12-28.png",
+        )
+        .unwrap();
+        assert!(e.image_cache.contains_key(&resolved));
+    });
+
+    // Dropping a non-image file (`.md`) on a prose pane still visits it normally.
+    vcx.update(|window, cx| {
+        ed.update(cx, |e, cx| {
+            let paths = gpui::ExternalPaths(std::iter::once(sibling_md.clone()).collect());
+            e.on_drop_files(&paths, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(e.active.name, "other.md");
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[gpui::test]
+fn prose_drop_multiple_images_insert_cmd_and_corrupt_image_handling(cx: &mut TestAppContext) {
+    test_context(cx);
+    let tmp = std::env::temp_dir().join(format!("macros-prose-multi-img-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let md_path = tmp.join("notes.md");
+    std::fs::write(&md_path, "Intro\n").unwrap();
+    let a = tmp.join("a.png");
+    let b = tmp.join("b.jpg");
+    let broken = tmp.join("broken.png");
+    std::fs::write(&a, b"not needed for drop test").unwrap();
+    std::fs::write(&b, b"not needed for drop test").unwrap();
+    std::fs::write(&broken, b"corrupt image bytes").unwrap();
+
+    let (ed, vcx) = cx.add_window_view(|_w, cx| Editor::new(cx));
+    let handle = vcx.window_handle();
+    vcx.simulate_window_resize(handle, gpui::size(px(1000.), px(700.)));
+    ed.update(vcx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+    let md_str = md_path.to_string_lossy().into_owned();
+    ed.update(vcx, |e, cx| e.prose_find_file(&md_str, cx));
+    vcx.run_until_parked();
+
+    // Multi-image drop inserts both blocks and undoes atomically.
+    ed.update(vcx, |e, cx| {
+        e.prose_drop_images(&[&a, &b], None, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        ed.read_with(vcx, |e, _| e.active.buffer.full_text()),
+        "Intro\n\n![](a.png)\n\n![](b.jpg)\n"
+    );
+    ed.update(vcx, |e, cx| e.apply_command(EditorCommand::Undo, cx));
+    vcx.run_until_parked();
+    assert_eq!(
+        ed.read_with(vcx, |e, _| e.active.buffer.full_text()),
+        "Intro\n"
+    );
+
+    // Scheme `(prose-insert-image-file ...)` inserts relative path cleanly.
+    let broken_str = broken.to_string_lossy().replace('\\', "/");
+    ed.update(vcx, |e, cx| {
+        e.run_script_blocking(&format!("(prose-insert-image-file \"{broken_str}\")"), cx);
+    });
+    vcx.refresh().expect("paint broken image");
+    vcx.run_until_parked();
+    vcx.refresh().expect("repaint after failed decode");
+    vcx.run_until_parked();
+
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(e.active.buffer.full_text(), "Intro\n\n![](broken.png)\n");
+        let resolved =
+            crate::prose::image::resolve_image_path(e.active.path.as_deref(), "broken.png")
+                .unwrap();
+        assert!(
+            e.image_failed.contains_key(&resolved),
+            "corrupt image decode failure should be negative-cached"
+        );
+    });
+
+    // Toolbar `ProseCmd::InsertImage` inserts `![]()` with cursor inside `()`.
+    ed.update(vcx, |e, cx| {
+        let end = e.active.buffer.len();
+        e.goto(end, cx);
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::InsertImage),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    ed.read_with(vcx, |e, _| {
+        assert_eq!(
+            e.active.buffer.full_text(),
+            "Intro\n\n![](broken.png)\n\n![]()"
+        );
+        let p = e.point();
+        assert_eq!(e.active.buffer.slice_to_string((p - 1)..(p + 1)), "()");
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

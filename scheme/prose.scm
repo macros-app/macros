@@ -57,6 +57,7 @@
 (register-command 'prose-strike)
 (register-command 'prose-code)
 (register-command 'prose-link)
+(register-command 'prose-insert-image)
 (register-command 'prose-bullet-list)
 (register-command 'prose-ordered-list)
 (register-command 'prose-task-list)
@@ -76,6 +77,9 @@
 
 (define-command (prose-find-file-prompt)
   (read-file-name "Find file in prose mode: " 'prose-find-file))
+
+(define-command (prose-insert-image-prompt)
+  (read-file-name "Insert image: " 'prose-insert-image-file))
 
 (define-command (prose-set-word-goal-prompt)
   (read-string "Word goal (0 to clear): " 'prose--apply-word-goal))
@@ -198,6 +202,7 @@
     ("ctrl-c s" prose-strike)
     ("ctrl-c c" prose-code)
     ("ctrl-c k" prose-link)
+    ("ctrl-c p" prose-insert-image-prompt)
     ("ctrl-c u" prose-bullet-list)
     ("ctrl-c o" prose-ordered-list)
     ("ctrl-c x" prose-task-list)

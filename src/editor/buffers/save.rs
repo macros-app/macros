@@ -107,6 +107,10 @@ impl Editor {
     /// terminals upload regular files to the host and paste the staged
     /// host-side path(s).
     ///
+    /// When dropped onto a writable Writer (`prose-mode`) pane, supported
+    /// raster images are inserted as standalone Markdown image blocks
+    /// (`![](relative/path)`) rather than opening their raw bytes in hex-mode.
+    ///
     /// Otherwise each dropped file is visited in its own buffer, in the pane it
     /// was dropped on, as `find_file` would open it: CSV/TSV/xlsx as a grid,
     /// binary files as hex, the rest as text. A dropped folder opens in dired
@@ -118,7 +122,8 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(pane) = self.pane_at_position(window.mouse_position())
+        let drop_pos = window.mouse_position();
+        if let Some(pane) = self.pane_at_position(drop_pos)
             && pane != self.selected_pane
         {
             self.select_pane(pane, cx);
@@ -129,8 +134,23 @@ impl Editor {
             return;
         }
         let (dirs, files): (Vec<_>, Vec<_>) = paths.paths().iter().partition(|p| p.is_dir());
-        for path in files {
-            self.find_file(&path.to_string_lossy(), cx);
+        if self.is_prose() && !self.active.read_only {
+            let (images, other_files): (Vec<_>, Vec<_>) = files
+                .into_iter()
+                .partition(|p| crate::prose::image::is_supported_image_path(p));
+            if !images.is_empty() {
+                self.prose_drop_images(&images, Some(drop_pos), cx);
+                if other_files.is_empty() && dirs.is_empty() {
+                    return;
+                }
+            }
+            for path in other_files {
+                self.find_file(&path.to_string_lossy(), cx);
+            }
+        } else {
+            for path in files {
+                self.find_file(&path.to_string_lossy(), cx);
+            }
         }
         // dired shows one directory: the last one dropped.
         if let Some(dir) = dirs.last() {

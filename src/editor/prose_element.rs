@@ -15,11 +15,12 @@
 //!   clickable mode toggles
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::element::WrappedLine;
 use crate::prose::cmd::ProseCmd;
+use crate::prose::image::resolve_image_path;
 use crate::prose::parse::{
     Frontmatter, InlineKind, InlineSpan, ListMarker, MarginNote, MarginNoteKind, ProseBlock,
     collect_footnote_refs, parse_inline_spans,
@@ -525,27 +526,6 @@ struct DocMarginNote {
     note: MarginNote,
 }
 
-/// Resolve a relative image path against the document's parent directory.
-fn resolve_image_path(doc_path: Option<&Path>, src: &str) -> Option<PathBuf> {
-    if src.starts_with("http://") || src.starts_with("https://") {
-        return None;
-    }
-    let expanded = if let Some(rest) = src.strip_prefix("~/") {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(rest))
-            .unwrap_or_else(|| PathBuf::from(src))
-    } else {
-        PathBuf::from(src)
-    };
-    if expanded.is_absolute() {
-        return Some(expanded);
-    }
-    if let Some(base) = doc_path.and_then(|p| p.parent()) {
-        return Some(base.join(expanded));
-    }
-    Some(expanded)
-}
-
 /// Map a relative range `a..b` into display offsets via `holes`.
 fn rel_to_display(rel: usize, holes: &[Range<usize>]) -> usize {
     let mut hidden = 0usize;
@@ -670,6 +650,7 @@ impl Element for ProseElement {
             search_ranges,
             ensure_cursor,
             cached_images,
+            skip_image_loads,
         ) = {
             let editor = self.editor.read(cx);
             let doc = editor.pane_doc(pane);
@@ -716,12 +697,16 @@ impl Element for ProseElement {
                 .collect();
             let search_ranges = editor.search_matches_in(&text);
             let mut imgs: Vec<(PathBuf, Arc<RenderImage>, u32, u32)> = Vec::new();
+            let mut skip_image_loads: Vec<PathBuf> = Vec::new();
             for b in &p.parsed.blocks {
                 if let ProseBlock::Image { src, .. } = b
                     && let Some(resolved) = resolve_image_path(doc.path.as_deref(), src)
-                    && let Some(cached) = editor.image_cache.get(&resolved)
                 {
-                    imgs.push((resolved, cached.data.clone(), cached.width, cached.height));
+                    if let Some(cached) = editor.image_cache.get(&resolved) {
+                        imgs.push((resolved, cached.data.clone(), cached.width, cached.height));
+                    } else if editor.image_loading.contains(&resolved) {
+                        skip_image_loads.push(resolved);
+                    }
                 }
             }
             (
@@ -742,6 +727,7 @@ impl Element for ProseElement {
                 search_ranges,
                 p.ensure_cursor_visible,
                 imgs,
+                skip_image_loads,
             )
         };
 
@@ -1505,17 +1491,24 @@ impl Element for ProseElement {
                     });
                     if decoded.is_none()
                         && let Some(rp) = resolved
+                        && !skip_image_loads.iter().any(|p| p == &rp)
                         && rp.exists()
                     {
                         images_to_load.push(rp);
                     }
 
+                    let line_active = cursor_or_sel_touches(range, cursor, selection.as_ref());
                     doc_y += 6.0;
+                    let block_top = doc_y;
+
                     if let Some((data, iw, ih)) = decoded {
                         let max_w = col_w.min(620.0);
-                        let scale = (max_w / iw.max(1) as f32).min(1.0);
+                        let max_h = 420.0_f32;
+                        let scale = (max_w / iw.max(1) as f32)
+                            .min(max_h / ih.max(1) as f32)
+                            .min(1.0);
                         let draw_w = (iw as f32 * scale).max(24.0);
-                        let draw_h = (ih as f32 * scale).clamp(24.0, 420.0);
+                        let draw_h = (ih as f32 * scale).max(24.0);
                         let img_x = col_x + (col_w - draw_w) * 0.5;
                         doc_images.push(DocImage {
                             x: img_x,
@@ -1553,39 +1546,77 @@ impl Element for ProseElement {
                         doc_y += box_h + 4.0;
                     }
 
-                    if !alt.is_empty()
-                        && let Some(cap) = shape_single(
-                            alt.clone(),
-                            px(body_size * 0.80),
-                            &body_italic,
+                    if line_active {
+                        // Reveal the editable Markdown image syntax directly
+                        // beneath the preview when the cursor enters the block.
+                        let raw = &text[range.clone()];
+                        let pad_x = 10.0;
+                        let wrapped = shape_simple_wrapped(
+                            raw,
+                            &mono_font,
+                            px(code_size * 0.92),
                             pal.muted,
+                            Some(px((col_w - pad_x * 2.0).max(100.0))),
                             window,
-                        )
-                    {
-                        let cw = f32::from(cap.width);
-                        doc_labels.push(DocLabel {
-                            line: cap,
-                            doc_x: col_x + (col_w - cw) * 0.5,
-                            doc_y,
-                            line_height: px(20.0),
+                        );
+                        let h = f32::from(wrapped.size(px(code_lh)).height);
+                        let source_y = doc_y + 2.0;
+                        doc_quads.push(DocQuad {
+                            x: col_x,
+                            y: source_y - 2.0,
+                            w: col_w,
+                            h: h + 4.0,
+                            color: pal.card_bg,
+                            radius: 5.0,
+                            border: Some(pal.card_border),
                         });
-                        doc_y += 22.0;
-                    }
+                        if cursor >= range.start && cursor <= range.end {
+                            cursor_doc_y = Some((source_y, source_y + h));
+                        }
+                        doc_lines.push(DocLine {
+                            range: range.clone(),
+                            holes: Vec::new(),
+                            wrapped,
+                            doc_x: col_x + pad_x,
+                            doc_y: source_y,
+                            line_height: px(code_lh),
+                            total_height: h,
+                            paint_bg: false,
+                        });
+                        doc_y = source_y + h + 10.0;
+                    } else {
+                        if !alt.is_empty()
+                            && let Some(cap) = shape_single(
+                                alt.clone(),
+                                px(body_size * 0.80),
+                                &body_italic,
+                                pal.muted,
+                                window,
+                            )
+                        {
+                            let cw = f32::from(cap.width);
+                            doc_labels.push(DocLabel {
+                                line: cap,
+                                doc_x: col_x + (col_w - cw) * 0.5,
+                                doc_y,
+                                line_height: px(20.0),
+                            });
+                            doc_y += 22.0;
+                        }
 
-                    if cursor >= range.start && cursor <= range.end {
-                        cursor_doc_y = Some((doc_y - 20.0, doc_y));
+                        let hit_h = (doc_y - block_top).max(20.0);
+                        doc_lines.push(DocLine {
+                            range: range.clone(),
+                            holes: single_hole(0..(range.end - range.start)),
+                            wrapped: WrappedLine::default(),
+                            doc_x: col_x,
+                            doc_y: block_top,
+                            line_height: px(hit_h),
+                            total_height: hit_h,
+                            paint_bg: false,
+                        });
+                        doc_y += 10.0;
                     }
-                    doc_lines.push(DocLine {
-                        range: range.clone(),
-                        holes: single_hole(0..(range.end - range.start)),
-                        wrapped: WrappedLine::default(),
-                        doc_x: col_x,
-                        doc_y: doc_y - 20.0,
-                        line_height: px(20.0),
-                        total_height: 20.0,
-                        paint_bg: false,
-                    });
-                    doc_y += 10.0;
                 }
 
                 ProseBlock::FootnoteDef {
@@ -1981,6 +2012,12 @@ impl Element for ProseElement {
                     font: TbFont::Ui,
                     active: active_fmt.link,
                     cmd: ProseCmd::FormatLink,
+                },
+                TbItem::Btn {
+                    label: "Img",
+                    font: TbFont::Ui,
+                    active: active_fmt.image,
+                    cmd: ProseCmd::InsertImage,
                 },
                 TbItem::Sep,
                 TbItem::Btn {
@@ -2499,6 +2536,7 @@ struct ActiveFormatting {
     strike: bool,
     inline_code: bool,
     link: bool,
+    image: bool,
     bullet: bool,
     ordered: bool,
     task: bool,
@@ -2545,6 +2583,7 @@ fn detect_active_formatting(blocks: &[ProseBlock], text: &str, cursor: usize) ->
             }
             ProseBlock::CodeBlock { .. } => out.code_block = true,
             ProseBlock::SceneBreak { .. } => out.scene_break = true,
+            ProseBlock::Image { .. } => out.image = true,
             ProseBlock::FootnoteDef { range, .. } => {
                 out.footnote = true;
                 active_line = Some(range.clone());
