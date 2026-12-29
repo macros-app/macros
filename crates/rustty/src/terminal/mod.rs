@@ -34,6 +34,26 @@ const MAX_GRAPHEME_BYTES: usize = 64;
 const MAX_TITLE_STACK: usize = 32;
 /// Maximum pointer shape stack depth for Kitty `OSC 22`.
 pub(crate) const MAX_POINTER_STACK: usize = 32;
+/// Maximum palette stack depth for `XTPUSHCOLORS` / `XTPOPCOLORS` (`CSI # P/Q`).
+pub(crate) const MAX_COLOR_STACK: usize = 16;
+
+/// Canonical `xterm-rustty` terminfo source describing Rustty's full modern capabilities
+/// (24-bit TrueColor, styled/colored underlines, overline, Synchronized Output, OSC 52,
+/// Kitty Keyboard Protocol, and DECSCUSR). Can be compiled via `tic -x`.
+pub const XTERM_RUSTTY_TERMINFO: &str = "\
+xterm-rustty|Rustty modern terminal emulator,
+\tuse=xterm-256color,
+\tRGB, Tc, Sync, fullkbd, U8#1,
+\tSmulx=\\E[4:%p1%dm,
+\tSetulc=\\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm,
+\tSmol=\\E[53m, Rmol=\\E[55m,
+\tSmxx=\\E[9m, Rmxx=\\E[29m,
+\tMs=\\E]52;%p1%s;%p2%s\\007,
+\tSs=\\E[%p1%d q, Se=\\E[2 q,
+\tCs=\\E]12;%p1%s\\007, Cr=\\E]112\\007,
+\tsetrgbf=\\E[38:2::%p1%d:%p2%d:%p3%dm,
+\tsetrgbb=\\E[48:2::%p1%d:%p2%d:%p3%dm,
+";
 /// Initial entry watermark before automatic table compaction runs.
 const INITIAL_GC_THRESHOLD: usize = 4096;
 
@@ -114,6 +134,8 @@ pub struct Terminal {
     pub(crate) title_stack: Vec<String>,
     pub(crate) icon_title_stack: Vec<String>,
     pub(crate) pointer_shape_stack: Vec<PointerShape>,
+    pub(crate) saved_private_modes: FxHashMap<usize, bool>,
+    pub(crate) color_palette_stack: Vec<ColorPalette>,
     pub(crate) charsets: CharsetState,
     pub(crate) grapheme_gc_threshold: usize,
     pub(crate) hyperlink_gc_threshold: usize,
@@ -183,6 +205,8 @@ impl Terminal {
             title_stack: Vec::new(),
             icon_title_stack: Vec::new(),
             pointer_shape_stack: Vec::new(),
+            saved_private_modes: FxHashMap::default(),
+            color_palette_stack: Vec::new(),
             charsets: CharsetState::default(),
             grapheme_gc_threshold: INITIAL_GC_THRESHOLD,
             hyperlink_gc_threshold: INITIAL_GC_THRESHOLD,
@@ -780,6 +804,8 @@ impl Terminal {
         self.title_stack.clear();
         self.icon_title_stack.clear();
         self.pointer_shape_stack.clear();
+        self.saved_private_modes.clear();
+        self.color_palette_stack.clear();
         self.charsets = CharsetState::default();
         self.grapheme_gc_threshold = INITIAL_GC_THRESHOLD;
         self.hyperlink_gc_threshold = INITIAL_GC_THRESHOLD;
@@ -2191,14 +2217,23 @@ impl VtActionHandler for Terminal {
                 }
             }
             0x08 => {
-                // BS
+                // BS (with optional xterm Mode 45 reverse wraparound)
                 let lr = self.modes.left_right_margin_mode;
+                let rev_wrap = self.modes.reverse_wraparound && self.modes.auto_wrap;
                 let scr = self.active_screen_mut();
                 let left = if lr { scr.scroll_left } else { 0 };
+                let right = if lr { scr.scroll_right } else { scr.cols() - 1 };
                 if scr.cursor.pending_wrap {
                     scr.cursor.pending_wrap = false;
                 } else if scr.cursor.col > left {
                     scr.cursor.col -= 1;
+                } else if rev_wrap && scr.cursor.row > scr.scroll_top {
+                    let prev_row = scr.cursor.row - 1;
+                    if scr.lines[prev_row].is_wrapped {
+                        scr.cursor.row = prev_row;
+                        scr.cursor.col =
+                            right.min(scr.lines[prev_row].effective_cols().saturating_sub(1));
+                    }
                 }
             }
             0x09 => {

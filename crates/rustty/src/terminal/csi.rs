@@ -11,7 +11,7 @@ use crate::modes::{MouseEncoding, MouseTrackingMode};
 use crate::parser::{CsiParams, VtActionHandler};
 use crate::sixel::{MAX_SIXEL_HEIGHT, MAX_SIXEL_WIDTH, SIXEL_COLOR_REGISTERS};
 use crate::style::{CellStyle, StyleFlags, TerminalColor, UnderlineStyle};
-use crate::terminal::{MAX_TITLE_STACK, Terminal};
+use crate::terminal::{MAX_COLOR_STACK, MAX_TITLE_STACK, Terminal};
 
 impl Terminal {
     pub(crate) fn handle_csi(&mut self, params: &CsiParams, intermediates: &[u8], final_byte: u8) {
@@ -23,12 +23,15 @@ impl Terminal {
             return;
         }
 
-        // DECSET / DECRST (`CSI ? ... h/l`), DECRQM (`CSI ? mode $ p`),
-        // DECSED/DECSEL (`CSI ? Ps J/K`), and Color Scheme DSR (`CSI ? 996 n`)
+        // DECSET / DECRST (`CSI ? ... h/l`), XTSAVE/XTRESTORE (`CSI ? ... s/r`),
+        // DECRQM (`CSI ? mode $ p`), DECSED/DECSEL (`CSI ? Ps J/K`),
+        // XTQMODKEYS (`CSI ? 4 m`), and Color Scheme DSR (`CSI ? 996 n`)
         if prefix == b'?' {
             if intermediates.is_empty() {
                 match final_byte {
                     b'h' | b'l' => self.handle_private_modes(params, final_byte == b'h'),
+                    b's' => self.handle_xtsave_modes(params),
+                    b'r' => self.handle_xtrestore_modes(params),
                     b'J' => self.selective_erase_in_display(params.get(0)),
                     b'K' => self.selective_erase_in_line(params.get(0)),
                     b'S' => self.handle_xtsmgraphics(params),
@@ -49,6 +52,12 @@ impl Terminal {
                 self.handle_decrqm(params.get(0), true);
                 return;
             }
+            return;
+        }
+
+        // Tertiary DA (`CSI = c`): report unit ID `"RUST"` in hex (`52555354`).
+        if prefix == b'=' && intermediates.is_empty() && final_byte == b'c' && params.get(0) == 0 {
+            self.emit_response("\x1bP!|52555354\x1b\\");
             return;
         }
 
@@ -97,6 +106,20 @@ impl Terminal {
             match final_byte {
                 b'}' => self.handle_decic(params.param(0, 1)),
                 b'~' => self.handle_decdc(params.param(0, 1)),
+                _ => {}
+            }
+            return;
+        }
+
+        // XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS (`CSI [Ps] # P / Q / R`)
+        if prefix == 0 && intermediates == *b"#" {
+            match final_byte {
+                b'P' => self.handle_xtpushcolors(params),
+                b'Q' => self.handle_xtpopcolors(params),
+                b'R' => {
+                    let depth = self.color_palette_stack.len();
+                    self.emit_response(&format!("\x1b[{depth}#Q"));
+                }
                 _ => {}
             }
             return;
@@ -1134,94 +1157,211 @@ impl Terminal {
 
     // --- DEC Private Modes, Kitty Keyboard Protocol & Cursor Shape ----------
 
+    fn apply_private_mode(&mut self, mode: usize, enabled: bool) {
+        match mode {
+            1 => self.modes.application_cursor_keys = enabled,
+            5 => {
+                if self.modes.reverse_video != enabled {
+                    self.modes.reverse_video = enabled;
+                    self.active_screen_mut().mark_all_dirty();
+                }
+            }
+            6 => {
+                self.modes.origin_mode = enabled;
+                let lr = self.modes.left_right_margin_mode;
+                let scr = self.active_screen_mut();
+                scr.cursor.row = if enabled { scr.scroll_top } else { 0 };
+                scr.cursor.col = if enabled && lr { scr.scroll_left } else { 0 };
+                scr.cursor.pending_wrap = false;
+            }
+            7 => self.modes.auto_wrap = enabled,
+            9 => {
+                if enabled {
+                    self.modes.mouse_tracking = MouseTrackingMode::X10;
+                } else if self.modes.mouse_tracking == MouseTrackingMode::X10 {
+                    self.modes.mouse_tracking = MouseTrackingMode::None;
+                }
+            }
+            12 => {
+                self.modes.cursor_blink = enabled;
+                self.active_screen_mut().cursor.blinking = enabled;
+            }
+            25 => {
+                self.modes.cursor_visible = enabled;
+                self.active_screen_mut().cursor.visible = enabled;
+            }
+            45 => self.modes.reverse_wraparound = enabled,
+            47 | 1047 => self.switch_alternate_screen(enabled, false, enabled),
+            69 => {
+                self.modes.left_right_margin_mode = enabled;
+                if !enabled {
+                    let scr = self.active_screen_mut();
+                    scr.scroll_left = 0;
+                    scr.scroll_right = scr.cols() - 1;
+                }
+            }
+            80 => self.modes.sixel_scrolling = !enabled,
+            1000 => {
+                if enabled {
+                    self.modes.mouse_tracking = MouseTrackingMode::Normal;
+                } else if self.modes.mouse_tracking == MouseTrackingMode::Normal {
+                    self.modes.mouse_tracking = MouseTrackingMode::None;
+                }
+            }
+            1002 => {
+                if enabled {
+                    self.modes.mouse_tracking = MouseTrackingMode::ButtonEvent;
+                } else if self.modes.mouse_tracking == MouseTrackingMode::ButtonEvent {
+                    self.modes.mouse_tracking = MouseTrackingMode::None;
+                }
+            }
+            1003 => {
+                if enabled {
+                    self.modes.mouse_tracking = MouseTrackingMode::AnyEvent;
+                } else if self.modes.mouse_tracking == MouseTrackingMode::AnyEvent {
+                    self.modes.mouse_tracking = MouseTrackingMode::None;
+                }
+            }
+            1004 => self.modes.focus_events = enabled,
+            1006 => {
+                self.modes.mouse_encoding = if enabled {
+                    MouseEncoding::Sgr
+                } else {
+                    MouseEncoding::X10
+                };
+            }
+            1007 => self.modes.alternate_scroll = enabled,
+            1016 => self.modes.sgr_pixel_mouse = enabled,
+            1070 => self.modes.sixel_private_color_registers = enabled,
+            1048 => {
+                if enabled {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => self.switch_alternate_screen(enabled, true, enabled),
+            2004 => self.modes.bracketed_paste = enabled,
+            2026 => self.set_synchronized_output(enabled),
+            2027 => self.modes.grapheme_cluster_mode = enabled,
+            2031 => self.modes.color_scheme_updates = enabled,
+            2048 => self.modes.in_band_resize = enabled,
+            2501 => self.modes.bidi_auto_direction = enabled,
+            8452 => self.modes.sixel_cursor_to_right = enabled,
+            9001 => self.modes.win32_input_mode = enabled,
+            _ => {}
+        }
+    }
+
+    fn query_private_mode(&self, mode: usize) -> Option<bool> {
+        match mode {
+            1 => Some(self.modes.application_cursor_keys),
+            5 => Some(self.modes.reverse_video),
+            6 => Some(self.modes.origin_mode),
+            7 => Some(self.modes.auto_wrap),
+            9 => Some(self.modes.mouse_tracking == MouseTrackingMode::X10),
+            12 => Some(self.modes.cursor_blink),
+            25 => Some(self.modes.cursor_visible),
+            45 => Some(self.modes.reverse_wraparound),
+            47 | 1047 | 1049 => Some(self.modes.alternate_screen),
+            69 => Some(self.modes.left_right_margin_mode),
+            80 => Some(!self.modes.sixel_scrolling),
+            1000 => Some(self.modes.mouse_tracking == MouseTrackingMode::Normal),
+            1002 => Some(self.modes.mouse_tracking == MouseTrackingMode::ButtonEvent),
+            1003 => Some(self.modes.mouse_tracking == MouseTrackingMode::AnyEvent),
+            1004 => Some(self.modes.focus_events),
+            1006 => Some(self.modes.mouse_encoding == MouseEncoding::Sgr),
+            1007 => Some(self.modes.alternate_scroll),
+            1016 => Some(self.modes.sgr_pixel_mouse),
+            1070 => Some(self.modes.sixel_private_color_registers),
+            2004 => Some(self.modes.bracketed_paste),
+            2026 => Some(self.modes.synchronized_output),
+            2027 => Some(self.modes.grapheme_cluster_mode),
+            2031 => Some(self.modes.color_scheme_updates),
+            2048 => Some(self.modes.in_band_resize),
+            2501 => Some(self.modes.bidi_auto_direction),
+            8452 => Some(self.modes.sixel_cursor_to_right),
+            9001 => Some(self.modes.win32_input_mode),
+            _ => None,
+        }
+    }
+
     fn handle_private_modes(&mut self, params: &CsiParams, enabled: bool) {
         for i in 0..params.len() {
-            match params.get(i) {
-                1 => self.modes.application_cursor_keys = enabled,
-                6 => {
-                    self.modes.origin_mode = enabled;
-                    let lr = self.modes.left_right_margin_mode;
-                    let scr = self.active_screen_mut();
-                    scr.cursor.row = if enabled { scr.scroll_top } else { 0 };
-                    scr.cursor.col = if enabled && lr { scr.scroll_left } else { 0 };
-                    scr.cursor.pending_wrap = false;
+            self.apply_private_mode(params.get(i), enabled);
+        }
+    }
+
+    fn handle_xtsave_modes(&mut self, params: &CsiParams) {
+        const ALL_SAVABLE: &[usize] = &[
+            1, 5, 6, 7, 9, 12, 25, 45, 69, 80, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1070,
+            2004, 2026, 2027, 2031, 2048, 2501, 8452, 9001,
+        ];
+        if params.is_empty() {
+            for &m in ALL_SAVABLE {
+                if let Some(val) = self.query_private_mode(m) {
+                    self.saved_private_modes.insert(m, val);
                 }
-                7 => self.modes.auto_wrap = enabled,
-                9 => {
-                    if enabled {
-                        self.modes.mouse_tracking = MouseTrackingMode::X10;
-                    } else if self.modes.mouse_tracking == MouseTrackingMode::X10 {
-                        self.modes.mouse_tracking = MouseTrackingMode::None;
-                    }
-                }
-                12 => {
-                    self.modes.cursor_blink = enabled;
-                    self.active_screen_mut().cursor.blinking = enabled;
-                }
-                25 => {
-                    self.modes.cursor_visible = enabled;
-                    self.active_screen_mut().cursor.visible = enabled;
-                }
-                47 | 1047 => self.switch_alternate_screen(enabled, false, enabled),
-                69 => {
-                    self.modes.left_right_margin_mode = enabled;
-                    if !enabled {
-                        let scr = self.active_screen_mut();
-                        scr.scroll_left = 0;
-                        scr.scroll_right = scr.cols() - 1;
-                    }
-                }
-                80 => self.modes.sixel_scrolling = !enabled,
-                1000 => {
-                    if enabled {
-                        self.modes.mouse_tracking = MouseTrackingMode::Normal;
-                    } else if self.modes.mouse_tracking == MouseTrackingMode::Normal {
-                        self.modes.mouse_tracking = MouseTrackingMode::None;
-                    }
-                }
-                1002 => {
-                    if enabled {
-                        self.modes.mouse_tracking = MouseTrackingMode::ButtonEvent;
-                    } else if self.modes.mouse_tracking == MouseTrackingMode::ButtonEvent {
-                        self.modes.mouse_tracking = MouseTrackingMode::None;
-                    }
-                }
-                1003 => {
-                    if enabled {
-                        self.modes.mouse_tracking = MouseTrackingMode::AnyEvent;
-                    } else if self.modes.mouse_tracking == MouseTrackingMode::AnyEvent {
-                        self.modes.mouse_tracking = MouseTrackingMode::None;
-                    }
-                }
-                1004 => self.modes.focus_events = enabled,
-                1006 => {
-                    self.modes.mouse_encoding = if enabled {
-                        MouseEncoding::Sgr
-                    } else {
-                        MouseEncoding::X10
-                    };
-                }
-                1007 => self.modes.alternate_scroll = enabled,
-                1016 => self.modes.sgr_pixel_mouse = enabled,
-                1070 => self.modes.sixel_private_color_registers = enabled,
-                1048 => {
-                    if enabled {
-                        self.save_cursor();
-                    } else {
-                        self.restore_cursor();
-                    }
-                }
-                1049 => self.switch_alternate_screen(enabled, true, enabled),
-                2004 => self.modes.bracketed_paste = enabled,
-                2026 => self.set_synchronized_output(enabled),
-                2027 => self.modes.grapheme_cluster_mode = enabled,
-                2031 => self.modes.color_scheme_updates = enabled,
-                2048 => self.modes.in_band_resize = enabled,
-                2501 => self.modes.bidi_auto_direction = enabled,
-                8452 => self.modes.sixel_cursor_to_right = enabled,
-                9001 => self.modes.win32_input_mode = enabled,
-                _ => {}
             }
+            return;
+        }
+        for i in 0..params.len() {
+            let m = params.get(i);
+            if let Some(val) = self.query_private_mode(m) {
+                self.saved_private_modes.insert(m, val);
+            }
+        }
+    }
+
+    fn handle_xtrestore_modes(&mut self, params: &CsiParams) {
+        if params.is_empty() {
+            let saved: Vec<(usize, bool)> = self
+                .saved_private_modes
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            for (m, val) in saved {
+                self.apply_private_mode(m, val);
+            }
+            return;
+        }
+        for i in 0..params.len() {
+            let m = params.get(i);
+            if let Some(&val) = self.saved_private_modes.get(&m) {
+                self.apply_private_mode(m, val);
+            }
+        }
+    }
+
+    fn handle_xtpushcolors(&mut self, params: &CsiParams) {
+        let slot = params.get(0);
+        let snap = self.palette.clone();
+        if slot == 0 {
+            if self.color_palette_stack.len() >= MAX_COLOR_STACK {
+                self.color_palette_stack.remove(0);
+            }
+            self.color_palette_stack.push(snap);
+        } else {
+            let idx = (slot - 1).min(MAX_COLOR_STACK - 1);
+            if idx >= self.color_palette_stack.len() {
+                self.color_palette_stack
+                    .resize(idx + 1, self.palette.clone());
+            }
+            self.color_palette_stack[idx] = snap;
+        }
+    }
+
+    fn handle_xtpopcolors(&mut self, params: &CsiParams) {
+        let slot = params.get(0);
+        let restored = if slot == 0 {
+            self.color_palette_stack.pop()
+        } else {
+            let idx = slot - 1;
+            self.color_palette_stack.get(idx).cloned()
+        };
+        if let Some(pal) = restored {
+            self.palette = pal;
+            self.active_screen_mut().mark_all_dirty();
         }
     }
 
@@ -1287,34 +1427,7 @@ impl Terminal {
             self.emit_response(&format!("\x1b[{mode};{state}$y"));
             return;
         }
-        let enabled = match mode {
-            1 => Some(self.modes.application_cursor_keys),
-            6 => Some(self.modes.origin_mode),
-            7 => Some(self.modes.auto_wrap),
-            9 => Some(self.modes.mouse_tracking == MouseTrackingMode::X10),
-            12 => Some(self.modes.cursor_blink),
-            25 => Some(self.modes.cursor_visible),
-            47 | 1047 | 1049 => Some(self.modes.alternate_screen),
-            69 => Some(self.modes.left_right_margin_mode),
-            80 => Some(!self.modes.sixel_scrolling),
-            1000 => Some(self.modes.mouse_tracking == MouseTrackingMode::Normal),
-            1002 => Some(self.modes.mouse_tracking == MouseTrackingMode::ButtonEvent),
-            1003 => Some(self.modes.mouse_tracking == MouseTrackingMode::AnyEvent),
-            1004 => Some(self.modes.focus_events),
-            1006 => Some(self.modes.mouse_encoding == MouseEncoding::Sgr),
-            1007 => Some(self.modes.alternate_scroll),
-            1016 => Some(self.modes.sgr_pixel_mouse),
-            1070 => Some(self.modes.sixel_private_color_registers),
-            2004 => Some(self.modes.bracketed_paste),
-            2026 => Some(self.modes.synchronized_output),
-            2027 => Some(self.modes.grapheme_cluster_mode),
-            2031 => Some(self.modes.color_scheme_updates),
-            2048 => Some(self.modes.in_band_resize),
-            2501 => Some(self.modes.bidi_auto_direction),
-            8452 => Some(self.modes.sixel_cursor_to_right),
-            9001 => Some(self.modes.win32_input_mode),
-            _ => None,
-        };
+        let enabled = self.query_private_mode(mode);
         let state = match enabled {
             Some(true) => 1,
             Some(false) => 2,

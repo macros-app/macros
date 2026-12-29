@@ -6,7 +6,7 @@ use rustty::{
     BidiDirection, DesktopNotification, InputEncoder, KeyEvent, KeyEventType, KeyModifiers,
     KittyKeyboardFlags, LineSize, MouseButton, MouseEncoding, MouseEventKind, MouseTrackingMode,
     NotificationOccasion, PointerShape, ProgressState, StyleFlags, Terminal, TerminalCallbacks,
-    TerminalKey, TerminalModes, UnderlineStyle,
+    TerminalKey, TerminalModes, TerminalRgb, UnderlineStyle, XTERM_RUSTTY_TERMINFO,
 };
 
 #[test]
@@ -379,4 +379,79 @@ fn mode_2026_watchdog_bidi_reordering_and_osc22_pointer_shapes() {
             PointerShape::Pointer
         ]
     );
+}
+
+#[test]
+fn xtsave_xtrestore_color_stack_da3_decscnm_mode45_xtgettcap_and_wcag_contrast() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = Arc::clone(&responses);
+
+    let mut term = Terminal::new(6, 4, 100);
+    term.callbacks = TerminalCallbacks {
+        on_response_bytes: Some(Box::new(move |b| {
+            r.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&b).into_owned());
+        })),
+        ..Default::default()
+    };
+
+    // 1. XTSAVE / XTRESTORE (`CSI ? Pm s` / `CSI ? Pm r`)
+    term.feed_str("\x1b[?2004h\x1b[?1004h\x1b[?2004;1004s");
+    term.feed_str("\x1b[?2004l\x1b[?1004l");
+    assert!(!term.modes.bracketed_paste);
+    assert!(!term.modes.focus_events);
+    term.feed_str("\x1b[?2004;1004r");
+    assert!(term.modes.bracketed_paste);
+    assert!(term.modes.focus_events);
+
+    // 2. XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS (`CSI # P/Q/R`)
+    let orig_c1 = term.palette.colors[1];
+    term.feed_str("\x1b[#P\x1b]4;1;#112233\x07\x1b[#R");
+    assert_eq!(term.palette.colors[1], TerminalRgb::new(0x11, 0x22, 0x33));
+    assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b[1#Q");
+    term.feed_str("\x1b[#Q");
+    assert_eq!(term.palette.colors[1], orig_c1);
+
+    // 3. DA3 (`CSI = c`)
+    term.feed_str("\x1b[=c");
+    assert_eq!(
+        responses.lock().unwrap().last().unwrap(),
+        "\x1bP!|52555354\x1b\\"
+    );
+
+    // 4. DECSCNM (Mode 5 reverse video) swaps resolved fg/bg.
+    term.feed_str("\x1b[1;1HA");
+    let before = term.snapshot(false).cell(0, 0, false).unwrap();
+    term.feed_str("\x1b[?5h");
+    let after = term.snapshot(false).cell(0, 0, false).unwrap();
+    assert_eq!(after.foreground, before.background);
+    assert_eq!(after.background, before.foreground);
+    term.feed_str("\x1b[?5l");
+
+    // 5. Mode 45 reverse wraparound on backspace across soft-wrapped line.
+    term.feed_str("\x1b[2J\x1b[1;1H\x1b[?45h1234567");
+    assert_eq!(term.primary_screen.cursor.row, 1);
+    assert_eq!(term.primary_screen.cursor.col, 1);
+    term.feed_str("\x08\x08Z");
+    assert_eq!(term.primary_screen.cursor.row, 0);
+    assert_eq!(term.snapshot(false).row_text(0), "12345Z");
+
+    // 6. Richer XTGETTCAP (`setrgbf` = 73657472676266, `Smol` = 536d6f6c) + terminfo const.
+    term.feed_str("\x1bP+q73657472676266;536d6f6c\x1b\\");
+    let resps = responses.lock().unwrap();
+    assert!(
+        resps
+            .iter()
+            .any(|s| s.starts_with("\x1bP1+r73657472676266="))
+    );
+    assert!(resps.iter().any(|s| s.starts_with("\x1bP1+r536d6f6c=")));
+    assert!(XTERM_RUSTTY_TERMINFO.contains("xterm-rustty|"));
+
+    // 7. WCAG 2.1 minimum contrast enforcement clamps low-contrast dark blue on black to >= 4.5:1.
+    let dark_bg = TerminalRgb::new(10, 10, 15);
+    let low_fg = TerminalRgb::new(20, 20, 40);
+    assert!(low_fg.contrast_ratio(dark_bg) < 2.0);
+    let boosted = low_fg.ensure_contrast(dark_bg, 4.5);
+    assert!(boosted.contrast_ratio(dark_bg) >= 4.5);
 }

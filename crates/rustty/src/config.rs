@@ -18,6 +18,10 @@ pub struct TerminalTheme {
     pub selection_foreground: Option<TerminalRgb>,
     /// When `true`, bold text using ANSI colors 0..=7 renders with bright variants 8..=15.
     pub bold_is_bright: bool,
+    /// Optional minimum WCAG 2.1 contrast ratio scaled by 10 (`0` = disabled, `45` = `4.5:1` AA,
+    /// `70` = `7.0:1` AAA). When set, foreground text colors below the threshold are nudged toward
+    /// white or black against their cell background for guaranteed legibility.
+    pub minimum_contrast_x10: u16,
 }
 
 impl Default for TerminalTheme {
@@ -40,6 +44,7 @@ impl TerminalTheme {
             selection_background: Some(TerminalRgb::from_hex(0x3E4452)),
             selection_foreground: None,
             bold_is_bright: false,
+            minimum_contrast_x10: 0,
         }
     }
 
@@ -59,6 +64,7 @@ impl TerminalTheme {
             selection_background: Some(TerminalRgb::from_hex(0x33467C)),
             selection_foreground: None,
             bold_is_bright: false,
+            minimum_contrast_x10: 0,
         }
     }
 
@@ -78,6 +84,7 @@ impl TerminalTheme {
             selection_background: Some(TerminalRgb::from_hex(0x585B70)),
             selection_foreground: Some(TerminalRgb::from_hex(0xCDD6F4)),
             bold_is_bright: false,
+            minimum_contrast_x10: 0,
         }
     }
 
@@ -97,6 +104,7 @@ impl TerminalTheme {
             selection_background: Some(TerminalRgb::from_hex(0x434C5E)),
             selection_foreground: None,
             bold_is_bright: false,
+            minimum_contrast_x10: 0,
         }
     }
 
@@ -116,6 +124,7 @@ impl TerminalTheme {
             selection_background: Some(TerminalRgb::from_hex(0x073642)),
             selection_foreground: Some(TerminalRgb::from_hex(0x93A1A1)),
             bold_is_bright: false,
+            minimum_contrast_x10: 0,
         }
     }
 
@@ -135,6 +144,7 @@ impl TerminalTheme {
             selection_background: Some(TerminalRgb::from_hex(0xEEE8D5)),
             selection_foreground: Some(TerminalRgb::from_hex(0x586E75)),
             bold_is_bright: false,
+            minimum_contrast_x10: 0,
         }
     }
 

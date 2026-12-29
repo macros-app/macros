@@ -55,6 +55,72 @@ impl TerminalRgb {
             b: ((self.b as u16 * 2) / 3) as u8,
         }
     }
+
+    /// WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+    pub fn relative_luminance(self) -> f64 {
+        fn linearize(c: u8) -> f64 {
+            let s = f64::from(c) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linearize(self.r) + 0.7152 * linearize(self.g) + 0.0722 * linearize(self.b)
+    }
+
+    /// WCAG 2.1 contrast ratio between `self` and `other` in `[1.0, 21.0]`.
+    pub fn contrast_ratio(self, other: Self) -> f64 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Adjusts foreground color `self` toward white or black (whichever yields higher contrast
+    /// against `bg`) until its WCAG 2.1 contrast ratio reaches at least `min_ratio` (clamped to
+    /// `[1.0, 21.0]`). Returns `self` unchanged if it already meets `min_ratio`.
+    pub fn ensure_contrast(self, bg: Self, min_ratio: f64) -> Self {
+        if min_ratio <= 1.0 || self.contrast_ratio(bg) >= min_ratio {
+            return self;
+        }
+        let target_ratio = min_ratio.min(21.0);
+        let white = Self::new(255, 255, 255);
+        let black = Self::new(0, 0, 0);
+        let target = if white.contrast_ratio(bg) >= black.contrast_ratio(bg) {
+            white
+        } else {
+            black
+        };
+        if target.contrast_ratio(bg) < target_ratio {
+            return target;
+        }
+
+        let lerp = |t: f64| -> Self {
+            let blend = |a: u8, b: u8| -> u8 {
+                (f64::from(a) + (f64::from(b) - f64::from(a)) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Self::new(
+                blend(self.r, target.r),
+                blend(self.g, target.g),
+                blend(self.b, target.b),
+            )
+        };
+
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        for _ in 0..10 {
+            let mid = (lo + hi) * 0.5;
+            if lerp(mid).contrast_ratio(bg) >= target_ratio {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        lerp(hi)
+    }
 }
 
 /// Terminal color supporting default theme color, 256-color palette index, or 24-bit TrueColor RGB.

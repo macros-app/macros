@@ -38,6 +38,8 @@ pub struct TerminalModes {
 
     /// DECSET 1 (`DECCKM`): application cursor keys (`ESC O A` vs `ESC [ A`).
     pub application_cursor_keys: bool,
+    /// DECSET 5 (`DECSCNM`): reverse video (swaps default/resolved screen foreground & background).
+    pub reverse_video: bool,
     /// DECSET 6 (`DECOM`): origin mode (cursor relative to scroll margins).
     pub origin_mode: bool,
     /// DECSET 7 (`DECAWM`): auto-wrap at right margin.
@@ -46,6 +48,8 @@ pub struct TerminalModes {
     pub cursor_blink: bool,
     /// DECSET 25 (`DECTCEM`): cursor visibility.
     pub cursor_visible: bool,
+    /// DECSET 45: xterm reverse wraparound on backspace (`BS`) across soft-wrapped lines.
+    pub reverse_wraparound: bool,
     /// DECSET 69 (`DECLRMM`): left/right margin mode (`DECSLRM`).
     pub left_right_margin_mode: bool,
     /// DECSET 80 (`DECSDM`): Sixel display scrolling mode (`true` = scroll, `false` = home cursor).
@@ -97,10 +101,12 @@ impl Default for TerminalModes {
             bidi_implicit_mode: true,
             line_feed_new_line_mode: false,
             application_cursor_keys: false,
+            reverse_video: false,
             origin_mode: false,
             auto_wrap: true,
             cursor_blink: true,
             cursor_visible: true,
+            reverse_wraparound: false,
             left_right_margin_mode: false,
             sixel_scrolling: true,
             alternate_screen: false,

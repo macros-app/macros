@@ -83,7 +83,7 @@ pub use snapshot::{ResolvedCell, StyledRun, TerminalSnapshot};
 pub use style::{
     CellStyle, ColorPalette, StyleFlags, StyleTable, TerminalColor, TerminalRgb, UnderlineStyle,
 };
-pub use terminal::{Terminal, TerminalCallbacks};
+pub use terminal::{Terminal, TerminalCallbacks, XTERM_RUSTTY_TERMINFO};
 pub use text_sizing::{MAX_OSC66_TEXT_BYTES, Osc66Params, ScaledTextRun, ScaledTextTable};
 pub use unicode_width::{Utf8StreamDecoder, cell_width, cell_width_with_ambiguous};
 pub use url_detector::{DetectedUrl, SearchMatch, UrlDetector};

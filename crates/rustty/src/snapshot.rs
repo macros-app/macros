@@ -404,8 +404,13 @@ impl TerminalSnapshot {
         let mut fg_rgb = self.palette.resolve(fg_color, true);
         let mut bg_rgb = self.palette.resolve(style.background, false);
 
-        if style.flags.contains(StyleFlags::INVERSE) {
+        if style.flags.contains(StyleFlags::INVERSE) ^ self.modes.reverse_video {
             std::mem::swap(&mut fg_rgb, &mut bg_rgb);
+        }
+
+        if self.theme.minimum_contrast_x10 > 10 {
+            fg_rgb =
+                fg_rgb.ensure_contrast(bg_rgb, f64::from(self.theme.minimum_contrast_x10) / 10.0);
         }
 
         if is_selected {
