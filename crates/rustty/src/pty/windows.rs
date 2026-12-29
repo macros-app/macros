@@ -25,6 +25,41 @@ const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
 const MAX_PATH: usize = 260;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: DWORD = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
+
+#[repr(C)]
+struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    PerProcessUserTimeLimit: i64,
+    PerJobUserTimeLimit: i64,
+    LimitFlags: DWORD,
+    MinimumWorkingSetSize: usize,
+    MaximumWorkingSetSize: usize,
+    ActiveProcessLimit: DWORD,
+    Affinity: usize,
+    PriorityClass: DWORD,
+    SchedulingClass: DWORD,
+}
+
+#[repr(C)]
+struct IO_COUNTERS {
+    ReadOperationCount: u64,
+    WriteOperationCount: u64,
+    OtherOperationCount: u64,
+    ReadTransferCount: u64,
+    WriteTransferCount: u64,
+    OtherTransferCount: u64,
+}
+
+#[repr(C)]
+struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    IoInfo: IO_COUNTERS,
+    ProcessMemoryLimit: usize,
+    JobMemoryLimit: usize,
+    PeakProcessMemoryUsed: usize,
+    PeakJobMemoryUsed: usize,
+}
 
 #[repr(C)]
 struct PROCESSENTRY32W {
@@ -156,6 +191,14 @@ unsafe extern "system" {
     fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
     fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
+    fn CreateJobObjectW(lpJobAttributes: *const SECURITY_ATTRIBUTES, lpName: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        hJob: HANDLE,
+        JobObjectInformationClass: DWORD,
+        lpJobObjectInformation: *const core::ffi::c_void,
+        cbJobObjectInformationLength: DWORD,
+    ) -> BOOL;
+    fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
 }
 
 struct OwnedHandle(HANDLE);
@@ -204,6 +247,9 @@ impl Drop for OwnedHpcon {
 struct RunningState {
     hpcon: OwnedHpcon,
     process: Arc<OwnedHandle>,
+    /// Optional Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing
+    /// the PTY tears down the entire child process tree cleanly without orphans.
+    _job: Option<OwnedHandle>,
     write_tx: mpsc::Sender<Vec<u8>>,
 }
 
@@ -366,6 +412,7 @@ impl PtyProcess {
         let proc_handle = Arc::new(OwnedHandle(pi.hProcess));
         let _thread_handle = OwnedHandle(pi.hThread);
         let pid = pi.dwProcessId as i32;
+        let job = attach_kill_on_close_job(proc_handle.raw());
 
         self.running.store(true, Ordering::Release);
         self.child_pid.store(pid, Ordering::Release);
@@ -388,6 +435,7 @@ impl PtyProcess {
         *guard = Some(RunningState {
             hpcon,
             process: proc_handle,
+            _job: job,
             write_tx,
         });
         Ok(())
@@ -439,9 +487,42 @@ impl PtyProcess {
                     TerminateProcess(st.process.raw(), 1);
                 }
             }
-            // Dropping `st` closes `HPCON` (unblocking `ReadFile`) and drops `write_tx`.
+            // Dropping `st` closes `_job` (killing any surviving child tree), closes `HPCON`
+            // (unblocking `ReadFile`), and drops `write_tx`.
         }
     }
+}
+
+/// Creates a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and attaches `process`
+/// to it. Best-effort: returns `None` if the host environment restricts nested job assignment.
+fn attach_kill_on_close_job(process: HANDLE) -> Option<OwnedHandle> {
+    // SAFETY: Null attributes and name request an anonymous Job Object.
+    let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw_job.is_null() {
+        return None;
+    }
+    let job = OwnedHandle(raw_job);
+    // SAFETY: All-zero `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is valid before setting `LimitFlags`.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `job.raw()` is a valid Job Object handle and `info` has matching struct size.
+    let ok_set = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&raw const info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
+        )
+    };
+    if ok_set == 0 {
+        return None;
+    }
+    // SAFETY: Both `job.raw()` and `process` are valid Win32 handles.
+    let ok_assign = unsafe { AssignProcessToJobObject(job.raw(), process) };
+    if ok_assign == 0 {
+        return None;
+    }
+    Some(job)
 }
 
 impl Drop for PtyProcess {

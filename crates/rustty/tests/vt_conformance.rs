@@ -550,3 +550,98 @@ fn osc5522_rich_clipboard_osc1337_extras_and_osc133a_prompt_options() {
     // Primary prompt navigation skips continuation and secondary prompts.
     assert_eq!(term.prompt_line_indices(), vec![0, 3]);
 }
+
+#[test]
+fn esctest_decawm_pending_wrap_decom_tabs_decstr_and_decrqss_roundtrip() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = Arc::clone(&responses);
+
+    let mut term = Terminal::new(10, 5, 100);
+    term.callbacks = TerminalCallbacks {
+        on_response_bytes: Some(Box::new(move |b| {
+            r.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&b).into_owned());
+        })),
+        ..Default::default()
+    };
+
+    // 1. DECAWM pending-wrap: printing 10 chars on 10-col row stays on row 0 with pending_wrap,
+    //    and BS cancels pending_wrap without moving left off column 9.
+    term.feed_str("0123456789");
+    assert_eq!(term.primary_screen.cursor.row, 0);
+    assert_eq!(term.primary_screen.cursor.col, 9);
+    assert!(term.primary_screen.cursor.pending_wrap);
+    term.feed_str("\x08X");
+    assert_eq!(term.primary_screen.cursor.row, 0);
+    assert_eq!(term.snapshot(false).row_text(0), "012345678X");
+
+    // 2. DECOM origin mode clamps CUP and reports margin-relative CPR (`CSI 6 n`).
+    term.feed_str("\x1b[?69h\x1b[2;4r\x1b[3;8s\x1b[?6h");
+    term.feed_str("\x1b[2;3H\x1b[6n");
+    assert_eq!(term.primary_screen.cursor.row, 2);
+    assert_eq!(term.primary_screen.cursor.col, 4);
+    assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b[2;3R");
+
+    // 3. HTS / TBC / CHT / CBT tab stop manipulation inside left/right margins.
+    term.feed_str("\x1b[3g\x1b[1;4H\x1bH\x1b[1;1H\x1b[I");
+    assert_eq!(term.primary_screen.cursor.col, 5);
+    term.feed_str("\x1b[Z");
+    assert_eq!(term.primary_screen.cursor.col, 2);
+
+    // 4. DECRQSS round-trip for SGR, DECSTBM, DECSLRM, DECSCUSR, and DECSCA.
+    term.feed_str("\x1b[1;4:3;38:2::10:20:30m\x1b[5 q\x1b[1\"q");
+    term.feed_str("\x1bP$qm\x1b\\\x1bP$qr\x1b\\\x1bP$qs\x1b\\\x1bP$q q\x1b\\\x1bP$q\"q\x1b\\");
+    {
+        let resps = responses.lock().unwrap();
+        assert!(
+            resps
+                .iter()
+                .any(|s| s.contains("4:3") && s.contains("38:2::10:20:30"))
+        );
+        assert!(resps.iter().any(|s| s == "\x1bP1$r2;4r\x1b\\"));
+        assert!(resps.iter().any(|s| s == "\x1bP1$r3;8s\x1b\\"));
+        assert!(resps.iter().any(|s| s == "\x1bP1$r5 q\x1b\\"));
+        assert!(resps.iter().any(|s| s == "\x1bP1$r1\"q\x1b\\"));
+    }
+
+    // 5. DECSTR soft reset clears origin mode, margins, protection, and style while keeping text.
+    term.feed_str("\x1b[!p");
+    assert!(!term.modes.origin_mode);
+    assert!(!term.modes.left_right_margin_mode);
+    assert!(!term.primary_screen.cursor.protected);
+    assert_eq!(term.snapshot(false).row_text(0), "012345678X");
+}
+
+#[test]
+fn shell_integration_uses_private_0700_dir_and_atomic_writes() {
+    use rustty::{ShellCommand, ShellIntegration};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rustty-shell-hardening-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cmd = ShellIntegration::apply(ShellCommand::new("/bin/zsh"), Some(&tmp));
+    assert_eq!(
+        cmd.environment
+            .get("RUSTTY_SHELL_INTEGRATION")
+            .map(String::as_str),
+        Some("1")
+    );
+    let zdot = tmp.join("zsh");
+    assert!(zdot.join(".zshrc").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let file_mode = std::fs::metadata(zdot.join(".zshrc"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}

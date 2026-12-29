@@ -11,9 +11,76 @@
 //!   `INSIDE_MACROS` is set, plus safe `ssh` `TERM` fallback for custom `TERM` values.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::ShellCommand;
+
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Creates `dir` (and parents), rejecting symlinks at the target path and enforcing `0o700`
+/// permissions on Unix so shell-integration hooks in shared temp directories cannot be hijacked.
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to use symlinked shell integration directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Atomically writes `contents` to `dest` via a unique sibling temp file (`0o600` on Unix) and
+/// `rename`, preventing partial reads when multiple terminal tabs launch concurrently.
+fn atomic_write(dest: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = dest.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent dir")
+    })?;
+    let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("hook");
+    let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all().ok();
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
 
 /// Supported interactive shells for automatic shell integration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,16 +175,17 @@ impl ShellIntegration {
     }
 
     fn apply_zsh(command: &ShellCommand, root: &Path) -> std::io::Result<ShellCommand> {
+        ensure_private_dir(root)?;
         let zdotdir = root.join("zsh");
-        fs::create_dir_all(&zdotdir)?;
+        ensure_private_dir(&zdotdir)?;
 
-        fs::write(zdotdir.join(".zshenv"), ZSH_ENV_SHIM)?;
-        fs::write(zdotdir.join(".zprofile"), ZSH_PROFILE_SHIM)?;
-        fs::write(
-            zdotdir.join(".zshrc"),
-            format!("{ZSH_RC_SHIM}\n{ZSH_HOOK_SCRIPT}"),
+        atomic_write(&zdotdir.join(".zshenv"), ZSH_ENV_SHIM.as_bytes())?;
+        atomic_write(&zdotdir.join(".zprofile"), ZSH_PROFILE_SHIM.as_bytes())?;
+        atomic_write(
+            &zdotdir.join(".zshrc"),
+            format!("{ZSH_RC_SHIM}\n{ZSH_HOOK_SCRIPT}").as_bytes(),
         )?;
-        fs::write(zdotdir.join(".zlogin"), ZSH_LOGIN_SHIM)?;
+        atomic_write(&zdotdir.join(".zlogin"), ZSH_LOGIN_SHIM.as_bytes())?;
 
         let mut updated = command.clone();
         let orig_zdotdir = command
@@ -140,10 +208,11 @@ impl ShellIntegration {
     }
 
     fn apply_bash(command: &ShellCommand, root: &Path) -> std::io::Result<ShellCommand> {
+        ensure_private_dir(root)?;
         let bash_dir = root.join("bash");
-        fs::create_dir_all(&bash_dir)?;
+        ensure_private_dir(&bash_dir)?;
         let rc_file = bash_dir.join("rustty.bashrc");
-        fs::write(&rc_file, BASH_HOOK_SCRIPT)?;
+        atomic_write(&rc_file, BASH_HOOK_SCRIPT.as_bytes())?;
 
         let mut updated = command.clone();
         updated
@@ -161,10 +230,14 @@ impl ShellIntegration {
     }
 
     fn apply_fish(command: &ShellCommand, root: &Path) -> std::io::Result<ShellCommand> {
+        ensure_private_dir(root)?;
         let data_root = root.join("fish");
         let conf_dir = data_root.join("fish").join("vendor_conf.d");
-        fs::create_dir_all(&conf_dir)?;
-        fs::write(conf_dir.join("rustty-integration.fish"), FISH_HOOK_SCRIPT)?;
+        ensure_private_dir(&conf_dir)?;
+        atomic_write(
+            &conf_dir.join("rustty-integration.fish"),
+            FISH_HOOK_SCRIPT.as_bytes(),
+        )?;
 
         let mut updated = command.clone();
         updated
@@ -184,10 +257,11 @@ impl ShellIntegration {
     }
 
     fn apply_powershell(command: &ShellCommand, root: &Path) -> std::io::Result<ShellCommand> {
+        ensure_private_dir(root)?;
         let pwsh_dir = root.join("pwsh");
-        fs::create_dir_all(&pwsh_dir)?;
+        ensure_private_dir(&pwsh_dir)?;
         let script_file = pwsh_dir.join("rustty-integration.ps1");
-        fs::write(&script_file, PWSH_HOOK_SCRIPT)?;
+        atomic_write(&script_file, PWSH_HOOK_SCRIPT.as_bytes())?;
 
         let mut updated = command.clone();
         updated
@@ -207,10 +281,11 @@ impl ShellIntegration {
     }
 
     fn apply_nushell(command: &ShellCommand, root: &Path) -> std::io::Result<ShellCommand> {
+        ensure_private_dir(root)?;
         let nu_dir = root.join("nu");
-        fs::create_dir_all(&nu_dir)?;
+        ensure_private_dir(&nu_dir)?;
         let script_file = nu_dir.join("rustty-integration.nu");
-        fs::write(&script_file, NU_HOOK_SCRIPT)?;
+        atomic_write(&script_file, NU_HOOK_SCRIPT.as_bytes())?;
 
         let mut updated = command.clone();
         updated
