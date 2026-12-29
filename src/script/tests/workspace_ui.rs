@@ -1334,6 +1334,132 @@ mod session_lib {
     }
 
     #[test]
+    fn desktop_restore_preserves_terminal_only_session_and_cwd() {
+        let (engine, _rx, _dir) = engine();
+        let layout = LayoutSpec::Leaf {
+            buffer: "zsh".into(),
+            path: String::new(),
+            point: 0,
+            selected: true,
+        };
+        engine.set_session(SessionState {
+            terminal_buffers: vec![SessionTerminal {
+                name: "zsh".into(),
+                cwd: "/proj/work".into(),
+                auto_rename: true,
+            }],
+            layout: Some(layout.clone()),
+            ..Default::default()
+        });
+        let out = engine
+            .eval(
+                "(define n (desktop-restore (desktop-parse (desktop-serialize \
+                 (session-file-buffers) (window-layout) (perspective-current) \
+                 (tab-group-layouts) (session-terminal-buffers)))))",
+            )
+            .unwrap();
+        assert_eq!(v(&engine, "n"), "1");
+        assert_eq!(v(&engine, "(desktop-restored?)"), "#t");
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::RestoreTerminalBuffers(terms)
+                    if terms == &[SessionTerminal {
+                        name: "zsh".into(),
+                        cwd: "/proj/work".into(),
+                        auto_rename: true,
+                    }]
+            )),
+            "expected RestoreTerminalBuffers: {:?}",
+            out.commands
+        );
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::SetWindowLayout(spec) if spec == &layout
+            )),
+            "expected SetWindowLayout for terminal leaf: {:?}",
+            out.commands
+        );
+    }
+
+    #[test]
+    fn desktop_restore_preserves_terminals_in_splits_and_tab_groups_when_file_missing() {
+        let (engine, _rx, dir) = engine();
+        let term1 = SessionTerminal {
+            name: "api".into(),
+            cwd: "/proj/api".into(),
+            auto_rename: false,
+        };
+        let term2 = SessionTerminal {
+            name: "zsh · cargo test".into(),
+            cwd: "/proj/web".into(),
+            auto_rename: true,
+        };
+        let g1 = LayoutSpec::Leaf {
+            buffer: "api".into(),
+            path: String::new(),
+            point: 0,
+            selected: true,
+        };
+        let g2 = LayoutSpec::Split {
+            vertical: false,
+            ratio: 0.5,
+            a: Box::new(LayoutSpec::Leaf {
+                buffer: "gone.rs".into(),
+                path: format!("{dir}/gone.rs"),
+                point: 0,
+                selected: false,
+            }),
+            b: Box::new(LayoutSpec::Leaf {
+                buffer: "zsh · cargo test".into(),
+                path: String::new(),
+                point: 0,
+                selected: true,
+            }),
+        };
+        engine.set_session(SessionState {
+            file_buffers: vec![(format!("{dir}/gone.rs"), 0)],
+            terminal_buffers: vec![term1.clone(), term2.clone()],
+            layout: Some(g2.clone()),
+            tab_group_layouts: vec![(false, g1.clone()), (true, g2)],
+            ..Default::default()
+        });
+        let out = engine
+            .eval(
+                "(define n (desktop-restore (desktop-parse (desktop-serialize \
+                 (session-file-buffers) (window-layout) #f \
+                 (tab-group-layouts) (session-terminal-buffers)))))",
+            )
+            .unwrap();
+        assert_eq!(v(&engine, "n"), "2");
+        let expected_terms = vec![term1.clone(), term2.clone()];
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::RestoreTerminalBuffers(terms) if terms == &expected_terms
+            )),
+            "expected both terminals restored: {:?}",
+            out.commands
+        );
+        let expected_g2 = LayoutSpec::Leaf {
+            buffer: "zsh · cargo test".into(),
+            path: String::new(),
+            point: 0,
+            selected: true,
+        };
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::SetTabGroupLayouts(gs)
+                    if gs.len() == 2 && !gs[0].0 && gs[1].0 && gs[0].1 == g1 && gs[1].1 == expected_g2
+            )),
+            "expected both tab groups with missing file pruned: {:?}",
+            out.commands
+        );
+    }
+
+    #[test]
     fn desktop_clear_deletes_file_and_stops_autosave() {
         let (engine, _rx, dir) = engine();
         engine.set_options(std::collections::HashMap::from([(
@@ -2390,6 +2516,23 @@ mod startup_buffer {
         assert!(
             out.commands.is_empty(),
             "restored/active file buffer should not be replaced by startup buffer: {:?}",
+            out.commands
+        );
+
+        // Even if the snapshot still reads `*scratch*`, once `desktop-restore`
+        // restored a terminal/file session, `startup-open-initial-buffer` skips.
+        engine.set_snapshot(EditorSnapshot {
+            name: "*scratch*".to_string(),
+            directory: "/tmp/proj".to_string(),
+            ..EditorSnapshot::default()
+        });
+        engine
+            .eval(r##"(desktop-restore (desktop-parse "# macros desktop v1\nterminal\t1\tzsh\t/tmp/proj\nleaf\t0\t1\tzsh\t"))"##)
+            .unwrap();
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands.is_empty(),
+            "restored desktop session should not be replaced by welcome/startup buffer: {:?}",
             out.commands
         );
     }

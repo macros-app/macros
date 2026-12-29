@@ -1209,6 +1209,13 @@ pub struct Editor {
     script_batch_stale: bool,
     /// `edit-file-text` reads awaiting their `set-file-text`, by file identity.
     file_edits: HashMap<PathBuf, buffers::FileEdit>,
+    /// Guards `prepare_quit` so `kill-emacs-hook` runs at most once even when
+    /// both `workspace::continue_app_quit` and `cx.on_app_quit` execute.
+    quit_prepared: bool,
+    /// Saved-name → actual-buffer-name mapping populated by
+    /// `restore_terminal_buffers` and consumed by the immediately-following
+    /// `set_window_layout` / `set_tab_group_layouts`.
+    restored_terminal_names: HashMap<String, String>,
 }
 
 /// An open transient popup: a title and its `(key, label, command)` rows.
@@ -2099,6 +2106,8 @@ impl Editor {
             render_redirect: None,
             script_batch_stale: false,
             file_edits: HashMap::new(),
+            quit_prepared: false,
+            restored_terminal_names: HashMap::new(),
         };
         // Drain async script outcomes from the engine thread onto the foreground.
         editor.script_task = Some(cx.spawn(async move |this, cx| {
@@ -2196,7 +2205,11 @@ impl Editor {
         }));
         // Quitting takes make-process children (own process groups, so no
         // terminal SIGHUP reaches them) and embedded terminals down with us.
-        cx.on_app_quit(|editor, _| {
+        // Run `prepare_quit` first (idempotent) so OS-initiated quits such as
+        // macOS Dock → Quit or Cmd+Tab → Q still persist session state while
+        // terminals are alive.
+        cx.on_app_quit(|editor, cx| {
+            editor.prepare_quit(cx);
             editor.shutdown_processes();
             // Dropping a DAP client kills its adapter's process group / socket,
             // so no adapter or debuggee outlives the editor.

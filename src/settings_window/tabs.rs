@@ -181,7 +181,7 @@ impl SettingsWindow {
             p,
             "restore-last-opened-files",
             "Restore Last Opened Files",
-            "Reopen previously opened files and window layout on launch",
+            "Reopen previously opened files, terminals, and window layout on launch",
             restore_last_opened_files,
             cx,
         );

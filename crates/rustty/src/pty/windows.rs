@@ -297,6 +297,12 @@ impl PtyProcess {
             .unwrap_or_default()
     }
 
+    /// Live OS cwd lookup is not available on Windows ConPTY (shell integration
+    /// `OSC 7` reports cwd updates instead).
+    pub fn child_cwd(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     pub fn start(&self, config: &PtySpawnConfig, callbacks: PtyCallbacks) -> Result<(), PtyError> {
         let mut guard = self
             .state

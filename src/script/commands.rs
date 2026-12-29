@@ -1344,6 +1344,9 @@ pub enum EditorCommand {
     /// find-file-hook); missing/unreadable files are skipped silently, and an
     /// already-open file just gets its point moved.
     RestoreFileBuffers(Vec<(String, usize)>),
+    /// Reopen saved local terminal buffers in their persisted working
+    /// directories as background buffers before the window layout is rebuilt.
+    RestoreTerminalBuffers(Vec<super::SessionTerminal>),
     /// Rebuild the window split tree (see [`LayoutSpec`]).
     SetWindowLayout(LayoutSpec),
     /// Rebuild all workspace tab groups as `(active?, layout)` (desktop restore).
@@ -1483,6 +1486,7 @@ impl EditorCommand {
                 | McpServerInfo
                 | LspGoto { .. }
                 | RestoreFileBuffers(_)
+                | RestoreTerminalBuffers(_)
                 | SetWindowLayout(_)
                 | SetTabGroupLayouts(_)
                 | AppendToBuffer { .. }

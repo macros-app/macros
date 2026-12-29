@@ -737,6 +737,34 @@ impl Terminal {
         self.session.working_directory_host()
     }
 
+    /// Best-known local working directory for session persistence. Prefers a
+    /// fresh local `OSC 7` directory reported by the shell, then the live OS
+    /// cwd of the shell process (when running without `OSC 7`), and finally the
+    /// tracked `self.cwd` (initial launch directory or last local `OSC 7`
+    /// directory — also preserved while SSH'd into a remote host).
+    pub fn effective_cwd(&self) -> Option<PathBuf> {
+        if self.remote_ssh_host.is_none() {
+            if let Some(dir) = self.session.working_directory()
+                && self
+                    .session
+                    .working_directory_host()
+                    .as_deref()
+                    .is_none_or(is_local_hostname)
+            {
+                let p = PathBuf::from(&dir);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+            if let Some(p) = self.session.child_cwd()
+                && p.is_dir()
+            {
+                return Some(p);
+            }
+        }
+        self.cwd.clone()
+    }
+
     /// Horizontal column delta from the shell cursor to `(row, col)` when clicking
     /// inside the active prompt's editable input region (`OSC 133;B`).
     pub fn prompt_input_column_delta(&self, row: usize, col: usize) -> Option<isize> {

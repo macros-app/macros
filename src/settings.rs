@@ -838,7 +838,7 @@ impl Settings {
         /// Subdirectory beside a saved Writer (`prose-mode`) document where
         /// uploaded or relocated images are placed (default `"assets"`).
         prose_image_dir: str("prose-image-dir");
-        /// Restore previously opened file buffers and window layout on launch (off by default).
+        /// Restore previously opened file buffers, terminals, and window layout on launch (off by default).
         restore_last_opened_files: bool("restore-last-opened-files");
         /// Whether Macros checks macros.dev for a newer release at launch.
         auto_update: bool("auto-update");

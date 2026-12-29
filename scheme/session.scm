@@ -4,8 +4,9 @@
 ;;
 ;;   * savehist : minibuffer history, search ring, M-x command history and
 ;;                (opt-out) the kill ring → ~/.config/macros/savehist
-;;   * desktop  : open file buffers + point, the window split tree (which buffer
-;;                in which pane, split ratios, selected window) and the current
+;;   * desktop  : open file buffers + point, open local terminals + working
+;;                directory, the window split tree (which buffer in which pane,
+;;                split ratios, selected window, tab groups) and the current
 ;;                perspective → ~/.config/macros/desktop
 ;;
 ;; Both are saved on quit (`kill-emacs-hook`, run synchronously by the editor
@@ -29,15 +30,17 @@
 ;; The desktop is skipped when the editor was launched on explicit files, and
 ;; only the first window of a process restores/saves it (a `cmd-n` window starts
 ;; clean). Files that no longer exist are skipped silently; panes that showed a
-;; special buffer (*compilation*, magit, a terminal) are dropped, their split
-;; collapsing onto the sibling.
+;; non-restorable special buffer (*compilation*, magit) are dropped, their split
+;; collapsing onto the sibling. Local terminals reopen in their saved working
+;; directory.
 ;;
 ;; Rust side (src/script/session.rs + src/editor/session.rs): the rings and the
 ;; layout are published on demand — `(session-refresh 'callback)` publishes, then
-;; calls `callback`, which reads `(session-ring …)`, `(session-file-buffers)` and
-;; `(window-layout)`; `set-session-ring!`, `restore-file-buffers` and
-;; `set-window-layout` restore. Requires persistence.scm (`persistence-dir`) and
-;; perspectives.scm (`perspective-current`).
+;; calls `callback`, which reads `(session-ring …)`, `(session-file-buffers)`,
+;; `(session-terminal-buffers)` and `(window-layout)`; `set-session-ring!`,
+;; `restore-file-buffers`, `restore-terminal-buffers` and `set-window-layout`
+;; restore. Requires persistence.scm (`persistence-dir`) and perspectives.scm
+;; (`perspective-current`).
 
 ;; --- line escaping --------------------------------------------------------------
 ;; Ring entries (kills especially) contain newlines/tabs; the files are one record
@@ -153,6 +156,9 @@
 (define *desktop-save-override* #f)
 (define *desktop-primary* #f)  ; this window owns the desktop (first in process)
 (define *desktop-cleared* #f)  ; desktop-clear: stop writing until desktop-save
+(define *desktop-restored* #f) ; #t once desktop-restore restored >= 1 buffer/terminal
+
+(define (desktop-restored?) *desktop-restored*)
 
 (define (desktop-file) (persistence-file "desktop"))
 (define (desktop-save-mode on)
@@ -230,18 +236,26 @@
 
 ;; --- desktop file (pure) ----------------------------------------------------------
 ;;   # macros desktop v1
-;;   perspective<TAB>root            (optional)
-;;   buffer<TAB>point<TAB>path        (one per file buffer, ring order, active last)
-;;   split… / leaf…                   (single-tab-group layout, preorder; optional)
-;;   tab-group<TAB>1|0                (multi-tab-group blocks, each followed by split…/leaf…)
+;;   perspective<TAB>root                 (optional)
+;;   buffer<TAB>point<TAB>path            (one per file buffer, ring order, active last)
+;;   terminal<TAB>1|0<TAB>name<TAB>cwd    (one per local terminal, ring order, active last; 1=auto-rename)
+;;   split… / leaf…                       (single-tab-group layout, preorder; optional)
+;;   tab-group<TAB>1|0                    (multi-tab-group blocks, each followed by split…/leaf…)
 (define (desktop-serialize buffers layout perspective . rest)
-  (let ((tab-groups (if (null? rest) '() (car rest))))
+  (let ((tab-groups (if (null? rest) '() (car rest)))
+        (terminals (if (or (null? rest) (null? (cdr rest))) '() (cadr rest))))
     (join-lines
       (append
         (list "# macros desktop v1")
         (if perspective (list (string-append "perspective\t" perspective)) '())
         (map (lambda (b) (string-append "buffer\t" (number->string (cadr b)) "\t" (car b)))
              buffers)
+        (map (lambda (t)
+               (let ((auto? (if (>= (length t) 3) (nth t 2) #t)))
+                 (string-append "terminal\t" (if auto? "1" "0")
+                                "\t" (car t)
+                                "\t" (cadr t))))
+             terminals)
         (if (and (pair? tab-groups) (> (length tab-groups) 1))
             (let loop ((gs tab-groups) (acc '()))
               (if (null? gs)
@@ -269,12 +283,14 @@
                     (reverse acc)))
               (loop (cdr rest) acc))))))
 
-;; ⇒ (buffers layout perspective tab-groups): buffers as ((path point) …),
-;; `layout` is the active/single layout, `tab-groups` is ((active? layout) …) or '().
+;; ⇒ (buffers layout perspective tab-groups terminals):
+;; `buffers` is ((path point) …), `layout` is the active/single layout,
+;; `tab-groups` is ((active? layout) …) or '(), and `terminals` is
+;; ((name cwd auto-rename?) …).
 (define (desktop-parse text)
-  (let loop ((lines (split-many text "\n")) (buffers '()) (persp #f))
+  (let loop ((lines (split-many text "\n")) (buffers '()) (terminals '()) (persp #f))
     (if (null? lines)
-        (list (reverse buffers) #f persp '())
+        (list (reverse buffers) #f persp '() (reverse terminals))
         (let* ((line (car lines))
                (parts (split-many line "\t"))
                (head (car parts)))
@@ -285,16 +301,25 @@
                               (cond ((null? gs) (if (null? groups) #f (cadr (car groups))))
                                     ((car (car gs)) (cadr (car gs)))
                                     (else (find (cdr gs)))))))
-               (list (reverse buffers) active persp groups)))
+               (list (reverse buffers) active persp groups (reverse terminals))))
             ((or (equal? head "split") (equal? head "leaf"))
-             (list (reverse buffers) (desktop-lines->layout lines) persp '()))
+             (list (reverse buffers) (desktop-lines->layout lines) persp '() (reverse terminals)))
             ((and (equal? head "buffer") (>= (length parts) 3))
              (loop (cdr lines)
                    (cons (list (nth parts 2) (or (string->number (nth parts 1)) 0)) buffers)
+                   terminals
+                   persp))
+            ((and (equal? head "terminal") (>= (length parts) 3))
+             (loop (cdr lines)
+                   buffers
+                   (cons (list (nth parts 2)
+                               (if (>= (length parts) 4) (nth parts 3) "")
+                               (equal? (nth parts 1) "1"))
+                         terminals)
                    persp))
             ((and (equal? head "perspective") (>= (length parts) 2))
-             (loop (cdr lines) buffers (nth parts 1)))
-            (else (loop (cdr lines) buffers persp)))))))
+             (loop (cdr lines) buffers terminals (nth parts 1)))
+            (else (loop (cdr lines) buffers terminals persp)))))))
 
 ;; --- save / read ----------------------------------------------------------------
 
@@ -304,19 +329,27 @@
               (desktop-serialize (session-file-buffers)
                                  (window-layout)
                                  (perspective-current)
-                                 (tab-group-layouts))))
+                                 (tab-group-layouts)
+                                 (session-terminal-buffers))))
 
 ;; Should the automatic paths (timer, quit) write the desktop?
 (define (desktop-auto-save?)
   (and (desktop-save-enabled?) *desktop-primary* (not *desktop-cleared*)))
 
-;; Restore a parsed desktop: files (missing ones skipped), then the tab groups /
-;; pane tree pruned to leaves showing a restorable file, then the current perspective.
+;; Restore a parsed desktop: files (missing ones skipped), local terminals in
+;; their saved working directories, then the tab groups / pane tree pruned to
+;; leaves showing a restorable file or terminal, then the current perspective.
 (define (desktop-restore parsed)
   (let* ((buffers (filter (lambda (b) (file-exists? (car b))) (car parsed)))
+         (terminals (if (>= (length parsed) 5) (nth parsed 4) '()))
+         (terminal-names (map car terminals))
          (keep? (lambda (leaf)
-                  (let ((path (nth leaf 2)))
-                    (and (not (equal? path "")) (file-exists? path)))))
+                  (let ((name (nth leaf 1))
+                        (path (nth leaf 2)))
+                    (or (and (not (equal? path "")) (file-exists? path))
+                        (and (equal? path "")
+                             (not (equal? name ""))
+                             (if (member name terminal-names) #t #f))))))
          (raw-groups (if (>= (length parsed) 4) (nth parsed 3) '()))
          (pruned-groups
            (let loop ((gs raw-groups) (acc '()))
@@ -326,11 +359,19 @@
                    (loop (cdr gs)
                          (if p (cons (list (car (car gs)) p) acc) acc))))))
          (pruned (desktop-prune-layout (cadr parsed) keep?))
-         ;; No restorable windows: still land on the last active file.
-         (fallback (and (not (null? buffers))
-                        (let ((b (last buffers)))
-                          (list 'leaf "" (car b) (cadr b) #t)))))
+         ;; No restorable windows: still land on the last active file or terminal.
+         (fallback (cond
+                     ((not (null? buffers))
+                      (let ((b (last buffers)))
+                        (list 'leaf "" (car b) (cadr b) #t)))
+                     ((not (null? terminals))
+                      (let ((t (last terminals)))
+                        (list 'leaf (car t) "" 0 #t)))
+                     (else #f)))
+         (restored-count (+ (length buffers) (length terminals))))
     (restore-file-buffers buffers)
+    (when (not (null? terminals))
+      (restore-terminal-buffers terminals))
     (cond
       ((>= (length pruned-groups) 2)
        (set-tab-group-layouts pruned-groups))
@@ -338,8 +379,10 @@
        (set-window-layout (cadr (car pruned-groups))))
       ((or pruned fallback)
        (set-window-layout (or pruned fallback))))
+    (when (> restored-count 0)
+      (set! *desktop-restored* #t))
     (perspective-restore-current! (nth parsed 2))
-    (length buffers)))
+    restored-count))
 
 (define (desktop-read-file)
   (if (file-exists? (desktop-file))
@@ -360,7 +403,7 @@
   (let ((n (desktop-read-file)))
     (set! *desktop-cleared* #f)
     (message (if n
-                 (string-append "Desktop restored (" (number->string n) " file(s))")
+                 (string-append "Desktop restored (" (number->string n) " buffer(s))")
                  "No saved desktop"))))
 
 ;; M-x desktop-clear: forget the saved desktop — delete the file and stop the

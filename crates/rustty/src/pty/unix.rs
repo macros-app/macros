@@ -84,6 +84,28 @@ impl PtyProcess {
         process_args_for_pid(fg_pgid)
     }
 
+    /// Returns the live working directory of the PTY's foreground process (or
+    /// child shell) when discoverable by the OS (macOS / Linux), or `None` if
+    /// unavailable or not running.
+    pub fn child_cwd(&self) -> Option<PathBuf> {
+        let (fg_pgid, root_pid) = {
+            let guard = self.state.lock().ok()?;
+            let st = (*guard).as_ref()?;
+            // SAFETY: `st.master_fd` is a valid open PTY master file descriptor.
+            let pgid = unsafe { libc::tcgetpgrp(st.master_fd.as_raw_fd()) };
+            (pgid, st.pid)
+        };
+        if fg_pgid > 0
+            && let Some(dir) = process_cwd_for_pid(fg_pgid)
+        {
+            return Some(dir);
+        }
+        if root_pid > 0 {
+            return process_cwd_for_pid(root_pid);
+        }
+        None
+    }
+
     /// Spawns the configured command attached to a fresh POSIX PTY.
     pub fn start(&self, config: &PtySpawnConfig, callbacks: PtyCallbacks) -> Result<(), PtyError> {
         let mut guard = self
@@ -800,6 +822,42 @@ fn parse_darwin_procargs2(buf: &[u8]) -> Vec<String> {
         args.push(exec);
     }
     args
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd_for_pid(pid: libc::pid_t) -> Option<PathBuf> {
+    let mut vpi = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `vpi` is properly aligned and sized for `PROC_PIDVNODEPATHINFO`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            vpi.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if rc != size {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` returned `size`, confirming the struct was fully populated.
+    let vpi = unsafe { vpi.assume_init() };
+    let raw = vpi.pvi_cdir.vip_path.as_flattened();
+    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    let bytes: Vec<u8> = raw[..len].iter().map(|&c| c as u8).collect();
+    let path = std::str::from_utf8(&bytes).ok()?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(target_os = "linux")]
+fn process_cwd_for_pid(pid: libc::pid_t) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_cwd_for_pid(_pid: libc::pid_t) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(target_os = "macos")]

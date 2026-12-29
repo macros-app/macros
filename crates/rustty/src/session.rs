@@ -317,6 +317,12 @@ impl TerminalSession {
         self.inner.pty.foreground_process_args()
     }
 
+    /// Live working directory of the PTY's foreground process or child shell,
+    /// when discoverable by the OS (macOS / Linux).
+    pub fn child_cwd(&self) -> Option<std::path::PathBuf> {
+        self.inner.pty.child_cwd()
+    }
+
     pub fn send_signal(&self, signal: i32) -> bool {
         self.inner.pty.send_signal(signal)
     }

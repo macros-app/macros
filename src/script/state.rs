@@ -416,6 +416,19 @@ impl IdGen {
     }
 }
 
+/// One restorable local terminal buffer in [`SessionState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTerminal {
+    /// Buffer name at save time (used to link layout leaves back to this
+    /// terminal instance, and preserved verbatim when `auto_rename` is `false`).
+    pub name: String,
+    /// Working directory to reopen the terminal in (empty if unknown).
+    pub cwd: String,
+    /// Whether the terminal uses dynamic auto-naming (`true`) or an explicit
+    /// user/caller name (`false`).
+    pub auto_rename: bool,
+}
+
 /// Editor state that session persistence (scheme/session.scm's savehist +
 /// desktop) reads: the history rings and the window/buffer layout. Unlike the
 /// per-command [`EditorSnapshot`] it is published ON DEMAND — by
@@ -434,6 +447,8 @@ pub struct SessionState {
     /// File-visiting buffers as `(path, point)`, in buffer-ring order with the
     /// active buffer last.
     pub file_buffers: Vec<(String, usize)>,
+    /// Local terminal buffers in buffer-ring order with the active terminal last.
+    pub terminal_buffers: Vec<SessionTerminal>,
     /// The window split tree, or `None` before the first publish.
     pub layout: Option<super::LayoutSpec>,
     /// All workspace tab groups as `(active?, layout)` in title-bar order.

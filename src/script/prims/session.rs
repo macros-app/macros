@@ -121,6 +121,28 @@ fn steel_path_points(value: &SchemeValue) -> Vec<(String, usize)> {
         .collect()
 }
 
+/// `((name cwd [auto-rename?]) …)` → [`SessionTerminal`]s.
+fn steel_session_terminals(value: &SchemeValue) -> Vec<SessionTerminal> {
+    steel_list(value)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| {
+            let parts = steel_list(entry)?;
+            let name = steel_string(parts.first()?)?;
+            if name.is_empty() {
+                return None;
+            }
+            let cwd = parts.get(1).and_then(steel_string).unwrap_or_default();
+            let auto_rename = parts.get(2).is_none_or(truthy);
+            Some(SessionTerminal {
+                name,
+                cwd,
+                auto_rename,
+            })
+        })
+        .collect()
+}
+
 /// The files the editor was launched to open — command-line paths plus, on
 /// macOS, Finder opens (see src/launch.rs). Empty once startup is done.
 fn command_line_files() -> Vec<String> {
@@ -177,6 +199,27 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                     .iter()
                     .map(|(path, point)| {
                         SchemeValue::List(vec![string(path), SchemeValue::Int(*point as i64)])
+                    })
+                    .collect(),
+            )
+        });
+    }
+    {
+        // (session-terminal-buffers) → ((name cwd auto-rename?) …), buffer-ring
+        // order with the active terminal last.
+        let shared = session.clone();
+        reg.register_fn("session-terminal-buffers", move || -> SchemeValue {
+            let state = shared.lock().unwrap();
+            SchemeValue::List(
+                state
+                    .terminal_buffers
+                    .iter()
+                    .map(|term| {
+                        SchemeValue::List(vec![
+                            string(&term.name),
+                            string(&term.cwd),
+                            SchemeValue::Bool(term.auto_rename),
+                        ])
                     })
                     .collect(),
             )
@@ -256,6 +299,13 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             EditorCommand::RestoreFileBuffers(steel_path_points(&entries))
         });
     }
+    {
+        // (restore-terminal-buffers '((name cwd auto-rename?) …)): reopen local
+        // terminals in their saved working directories without switching.
+        register_cmd!(reg, queue, "restore-terminal-buffers", (entries: SchemeValue) => {
+            EditorCommand::RestoreTerminalBuffers(steel_session_terminals(&entries))
+        });
+    }
     // (command-line-files) → files passed on the command line (desktop restore
     // is skipped when the editor was launched on explicit files).
     reg.register_fn("command-line-files", command_line_files);
@@ -325,5 +375,44 @@ mod tests {
             Some(LayoutSpec::Split { ratio, .. }) => assert!((ratio - 0.9).abs() < 1e-6),
             other => panic!("expected split, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_terminals_parse_explicit_and_default_auto_rename() {
+        let val = SchemeValue::List(vec![
+            SchemeValue::List(vec![
+                string("zsh"),
+                string("/tmp/work"),
+                SchemeValue::Bool(true),
+            ]),
+            SchemeValue::List(vec![
+                string("api"),
+                string("/tmp/api"),
+                SchemeValue::Bool(false),
+            ]),
+            SchemeValue::List(vec![string("legacy"), string("/tmp/legacy")]),
+            SchemeValue::List(vec![string(""), string("/tmp/ignored")]),
+        ]);
+        let parsed = steel_session_terminals(&val);
+        assert_eq!(
+            parsed,
+            vec![
+                SessionTerminal {
+                    name: "zsh".into(),
+                    cwd: "/tmp/work".into(),
+                    auto_rename: true,
+                },
+                SessionTerminal {
+                    name: "api".into(),
+                    cwd: "/tmp/api".into(),
+                    auto_rename: false,
+                },
+                SessionTerminal {
+                    name: "legacy".into(),
+                    cwd: "/tmp/legacy".into(),
+                    auto_rename: true,
+                },
+            ]
+        );
     }
 }

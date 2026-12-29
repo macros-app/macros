@@ -9,7 +9,8 @@ use gpui::Context;
 
 use super::hexbuf::hex_document;
 use super::*;
-use crate::script::{LayoutSpec, SessionState};
+use crate::script::{LayoutSpec, SessionState, SessionTerminal};
+use crate::terminal::{Terminal, TerminalLaunchConfig};
 
 /// Cap on remembered search strings (Emacs `search-ring-max` is 16; a little
 /// more is cheap and makes the persisted ring useful).
@@ -133,6 +134,15 @@ fn char_floor(text: &str, pos: usize) -> usize {
     text.floor_char_boundary(pos)
 }
 
+/// Strip TSV record delimiters from a buffer name written to the desktop file.
+fn sanitize_session_field(s: &str) -> String {
+    if s.contains(['\t', '\n', '\r']) {
+        s.replace(['\t', '\n', '\r'], " ")
+    } else {
+        s.to_string()
+    }
+}
+
 impl Editor {
     /// Record a completed search string (isearch RET, evil `/` `?`).
     pub(super) fn note_search(&mut self, query: &str) {
@@ -209,7 +219,7 @@ impl Editor {
                 };
                 LayoutSpec::Leaf {
                     path: self.session_path_of(&buffer),
-                    buffer,
+                    buffer: sanitize_session_field(&buffer),
                     point,
                     selected: *id == selected_pane,
                 }
@@ -257,6 +267,26 @@ impl Editor {
                 .map_or_else(|| self.cursor_offset(), |h| h.view.cursor);
             file_buffers.push((self.session_abs(path), point));
         }
+        let terminal_entry = |d: &Document| -> Option<SessionTerminal> {
+            if d.remote.is_some() {
+                return None;
+            }
+            let term = self.terminals.values().find(|t| t.buffer_name == d.name)?;
+            let cwd = term
+                .effective_cwd()
+                .map(|p| self.session_abs(&p))
+                .unwrap_or_else(|| self.process_cwd.clone());
+            Some(SessionTerminal {
+                name: sanitize_session_field(&d.name),
+                cwd,
+                auto_rename: term.auto_rename,
+            })
+        };
+        let mut terminal_buffers: Vec<SessionTerminal> =
+            self.inactive.iter().filter_map(&terminal_entry).collect();
+        if let Some(active_term) = terminal_entry(&self.active) {
+            terminal_buffers.push(active_term);
+        }
         let active_layout = self.session_layout(&self.layout);
         let tab_group_layouts: Vec<(bool, LayoutSpec)> = self
             .workspace_tabs
@@ -280,6 +310,7 @@ impl Editor {
             search_ring: self.session.search_ring.to_vec(),
             command_history: self.session.command_history.to_vec(),
             file_buffers,
+            terminal_buffers,
             layout: Some(active_layout),
             tab_group_layouts,
         });
@@ -300,6 +331,7 @@ impl Editor {
             }
             SetSessionRing { ring, items } => self.set_session_ring(&ring, items),
             RestoreFileBuffers(entries) => self.restore_file_buffers(entries, cx),
+            RestoreTerminalBuffers(entries) => self.restore_terminal_buffers(entries, cx),
             SetWindowLayout(spec) => self.set_window_layout(spec, cx),
             SetTabGroupLayouts(groups) => self.set_tab_group_layouts(groups, cx),
             other => return Err(other),
@@ -413,6 +445,106 @@ impl Editor {
         cx.notify();
     }
 
+    /// Reopen saved local terminal buffers in their persisted working
+    /// directories as background buffers. Records `saved_name -> actual_name`
+    /// in [`Self::restored_terminal_names`] so the immediately-following
+    /// `set_window_layout` / `set_tab_group_layouts` can bind each saved leaf
+    /// to its newly-spawned terminal even when auto-naming produces a fresh
+    /// name (e.g. `"zsh · cargo test"` → `"zsh"`).
+    pub(super) fn restore_terminal_buffers(
+        &mut self,
+        entries: Vec<SessionTerminal>,
+        cx: &mut Context<Self>,
+    ) {
+        self.restored_terminal_names.clear();
+        if entries.is_empty() {
+            return;
+        }
+        let (cols, rows) = self.terminal_fit_size();
+        let cell_w = (f32::from(self.char_width).max(1.0)) as u16;
+        let cell_h = (f32::from(self.line_height).max(1.0)) as u16;
+        let is_dark = crate::glass::is_dark(cx.global::<crate::theme::Theme>().background());
+        let env = crate::process::EnvOverrides::default();
+        let mut opened = 0usize;
+
+        // Restore explicitly-named terminals before auto-named ones so custom
+        // names are not shadowed by an auto-named terminal's default shell name.
+        let ordered = entries
+            .iter()
+            .filter(|e| !e.auto_rename)
+            .chain(entries.iter().filter(|e| e.auto_rename));
+
+        for entry in ordered {
+            if !entry.auto_rename && self.terminals.values().any(|t| t.buffer_name == entry.name) {
+                self.restored_terminal_names
+                    .insert(entry.name.clone(), entry.name.clone());
+                continue;
+            }
+            let trimmed_cwd = entry.cwd.trim();
+            let cwd = if !trimmed_cwd.is_empty() {
+                let candidate = PathBuf::from(expand_path(trimmed_cwd));
+                candidate.is_dir().then_some(candidate)
+            } else {
+                None
+            }
+            .or_else(|| {
+                (!self.process_cwd.is_empty() && Path::new(&self.process_cwd).is_dir())
+                    .then(|| PathBuf::from(&self.process_cwd))
+            })
+            .or_else(crate::runtime::home_dir);
+
+            let mut launch =
+                TerminalLaunchConfig::from_settings(cx.global::<crate::settings::Settings>());
+            launch.tab_group_id = self.active_tab_group_id();
+
+            let explicit_name = if entry.auto_rename {
+                String::new()
+            } else {
+                self.unique_terminal_buffer_name(&entry.name, None)
+            };
+            let id = self.script.next_async_id();
+            match Terminal::new(
+                id,
+                explicit_name.clone(),
+                cols,
+                rows,
+                cell_w,
+                cell_h,
+                None,
+                cwd,
+                &env,
+                launch,
+                self.term_events_tx.clone(),
+            ) {
+                Ok(mut terminal) => {
+                    let resolved_name = if entry.auto_rename {
+                        let desired = terminal.desired_name();
+                        let unique = self.unique_terminal_buffer_name(&desired, None);
+                        terminal.buffer_name = unique.clone();
+                        unique
+                    } else {
+                        explicit_name
+                    };
+                    terminal.notify_color_scheme(is_dark);
+                    self.last_terminal_is_dark = Some(is_dark);
+                    self.terminals.insert(id, terminal);
+                    let doc = make_special_document(resolved_name.clone(), "term", "");
+                    let new_id = doc.id;
+                    self.inactive.push(doc);
+                    self.multiplexer_host_on_buffer_added(new_id);
+                    self.restored_terminal_names
+                        .insert(entry.name.clone(), resolved_name);
+                    opened += 1;
+                }
+                Err(e) => self.echo(format!("restore-terminal-buffers: {e}"), cx),
+            }
+        }
+        if opened > 0 {
+            self.sync_buffers();
+        }
+        cx.notify();
+    }
+
     /// Build the pane tree for `spec`, pushing a fresh [`Pane`] per leaf using
     /// `next_pane_id`. Returns the layout and the id of the leaf marked selected.
     fn build_layout_with_counter(
@@ -448,7 +580,13 @@ impl Editor {
                         })
                         .map(|d| d.name.clone())
                 });
+                let restored_term = self
+                    .restored_terminal_names
+                    .get(buffer)
+                    .filter(|resolved| self.has_buffer(resolved))
+                    .cloned();
                 let name = by_path
+                    .or(restored_term)
                     .or_else(|| self.has_buffer(buffer).then(|| buffer.clone()))
                     .unwrap_or_else(|| self.active.name.clone());
                 let snapped_point = self
@@ -490,6 +628,7 @@ impl Editor {
         let mut selected = None;
         let layout = self.build_layout_with_counter(&spec, &mut next_id, &mut panes, &mut selected);
         self.next_pane_id = next_id;
+        self.restored_terminal_names.clear();
         let Some(target) = selected.or_else(|| panes.first().map(|p| p.id)) else {
             return;
         };
@@ -574,8 +713,10 @@ impl Editor {
         }
 
         let Some((layout, panes, target, next_pane_id)) = live else {
+            self.restored_terminal_names.clear();
             return;
         };
+        self.restored_terminal_names.clear();
         let (target_buffer, target_point) = panes
             .iter()
             .find(|p| p.id == target)
@@ -627,7 +768,8 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundedRing, char_floor, newest};
+    use super::super::test_harness::KeyStyle;
+    use super::*;
 
     #[test]
     fn push_dedup_dedupes_and_evicts_oldest() {
@@ -662,5 +804,293 @@ mod tests {
         assert_eq!(char_floor(s, 2), 1);
         assert_eq!(char_floor(s, 3), 3);
         assert_eq!(char_floor(s, 99), s.len());
+    }
+
+    fn canonical_path(p: &Path) -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    }
+
+    fn configure_test_session_env(e: &mut Editor, persist_dir: &Path, cx: &mut Context<Editor>) {
+        let persist_str = persist_dir.to_string_lossy().replace('\\', "\\\\");
+        e.run_script_blocking(
+            &format!(
+                r#"(define (persistence-dir) "{persist_str}")
+                   (define (session-claim-primary!) #t)"#
+            ),
+            cx,
+        );
+    }
+
+    #[gpui::test]
+    fn restore_last_opened_files_restores_terminal_only_session_in_saved_cwd(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        super::super::test_context(cx);
+        let root = std::env::temp_dir().join(format!(
+            "macros-session-term-only-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let persist_dir = root.join("persist");
+        let term_dir = root.join("project-term");
+        std::fs::create_dir_all(&persist_dir).unwrap();
+        std::fs::create_dir_all(&term_dir).unwrap();
+        let term_dir_canon = canonical_path(&term_dir);
+
+        // Session 1: toggle `restore-last-opened-files` on, open ONLY a
+        // terminal in `term_dir`, and quit.
+        let ed1 = cx.new(Editor::new);
+        ed1.update(cx, |e, cx| {
+            super::super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
+            configure_test_session_env(e, &persist_dir, cx);
+            let mut gui = crate::gui_settings::GuiSettings::default();
+            gui.set_option(
+                "restore-last-opened-files",
+                &crate::settings::OptionValue::Bool(true),
+            );
+            e.apply_gui_settings(&gui, true, cx);
+            e.run_after_init(cx);
+            let id = e.script.next_async_id();
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id,
+                    name: String::new(),
+                    program: String::new(),
+                    args: Vec::new(),
+                    directory: term_dir_canon.to_string_lossy().into_owned(),
+                    env: crate::process::EnvOverrides::default(),
+                },
+                cx,
+            );
+            assert_eq!(e.active.special.as_deref(), Some("term"));
+            assert_eq!(
+                e.active_terminal_cwd().as_deref().map(canonical_path),
+                Some(term_dir_canon.clone())
+            );
+            e.prepare_quit(cx);
+            // Calling `prepare_quit` again (e.g. from `on_app_quit`) is a no-op.
+            e.prepare_quit(cx);
+            e.shutdown_processes();
+        });
+
+        let desktop_text = std::fs::read_to_string(persist_dir.join("desktop"))
+            .expect("desktop file should be written on quit");
+        assert!(
+            desktop_text.contains("terminal\t1\t")
+                && desktop_text.contains(&term_dir_canon.to_string_lossy().into_owned()),
+            "desktop file should persist terminal and cwd:\n{desktop_text}"
+        );
+
+        // Session 2: fresh launch with `show-welcome-screen` on (default) and
+        // `restore-last-opened-files` on via GUI settings. Must reopen directly
+        // into the terminal in `term_dir`, NOT `*welcome*`.
+        super::super::test_context(cx);
+        let ed2 = cx.new(Editor::new);
+        ed2.update(cx, |e, cx| {
+            super::super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
+            configure_test_session_env(e, &persist_dir, cx);
+            let mut gui = crate::gui_settings::GuiSettings::default();
+            gui.set_option(
+                "restore-last-opened-files",
+                &crate::settings::OptionValue::Bool(true),
+            );
+            e.apply_gui_settings(&gui, true, cx);
+            e.run_after_init(cx);
+            assert_eq!(
+                e.active.special.as_deref(),
+                Some("term"),
+                "expected restored terminal instead of {}",
+                e.active.name
+            );
+            assert_eq!(
+                e.active_terminal_cwd().as_deref().map(canonical_path),
+                Some(term_dir_canon.clone()),
+                "restored terminal should open in its saved working directory"
+            );
+            e.shutdown_processes();
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn restore_session_preserves_multiple_terminals_custom_names_splits_and_tab_groups(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        super::super::test_context(cx);
+        let root = std::env::temp_dir().join(format!(
+            "macros-session-term-multi-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let persist_dir = root.join("persist");
+        let dir_a = root.join("dir-a");
+        let dir_b = root.join("dir-b");
+        std::fs::create_dir_all(&persist_dir).unwrap();
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let dir_a_canon = canonical_path(&dir_a);
+        let dir_b_canon = canonical_path(&dir_b);
+
+        // Session 1:
+        //   Tab 1: split with custom-named terminal "server" (dir_a) and
+        //          auto-named terminal renamed dynamically to "zsh · cargo test" (dir_b).
+        //   Tab 2 (active): another auto-named terminal in dir_a.
+        let ed1 = cx.new(Editor::new);
+        ed1.update(cx, |e, cx| {
+            super::super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
+            configure_test_session_env(e, &persist_dir, cx);
+            let mut gui = crate::gui_settings::GuiSettings::default();
+            gui.set_option(
+                "restore-last-opened-files",
+                &crate::settings::OptionValue::Bool(true),
+            );
+            e.apply_gui_settings(&gui, true, cx);
+            e.run_after_init(cx);
+
+            let id1 = e.script.next_async_id();
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id: id1,
+                    name: "server".into(),
+                    program: String::new(),
+                    args: Vec::new(),
+                    directory: dir_a_canon.to_string_lossy().into_owned(),
+                    env: crate::process::EnvOverrides::default(),
+                },
+                cx,
+            );
+            e.split_window(SplitAxis::Horizontal, cx);
+            e.other_window(cx);
+            let id2 = e.script.next_async_id();
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id: id2,
+                    name: String::new(),
+                    program: String::new(),
+                    args: Vec::new(),
+                    directory: dir_b_canon.to_string_lossy().into_owned(),
+                    env: crate::process::EnvOverrides::default(),
+                },
+                cx,
+            );
+            // Simulate dynamic auto-rename while a command ran.
+            e.rename_terminal_buffer(id2, "zsh · cargo test".into());
+
+            e.new_workspace_tab(cx);
+            let id3 = e.script.next_async_id();
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id: id3,
+                    name: String::new(),
+                    program: String::new(),
+                    args: Vec::new(),
+                    directory: dir_a_canon.to_string_lossy().into_owned(),
+                    env: crate::process::EnvOverrides::default(),
+                },
+                cx,
+            );
+
+            e.prepare_quit(cx);
+            e.shutdown_processes();
+        });
+
+        // Session 2: restore and verify all 3 distinct terminals, cwds,
+        // custom vs auto-rename, split, and tab group selection.
+        super::super::test_context(cx);
+        let ed2 = cx.new(Editor::new);
+        ed2.update(cx, |e, cx| {
+            super::super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
+            configure_test_session_env(e, &persist_dir, cx);
+            let mut gui = crate::gui_settings::GuiSettings::default();
+            gui.set_option(
+                "restore-last-opened-files",
+                &crate::settings::OptionValue::Bool(true),
+            );
+            e.apply_gui_settings(&gui, true, cx);
+            e.run_after_init(cx);
+
+            assert_eq!(e.workspace_tabs.len(), 2, "expected 2 restored tab groups");
+            assert_eq!(e.active_workspace_idx, 1, "tab 2 should be active");
+            assert_eq!(e.terminals.len(), 3, "expected 3 distinct terminals");
+            assert_eq!(e.active.special.as_deref(), Some("term"));
+            assert_eq!(
+                e.active_terminal_cwd().as_deref().map(canonical_path),
+                Some(dir_a_canon.clone())
+            );
+
+            // Switch to tab 1 and verify its 2-pane split: "server" (dir_a,
+            // auto_rename = false) + auto-named terminal (dir_b, auto_rename = true).
+            let tab1_id = e.workspace_tabs[0].id;
+            e.switch_workspace_tab(tab1_id, cx);
+            assert_eq!(e.panes.len(), 2, "tab 1 should keep its 2-pane split");
+            let server_term = e
+                .terminals
+                .values()
+                .find(|t| t.buffer_name == "server")
+                .expect("custom-named terminal 'server' should exist");
+            assert!(!server_term.auto_rename);
+            assert_eq!(
+                server_term.cwd.as_deref().map(canonical_path),
+                Some(dir_a_canon.clone())
+            );
+            assert!(
+                e.panes.iter().any(|p| p.buffer == "server"),
+                "tab 1 split should contain 'server': {:?}",
+                e.panes.iter().map(|p| &p.buffer).collect::<Vec<_>>()
+            );
+            let other_buf = e
+                .panes
+                .iter()
+                .find(|p| p.buffer != "server")
+                .expect("second pane in tab 1")
+                .buffer
+                .clone();
+            let other_term = e
+                .terminals
+                .values()
+                .find(|t| t.buffer_name == other_buf)
+                .expect("second pane buffer should be a restored terminal");
+            assert!(other_term.auto_rename);
+            assert_eq!(
+                other_term.cwd.as_deref().map(canonical_path),
+                Some(dir_b_canon.clone())
+            );
+
+            e.shutdown_processes();
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn restore_terminal_with_missing_cwd_falls_back_gracefully(cx: &mut gpui::TestAppContext) {
+        super::super::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.restore_terminal_buffers(
+                vec![SessionTerminal {
+                    name: "gone-term".into(),
+                    cwd: "/nonexistent/macros-session-path-that-was-deleted".into(),
+                    auto_rename: false,
+                }],
+                cx,
+            );
+            let term = e
+                .terminals
+                .values()
+                .find(|t| t.buffer_name == "gone-term")
+                .expect("terminal should still spawn with fallback cwd");
+            assert!(
+                term.cwd.as_deref().is_some_and(Path::is_dir),
+                "fallback cwd should be a real directory: {:?}",
+                term.cwd
+            );
+            e.shutdown_processes();
+        });
     }
 }

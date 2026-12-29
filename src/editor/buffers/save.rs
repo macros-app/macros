@@ -1271,8 +1271,14 @@ impl Editor {
 
     /// The per-window part of quitting: publish session state and run
     /// `kill-emacs-hook` synchronously (savehist / desktop), without quitting.
-    /// The app-wide quit flow runs this for every window before `cx.quit()`.
+    /// The app-wide quit flow runs this for every window before `cx.quit()`,
+    /// and `cx.on_app_quit` calls it as a backstop for OS-initiated quits;
+    /// guarded by `quit_prepared` so it runs at most once.
     pub fn prepare_quit(&mut self, cx: &mut Context<Self>) {
+        if self.quit_prepared {
+            return;
+        }
+        self.quit_prepared = true;
         self.publish_session();
         self.run_hook_blocking("kill-emacs-hook", cx);
     }

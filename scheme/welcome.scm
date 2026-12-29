@@ -626,6 +626,7 @@
 (define (startup-open-initial-buffer)
   (when (and (null? (session-launch-files))
              (not (multiplexer-attach-launch?))
+             (not (desktop-restored?))
              (equal? (current-buffer) "*scratch*"))
     (if (get-option "show-welcome-screen")
         (welcome)
