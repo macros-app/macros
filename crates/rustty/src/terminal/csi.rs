@@ -31,6 +31,11 @@ impl Terminal {
                     b'J' => self.selective_erase_in_display(params.get(0)),
                     b'K' => self.selective_erase_in_line(params.get(0)),
                     b'S' => self.handle_xtsmgraphics(params),
+                    b'm' if params.get(0) == 4 => {
+                        // XTQMODKEYS (`CSI ? 4 m`): query xterm modifyOtherKeys level
+                        let level = self.modes.modify_other_keys;
+                        self.emit_response(&format!("\x1b[>4;{level}m"));
+                    }
                     b'n' if params.get(0) == 996 => {
                         let code = if self.is_dark_color_scheme() { 1 } else { 2 };
                         self.emit_response(&format!("\x1b[?997;{code}n"));
@@ -64,10 +69,12 @@ impl Terminal {
             return;
         }
 
-        // ANSI DECRQM (`CSI mode $ p`) & VT420 rectangular area operations (`CSI ... $ v/x/z/{`)
+        // ANSI DECRQM (`CSI mode $ p`) & VT420 rectangular area operations (`CSI ... $ r/t/v/x/z/{`)
         if prefix == 0 && intermediates == *b"$" {
             match final_byte {
                 b'p' => self.handle_decrqm(params.get(0), false),
+                b'r' => self.handle_deccara(params, false),
+                b't' => self.handle_deccara(params, true),
                 b'v' => self.handle_deccra(params),
                 b'x' => self.handle_decfra(params),
                 b'z' => self.handle_decera(params, false),
@@ -807,6 +814,106 @@ impl Terminal {
             scr.lines[dst_r].repair_wide_edges(dst_l, dst_right, Cell::EMPTY);
             scr.lines[dst_r].dirty = true;
         }
+    }
+
+    fn handle_deccara(&mut self, params: &CsiParams, reverse: bool) {
+        let Some((top, left, bottom, right)) = self.resolve_rect(
+            params.param(0, 1),
+            params.param(1, 1),
+            params.get(2),
+            params.get(3),
+        ) else {
+            return;
+        };
+        let rect_mode = self.modes.rect_attr_extent;
+        let cols = self.active_screen().cols();
+        let attr_count = params.len().saturating_sub(4);
+
+        let apply_attrs = |mut style: CellStyle| -> CellStyle {
+            let count = attr_count.max(1);
+            for k in 0..count {
+                let code = if attr_count == 0 {
+                    0
+                } else {
+                    params.get(4 + k)
+                };
+                if reverse {
+                    match code {
+                        0 => {
+                            style.flags.toggle(
+                                StyleFlags::BOLD
+                                    .union(StyleFlags::BLINK)
+                                    .union(StyleFlags::INVERSE),
+                            );
+                            style.underline_style = if style.underline_style == UnderlineStyle::None
+                            {
+                                UnderlineStyle::Single
+                            } else {
+                                UnderlineStyle::None
+                            };
+                        }
+                        1 => style.flags.toggle(StyleFlags::BOLD),
+                        4 => {
+                            style.underline_style = if style.underline_style == UnderlineStyle::None
+                            {
+                                UnderlineStyle::Single
+                            } else {
+                                UnderlineStyle::None
+                            };
+                        }
+                        5 => style.flags.toggle(StyleFlags::BLINK),
+                        7 => style.flags.toggle(StyleFlags::INVERSE),
+                        _ => {}
+                    }
+                } else {
+                    match code {
+                        0 => {
+                            style.flags.remove(
+                                StyleFlags::BOLD
+                                    .union(StyleFlags::BLINK)
+                                    .union(StyleFlags::INVERSE),
+                            );
+                            style.underline_style = UnderlineStyle::None;
+                        }
+                        1 => style.flags.insert(StyleFlags::BOLD),
+                        4 => style.underline_style = UnderlineStyle::Single,
+                        5 => style.flags.insert(StyleFlags::BLINK),
+                        7 => style.flags.insert(StyleFlags::INVERSE),
+                        22 => style.flags.remove(StyleFlags::BOLD),
+                        24 => style.underline_style = UnderlineStyle::None,
+                        25 => style.flags.remove(StyleFlags::BLINK),
+                        27 => style.flags.remove(StyleFlags::INVERSE),
+                        _ => {}
+                    }
+                }
+            }
+            style
+        };
+
+        for r in top..=bottom {
+            let (c_start, c_end) = if rect_mode {
+                (left, right)
+            } else {
+                let s = if r == top { left } else { 0 };
+                let e = if r == bottom {
+                    right
+                } else {
+                    cols.saturating_sub(1)
+                };
+                (s, e)
+            };
+            if c_start > c_end {
+                continue;
+            }
+            for c in c_start..=c_end {
+                let old_id = self.active_screen().lines[r].cells[c].style_id;
+                let next_style = apply_attrs(self.styles.get(old_id));
+                let next_id = self.intern_style(next_style);
+                self.active_screen_mut().lines[r].cells[c].style_id = next_id;
+            }
+            self.active_screen_mut().lines[r].dirty = true;
+        }
+        self.maybe_compact_tables();
     }
 
     fn handle_decrqcra(&mut self, params: &CsiParams) {

@@ -57,6 +57,11 @@ macro_rules! define_flags {
             }
 
             #[inline(always)]
+            pub fn toggle(&mut self, other: Self) {
+                self.0 ^= other.0;
+            }
+
+            #[inline(always)]
             pub const fn union(self, other: Self) -> Self {
                 Self(self.0 | other.0)
             }

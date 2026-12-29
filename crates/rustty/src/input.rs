@@ -117,7 +117,8 @@ pub enum KeyEventType {
     Release = 3,
 }
 
-/// Logical terminal key identifier.
+/// Logical terminal key identifier (covering VT/xterm, keypad `DECKPAM`, and Kitty functional
+/// / modifier / media keys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TerminalKey {
     Char(char),
@@ -137,6 +138,39 @@ pub enum TerminalKey {
     PageDown,
     /// F1..=F35
     F(u8),
+    /// Keypad digits `0..=9`.
+    KpDigit(u8),
+    KpDecimal,
+    KpDivide,
+    KpMultiply,
+    KpSubtract,
+    KpAdd,
+    KpEnter,
+    KpEqual,
+    KpSeparator,
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    PrintScreen,
+    Pause,
+    Menu,
+    MediaPlay,
+    MediaPause,
+    MediaPlayPause,
+    MediaStop,
+    MediaNext,
+    MediaPrev,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    LeftShift,
+    LeftControl,
+    LeftAlt,
+    LeftSuper,
+    RightShift,
+    RightControl,
+    RightAlt,
+    RightSuper,
 }
 
 /// High-level keyboard event passed from a UI frontend to [`InputEncoder`].
@@ -185,7 +219,7 @@ impl KeyEvent {
     }
 }
 
-/// Mouse button identifier for X10 / SGR 1006 mouse encoding.
+/// Mouse button identifier for X10 / SGR 1006 / SGR-pixel 1016 mouse encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MouseButton {
@@ -195,6 +229,12 @@ pub enum MouseButton {
     Release = 3,
     WheelUp = 64,
     WheelDown = 65,
+    WheelLeft = 66,
+    WheelRight = 67,
+    /// Extra mouse button 8 (browser Back).
+    Back = 128,
+    /// Extra mouse button 9 (browser Forward).
+    Forward = 129,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -208,25 +248,141 @@ pub enum MouseEventKind {
 pub struct InputEncoder;
 
 impl InputEncoder {
-    /// Encodes a [`KeyEvent`] respecting Kitty Keyboard Protocol flags and `DECCKM` application
-    /// cursor mode.
+    /// Encodes a [`KeyEvent`] respecting Kitty Keyboard Protocol flags, Win32 Input Mode
+    /// (`DECSET 9001`), `modifyOtherKeys`, `DECKPAM`, and `DECCKM`.
     pub fn encode_key(
         event: &KeyEvent,
         modes: &TerminalModes,
         kitty_flags: KittyKeyboardFlags,
     ) -> Vec<u8> {
-        if event.event_type == KeyEventType::Release
-            && !kitty_flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES)
-        {
-            return Vec::new();
+        if !kitty_flags.is_empty() {
+            if event.event_type == KeyEventType::Release
+                && !kitty_flags.contains(KittyKeyboardFlags::REPORT_EVENT_TYPES)
+            {
+                return Vec::new();
+            }
+            if let Some(bytes) = Self::encode_kitty_key(event, kitty_flags) {
+                return bytes;
+            }
         }
 
-        if !kitty_flags.is_empty()
-            && let Some(bytes) = Self::encode_kitty_key(event, kitty_flags)
+        if modes.win32_input_mode
+            && let Some(bytes) = Self::encode_win32_key(event)
         {
             return bytes;
         }
+
+        if event.event_type == KeyEventType::Release {
+            return Vec::new();
+        }
         Self::encode_legacy_key(event, modes)
+    }
+
+    /// Encodes a [`KeyEvent`] in Windows Terminal Win32 Input Mode (`DECSET 9001`):
+    /// `CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`.
+    pub fn encode_win32_key(event: &KeyEvent) -> Option<Vec<u8>> {
+        let (vk, default_uc, enhanced) = match event.key {
+            TerminalKey::Char(ch) => {
+                let (vk, uc) = match ch {
+                    'a'..='z' => ((ch.to_ascii_uppercase() as u16), ch as u32),
+                    'A'..='Z' => (ch as u16, ch as u32),
+                    '0'..='9' => (ch as u16, ch as u32),
+                    ' ' => (0x20, 0x20),
+                    _ => (0, ch as u32),
+                };
+                let ctrl_uc = if event.modifiers.contains(KeyModifiers::CONTROL) {
+                    let v = ch as u32;
+                    if (0x61..=0x7A).contains(&v) {
+                        v - 0x60
+                    } else if (0x40..=0x5F).contains(&v) {
+                        v - 0x40
+                    } else {
+                        uc
+                    }
+                } else {
+                    uc
+                };
+                (vk, ctrl_uc, false)
+            }
+            TerminalKey::Enter => (0x0D, 0x0D, false),
+            TerminalKey::Tab => (0x09, 0x09, false),
+            TerminalKey::Backspace => (0x08, 0x08, false),
+            TerminalKey::Escape => (0x1B, 0x1B, false),
+            TerminalKey::Left => (0x25, 0, true),
+            TerminalKey::Up => (0x26, 0, true),
+            TerminalKey::Right => (0x27, 0, true),
+            TerminalKey::Down => (0x28, 0, true),
+            TerminalKey::PageUp => (0x21, 0, true),
+            TerminalKey::PageDown => (0x22, 0, true),
+            TerminalKey::End => (0x23, 0, true),
+            TerminalKey::Home => (0x24, 0, true),
+            TerminalKey::Insert => (0x2D, 0, true),
+            TerminalKey::Delete => (0x2E, 0, true),
+            TerminalKey::F(n @ 1..=24) => (0x70 + u16::from(n - 1), 0, false),
+            TerminalKey::KpDigit(d @ 0..=9) => (0x60 + u16::from(d), u32::from(b'0' + d), false),
+            TerminalKey::KpMultiply => (0x6A, b'*' as u32, false),
+            TerminalKey::KpAdd => (0x6B, b'+' as u32, false),
+            TerminalKey::KpSeparator => (0x6C, b',' as u32, false),
+            TerminalKey::KpSubtract => (0x6D, b'-' as u32, false),
+            TerminalKey::KpDecimal => (0x6E, b'.' as u32, false),
+            TerminalKey::KpDivide => (0x6F, b'/' as u32, true),
+            TerminalKey::KpEnter => (0x0D, 0x0D, true),
+            TerminalKey::KpEqual => (0xBB, b'=' as u32, false),
+            TerminalKey::CapsLock => (0x14, 0, false),
+            TerminalKey::NumLock => (0x90, 0, true),
+            TerminalKey::ScrollLock => (0x91, 0, false),
+            TerminalKey::PrintScreen => (0x2C, 0, true),
+            TerminalKey::Pause => (0x13, 0, false),
+            TerminalKey::Menu => (0x5D, 0, true),
+            TerminalKey::LeftShift => (0xA0, 0, false),
+            TerminalKey::RightShift => (0xA1, 0, false),
+            TerminalKey::LeftControl => (0xA2, 0, false),
+            TerminalKey::RightControl => (0xA3, 0, true),
+            TerminalKey::LeftAlt => (0xA4, 0, false),
+            TerminalKey::RightAlt => (0xA5, 0, true),
+            TerminalKey::LeftSuper => (0x5B, 0, true),
+            TerminalKey::RightSuper => (0x5C, 0, true),
+            TerminalKey::VolumeMute => (0xAD, 0, true),
+            TerminalKey::VolumeDown => (0xAE, 0, true),
+            TerminalKey::VolumeUp => (0xAF, 0, true),
+            TerminalKey::MediaNext => (0xB0, 0, true),
+            TerminalKey::MediaPrev => (0xB1, 0, true),
+            TerminalKey::MediaStop => (0xB2, 0, true),
+            TerminalKey::MediaPlayPause | TerminalKey::MediaPlay | TerminalKey::MediaPause => {
+                (0xB3, 0, true)
+            }
+            _ => return None,
+        };
+        let uc = event
+            .text
+            .as_deref()
+            .and_then(|t| t.chars().next())
+            .map_or(default_uc, |c| c as u32);
+        let kd: u8 = if event.event_type == KeyEventType::Release {
+            0
+        } else {
+            1
+        };
+        let mut cs: u32 = 0;
+        if event.modifiers.contains(KeyModifiers::SHIFT) {
+            cs |= 0x0010;
+        }
+        if event.modifiers.contains(KeyModifiers::ALT) {
+            cs |= 0x0002;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            cs |= 0x0008;
+        }
+        if event.modifiers.contains(KeyModifiers::NUM_LOCK) {
+            cs |= 0x0020;
+        }
+        if event.modifiers.contains(KeyModifiers::CAPS_LOCK) {
+            cs |= 0x0080;
+        }
+        if enhanced {
+            cs |= 0x0100;
+        }
+        Some(format!("\x1b[{vk};0;{uc};{kd};{cs};1_").into_bytes())
     }
 
     fn encode_kitty_key(event: &KeyEvent, flags: KittyKeyboardFlags) -> Option<Vec<u8>> {
@@ -356,6 +512,43 @@ impl InputEncoder {
                 13..=35 => Some(csi_u(57376 + u32::from(n - 13), None, None, None)),
                 _ => None,
             },
+            TerminalKey::KpDigit(d @ 0..=9) => Some(csi_u(
+                57399 + u32::from(d),
+                None,
+                None,
+                Some(&((b'0' + d) as char).to_string()),
+            )),
+            TerminalKey::KpDecimal => Some(csi_u(57409, None, None, Some("."))),
+            TerminalKey::KpDivide => Some(csi_u(57410, None, None, Some("/"))),
+            TerminalKey::KpMultiply => Some(csi_u(57411, None, None, Some("*"))),
+            TerminalKey::KpSubtract => Some(csi_u(57412, None, None, Some("-"))),
+            TerminalKey::KpAdd => Some(csi_u(57413, None, None, Some("+"))),
+            TerminalKey::KpEnter => Some(csi_u(57414, None, None, None)),
+            TerminalKey::KpEqual => Some(csi_u(57415, None, None, Some("="))),
+            TerminalKey::KpSeparator => Some(csi_u(57416, None, None, Some(","))),
+            TerminalKey::CapsLock if want_all => Some(csi_u(57358, None, None, None)),
+            TerminalKey::ScrollLock if want_all => Some(csi_u(57359, None, None, None)),
+            TerminalKey::NumLock if want_all => Some(csi_u(57360, None, None, None)),
+            TerminalKey::PrintScreen => Some(csi_u(57361, None, None, None)),
+            TerminalKey::Pause => Some(csi_u(57362, None, None, None)),
+            TerminalKey::Menu => Some(csi_u(57363, None, None, None)),
+            TerminalKey::MediaPlay => Some(csi_u(57428, None, None, None)),
+            TerminalKey::MediaPause => Some(csi_u(57429, None, None, None)),
+            TerminalKey::MediaPlayPause => Some(csi_u(57430, None, None, None)),
+            TerminalKey::MediaStop => Some(csi_u(57432, None, None, None)),
+            TerminalKey::MediaNext => Some(csi_u(57435, None, None, None)),
+            TerminalKey::MediaPrev => Some(csi_u(57436, None, None, None)),
+            TerminalKey::VolumeDown => Some(csi_u(57438, None, None, None)),
+            TerminalKey::VolumeUp => Some(csi_u(57439, None, None, None)),
+            TerminalKey::VolumeMute => Some(csi_u(57440, None, None, None)),
+            TerminalKey::LeftShift if want_all => Some(csi_u(57441, None, None, None)),
+            TerminalKey::LeftControl if want_all => Some(csi_u(57442, None, None, None)),
+            TerminalKey::LeftAlt if want_all => Some(csi_u(57443, None, None, None)),
+            TerminalKey::LeftSuper if want_all => Some(csi_u(57444, None, None, None)),
+            TerminalKey::RightShift if want_all => Some(csi_u(57447, None, None, None)),
+            TerminalKey::RightControl if want_all => Some(csi_u(57448, None, None, None)),
+            TerminalKey::RightAlt if want_all => Some(csi_u(57449, None, None, None)),
+            TerminalKey::RightSuper if want_all => Some(csi_u(57450, None, None, None)),
             TerminalKey::Char(ch) => {
                 let non_shift = event
                     .modifiers
@@ -477,6 +670,69 @@ impl InputEncoder {
                 12 => encode_tilde(24),
                 _ => Vec::new(),
             },
+            TerminalKey::KpDigit(d @ 0..=9) => {
+                if modes.application_keypad {
+                    vec![0x1B, b'O', b'p' + d]
+                } else {
+                    vec![b'0' + d]
+                }
+            }
+            TerminalKey::KpDecimal => {
+                if modes.application_keypad {
+                    b"\x1bOn".to_vec()
+                } else {
+                    b".".to_vec()
+                }
+            }
+            TerminalKey::KpDivide => {
+                if modes.application_keypad {
+                    b"\x1bOo".to_vec()
+                } else {
+                    b"/".to_vec()
+                }
+            }
+            TerminalKey::KpMultiply => {
+                if modes.application_keypad {
+                    b"\x1bOj".to_vec()
+                } else {
+                    b"*".to_vec()
+                }
+            }
+            TerminalKey::KpSubtract => {
+                if modes.application_keypad {
+                    b"\x1bOm".to_vec()
+                } else {
+                    b"-".to_vec()
+                }
+            }
+            TerminalKey::KpAdd => {
+                if modes.application_keypad {
+                    b"\x1bOk".to_vec()
+                } else {
+                    b"+".to_vec()
+                }
+            }
+            TerminalKey::KpEnter => {
+                if modes.application_keypad {
+                    b"\x1bOM".to_vec()
+                } else {
+                    b"\r".to_vec()
+                }
+            }
+            TerminalKey::KpEqual => {
+                if modes.application_keypad {
+                    b"\x1bOX".to_vec()
+                } else {
+                    b"=".to_vec()
+                }
+            }
+            TerminalKey::KpSeparator => {
+                if modes.application_keypad {
+                    b"\x1bOl".to_vec()
+                } else {
+                    b",".to_vec()
+                }
+            }
             TerminalKey::Char(ch) => {
                 let mut out = Vec::new();
                 if mods.contains(KeyModifiers::ALT) {
@@ -506,6 +762,7 @@ impl InputEncoder {
                 }
                 out
             }
+            _ => Vec::new(),
         }
     }
 
@@ -592,7 +849,10 @@ impl InputEncoder {
                 } else {
                     cb
                 };
-                vec![0x1B, 0x5B, 0x4D, code + 32, (x as u8) + 32, (y as u8) + 32]
+                let Some(wire_cb) = code.checked_add(32) else {
+                    return Vec::new();
+                };
+                vec![0x1B, 0x5B, 0x4D, wire_cb, (x as u8) + 32, (y as u8) + 32]
             }
         }
     }

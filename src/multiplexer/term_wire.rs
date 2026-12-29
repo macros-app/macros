@@ -81,6 +81,10 @@ pub fn wire_mouse_to_rustty(
         3 => MouseButton::WheelUp,
         4 => MouseButton::WheelDown,
         5 => MouseButton::Release,
+        6 => MouseButton::WheelLeft,
+        7 => MouseButton::WheelRight,
+        8 => MouseButton::Back,
+        9 => MouseButton::Forward,
         _ => return None,
     };
     let ev = match kind {
@@ -104,6 +108,10 @@ pub fn rustty_mouse_to_wire(
         MouseButton::WheelUp => 3,
         MouseButton::WheelDown => 4,
         MouseButton::Release => 5,
+        MouseButton::WheelLeft => 6,
+        MouseButton::WheelRight => 7,
+        MouseButton::Back => 8,
+        MouseButton::Forward => 9,
     };
     let ev = match kind {
         MouseEventKind::Press => 0,

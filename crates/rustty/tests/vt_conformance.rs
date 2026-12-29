@@ -3,7 +3,10 @@
 use std::sync::{Arc, Mutex};
 
 use rustty::{
-    DesktopNotification, LineSize, NotificationOccasion, ProgressState, Terminal, TerminalCallbacks,
+    DesktopNotification, InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags,
+    LineSize, MouseButton, MouseEncoding, MouseEventKind, MouseTrackingMode, NotificationOccasion,
+    ProgressState, StyleFlags, Terminal, TerminalCallbacks, TerminalKey, TerminalModes,
+    UnderlineStyle,
 };
 
 #[test]
@@ -164,4 +167,143 @@ fn throughput_smoke_ascii_sgr_and_utf8_stream_integrity() {
         "expected final line in viewport, got:\n{visible}"
     );
     assert_eq!(term.primary_screen.scrollback.len(), 2_000);
+}
+
+#[test]
+fn win32_input_mode_deckpam_kitty_pua_and_extended_mouse_buttons() {
+    // 1. Win32 Input Mode (Mode 9001) encodes press and release with VK, UC, Kd, Cs.
+    let modes = TerminalModes {
+        win32_input_mode: true,
+        ..TerminalModes::default()
+    };
+    let press_a = KeyEvent::new(TerminalKey::Char('a'), KeyModifiers::CONTROL);
+    assert_eq!(
+        InputEncoder::encode_key(&press_a, &modes, KittyKeyboardFlags::EMPTY),
+        b"\x1b[65;0;1;1;8;1_"
+    );
+    let release_up =
+        KeyEvent::new(TerminalKey::Up, KeyModifiers::SHIFT).with_event_type(KeyEventType::Release);
+    assert_eq!(
+        InputEncoder::encode_key(&release_up, &modes, KittyKeyboardFlags::EMPTY),
+        b"\x1b[38;0;0;0;272;1_"
+    );
+
+    // 2. DECKPAM vs DECKPNM keypad encoding.
+    let mut kp_modes = TerminalModes::default();
+    assert_eq!(
+        InputEncoder::encode_key(
+            &KeyEvent::new(TerminalKey::KpDigit(5), KeyModifiers::EMPTY),
+            &kp_modes,
+            KittyKeyboardFlags::EMPTY,
+        ),
+        b"5"
+    );
+    kp_modes.application_keypad = true;
+    assert_eq!(
+        InputEncoder::encode_key(
+            &KeyEvent::new(TerminalKey::KpDigit(5), KeyModifiers::EMPTY),
+            &kp_modes,
+            KittyKeyboardFlags::EMPTY,
+        ),
+        b"\x1bOu"
+    );
+    assert_eq!(
+        InputEncoder::encode_key(
+            &KeyEvent::new(TerminalKey::KpEnter, KeyModifiers::EMPTY),
+            &kp_modes,
+            KittyKeyboardFlags::EMPTY,
+        ),
+        b"\x1bOM"
+    );
+
+    // 3. Kitty functional / modifier / media keys under REPORT_ALL_KEYS.
+    let all_flags =
+        KittyKeyboardFlags::REPORT_ALL_KEYS.union(KittyKeyboardFlags::REPORT_EVENT_TYPES);
+    let lshift_rel = KeyEvent::new(TerminalKey::LeftShift, KeyModifiers::SHIFT)
+        .with_event_type(KeyEventType::Release);
+    assert_eq!(
+        InputEncoder::encode_key(&lshift_rel, &TerminalModes::default(), all_flags),
+        b"\x1b[57441;2:3u"
+    );
+    let media_play = KeyEvent::new(TerminalKey::MediaPlay, KeyModifiers::EMPTY);
+    assert_eq!(
+        InputEncoder::encode_key(
+            &media_play,
+            &TerminalModes::default(),
+            KittyKeyboardFlags::DISAMBIGUATE
+        ),
+        b"\x1b[57428u"
+    );
+
+    // 4. Horizontal wheel & extra mouse buttons (Back/Forward) in SGR 1006.
+    let mouse_modes = TerminalModes {
+        mouse_tracking: MouseTrackingMode::Normal,
+        mouse_encoding: MouseEncoding::Sgr,
+        ..TerminalModes::default()
+    };
+    assert_eq!(
+        InputEncoder::encode_mouse(
+            MouseButton::WheelLeft,
+            MouseEventKind::Press,
+            4,
+            2,
+            KeyModifiers::EMPTY,
+            &mouse_modes,
+        ),
+        b"\x1b[<66;5;3M"
+    );
+    assert_eq!(
+        InputEncoder::encode_mouse(
+            MouseButton::Forward,
+            MouseEventKind::Press,
+            0,
+            0,
+            KeyModifiers::EMPTY,
+            &mouse_modes,
+        ),
+        b"\x1b[<129;1;1M"
+    );
+}
+
+#[test]
+fn deccara_decrara_and_xtqmodkeys_respect_decsace() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = Arc::clone(&responses);
+
+    let mut term = Terminal::new(8, 4, 100);
+    term.callbacks = TerminalCallbacks {
+        on_response_bytes: Some(Box::new(move |b| {
+            r.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&b).into_owned());
+        })),
+        ..Default::default()
+    };
+
+    // XTQMODKEYS (`CSI ? 4 m`) reports active modifyOtherKeys level.
+    term.feed_str("\x1b[>4;2m\x1b[?4m");
+    assert_eq!(responses.lock().unwrap().last().unwrap(), "\x1b[>4;2m");
+
+    // Fill 4x8 grid and enable rectangular attribute extent (`DECSACE` `CSI 2 * x`).
+    for row in 1..=4 {
+        term.feed_str(&format!("\x1b[{row};1HABCDEFGH"));
+    }
+    term.feed_str("\x1b[2*x");
+    // DECCARA: set Bold (1) and Underline (4) inside rect rows 2..3, cols 3..5 (1-based).
+    term.feed_str("\x1b[2;3;3;5;1;4$r");
+    let snap = term.snapshot(false);
+    let s_in = snap.styles.get(snap.lines[1].cells[2].style_id);
+    assert!(s_in.flags.contains(StyleFlags::BOLD));
+    assert_eq!(s_in.underline_style, UnderlineStyle::Single);
+    // Outside rect (col 1 on row 2) remains default.
+    let s_out = snap.styles.get(snap.lines[1].cells[1].style_id);
+    assert!(!s_out.flags.contains(StyleFlags::BOLD));
+
+    // DECRARA: reverse Bold (1) and Inverse (7) on the same rectangle.
+    term.feed_str("\x1b[2;3;3;5;1;7$t");
+    let snap2 = term.snapshot(false);
+    let s_rev = snap2.styles.get(snap2.lines[1].cells[2].style_id);
+    assert!(!s_rev.flags.contains(StyleFlags::BOLD));
+    assert!(s_rev.flags.contains(StyleFlags::INVERSE));
+    assert_eq!(s_rev.underline_style, UnderlineStyle::Single);
 }
