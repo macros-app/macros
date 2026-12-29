@@ -93,7 +93,7 @@ impl Editor {
     }
 
     /// Abbreviated Emacs-evil-style modal state indicator (`<N>`, `<I>`, `<V>`,
-    /// `<L>`, `<B>`, `<S>`) and its theme face, shown in the buffer's mode line.
+    /// `<L>`, `<B>`, `<S>`) and its theme face, shown in the classic bottom mode line.
     /// `None` when modal editing is disabled (plain Emacs keys).
     pub fn evil_mode_indicator(&self) -> Option<(&'static str, &'static str)> {
         if self.evil == EvilState::Disabled {
@@ -122,6 +122,70 @@ impl Editor {
             EvilState::Visual => ("<V>", "evil-visual"),
             EvilState::VisualLine => ("<L>", "evil-visual"),
             EvilState::VisualBlock => ("<B>", "evil-visual"),
+        })
+    }
+
+    /// Structured modal badge for the top pane header: `(full, medium, short,
+    /// tooltip, face)`. `None` when modal editing is disabled.
+    pub fn evil_mode_badge(
+        &self,
+    ) -> Option<(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )> {
+        if self.evil == EvilState::Disabled {
+            return None;
+        }
+        if self.modal_helix {
+            return Some(match self.evil {
+                EvilState::Disabled => unreachable!(),
+                EvilState::Insert => ("INSERT", "INS", "I", "Helix Insert Mode", "evil-insert"),
+                EvilState::Visual => ("VISUAL", "VIS", "V", "Helix Visual Mode", "evil-visual"),
+                EvilState::VisualLine => (
+                    "V-LINE",
+                    "LINE",
+                    "L",
+                    "Helix Visual Line Mode",
+                    "evil-visual",
+                ),
+                EvilState::VisualBlock => (
+                    "V-BLOCK",
+                    "BLK",
+                    "B",
+                    "Helix Visual Block Mode",
+                    "evil-visual",
+                ),
+                EvilState::Normal => {
+                    if self.mode_line_slots.contains_key("helix-select") {
+                        ("SELECT", "SEL", "S", "Helix Select Mode", "evil-visual")
+                    } else {
+                        ("NORMAL", "NOR", "N", "Helix Normal Mode", "evil-normal")
+                    }
+                }
+            });
+        }
+        Some(match self.evil {
+            EvilState::Disabled => unreachable!(),
+            EvilState::Normal => ("NORMAL", "NOR", "N", "Evil Normal Mode", "evil-normal"),
+            EvilState::Insert => ("INSERT", "INS", "I", "Evil Insert Mode", "evil-insert"),
+            EvilState::Visual => ("VISUAL", "VIS", "V", "Evil Visual Mode", "evil-visual"),
+            EvilState::VisualLine => (
+                "V-LINE",
+                "LINE",
+                "L",
+                "Evil Visual Line Mode",
+                "evil-visual",
+            ),
+            EvilState::VisualBlock => (
+                "V-BLOCK",
+                "BLK",
+                "B",
+                "Evil Visual Block Mode",
+                "evil-visual",
+            ),
         })
     }
 

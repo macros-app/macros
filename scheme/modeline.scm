@@ -4,8 +4,13 @@
 ;; here in Scheme: an ordered list of segments handed to `set-mode-line-format`.
 ;; Rust owns only a small vocabulary of live FIELDS (resolved from editor state
 ;; every frame, since the engine thread can't be called per-frame) plus named
-;; SLOTS that Scheme writes on hooks (`set-mode-line-slot`). This file decides
-;; which items show, in what order, with what separators and faces.
+;; SLOTS that Scheme writes on hooks (`set-mode-line-slot`).
+;;
+;; When `mode-line-position` is `"top"` (the default), each pane renders a
+;; structured, width-responsive header bar driven by the fields and slots
+;; enabled here (identity on the left, context/status on the right). When
+;; `mode-line-position` is `"bottom"`, this list renders verbatim in classic
+;; Emacs style with the exact separators and faces below.
 ;;
 ;; A segment crosses to Rust as one string:
 ;;   * a bare string  -> an inert literal (separators, parens, labels)

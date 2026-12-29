@@ -1316,6 +1316,7 @@ impl Editor {
         self.pane_card_bounds.borrow_mut().clear();
         self.pane_drag = None;
         self.hovered_pane_title = None;
+        self.hovered_pane_header = None;
 
         self.sync_active_buffer_to_selected_pane(cx);
         if let Some(conn) = self.multiplexer_clients.connections.get_mut(alias) {

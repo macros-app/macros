@@ -594,6 +594,7 @@ impl Editor {
         self.pane_card_bounds.borrow_mut().clear();
         self.pane_drag = None;
         self.hovered_pane_title = None;
+        self.hovered_pane_header = None;
         if target_buffer != self.active.name {
             self.switch_to_buffer_in_current_pane(&target_buffer, false, cx);
         }

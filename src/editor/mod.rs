@@ -1062,6 +1062,9 @@ pub struct Editor {
     /// Pane whose buffer-title pill is currently hovered (swaps the tab icon
     /// to the 4-way move arrows icon and reveals the hover pill).
     hovered_pane_title: Option<usize>,
+    /// Pane whose top header bar is currently hovered (reveals secondary
+    /// split/zoom actions on unfocused or narrow split headers).
+    hovered_pane_header: Option<usize>,
     /// Active (or pending) buffer-title drag to move and split onto another pane.
     pane_drag: Option<PaneDrag>,
     /// The completion popup's last painted geometry (selected pane only), for
@@ -1941,6 +1944,7 @@ impl Editor {
             pane_bounds: Vec::new(),
             pane_card_bounds: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
             hovered_pane_title: None,
+            hovered_pane_header: None,
             pane_drag: None,
             completion_popup_hit: None,
             fold_hitboxes: Vec::new(),

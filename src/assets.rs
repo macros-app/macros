@@ -104,6 +104,8 @@ mod tests {
         assert!(registry.load("icons/plus.svg").is_some());
         assert!(registry.load("icons/zap-off.svg").is_some());
         assert!(registry.load("icons/move.svg").is_some());
+        assert!(registry.load("icons/git-branch.svg").is_some());
+        assert!(registry.load("icons/lock.svg").is_some());
         assert!(registry.load("icons/menu.svg").is_some());
         assert!(registry.load("icons/win-minimize.svg").is_some());
         assert!(registry.load("icons/win-maximize.svg").is_some());

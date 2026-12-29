@@ -285,8 +285,9 @@ impl Editor {
             .collect()
     }
 
-    /// `E:n W:n` summary for the mode line, or `None` if clean.
-    pub fn diagnostic_summary(&self) -> Option<String> {
+    /// `(errors, warnings)` counts for the active buffer, or `None` when there
+    /// are no diagnostics at all.
+    pub fn diagnostic_counts(&self) -> Option<(usize, usize)> {
         let raw = self.diagnostics.get(&self.active_uri())?;
         if raw.is_empty() {
             return None;
@@ -299,6 +300,12 @@ impl Editor {
             .iter()
             .filter(|d| d.severity == lsp::Severity::Warning)
             .count();
+        Some((errors, warnings))
+    }
+
+    /// `E:n W:n` summary for the mode line, or `None` if clean.
+    pub fn diagnostic_summary(&self) -> Option<String> {
+        let (errors, warnings) = self.diagnostic_counts()?;
         Some(format!("E:{errors} W:{warnings}"))
     }
 
