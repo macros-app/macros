@@ -499,6 +499,8 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", SaveFileAs, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-w", CloseWindow, None),
+        #[cfg(target_os = "windows")]
+        KeyBinding::new("alt-f4", CloseWindow, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         #[cfg(target_os = "macos")]
