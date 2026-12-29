@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::server::ResolvesServerCert;
+use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 use crate::fs::constant_time_eq;
@@ -129,4 +130,14 @@ pub fn client_tls_config(pinned_fingerprint: Option<&str>) -> Result<Arc<ClientC
             Ok(Arc::new(cfg))
         })
         .clone()
+}
+
+/// Build a `rustls::ServerConfig` using the `ring` provider and `resolver`.
+pub fn server_tls_config(
+    resolver: Arc<dyn ResolvesServerCert>,
+) -> Result<Arc<ServerConfig>, String> {
+    ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS versions: {e}"))
+        .map(|b| Arc::new(b.with_no_client_auth().with_cert_resolver(resolver)))
 }

@@ -34,7 +34,8 @@ pub mod pty;
 pub mod selection;
 pub mod session;
 pub mod shell_integration;
-mod simd;
+#[doc(hidden)]
+pub mod simd;
 pub mod sixel;
 pub mod snapshot;
 pub mod style;

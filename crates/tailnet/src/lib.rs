@@ -313,15 +313,7 @@ fn provision_tls_config(
         .update_from_pem(&cert_pem, &key_pem)
         .map_err(|e| format!("load TLS certificate failed: {e}"))?;
 
-    ServerConfig::builder_with_provider(tls::crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS versions: {e}"))
-        .map(|b| {
-            Arc::new(
-                b.with_no_client_auth()
-                    .with_cert_resolver(cert_resolver.clone()),
-            )
-        })
+    tls::server_tls_config(cert_resolver.clone())
 }
 
 struct MapWatcherArgs {

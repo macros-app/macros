@@ -55,3 +55,10 @@ path = "fuzz_targets/regex_engine.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "crypto_and_bignum"
+path = "fuzz_targets/crypto_and_bignum.rs"
+test = false
+doc = false
+bench = false

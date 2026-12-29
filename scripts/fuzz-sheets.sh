@@ -13,7 +13,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ALL_TARGETS=(xlsx_inflate_zip_xml xlsx_roundtrip formula_parse_eval csv_grid)
+ALL_TARGETS=(xlsx_inflate_zip_xml xlsx_roundtrip formula_parse_eval csv_grid clipboard_criteria_decimal)
 
 if ! command -v cargo-fuzz >/dev/null 2>&1; then
     echo "error: cargo-fuzz is not installed. Install with: cargo install cargo-fuzz" >&2
@@ -31,7 +31,7 @@ run_target() {
     shift 2
     local dict_args=()
     case "${target}" in
-        xlsx_inflate_zip_xml|xlsx_roundtrip|formula_parse_eval|csv_grid)
+        xlsx_inflate_zip_xml|xlsx_roundtrip|formula_parse_eval|csv_grid|clipboard_criteria_decimal)
             if [[ -f "${REPO_ROOT}/crates/sheets/fuzz/sheets.dict" ]]; then
                 dict_args=("-dict=fuzz/sheets.dict")
             fi

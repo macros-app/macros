@@ -41,3 +41,10 @@ path = "fuzz_targets/input_and_urls.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bidi_and_simd"
+path = "fuzz_targets/bidi_and_simd.rs"
+test = false
+doc = false
+bench = false

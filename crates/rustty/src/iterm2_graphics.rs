@@ -192,13 +192,13 @@ fn finish_inline_image(
         Iterm2Dimension::Auto => None,
         Iterm2Dimension::Cells(c) => Some(c),
         Iterm2Dimension::Pixels(p) => Some(p.div_ceil(cell_w).max(1)),
-        Iterm2Dimension::Percent(pct) => Some((grid_cols * pct).div_ceil(100).max(1)),
+        Iterm2Dimension::Percent(pct) => Some(grid_cols.saturating_mul(pct).div_ceil(100).max(1)),
     };
     let resolved_rows = match args.height {
         Iterm2Dimension::Auto => None,
         Iterm2Dimension::Cells(r) => Some(r),
         Iterm2Dimension::Pixels(p) => Some(p.div_ceil(cell_h).max(1)),
-        Iterm2Dimension::Percent(pct) => Some((grid_rows * pct).div_ceil(100).max(1)),
+        Iterm2Dimension::Percent(pct) => Some(grid_rows.saturating_mul(pct).div_ceil(100).max(1)),
     };
 
     let (cols, rows) = match (resolved_cols, resolved_rows) {
@@ -231,8 +231,10 @@ fn finish_inline_image(
             && nat_w > 0
             && nat_h > 0
         {
-            let target_h_px = r * cell_h;
-            ((target_h_px * nat_w) / nat_h).div_ceil(cell_w).max(1)
+            let target_h_px = r.saturating_mul(cell_h);
+            (target_h_px.saturating_mul(nat_w) / nat_h)
+                .div_ceil(cell_w)
+                .max(1)
         } else if nat_w > 0 {
             nat_w.div_ceil(cell_w).max(1)
         } else {
@@ -244,8 +246,10 @@ fn finish_inline_image(
             && nat_w > 0
             && nat_h > 0
         {
-            let target_w_px = c * cell_w;
-            ((target_w_px * nat_h) / nat_w).div_ceil(cell_h).max(1)
+            let target_w_px = c.saturating_mul(cell_w);
+            (target_w_px.saturating_mul(nat_h) / nat_w)
+                .div_ceil(cell_h)
+                .max(1)
         } else if nat_h > 0 {
             nat_h.div_ceil(cell_h).max(1)
         } else {

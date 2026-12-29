@@ -28,6 +28,22 @@ fn extract_bytes(value: Value, vm: &VM, context: &str) -> SchemeResult<Vec<u8>> 
     ))
 }
 
+pub fn hex_encode(bytes: &[u8]) -> String {
+    bytes_to_hex(bytes)
+}
+
+pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    hex_to_bytes(hex)
+}
+
+pub fn base64_encode(data: &[u8], url_safe: bool, pad: bool) -> String {
+    base64_encode_impl(data, url_safe, pad)
+}
+
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    base64_decode_impl(input)
+}
+
 fn bytes_to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8] = b"0123456789abcdef";
     let mut out = Vec::with_capacity(bytes.len() * 2);
@@ -787,6 +803,35 @@ fn chacha20_poly1305_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]
     poly1305_mac(&otk, &mac_data)
 }
 
+pub fn chacha20_poly1305_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Vec<u8> {
+    let ct = chacha20_xor(key, 1, nonce, plaintext);
+    let tag = chacha20_poly1305_tag(key, nonce, aad, &ct);
+    let mut combined = Vec::with_capacity(12 + ct.len() + 16);
+    combined.extend_from_slice(nonce);
+    combined.extend_from_slice(&ct);
+    combined.extend_from_slice(&tag);
+    combined
+}
+
+pub fn chacha20_poly1305_open(key: &[u8; 32], combined: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    if combined.len() < 28 {
+        return None;
+    }
+    let nonce: [u8; 12] = combined[..12].try_into().unwrap();
+    let ct = &combined[12..combined.len() - 16];
+    let tag = &combined[combined.len() - 16..];
+    let expected = chacha20_poly1305_tag(key, &nonce, aad, ct);
+    if !ct_eq(tag, &expected) {
+        return None;
+    }
+    Some(chacha20_xor(key, 1, &nonce, ct))
+}
+
 // ============================================================================
 // AES-128/192/256 + GCM AEAD (FIPS 197 / NIST SP 800-38D)
 // ============================================================================
@@ -950,7 +995,7 @@ fn aes_gcm_ctr(aes: &AesKey, j0: &[u8; 16], data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn aes_gcm_seal(key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+pub fn aes_gcm_seal(key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
     let aes = AesKey::new(key)?;
     let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
     let mut j0 = [0u8; 16];
@@ -966,7 +1011,7 @@ fn aes_gcm_seal(key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> O
     Some(combined)
 }
 
-fn aes_gcm_open(key: &[u8], combined: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+pub fn aes_gcm_open(key: &[u8], combined: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
     if combined.len() < 28 {
         return None;
     }
@@ -1076,12 +1121,7 @@ fn install_aead(vm: &mut VM) {
             let mut nonce = [0u8; 12];
             fill_os_random(&mut nonce)
                 .map_err(|e| vm.runtime_error(format!("chacha20-encrypt: {e}")))?;
-            let ct = chacha20_xor(&key, 1, &nonce, &pt);
-            let tag = chacha20_poly1305_tag(&key, &nonce, &aad, &ct);
-            let mut combined = Vec::with_capacity(12 + ct.len() + 16);
-            combined.extend_from_slice(&nonce);
-            combined.extend_from_slice(&ct);
-            combined.extend_from_slice(&tag);
+            let combined = chacha20_poly1305_seal(&key, &nonce, &pt, &aad);
             vm.alloc_with_gc(|h| h.make_bytevector(combined.clone()))
         },
     );
@@ -1100,26 +1140,14 @@ fn install_aead(vm: &mut VM) {
                 ))
             })?;
             let combined = extract_bytes(args[1], vm, "chacha20-decrypt")?;
-            if combined.len() < 28 {
-                return Err(
-                    vm.runtime_error("chacha20-decrypt: authentication or decryption failed")
-                );
-            }
             let aad = if args.len() == 3 {
                 extract_bytes(args[2], vm, "chacha20-decrypt")?
             } else {
                 Vec::new()
             };
-            let nonce: [u8; 12] = combined[..12].try_into().unwrap();
-            let ct = &combined[12..combined.len() - 16];
-            let tag = &combined[combined.len() - 16..];
-            let expected = chacha20_poly1305_tag(&key, &nonce, &aad, ct);
-            if !ct_eq(tag, &expected) {
-                return Err(
-                    vm.runtime_error("chacha20-decrypt: authentication or decryption failed")
-                );
-            }
-            let pt = chacha20_xor(&key, 1, &nonce, ct);
+            let pt = chacha20_poly1305_open(&key, &combined, &aad).ok_or_else(|| {
+                vm.runtime_error("chacha20-decrypt: authentication or decryption failed")
+            })?;
             vm.alloc_with_gc(|h| h.make_bytevector(pt.clone()))
         },
     );
@@ -1385,6 +1413,18 @@ impl Ed25519Curve {
         let rhs = self.add(&r_pt, &self.scalar_mul(&a_pt, &k));
         self.encode_point(&lhs) == self.encode_point(&rhs)
     }
+}
+
+pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    Ed25519Curve::new().public_key(seed)
+}
+
+pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    Ed25519Curve::new().sign(seed, msg)
+}
+
+pub fn ed25519_verify(pub_bytes: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    Ed25519Curve::new().verify(pub_bytes, msg, sig)
 }
 
 fn install_ed25519(vm: &mut VM) {

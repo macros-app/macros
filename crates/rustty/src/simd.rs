@@ -102,7 +102,7 @@ fn scan_non_control_scalar(bytes: &[u8]) -> usize {
 /// Portable 64-bit SWAR scanner for printable ASCII (`0x20..=0x7E`), processing 8 bytes/iter.
 #[allow(dead_code)]
 #[inline]
-pub(crate) fn scan_printable_ascii_swar(bytes: &[u8]) -> usize {
+pub fn scan_printable_ascii_swar(bytes: &[u8]) -> usize {
     let len = bytes.len();
     let mut i = 0;
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;

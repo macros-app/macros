@@ -13,7 +13,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ALL_TARGETS=(noise_and_wg derp_and_http control_netmap)
+ALL_TARGETS=(noise_and_wg derp_and_http control_netmap dataplane_smoltcp)
 
 if ! command -v cargo-fuzz >/dev/null 2>&1; then
     echo "error: cargo-fuzz is not installed. Install with: cargo install cargo-fuzz" >&2
@@ -31,7 +31,7 @@ run_target() {
     shift 2
     local dict_args=()
     case "${target}" in
-        noise_and_wg|derp_and_http|control_netmap)
+        noise_and_wg|derp_and_http|control_netmap|dataplane_smoltcp)
             if [[ -f "${REPO_ROOT}/crates/tailnet/fuzz/tailnet.dict" ]]; then
                 dict_args=("-dict=fuzz/tailnet.dict")
             fi

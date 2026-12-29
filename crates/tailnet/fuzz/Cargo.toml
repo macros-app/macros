@@ -36,3 +36,10 @@ path = "fuzz_targets/control_netmap.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dataplane_smoltcp"
+path = "fuzz_targets/dataplane_smoltcp.rs"
+test = false
+doc = false
+bench = false

@@ -13,7 +13,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ALL_TARGETS=(vt_stream terminal_ops kitty_graphics input_and_urls)
+ALL_TARGETS=(vt_stream terminal_ops kitty_graphics input_and_urls bidi_and_simd)
 
 if ! command -v cargo-fuzz >/dev/null 2>&1; then
     echo "error: cargo-fuzz is not installed. Install with: cargo install cargo-fuzz" >&2
@@ -31,7 +31,7 @@ run_target() {
     shift 2
     local dict_args=()
     case "${target}" in
-        vt_stream|terminal_ops|kitty_graphics|input_and_urls)
+        vt_stream|terminal_ops|kitty_graphics|input_and_urls|bidi_and_simd)
             if [[ -f "${REPO_ROOT}/crates/rustty/fuzz/vt.dict" ]]; then
                 dict_args=("-dict=fuzz/vt.dict")
             fi

@@ -87,7 +87,7 @@ impl Dec {
             return if up {
                 Dec {
                     digits: vec![1],
-                    point: 1 - nd,
+                    point: 1i32.saturating_sub(nd),
                 }
             } else {
                 Dec {
@@ -103,7 +103,7 @@ impl Dec {
             loop {
                 if i == 0 {
                     kept.insert(0, 1);
-                    point += 1;
+                    point = point.saturating_add(1);
                     break;
                 }
                 i -= 1;
@@ -212,6 +212,10 @@ mod tests {
         assert_eq!(round(123.0, 5, Mode::Half), 123.0);
         assert_eq!(round(0.0, 2, Mode::Half), 0.0);
         assert_eq!(round(1e300, -301, Mode::Half), 0.0);
+        // Extreme negative digits must not overflow `1 - nd`.
+        assert_eq!(round(1.0, i32::MIN, Mode::Half), 0.0);
+        assert_eq!(round(1.0, i32::MIN, Mode::Down), 0.0);
+        assert!(round(1.0, i32::MIN, Mode::Up).is_infinite());
     }
 
     #[test]

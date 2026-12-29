@@ -42,3 +42,10 @@ path = "fuzz_targets/csv_grid.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "clipboard_criteria_decimal"
+path = "fuzz_targets/clipboard_criteria_decimal.rs"
+test = false
+doc = false
+bench = false
