@@ -151,8 +151,10 @@ Without a manifest, the **default entry point is `<name>.scm` at the repo root**
 
 ```
 macros-foo/
-  plugin.json         ← optional manifest (metadata, dependencies, typed GUI options)
+  plugin.json         ← optional manifest (metadata, dependencies, GUI options, icons)
   macros-foo.scm      ← loaded by default
+  assets/
+    foo.png           ← optional raster icon(s)
   README.md
 ```
 
@@ -164,9 +166,10 @@ An optional **`plugin.json`** at the repo root integrates your plugin deeply wit
   "id": "macros-foo",
   "name": "Macros Foo",
   "version": "0.1.0",
-  "description": "Example plugin with typed Settings UI options.",
+  "description": "Example plugin with typed Settings UI options and a custom tab icon.",
   "author": "you",
   "entry": "macros-foo.scm",
+  "icon": "foo",
   "depends": [],
   "options": [
     {
@@ -184,6 +187,19 @@ An optional **`plugin.json`** at the repo root integrates your plugin deeply wit
       "key": "foo-token",
       "label": "API token",
       "type": "secret"
+    }
+  ],
+  "icons": [
+    {
+      "name": "foo",
+      "path": "assets/foo.png",
+      "light": "assets/foo-light.png",
+      "squircle": true,
+      "modes": ["foo-mode"],
+      "buffers": ["*foo*", "*foo-*"],
+      "buffer_prefixes": ["*foo:"],
+      "extensions": ["foo"],
+      "tier": "primary"
     }
   ]
 }
@@ -205,12 +221,68 @@ You can also declare typed options dynamically from Scheme with **`define-option
   'min 1
   'max 300)
 
-;; React immediately when an option changes in Settings or via set-option:
+;; React immediately when an option changes in Settings or via set-option.
+;; The callback receives one argument: the option's updated value.
 (add-option-watcher "foo-timeout"
-  (lambda (key val) (message (string-append key " -> " (to-string val)))))
+  (lambda (val) (message (string-append "foo-timeout -> " (to-string val)))))
 ```
 
-`(add-option-watcher "*" callback)` watches every option change.
+`(add-option-watcher "*" callback)` invokes `callback` with the updated value whenever any option changes.
+
+### Custom icons & tab visibility tiers
+
+Plugins can bundle raster icons (PNG, WebP, JPEG, or GIF; up to 4 MiB and 4096×4096 px) for title-bar tabs, buffer title headers, the buffer switcher, `new-buffer-menu`, and the plugin card in **Settings › Plugins**.
+
+#### Declarative icons in `plugin.json`
+
+- **`icon`** — optional primary icon shown on the plugin's card in **Settings › Plugins**. Accepts a built-in icon name, a name declared in `icons`, or a relative image path inside the plugin directory.
+- **`icons`** — array of custom icon entries, automatically registered when the plugin loads and unregistered if the plugin is disabled or removed in **Settings › Plugins**. All image paths must be relative to the plugin directory (absolute paths and `..` / escaping symlinks are rejected).
+
+| `plugin.json` field | `define-icon` option | Meaning |
+| --- | --- | --- |
+| `name` | positional `NAME` | Case-insensitive icon name (usable in `manifest.icon`, `set-buffer-icon`, and `new-buffer-menu`). |
+| `path` | positional `PATH` | Primary (and dark-theme) raster image path. |
+| `light` | `'light` | Optional light-theme image variant. |
+| `squircle` | `'squircle` | Apply the native 256×256 superellipse squircle mask (default `true` / `#t`). |
+| `modes` | `'modes` | Major or special mode names that automatically display this icon. |
+| `buffers` | `'buffers` | Buffer names or `*prefix-*` patterns matched automatically. |
+| `buffer_prefixes` | `'buffer-prefixes` | Case-insensitive buffer name prefixes matched automatically. |
+| `extensions` | `'extensions` | File extensions (with or without a leading `.`) matched automatically. |
+| `tier` | `'tier` | Optional title-bar tab visibility tier for matching buffers: `"primary"` (standalone tab), `"companion"` (auxiliary pane), or `"internal"` (hidden from standalone tabs; listed under the switcher's collapsible Special section). |
+
+#### Registering & overriding icons from Scheme
+
+Packages loaded via `init.scm` (or wanting dynamic control) can register icons and set per-buffer overrides directly in Scheme. Relative paths passed to `define-icon` resolve against `*package-directory*` while the plugin loads:
+
+```scheme
+(define-icon "foo" "assets/foo.png"
+  'light           "assets/foo-light.png"
+  'squircle        #t
+  'modes           '("foo-mode")
+  'buffers         '("*foo*" "*foo-*")
+  'buffer-prefixes '("*foo:")
+  'extensions      '("foo")
+  'tier            'primary)
+
+;; Per-buffer overrides (pass "" to clear and resume automatic detection):
+(set-buffer-icon "foo")           ; any built-in or custom icon name
+(set-buffer-tab-tier "companion") ; "primary", "companion", or "internal"
+
+;; Remove a registered custom icon or list all available icon names:
+(undefine-icon "foo")
+(tab-icon-names)
+```
+
+Custom icon names can also be referenced in `new-buffer-menu` entries alongside built-in names:
+
+```scheme
+(set-option "new-buffer-menu"
+  (append (default-new-buffer-menu)
+          (list 'separator
+                (list "Foo Dashboard" "foo" 'foo-open))))
+```
+
+### What you can do in the entry
 
 A minimal entry file:
 
@@ -221,8 +293,6 @@ A minimal entry file:
   (message "Hello from macros-foo!"))
 (define-key "fundamental" "ctrl-c f" 'foo-hello) ; optional default binding
 ```
-
-### What you can do in the entry
 
 The entry is `load`ed into the **shared global engine**, so it has the same API your `init.scm` does — `define-key`, `set-option`, `set-face`, `add-hook`, `register-command`, the buffer/point read bridges, `call-process`, tree-sitter and LSP requests, and everything else in the [Scripting](/docs/scripting) reference. Writing a package is writing config that happens to live in someone else's repo.
 
