@@ -415,6 +415,16 @@ impl TerminalSession {
         self.inner.with_terminal_locked(|t| t.snapshot(true))
     }
 
+    /// Captures an immutable [`TerminalSnapshot`] and atomically clears dirty-row damage flags.
+    pub fn take_snapshot(&self) -> TerminalSnapshot {
+        self.inner.with_terminal_locked(|t| t.take_snapshot(true))
+    }
+
+    /// Current monotonic state generation (increments on PTY output, scroll, resize, or theme change).
+    pub fn generation(&self) -> u64 {
+        self.inner.with_terminal_locked(|t| t.generation())
+    }
+
     pub fn snapshot_at_offset(&self, display_offset: usize) -> TerminalSnapshot {
         self.inner
             .with_terminal_locked(|t| t.snapshot_at_offset(display_offset))
@@ -446,6 +456,25 @@ impl TerminalSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f(&term, sel.as_ref())
+    }
+
+    /// Runs a mutable closure against the locked [`Terminal`] and current selection (used by
+    /// incremental renderers that consume dirty-row damage flags atomically with snapshot capture).
+    pub fn with_terminal_mut<R>(
+        &self,
+        f: impl FnOnce(&mut Terminal, Option<&TerminalSelection>) -> R,
+    ) -> R {
+        let mut term = self
+            .inner
+            .terminal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sel = self
+            .inner
+            .selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&mut term, sel.as_ref())
     }
 
     /// Returns the viewport row indices marked dirty since the last call and resets damage flags.

@@ -581,6 +581,19 @@ impl Terminal {
         self.build_live_snapshot()
     }
 
+    /// Produces an immutable [`TerminalSnapshot`] with current dirty-row damage flags and
+    /// atomically clears those flags on the active screen (unless the snapshot was served from
+    /// a Mode 2026 synchronized-output frozen frame).
+    pub fn take_snapshot(&mut self, respecting_sync_output: bool) -> TerminalSnapshot {
+        let is_frozen =
+            respecting_sync_output && self.modes.synchronized_output && self.frozen_sync.is_some();
+        let snap = self.snapshot(respecting_sync_output);
+        if !is_frozen {
+            self.active_screen_mut().clear_dirty_flags();
+        }
+        snap
+    }
+
     pub(crate) fn build_live_snapshot(&self) -> TerminalSnapshot {
         self.snapshot_at_offset(self.display_offset())
     }

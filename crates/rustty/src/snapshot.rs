@@ -52,6 +52,11 @@ impl TerminalSnapshot {
             .collect()
     }
 
+    /// Returns a per-row boolean mask (`0..rows`) indicating which viewport rows were marked dirty.
+    pub fn dirty_row_mask(&self) -> Vec<bool> {
+        self.lines.iter().map(|row| row.dirty).collect()
+    }
+
     /// Extracts the plain UTF-8 text of a viewport row (`0..rows`), trimming trailing spaces
     /// and including any `OSC 66` scaled text runs anchored on that row.
     pub fn row_text(&self, row: usize) -> String {
@@ -664,5 +669,18 @@ mod tests {
         assert_eq!(term.snapshot(false).row_text(0), "line-0");
         assert_eq!(term.snapshot(false).row_text(7), "line-7");
         assert_eq!(term.snapshot(false).row_text(9), "");
+    }
+
+    #[test]
+    fn take_snapshot_consumes_dirty_row_mask_atomically() {
+        let mut term = Terminal::new(20, 4, 100);
+        let first = term.take_snapshot(true);
+        assert_eq!(first.dirty_row_mask(), vec![true, true, true, true]);
+        assert!(term.dirty_rows().is_empty());
+
+        term.feed_str("\x1b[3;1HRow3");
+        let second = term.take_snapshot(true);
+        assert_eq!(second.dirty_row_mask(), vec![false, false, true, false]);
+        assert!(term.dirty_rows().is_empty());
     }
 }

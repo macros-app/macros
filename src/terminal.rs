@@ -292,6 +292,28 @@ pub enum TermLinkTarget {
 /// Cache key for decoded terminal images: `(image_id, (src_x, src_y, src_w, src_h))`.
 type ImageCacheKey = (u32, (u32, u32, u32, u32));
 
+/// Theme parameters that affect resolved terminal cell colors.
+type SnapshotThemeKey = (u32, u32, [u32; 16], bool);
+
+/// Cached per-row resolved terminal cells enabling zero-work snapshot reuse on unchanged frames
+/// and O(dirty_rows) incremental updates when only a subset of viewport rows changed.
+struct CachedTermSnapshot {
+    generation: u64,
+    display_offset: usize,
+    is_alternate_screen: bool,
+    was_sync_frozen: bool,
+    cols: usize,
+    rows: usize,
+    theme_key: SnapshotThemeKey,
+    palette: rustty::ColorPalette,
+    row_cells: Vec<Vec<TermCell>>,
+    row_scaled_texts: Vec<Vec<TermScaledText>>,
+    prompt_marks: Vec<Option<TermPromptMark>>,
+    row_line_sizes: Vec<TermLineSize>,
+    selection: Option<TermSelection>,
+    snapshot: TermSnapshot,
+}
+
 /// Decoded Kitty / iTerm2 Graphics image ready for GPUI painting, cached by `(id, crop, revision)`.
 struct CachedKittyImage {
     revision: u64,
@@ -397,6 +419,7 @@ pub struct Terminal {
     agent_uses_osc99: bool,
     image_cache: Mutex<HashMap<ImageCacheKey, CachedKittyImage>>,
     retired_images: Mutex<Vec<Arc<RenderImage>>>,
+    snapshot_cache: Mutex<Option<CachedTermSnapshot>>,
 }
 
 /// Build the initial environment map injected into every embedded terminal PTY.
@@ -563,6 +586,7 @@ impl Terminal {
             agent_uses_osc99: false,
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
+            snapshot_cache: Mutex::new(None),
         };
         term.record_foreground_command();
         term.sync_active_agent();
@@ -622,6 +646,7 @@ impl Terminal {
             agent_uses_osc99: false,
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
+            snapshot_cache: Mutex::new(None),
         }
     }
 
@@ -1277,6 +1302,9 @@ impl Terminal {
     /// / `default_bg` are the editor theme's terminal colors (`0xRRGGBB`), used
     /// for cells that reference the default foreground/background; `ansi` is the
     /// theme's 16 system colors (see [`DEFAULT_ANSI16`]).
+    ///
+    /// Reuses the cached snapshot when the terminal generation, theme, and selection
+    /// are unchanged, and otherwise re-resolves only rows marked dirty by `rustty`.
     pub fn snapshot(
         &self,
         default_fg: u32,
@@ -1287,147 +1315,120 @@ impl Terminal {
         let dfg = TerminalRgb::from_hex(default_fg);
         let dbg = TerminalRgb::from_hex(default_bg);
         let sys = ansi.map(TerminalRgb::from_hex);
+        let theme_key: SnapshotThemeKey = (default_fg, default_bg, *ansi, bold_is_bright);
 
-        self.session.with_terminal(|term, sel| {
-            let snap = term.snapshot(true);
-            let rows = snap.rows;
-            let cols = snap.cols;
+        self.session.with_terminal_mut(|term, sel| {
+            let live_gen = term.generation();
+            let live_offset = term.display_offset();
+            let is_sync_frozen = term.modes.synchronized_output;
+            let live_cols = term.cols();
+            let live_sb = term.active_screen().scrollback.len();
+            let live_vp_top = live_sb.saturating_sub(live_offset) as i32;
+            let live_selection = sel.and_then(|s| {
+                let (start, end) = s.resolved_range(live_cols)?;
+                Some(TermSelection {
+                    start_row: start.line as i32 - live_vp_top,
+                    start_col: start.col,
+                    end_row: end.line as i32 - live_vp_top,
+                    end_col: end.col,
+                    is_block: s.mode == SelectionMode::Block,
+                })
+            });
 
-            let mut cells = Vec::new();
-            let mut scaled_texts = Vec::new();
-            for (r, row) in snap.lines.iter().enumerate().take(rows) {
-                for (c, &cell) in row.cells.iter().enumerate().take(cols) {
-                    if cell.is_wide_spacer()
-                        || cell.is_scaled_spacer()
-                        || rustty::is_placeholder_cell(cell, &snap.graphemes)
-                    {
-                        continue;
-                    }
-                    let style = snap.styles.get(cell.style_id);
-                    let fg_color = resolve_bold_fg_color(
-                        style.foreground,
-                        style.flags.contains(StyleFlags::BOLD),
-                        bold_is_bright,
-                    );
-                    let mut fg_rgb = snap
-                        .palette
-                        .resolve_with_host_theme(fg_color, true, &sys, dfg, dbg);
-                    let mut bg_rgb = snap.palette.resolve_with_host_theme(
-                        style.background,
-                        false,
-                        &sys,
-                        dfg,
-                        dbg,
-                    );
-                    if style.flags.contains(StyleFlags::INVERSE) {
-                        std::mem::swap(&mut fg_rgb, &mut bg_rgb);
-                    }
-                    if style.flags.contains(StyleFlags::FAINT) {
-                        fg_rgb = fg_rgb.dim();
-                    }
-                    let paint_bg = bg_rgb != dbg;
-                    let underline_style = style.underline_style;
-                    let underline_color = if underline_style != TermUnderline::None
-                        && style.underline_color != TerminalColor::Default
-                    {
-                        Some(
-                            snap.palette
-                                .resolve_with_host_theme(
-                                    style.underline_color,
-                                    true,
-                                    &sys,
-                                    dfg,
-                                    dbg,
-                                )
-                                .to_hex(),
-                        )
-                    } else {
-                        None
-                    };
-                    let strikethrough = style.flags.contains(StyleFlags::STRIKETHROUGH);
-                    let has_hyperlink = cell.hyperlink_id != 0;
-
-                    if cell.is_scaled_lead() {
-                        if let Some(run) = snap.scaled_runs.get(cell.codepoint)
-                            && !style.flags.contains(StyleFlags::INVISIBLE)
-                        {
-                            let span_cols =
-                                (run.span_cols as usize).min(cols.saturating_sub(c)).max(1);
-                            let span_rows =
-                                (run.span_rows as usize).min(rows.saturating_sub(r)).max(1);
-                            scaled_texts.push(TermScaledText {
-                                row: r,
-                                col: c,
-                                span_cols,
-                                span_rows,
-                                text: run.text.clone(),
-                                font_scale: run.font_scale(),
-                                v_align: run.v_align,
-                                h_align: run.h_align,
-                                fg: fg_rgb.to_hex(),
-                                bg: paint_bg.then(|| bg_rgb.to_hex()),
-                                bold: style.flags.contains(StyleFlags::BOLD),
-                                italic: style.flags.contains(StyleFlags::ITALIC),
-                                underline_style,
-                                underline_color,
-                                strikethrough,
-                            });
-                        }
-                        continue;
-                    }
-
-                    let (ch, grapheme) =
-                        if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
-                            (' ', None)
-                        } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
-                            let cluster = snap.graphemes.get(cell.codepoint);
-                            let first = cluster.chars().next().unwrap_or(' ');
-                            let g = (cluster.chars().count() > 1).then(|| cluster.to_string());
-                            (first, g)
-                        } else {
-                            (char::from_u32(cell.codepoint).unwrap_or(' '), None)
-                        };
-
-                    if ch == ' '
-                        && grapheme.is_none()
-                        && !paint_bg
-                        && underline_style == TermUnderline::None
-                        && !strikethrough
-                        && !has_hyperlink
-                    {
-                        continue;
-                    }
-                    cells.push(TermCell {
-                        col: c,
-                        row: r,
-                        ch,
-                        grapheme,
-                        fg: fg_rgb.to_hex(),
-                        bg: paint_bg.then(|| bg_rgb.to_hex()),
-                        bold: style.flags.contains(StyleFlags::BOLD),
-                        italic: style.flags.contains(StyleFlags::ITALIC),
-                        underline_style,
-                        underline_color,
-                        strikethrough,
-                        has_hyperlink,
-                        wide: cell.is_wide(),
-                    });
-                }
+            let mut snap_cache_guard = self.snapshot_cache.lock().unwrap();
+            if let Some(ref cached) = *snap_cache_guard
+                && cached.generation == live_gen
+                && cached.display_offset == live_offset
+                && cached.was_sync_frozen == is_sync_frozen
+                && cached.theme_key == theme_key
+                && cached.selection == live_selection
+            {
+                return cached.snapshot.clone();
             }
 
-            let prompt_marks: Vec<Option<TermPromptMark>> = snap
-                .lines
-                .iter()
-                .take(rows)
-                .map(|row| match row.prompt_mark {
+            let snap = term.take_snapshot(true);
+            let rows = snap.rows;
+            let cols = snap.cols;
+            let viewport_top = snap.scrollback_count.saturating_sub(snap.display_offset) as i32;
+            let selection = sel.and_then(|s| {
+                let (start, end) = s.resolved_range(cols)?;
+                Some(TermSelection {
+                    start_row: start.line as i32 - viewport_top,
+                    start_col: start.col,
+                    end_row: end.line as i32 - viewport_top,
+                    end_col: end.col,
+                    is_block: s.mode == SelectionMode::Block,
+                })
+            });
+
+            let can_incremental = snap_cache_guard.as_ref().is_some_and(|c| {
+                c.cols == cols
+                    && c.rows == rows
+                    && c.display_offset == snap.display_offset
+                    && c.is_alternate_screen == snap.is_alternate_screen
+                    && c.theme_key == theme_key
+                    && c.palette == snap.palette
+                    && !is_sync_frozen
+                    && !c.was_sync_frozen
+                    && snap.display_offset == 0
+            });
+
+            let (mut row_cells, mut row_scaled_texts, mut prompt_marks, mut row_line_sizes) =
+                if can_incremental {
+                    let prev = snap_cache_guard.take().unwrap();
+                    (
+                        prev.row_cells,
+                        prev.row_scaled_texts,
+                        prev.prompt_marks,
+                        prev.row_line_sizes,
+                    )
+                } else {
+                    (
+                        vec![Vec::new(); rows],
+                        vec![Vec::new(); rows],
+                        vec![None; rows],
+                        vec![TermLineSize::Single; rows],
+                    )
+                };
+
+            for (r, row) in snap.lines.iter().enumerate().take(rows) {
+                if can_incremental && !row.dirty {
+                    continue;
+                }
+                resolve_viewport_row(
+                    r,
+                    row,
+                    cols,
+                    rows,
+                    &snap,
+                    &sys,
+                    dfg,
+                    dbg,
+                    bold_is_bright,
+                    &mut row_cells[r],
+                    &mut row_scaled_texts[r],
+                );
+                prompt_marks[r] = match row.prompt_mark {
                     Some(PromptMark::PromptStart) => match row.command_exit_code {
                         Some(0) => Some(TermPromptMark::Success),
                         Some(code) => Some(TermPromptMark::Failure(code)),
                         None => Some(TermPromptMark::Prompt),
                     },
                     _ => None,
-                })
-                .collect();
+                };
+                row_line_sizes[r] = row.line_size;
+            }
+
+            let total_cells: usize = row_cells.iter().map(Vec::len).sum();
+            let mut cells = Vec::with_capacity(total_cells);
+            for rc in &row_cells {
+                cells.extend(rc.iter().cloned());
+            }
+            let total_scaled: usize = row_scaled_texts.iter().map(Vec::len).sum();
+            let mut scaled_texts = Vec::with_capacity(total_scaled);
+            for rs in &row_scaled_texts {
+                scaled_texts.extend(rs.iter().cloned());
+            }
 
             let cursor = if !snap.cursor.visible {
                 None
@@ -1444,18 +1445,6 @@ impl Terminal {
                     None
                 }
             };
-
-            let viewport_top = snap.scrollback_count.saturating_sub(snap.display_offset) as i32;
-            let selection = sel.and_then(|s| {
-                let (start, end) = s.resolved_range(cols)?;
-                Some(TermSelection {
-                    start_row: start.line as i32 - viewport_top,
-                    start_col: start.col,
-                    end_row: end.line as i32 - viewport_top,
-                    end_col: end.col,
-                    is_block: s.mode == SelectionMode::Block,
-                })
-            });
 
             // Sync Kitty / iTerm2 Graphics image cache and resolve visible placements.
             let mut images = Vec::new();
@@ -1545,27 +1534,161 @@ impl Terminal {
                 }
             }
 
-            let row_line_sizes: Vec<TermLineSize> = snap
-                .lines
-                .iter()
-                .take(rows)
-                .map(|row| row.line_size)
-                .collect();
-
-            TermSnapshot {
+            let out = TermSnapshot {
                 cols,
                 rows,
                 cells,
-                row_line_sizes,
+                row_line_sizes: row_line_sizes.clone(),
                 scaled_texts,
                 cursor,
                 selection,
-                prompt_marks,
+                prompt_marks: prompt_marks.clone(),
                 images,
                 display_offset: snap.display_offset,
                 scrollback_count: snap.scrollback_count,
-            }
+            };
+
+            *snap_cache_guard = Some(CachedTermSnapshot {
+                generation: live_gen,
+                display_offset: snap.display_offset,
+                is_alternate_screen: snap.is_alternate_screen,
+                was_sync_frozen: is_sync_frozen,
+                cols,
+                rows,
+                theme_key,
+                palette: snap.palette,
+                row_cells,
+                row_scaled_texts,
+                prompt_marks,
+                row_line_sizes,
+                selection,
+                snapshot: out.clone(),
+            });
+
+            out
         })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_viewport_row(
+    r: usize,
+    row: &rustty::GridRow,
+    cols: usize,
+    rows: usize,
+    snap: &rustty::TerminalSnapshot,
+    sys: &[TerminalRgb; 16],
+    dfg: TerminalRgb,
+    dbg: TerminalRgb,
+    bold_is_bright: bool,
+    out_cells: &mut Vec<TermCell>,
+    out_scaled: &mut Vec<TermScaledText>,
+) {
+    out_cells.clear();
+    out_scaled.clear();
+    for (c, &cell) in row.cells.iter().enumerate().take(cols) {
+        if cell.is_wide_spacer()
+            || cell.is_scaled_spacer()
+            || rustty::is_placeholder_cell(cell, &snap.graphemes)
+        {
+            continue;
+        }
+        let style = snap.styles.get(cell.style_id);
+        let fg_color = resolve_bold_fg_color(
+            style.foreground,
+            style.flags.contains(StyleFlags::BOLD),
+            bold_is_bright,
+        );
+        let mut fg_rgb = snap
+            .palette
+            .resolve_with_host_theme(fg_color, true, sys, dfg, dbg);
+        let mut bg_rgb =
+            snap.palette
+                .resolve_with_host_theme(style.background, false, sys, dfg, dbg);
+        if style.flags.contains(StyleFlags::INVERSE) {
+            std::mem::swap(&mut fg_rgb, &mut bg_rgb);
+        }
+        if style.flags.contains(StyleFlags::FAINT) {
+            fg_rgb = fg_rgb.dim();
+        }
+        let paint_bg = bg_rgb != dbg;
+        let underline_style = style.underline_style;
+        let underline_color = if underline_style != TermUnderline::None
+            && style.underline_color != TerminalColor::Default
+        {
+            Some(
+                snap.palette
+                    .resolve_with_host_theme(style.underline_color, true, sys, dfg, dbg)
+                    .to_hex(),
+            )
+        } else {
+            None
+        };
+        let strikethrough = style.flags.contains(StyleFlags::STRIKETHROUGH);
+        let has_hyperlink = cell.hyperlink_id != 0;
+
+        if cell.is_scaled_lead() {
+            if let Some(run) = snap.scaled_runs.get(cell.codepoint)
+                && !style.flags.contains(StyleFlags::INVISIBLE)
+            {
+                let span_cols = (run.span_cols as usize).min(cols.saturating_sub(c)).max(1);
+                let span_rows = (run.span_rows as usize).min(rows.saturating_sub(r)).max(1);
+                out_scaled.push(TermScaledText {
+                    row: r,
+                    col: c,
+                    span_cols,
+                    span_rows,
+                    text: run.text.clone(),
+                    font_scale: run.font_scale(),
+                    v_align: run.v_align,
+                    h_align: run.h_align,
+                    fg: fg_rgb.to_hex(),
+                    bg: paint_bg.then(|| bg_rgb.to_hex()),
+                    bold: style.flags.contains(StyleFlags::BOLD),
+                    italic: style.flags.contains(StyleFlags::ITALIC),
+                    underline_style,
+                    underline_color,
+                    strikethrough,
+                });
+            }
+            continue;
+        }
+
+        let (ch, grapheme) = if cell.is_empty() || style.flags.contains(StyleFlags::INVISIBLE) {
+            (' ', None)
+        } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+            let cluster = snap.graphemes.get(cell.codepoint);
+            let first = cluster.chars().next().unwrap_or(' ');
+            let g = (cluster.chars().count() > 1).then(|| cluster.to_string());
+            (first, g)
+        } else {
+            (char::from_u32(cell.codepoint).unwrap_or(' '), None)
+        };
+
+        if ch == ' '
+            && grapheme.is_none()
+            && !paint_bg
+            && underline_style == TermUnderline::None
+            && !strikethrough
+            && !has_hyperlink
+        {
+            continue;
+        }
+        out_cells.push(TermCell {
+            col: c,
+            row: r,
+            ch,
+            grapheme,
+            fg: fg_rgb.to_hex(),
+            bg: paint_bg.then(|| bg_rgb.to_hex()),
+            bold: style.flags.contains(StyleFlags::BOLD),
+            italic: style.flags.contains(StyleFlags::ITALIC),
+            underline_style,
+            underline_color,
+            strikethrough,
+            has_hyperlink,
+            wide: cell.is_wide(),
+        });
     }
 }
 
@@ -2039,6 +2162,7 @@ pub(crate) fn split_path_line_col(token: &str) -> (&str, Option<usize>, Option<u
 
 /// A plain-data render snapshot of the visible terminal grid — decoupled from
 /// the backend so `element/terminal.rs` stays backend-agnostic.
+#[derive(Clone)]
 pub struct TermSnapshot {
     pub cols: usize,
     pub rows: usize,
@@ -2063,6 +2187,7 @@ pub struct TermSnapshot {
 }
 
 /// One Kitty `OSC 66` scaled text block anchored at `(row, col)` spanning `span_cols × span_rows`.
+#[derive(Clone)]
 pub struct TermScaledText {
     pub row: usize,
     pub col: usize,
@@ -2093,6 +2218,7 @@ pub struct TermSelection {
 }
 
 /// One drawable terminal cell at grid position `(col, row)`.
+#[derive(Clone)]
 pub struct TermCell {
     pub col: usize,
     pub row: usize,
@@ -2116,6 +2242,7 @@ pub struct TermCell {
     pub wide: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct TermCursor {
     pub col: usize,
     pub row: usize,

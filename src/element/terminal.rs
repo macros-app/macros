@@ -1,5 +1,7 @@
 //! [`TerminalElement`]: the GPUI element that draws an embedded terminal.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -82,7 +84,7 @@ pub struct TerminalPrepaint {
     glyph_quads: Vec<PaintQuad>,
     /// Procedurally rendered box-drawing arcs and diagonals.
     glyph_paths: Vec<(Path<Pixels>, Hsla)>,
-    rows: Vec<(ShapedLine, Point<Pixels>)>,
+    rows: Vec<(Arc<ShapedLine>, Point<Pixels>)>,
     /// Clipped scaled text runs (`DECDHL` top/bottom halves and Kitty `OSC 66` scaled text blocks).
     clipped_rows: Vec<(Bounds<Pixels>, ShapedLine, Point<Pixels>, Pixels)>,
     /// Custom underline quads (`Double`, `Dotted`, `Dashed`) not covered by GPUI's `UnderlineStyle`.
@@ -483,7 +485,7 @@ impl Element for TerminalElement {
                                     glyph_lh,
                                 ));
                             } else {
-                                shaped_rows.push((shaped, point(cell_x, y)));
+                                shaped_rows.push((Arc::new(shaped), point(cell_x, y)));
                             }
                         }
                         continue;
@@ -501,9 +503,92 @@ impl Element for TerminalElement {
                                 .push(PaintQuad::new(cell_bounds).background(Hsla::from(rgb(bg))));
                         }
                     }
-                    // Build the row as grid-anchored segments of styled runs.
+
+                    let row_hover =
+                        hover_link.and_then(|(hr, c0, c1)| (hr == r).then_some((c0, c1)));
+                    let row_hash = hash_terminal_row(row_cells, row_hover);
+                    let cache_cfg = ShapeCacheConfig {
+                        cols,
+                        font_family: term_font.family.clone(),
+                        font_size_bits: f32::from(font_size).to_bits(),
+                        default_fg: dfg,
+                    };
+
+                    // Emit custom underline decorations and procedural box/block glyphs for this
+                    // row (fast pure-Rust geometry), while checking if shaped text segments can
+                    // be reused verbatim from the per-row shaping cache.
+                    let cached_segments = lookup_cached_shaped_row(id, &cache_cfg, r, row_hash);
+                    if let Some(segments) = cached_segments {
+                        for (c, cell) in row_cells.iter().enumerate() {
+                            let hovered = row_hover.is_some_and(|(c0, c1)| c >= c0 && c <= c1);
+                            let (ch, color, ul_style, ul_color, wide, grapheme_str) = match cell {
+                                Some(cell) => {
+                                    let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                                    let fg = Hsla::from(rgb(cell.fg));
+                                    let ul_col = cell
+                                        .underline_color
+                                        .map(|hex| Hsla::from(rgb(hex)))
+                                        .unwrap_or(fg);
+                                    let eff_ul = if hovered {
+                                        TermUnderline::Single
+                                    } else if cell.underline_style != TermUnderline::None {
+                                        cell.underline_style
+                                    } else if cell.has_hyperlink {
+                                        TermUnderline::Dotted
+                                    } else {
+                                        TermUnderline::None
+                                    };
+                                    (ch, fg, eff_ul, ul_col, cell.wide, cell.grapheme.as_deref())
+                                }
+                                None => (
+                                    ' ',
+                                    default_fg,
+                                    if hovered {
+                                        TermUnderline::Single
+                                    } else {
+                                        TermUnderline::None
+                                    },
+                                    default_fg,
+                                    false,
+                                    None,
+                                ),
+                            };
+                            let cell_w = if wide { em * 2. } else { em };
+                            let cell_x = origin_x + em * c as f32;
+                            emit_custom_underline(
+                                ul_style,
+                                ul_color,
+                                cell_x,
+                                y,
+                                cell_w,
+                                line_height,
+                                &mut decorations,
+                            );
+                            if grapheme_str.is_none() && ch != ' ' {
+                                let span = if wide { 2 } else { 1 };
+                                let cell_bounds = cell_grid.cell_bounds(r, c, span);
+                                emit_procedural_glyph(
+                                    ch,
+                                    cell_bounds,
+                                    color,
+                                    font_size,
+                                    scale,
+                                    &mut glyph_quads,
+                                    &mut glyph_paths,
+                                );
+                            }
+                        }
+                        for (seg_col, shaped) in segments {
+                            shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
+                        }
+                        continue;
+                    }
+
+                    // Cache miss: build the row as grid-anchored segments of styled runs and
+                    // store the resulting `Arc<ShapedLine>` segments for future frames.
                     let mut text = String::with_capacity(cols);
                     let mut runs: Vec<TextRun> = Vec::with_capacity(cols);
+                    let mut row_segments: Vec<(usize, Arc<ShapedLine>)> = Vec::with_capacity(2);
                     let mut seg_col = 0usize;
                     let mut skip_spacer = false;
                     for (c, cell) in row_cells.iter().enumerate() {
@@ -512,8 +597,7 @@ impl Element for TerminalElement {
                             seg_col = c + 1;
                             continue;
                         }
-                        let hovered =
-                            hover_link.is_some_and(|(hr, c0, c1)| hr == r && c >= c0 && c <= c1);
+                        let hovered = row_hover.is_some_and(|(c0, c1)| c >= c0 && c <= c1);
                         let (ch, color, bold, italic, ul_style, ul_color, strikethrough) =
                             match cell {
                                 Some(cell) => {
@@ -571,49 +655,17 @@ impl Element for TerminalElement {
                                 color: Some(ul_color),
                                 wavy: true,
                             }),
-                            TermUnderline::Double => {
-                                let y1 = y + line_height - px(3.);
-                                let y2 = y + line_height - px(1.);
-                                decorations.push(
-                                    PaintQuad::new(Bounds::new(
-                                        point(cell_x, y1),
-                                        size(cell_w, px(1.)),
-                                    ))
-                                    .background(ul_color),
-                                );
-                                decorations.push(
-                                    PaintQuad::new(Bounds::new(
-                                        point(cell_x, y2),
-                                        size(cell_w, px(1.)),
-                                    ))
-                                    .background(ul_color),
-                                );
-                                None
-                            }
-                            TermUnderline::Dotted => {
-                                let uy = y + line_height - px(1.5);
-                                let mut dx = px(0.);
-                                while dx + px(1.5) <= cell_w {
-                                    decorations.push(
-                                        PaintQuad::new(Bounds::new(
-                                            point(cell_x + dx, uy),
-                                            size(px(1.5), px(1.)),
-                                        ))
-                                        .background(ul_color),
-                                    );
-                                    dx += px(3.5);
-                                }
-                                None
-                            }
-                            TermUnderline::Dashed => {
-                                let uy = y + line_height - px(1.5);
-                                let dash_w = (cell_w * 0.6).max(px(2.));
-                                decorations.push(
-                                    PaintQuad::new(Bounds::new(
-                                        point(cell_x + (cell_w - dash_w) * 0.5, uy),
-                                        size(dash_w, px(1.)),
-                                    ))
-                                    .background(ul_color),
+                            TermUnderline::Double
+                            | TermUnderline::Dotted
+                            | TermUnderline::Dashed => {
+                                emit_custom_underline(
+                                    ul_style,
+                                    ul_color,
+                                    cell_x,
+                                    y,
+                                    cell_w,
+                                    line_height,
+                                    &mut decorations,
                                 );
                                 None
                             }
@@ -661,11 +713,12 @@ impl Element for TerminalElement {
                             // fallback fonts with non-`em` advances never drift
                             // subsequent columns off the monospace grid.
                             if !text.is_empty() {
-                                let shaped = window.text_system().shape_line(
+                                let shaped = Arc::new(window.text_system().shape_line(
                                     SharedString::from(std::mem::take(&mut text)),
                                     font_size,
                                     &std::mem::take(&mut runs),
-                                );
+                                ));
+                                row_segments.push((seg_col, Arc::clone(&shaped)));
                                 shaped_rows
                                     .push((shaped, point(origin_x + em * seg_col as f32, y)));
                             }
@@ -673,10 +726,12 @@ impl Element for TerminalElement {
                                 Some(s) => SharedString::from(s.to_string()),
                                 None => SharedString::from(display_ch.to_string()),
                             };
-                            let shaped =
-                                window
-                                    .text_system()
-                                    .shape_line(cell_text, font_size, &[run]);
+                            let shaped = Arc::new(window.text_system().shape_line(
+                                cell_text,
+                                font_size,
+                                &[run],
+                            ));
+                            row_segments.push((c, Arc::clone(&shaped)));
                             shaped_rows.push((shaped, point(origin_x + em * c as f32, y)));
                             if wide {
                                 skip_spacer = true;
@@ -690,13 +745,15 @@ impl Element for TerminalElement {
                         }
                     }
                     if !text.is_empty() {
-                        let shaped = window.text_system().shape_line(
+                        let shaped = Arc::new(window.text_system().shape_line(
                             SharedString::from(text),
                             font_size,
                             &runs,
-                        );
+                        ));
+                        row_segments.push((seg_col, Arc::clone(&shaped)));
                         shaped_rows.push((shaped, point(origin_x + em * seg_col as f32, y)));
                     }
+                    store_cached_shaped_row(id, cache_cfg, rows, r, row_hash, row_segments);
                 }
             }
 
@@ -965,6 +1022,174 @@ fn hsla_to_rgb_u32(color: Hsla) -> u32 {
     (to_u8(rgba.color.red) << 16) | (to_u8(rgba.color.green) << 8) | to_u8(rgba.color.blue)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ShapeCacheConfig {
+    cols: usize,
+    font_family: SharedString,
+    font_size_bits: u32,
+    default_fg: u32,
+}
+
+struct CachedShapedRow {
+    hash: u64,
+    segments: Vec<(usize, Arc<ShapedLine>)>,
+}
+
+struct TerminalRowShapeCache {
+    config: ShapeCacheConfig,
+    rows: Vec<Option<CachedShapedRow>>,
+}
+
+const MAX_CACHED_TERMINALS: usize = 64;
+
+thread_local! {
+    static ROW_SHAPE_CACHE: RefCell<HashMap<u64, TerminalRowShapeCache>> =
+        RefCell::new(HashMap::new());
+}
+
+fn lookup_cached_shaped_row(
+    term_id: u64,
+    cfg: &ShapeCacheConfig,
+    row: usize,
+    row_hash: u64,
+) -> Option<Vec<(usize, Arc<ShapedLine>)>> {
+    ROW_SHAPE_CACHE.with(|cache| {
+        let map = cache.borrow();
+        let entry = map.get(&term_id)?;
+        if entry.config != *cfg {
+            return None;
+        }
+        let cached = entry.rows.get(row)?.as_ref()?;
+        (cached.hash == row_hash).then(|| cached.segments.clone())
+    })
+}
+
+fn store_cached_shaped_row(
+    term_id: u64,
+    cfg: ShapeCacheConfig,
+    total_rows: usize,
+    row: usize,
+    row_hash: u64,
+    segments: Vec<(usize, Arc<ShapedLine>)>,
+) {
+    ROW_SHAPE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_CACHED_TERMINALS && !map.contains_key(&term_id) {
+            map.clear();
+        }
+        let entry = map.entry(term_id).or_insert_with(|| TerminalRowShapeCache {
+            config: cfg.clone(),
+            rows: Vec::new(),
+        });
+        if entry.config != cfg {
+            entry.config = cfg;
+            entry.rows.clear();
+        }
+        if entry.rows.len() != total_rows {
+            entry.rows.resize_with(total_rows, || None);
+        }
+        if let Some(slot) = entry.rows.get_mut(row) {
+            *slot = Some(CachedShapedRow {
+                hash: row_hash,
+                segments,
+            });
+        }
+    });
+}
+
+fn emit_custom_underline(
+    ul_style: TermUnderline,
+    ul_color: Hsla,
+    cell_x: Pixels,
+    y: Pixels,
+    cell_w: Pixels,
+    line_height: Pixels,
+    decorations: &mut Vec<PaintQuad>,
+) {
+    match ul_style {
+        TermUnderline::Double => {
+            let y1 = y + line_height - px(3.);
+            let y2 = y + line_height - px(1.);
+            decorations.push(
+                PaintQuad::new(Bounds::new(point(cell_x, y1), size(cell_w, px(1.))))
+                    .background(ul_color),
+            );
+            decorations.push(
+                PaintQuad::new(Bounds::new(point(cell_x, y2), size(cell_w, px(1.))))
+                    .background(ul_color),
+            );
+        }
+        TermUnderline::Dotted => {
+            let uy = y + line_height - px(1.5);
+            let mut dx = px(0.);
+            while dx + px(1.5) <= cell_w {
+                decorations.push(
+                    PaintQuad::new(Bounds::new(point(cell_x + dx, uy), size(px(1.5), px(1.))))
+                        .background(ul_color),
+                );
+                dx += px(3.5);
+            }
+        }
+        TermUnderline::Dashed => {
+            let uy = y + line_height - px(1.5);
+            let dash_w = (cell_w * 0.6).max(px(2.));
+            decorations.push(
+                PaintQuad::new(Bounds::new(
+                    point(cell_x + (cell_w - dash_w) * 0.5, uy),
+                    size(dash_w, px(1.)),
+                ))
+                .background(ul_color),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn hash_terminal_row(
+    row_cells: &[Option<&crate::terminal::TermCell>],
+    row_hover: Option<(usize, usize)>,
+) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    #[inline(always)]
+    fn mix(mut h: u64, v: u64) -> u64 {
+        h ^= v;
+        h.wrapping_mul(FNV_PRIME)
+    }
+
+    let mut h = mix(FNV_OFFSET, row_cells.len() as u64);
+    if let Some((c0, c1)) = row_hover {
+        h = mix(h, 0xFFFF_FFFF);
+        h = mix(h, c0 as u64);
+        h = mix(h, c1 as u64);
+    }
+    for (c, cell) in row_cells.iter().enumerate() {
+        let Some(cell) = cell else {
+            continue;
+        };
+        h = mix(h, c as u64);
+        h = mix(h, cell.ch as u64);
+        h = mix(h, u64::from(cell.fg));
+        let attr = u64::from(cell.bold)
+            | (u64::from(cell.italic) << 1)
+            | (u64::from(cell.strikethrough) << 2)
+            | (u64::from(cell.has_hyperlink) << 3)
+            | (u64::from(cell.wide) << 4)
+            | (u64::from(cell.underline_style as u8) << 5);
+        h = mix(h, attr);
+        if let Some(ul) = cell.underline_color {
+            h = mix(h, u64::from(ul) | (1u64 << 32));
+        }
+        if let Some(ref g) = cell.grapheme {
+            for &b in g.as_bytes() {
+                h = mix(h, u64::from(b));
+            }
+            h = mix(h, 0xFF00);
+        }
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,5 +1218,37 @@ mod tests {
             terminal_selection_spans(&sel(8, 2, 20, 4), 10, 80),
             vec![(8, 2, 79), (9, 0, 79)]
         );
+    }
+
+    #[test]
+    fn row_hash_detects_text_style_and_hover_changes() {
+        use crate::terminal::TermCell;
+        let base = TermCell {
+            col: 0,
+            row: 0,
+            ch: 'a',
+            grapheme: None,
+            fg: 0xECEFF4,
+            bg: None,
+            bold: false,
+            italic: false,
+            underline_style: TermUnderline::None,
+            underline_color: None,
+            strikethrough: false,
+            has_hyperlink: false,
+            wide: false,
+        };
+        let row_a = [Some(&base), None];
+        let h_base = hash_terminal_row(&row_a, None);
+        assert_eq!(h_base, hash_terminal_row(&row_a, None));
+        assert_ne!(h_base, hash_terminal_row(&row_a, Some((0, 0))));
+
+        let mut bold_cell = base.clone();
+        bold_cell.bold = true;
+        assert_ne!(h_base, hash_terminal_row(&[Some(&bold_cell), None], None));
+
+        let mut other_char = base.clone();
+        other_char.ch = 'b';
+        assert_ne!(h_base, hash_terminal_row(&[Some(&other_char), None], None));
     }
 }
