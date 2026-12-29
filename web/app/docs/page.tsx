@@ -3,6 +3,7 @@ import Link from "next/link";
 import { NAV_GROUPS } from "@/lib/docs";
 import { JsonLd } from "../components/JsonLd";
 import {
+  DOCS_OG_IMAGE,
   SITE_URL,
   breadcrumbJsonLd,
   buildPageMetadata,
@@ -15,6 +16,7 @@ export const metadata: Metadata = buildPageMetadata({
     "Documentation for Macros — install, configure, and master the editor's native buffers, Emacs/Evil/Helix modes, MCP server, and R7RS Scheme API.",
   pathname: "/docs",
   markdownAlternate: "/llms.txt",
+  image: DOCS_OG_IMAGE,
 });
 
 export default function DocsOverview() {

@@ -12,11 +12,25 @@ export const REPO_URL = "https://github.com/macros-app/macros";
 export const DOWNLOAD_BASE = "https://downloads.macros.dev";
 export const APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || "0.1.0";
 
-export const OG_IMAGE = {
+export type OgImage = {
+  url: string;
+  width: number;
+  height: number;
+  alt: string;
+};
+
+export const OG_IMAGE: OgImage = {
   url: "/og.png",
   width: 1200,
   height: 630,
-  alt: "Macros — Emacs ideas, a modern engine. An Emacs-style editor in Rust, scripted in R7RS Scheme.",
+  alt: "Macros — Emacs ideas, a modern engine. GPU-rendered code editor in Rust with JIT R7RS Scheme, native buffers, and AI text dashboards.",
+};
+
+export const DOCS_OG_IMAGE: OgImage = {
+  url: "/og-docs.png",
+  width: 1200,
+  height: 630,
+  alt: "Macros Documentation — Guides for native buffers, Emacs, Evil, and Helix keybindings, MCP server, and the R7RS Scheme API.",
 };
 
 /**
@@ -46,6 +60,7 @@ export type PageMetadataOptions = {
   type?: "website" | "article";
   publishedTime?: string;
   markdownAlternate?: string;
+  image?: OgImage;
 };
 
 /**
@@ -59,6 +74,7 @@ export function buildPageMetadata({
   type = "website",
   publishedTime,
   markdownAlternate,
+  image = OG_IMAGE,
 }: PageMetadataOptions): Metadata {
   const url = canonicalUrl(pathname);
   const fullTitle = `${title} — ${SITE_NAME}`;
@@ -79,14 +95,14 @@ export function buildPageMetadata({
       title: fullTitle,
       description,
       url,
-      images: [OG_IMAGE],
+      images: [image],
       ...(type === "article" && publishedTime ? { publishedTime } : {}),
     },
     twitter: {
       card: "summary_large_image",
       title: fullTitle,
       description,
-      images: [OG_IMAGE],
+      images: [image],
     },
   };
 }

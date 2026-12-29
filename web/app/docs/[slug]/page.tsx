@@ -10,6 +10,7 @@ import {
 } from "@/lib/docs";
 import { JsonLd } from "../../components/JsonLd";
 import {
+  DOCS_OG_IMAGE,
   SITE_NAME,
   SITE_URL,
   breadcrumbJsonLd,
@@ -37,6 +38,10 @@ export async function generateMetadata({
     pathname: `/docs/${slug}`,
     type: "article",
     markdownAlternate: `/docs/${slug}.md`,
+    image: {
+      ...DOCS_OG_IMAGE,
+      alt: `${doc.title} — Macros Documentation`,
+    },
   });
 }
 
