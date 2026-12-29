@@ -624,14 +624,22 @@ fn parse_standalone_image(trimmed: &str) -> Option<(String, String)> {
     }
     let alt = rest[..close_bracket].to_string();
     let raw_src = rest[close_bracket + 2..rest.len() - 1].trim();
-    // Strip optional title `"title"` after URL.
-    let src = raw_src
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches('<')
-        .trim_matches('>')
-        .to_string();
+    if raw_src.is_empty() {
+        return None;
+    }
+    // CommonMark angle-bracket destination (`<path with spaces.png>`), which
+    // may be followed by whitespace and an optional title (`"title"`).
+    let src = if let Some(after_open) = raw_src.strip_prefix('<') {
+        let close_angle = after_open.find('>')?;
+        let trailing = &after_open[close_angle + 1..];
+        if !trailing.is_empty() && !trailing.starts_with(char::is_whitespace) {
+            return None;
+        }
+        after_open[..close_angle].to_string()
+    } else {
+        // Strip optional title `"title"` after URL.
+        raw_src.split_whitespace().next().unwrap_or("").to_string()
+    };
     if src.is_empty() {
         return None;
     }
@@ -1010,6 +1018,37 @@ mod tests {
         assert_eq!(spans[2].meta.as_deref(), Some("https://macros.dev"));
         assert_eq!(spans[3].kind, InlineKind::FootnoteRef);
         assert_eq!(spans[3].meta.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn parses_standalone_images_including_angle_bracket_paths_with_spaces() {
+        let doc = "\
+![](images/plain.png)
+
+![Caption](<./Screenshot 2026-12-28 at 10.58\u{202f}PM.png>)
+
+![Titled](<assets/my chart (1).webp> \"Quarterly\")
+
+![With title](hero.jpg \"Hero\")
+";
+        let parsed = parse_markdown(doc);
+        let imgs: Vec<(&str, &str)> = parsed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ProseBlock::Image { alt, src, .. } => Some((alt.as_str(), src.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            imgs,
+            vec![
+                ("", "images/plain.png"),
+                ("Caption", "./Screenshot 2026-12-28 at 10.58\u{202f}PM.png"),
+                ("Titled", "assets/my chart (1).webp"),
+                ("With title", "hero.jpg"),
+            ]
+        );
     }
 
     #[test]
