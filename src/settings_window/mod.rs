@@ -3605,4 +3605,75 @@ mod tests {
             &crate::runtime::config_directory(),
         ));
     }
+
+    #[gpui::test]
+    fn show_welcome_screen_defaults_on_and_startup_buffer_defaults_empty(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        ws.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("init") {
+                w.eval(src, cx);
+            }
+            w.mark_config_loaded(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let opts = cx.global::<Settings>().snapshot();
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.builtin_options = opts;
+            });
+        });
+
+        // Defaults: welcome screen on, default buffer empty.
+        cx.update(|cx| {
+            assert!(cx.global::<Settings>().show_welcome_screen());
+            assert_eq!(cx.global::<Settings>().startup_buffer(), "empty");
+            assert!(
+                !cx.global::<GuiSettingsState>()
+                    .is_option_modified("show-welcome-screen")
+            );
+        });
+
+        // Opening General settings renders cleanly.
+        cx.update(|cx| open_settings_window_tab(SettingsTab::General, cx));
+        cx.run_until_parked();
+
+        // Toggling off via Settings updates Settings and marks modified.
+        cx.update(|cx| {
+            apply_option_all_windows("show-welcome-screen", OptionValue::Bool(false), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!cx.global::<Settings>().show_welcome_screen());
+            assert!(
+                cx.global::<GuiSettingsState>()
+                    .is_option_modified("show-welcome-screen")
+            );
+        });
+
+        // Resetting restores built-in default (on).
+        cx.update(|cx| reset_option_all_windows("show-welcome-screen", cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.global::<Settings>().show_welcome_screen());
+            assert!(
+                !cx.global::<GuiSettingsState>()
+                    .is_option_modified("show-welcome-screen")
+            );
+        });
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
 }

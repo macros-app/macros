@@ -2169,6 +2169,13 @@ mod startup_buffer {
     /// real pre-hook state.
     fn engine() -> (ScriptEngine, UnboundedReceiver<ScriptOutcome>) {
         let (engine, rx) = ScriptEngine::new();
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(true)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("empty".to_string()),
+            ),
+        ]));
         engine.set_snapshot(EditorSnapshot {
             name: "*scratch*".to_string(),
             directory: "/tmp/proj".to_string(),
@@ -2231,14 +2238,15 @@ mod startup_buffer {
     fn startup_buffer_honors_option_and_skips_when_files_or_restored_buffer_present() {
         let (engine, _rx) = engine();
 
-        // Default ("welcome") renders `*welcome*` without spawning a terminal.
+        // Default (`show-welcome-screen = #t`, `startup-buffer = "empty"`)
+        // renders `*welcome*` without spawning a terminal.
         let out = engine.eval("(startup-open-initial-buffer)").unwrap();
         assert!(
             out.commands.iter().any(|c| matches!(
                 c,
                 EditorCommand::RenderBuffer { name, .. } if name == "*welcome*"
             )),
-            "expected default startup-buffer to render *welcome*: {:?}",
+            "expected default show-welcome-screen=#t to render *welcome*: {:?}",
             out.commands
         );
         assert!(
@@ -2248,11 +2256,49 @@ mod startup_buffer {
             "welcome mode should not spawn a terminal"
         );
 
-        // Explicit "terminal" opens an auto-named terminal in the project/buffer directory.
-        engine.set_options(std::collections::HashMap::from([(
-            "startup-buffer".to_string(),
-            OptionValue::Str("terminal".to_string()),
-        )]));
+        // Even with `startup-buffer = "terminal"`, `show-welcome-screen = #t`
+        // still opens `*welcome*` on startup.
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(true)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("terminal".to_string()),
+            ),
+        ]));
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::RenderBuffer { name, .. } if name == "*welcome*"
+            )),
+            "expected show-welcome-screen=#t to render *welcome* regardless of startup-buffer: {:?}",
+            out.commands
+        );
+
+        // Turning `show-welcome-screen` off falls back to `startup-buffer`
+        // (default "empty") and opens a plain empty buffer.
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(false)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("empty".to_string()),
+            ),
+        ]));
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            matches!(out.commands.as_slice(), [EditorCommand::NewEmptyBuffer]),
+            "expected show-welcome-screen=#f + default empty to open a plain empty buffer: {:?}",
+            out.commands
+        );
+
+        // With `show-welcome-screen = #f`, "terminal" opens an auto-named terminal.
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(false)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("terminal".to_string()),
+            ),
+        ]));
         let out = engine.eval("(startup-open-initial-buffer)").unwrap();
         assert!(
             out.commands
@@ -2262,11 +2308,32 @@ mod startup_buffer {
             out.commands
         );
 
-        // Explicit "scratch" leaves `*scratch*` untouched.
-        engine.set_options(std::collections::HashMap::from([(
-            "startup-buffer".to_string(),
-            OptionValue::Str("scratch".to_string()),
-        )]));
+        // With `show-welcome-screen = #f`, "prose" opens a Writer buffer.
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(false)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("prose".to_string()),
+            ),
+        ]));
+        let out = engine.eval("(startup-open-initial-buffer)").unwrap();
+        assert!(
+            matches!(
+                out.commands.as_slice(),
+                [EditorCommand::Prose(crate::prose::cmd::ProseCmd::NewEmpty)]
+            ),
+            "expected startup-buffer=\"prose\" to open a prose buffer: {:?}",
+            out.commands
+        );
+
+        // With `show-welcome-screen = #f`, "scratch" leaves `*scratch*` untouched.
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(false)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("scratch".to_string()),
+            ),
+        ]));
         let out = engine.eval("(startup-open-initial-buffer)").unwrap();
         assert!(
             out.commands.is_empty(),
@@ -2274,25 +2341,33 @@ mod startup_buffer {
             out.commands
         );
 
-        // Explicit "empty" (and alias "new") opens a plain empty buffer.
-        for val in ["empty", "new"] {
-            engine.set_options(std::collections::HashMap::from([(
-                "startup-buffer".to_string(),
-                OptionValue::Str(val.to_string()),
-            )]));
+        // With `show-welcome-screen = #f`, "empty", alias "new", and legacy
+        // "welcome" all open a plain empty buffer.
+        for val in ["empty", "new", "welcome"] {
+            engine.set_options(std::collections::HashMap::from([
+                ("show-welcome-screen".to_string(), OptionValue::Bool(false)),
+                (
+                    "startup-buffer".to_string(),
+                    OptionValue::Str(val.to_string()),
+                ),
+            ]));
             let out = engine.eval("(startup-open-initial-buffer)").unwrap();
             assert!(
                 matches!(out.commands.as_slice(), [EditorCommand::NewEmptyBuffer]),
-                "expected startup-buffer={val:?} to open a plain empty buffer: {:?}",
+                "expected startup-buffer={val:?} with show-welcome-screen=#f to open a plain empty buffer: {:?}",
                 out.commands
             );
         }
 
-        // Back to default "welcome": launching with explicit CLI files skips it.
-        engine.set_options(std::collections::HashMap::from([(
-            "startup-buffer".to_string(),
-            OptionValue::Str("welcome".to_string()),
-        )]));
+        // Back to default (`show-welcome-screen = #t`): launching with explicit
+        // CLI files skips it.
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(true)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("empty".to_string()),
+            ),
+        ]));
         engine
             .eval(r#"(session-set-launch-files! (list "README.md"))"#)
             .unwrap();
@@ -2305,7 +2380,7 @@ mod startup_buffer {
         engine.eval("(session-set-launch-files! #f)").unwrap();
 
         // When desktop restore or init.scm already switched away from `*scratch*`,
-        // skip replacing it with the startup buffer.
+        // skip replacing it with the welcome/startup buffer.
         engine.set_snapshot(EditorSnapshot {
             name: "Cargo.toml".to_string(),
             directory: "/tmp/proj".to_string(),

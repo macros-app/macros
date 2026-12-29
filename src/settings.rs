@@ -303,7 +303,8 @@ const OPTIONS: &[OptionSpec] = &[
     float("terminal-font-size", 0.0, Some(0.0), Some(128.0)),
     float("terminal-line-height", 0.0, Some(0.0), Some(200.0)),
     text("terminal-passthrough-keys", "alt-x alt-:"),
-    text("startup-buffer", "welcome"),
+    flag("show-welcome-screen", true),
+    text("startup-buffer", "empty"),
     list("new-buffer-menu"),
     flag("restore-last-opened-files", false),
     text("split-action", "term"),
@@ -828,7 +829,10 @@ impl Settings {
         magit_display_mode: str("magit-display-mode");
         /// Pop open `*lsp-log*` when an external language server starts.
         lsp_log_on_start: bool("lsp-log-on-start");
-        /// Initial buffer opened when launching with no files or restored session.
+        /// Show the welcome screen when launching with no files or restored session.
+        show_welcome_screen: bool("show-welcome-screen");
+        /// Default buffer type for new tabs/buffers, and for empty launches when
+        /// `show-welcome-screen` is off.
         startup_buffer: str("startup-buffer");
         /// Restore previously opened file buffers and window layout on launch (off by default).
         restore_last_opened_files: bool("restore-last-opened-files");
@@ -1170,8 +1174,10 @@ mod tests {
         assert_eq!(s.terminal_term(), "xterm-256color");
         assert_eq!(s.terminal_cursor_style(), "block");
         assert!(!s.terminal_bold_is_bright());
+        assert!(KNOWN_OPTIONS.contains(&"show-welcome-screen"));
+        assert!(s.show_welcome_screen());
         assert!(KNOWN_OPTIONS.contains(&"startup-buffer"));
-        assert_eq!(s.startup_buffer(), "welcome");
+        assert_eq!(s.startup_buffer(), "empty");
         assert!(KNOWN_OPTIONS.contains(&"new-buffer-menu"));
         assert!(s.new_buffer_menu_raw().is_none());
         assert!(KNOWN_OPTIONS.contains(&"restore-last-opened-files"));

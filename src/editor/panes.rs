@@ -1377,8 +1377,8 @@ impl Editor {
 
     /// Create a fresh title-bar workspace tab / tab group (`+` button on the
     /// far right of the title bar), defaulting to whatever buffer is configured
-    /// by the `startup-buffer` setting (`"terminal"`, `"welcome"`, `"scratch"`,
-    /// or `"empty"`).
+    /// by the `startup-buffer` setting (`"empty"`, `"terminal"`, `"prose"`, or
+    /// `"scratch"`).
     ///
     /// When the active workspace tab contains only non-primary special buffers
     /// (such as `*scratch*`, `*Messages*`, `*welcome*`, or companion buffers),
@@ -1404,9 +1404,8 @@ impl Editor {
         let action = match choice.as_str() {
             "terminal" | "term" => NewBufferMenuAction::Terminal,
             "scratch" => NewBufferMenuAction::Scratch,
-            "empty" | "new" => NewBufferMenuAction::NewEmptyBuffer,
             "prose" | "writer" => NewBufferMenuAction::NewProseBuffer,
-            _ => NewBufferMenuAction::Welcome,
+            _ => NewBufferMenuAction::NewEmptyBuffer,
         };
         self.new_workspace_tab_with_action_in_dir(action, dir, cx);
     }
@@ -4731,11 +4730,7 @@ mod tests {
 
             // In a brand-new workspace tab showing `*welcome*`, opening the
             // first term/file reuses the placeholder pane without splitting.
-            cx.global_mut::<crate::settings::Settings>().set(
-                "startup-buffer".into(),
-                crate::settings::OptionValue::Str("welcome".into()),
-            );
-            e.new_workspace_tab(cx);
+            e.new_workspace_tab_with_action(crate::editor::NewBufferMenuAction::Welcome, cx);
             assert_eq!(e.layout.leaves().len(), 1);
             assert_eq!(e.active.name, "*welcome*");
             e.split_right_for_minibuffer_open(cx);
@@ -4757,55 +4752,11 @@ mod tests {
             let initial_tabs = e.workspace_tabs.len();
             let main_ws_id = e.workspace_tabs[e.active_workspace_idx].id;
 
-            // 1. Default ("welcome"): creates a new tab group showing `*welcome*`.
+            // 1. Default ("empty"): calling `+` creates a new tab group showing
+            //    a plain empty `[No Name]` buffer in fundamental mode; calling
+            //    `+` again from `[No Name]` opens another tab with `[No Name]<2>`.
             e.new_workspace_tab(cx);
             assert_eq!(e.workspace_tabs.len(), initial_tabs + 1);
-            assert_eq!(e.layout.leaves().len(), 1);
-            assert_eq!(e.active.name, "*welcome*");
-            assert_eq!(e.active.special.as_deref(), Some("welcome-mode"));
-            assert!(!e.pane(0).unwrap().ephemeral_initial);
-            assert!(!e.has_buffer("[No Name]"));
-
-            // 2. Explicit "terminal": calling `+` while on `*welcome*` reuses that
-            //    placeholder workspace in place; calling `+` from a real buffer
-            //    tab creates a new tab group with an ephemeral initial pane ready
-            //    to be replaced by the dispatched `term`.
-            cx.global_mut::<Settings>()
-                .set("startup-buffer".into(), OptionValue::Str("terminal".into()));
-            e.new_workspace_tab(cx);
-            assert_eq!(e.workspace_tabs.len(), initial_tabs + 1);
-            assert_eq!(e.layout.leaves().len(), 1);
-            assert!(e.pane(0).unwrap().ephemeral_initial);
-            assert!(!e.has_buffer("[No Name]"));
-
-            e.switch_workspace_tab(main_ws_id, cx);
-            e.new_workspace_tab(cx);
-            assert_eq!(e.workspace_tabs.len(), initial_tabs + 2);
-            assert_eq!(e.layout.leaves().len(), 1);
-            assert!(e.pane(0).unwrap().ephemeral_initial);
-            assert!(!e.has_buffer("[No Name]"));
-
-            // 3. Explicit "scratch": calling `+` from a real buffer tab creates a
-            //    new tab group showing `*scratch*`.
-            cx.global_mut::<Settings>()
-                .set("startup-buffer".into(), OptionValue::Str("scratch".into()));
-            e.switch_workspace_tab(main_ws_id, cx);
-            e.new_workspace_tab(cx);
-            assert_eq!(e.workspace_tabs.len(), initial_tabs + 3);
-            assert_eq!(e.layout.leaves().len(), 1);
-            assert_eq!(e.active.name, "*scratch*");
-            assert!(!e.pane(0).unwrap().ephemeral_initial);
-            assert!(!e.has_buffer("[No Name]"));
-
-            // 4. Explicit "empty": calling `+` from a real buffer tab creates a
-            //    new tab group showing a plain empty `[No Name]` buffer in
-            //    fundamental mode; calling `+` again from `[No Name]` opens a
-            //    second tab with `[No Name]<2>`.
-            cx.global_mut::<Settings>()
-                .set("startup-buffer".into(), OptionValue::Str("empty".into()));
-            e.switch_workspace_tab(main_ws_id, cx);
-            e.new_workspace_tab(cx);
-            assert_eq!(e.workspace_tabs.len(), initial_tabs + 4);
             assert_eq!(e.layout.leaves().len(), 1);
             assert_eq!(e.active.name, "[No Name]");
             assert_eq!(e.active.modes.major(), "fundamental");
@@ -4815,11 +4766,55 @@ mod tests {
             assert!(e.is_reusable_empty_pane());
 
             e.new_workspace_tab(cx);
-            assert_eq!(e.workspace_tabs.len(), initial_tabs + 5);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 2);
             assert_eq!(e.layout.leaves().len(), 1);
             assert_eq!(e.active.name, "[No Name]<2>");
             assert_eq!(e.active.modes.major(), "fundamental");
             assert_eq!(e.active.buffer.len(), 0);
+
+            // 2. Legacy "welcome" value in `startup-buffer` falls back to empty
+            //    (welcome is controlled by `show-welcome-screen` on launch).
+            cx.global_mut::<Settings>()
+                .set("startup-buffer".into(), OptionValue::Str("welcome".into()));
+            e.switch_workspace_tab(main_ws_id, cx);
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 3);
+            assert_eq!(e.active.name, "[No Name]<3>");
+
+            // 3. Explicit `NewBufferMenuAction::Welcome` still opens `*welcome*`,
+            //    and calling `+` (now with "terminal") while on `*welcome*`
+            //    reuses that placeholder workspace in place; calling `+` from a
+            //    real buffer tab creates a new tab group with an ephemeral pane.
+            e.switch_workspace_tab(main_ws_id, cx);
+            e.new_workspace_tab_with_action(crate::editor::NewBufferMenuAction::Welcome, cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 4);
+            assert_eq!(e.active.name, "*welcome*");
+            assert_eq!(e.active.special.as_deref(), Some("welcome-mode"));
+            assert!(!e.pane(0).unwrap().ephemeral_initial);
+
+            cx.global_mut::<Settings>()
+                .set("startup-buffer".into(), OptionValue::Str("terminal".into()));
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 4);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.pane(0).unwrap().ephemeral_initial);
+
+            e.switch_workspace_tab(main_ws_id, cx);
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 5);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert!(e.pane(0).unwrap().ephemeral_initial);
+
+            // 4. Explicit "scratch": calling `+` from a real buffer tab creates
+            //    a new tab group showing `*scratch*`.
+            cx.global_mut::<Settings>()
+                .set("startup-buffer".into(), OptionValue::Str("scratch".into()));
+            e.switch_workspace_tab(main_ws_id, cx);
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), initial_tabs + 6);
+            assert_eq!(e.layout.leaves().len(), 1);
+            assert_eq!(e.active.name, "*scratch*");
+            assert!(!e.pane(0).unwrap().ephemeral_initial);
         });
     }
 

@@ -57,9 +57,13 @@
 ;; buffer), "new" (empty buffer), "scratch", or any command name (e.g.
 ;; "find-file", "switch-buffer").
 (set-option "split-action" "term")
-;; Initial buffer opened when Macros launches with no files and no restored
-;; session: "welcome" (default), "terminal", "prose", "scratch", or "empty".
-(set-option "startup-buffer" "welcome")
+;; Show the welcome screen when Macros launches with no files and no restored
+;; session (on by default). When off, startup opens `startup-buffer` instead.
+(set-option "show-welcome-screen" #t)
+;; Default buffer type opened for new tabs/buffers, and on empty launch when
+;; `show-welcome-screen` is #f: "empty" (default), "terminal", "prose", or
+;; "scratch".
+(set-option "startup-buffer" "empty")
 ;; Items shown when press-and-holding the title-bar "+" button. Each entry is:
 ;;   - (list label icon command [arg]) or (list label command)
 ;;   - (hash 'label "..." 'icon "..." 'command 'cmd ['arg "..."] | 'program "cli")

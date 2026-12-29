@@ -3824,11 +3824,18 @@ impl Editor {
             Some(s) if !s.is_empty() && !s.eq_ignore_ascii_case("default") => {
                 s.to_ascii_lowercase()
             }
-            _ => cx
-                .global::<crate::settings::Settings>()
-                .startup_buffer()
-                .trim()
-                .to_ascii_lowercase(),
+            _ => {
+                let raw = cx
+                    .global::<crate::settings::Settings>()
+                    .startup_buffer()
+                    .trim()
+                    .to_ascii_lowercase();
+                if raw == "welcome" {
+                    "empty".to_string()
+                } else {
+                    raw
+                }
+            }
         };
 
         let home_or_dir = directory
@@ -3852,25 +3859,6 @@ impl Editor {
                 self.multiplexer_create_inactive_terminal(None, Some(prog), home_or_dir, cx)
                     .map(|(_, name)| name)
                     .map_err(|e| (ErrorCode::Internal, e))
-            }
-            "empty" | "new" => {
-                let mut n = 1usize;
-                let name = loop {
-                    let candidate = if n == 1 {
-                        "[No Name]".to_string()
-                    } else {
-                        format!("[No Name]<{n}>")
-                    };
-                    if !self.has_buffer(&candidate) {
-                        break candidate;
-                    }
-                    n += 1;
-                };
-                let doc = make_document(name.clone(), None, "");
-                let new_id = doc.id;
-                self.inactive.push(doc);
-                self.multiplexer_host_on_buffer_added(new_id);
-                Ok(name)
             }
             "grid" => {
                 let mut n = 1usize;
@@ -3939,36 +3927,30 @@ impl Editor {
                 }
                 Ok("*welcome*".to_string())
             }
-            "command" => {
-                if !perms.can_eval_commands {
-                    Err((
-                        ErrorCode::Forbidden,
-                        "command new-tab action requires owner permissions".into(),
-                    ))
-                } else {
-                    let mut n = 1usize;
-                    let name = loop {
-                        let candidate = if n == 1 {
-                            "[No Name]".to_string()
-                        } else {
-                            format!("[No Name]<{n}>")
-                        };
-                        if !self.has_buffer(&candidate) {
-                            break candidate;
-                        }
-                        n += 1;
+            "command" if !perms.can_eval_commands => Err((
+                ErrorCode::Forbidden,
+                "command new-tab action requires owner permissions".into(),
+            )),
+            // "empty", "new", authorized "command", or any unrecognized default value.
+            _ => {
+                let mut n = 1usize;
+                let name = loop {
+                    let candidate = if n == 1 {
+                        "[No Name]".to_string()
+                    } else {
+                        format!("[No Name]<{n}>")
                     };
-                    let doc = make_document(name.clone(), None, "");
-                    let new_id = doc.id;
-                    self.inactive.push(doc);
-                    self.multiplexer_host_on_buffer_added(new_id);
-                    Ok(name)
-                }
+                    if !self.has_buffer(&candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                let doc = make_document(name.clone(), None, "");
+                let new_id = doc.id;
+                self.inactive.push(doc);
+                self.multiplexer_host_on_buffer_added(new_id);
+                Ok(name)
             }
-            _ => self
-                .multiplexer_create_inactive_terminal(None, None, home_or_dir, cx)
-                .map(|(_, name)| name)
-                .map_err(|e| (ErrorCode::Internal, e)),
         };
 
         let buf_name = match created_buf_name {

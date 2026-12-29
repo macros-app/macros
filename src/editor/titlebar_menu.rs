@@ -2636,12 +2636,35 @@ impl Editor {
         }
     }
 
-    /// Create a fresh local buffer from the buffer switcher's header button.
+    /// Create a fresh local buffer from the buffer switcher's header button,
+    /// honoring the configured `startup-buffer` setting (`"empty"`, `"terminal"`,
+    /// `"prose"`, or `"scratch"`).
     pub fn buffer_switcher_new_buffer(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold();
         self.ensure_local_workspace(cx);
-        self.new_empty_buffer(cx);
+        let choice = cx
+            .global::<crate::settings::Settings>()
+            .startup_buffer()
+            .trim()
+            .to_ascii_lowercase();
+        match choice.as_str() {
+            "terminal" | "term" => {
+                self.publish_point();
+                self.script.dispatch_action("term", None);
+            }
+            "prose" | "writer" => {
+                self.new_prose_buffer(cx);
+            }
+            "scratch" => {
+                self.open_scratch_buffer(cx);
+            }
+            _ => {
+                self.new_empty_buffer(cx);
+            }
+        }
+        self.sync_tab_groups();
+        cx.notify();
     }
 
     /// Expand or collapse the "Special" section at the bottom of the tab-group
@@ -3156,6 +3179,29 @@ mod tests {
             e.buffer_switcher_new_buffer(cx);
             assert!(!e.titlebar_dropdown_open());
             assert_eq!(e.buffer_name(), "[No Name]");
+
+            // Buffer switcher `+` honors `startup-buffer` ("prose", "scratch", "empty").
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("prose".into()),
+            );
+            e.buffer_switcher_new_buffer(cx);
+            assert_eq!(e.buffer_name(), "untitled.md");
+            assert!(e.active.prose.is_some());
+
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("scratch".into()),
+            );
+            e.buffer_switcher_new_buffer(cx);
+            assert_eq!(e.buffer_name(), "*scratch*");
+
+            cx.global_mut::<crate::settings::Settings>().set(
+                "startup-buffer".into(),
+                crate::settings::OptionValue::Str("welcome".into()),
+            );
+            e.buffer_switcher_new_buffer(cx);
+            assert_eq!(e.buffer_name(), "[No Name]<2>");
         });
     }
 

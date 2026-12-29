@@ -1144,6 +1144,7 @@ fn spell_mode_defaults_on_for_org_mode_scratch_and_survives_fontify(cx: &mut Tes
         super::test_harness::boot_startup(e, KeyStyle::Evil, cx);
         e.run_script_blocking("(set! *spell-backend* 'test)", cx);
         // Keep *scratch* current during after-init-hook.
+        e.run_script_blocking(r#"(set-option "show-welcome-screen" #f)"#, cx);
         e.run_script_blocking(r#"(set-option "startup-buffer" "scratch")"#, cx);
         e.run_after_init(cx);
     });
@@ -1164,6 +1165,7 @@ fn spell_mode_defaults_on_for_org_mode_scratch_and_survives_fontify(cx: &mut Tes
         super::test_harness::boot_startup(e, KeyStyle::Evil, cx);
         e.run_script_blocking("(set! *spell-backend* 'test)", cx);
         e.run_script_blocking("(spell-auto-enable '())", cx);
+        e.run_script_blocking(r#"(set-option "show-welcome-screen" #f)"#, cx);
         e.run_script_blocking(r#"(set-option "startup-buffer" "scratch")"#, cx);
         e.run_after_init(cx);
     });
@@ -1256,12 +1258,33 @@ fn spell_mode_defaults_on_for_org_mode_scratch_and_survives_fontify(cx: &mut Tes
 }
 
 #[gpui::test]
-fn startup_buffer_empty_opens_plain_empty_buffer(cx: &mut TestAppContext) {
+fn startup_shows_welcome_by_default_and_empty_when_welcome_disabled(cx: &mut TestAppContext) {
+    // 1. Default settings: `show-welcome-screen` is on so startup opens `*welcome*`,
+    //    while `startup-buffer` defaults to `"empty"` so new tabs open `[No Name]`.
+    super::test_context(cx);
+    let welcome_ed = cx.new(Editor::new);
+    welcome_ed.update(cx, |e, cx| {
+        super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
+        e.run_after_init(cx);
+    });
+    settle(&welcome_ed, cx);
+    welcome_ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "*welcome*");
+        assert_eq!(e.active.special.as_deref(), Some("welcome-mode"));
+    });
+    welcome_ed.update(cx, |e, cx| e.new_workspace_tab(cx));
+    settle(&welcome_ed, cx);
+    welcome_ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "[No Name]");
+        assert_eq!(e.active.modes.major(), "fundamental");
+    });
+
+    // 2. Disabling `show-welcome-screen` opens the default `startup-buffer` ("empty").
     super::test_context(cx);
     let ed = cx.new(Editor::new);
     ed.update(cx, |e, cx| {
         super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
-        e.run_script_blocking(r#"(set-option "startup-buffer" "empty")"#, cx);
+        e.run_script_blocking(r#"(set-option "show-welcome-screen" #f)"#, cx);
         e.run_after_init(cx);
     });
     settle(&ed, cx);

@@ -69,6 +69,7 @@ impl SettingsWindow {
 
     pub(super) fn render_general_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<Settings>();
+        let show_welcome_screen = settings.show_welcome_screen();
         let startup_buffer = settings.startup_buffer().to_string();
         let restore_last_opened_files = settings.restore_last_opened_files();
         let split_action = settings.split_action_for(None);
@@ -123,17 +124,25 @@ impl SettingsWindow {
             ),
         );
 
+        let show_welcome_row = self.bool_row(
+            p,
+            "show-welcome-screen",
+            "Show Welcome Screen",
+            "Show the welcome screen when launching with no files or restored session",
+            show_welcome_screen,
+            cx,
+        );
+
         let startup_label = match startup_buffer.trim().to_ascii_lowercase().as_str() {
             "terminal" | "term" => "Terminal",
             "scratch" => "Scratch Buffer",
-            "empty" | "new" => "Empty Buffer",
             "prose" | "writer" => "Writer",
-            _ => "Welcome Screen",
+            _ => "Empty Buffer",
         };
         let startup_row = setting_row(
             p,
-            "Startup Buffer",
-            "Initial buffer opened when launching with no files or restored session",
+            "Default Buffer",
+            "Buffer type opened for new tabs, new buffers, and on startup when the welcome screen is off",
             self.is_overridden("startup-buffer", cx),
             self.opt_reset_btn(p, "startup-buffer", cx),
             dropdown(
@@ -143,8 +152,8 @@ impl SettingsWindow {
                 startup_label.to_string(),
                 vec![
                     DropdownItem {
-                        value: "welcome".into(),
-                        label: "Welcome Screen".into(),
+                        value: "empty".into(),
+                        label: "Empty Buffer".into(),
                     },
                     DropdownItem {
                         value: "terminal".into(),
@@ -157,10 +166,6 @@ impl SettingsWindow {
                     DropdownItem {
                         value: "scratch".into(),
                         label: "Scratch Buffer".into(),
-                    },
-                    DropdownItem {
-                        value: "empty".into(),
-                        label: "Empty Buffer".into(),
                     },
                 ],
                 false,
@@ -317,6 +322,7 @@ impl SettingsWindow {
                 "WORKFLOW & STARTUP",
                 vec![
                     editing_mode_row,
+                    show_welcome_row,
                     startup_row,
                     restore_files_row,
                     split_row,
