@@ -1593,15 +1593,12 @@ impl Editor {
             (Some(ExCmd::Write), false) => self.save_buffer(cx),
             // `:w!` writes even over a file changed on disk since it was read.
             (Some(ExCmd::Write), true) if arg.is_empty() => self.save_buffer_ex(false, cx),
-            // Non-`!` quit ends the app, so refuse while ANY buffer is unsaved
-            // (vim's E37/E162). `:q!` kills only the current buffer unless it
-            // is the last real buffer left open in Macros; `:qa!` quits the
-            // whole app outright.
-            (Some(ExCmd::Quit), false) => {
-                if !self.refuse_quit_if_modified(cx) {
-                    self.quit_now(cx);
-                }
-            }
+            // `:q` / `:q!` close only the current buffer when another real
+            // buffer remains open anywhere in Macros, and quit the app only
+            // when no other real buffer is left. Non-`!` refuses if unsaved
+            // (E37 for the current buffer, or E37/E162 when quitting the app).
+            // `:qa` / `:qa!` always quit the whole app.
+            (Some(ExCmd::Quit), false) => self.ex_quit_current(cx),
             (Some(ExCmd::Quit), true) => self.ex_force_quit_current(cx),
             (Some(ExCmd::QuitAll), false) => {
                 if !self.refuse_quit_if_modified(cx) {
@@ -1613,12 +1610,14 @@ impl Editor {
             // a background write that `cx.quit()` would cancel mid-flight
             // (see `save_all_modified`'s quit-path contract). A failed write
             // aborts the quit so the error stays visible and no work is lost.
+            // Like `:q`, `:wq` / `:x` close only the current buffer unless it
+            // is the last real buffer left open in Macros.
             (Some(ExCmd::WriteQuit), false) => {
-                if self.save_active_sync(true, cx) && !self.refuse_quit_if_modified(cx) {
-                    self.quit_now(cx);
+                if self.save_active_sync(true, cx) {
+                    self.ex_quit_current(cx);
                 }
             }
-            // `:wq!` writes this buffer, then kills only the current buffer
+            // `:wq!` writes this buffer, then closes only the current buffer
             // unless it is the last real buffer left open in Macros.
             (Some(ExCmd::WriteQuit), true) => {
                 if self.save_active_sync(false, cx) {
@@ -1671,12 +1670,27 @@ impl Editor {
         }
     }
 
-    /// Force-quit the current buffer (`:q!` / `:wq!`): kill only the active
+    /// Quit the current buffer (`:q` / `:wq` / `:x`): when another real buffer
+    /// remains open anywhere in Macros, refuse only if the active buffer itself
+    /// has unsaved changes (E37) and otherwise close just the active buffer.
+    /// When no other real buffer remains open, refuse if any buffer is unsaved
+    /// (E37/E162) and otherwise quit Macros.
+    fn ex_quit_current(&mut self, cx: &mut Context<Self>) {
+        if self.has_other_real_buffer(cx) {
+            if !self.refuse_quit_active_if_modified(cx) {
+                self.close_active_buffer_without_confirm(cx);
+            }
+        } else if !self.refuse_quit_if_modified(cx) {
+            self.quit_now(cx);
+        }
+    }
+
+    /// Force-quit the current buffer (`:q!` / `:wq!`): close only the active
     /// buffer when another real buffer remains open anywhere in Macros, or
     /// quit the app when this is the last real buffer left open.
     fn ex_force_quit_current(&mut self, cx: &mut Context<Self>) {
         if self.has_other_real_buffer(cx) {
-            self.kill_active_buffer(cx);
+            self.close_active_buffer_without_confirm(cx);
         } else {
             self.quit_now(cx);
         }

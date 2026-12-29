@@ -1390,6 +1390,45 @@ impl Editor {
         cx.notify();
     }
 
+    /// Close and kill the active buffer without prompting (used by Ex `:q` /
+    /// `:q!` / `:wq` / `:wq!` after their own modified-buffer checks when
+    /// another real buffer remains open):
+    /// - In a split pane with no previous buffer in its pane history, collapse
+    ///   the split and kill the buffer.
+    /// - In a sole-pane workspace tab among multiple workspace tabs with no
+    ///   previous buffer in its pane history, close the tab (switching to an
+    ///   adjacent tab) and kill the buffer.
+    /// - Otherwise, kill the active buffer in place.
+    pub(super) fn close_active_buffer_without_confirm(&mut self, cx: &mut Context<Self>) {
+        let pane_has_prev = self.pane_previous_buffer(self.selected_pane).is_some();
+        if self.layout.leaves().len() >= 2 && !pane_has_prev {
+            let killed = self.active.name.clone();
+            self.close_pane_if_not_sole(self.selected_pane, cx);
+            if self.has_buffer(&killed) {
+                self.kill_buffer_named(&killed, cx);
+            }
+            return;
+        }
+        if self.workspace_tabs.len() > 1 && self.layout.leaves().len() < 2 && !pane_has_prev {
+            let killed = self.active.name.clone();
+            let idx = self.active_workspace_idx;
+            let neighbor = if idx > 0 { idx - 1 } else { 1 };
+            self.swap_workspace_tab_state(neighbor);
+            self.sync_active_buffer_to_selected_pane(cx);
+            self.workspace_tabs.remove(idx);
+            if idx < self.active_workspace_idx {
+                self.active_workspace_idx -= 1;
+            }
+            if self.has_buffer(&killed) {
+                self.kill_buffer_named(&killed, cx);
+            }
+            self.sync_tab_groups();
+            cx.notify();
+            return;
+        }
+        self.kill_active_buffer(cx);
+    }
+
     /// Most recent live buffer previously displayed in `pane_id` that is not
     /// currently displayed in any other pane (or in `pane_id` itself).
     pub(super) fn pane_previous_buffer(&self, pane_id: usize) -> Option<String> {

@@ -699,9 +699,9 @@ impl Editor {
         self.move_to(target, cx);
     }
 
-    /// Vim's quit guard for the non-`!` quit commands: when any buffer has
-    /// unsaved changes, echo E37 (this buffer) or E162 (another one) and return
-    /// `true` — the caller must not quit.
+    /// Vim's quit guard for app-wide non-`!` quit commands: when any buffer
+    /// has unsaved changes, echo E37 (this buffer) or E162 (another one) and
+    /// return `true` — the caller must not quit.
     pub(super) fn refuse_quit_if_modified(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(name) = self.modified_buffer_names().into_iter().next() else {
             return false;
@@ -715,5 +715,17 @@ impl Editor {
             );
         }
         true
+    }
+
+    /// Vim's E37 guard for closing just the active buffer (`:q` while another
+    /// real buffer remains open): only refuses when the active buffer itself
+    /// has unsaved changes, leaving other buffers untouched.
+    pub(super) fn refuse_quit_active_if_modified(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_has_unsaved_changes() {
+            self.echo("E37: No write since last change (add ! to override)", cx);
+            true
+        } else {
+            false
+        }
     }
 }

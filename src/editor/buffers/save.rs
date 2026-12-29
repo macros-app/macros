@@ -1082,9 +1082,16 @@ impl Editor {
         }
     }
 
+    fn doc_has_unsaved_changes(d: &Document) -> bool {
+        d.modified && !is_special_buffer_name(&d.name) && !is_terminal_doc(d)
+    }
+
     pub fn any_modified(&self) -> bool {
-        self.docs()
-            .any(|d| d.modified && !is_special_buffer_name(&d.name) && !is_terminal_doc(d))
+        self.docs().any(Self::doc_has_unsaved_changes)
+    }
+
+    pub(in crate::editor) fn active_has_unsaved_changes(&self) -> bool {
+        Self::doc_has_unsaved_changes(&self.active)
     }
 
     pub fn is_modified(&self) -> bool {
@@ -1165,7 +1172,7 @@ impl Editor {
     /// unsaved, active first.
     pub(in crate::editor) fn modified_buffer_names(&self) -> Vec<String> {
         self.docs()
-            .filter(|d| d.modified && !is_special_buffer_name(&d.name) && !is_terminal_doc(d))
+            .filter(|d| Self::doc_has_unsaved_changes(d))
             .map(|d| d.name.clone())
             .collect()
     }
