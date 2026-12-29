@@ -166,7 +166,7 @@ fn resolve_bold_fg_color(
 }
 
 /// Grid dimensions (columns × visible lines).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TermSize {
     pub columns: usize,
     pub screen_lines: usize,

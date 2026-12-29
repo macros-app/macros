@@ -375,6 +375,7 @@ impl Editor {
             theme.set_active_name(name.to_string());
         });
         self.run_script_blocking(&source, cx);
+        self.multiplexer_host_on_theme_changed(cx);
         cx.notify();
         true
     }

@@ -625,6 +625,8 @@ impl Editor {
                     // steel-anvil).
                     self.active.highlighter = Highlighter::scheme();
                     self.parse_full();
+                } else {
+                    self.multiplexer_host_broadcast_highlights(self.active.id);
                 }
                 // Entering a mode runs its hooks (Emacs `run-mode-hooks`): a user's
                 // `(add-hook "rust" …)` fires whether the buffer reached rust-mode
@@ -1782,6 +1784,7 @@ impl Editor {
             SetFace(face, color) => match crate::theme::parse_color(&color) {
                 Some(c) => {
                     cx.update_global::<Theme, ()>(|theme, _| theme.set(face, c));
+                    self.multiplexer_host_on_theme_changed(cx);
                     cx.notify();
                 }
                 None => self.echo(format!("Invalid color: {color}"), cx),
@@ -1789,24 +1792,29 @@ impl Editor {
             SetFaceBackground(face, color) => match crate::theme::parse_color(&color) {
                 Some(c) => {
                     cx.update_global::<Theme, ()>(|theme, _| theme.set_background(face, c));
+                    self.multiplexer_host_on_theme_changed(cx);
                     cx.notify();
                 }
                 None => self.echo(format!("Invalid color: {color}"), cx),
             },
             SetFaceFont(face, family) => {
                 cx.update_global::<Theme, ()>(|theme, _| theme.set_font(face, family));
+                self.multiplexer_host_on_theme_changed(cx);
                 cx.notify();
             }
             SetFaceUnderline(face, on) => {
                 cx.update_global::<Theme, ()>(|theme, _| theme.set_underline(face, on));
+                self.multiplexer_host_on_theme_changed(cx);
                 cx.notify();
             }
             SetFaceBold(face, on) => {
                 cx.update_global::<Theme, ()>(|theme, _| theme.set_bold(face, on));
+                self.multiplexer_host_on_theme_changed(cx);
                 cx.notify();
             }
             SetFaceWavy(face, on) => {
                 cx.update_global::<Theme, ()>(|theme, _| theme.set_wavy(face, on));
+                self.multiplexer_host_on_theme_changed(cx);
                 cx.notify();
             }
             // Checking and suggestions use NSSpellChecker's async request
@@ -2383,9 +2391,7 @@ impl Editor {
                     "auto-reconnect" => cfg.auto_reconnect = value == "true" || value == "1",
                     "resize-policy" => {
                         cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(&value);
-                        if let Some(host) = &self.multiplexer_host {
-                            host.sync.lock().unwrap().resize_policy = cfg.resize_policy;
-                        }
+                        self.multiplexer_host_set_resize_policy(cfg.resize_policy, cx);
                     }
                     "exclude-patterns" => {
                         cfg.exclude_patterns = parse_allowlist_csv(&value);

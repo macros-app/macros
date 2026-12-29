@@ -50,6 +50,52 @@ pub const MAX_CLIENTS: usize = 32;
 pub const CLIENT_QUEUE_CAP: usize = 256;
 /// Maximum inflight unacknowledged operations tracked per client.
 pub const MAX_INFLIGHT_OPS: usize = 64;
+/// Automatic full-buffer syntax highlight streaming cap (256 KiB); larger files
+/// stream `[0, AUTO_HIGHLIGHT_MAX_BYTES)` automatically and serve deeper ranges
+/// on demand via `ClientMsg::RequestHighlights`.
+pub const AUTO_HIGHLIGHT_MAX_BYTES: usize = 256 * 1024;
+/// Maximum byte range served by a single `ClientMsg::RequestHighlights` call.
+pub const MAX_REQUEST_HIGHLIGHT_BYTES: usize = 512 * 1024;
+
+/// Build a [`protocol::ServerMsg::SyntaxHighlights`] frame over
+/// `[start_byte, end_byte)` from a `Buffer` and optional `highlights::Highlighter`.
+pub fn build_syntax_highlights_from_parts(
+    buf_id: BufferId,
+    rev: u64,
+    buffer: &crate::buffer::Buffer,
+    highlighter: Option<&highlights::Highlighter>,
+    language: Option<String>,
+    start_byte: usize,
+    end_byte: usize,
+) -> protocol::ServerMsg {
+    let total = buffer.len();
+    let range_start = buffer.snap(start_byte.min(total));
+    let range_end = buffer.snap(end_byte.min(total)).max(range_start);
+    let spans = if let Some(hl) = highlighter
+        && range_end > range_start
+    {
+        hl.spans_in(buffer.rope(), range_start..range_end)
+            .into_iter()
+            .filter_map(|s| {
+                s.face.map(|face| protocol::WireHighlightSpan {
+                    start: s.range.start,
+                    end: s.range.end,
+                    face: face.name().to_string(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    protocol::ServerMsg::SyntaxHighlights {
+        buf_id,
+        rev,
+        range_start,
+        range_end,
+        spans,
+        language,
+    }
+}
 
 /// Generate a human-readable 8-character single-use pairing code (`XXXX-XXXX`),
 /// omitting ambiguous glyphs (`0/O`, `1/I/L`).

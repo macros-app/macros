@@ -217,17 +217,14 @@ impl Element for TerminalElement {
         } else {
             0
         };
-        let resized = snapshot
-            .as_ref()
-            .is_some_and(|s| s.cols != cols.max(1) || s.rows != rows.max(1));
-        self.editor.update(cx, |editor, _| {
+        let resized = self.editor.update(cx, |editor, _| {
             editor.terminal_resize_fit(
                 id,
                 cols.max(1),
                 rows.max(1),
                 f32::from(em).max(1.0) as u16,
                 f32::from(line_height).max(1.0) as u16,
-            );
+            )
         });
         let snapshot = if resized {
             self.editor

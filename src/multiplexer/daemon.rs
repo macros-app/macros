@@ -31,13 +31,16 @@ use crate::multiplexer::server::{
     MultiplexerBackend, MultiplexerHub, MultiplexerServer, new_session_id,
 };
 use crate::multiplexer::term_wire::{
-    build_wire_term_snapshot, diff_term_rows, snapshot_rows_and_marks, wire_link_from_term_target,
-    wire_mouse_to_rustty,
+    TerminalResizeTracker, build_wire_term_snapshot, diff_term_rows, snapshot_rows_and_marks,
+    wire_link_from_term_target, wire_mouse_to_rustty,
 };
 use crate::multiplexer::tokens::PairedTokenStore;
 use crate::multiplexer::transport::local_https::LocalHttpsTransport;
 use crate::multiplexer::transport::tailnet::{TailnetConfig, TailnetTransport};
 use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport, TransportStatus};
+use crate::multiplexer::{
+    AUTO_HIGHLIGHT_MAX_BYTES, MAX_REQUEST_HIGHLIGHT_BYTES, build_syntax_highlights_from_parts,
+};
 use crate::multiplexer::{
     AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, HOST_CLIENT_ID,
     MAX_EDIT_BYTES, PeerPermissions, TerminalResizePolicy, is_excluded_buffer,
@@ -163,7 +166,7 @@ pub struct HeadlessTerminal {
     pub last_rows: Option<Vec<WireTermRow>>,
     pub last_prompt_marks: Vec<(usize, WireTermPromptMark)>,
     pub last_images: Vec<WireTermImagePlacement>,
-    pub client_sizes: HashMap<ClientId, (u16, u16)>,
+    pub resize_tracker: TerminalResizeTracker,
 }
 
 impl HeadlessTerminal {
@@ -638,6 +641,41 @@ pub struct HeadlessDoc {
     pub modified: bool,
     pub read_only: bool,
     pub rev_log: RevisionLog,
+    pub highlighter: Option<(String, highlights::Highlighter)>,
+}
+
+fn build_daemon_highlighter(
+    path: Option<&Path>,
+    name: &str,
+    major_mode: &str,
+    buffer: &Buffer,
+) -> Option<(String, highlights::Highlighter)> {
+    let lang = path
+        .and_then(highlights::language_for_path)
+        .or_else(|| highlights::language_for_path(Path::new(name)))
+        .or_else(
+            || match major_mode.strip_suffix("-mode").unwrap_or(major_mode) {
+                "fundamental" | "text" | "prose" | "writer" | "" => None,
+                "macros-steel" | "steel" => Some("scheme"),
+                other => Some(other),
+            },
+        )?;
+    let mut hl = highlights::Highlighter::for_language(lang)?;
+    hl.set_text(buffer.rope());
+    Some((lang.to_string(), hl))
+}
+
+fn build_daemon_syntax_highlights(
+    doc: &HeadlessDoc,
+    rev: u64,
+    start_byte: usize,
+    end_byte: usize,
+) -> ServerMsg {
+    let (lang, hl) = match &doc.highlighter {
+        Some((lang, hl)) => (Some(lang.clone()), Some(hl)),
+        None => (None, None),
+    };
+    build_syntax_highlights_from_parts(doc.id, rev, &doc.buffer, hl, lang, start_byte, end_byte)
 }
 
 /// UI-free session container holding open buffers, OT revision logs, and file I/O.
@@ -683,6 +721,8 @@ impl SessionCore {
     ) -> BufferId {
         let id = self.next_id;
         self.next_id += 1;
+        let buffer = Buffer::new(&contents);
+        let highlighter = build_daemon_highlighter(path.as_deref(), &name, major_mode, &buffer);
         self.docs.insert(
             id,
             HeadlessDoc {
@@ -690,7 +730,7 @@ impl SessionCore {
                 name,
                 path,
                 kind: BufferKind::Text,
-                buffer: Buffer::new(&contents),
+                buffer,
                 hex_bytes: None,
                 grid: None,
                 terminal: None,
@@ -698,6 +738,7 @@ impl SessionCore {
                 modified: false,
                 read_only: false,
                 rev_log: RevisionLog::new(0),
+                highlighter,
             },
         );
         id
@@ -892,7 +933,7 @@ impl SessionCore {
             last_rows: None,
             last_prompt_marks: Vec::new(),
             last_images: Vec::new(),
-            client_sizes: HashMap::new(),
+            resize_tracker: TerminalResizeTracker::default(),
         };
         headless_term.record_foreground_command();
         headless_term.sync_active_agent();
@@ -920,6 +961,7 @@ impl SessionCore {
                 modified: false,
                 read_only: false,
                 rev_log: RevisionLog::new(0),
+                highlighter: None,
             };
             let summary = SessionCore::summary_of(&doc);
             core.docs.insert(buf_id, doc);
@@ -972,6 +1014,7 @@ impl SessionCore {
                         modified: false,
                         read_only,
                         rev_log: RevisionLog::new(0),
+                        highlighter: None,
                     },
                 );
                 return id;
@@ -996,6 +1039,7 @@ impl SessionCore {
                     modified: false,
                     read_only: false,
                     rev_log: RevisionLog::new(0),
+                    highlighter: None,
                 },
             );
             id
@@ -1301,11 +1345,12 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
 
     fn subscribe(
         &self,
-        _client_id: ClientId,
+        client_id: ClientId,
         buf_id: BufferId,
         last_seen_rev: Option<u64>,
         viewport: Option<ViewportHint>,
     ) -> Result<Vec<ServerMsg>, (ErrorCode, String)> {
+        let want_highlights = self.hub.client_allows_syntax_highlights(client_id);
         let mut core = self.core.lock().unwrap();
         let doc = core.docs.get(&buf_id).ok_or((
             ErrorCode::BufferNotFound,
@@ -1318,7 +1363,12 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
             && doc.kind == BufferKind::Text
             && let Some(catchup) = doc.rev_log.deltas_since(since)
         {
-            return Ok(catchup
+            let latest_rev = catchup
+                .last()
+                .map(|d| d.rev)
+                .unwrap_or_else(|| doc.rev_log.current_rev());
+            let had_deltas = !catchup.is_empty();
+            let mut out: Vec<ServerMsg> = catchup
                 .into_iter()
                 .map(|op| ServerMsg::TextDelta {
                     buf_id,
@@ -1327,7 +1377,12 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     ack_client_op: None,
                     edits: op.edits.clone(),
                 })
-                .collect());
+                .collect();
+            if want_highlights && had_deltas {
+                let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+                out.push(build_daemon_syntax_highlights(doc, latest_rev, 0, end));
+            }
+            return Ok(out);
         }
         match doc.kind {
             BufferKind::Hex => {
@@ -1405,9 +1460,10 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     HashMap::new()
                 };
                 let doc = core.docs.get(&buf_id).unwrap();
-                Ok(vec![ServerMsg::TextSnapshot {
+                let rev = doc.rev_log.current_rev();
+                let mut out = vec![ServerMsg::TextSnapshot {
                     buf_id,
-                    rev: doc.rev_log.current_rev(),
+                    rev,
                     text,
                     meta: Box::new(TextMeta {
                         name: doc.name.clone(),
@@ -1424,7 +1480,12 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         prose_images,
                         ..Default::default()
                     }),
-                }])
+                }];
+                if want_highlights {
+                    let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+                    out.push(build_daemon_syntax_highlights(doc, rev, 0, end));
+                }
+                Ok(out)
             }
         }
     }
@@ -1585,8 +1646,15 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }];
                 };
                 let (applied, inverse) = apply_edits_to_buffer(&mut doc.buffer, &rebased);
+                if let Some((_, hl)) = doc.highlighter.as_mut() {
+                    hl.set_text(doc.buffer.rope());
+                }
                 doc.modified = true;
                 let rev = doc.rev_log.push(client_id, applied.clone(), inverse);
+                let hl_msg = self.hub.has_syntax_highlight_subscribers(buf_id).then(|| {
+                    let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+                    build_daemon_syntax_highlights(doc, rev, 0, end)
+                });
                 let is_prose = matches!(
                     doc.major_mode.as_str(),
                     "prose-mode" | "prose" | "writer-mode" | "writer"
@@ -1631,6 +1699,10 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         },
                     );
                 }
+                if let Some(hl) = hl_msg.clone() {
+                    self.hub
+                        .broadcast_syntax_highlights_except(buf_id, Some(client_id), hl);
+                }
                 let mut reply = vec![ServerMsg::TextDelta {
                     buf_id,
                     rev,
@@ -1644,6 +1716,11 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         rev,
                         decorations: Box::new(dec),
                     });
+                }
+                if let Some(hl) = hl_msg
+                    && self.hub.client_allows_syntax_highlights(client_id)
+                {
+                    reply.push(hl);
                 }
                 reply
             }
@@ -1687,8 +1764,15 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }];
                 };
                 let (applied, inverse) = apply_edits_to_buffer(&mut doc.buffer, &undo_edits);
+                if let Some((_, hl)) = doc.highlighter.as_mut() {
+                    hl.set_text(doc.buffer.rope());
+                }
                 doc.modified = true;
                 let rev = doc.rev_log.push_undo(client_id, applied.clone(), inverse);
+                let hl_msg = self.hub.has_syntax_highlight_subscribers(buf_id).then(|| {
+                    let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+                    build_daemon_syntax_highlights(doc, rev, 0, end)
+                });
                 drop(core);
 
                 let delta = ServerMsg::TextDelta {
@@ -1700,7 +1784,17 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 };
                 self.hub
                     .broadcast_to_subscribers_except(buf_id, Some(client_id), delta.clone());
-                vec![delta]
+                if let Some(hl) = hl_msg.clone() {
+                    self.hub
+                        .broadcast_syntax_highlights_except(buf_id, Some(client_id), hl);
+                }
+                let mut reply = vec![delta];
+                if let Some(hl) = hl_msg
+                    && self.hub.client_allows_syntax_highlights(client_id)
+                {
+                    reply.push(hl);
+                }
+                reply
             }
             ClientMsg::UpdateViewport { buf_id, viewport } => {
                 let core = self.core.lock().unwrap();
@@ -1762,36 +1856,18 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 let resize_op = {
                     let mut core = self.core.lock().unwrap();
                     let policy = core.resize_policy;
-                    let Some(doc) = core.docs.get_mut(&buf_id) else {
+                    let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                    if !allowed {
                         return vec![];
-                    };
-                    if let Some(term) = doc.terminal.as_mut() {
-                        let c = cols.clamp(2, 500);
-                        let r = rows.clamp(1, 200);
-                        term.client_sizes.insert(client_id, (c, r));
-                        let (target_c, target_r) = match policy {
-                            TerminalResizePolicy::Active => (c as usize, r as usize),
-                            TerminalResizePolicy::Smallest => {
-                                let min_c = term
-                                    .client_sizes
-                                    .values()
-                                    .map(|&(cc, _)| cc)
-                                    .min()
-                                    .unwrap_or(c);
-                                let min_r = term
-                                    .client_sizes
-                                    .values()
-                                    .map(|&(_, rr)| rr)
-                                    .min()
-                                    .unwrap_or(r);
-                                (min_c as usize, min_r as usize)
-                            }
-                            TerminalResizePolicy::Host => return vec![],
-                        };
-                        Some((term.session.clone(), target_c, target_r))
-                    } else {
-                        None
                     }
+                    core.docs
+                        .get_mut(&buf_id)
+                        .and_then(|d| d.terminal.as_mut())
+                        .and_then(|term| {
+                            term.resize_tracker
+                                .on_remote_resize(policy, client_id, cols, rows)
+                                .map(|(c, r)| (term.session.clone(), c as usize, r as usize))
+                        })
                 };
                 // Resize outside `self.core` lock: `TerminalSession::resize` broadcasts
                 // `DidUpdate` synchronously to our observer, which locks `self.core`.
@@ -1809,21 +1885,33 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }];
                 }
                 if !text.is_empty() {
-                    let session = {
+                    let (session, resize_op) = {
                         let mut core = self.core.lock().unwrap();
+                        let policy = core.resize_policy;
                         let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
                         if allowed {
-                            core.docs
+                            match core
+                                .docs
                                 .get_mut(&buf_id)
                                 .and_then(|d| d.terminal.as_mut())
-                                .map(|t| {
+                            {
+                                Some(t) => {
                                     t.record_paste_text(&text);
-                                    t.session.clone()
-                                })
+                                    let resize = t
+                                        .resize_tracker
+                                        .on_remote_interaction(policy, client_id)
+                                        .map(|(c, r)| (t.session.clone(), c as usize, r as usize));
+                                    (Some(t.session.clone()), resize)
+                                }
+                                None => (None, None),
+                            }
                         } else {
-                            None
+                            (None, None)
                         }
                     };
+                    if let Some((rsess, c, r)) = resize_op {
+                        rsess.resize(c, r, c * 8, r * 16);
+                    }
                     if let Some(session) = session {
                         session.send_paste(&text);
                     }
@@ -1846,14 +1934,37 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     }];
                 }
                 if let Some((btn, ev, mods)) = wire_mouse_to_rustty(button, kind, modifiers) {
-                    let session = {
-                        let core = self.core.lock().unwrap();
-                        core.docs
-                            .get(&buf_id)
-                            .filter(|d| core.is_allowed(d))
-                            .and_then(|d| d.terminal.as_ref())
-                            .map(|t| t.session.clone())
+                    let (session, resize_op) = {
+                        let mut core = self.core.lock().unwrap();
+                        let policy = core.resize_policy;
+                        let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                        if allowed {
+                            match core
+                                .docs
+                                .get_mut(&buf_id)
+                                .and_then(|d| d.terminal.as_mut())
+                            {
+                                Some(t) => {
+                                    let resize = (ev == rustty::MouseEventKind::Press)
+                                        .then(|| {
+                                            t.resize_tracker
+                                                .on_remote_interaction(policy, client_id)
+                                                .map(|(c, r)| {
+                                                    (t.session.clone(), c as usize, r as usize)
+                                                })
+                                        })
+                                        .flatten();
+                                    (Some(t.session.clone()), resize)
+                                }
+                                None => (None, None),
+                            }
+                        } else {
+                            (None, None)
+                        }
                     };
+                    if let Some((rsess, c, r)) = resize_op {
+                        rsess.resize(c, r, c * 8, r * 16);
+                    }
                     if let Some(session) = session {
                         session.send_mouse(btn, ev, col, row, mods);
                     }
@@ -1868,14 +1979,37 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         client_op_id: None,
                     }];
                 }
-                let session = {
-                    let core = self.core.lock().unwrap();
-                    core.docs
-                        .get(&buf_id)
-                        .filter(|d| core.is_allowed(d))
-                        .and_then(|d| d.terminal.as_ref())
-                        .map(|t| t.session.clone())
+                let (session, resize_op) = {
+                    let mut core = self.core.lock().unwrap();
+                    let policy = core.resize_policy;
+                    let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+                    if allowed {
+                        match core
+                            .docs
+                            .get_mut(&buf_id)
+                            .and_then(|d| d.terminal.as_mut())
+                        {
+                            Some(t) => {
+                                let resize = focused
+                                    .then(|| {
+                                        t.resize_tracker
+                                            .on_remote_interaction(policy, client_id)
+                                            .map(|(c, r)| {
+                                                (t.session.clone(), c as usize, r as usize)
+                                            })
+                                    })
+                                    .flatten();
+                                (Some(t.session.clone()), resize)
+                            }
+                            None => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    }
                 };
+                if let Some((rsess, c, r)) = resize_op {
+                    rsess.resize(c, r, c * 8, r * 16);
+                }
                 if let Some(session) = session {
                     session.send_focus(focused);
                 }
@@ -2526,6 +2660,25 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }
                 vec![]
             }
+            ClientMsg::RequestHighlights {
+                buf_id,
+                start_byte,
+                end_byte,
+            } => {
+                let core = self.core.lock().unwrap();
+                let Some(doc) = core.docs.get(&buf_id).filter(|d| core.is_allowed(d)) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                let rev = doc.rev_log.current_rev();
+                let capped_end = end_byte.min(start_byte.saturating_add(MAX_REQUEST_HIGHLIGHT_BYTES));
+                vec![build_daemon_syntax_highlights(
+                    doc, rev, start_byte, capped_end,
+                )]
+            }
             ClientMsg::OpenMagit { .. } => vec![ServerMsg::Error {
                 code: ErrorCode::InvalidRequest,
                 message:
@@ -2543,7 +2696,7 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
 
     fn handle_term_input(
         &self,
-        _c: ClientId,
+        client_id: ClientId,
         perms: &PeerPermissions,
         buf_id: BufferId,
         bytes: &[u8],
@@ -2551,33 +2704,59 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
         if !perms.can_edit || bytes.is_empty() {
             return;
         }
-        let (session, renamed_summary) = {
+        let (session, resize_op, renamed_summary) = {
             let mut core = self.core.lock().unwrap();
+            let policy = core.resize_policy;
             let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
             if allowed {
-                let (session, changed) =
+                let (session, resize, changed) =
                     match core.docs.get_mut(&buf_id).and_then(|d| d.terminal.as_mut()) {
                         Some(t) => {
                             let changed = t.record_input_bytes(bytes);
-                            (Some(t.session.clone()), changed)
+                            let resize = t
+                                .resize_tracker
+                                .on_remote_interaction(policy, client_id)
+                                .map(|(c, r)| (t.session.clone(), c as usize, r as usize));
+                            (Some(t.session.clone()), resize, changed)
                         }
-                        None => (None, false),
+                        None => (None, None, false),
                     };
                 let renamed = if changed {
                     maybe_rename_terminal_locked(&mut core, buf_id)
                 } else {
                     None
                 };
-                (session, renamed)
+                (session, resize, renamed)
             } else {
-                (None, None)
+                (None, None, None)
             }
         };
+        if let Some((rsess, c, r)) = resize_op {
+            rsess.resize(c, r, c * 8, r * 16);
+        }
         if let Some(session) = session {
             session.send_bytes(bytes.to_vec());
         }
         if let Some(summary) = renamed_summary {
             self.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
+        }
+    }
+
+    fn on_client_unsubscribed(&self, client_id: ClientId, buf_id: BufferId) {
+        let resize_op = {
+            let mut core = self.core.lock().unwrap();
+            let policy = core.resize_policy;
+            core.docs
+                .get_mut(&buf_id)
+                .and_then(|d| d.terminal.as_mut())
+                .and_then(|term| {
+                    term.resize_tracker
+                        .on_remote_leave(policy, client_id)
+                        .map(|(c, r)| (term.session.clone(), c as usize, r as usize))
+                })
+        };
+        if let Some((session, c, r)) = resize_op {
+            session.resize(c, r, c * 8, r * 16);
         }
     }
 
@@ -2588,29 +2767,15 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
             let mut resizes = Vec::new();
             for doc in core.docs.values_mut() {
                 if let Some(term) = doc.terminal.as_mut()
-                    && term.client_sizes.remove(&client_id).is_some()
-                    && policy == TerminalResizePolicy::Smallest
-                    && !term.client_sizes.is_empty()
+                    && let Some((c, r)) = term.resize_tracker.on_remote_leave(policy, client_id)
                 {
-                    let min_c = term
-                        .client_sizes
-                        .values()
-                        .map(|&(c, _)| c as usize)
-                        .min()
-                        .unwrap_or(80);
-                    let min_r = term
-                        .client_sizes
-                        .values()
-                        .map(|&(_, r)| r as usize)
-                        .min()
-                        .unwrap_or(24);
-                    resizes.push((term.session.clone(), min_c, min_r));
+                    resizes.push((term.session.clone(), c as usize, r as usize));
                 }
             }
             resizes
         };
-        for (session, min_c, min_r) in pending_resizes {
-            session.resize(min_c, min_r, min_c * 8, min_r * 16);
+        for (session, c, r) in pending_resizes {
+            session.resize(c, r, c * 8, r * 16);
         }
     }
 
@@ -3424,5 +3589,194 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_daemon_streams_opt_in_syntax_highlights_only_to_capable_clients() {
+        let mut core = SessionCore::new("hl-box".into(), "/tmp".into());
+        let rs_id = core.add_text_buffer(
+            "main.rs".into(),
+            Some(PathBuf::from("/tmp/main.rs")),
+            "fn main() {\n    let s = \"hello\";\n}\n".into(),
+            "rust-mode",
+        );
+        let core_arc = Arc::new(Mutex::new(core));
+        let hub = Arc::new(MultiplexerHub::new());
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+
+        let (ios_id, ios_outbox) = hub
+            .register_client_with_token(
+                "ios".into(),
+                "ios".into(),
+                owner.clone(),
+                None,
+                crate::multiplexer::server::ClientCaps {
+                    allow_syntax_highlights: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (desktop_id, desktop_outbox) = hub
+            .register_client_with_token(
+                "desktop".into(),
+                "desktop".into(),
+                owner.clone(),
+                None,
+                crate::multiplexer::server::ClientCaps::default(),
+            )
+            .unwrap();
+        hub.set_subscribed(ios_id, rs_id, true);
+        hub.set_subscribed(desktop_id, rs_id, true);
+
+        let backend = HeadlessMultiplexerBackend {
+            core: core_arc.clone(),
+            hub: hub.clone(),
+        };
+
+        // 1. Subscribing as iOS returns TextSnapshot + SyntaxHighlights with Rust tokens.
+        let ios_sub = backend.subscribe(ios_id, rs_id, None, None).unwrap();
+        assert_eq!(ios_sub.len(), 2);
+        assert!(matches!(ios_sub[0], ServerMsg::TextSnapshot { .. }));
+        match &ios_sub[1] {
+            ServerMsg::SyntaxHighlights {
+                buf_id,
+                rev,
+                spans,
+                language,
+                ..
+            } => {
+                assert_eq!(*buf_id, rs_id);
+                assert_eq!(*rev, 0);
+                assert_eq!(language.as_deref(), Some("rust"));
+                assert!(spans.iter().any(|s| s.face == "keyword"));
+                assert!(spans.iter().any(|s| s.face == "string"));
+            }
+            other => panic!("expected SyntaxHighlights, got {other:?}"),
+        }
+
+        // 2. Subscribing as desktop client returns ONLY TextSnapshot.
+        let desktop_sub = backend.subscribe(desktop_id, rs_id, None, None).unwrap();
+        assert_eq!(desktop_sub.len(), 1);
+        assert!(matches!(desktop_sub[0], ServerMsg::TextSnapshot { .. }));
+
+        // 3. Editing from desktop broadcasts TextDelta + SyntaxHighlights to iOS,
+        //    and returns ONLY TextDelta to desktop.
+        let edit_reply = backend.handle_client_msg(
+            desktop_id,
+            &owner,
+            ClientMsg::TextEdit {
+                buf_id: rs_id,
+                base_rev: 0,
+                client_op_id: 1,
+                edits: vec![crate::multiplexer::protocol::ByteEdit::new(
+                    0,
+                    0,
+                    "// comment\n",
+                )],
+            },
+        );
+        assert_eq!(edit_reply.len(), 1);
+        assert!(matches!(edit_reply[0], ServerMsg::TextDelta { rev: 1, .. }));
+
+        let (ios_msgs, _, _) = ios_outbox.drain_batch();
+        assert_eq!(ios_msgs.len(), 2);
+        assert!(matches!(ios_msgs[0], ServerMsg::TextDelta { rev: 1, .. }));
+        match &ios_msgs[1] {
+            ServerMsg::SyntaxHighlights { rev: 1, spans, .. } => {
+                assert!(spans.iter().any(|s| s.face == "comment"));
+            }
+            other => panic!("expected SyntaxHighlights at rev 1, got {other:?}"),
+        }
+        let (desktop_msgs, _, _) = desktop_outbox.drain_batch();
+        assert!(desktop_msgs.is_empty());
+
+        // 4. On-demand RequestHighlights returns only spans within requested byte range.
+        let range_reply = backend.handle_client_msg(
+            ios_id,
+            &owner,
+            ClientMsg::RequestHighlights {
+                buf_id: rs_id,
+                start_byte: 0,
+                end_byte: 11,
+            },
+        );
+        assert_eq!(range_reply.len(), 1);
+        match &range_reply[0] {
+            ServerMsg::SyntaxHighlights {
+                range_start,
+                range_end,
+                spans,
+                ..
+            } => {
+                assert_eq!((*range_start, *range_end), (0, 11));
+                assert!(spans.iter().all(|s| s.end <= 11));
+                assert!(spans.iter().any(|s| s.face == "comment"));
+            }
+            other => panic!("expected SyntaxHighlights for range, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn headless_daemon_active_terminal_resize_handoff_on_interaction_and_unsubscribe() {
+        let mut core = SessionCore::new("term-box".into(), "/tmp".into());
+        core.resize_policy = TerminalResizePolicy::Active;
+        let core_arc = Arc::new(Mutex::new(core));
+        let hub = Arc::new(MultiplexerHub::new());
+        let term_id =
+            SessionCore::spawn_terminal(&core_arc, &hub, "*term*".into(), None, 80, 24).unwrap();
+        let backend = HeadlessMultiplexerBackend {
+            core: core_arc.clone(),
+            hub: hub.clone(),
+        };
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+
+        let term_dims = || {
+            let core = core_arc.lock().unwrap();
+            let snap = core.docs[&term_id]
+                .terminal
+                .as_ref()
+                .unwrap()
+                .session
+                .snapshot();
+            (snap.cols, snap.rows)
+        };
+
+        // Client 1 sets 100x30, then client 2 (phone) sets 48x22.
+        backend.handle_client_msg(
+            1,
+            &owner,
+            ClientMsg::TermResize {
+                buf_id: term_id,
+                cols: 100,
+                rows: 30,
+            },
+        );
+        assert_eq!(term_dims(), (100, 30));
+
+        backend.handle_client_msg(
+            2,
+            &owner,
+            ClientMsg::TermResize {
+                buf_id: term_id,
+                cols: 48,
+                rows: 22,
+            },
+        );
+        assert_eq!(term_dims(), (48, 22));
+
+        // Client 1 gains focus -> PTY hands back to 100x30.
+        backend.handle_client_msg(
+            1,
+            &owner,
+            ClientMsg::TermFocus {
+                buf_id: term_id,
+                focused: true,
+            },
+        );
+        assert_eq!(term_dims(), (100, 30));
+
+        // Client 1 unsubscribes -> PTY hands back to client 2's 48x22.
+        backend.on_client_unsubscribed(1, term_id);
+        assert_eq!(term_dims(), (48, 22));
     }
 }

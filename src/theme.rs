@@ -226,6 +226,37 @@ impl Theme {
         self.background().lightness < 0.5
     }
 
+    /// Render the active theme and all defined faces as a wire palette for
+    /// multiplexer clients that advertised the `"theme"` capability.
+    pub fn to_wire_palette(&self) -> crate::multiplexer::protocol::WireThemePalette {
+        use crate::multiplexer::protocol::{WireFaceStyle, WireThemePalette};
+
+        let faces = self
+            .faces
+            .iter()
+            .map(|(name, f)| {
+                (
+                    name.clone(),
+                    WireFaceStyle {
+                        fg: f.fg.map(format_hex),
+                        bg: f.bg.map(format_hex),
+                        bold: f.bold,
+                        underline: f.underline,
+                        wavy: f.wavy,
+                        font: f.font.clone(),
+                    },
+                )
+            })
+            .collect();
+        WireThemePalette {
+            name: self.active_name.clone(),
+            is_dark: self.is_dark(),
+            background: format_hex(self.background()),
+            foreground: format_hex(self.foreground()),
+            faces,
+        }
+    }
+
     /// Render the active theme and all defined faces as a sorted plain-text
     /// summary (for the `macros://theme` MCP resource).
     pub fn format_palette(&self) -> String {

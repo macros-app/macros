@@ -428,6 +428,7 @@ impl Editor {
                 new_end_point,
             });
             highlighter.reparse(self.active.buffer.rope());
+            self.multiplexer_host_broadcast_highlights(self.active.id);
         }
         // The change marks `[ ] .`.
         self.set_auto_mark('[', range_start);
@@ -503,6 +504,7 @@ impl Editor {
     pub(super) fn parse_full(&mut self) {
         if let Some(highlighter) = self.active.highlighter.as_mut() {
             highlighter.set_text(self.active.buffer.rope());
+            self.multiplexer_host_broadcast_highlights(self.active.id);
         }
     }
 

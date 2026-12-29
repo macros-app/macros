@@ -387,6 +387,25 @@ impl Editor {
     /// Send already-encoded key bytes to terminal `id`, snapping the view back to
     /// the live region first (typing scrolls out of scrollback).
     pub(super) fn terminal_input(&mut self, id: u64, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.terminal_input_with_origin(id, bytes, false, cx);
+    }
+
+    pub(super) fn terminal_input_remote(
+        &mut self,
+        id: u64,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_input_with_origin(id, bytes, true, cx);
+    }
+
+    fn terminal_input_with_origin(
+        &mut self,
+        id: u64,
+        bytes: Vec<u8>,
+        from_remote: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .terminal_search
             .as_ref()
@@ -401,7 +420,13 @@ impl Editor {
         {
             self.terminal_hover = None;
         }
-        if let Some(t) = self.terminals.get_mut(&id) {
+        if self.terminals.contains_key(&id) {
+            if !from_remote {
+                self.multiplexer_host_on_local_term_interaction(id, cx);
+            }
+            let Some(t) = self.terminals.get_mut(&id) else {
+                return;
+            };
             t.selection_clear(); // typing dismisses any mouse selection
             t.scroll_to_bottom();
             let agent_cmd_changed = t.record_input_bytes(&bytes);
@@ -546,6 +571,9 @@ impl Editor {
         let Some(tid) = self.pane_terminal_id(pane) else {
             return false;
         };
+        if self.terminals.contains_key(&tid) {
+            self.multiplexer_host_on_local_term_interaction(tid, cx);
+        }
         if self.terminal_mouse_tracking_mode(tid) == MouseTrackingMode::None {
             return false;
         }
@@ -963,6 +991,25 @@ impl Editor {
         text: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.terminal_paste_text_with_origin(id, text, false, cx)
+    }
+
+    pub(super) fn terminal_paste_text_remote(
+        &mut self,
+        id: u64,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.terminal_paste_text_with_origin(id, text, true, cx)
+    }
+
+    fn terminal_paste_text_with_origin(
+        &mut self,
+        id: u64,
+        text: &str,
+        from_remote: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self
             .terminal_search
             .as_ref()
@@ -981,7 +1028,13 @@ impl Editor {
             return self.terminals.contains_key(&id)
                 || self.multiplexer_clients.remote_terminals.contains_key(&id);
         }
-        if let Some(t) = self.terminals.get_mut(&id) {
+        if self.terminals.contains_key(&id) {
+            if !from_remote {
+                self.multiplexer_host_on_local_term_interaction(id, cx);
+            }
+            let Some(t) = self.terminals.get_mut(&id) else {
+                return false;
+            };
             t.selection_clear();
             t.scroll_to_bottom();
             t.record_paste_text(text);
@@ -1133,7 +1186,9 @@ impl Editor {
     }
 
     /// Re-fit terminal `id` to a measured cell grid (called by the element each
-    /// frame); a no-op when the size is unchanged.
+    /// frame); a no-op when the size is unchanged or a remote multiplexer client
+    /// currently owns the PTY dimensions under the active resize policy.
+    /// Returns `true` when the local terminal was actually resized.
     pub fn terminal_resize_fit(
         &mut self,
         id: u64,
@@ -1141,12 +1196,20 @@ impl Editor {
         rows: usize,
         cell_w: u16,
         cell_h: u16,
-    ) {
-        if let Some(t) = self.terminals.get_mut(&id) {
-            t.resize(cols, rows, cell_w, cell_h);
+    ) -> bool {
+        if self.terminals.contains_key(&id) {
+            if self.multiplexer_host.is_some() {
+                return self.multiplexer_host_on_local_term_fit(id, cols, rows, cell_w, cell_h);
+            }
+            if let Some(t) = self.terminals.get_mut(&id) {
+                let before = t.size();
+                t.resize(cols, rows, cell_w, cell_h);
+                return t.size() != before;
+            }
         } else if self.multiplexer_clients.remote_terminals.contains_key(&id) {
             self.multiplexer_client_send_term_resize(id, cols, rows);
         }
+        false
     }
 
     /// A render snapshot of terminal `id`'s visible grid, with theme defaults for

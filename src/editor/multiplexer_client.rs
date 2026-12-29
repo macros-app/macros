@@ -3656,6 +3656,8 @@ impl Editor {
                 self.refresh_multiplexer_dashboard(cx);
                 cx.notify();
             }
+            // Desktop Macros clients highlight and theme locally; ignore if sent.
+            ServerMsg::SyntaxHighlights { .. } | ServerMsg::ThemePalette { .. } => {}
             ServerMsg::BufferAdded { summary } => {
                 let mut open_name = {
                     let pending = self.multiplexer_clients.pending_open_files.get_mut(alias);

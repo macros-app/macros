@@ -409,6 +409,54 @@ pub struct DecorationState {
     pub diagnostics: Vec<WireDiagnostic>,
 }
 
+/// One syntax-highlighted byte range (`[start, end)`) and its Macros theme face
+/// name (e.g. `"keyword"`, `"string"`, `"comment"`, `"function"`, `"type"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireHighlightSpan {
+    pub start: usize,
+    pub end: usize,
+    pub face: String,
+}
+
+/// One named Macros theme face's display attributes (for `"theme"`-capable clients).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireFaceStyle {
+    /// Foreground hex color (`#rrggbb` or `#rrggbbaa`), if set on this face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<String>,
+    /// Background hex color (`#rrggbb` or `#rrggbbaa`), if set on this face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wavy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+}
+
+/// Active host theme snapshot streamed to clients advertising the `"theme"`
+/// capability (on connect and whenever the host switches themes or updates faces).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireThemePalette {
+    /// Active theme name (e.g. `"macros-dark"`, `"macros-light"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `true` when the theme background is dark (`lightness < 0.5`).
+    pub is_dark: bool,
+    /// Resolved default editor background (`#rrggbb` or `#rrggbbaa`).
+    pub background: String,
+    /// Resolved default editor foreground (`#rrggbb` or `#rrggbbaa`).
+    pub foreground: String,
+    /// All defined Macros faces (syntax faces like `"keyword"`, `"string"`,
+    /// `"comment"`, overlay/special faces like `"magit-added"`, and terminal
+    /// ANSI colors `"terminal-color-0"`..=`"terminal-color-15"`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub faces: HashMap<String, WireFaceStyle>,
+}
+
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
@@ -1266,6 +1314,16 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab_group_id: Option<u64>,
     },
+    /// Request syntax highlight spans for a specific byte range of a subscribed
+    /// text buffer (useful for large files beyond the host's automatic
+    /// full-buffer streaming threshold).
+    RequestHighlights {
+        buf_id: BufferId,
+        /// Inclusive start byte offset (clamped to buffer length and UTF-8 boundary).
+        start_byte: usize,
+        /// Exclusive end byte offset (clamped to buffer length and UTF-8 boundary).
+        end_byte: usize,
+    },
     Ping {
         seq: u64,
     },
@@ -1344,6 +1402,28 @@ pub enum ServerMsg {
         buf_id: BufferId,
         rev: u64,
         decorations: Box<DecorationState>,
+    },
+    /// Tree-sitter syntax highlight spans for a byte range of a text buffer.
+    /// Sent only to clients that advertised `"syntax_highlights"` in `Hello`
+    /// (or in response to `ClientMsg::RequestHighlights`).
+    SyntaxHighlights {
+        buf_id: BufferId,
+        rev: u64,
+        /// Inclusive start byte offset covered by `spans`.
+        range_start: usize,
+        /// Exclusive end byte offset covered by `spans`.
+        range_end: usize,
+        /// Non-overlapping styled byte ranges within `[range_start, range_end)`.
+        /// Unstyled gaps use the default `"foreground"` face.
+        spans: Vec<WireHighlightSpan>,
+        /// Resolved language identifier (e.g. `"rust"`, `"python"`, `"scheme"`), if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+    },
+    /// Active host theme palette. Sent on connect and on live theme changes only
+    /// to clients that advertised the `"theme"` capability in `Hello`.
+    ThemePalette {
+        theme: Box<WireThemePalette>,
     },
     TermOutput {
         buf_id: BufferId,
@@ -2008,5 +2088,84 @@ mod tests {
             let s = serde_json::to_string(&m).unwrap();
             assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), m);
         }
+
+        // Golden JSON for opt-in syntax highlights & theme palette messages.
+        let req_hl = ClientMsg::RequestHighlights {
+            buf_id: 7,
+            start_byte: 0,
+            end_byte: 4096,
+        };
+        let req_hl_val = serde_json::to_value(&req_hl).unwrap();
+        assert_eq!(req_hl_val["type"], "request_highlights");
+        assert_eq!(req_hl_val["buf_id"], 7);
+        assert_eq!(req_hl_val["start_byte"], 0);
+        assert_eq!(req_hl_val["end_byte"], 4096);
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(req_hl_val).unwrap(),
+            req_hl
+        );
+
+        let hl_msg = ServerMsg::SyntaxHighlights {
+            buf_id: 7,
+            rev: 3,
+            range_start: 0,
+            range_end: 18,
+            spans: vec![
+                WireHighlightSpan {
+                    start: 0,
+                    end: 2,
+                    face: "keyword".into(),
+                },
+                WireHighlightSpan {
+                    start: 3,
+                    end: 7,
+                    face: "function".into(),
+                },
+            ],
+            language: Some("rust".into()),
+        };
+        let hl_val = serde_json::to_value(&hl_msg).unwrap();
+        assert_eq!(hl_val["type"], "syntax_highlights");
+        assert_eq!(hl_val["language"], "rust");
+        assert_eq!(hl_val["spans"][0]["face"], "keyword");
+        assert_eq!(serde_json::from_value::<ServerMsg>(hl_val).unwrap(), hl_msg);
+
+        let mut faces = HashMap::new();
+        faces.insert(
+            "keyword".into(),
+            WireFaceStyle {
+                fg: Some("#83d6c5".into()),
+                bold: true,
+                ..Default::default()
+            },
+        );
+        faces.insert(
+            "spell-error".into(),
+            WireFaceStyle {
+                fg: Some("#f14c4c".into()),
+                wavy: true,
+                ..Default::default()
+            },
+        );
+        let theme_msg = ServerMsg::ThemePalette {
+            theme: Box::new(WireThemePalette {
+                name: Some("macros-dark".into()),
+                is_dark: true,
+                background: "#18181a".into(),
+                foreground: "#d8dee9".into(),
+                faces,
+            }),
+        };
+        let theme_val = serde_json::to_value(&theme_msg).unwrap();
+        assert_eq!(theme_val["type"], "theme_palette");
+        assert_eq!(theme_val["theme"]["name"], "macros-dark");
+        assert_eq!(theme_val["theme"]["is_dark"], true);
+        assert_eq!(theme_val["theme"]["faces"]["keyword"]["fg"], "#83d6c5");
+        assert_eq!(theme_val["theme"]["faces"]["keyword"]["bold"], true);
+        assert!(theme_val["theme"]["faces"]["keyword"].get("wavy").is_none());
+        assert_eq!(
+            serde_json::from_value::<ServerMsg>(theme_val).unwrap(),
+            theme_msg
+        );
     }
 }

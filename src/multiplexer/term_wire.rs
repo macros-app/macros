@@ -6,6 +6,7 @@
 //! keyboard/mouse modes, OSC 133 prompt marks, Kitty Graphics images, and link
 //! targets stay in lockstep with zero duplication.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rustty::{
@@ -18,8 +19,8 @@ use sha2::Digest as _;
 use crate::terminal::{TermLinkTarget, encode_kitty_image_png};
 
 use super::protocol::{
-    WireTermImagePlacement, WireTermLinkTarget, WireTermModes, WireTermPromptMark, WireTermRow,
-    WireTermRun, WireTermSnapshot,
+    ClientId, HOST_CLIENT_ID, TerminalResizePolicy, WireTermImagePlacement, WireTermLinkTarget,
+    WireTermModes, WireTermPromptMark, WireTermRow, WireTermRun, WireTermSnapshot,
 };
 
 pub fn wire_modes_from_rustty(modes: TerminalModes, kitty: KittyKeyboardFlags) -> WireTermModes {
@@ -400,6 +401,215 @@ pub fn diff_term_rows(prev: Option<&[WireTermRow]>, next: &[WireTermRow]) -> Vec
         .collect()
 }
 
+/// Shared terminal resize ownership & handoff state machine for both the GUI
+/// multiplexer host (`src/editor/multiplexer_host.rs`) and headless daemon
+/// (`src/multiplexer/daemon.rs`).
+///
+/// Tracks each participant's preferred `(cols, rows)` (`HOST_CLIENT_ID` for a
+/// local desktop GUI pane, `client_id >= 1` for remote clients) and a recency
+/// stack (`active_order`, most-recently-active at the back) so:
+/// - Under [`TerminalResizePolicy::Active`], routine desktop GUI repaints do
+///   NOT clobber an active remote client's resize; ownership hands back cleanly
+///   when the desktop user resizes the pane or interacts locally, when another
+///   client interacts/resizes, or when the active client unsubscribes/disconnects.
+/// - Under [`TerminalResizePolicy::Smallest`], the minimum across all active
+///   participants (including the visible desktop pane) is maintained, and
+///   leaving restores the minimum of the remaining participants.
+/// - Under [`TerminalResizePolicy::Host`], only the host GUI controls sizing.
+#[derive(Debug, Default, Clone)]
+pub struct TerminalResizeTracker {
+    client_sizes: HashMap<ClientId, (u16, u16)>,
+    /// Most recently active participant at the back.
+    active_order: Vec<ClientId>,
+}
+
+impl TerminalResizeTracker {
+    /// Seed the host GUI pane's known `(cols, rows)` without stealing ownership
+    /// from any remote client that already claimed the terminal.
+    pub fn seed_host_size(&mut self, cols: u16, rows: u16) {
+        let size = (cols.max(1), rows.max(1));
+        self.client_sizes.entry(HOST_CLIENT_ID).or_insert(size);
+        if !self.active_order.contains(&HOST_CLIENT_ID) {
+            if self.active_order.is_empty() {
+                self.active_order.push(HOST_CLIENT_ID);
+            } else {
+                self.active_order.insert(0, HOST_CLIENT_ID);
+            }
+        }
+    }
+
+    /// The participant currently owning the PTY size under `Active` policy.
+    pub fn active_owner(&self) -> Option<ClientId> {
+        self.active_order.last().copied()
+    }
+
+    fn promote(&mut self, id: ClientId) {
+        self.active_order.retain(|&x| x != id);
+        self.active_order.push(id);
+    }
+
+    fn ensure_present_back_or_bottom(&mut self, id: ClientId) {
+        if !self.active_order.contains(&id) {
+            if self.active_order.is_empty() {
+                self.active_order.push(id);
+            } else {
+                self.active_order.insert(0, id);
+            }
+        }
+    }
+
+    fn min_size(&self) -> Option<(u16, u16)> {
+        if self.client_sizes.is_empty() {
+            return None;
+        }
+        let min_c = self.client_sizes.values().map(|&(c, _)| c).min()?;
+        let min_r = self.client_sizes.values().map(|&(_, r)| r).min()?;
+        Some((min_c, min_r))
+    }
+
+    /// Compute the effective target PTY size for `policy` right now (used when
+    /// the user changes `multiplexer-terminal-resize-policy` at runtime).
+    pub fn current_target(&self, policy: TerminalResizePolicy) -> Option<(u16, u16)> {
+        match policy {
+            TerminalResizePolicy::Host => self.client_sizes.get(&HOST_CLIENT_ID).copied(),
+            TerminalResizePolicy::Active => self
+                .active_owner()
+                .and_then(|id| self.client_sizes.get(&id).copied())
+                .or_else(|| self.client_sizes.get(&HOST_CLIENT_ID).copied()),
+            TerminalResizePolicy::Smallest => self.min_size(),
+        }
+    }
+
+    /// Called on every desktop GUI layout/paint pass with the measured cell grid
+    /// of the local terminal pane.
+    ///
+    /// Returns `Some((cols, rows))` ONLY when the PTY should actually be resized.
+    pub fn on_host_fit(
+        &mut self,
+        policy: TerminalResizePolicy,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(u16, u16)> {
+        let size = (cols.max(1), rows.max(1));
+        let prev = self.client_sizes.insert(HOST_CLIENT_ID, size);
+        let changed = prev != Some(size);
+
+        match policy {
+            TerminalResizePolicy::Host => {
+                if changed || self.active_owner() != Some(HOST_CLIENT_ID) {
+                    self.promote(HOST_CLIENT_ID);
+                }
+                Some(size)
+            }
+            TerminalResizePolicy::Active => {
+                if !changed {
+                    // Routine repaint with identical desktop dimensions: never
+                    // clobber a remote client that currently owns the PTY.
+                    return None;
+                }
+                if prev.is_none()
+                    && self
+                        .active_owner()
+                        .is_some_and(|owner| owner != HOST_CLIENT_ID)
+                {
+                    // First measurement after a remote client already claimed
+                    // ownership: remember the host size for handback without
+                    // stealing ownership immediately.
+                    self.ensure_present_back_or_bottom(HOST_CLIENT_ID);
+                    return None;
+                }
+                self.promote(HOST_CLIENT_ID);
+                Some(size)
+            }
+            TerminalResizePolicy::Smallest => {
+                self.ensure_present_back_or_bottom(HOST_CLIENT_ID);
+                if !changed {
+                    return None;
+                }
+                self.min_size()
+            }
+        }
+    }
+
+    /// Called when the local desktop user interacts with the terminal (typing,
+    /// pasting, clicking). Under `Active` policy, hands PTY sizing back to the
+    /// desktop pane if a remote client currently owns it.
+    pub fn on_host_interaction(&mut self, policy: TerminalResizePolicy) -> Option<(u16, u16)> {
+        if policy != TerminalResizePolicy::Active {
+            return None;
+        }
+        let host_size = *self.client_sizes.get(&HOST_CLIENT_ID)?;
+        if self.active_owner() == Some(HOST_CLIENT_ID) {
+            return None;
+        }
+        self.promote(HOST_CLIENT_ID);
+        Some(host_size)
+    }
+
+    /// Called when a remote client sends `ClientMsg::TermResize`.
+    pub fn on_remote_resize(
+        &mut self,
+        policy: TerminalResizePolicy,
+        client_id: ClientId,
+        cols: u16,
+        rows: u16,
+    ) -> Option<(u16, u16)> {
+        let size = (cols.clamp(2, 500), rows.clamp(1, 200));
+        self.client_sizes.insert(client_id, size);
+        self.promote(client_id);
+        match policy {
+            TerminalResizePolicy::Host => None,
+            TerminalResizePolicy::Active => Some(size),
+            TerminalResizePolicy::Smallest => self.min_size(),
+        }
+    }
+
+    /// Called when a remote client interacts with the terminal (key input,
+    /// paste, mouse press, or focus gain). Under `Active` policy, reclaims PTY
+    /// sizing for that client if it previously reported a size.
+    pub fn on_remote_interaction(
+        &mut self,
+        policy: TerminalResizePolicy,
+        client_id: ClientId,
+    ) -> Option<(u16, u16)> {
+        if policy != TerminalResizePolicy::Active {
+            return None;
+        }
+        let client_size = *self.client_sizes.get(&client_id)?;
+        if self.active_owner() == Some(client_id) {
+            return None;
+        }
+        self.promote(client_id);
+        Some(client_size)
+    }
+
+    /// Called when a remote client unsubscribes from this terminal or
+    /// disconnects from the session.
+    pub fn on_remote_leave(
+        &mut self,
+        policy: TerminalResizePolicy,
+        client_id: ClientId,
+    ) -> Option<(u16, u16)> {
+        let was_active = self.active_owner() == Some(client_id);
+        let removed = self.client_sizes.remove(&client_id).is_some();
+        self.active_order.retain(|&id| id != client_id);
+        if !removed {
+            return None;
+        }
+        match policy {
+            TerminalResizePolicy::Host => None,
+            TerminalResizePolicy::Active => {
+                if was_active {
+                    self.current_target(TerminalResizePolicy::Active)
+                } else {
+                    None
+                }
+            }
+            TerminalResizePolicy::Smallest => self.min_size(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +662,100 @@ mod tests {
         for shape in [CursorShape::Block, CursorShape::Underline, CursorShape::Bar] {
             assert_eq!(u8_to_cursor_shape(cursor_shape_to_u8(shape)), shape);
         }
+    }
+
+    #[test]
+    fn resize_tracker_active_handoff_prevents_desktop_clobber() {
+        let mut tracker = TerminalResizeTracker::default();
+        let policy = TerminalResizePolicy::Active;
+
+        // Desktop pane starts at 120x40.
+        tracker.seed_host_size(120, 40);
+        assert_eq!(tracker.active_owner(), Some(HOST_CLIENT_ID));
+
+        // iOS client connects and resizes to 48x22.
+        assert_eq!(tracker.on_remote_resize(policy, 1, 48, 22), Some((48, 22)));
+        assert_eq!(tracker.active_owner(), Some(1));
+
+        // Routine desktop GUI repaints at unchanged 120x40 MUST NOT clobber 48x22.
+        assert_eq!(tracker.on_host_fit(policy, 120, 40), None);
+        assert_eq!(tracker.active_owner(), Some(1));
+
+        // Desktop user interacts locally (types/clicks) -> hands back to 120x40.
+        assert_eq!(tracker.on_host_interaction(policy), Some((120, 40)));
+        assert_eq!(tracker.active_owner(), Some(HOST_CLIENT_ID));
+        // Repeated local interaction while already active is a no-op.
+        assert_eq!(tracker.on_host_interaction(policy), None);
+
+        // Remote client types/focuses -> reclaims 48x22 without needing a new TermResize.
+        assert_eq!(tracker.on_remote_interaction(policy, 1), Some((48, 22)));
+        assert_eq!(tracker.active_owner(), Some(1));
+
+        // User resizes the desktop window/pane to 100x35 -> desktop reclaims 100x35.
+        assert_eq!(tracker.on_host_fit(policy, 100, 35), Some((100, 35)));
+        assert_eq!(tracker.active_owner(), Some(HOST_CLIENT_ID));
+
+        // Second remote client resizes to 60x24 -> active owner = 2; remote 1 interacts -> 48x22.
+        assert_eq!(tracker.on_remote_resize(policy, 2, 60, 24), Some((60, 24)));
+        assert_eq!(tracker.on_remote_interaction(policy, 1), Some((48, 22)));
+
+        // Client 1 leaves -> falls back to next most recent active participant (client 2: 60x24).
+        assert_eq!(tracker.on_remote_leave(policy, 1), Some((60, 24)));
+        assert_eq!(tracker.active_owner(), Some(2));
+
+        // Client 2 leaves -> falls back to desktop host (100x35).
+        assert_eq!(tracker.on_remote_leave(policy, 2), Some((100, 35)));
+        assert_eq!(tracker.active_owner(), Some(HOST_CLIENT_ID));
+    }
+
+    #[test]
+    fn resize_tracker_first_host_paint_does_not_steal_remote_owner() {
+        let mut tracker = TerminalResizeTracker::default();
+        let policy = TerminalResizePolicy::Active;
+
+        // Remote client spawns & resizes terminal before desktop pane ever renders it.
+        assert_eq!(tracker.on_remote_resize(policy, 5, 50, 20), Some((50, 20)));
+        // First desktop paint records host size (120x40) without stealing ownership.
+        assert_eq!(tracker.on_host_fit(policy, 120, 40), None);
+        assert_eq!(tracker.active_owner(), Some(5));
+        // When remote client leaves, desktop size is ready for handback.
+        assert_eq!(tracker.on_remote_leave(policy, 5), Some((120, 40)));
+    }
+
+    #[test]
+    fn resize_tracker_smallest_and_host_policies() {
+        let mut tracker = TerminalResizeTracker::default();
+        tracker.seed_host_size(120, 40);
+
+        // Smallest: min of desktop (120x40) and iPhone (48x22) -> 48x22.
+        assert_eq!(
+            tracker.on_remote_resize(TerminalResizePolicy::Smallest, 1, 48, 22),
+            Some((48, 22))
+        );
+        // Unchanged desktop repaint does not resize.
+        assert_eq!(
+            tracker.on_host_fit(TerminalResizePolicy::Smallest, 120, 40),
+            None
+        );
+        // Desktop shrinks narrower than iPhone -> 40x22.
+        assert_eq!(
+            tracker.on_host_fit(TerminalResizePolicy::Smallest, 40, 30),
+            Some((40, 22))
+        );
+        // iPhone leaves -> restores to desktop's 40x30.
+        assert_eq!(
+            tracker.on_remote_leave(TerminalResizePolicy::Smallest, 1),
+            Some((40, 30))
+        );
+
+        // Host policy ignores remote resize and follows host.
+        assert_eq!(
+            tracker.on_remote_resize(TerminalResizePolicy::Host, 2, 30, 10),
+            None
+        );
+        assert_eq!(
+            tracker.current_target(TerminalResizePolicy::Host),
+            Some((40, 30))
+        );
     }
 }

@@ -33,19 +33,21 @@ use crate::multiplexer::protocol::{
     RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, UploadResponse, ViewportHint,
     WireCellStyle, WireDiagnostic, WireGridCell, WireLineImage, WirePaneLayout, WireTabGroup,
     WireTermDelta, WireTermImagePlacement, WireTermPromptMark, WireTermRow, WireTermSearchMatch,
-    WireTermSnapshot, WireTransientColumn, WireTransientRow, parse_transient_switch,
+    WireTermSnapshot, WireThemePalette, WireTransientColumn, WireTransientRow,
+    parse_transient_switch,
 };
 use crate::multiplexer::server::{
     ActivePairing, ConnectedClientInfo, MultiplexerBackend, MultiplexerHub, MultiplexerServer,
 };
 use crate::multiplexer::term_wire::{
-    build_wire_term_snapshot, diff_term_rows, snapshot_rows_and_marks, wire_link_from_term_target,
-    wire_mouse_to_rustty,
+    TerminalResizeTracker, build_wire_term_snapshot, diff_term_rows, snapshot_rows_and_marks,
+    wire_link_from_term_target, wire_mouse_to_rustty,
 };
 use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport, TransportStatus};
 use crate::multiplexer::{
-    AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, HOST_CLIENT_ID,
-    PeerPermissions, TerminalResizePolicy, is_excluded_buffer,
+    AUTO_HIGHLIGHT_MAX_BYTES, AccessLevel, BufferId, BufferKind, ClientId,
+    DEFAULT_EXCLUDE_PATTERNS, HOST_CLIENT_ID, MAX_REQUEST_HIGHLIGHT_BYTES, PeerPermissions,
+    TerminalResizePolicy, build_syntax_highlights_from_parts, is_excluded_buffer,
 };
 
 /// Maximum time a server worker thread waits for the foreground editor.
@@ -66,6 +68,7 @@ pub(crate) enum MultiplexerHostRequest {
     ListBuffers(Sender<Vec<BufferSummary>>),
     ListTabGroups(Sender<Vec<WireTabGroup>>),
     ListBuffersAndTabGroups(Sender<(Vec<BufferSummary>, Vec<WireTabGroup>)>),
+    GetThemePalette(Sender<WireThemePalette>),
     Subscribe {
         client_id: ClientId,
         buf_id: BufferId,
@@ -92,8 +95,13 @@ pub(crate) enum MultiplexerHostRequest {
         reply: Sender<Vec<ServerMsg>>,
     },
     TermInput {
+        client_id: ClientId,
         buf_id: BufferId,
         bytes: Vec<u8>,
+    },
+    ClientUnsubscribed {
+        client_id: ClientId,
+        buf_id: BufferId,
     },
     ClientDisconnected(ClientId),
     OwnerResolved {
@@ -114,8 +122,8 @@ struct BufferSyncState {
     last_term_images: Vec<WireTermImagePlacement>,
     last_term_push: Option<Instant>,
     term_flush_pending: bool,
-    /// Per-client requested terminal `(cols, rows)` for `Smallest`/`Active` resize.
-    term_client_sizes: HashMap<ClientId, (u16, u16)>,
+    /// Per-client & host terminal resize handoff state (`Active`/`Smallest`/`Host`).
+    term_resize: TerminalResizeTracker,
     /// Last broadcast Writer (`prose-mode`) image map (`src -> sha256`), used
     /// to broadcast `DecorationsDelta` only when the image set actually changes.
     last_prose_images: HashMap<String, String>,
@@ -196,6 +204,9 @@ pub(crate) struct HostSyncStore {
     /// Last workspace tab-group snapshot broadcast via `TabGroupsUpdated`
     /// (used to avoid redundant broadcasts on non-layout updates).
     last_broadcast_tab_groups: Option<Vec<WireTabGroup>>,
+    /// Last active theme palette broadcast via `ThemePalette`
+    /// (used to avoid redundant broadcasts on no-op theme mutations).
+    last_broadcast_theme: Option<WireThemePalette>,
     /// Guard flag: while applying a remote edit on the foreground, suppress
     /// re-broadcasting it as a host-originated edit.
     suppress_host_broadcast: bool,
@@ -239,6 +250,7 @@ impl HostSyncStore {
             next_transient_id: 1,
             announced_buffers: HashSet::new(),
             last_broadcast_tab_groups: None,
+            last_broadcast_theme: None,
             suppress_host_broadcast: false,
         }
     }
@@ -338,6 +350,36 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
 
     fn cwd(&self) -> String {
         self.sync.lock().unwrap().cwd.clone()
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        let mut caps = vec![
+            "text".into(),
+            "special".into(),
+            "terminal".into(),
+            "term_paste".into(),
+            "term_rich".into(),
+            "term_scrollback".into(),
+            "spawn_terminal".into(),
+            "magit".into(),
+            "uploads".into(),
+            "prose_images".into(),
+            "grid".into(),
+            "hex".into(),
+            "lsp".into(),
+            "prompts".into(),
+            "transients".into(),
+            "tab_groups".into(),
+            "syntax_highlights".into(),
+            "theme".into(),
+            "deflate".into(),
+        ];
+        caps.dedup();
+        caps
+    }
+
+    fn theme_palette(&self) -> Option<WireThemePalette> {
+        self.ask(MultiplexerHostRequest::GetThemePalette)
     }
 
     fn list_buffers(&self) -> Vec<BufferSummary> {
@@ -475,15 +517,22 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
 
     fn handle_term_input(
         &self,
-        _client_id: ClientId,
+        client_id: ClientId,
         _perms: &PeerPermissions,
         buf_id: BufferId,
         bytes: &[u8],
     ) {
         let _ = self.tx.unbounded_send(MultiplexerHostRequest::TermInput {
+            client_id,
             buf_id,
             bytes: bytes.to_vec(),
         });
+    }
+
+    fn on_client_unsubscribed(&self, client_id: ClientId, buf_id: BufferId) {
+        let _ = self
+            .tx
+            .unbounded_send(MultiplexerHostRequest::ClientUnsubscribed { client_id, buf_id });
     }
 
     fn on_client_disconnected(&self, client_id: ClientId) {
@@ -601,6 +650,14 @@ impl Editor {
         for doc in std::iter::once(&self.active).chain(self.inactive.iter()) {
             if sync_store.is_buffer_allowed(doc) {
                 sync_store.announced_buffers.insert(doc.id);
+                if self.panes.iter().any(|p| p.buffer == doc.name)
+                    && let Some(term) = self.terminals.values().find(|t| t.buffer_name == doc.name)
+                {
+                    sync_store.buf_state(doc.id).term_resize.seed_host_size(
+                        term.size().columns.min(u16::MAX as usize) as u16,
+                        term.size().screen_lines.min(u16::MAX as usize) as u16,
+                    );
+                }
             }
         }
         let sync = Arc::new(Mutex::new(sync_store));
@@ -879,6 +936,53 @@ impl Editor {
         };
         let _ = rev;
         host.hub.broadcast_to_subscribers(buf_id, msg);
+        self.multiplexer_host_broadcast_highlights(buf_id);
+    }
+
+    /// Broadcast fresh tree-sitter syntax highlight spans for `buf_id` only to
+    /// subscribed clients that advertised `"syntax_highlights"` during `Hello`.
+    /// Fast-paths immediately with zero tree-sitter work when none are subscribed.
+    pub(super) fn multiplexer_host_broadcast_highlights(&self, buf_id: BufferId) {
+        let Some(host) = &self.multiplexer_host else {
+            return;
+        };
+        if !host.hub.has_syntax_highlight_subscribers(buf_id) {
+            return;
+        }
+        let Some(doc) = self.doc_by_id(buf_id) else {
+            return;
+        };
+        let rev = {
+            let sync = host.sync.lock().unwrap();
+            if !sync.is_buffer_allowed(doc) {
+                return;
+            }
+            sync.current_rev(buf_id)
+        };
+        let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+        let msg = build_syntax_highlights_for_doc(doc, buf_id, rev, 0, end);
+        host.hub.broadcast_syntax_highlights(buf_id, msg);
+    }
+
+    /// Broadcast the updated host theme palette to all connected clients that
+    /// advertised `"theme"` during `Hello`. Fast-paths immediately when none
+    /// are connected.
+    pub(super) fn multiplexer_host_on_theme_changed(&self, cx: &gpui::App) {
+        let Some(host) = &self.multiplexer_host else {
+            return;
+        };
+        if !host.hub.has_theme_subscribers() {
+            return;
+        }
+        let palette = cx.global::<crate::theme::Theme>().to_wire_palette();
+        {
+            let mut sync = host.sync.lock().unwrap();
+            if sync.last_broadcast_theme.as_ref() == Some(&palette) {
+                return;
+            }
+            sync.last_broadcast_theme = Some(palette.clone());
+        }
+        host.hub.broadcast_theme(palette);
     }
 
     /// Broadcast updated decorations/overlays for `buf_id`.
@@ -1132,6 +1236,10 @@ impl Editor {
                 let groups = self.multiplexer_list_tab_groups();
                 let _ = reply.send((list, groups));
             }
+            MultiplexerHostRequest::GetThemePalette(reply) => {
+                let palette = cx.global::<crate::theme::Theme>().to_wire_palette();
+                let _ = reply.send(palette);
+            }
             MultiplexerHostRequest::Subscribe {
                 client_id,
                 buf_id,
@@ -1169,7 +1277,11 @@ impl Editor {
                 let res = self.multiplexer_handle_client_msg(client_id, &perms, msg, cx);
                 let _ = reply.send(res);
             }
-            MultiplexerHostRequest::TermInput { buf_id, bytes } => {
+            MultiplexerHostRequest::TermInput {
+                client_id,
+                buf_id,
+                bytes,
+            } => {
                 if let Some(doc) = self.doc_by_id(buf_id)
                     && self
                         .multiplexer_host
@@ -1177,39 +1289,37 @@ impl Editor {
                         .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
                 {
                     let name = doc.name.clone();
+                    self.multiplexer_host_on_remote_term_interaction(client_id, buf_id, cx);
                     if let Some(tid) = self
                         .terminals
                         .values()
                         .find(|t| t.buffer_name == name && !t.exited)
                         .map(|t| t.id)
                     {
-                        self.terminal_input(tid, bytes, cx);
+                        self.terminal_input_remote(tid, bytes, cx);
                     }
+                }
+            }
+            MultiplexerHostRequest::ClientUnsubscribed { client_id, buf_id } => {
+                let resize = self.multiplexer_host.as_ref().and_then(|host| {
+                    let mut sync = host.sync.lock().unwrap();
+                    let policy = sync.resize_policy;
+                    sync.buffers
+                        .get_mut(&buf_id)
+                        .and_then(|state| state.term_resize.on_remote_leave(policy, client_id))
+                });
+                if let Some((c, r)) = resize {
+                    self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
                 }
             }
             MultiplexerHostRequest::ClientDisconnected(client_id) => {
                 let mut resizes: Vec<(BufferId, u16, u16)> = Vec::new();
                 if let Some(host) = &self.multiplexer_host {
                     let mut sync = host.sync.lock().unwrap();
-                    let smallest = sync.resize_policy == TerminalResizePolicy::Smallest;
+                    let policy = sync.resize_policy;
                     for (&buf_id, state) in sync.buffers.iter_mut() {
-                        if state.term_client_sizes.remove(&client_id).is_some()
-                            && smallest
-                            && !state.term_client_sizes.is_empty()
-                        {
-                            let min_c = state
-                                .term_client_sizes
-                                .values()
-                                .map(|&(c, _)| c)
-                                .min()
-                                .unwrap_or(80);
-                            let min_r = state
-                                .term_client_sizes
-                                .values()
-                                .map(|&(_, r)| r)
-                                .min()
-                                .unwrap_or(24);
-                            resizes.push((buf_id, min_c, min_r));
+                        if let Some((c, r)) = state.term_resize.on_remote_leave(policy, client_id) {
+                            resizes.push((buf_id, c, r));
                         }
                     }
                     sync.pending_prompts
@@ -1217,15 +1327,8 @@ impl Editor {
                     sync.pending_transients
                         .retain(|_, t| t.client_id != client_id);
                 }
-                let cell_w = (f32::from(self.char_width).max(1.0)) as u16;
-                let cell_h = (f32::from(self.line_height).max(1.0)) as u16;
                 for (buf_id, c, r) in resizes {
-                    if let Some(name) = self.doc_by_id(buf_id).map(|d| d.name.clone())
-                        && let Some(term) =
-                            self.terminals.values_mut().find(|t| t.buffer_name == name)
-                    {
-                        term.resize(c as usize, r as usize, cell_w, cell_h);
-                    }
+                    self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
                 }
                 self.multiplexer_ui_changed(cx);
             }
@@ -1388,7 +1491,7 @@ impl Editor {
 
     fn multiplexer_subscribe(
         &self,
-        _client_id: ClientId,
+        client_id: ClientId,
         buf_id: BufferId,
         last_seen_rev: Option<u64>,
         viewport: Option<ViewportHint>,
@@ -1401,6 +1504,7 @@ impl Editor {
             ErrorCode::BufferNotFound,
             format!("buffer {buf_id} not found"),
         ))?;
+        let want_highlights = host.hub.client_allows_syntax_highlights(client_id);
         let mut sync = host.sync.lock().unwrap();
         if !sync.is_buffer_allowed(doc) {
             return Err((ErrorCode::Forbidden, "buffer is private".into()));
@@ -1414,7 +1518,12 @@ impl Editor {
                     && let Some(deltas) = state.rev_log.deltas_since(since)
                     && deltas.iter().all(|d| !d.edits.is_empty())
                 {
-                    return Ok(deltas
+                    let latest_rev = deltas
+                        .last()
+                        .map(|d| d.rev)
+                        .unwrap_or_else(|| state.rev_log.current_rev());
+                    let had_deltas = !deltas.is_empty();
+                    let mut out: Vec<ServerMsg> = deltas
                         .into_iter()
                         .map(|d| ServerMsg::TextDelta {
                             buf_id,
@@ -1423,18 +1532,30 @@ impl Editor {
                             ack_client_op: None,
                             edits: d.edits.clone(),
                         })
-                        .collect());
+                        .collect();
+                    if want_highlights && had_deltas {
+                        let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+                        out.push(build_syntax_highlights_for_doc(
+                            doc, buf_id, latest_rev, 0, end,
+                        ));
+                    }
+                    return Ok(out);
                 }
                 let rev = state.rev_log.current_rev();
                 let meta = build_text_meta(doc);
                 let dec = self.build_decorations(doc, &mut sync);
-                Ok(vec![ServerMsg::TextSnapshot {
+                let mut out = vec![ServerMsg::TextSnapshot {
                     buf_id,
                     rev,
                     text: doc.buffer.full_text(),
                     meta: Box::new(meta),
                     decorations: Box::new(dec),
-                }])
+                }];
+                if want_highlights {
+                    let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+                    out.push(build_syntax_highlights_for_doc(doc, buf_id, rev, 0, end));
+                }
+                Ok(out)
             }
             BufferKind::Terminal => {
                 let term = self
@@ -1624,13 +1745,14 @@ impl Editor {
                         .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
                 {
                     let name = doc.name.clone();
+                    self.multiplexer_host_on_remote_term_interaction(client_id, buf_id, cx);
                     if let Some(tid) = self
                         .terminals
                         .values()
                         .find(|t| t.buffer_name == name && !t.exited)
                         .map(|t| t.id)
                     {
-                        self.terminal_paste_text(tid, &text, cx);
+                        self.terminal_paste_text_remote(tid, &text, cx);
                     }
                 }
                 Vec::new()
@@ -1652,6 +1774,9 @@ impl Editor {
                         .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
                 {
                     let name = doc.name.clone();
+                    if ev == rustty::MouseEventKind::Press {
+                        self.multiplexer_host_on_remote_term_interaction(client_id, buf_id, cx);
+                    }
                     if let Some(t) = self
                         .terminals
                         .values()
@@ -1671,6 +1796,9 @@ impl Editor {
                         .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
                 {
                     let name = doc.name.clone();
+                    if focused {
+                        self.multiplexer_host_on_remote_term_interaction(client_id, buf_id, cx);
+                    }
                     if let Some(t) = self
                         .terminals
                         .values()
@@ -2010,6 +2138,39 @@ impl Editor {
                 }
             }
 
+            ClientMsg::RequestHighlights {
+                buf_id,
+                start_byte,
+                end_byte,
+            } => {
+                let Some(host) = &self.multiplexer_host else {
+                    return Vec::new();
+                };
+                let Some(doc) = self.doc_by_id(buf_id) else {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::BufferNotFound,
+                        message: format!("buffer {buf_id} not found"),
+                        client_op_id: None,
+                    }];
+                };
+                let rev = {
+                    let sync = host.sync.lock().unwrap();
+                    if !sync.is_buffer_allowed(doc) {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::Forbidden,
+                            message: "buffer is private".into(),
+                            client_op_id: None,
+                        }];
+                    }
+                    sync.current_rev(buf_id)
+                };
+                let capped_end =
+                    end_byte.min(start_byte.saturating_add(MAX_REQUEST_HIGHLIGHT_BYTES));
+                vec![build_syntax_highlights_for_doc(
+                    doc, buf_id, rev, start_byte, capped_end,
+                )]
+            }
+
             ClientMsg::LspRequest {
                 req_id,
                 buf_id,
@@ -2178,6 +2339,17 @@ impl Editor {
                 },
             );
         }
+        let hl_msg = if hub.has_syntax_highlight_subscribers(buf_id) {
+            self.doc_by_id(buf_id).map(|doc| {
+                let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
+                build_syntax_highlights_for_doc(doc, buf_id, rev, 0, end)
+            })
+        } else {
+            None
+        };
+        if let Some(hl) = hl_msg.clone() {
+            hub.broadcast_syntax_highlights_except(buf_id, Some(client_id), hl);
+        }
         cx.notify();
         let mut reply = vec![ServerMsg::TextDelta {
             buf_id,
@@ -2192,6 +2364,11 @@ impl Editor {
                 rev,
                 decorations: Box::new(dec),
             });
+        }
+        if let Some(hl) = hl_msg
+            && hub.client_allows_syntax_highlights(client_id)
+        {
+            reply.push(hl);
         }
         reply
     }
@@ -2258,6 +2435,7 @@ impl Editor {
                 edits: applied,
             },
         );
+        self.multiplexer_host_broadcast_highlights(buf_id);
         cx.notify();
         Vec::new()
     }
@@ -2718,6 +2896,166 @@ impl Editor {
 
     // ── Terminal resize with configurable policy ────────────────────────────
 
+    fn multiplexer_resize_terminal_buf(
+        &mut self,
+        buf_id: BufferId,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self.doc_by_id(buf_id).map(|d| d.name.clone()) else {
+            return;
+        };
+        let cell_w = (f32::from(self.char_width).max(1.0)) as u16;
+        let cell_h = (f32::from(self.line_height).max(1.0)) as u16;
+        let resized_tid = self
+            .terminals
+            .values_mut()
+            .find(|t| t.buffer_name == name)
+            .and_then(|term| {
+                let before = term.size();
+                term.resize(cols as usize, rows as usize, cell_w, cell_h);
+                (term.size() != before).then_some(term.id)
+            });
+        if let Some(tid) = resized_tid {
+            self.multiplexer_host_on_terminal_wakeup(tid, cx);
+            cx.notify();
+        }
+    }
+
+    /// Update the live terminal resize policy and immediately reconcile any
+    /// tracked terminals to the new policy's target dimensions.
+    pub(super) fn multiplexer_host_set_resize_policy(
+        &mut self,
+        policy: TerminalResizePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let resizes: Vec<(BufferId, u16, u16)> = {
+            let Some(host) = &self.multiplexer_host else {
+                return;
+            };
+            let mut sync = host.sync.lock().unwrap();
+            sync.resize_policy = policy;
+            sync.buffers
+                .iter()
+                .filter_map(|(&buf_id, state)| {
+                    state
+                        .term_resize
+                        .current_target(policy)
+                        .map(|(c, r)| (buf_id, c, r))
+                })
+                .collect()
+        };
+        for (buf_id, c, r) in resizes {
+            self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
+        }
+    }
+
+    /// Route a desktop GUI terminal pane's layout fit through the multiplexer
+    /// resize tracker so routine repaints never clobber an active remote client.
+    pub(super) fn multiplexer_host_on_local_term_fit(
+        &mut self,
+        term_id: u64,
+        cols: usize,
+        rows: usize,
+        cell_w: u16,
+        cell_h: u16,
+    ) -> bool {
+        let Some(host) = &self.multiplexer_host else {
+            if let Some(t) = self.terminals.get_mut(&term_id) {
+                let before = t.size();
+                t.resize(cols, rows, cell_w, cell_h);
+                return t.size() != before;
+            }
+            return false;
+        };
+        let Some(buf_name) = self.terminals.get(&term_id).map(|t| t.buffer_name.clone()) else {
+            return false;
+        };
+        let Some(doc) = self.doc_by_name(&buf_name) else {
+            return false;
+        };
+        let buf_id = doc.id;
+        let target = {
+            let mut sync = host.sync.lock().unwrap();
+            if !sync.is_buffer_allowed(doc) {
+                Some((
+                    cols.clamp(1, u16::MAX as usize) as u16,
+                    rows.clamp(1, u16::MAX as usize) as u16,
+                ))
+            } else {
+                let policy = sync.resize_policy;
+                sync.buf_state(buf_id).term_resize.on_host_fit(
+                    policy,
+                    cols.clamp(1, u16::MAX as usize) as u16,
+                    rows.clamp(1, u16::MAX as usize) as u16,
+                )
+            }
+        };
+        let Some((c, r)) = target else {
+            return false;
+        };
+        if let Some(t) = self.terminals.get_mut(&term_id) {
+            let before = t.size();
+            t.resize(c as usize, r as usize, cell_w, cell_h);
+            return t.size() != before;
+        }
+        false
+    }
+
+    /// Called when the local desktop user interacts (types, pastes, clicks) in
+    /// local terminal `term_id`: under `Active` policy, hands PTY sizing back
+    /// to the desktop pane's measured dimensions.
+    pub(super) fn multiplexer_host_on_local_term_interaction(
+        &mut self,
+        term_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = &self.multiplexer_host else {
+            return;
+        };
+        let Some(buf_name) = self.terminals.get(&term_id).map(|t| t.buffer_name.clone()) else {
+            return;
+        };
+        let Some(doc) = self.doc_by_name(&buf_name) else {
+            return;
+        };
+        let buf_id = doc.id;
+        let target = {
+            let mut sync = host.sync.lock().unwrap();
+            if !sync.is_buffer_allowed(doc) {
+                return;
+            }
+            let policy = sync.resize_policy;
+            sync.buf_state(buf_id)
+                .term_resize
+                .on_host_interaction(policy)
+        };
+        if let Some((c, r)) = target {
+            self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
+        }
+    }
+
+    /// Called when remote `client_id` interacts with terminal `buf_id`: under
+    /// `Active` policy, reclaims PTY sizing to that client's last reported size.
+    fn multiplexer_host_on_remote_term_interaction(
+        &mut self,
+        client_id: ClientId,
+        buf_id: BufferId,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.multiplexer_host.as_ref().and_then(|host| {
+            let mut sync = host.sync.lock().unwrap();
+            let policy = sync.resize_policy;
+            sync.buffers
+                .get_mut(&buf_id)
+                .and_then(|state| state.term_resize.on_remote_interaction(policy, client_id))
+        });
+        if let Some((c, r)) = target {
+            self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
+        }
+    }
+
     fn multiplexer_apply_term_resize(
         &mut self,
         client_id: ClientId,
@@ -2732,45 +3070,18 @@ impl Editor {
         let Some(doc) = self.doc_by_id(buf_id) else {
             return;
         };
-        let name = doc.name.clone();
         let target_size = {
             let mut sync = host.sync.lock().unwrap();
             if !sync.is_buffer_allowed(doc) {
                 return;
             }
             let policy = sync.resize_policy;
-            let state = sync.buf_state(buf_id);
-            state
-                .term_client_sizes
-                .insert(client_id, (cols.max(1), rows.max(1)));
-            match policy {
-                TerminalResizePolicy::Host => None,
-                TerminalResizePolicy::Active => Some((cols.max(1), rows.max(1))),
-                TerminalResizePolicy::Smallest => {
-                    let min_c = state
-                        .term_client_sizes
-                        .values()
-                        .map(|&(c, _)| c)
-                        .min()
-                        .unwrap_or(cols.max(1));
-                    let min_r = state
-                        .term_client_sizes
-                        .values()
-                        .map(|&(_, r)| r)
-                        .min()
-                        .unwrap_or(rows.max(1));
-                    Some((min_c, min_r))
-                }
-            }
+            sync.buf_state(buf_id)
+                .term_resize
+                .on_remote_resize(policy, client_id, cols, rows)
         };
-        let Some((c, r)) = target_size else {
-            return;
-        };
-        let cell_w = (f32::from(self.char_width).max(1.0)) as u16;
-        let cell_h = (f32::from(self.line_height).max(1.0)) as u16;
-        if let Some(term) = self.terminals.values_mut().find(|t| t.buffer_name == name) {
-            term.resize(c as usize, r as usize, cell_w, cell_h);
-            cx.notify();
+        if let Some((c, r)) = target_size {
+            self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
         }
     }
 
@@ -4726,6 +5037,28 @@ fn build_text_meta(doc: &Document) -> TextMeta {
         narrow: doc.narrow.as_ref().map(|r| (r.start, r.end)),
         locals: doc.locals.clone(),
     }
+}
+
+fn build_syntax_highlights_for_doc(
+    doc: &Document,
+    buf_id: BufferId,
+    rev: u64,
+    start_byte: usize,
+    end_byte: usize,
+) -> ServerMsg {
+    let language = doc.modes.active_language().map(str::to_string).or_else(|| {
+        (doc.highlighter.is_some() && doc.modes.major() == "anvil-repl-mode")
+            .then(|| "scheme".to_string())
+    });
+    build_syntax_highlights_from_parts(
+        buf_id,
+        rev,
+        &doc.buffer,
+        doc.highlighter.as_ref(),
+        language,
+        start_byte,
+        end_byte,
+    )
 }
 
 fn snapshot_terminal(term: &Terminal, blobs: &mut HashMap<String, Vec<u8>>) -> WireTermSnapshot {
@@ -7084,5 +7417,356 @@ mod tests {
         client.update(cx, |e, cx| e.multiplexer_disconnect("box", cx));
         host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn gui_host_terminal_resize_handoff_does_not_clobber_remote_client(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        test_context(cx);
+        let host = cx.new(Editor::new);
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+
+        let (buf_id, tid) = host.update(cx, |e, cx| {
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id: 901,
+                    name: "*handoff-term*".into(),
+                    program: String::new(),
+                    args: Vec::new(),
+                    directory: String::new(),
+                    env: Default::default(),
+                },
+                cx,
+            );
+            let tid = e
+                .active_terminal_id()
+                .expect("expected local terminal to open");
+            let buf_id = e.active.id;
+            // Desktop layout measures the terminal pane at 120x40.
+            assert!(e.terminal_resize_fit(tid, 120, 40, 8, 16));
+            e.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "t-owner".into(),
+                    level: AccessLevel::Owner,
+                },
+                "workstation".into(),
+                cx,
+            );
+            (buf_id, tid)
+        });
+
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+        host.update(cx, |e, cx| {
+            // 1. Remote iOS client resizes terminal to 48x22.
+            e.multiplexer_handle_client_msg(
+                7,
+                &owner,
+                ClientMsg::TermResize {
+                    buf_id,
+                    cols: 48,
+                    rows: 22,
+                },
+                cx,
+            );
+            assert_eq!(
+                e.terminals[&tid].size(),
+                crate::terminal::TermSize {
+                    columns: 48,
+                    screen_lines: 22,
+                }
+            );
+
+            // 2. Desktop GUI redraws at unchanged 120x40 -> MUST NOT clobber 48x22!
+            assert!(!e.terminal_resize_fit(tid, 120, 40, 8, 16));
+            assert_eq!(
+                e.terminals[&tid].size(),
+                crate::terminal::TermSize {
+                    columns: 48,
+                    screen_lines: 22,
+                }
+            );
+
+            // 3. Desktop user types locally -> hands PTY size back to 120x40.
+            e.terminal_input(tid, b"x".to_vec(), cx);
+            assert_eq!(
+                e.terminals[&tid].size(),
+                crate::terminal::TermSize {
+                    columns: 120,
+                    screen_lines: 40,
+                }
+            );
+
+            // 4. Remote iOS client focuses/types -> reclaims 48x22.
+            e.multiplexer_handle_client_msg(
+                7,
+                &owner,
+                ClientMsg::TermFocus {
+                    buf_id,
+                    focused: true,
+                },
+                cx,
+            );
+            assert_eq!(
+                e.terminals[&tid].size(),
+                crate::terminal::TermSize {
+                    columns: 48,
+                    screen_lines: 22,
+                }
+            );
+
+            // 5. Remote iOS client disconnects -> hands PTY size back to desktop 120x40.
+            e.handle_multiplexer_host_request(MultiplexerHostRequest::ClientDisconnected(7), cx);
+            assert_eq!(
+                e.terminals[&tid].size(),
+                crate::terminal::TermSize {
+                    columns: 120,
+                    screen_lines: 40,
+                }
+            );
+
+            e.stop_multiplexer_host("test done", cx);
+        });
+    }
+
+    #[gpui::test]
+    fn gui_host_streams_opt_in_syntax_highlights_and_theme_palette(cx: &mut gpui::TestAppContext) {
+        use crate::multiplexer::transport::local_https::client_tls_config;
+        use ::net::ws;
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConnection, StreamOwned};
+        use std::net::TcpStream;
+
+        test_context(cx);
+        let host = cx.new(Editor::new);
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+
+        let rust_buf_id = host.update(cx, |e, cx| {
+            cx.update_global::<crate::theme::Theme, ()>(|t, _| {
+                t.set_active_name("macros-dark");
+                t.set("background", crate::theme::rgb(0x18181a));
+                t.set("foreground", crate::theme::rgb(0xd8dee9));
+                t.set("keyword", crate::theme::rgb(0x83d6c5));
+            });
+            e.active.name = "lib.rs".into();
+            e.active.modes = crate::mode::ModeStack::with_major(
+                crate::mode::Mode::new("rust").with_language("rust"),
+            );
+            e.active.highlighter = highlights::Highlighter::for_language("rust");
+            let end = e.active.buffer.len();
+            e.edit(0..end, "fn add(a: i32) -> i32 { a + 1 }\n");
+            e.parse_full();
+            let id = e.active.id;
+            e.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "t-owner".into(),
+                    level: AccessLevel::Owner,
+                },
+                "workstation".into(),
+                cx,
+            );
+            id
+        });
+
+        let connect_raw = move |name: &str, caps: Vec<String>| {
+            let tls_cfg = client_tls_config(Some(&fp)).unwrap();
+            let sock = TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn =
+                ClientConnection::new(tls_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+            let tls = StreamOwned::new(conn, sock);
+            let mut ws = ws::client_with_config(
+                &format!("wss://localhost:{}/v1/multiplexer", addr.port()),
+                &[("Authorization", "Bearer t-owner")],
+                tls,
+                None,
+            )
+            .unwrap();
+            let hello = serde_json::to_string(&ClientMsg::Hello {
+                protocol_min: 1,
+                protocol_max: 1,
+                client_name: name.into(),
+                capabilities: caps,
+            })
+            .unwrap();
+            ws.send(ws::Message::Text(hello)).unwrap();
+            ws
+        };
+
+        // Run background WS handshake/reads on a helper thread so GPUI foreground stays responsive.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let ios_thread = std::thread::spawn(move || {
+            let read_msg = |ws: &mut ws::WebSocket<StreamOwned<ClientConnection, TcpStream>>| -> Result<ServerMsg, String> {
+                let frame = ws.read().map_err(|e| format!("ws read: {e}"))?;
+                let txt = frame.to_text().map_err(|e| format!("ws text: {e}"))?;
+                serde_json::from_str::<ServerMsg>(txt).map_err(|e| format!("json: {e}"))
+            };
+
+            let mut ios = connect_raw("ios", vec!["syntax_highlights".into(), "theme".into()]);
+            let mut desktop = connect_raw("desktop", vec![]);
+
+            // 1. Both receive Welcome; host advertises syntax_highlights & theme.
+            let w_ios = read_msg(&mut ios)?;
+            match w_ios {
+                ServerMsg::Welcome { capabilities, .. } => {
+                    if !capabilities.iter().any(|c| c == "syntax_highlights")
+                        || !capabilities.iter().any(|c| c == "theme")
+                    {
+                        return Err(format!("missing capabilities: {capabilities:?}"));
+                    }
+                }
+                other => return Err(format!("expected Welcome for ios, got {other:?}")),
+            }
+            let w_desktop = read_msg(&mut desktop)?;
+            if !matches!(w_desktop, ServerMsg::Welcome { .. }) {
+                return Err(format!("expected Welcome for desktop, got {w_desktop:?}"));
+            }
+
+            // 2. iOS immediately receives ThemePalette; desktop does not.
+            let t_ios = read_msg(&mut ios)?;
+            match t_ios {
+                ServerMsg::ThemePalette { theme } => {
+                    if theme.name.as_deref() != Some("macros-dark")
+                        || theme.faces.get("keyword").and_then(|f| f.fg.as_deref())
+                            != Some("#83d6c5")
+                    {
+                        return Err(format!("unexpected initial theme: {theme:?}"));
+                    }
+                }
+                other => return Err(format!("expected ThemePalette for ios, got {other:?}")),
+            }
+
+            // 3. Subscribe both to `lib.rs`.
+            let sub = serde_json::to_string(&ClientMsg::Subscribe {
+                buf_id: rust_buf_id,
+                last_seen_rev: None,
+                viewport: None,
+            })
+            .unwrap();
+            ios.send(ws::Message::Text(sub.clone())).unwrap();
+            desktop.send(ws::Message::Text(sub)).unwrap();
+
+            let snap_ios = read_msg(&mut ios)?;
+            if !matches!(snap_ios, ServerMsg::TextSnapshot { .. }) {
+                return Err(format!("expected TextSnapshot for ios, got {snap_ios:?}"));
+            }
+            let hl_ios = read_msg(&mut ios)?;
+            match hl_ios {
+                ServerMsg::SyntaxHighlights {
+                    buf_id,
+                    spans,
+                    language,
+                    ..
+                } => {
+                    if buf_id != rust_buf_id
+                        || language.as_deref() != Some("rust")
+                        || !spans.iter().any(|s| s.face == "keyword")
+                    {
+                        return Err(format!(
+                            "unexpected highlights: {spans:?} lang={language:?}"
+                        ));
+                    }
+                }
+                other => return Err(format!("expected SyntaxHighlights for ios, got {other:?}")),
+            }
+
+            // Desktop receives TextSnapshot and then immediately Pong (no ThemePalette, no SyntaxHighlights).
+            let snap_desktop = read_msg(&mut desktop)?;
+            if !matches!(snap_desktop, ServerMsg::TextSnapshot { .. }) {
+                return Err(format!(
+                    "expected TextSnapshot for desktop, got {snap_desktop:?}"
+                ));
+            }
+            desktop
+                .send(ws::Message::Text(
+                    serde_json::to_string(&ClientMsg::Ping { seq: 42 }).unwrap(),
+                ))
+                .unwrap();
+            let pong = read_msg(&mut desktop)?;
+            if pong != (ServerMsg::Pong { seq: 42 }) {
+                return Err(format!(
+                    "expected Pong for desktop (no extra frames), got {pong:?}"
+                ));
+            }
+
+            // 4. Signal main test thread to mutate host theme + text, then verify live updates.
+            let _ = done_tx.send(Ok(()));
+
+            let mut got_updated_theme = false;
+            let mut got_updated_hl = false;
+            while !(got_updated_theme && got_updated_hl) {
+                match read_msg(&mut ios)? {
+                    ServerMsg::ThemePalette { theme } => {
+                        if theme.faces.get("keyword").and_then(|f| f.fg.as_deref())
+                            == Some("#ff00aa")
+                        {
+                            got_updated_theme = true;
+                        }
+                    }
+                    ServerMsg::SyntaxHighlights { spans, .. } => {
+                        if spans.iter().any(|s| s.face == "comment") {
+                            got_updated_hl = true;
+                        }
+                    }
+                    ServerMsg::TextDelta { .. } => {}
+                    other => {
+                        return Err(format!("unexpected live message on ios: {other:?}"));
+                    }
+                }
+            }
+
+            let _ = ios.close();
+            let _ = desktop.close();
+            Ok(())
+        });
+
+        // Pump GPUI foreground while phase 1..3 run.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            match done_rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => panic!("ws client phase 1 failed: {e}"),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let res = ios_thread.join().unwrap();
+                    panic!("ws client thread exited early: {res:?}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for initial highlights/theme handshake"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        // Phase 4: mutate host theme face + edit Rust buffer on foreground.
+        host.update(cx, |e, cx| {
+            e.apply_command(
+                EditorCommand::SetFace("keyword".into(), "#ff00aa".into()),
+                cx,
+            );
+            e.edit(0..0, "// header\n");
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ios_thread.is_finished() {
+            cx.run_until_parked();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for live theme/highlight broadcasts"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ios_thread.join().unwrap().unwrap();
+
+        host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
     }
 }

@@ -25,7 +25,7 @@ use super::config::format_pair_uri;
 use super::protocol::{
     BIN_TAG_TERM_INPUT, BufferSummary, ClientMsg, CursorState, ErrorCode, PairExchangeRequest,
     PairExchangeResponse, ServerMsg, SessionInfo, SpecialInput, UploadResponse, ViewportHint,
-    WireTabGroup, WireTermDelta, decode_binary_frame, encode_server_ws_message,
+    WireTabGroup, WireTermDelta, WireThemePalette, decode_binary_frame, encode_server_ws_message,
 };
 use super::tokens::PairedTokenStore;
 use super::transport::{
@@ -181,8 +181,14 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "prompts".into(),
             "transients".into(),
             "tab_groups".into(),
+            "syntax_highlights".into(),
             "deflate".into(),
         ]
+    }
+    /// Active host theme palette, if this host owns a GUI theme (sent to
+    /// clients that advertise the `"theme"` capability in `Hello`).
+    fn theme_palette(&self) -> Option<WireThemePalette> {
+        None
     }
     fn list_buffers(&self) -> Vec<BufferSummary>;
     /// Current host workspace tab groups and their split-pane layouts.
@@ -246,6 +252,7 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
         buf_id: BufferId,
         bytes: &[u8],
     );
+    fn on_client_unsubscribed(&self, _client_id: ClientId, _buf_id: BufferId) {}
     fn on_client_disconnected(&self, client_id: ClientId);
     /// Optional notification hook fired when host status changes (e.g. client
     /// connects/disconnects or a pairing code is redeemed) so UI surfaces can refresh.
@@ -316,7 +323,8 @@ impl ClientOutbox {
             return false;
         }
         // Coalesce latest-wins frames (`PresenceUpdate`, `DecorationsDelta`,
-        // `TabGroupsUpdated`) and merge incremental `TermOutput` rows when queued ahead.
+        // `TabGroupsUpdated`, `ThemePalette`, `SyntaxHighlights`) and merge
+        // incremental `TermOutput` rows when queued ahead.
         match msg {
             ServerMsg::TabGroupsUpdated { .. } => {
                 if let Some(i) = inner
@@ -325,6 +333,46 @@ impl ClientOutbox {
                     .rposition(|m| matches!(m, ServerMsg::TabGroupsUpdated { .. }))
                 {
                     inner.frames[i] = msg;
+                    return true;
+                }
+            }
+            ServerMsg::ThemePalette { .. } => {
+                if let Some(i) = inner
+                    .frames
+                    .iter()
+                    .rposition(|m| matches!(m, ServerMsg::ThemePalette { .. }))
+                {
+                    inner.frames[i] = msg;
+                    return true;
+                }
+            }
+            ServerMsg::SyntaxHighlights {
+                buf_id,
+                range_start,
+                range_end,
+                ..
+            } => {
+                // Replace a superseded highlight frame for the same buffer while
+                // keeping the new frame at the tail so causal ordering after any
+                // intervening `TextDelta` is preserved.
+                if let Some(i) = inner.frames.iter().rposition(|m| {
+                    matches!(
+                        m,
+                        ServerMsg::SyntaxHighlights {
+                            buf_id: b,
+                            range_start: s,
+                            range_end: e,
+                            ..
+                        } if *b == buf_id && *s >= range_start && *e <= range_end
+                    )
+                }) && !inner
+                    .frames
+                    .iter()
+                    .skip(i + 1)
+                    .any(|m| matches!(m, ServerMsg::TextSnapshot { buf_id: b, .. } if *b == buf_id))
+                {
+                    inner.frames.remove(i);
+                    inner.frames.push_back(msg);
                     return true;
                 }
             }
@@ -404,7 +452,7 @@ impl ClientOutbox {
         true
     }
 
-    fn drain_batch(&self) -> (Vec<ServerMsg>, bool, bool) {
+    pub(crate) fn drain_batch(&self) -> (Vec<ServerMsg>, bool, bool) {
         let mut inner = self.queue.lock().unwrap();
         let out: Vec<_> = inner.frames.drain(..).collect();
         (out, inner.closed, inner.slow_consumer)
@@ -420,6 +468,14 @@ impl ClientOutbox {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClientCaps {
+    pub(crate) allow_deflate: bool,
+    pub(crate) allow_tab_groups: bool,
+    pub(crate) allow_syntax_highlights: bool,
+    pub(crate) allow_theme: bool,
+}
+
 struct ClientSlot {
     client_id: ClientId,
     client_name: String,
@@ -427,6 +483,8 @@ struct ClientSlot {
     permissions: PeerPermissions,
     paired_token_id: Option<String>,
     allow_tab_groups: bool,
+    allow_syntax_highlights: bool,
+    allow_theme: bool,
     subscriptions: HashSet<BufferId>,
     outbox: Arc<ClientOutbox>,
     connected_since: Instant,
@@ -469,8 +527,10 @@ impl MultiplexerHub {
             peer_label,
             permissions,
             None,
-            allow_deflate,
-            false,
+            ClientCaps {
+                allow_deflate,
+                ..Default::default()
+            },
         )
     }
 
@@ -480,8 +540,7 @@ impl MultiplexerHub {
         peer_label: String,
         permissions: PeerPermissions,
         paired_token_id: Option<String>,
-        _allow_deflate: bool,
-        allow_tab_groups: bool,
+        caps: ClientCaps,
     ) -> Result<(ClientId, Arc<ClientOutbox>), ()> {
         let mut guard = self.clients.lock().unwrap();
         if guard.len() >= MAX_CLIENTS {
@@ -497,7 +556,9 @@ impl MultiplexerHub {
                 peer_label,
                 permissions,
                 paired_token_id,
-                allow_tab_groups,
+                allow_tab_groups: caps.allow_tab_groups,
+                allow_syntax_highlights: caps.allow_syntax_highlights,
+                allow_theme: caps.allow_theme,
                 subscriptions: HashSet::new(),
                 outbox: outbox.clone(),
                 connected_since: Instant::now(),
@@ -607,6 +668,84 @@ impl MultiplexerHub {
             .filter(|c| c.subscriptions.contains(&buf_id) && exclude_client != Some(c.client_id))
             .map(|c| c.outbox.clone())
             .collect();
+        for outbox in targets {
+            let _ = outbox.try_push(msg.clone());
+        }
+    }
+
+    /// Whether `client_id` opted into `"syntax_highlights"` during `Hello`.
+    pub fn client_allows_syntax_highlights(&self, client_id: ClientId) -> bool {
+        self.clients
+            .lock()
+            .unwrap()
+            .get(&client_id)
+            .is_some_and(|c| c.allow_syntax_highlights)
+    }
+
+    /// Whether any client currently subscribed to `buf_id` opted into
+    /// `"syntax_highlights"` (fast-path guard to skip tree-sitter queries when
+    /// only desktop Macros clients are attached).
+    pub fn has_syntax_highlight_subscribers(&self, buf_id: BufferId) -> bool {
+        self.clients
+            .lock()
+            .unwrap()
+            .values()
+            .any(|c| c.allow_syntax_highlights && c.subscriptions.contains(&buf_id))
+    }
+
+    /// Broadcast a `ServerMsg::SyntaxHighlights` frame only to clients subscribed
+    /// to `buf_id` that advertised `"syntax_highlights"` during `Hello`.
+    pub fn broadcast_syntax_highlights(&self, buf_id: BufferId, msg: ServerMsg) {
+        self.broadcast_syntax_highlights_except(buf_id, None, msg);
+    }
+
+    /// Broadcast a `ServerMsg::SyntaxHighlights` frame only to `"syntax_highlights"`
+    /// subscribers of `buf_id`, optionally excluding `exclude_client`.
+    pub fn broadcast_syntax_highlights_except(
+        &self,
+        buf_id: BufferId,
+        exclude_client: Option<ClientId>,
+        msg: ServerMsg,
+    ) {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| {
+                c.allow_syntax_highlights
+                    && c.subscriptions.contains(&buf_id)
+                    && exclude_client != Some(c.client_id)
+            })
+            .map(|c| c.outbox.clone())
+            .collect();
+        for outbox in targets {
+            let _ = outbox.try_push(msg.clone());
+        }
+    }
+
+    /// Whether any connected client opted into `"theme"` during `Hello`.
+    pub fn has_theme_subscribers(&self) -> bool {
+        self.clients.lock().unwrap().values().any(|c| c.allow_theme)
+    }
+
+    /// Broadcast the active host theme palette to all connected clients that
+    /// advertised the `"theme"` capability during `Hello`.
+    pub fn broadcast_theme(&self, theme: WireThemePalette) {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.allow_theme)
+            .map(|c| c.outbox.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let msg = ServerMsg::ThemePalette {
+            theme: Box::new(theme),
+        };
         for outbox in targets {
             let _ = outbox.try_push(msg.clone());
         }
@@ -1714,7 +1853,7 @@ fn serve_websocket(
         .get_ref()
         .inner
         .set_read_timeout(Some(Duration::from_secs(10)));
-    let (client_name, allow_deflate, allow_tab_groups) = match ws.read() {
+    let (client_name, caps) = match ws.read() {
         Ok(Message::Text(txt)) => match serde_json::from_str::<ClientMsg>(&txt) {
             Ok(ClientMsg::Hello {
                 protocol_min,
@@ -1736,9 +1875,13 @@ fn serve_websocket(
                     let _ = ws.close();
                     return;
                 }
-                let deflate = capabilities.iter().any(|c| c == "deflate");
-                let tab_groups = capabilities.iter().any(|c| c == "tab_groups");
-                (client_name, deflate, tab_groups)
+                let caps = ClientCaps {
+                    allow_deflate: capabilities.iter().any(|c| c == "deflate"),
+                    allow_tab_groups: capabilities.iter().any(|c| c == "tab_groups"),
+                    allow_syntax_highlights: capabilities.iter().any(|c| c == "syntax_highlights"),
+                    allow_theme: capabilities.iter().any(|c| c == "theme"),
+                };
+                (client_name, caps)
             }
             _ => {
                 let _ = ws.close();
@@ -1748,13 +1891,14 @@ fn serve_websocket(
         _ => return,
     };
 
+    let allow_deflate = caps.allow_deflate;
+    let allow_theme = caps.allow_theme;
     let Ok((client_id, outbox)) = hub.register_client_with_token(
         client_name.clone(),
         peer.display_label(),
         perms.clone(),
         paired_token_id,
-        allow_deflate,
-        allow_tab_groups,
+        caps,
     ) else {
         let err = ServerMsg::Error {
             code: ErrorCode::Forbidden,
@@ -1784,6 +1928,11 @@ fn serve_websocket(
         policy: perms.clone(),
     };
     let _ = outbox.try_push(welcome);
+    if allow_theme && let Some(theme) = backend.theme_palette() {
+        let _ = outbox.try_push(ServerMsg::ThemePalette {
+            theme: Box::new(theme),
+        });
+    }
 
     // Short read timeout lets one connection thread smoothly interleave inbound
     // reads and outbound `ClientOutbox` flushes without splitting the TLS stream.
@@ -1963,6 +2112,7 @@ fn dispatch_client_msg(
         }
         ClientMsg::Unsubscribe { buf_id } => {
             hub.set_subscribed(client_id, buf_id, false);
+            backend.on_client_unsubscribed(client_id, buf_id);
         }
         ClientMsg::Presence { buf_id, cursor } => {
             hub.update_presence(client_id, buf_id, cursor);
@@ -2633,5 +2783,133 @@ mod tests {
         let _ = rw_ws.close();
         server.stop("test done");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn outbox_coalesces_theme_and_preserves_highlight_order_after_text_delta() {
+        let outbox = ClientOutbox::new();
+        let make_theme = |name: &str| ServerMsg::ThemePalette {
+            theme: Box::new(WireThemePalette {
+                name: Some(name.into()),
+                is_dark: true,
+                background: "#18181a".into(),
+                foreground: "#d8dee9".into(),
+                faces: HashMap::new(),
+            }),
+        };
+
+        assert!(outbox.try_push(make_theme("macros-dark")));
+        assert!(outbox.try_push(make_theme("macros-light")));
+
+        // Push SyntaxHighlights(rev=1), then TextDelta(rev=2), then SyntaxHighlights(rev=2).
+        // Coalescing must move SyntaxHighlights(rev=2) to the tail AFTER TextDelta(rev=2).
+        assert!(outbox.try_push(ServerMsg::SyntaxHighlights {
+            buf_id: 1,
+            rev: 1,
+            range_start: 0,
+            range_end: 10,
+            spans: vec![],
+            language: Some("rust".into()),
+        }));
+        assert!(outbox.try_push(ServerMsg::TextDelta {
+            buf_id: 1,
+            rev: 2,
+            origin_client: 0,
+            ack_client_op: None,
+            edits: vec![],
+        }));
+        assert!(outbox.try_push(ServerMsg::SyntaxHighlights {
+            buf_id: 1,
+            rev: 2,
+            range_start: 0,
+            range_end: 15,
+            spans: vec![],
+            language: Some("rust".into()),
+        }));
+
+        let (batch, _, _) = outbox.drain_batch();
+        assert_eq!(batch.len(), 3);
+        assert!(matches!(
+            &batch[0],
+            ServerMsg::ThemePalette { theme } if theme.name.as_deref() == Some("macros-light")
+        ));
+        assert!(matches!(&batch[1], ServerMsg::TextDelta { rev: 2, .. }));
+        assert!(matches!(
+            &batch[2],
+            ServerMsg::SyntaxHighlights {
+                rev: 2,
+                range_end: 15,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn hub_gates_syntax_highlights_and_theme_by_client_capabilities() {
+        let hub = MultiplexerHub::new();
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+        let (ios_id, ios_outbox) = hub
+            .register_client_with_token(
+                "ios".into(),
+                "ios".into(),
+                owner.clone(),
+                None,
+                ClientCaps {
+                    allow_syntax_highlights: true,
+                    allow_theme: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (desktop_id, desktop_outbox) = hub
+            .register_client_with_token(
+                "desktop".into(),
+                "desktop".into(),
+                owner,
+                None,
+                ClientCaps {
+                    allow_tab_groups: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        hub.set_subscribed(ios_id, 42, true);
+        hub.set_subscribed(desktop_id, 42, true);
+
+        assert!(hub.client_allows_syntax_highlights(ios_id));
+        assert!(!hub.client_allows_syntax_highlights(desktop_id));
+        assert!(hub.has_syntax_highlight_subscribers(42));
+        assert!(!hub.has_syntax_highlight_subscribers(99));
+        assert!(hub.has_theme_subscribers());
+
+        hub.broadcast_syntax_highlights(
+            42,
+            ServerMsg::SyntaxHighlights {
+                buf_id: 42,
+                rev: 1,
+                range_start: 0,
+                range_end: 10,
+                spans: vec![],
+                language: Some("rust".into()),
+            },
+        );
+        hub.broadcast_theme(WireThemePalette {
+            name: Some("macros-dark".into()),
+            is_dark: true,
+            background: "#18181a".into(),
+            foreground: "#d8dee9".into(),
+            faces: HashMap::new(),
+        });
+
+        let (ios_msgs, _, _) = ios_outbox.drain_batch();
+        let (desktop_msgs, _, _) = desktop_outbox.drain_batch();
+        assert_eq!(ios_msgs.len(), 2);
+        assert!(matches!(ios_msgs[0], ServerMsg::SyntaxHighlights { .. }));
+        assert!(matches!(ios_msgs[1], ServerMsg::ThemePalette { .. }));
+        assert!(
+            desktop_msgs.is_empty(),
+            "desktop client must not receive highlight/theme frames without opting in"
+        );
     }
 }
