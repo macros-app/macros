@@ -25,7 +25,7 @@ const BUFFERS: NativeBuffer[] = [
     key: "spreadsheets",
     title: "Spreadsheets",
     meta: "grid-mode · .csv / .xlsx",
-    body: "Open CSV, TSV, and .xlsx workbooks as native GPU-rendered grids with 155 Excel-compatible functions, live formula recalc, and instant toggling between calculated cells and raw text. Drag the divider to compare both views.",
+    body: "Open CSV, TSV, and .xlsx workbooks as native GPU-rendered grids with 155 Excel-compatible functions, live formula recalculation, and instant toggling between calculated cells and raw text. Drag the divider to compare both views.",
     caption: "orders.csv · drag to compare Grid & Raw CSV",
     lightSrc: "/screenshots/grid-overview-light.png",
     darkSrc: "/screenshots/grid-overview.png",
@@ -71,7 +71,7 @@ const BUFFERS: NativeBuffer[] = [
 
 const EMACS_PILLARS = [
   {
-    title: "Magit git porcelain",
+    title: "Magit Git porcelain",
     desc: "Stage lines or hunks, commit, branch, and inspect blame inside structured buffers via gitoxide.",
     href: "/docs/git",
   },
@@ -82,7 +82,7 @@ const EMACS_PILLARS = [
   },
   {
     title: "Emacs, Evil & Helix",
-    desc: "Use native Emacs chords, Vim-style evil, or selection-first Helix keys across every buffer.",
+    desc: "Use native Emacs chords, Vim-style Evil, or selection-first Helix keys across every buffer.",
     href: "/docs/modal-editing",
   },
   {

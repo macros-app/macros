@@ -432,36 +432,6 @@
   background: var(--btn-hover-bg);
 }
 
-/* ── FAQ Section ──────────────────────────────────────────────── */
-
-.faqGrid {
-  margin: 0;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 48px;
-  border-top: 1px solid var(--border);
-}
-.faqItem {
-  padding: 24px 0;
-  border-bottom: 1px solid var(--border);
-}
-.faqQuestion {
-  font-size: 16px;
-  font-weight: 500;
-  letter-spacing: -0.015em;
-  color: var(--text);
-  line-height: 1.35;
-}
-.faqAnswer {
-  margin: 10px 0 0;
-  font-size: 14px;
-  line-height: 1.65;
-  color: var(--text2);
-}
-.faqAnswer p {
-  margin: 0 0 10px;
-}
-
 /* ── Open-Canvas Closing CTA ──────────────────────────────────── */
 
 .closing {
@@ -507,13 +477,9 @@
   .sectionFirst {
     padding: 16px 0 72px;
   }
-  .workbenchGrid,
-  .faqGrid {
+  .workbenchGrid {
     grid-template-columns: 1fr;
     gap: 36px;
-  }
-  .faqGrid {
-    gap: 0;
   }
   .shotSticky {
     position: static;

@@ -142,7 +142,7 @@ const llmsLines = [
   "",
   "## Core Pages",
   "",
-  `- [Home](${SITE_URL}/): Product overview, native buffers, AI text dashboards, R7RS Scheme runtime, and FAQ`,
+  `- [Home](${SITE_URL}/): Product overview, native buffers, AI text dashboards, and R7RS Scheme runtime`,
   `- [Download](${SITE_URL}/download/): Signed macOS, Windows, and Linux builds for v${version} and source build instructions`,
   `- [Documentation index](${SITE_URL}/docs/): Complete table of contents for all ${docs.length} guides`,
   `- [Blog](${SITE_URL}/blog/): Articles on building packages, scripting, and AI workflows with Macros`,
