@@ -27,6 +27,7 @@ impl Editor {
             this.update(cx, |editor, cx| {
                 editor.pending_opens.remove(&identity);
                 let as_hex = editor.hex_forced.remove(&identity);
+                let as_prose = editor.prose_forced.remove(&identity);
                 let install = move |editor: &mut Editor, cx: &mut Context<Editor>| match result {
                     Ok(bytes) if as_hex => editor.open_hex(name, path, bytes, cx),
                     Ok(bytes) if as_grid => editor.open_grid(name, path, bytes, cx),
@@ -34,7 +35,12 @@ impl Editor {
                         editor.open_hex(name, path, bytes, cx)
                     }
                     Ok(bytes) => match String::from_utf8(bytes) {
-                        Ok(text) => editor.open_file(name, path, text, cx),
+                        Ok(text) => {
+                            editor.open_file(name, path, text, cx);
+                            if as_prose && editor.active.prose.is_none() {
+                                editor.prose_enter(cx);
+                            }
+                        }
                         Err(_) => editor.echo(format!("Could not open {name}: not UTF-8 text"), cx),
                     },
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound && as_grid => {
@@ -44,7 +50,10 @@ impl Editor {
                         editor.open_hex(name, path, Vec::new(), cx)
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        editor.open_file(name, path, String::new(), cx)
+                        editor.open_file(name, path, String::new(), cx);
+                        if as_prose && editor.active.prose.is_none() {
+                            editor.prose_enter(cx);
+                        }
                     }
                     // `C-x C-f /ssh:host:/etc` lands in dired, as a typed
                     // directory does in Emacs.

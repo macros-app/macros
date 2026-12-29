@@ -210,8 +210,10 @@
     ("ctrl-c -" prose-font-smaller)
     ("ctrl-c 0" prose-font-reset)))
 
-;; Toggle straight into prose mode from any Markdown buffer with C-c C-t!
+;; Toggle straight into prose mode from any Markdown buffer (or any raw buffer
+;; toggled out of prose mode) with C-c C-t!
 (define-key "markdown" "ctrl-c ctrl-t" 'prose-toggle-view)
+(define-key "prose-text-mode" "ctrl-c ctrl-t" 'prose-toggle-view)
 
 ;; Evil / Helix normal-mode conveniences on top of standard Vim/Helix motions.
 (define (prose-bind-modal km)

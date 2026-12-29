@@ -19,7 +19,9 @@ use ropey::Rope;
 
 use crate::element::WrappedLine;
 use crate::prose::cmd::{ProseCmd, ProseOp};
-use crate::prose::parse::{ParsedProse, parse_markdown};
+use crate::prose::parse::{
+    InlineKind, ParsedProse, ProseBlock, collect_footnote_refs, parse_inline_spans, parse_markdown,
+};
 use crate::prose::stats::{ProseStats, compute_stats};
 use crate::prose::{FocusMode, ProseLens, ProseView};
 
@@ -128,6 +130,7 @@ pub(super) struct ProseGeom {
     pub y_bot: f32,
     pub content_height: f32,
     pub viewport_height: f32,
+    pub settings_font_size: f32,
     pub toolbar_bounds: Option<Bounds<Pixels>>,
     pub lines: Vec<ProseLineHit>,
     pub targets: Vec<ProseClickTarget>,
@@ -140,6 +143,7 @@ pub(super) struct ProseGeom {
 pub(super) struct ProseStash {
     pub view: ProseView,
     pub prev_major: String,
+    pub prev_major_lang: Option<String>,
 }
 
 /// A prose buffer's state, stored on [`Document::prose`].
@@ -148,6 +152,11 @@ pub(super) struct ProseDoc {
     /// Major mode the buffer was in before entering `prose-mode` (typically
     /// `"markdown"` or `"fundamental"`), restored on `C-c C-t`.
     pub prev_major: String,
+    /// Optional tree-sitter language on `prev_major`, restored on `C-c C-t`.
+    pub prev_major_lang: Option<String>,
+    /// Last global `font-size` observed during paint (fallback `14.0` before
+    /// first paint), so `(prose-font-size)` reports the live rendered size.
+    pub last_base_font_size: f32,
     /// Content hash of the buffer text when `parsed` / `stats` were last built.
     cached_hash: u64,
     /// Cached parsed Markdown AST (blocks, headings, footnotes).
@@ -163,16 +172,31 @@ pub(super) struct ProseDoc {
 }
 
 impl ProseDoc {
-    pub fn new(prev_major: String, view: ProseView) -> Self {
+    pub fn new(prev_major: String, prev_major_lang: Option<String>, view: ProseView) -> Self {
         Self {
             view,
             prev_major,
+            prev_major_lang,
+            last_base_font_size: 14.0,
             cached_hash: u64::MAX,
             parsed: ParsedProse::default(),
             stats: ProseStats::default(),
             code_hl_cache: HashMap::new(),
             ensure_cursor_visible: true,
         }
+    }
+
+    /// True when `parsed` and `stats` already match `text`.
+    pub fn is_fresh(&self, text: &str) -> bool {
+        crate::util::content_hash(text.as_bytes()) == self.cached_hash
+    }
+
+    /// Effective rendered body font size in px, honoring explicit
+    /// `view.font_size`, the live global `font-size` setting, and per-buffer
+    /// text scaling (`1.2^steps`).
+    pub fn effective_font_size(&self, text_scale_steps: i32) -> f32 {
+        let base = self.view.font_size.unwrap_or(self.last_base_font_size);
+        (base * 1.2_f32.powi(text_scale_steps)).clamp(8.0, 72.0)
     }
 
     /// Re-parse Markdown and recompute writing stats when `text` changed.
@@ -215,7 +239,7 @@ impl ProseDoc {
     }
 
     /// Build the read-only snapshot published to Scheme (`src/script/prims/prose.rs`).
-    pub fn snapshot(&self) -> crate::script::ProseSnapshot {
+    pub fn snapshot(&self, effective_font_size: f32) -> crate::script::ProseSnapshot {
         crate::script::ProseSnapshot {
             words: self.stats.words,
             chars: self.stats.chars,
@@ -230,7 +254,7 @@ impl ProseDoc {
             margin_notes: self.view.show_margin_notes,
             toolbar: self.view.show_toolbar,
             book_indent: self.view.book_indent,
-            font_size: self.view.font_size.unwrap_or(0.0),
+            font_size: effective_font_size,
             column_width: self.view.column_width,
             headings: self
                 .parsed
@@ -362,11 +386,14 @@ impl Editor {
         images_to_load: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(y) = new_scroll_y
-            && let Some(p) = self.pane_prose_mut(pane)
-        {
-            p.view.scroll_y = y;
-            p.ensure_cursor_visible = false;
+        if let Some(p) = self.pane_prose_mut(pane) {
+            if geom.settings_font_size > 0.0 {
+                p.last_base_font_size = geom.settings_font_size;
+            }
+            if let Some(y) = new_scroll_y {
+                p.view.scroll_y = y;
+                p.ensure_cursor_visible = false;
+            }
         }
         self.prose_geom.insert(pane, geom);
         for path in images_to_load {
@@ -462,6 +489,15 @@ impl Editor {
                 } else {
                     Err(E::DeleteBackwardChar)
                 }
+            }
+            E::BeginningOfLine if self.is_prose() => {
+                let p = self.point();
+                let lr = self.active.buffer.line_range_at(p);
+                let line = self.active.buffer.slice_to_string(lr.clone());
+                let prefix = concealed_line_prefix_len(&line);
+                self.goto(lr.start + prefix, cx);
+                self.prose_note_activity();
+                Ok(())
             }
             E::ForwardChar if self.is_prose() => {
                 self.prose_step_char(true, cx);
@@ -666,8 +702,8 @@ impl Editor {
         self.prose_note_activity();
     }
 
-    /// Wrap or unwrap the selection with `delim`, or insert `delim + delim` and
-    /// place the cursor between them.
+    /// Wrap or unwrap the selection with `delim`, or toggle/insert `delim` at
+    /// point cleanly (respecting bold+italic `*` vs `**` nesting).
     fn prose_toggle_inline(&mut self, delim: &str, cx: &mut Context<Self>) {
         if self.active.read_only {
             return;
@@ -677,10 +713,7 @@ impl Editor {
         if sel.start < sel.end {
             let selected = self.active.buffer.slice_to_string(sel.clone());
             // Case 1: selection itself includes the surrounding delimiters.
-            if selected.len() >= dlen * 2
-                && selected.starts_with(delim)
-                && selected.ends_with(delim)
-            {
+            if selected.len() >= dlen * 2 && delim_wraps_inner(&selected, delim) {
                 let inner = selected[dlen..selected.len() - dlen].to_string();
                 let ilen = inner.len();
                 self.edit(sel.clone(), &inner);
@@ -693,15 +726,20 @@ impl Editor {
             // Case 2: delimiters sit immediately outside the selection.
             let buf_len = self.active.buffer.len();
             if sel.start >= dlen && sel.end + dlen <= buf_len {
-                let outer_range = (sel.start - dlen)..(sel.end + dlen);
-                let outer = self.active.buffer.slice_to_string(outer_range.clone());
-                if outer.starts_with(delim) && outer.ends_with(delim) {
-                    self.edit(outer_range, &selected);
-                    self.active.selected_range = (sel.start - dlen)..(sel.end - dlen);
-                    self.active.selection_reversed = false;
-                    self.prose_note_activity();
-                    cx.notify();
-                    return;
+                let lr = self.active.buffer.line_range_at(sel.start);
+                if sel.start >= lr.start + dlen && sel.end + dlen <= lr.end {
+                    let line = self.active.buffer.slice_to_string(lr.clone());
+                    let rel_s = sel.start - lr.start;
+                    let rel_e = sel.end - lr.start;
+                    if delim_wraps_outside(&line, rel_s, rel_e, delim) {
+                        let outer_range = (sel.start - dlen)..(sel.end + dlen);
+                        self.edit(outer_range, &selected);
+                        self.active.selected_range = (sel.start - dlen)..(sel.end - dlen);
+                        self.active.selection_reversed = false;
+                        self.prose_note_activity();
+                        cx.notify();
+                        return;
+                    }
                 }
             }
             // Wrap selection and keep inner text selected.
@@ -713,26 +751,54 @@ impl Editor {
             cx.notify();
         } else {
             let p = self.point();
-            let buf_len = self.active.buffer.len();
-            // Case A: cursor sits right inside an empty armed pair (e.g. `**| **`):
+            let lr = self.active.buffer.line_range_at(p);
+            let line = self.active.buffer.slice_to_string(lr.clone());
+            let rel = p.saturating_sub(lr.start);
+
+            // Case A: cursor sits right inside an empty armed pair (e.g. `**|**`):
             // remove the pair to disarm formatting cleanly.
-            if p >= dlen
-                && p + dlen <= buf_len
-                && self.active.buffer.slice_to_string((p - dlen)..(p + dlen))
-                    == format!("{delim}{delim}")
+            if rel >= dlen
+                && rel + dlen <= line.len()
+                && line.is_char_boundary(rel - dlen)
+                && line.is_char_boundary(rel + dlen)
+                && &line[rel - dlen..rel] == delim
+                && &line[rel..rel + dlen] == delim
             {
                 self.edit((p - dlen)..(p + dlen), "");
                 self.move_to(p - dlen, cx);
                 self.prose_note_activity();
                 return;
             }
-            // Case B: cursor sits right before the closing delimiter of an active span
-            // (e.g. `**hello|**`): step cleanly past the closing delimiter to exit bold!
-            if p + dlen <= buf_len && self.active.buffer.slice_to_string(p..(p + dlen)) == delim {
-                self.move_to(p + dlen, cx);
-                self.prose_note_activity();
-                return;
+
+            // Case B: cursor sits inside or at the closing boundary of an
+            // existing inline span matching `delim`.
+            for sp in parse_inline_spans(&line, lr.start) {
+                if !span_matches_delim(sp.kind, delim) {
+                    continue;
+                }
+                // Right before the closing delimiter (`**hello|**`): step
+                // cleanly past the closing delimiter to exit formatting.
+                if p == sp.content.end {
+                    let target = (p + dlen).min(sp.full.end);
+                    self.move_to(target, cx);
+                    self.prose_note_activity();
+                    return;
+                }
+                // Strictly inside the span (`**he|llo**`): unwrap the matching
+                // delimiter pair in one undo step, keeping cursor in place.
+                if p >= sp.content.start && p < sp.content.end {
+                    let open_start = sp.full.start;
+                    let close_end = sp.full.end;
+                    self.begin_undo_group();
+                    self.edit((close_end - dlen)..close_end, "");
+                    self.edit(open_start..(open_start + dlen), "");
+                    self.end_undo_group();
+                    self.move_to(p.saturating_sub(dlen), cx);
+                    self.prose_note_activity();
+                    return;
+                }
             }
+
             let pair = format!("{delim}{delim}");
             self.edit(p..p, &pair);
             self.move_to(p + dlen, cx);
@@ -761,7 +827,8 @@ impl Editor {
         self.prose_note_activity();
     }
 
-    /// Toggle or swap a line-level Markdown prefix (`- `, `1. `, `- [ ] `, `> `).
+    /// Toggle or swap a line-level Markdown prefix (`- `, `1. `, `- [ ] `, `> `),
+    /// handling indented list items cleanly.
     fn prose_toggle_line_prefix(&mut self, target: &str, cx: &mut Context<Self>) {
         if self.active.read_only {
             return;
@@ -769,20 +836,30 @@ impl Editor {
         let point = self.point();
         let lr = self.active.buffer.line_range_at(point);
         let line = self.active.buffer.slice_to_string(lr.clone());
-        let existing_len = existing_block_prefix_len(&line);
-        let existing = &line[..existing_len];
+        let (indent, marker_len) = block_prefix_info(&line);
+        let existing = &line[indent..indent + marker_len];
 
-        let replacement = if existing == target
-            || (target == "- [ ] " && (existing == "- [x] " || existing == "- [X] "))
-        {
-            ""
+        let toggling_off = existing == target
+            || (target == "- [ ] " && (existing == "- [x] " || existing == "- [X] "));
+
+        let (replace_range, replacement) = if toggling_off {
+            (lr.start..(lr.start + indent + marker_len), "")
+        } else if marker_len > 0 {
+            // Preserve indentation when swapping between list/quote prefixes.
+            (
+                (lr.start + indent)..(lr.start + indent + marker_len),
+                target,
+            )
         } else {
-            target
+            (lr.start..lr.start, target)
         };
-        let delta = replacement.len() as isize - existing_len as isize;
-        self.edit(lr.start..(lr.start + existing_len), replacement);
-        let next_pos = if point <= lr.start + existing_len {
-            lr.start + replacement.len()
+        let old_len = replace_range.end - replace_range.start;
+        let delta = replacement.len() as isize - old_len as isize;
+        let replace_end = replace_range.end;
+        let replace_start = replace_range.start;
+        self.edit(replace_range, replacement);
+        let next_pos = if point <= replace_end {
+            replace_start + replacement.len()
         } else {
             (point as isize + delta).max(lr.start as isize) as usize
         };
@@ -844,25 +921,41 @@ impl Editor {
             return;
         }
         self.prose_sync_active();
-        let next_id = self
+        let text = self.active.buffer.full_text();
+        let mut used_ids: std::collections::HashSet<String> = self
             .active
             .prose
             .as_deref()
-            .map(|p| {
-                let mut n = 1usize;
-                while p.parsed.footnotes.contains_key(&n.to_string()) {
-                    n += 1;
-                }
-                n
-            })
-            .unwrap_or(1);
+            .map(|p| p.parsed.footnotes.keys().cloned().collect())
+            .unwrap_or_default();
+        for line in text.lines() {
+            for id in collect_footnote_refs(line) {
+                used_ids.insert(id);
+            }
+        }
+        let mut next_id = 1usize;
+        while used_ids.contains(&next_id.to_string()) {
+            next_id += 1;
+        }
+
         let p = self.point();
         let ref_txt = format!("[^{next_id}]");
         self.push_mark_quietly(p + ref_txt.len());
+        self.begin_undo_group();
         self.edit(p..p, &ref_txt);
         let end = self.active.buffer.len();
-        let def_txt = format!("\n\n[^{next_id}]: ");
+        let sep = if end == 0
+            || (end >= 2 && self.active.buffer.slice_to_string((end - 2)..end) == "\n\n")
+        {
+            ""
+        } else if self.active.buffer.slice_to_string((end - 1)..end) == "\n" {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let def_txt = format!("{sep}[^{next_id}]: ");
         self.edit(end..end, &def_txt);
+        self.end_undo_group();
         self.move_to(end + def_txt.len(), cx);
         self.prose_note_activity();
         self.echo(format!("Inserted footnote [^{next_id}]"), cx);
@@ -955,18 +1048,24 @@ impl Editor {
             self.echo("Already in prose mode (C-c C-t for raw Markdown)", cx);
             return;
         }
-        let (view, prev_major) = match self.active.prose_stash.take() {
-            Some(stash) => (stash.view, stash.prev_major),
-            None => (ProseView::default(), self.active.modes.major().to_string()),
+        let (view, prev_major, prev_major_lang) = match self.active.prose_stash.take() {
+            Some(stash) => (stash.view, stash.prev_major, stash.prev_major_lang),
+            None => (
+                ProseView::default(),
+                self.active.modes.major().to_string(),
+                self.active.modes.active_language().map(str::to_string),
+            ),
         };
-        let mut pdoc = ProseDoc::new(prev_major, view);
+        let mut pdoc = ProseDoc::new(prev_major, prev_major_lang, view);
         let text = self.active.buffer.full_text();
         pdoc.sync(&text);
         self.active.prose = Some(Box::new(pdoc));
         let minors = self.active.modes.minor_modes_cloned();
         let mut stack = crate::mode::ModeStack::with_major(crate::mode::Mode::new("prose-mode"));
         for m in minors {
-            stack.push(m);
+            if m.name != "prose-text-mode" {
+                stack.push(m);
+            }
         }
         self.active.modes = stack;
         self.active.hooks_ran = false;
@@ -985,20 +1084,39 @@ impl Editor {
             } else {
                 pdoc.prev_major.clone()
             };
+            let prev_major_lang = pdoc.prev_major_lang.clone();
             self.active.prose_stash = Some(Box::new(ProseStash {
                 view: pdoc.view,
                 prev_major: prev_major.clone(),
+                prev_major_lang: prev_major_lang.clone(),
             }));
             self.prose_geom.remove(&self.selected_pane);
-            let mode = if prev_major == "markdown" {
-                crate::mode::Mode::new("markdown").with_language("markdown")
-            } else {
-                crate::mode::Mode::new(prev_major.clone())
-            };
             let minors = self.active.modes.minor_modes_cloned();
-            let mut stack = crate::mode::ModeStack::with_major(mode);
+            let mut stack = if prev_major == "fundamental" {
+                crate::mode::ModeStack::fundamental()
+            } else {
+                let mut mode = crate::mode::Mode::new(prev_major.clone());
+                if let Some(lang) = prev_major_lang {
+                    mode = mode.with_language(lang);
+                } else if prev_major == "markdown" {
+                    mode = mode.with_language("markdown");
+                }
+                crate::mode::ModeStack::with_major(mode)
+            };
             for m in minors {
-                stack.push(m);
+                if m.name != "prose-text-mode" {
+                    stack.push(m);
+                }
+            }
+            // Bind `C-c C-t` back to `prose-toggle-view` when returning to a
+            // non-Markdown mode (otherwise `fundamental` maps `C-c C-t` to `term`).
+            if prev_major != "markdown" {
+                stack.push(crate::mode::Mode {
+                    name: "prose-text-mode".into(),
+                    language: None,
+                    minor: true,
+                    lighter: Some("prose-raw".into()),
+                });
             }
             self.active.modes = stack;
             self.active.hooks_ran = false;
@@ -1049,7 +1167,11 @@ impl Editor {
             return;
         }
         let mut doc = make_document(name, None, &text);
-        let mut pdoc = ProseDoc::new("markdown".to_string(), ProseView::default());
+        let mut pdoc = ProseDoc::new(
+            "markdown".to_string(),
+            Some("markdown".to_string()),
+            ProseView::default(),
+        );
         pdoc.sync(&text);
         doc.prose = Some(Box::new(pdoc));
         doc.modes = crate::mode::ModeStack::with_major(crate::mode::Mode::new("prose-mode"));
@@ -1062,21 +1184,43 @@ impl Editor {
     }
 
     /// `(prose-find-file path)`: open `path` and switch it directly into prose mode.
-    pub(super) fn prose_find_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.find_file(path, cx);
-        if self.active.prose.is_none()
-            && self.active.grid.is_none()
-            && self.active.hex.is_none()
-            && self.active.special.is_none()
-        {
-            self.prose_enter(cx);
+    pub(super) fn prose_find_file(&mut self, input: &str, cx: &mut Context<Self>) {
+        let path = PathBuf::from(expand_path(input.trim()));
+        if path.as_os_str().is_empty() {
+            return;
         }
+        let path = crate::remote::canonical(&path).unwrap_or(path);
+        let identity = super::buffers::file_identity(&path);
+        if self.switch_to_visiting(&identity, cx) {
+            if self.active.prose.is_none()
+                && self.active.grid.is_none()
+                && self.active.hex.is_none()
+                && self.active.special.is_none()
+            {
+                self.prose_enter(cx);
+            }
+            return;
+        }
+        if path.is_dir() {
+            self.echo(format!("{} is a directory", path.display()), cx);
+            return;
+        }
+        self.prose_forced.insert(identity.clone());
+        if !self.pending_opens.insert(identity.clone()) {
+            return;
+        }
+        let name = path.file_name().map_or_else(
+            || input.trim().to_string(),
+            |f| f.to_string_lossy().into_owned(),
+        );
+        self.read_and_open(name, path, identity, false, cx);
     }
 
     /// Smart Backspace in writer mode: when markers are hidden, Backspace at
-    /// the start of a heading/list/quote removes the hidden prefix cleanly, and
-    /// Backspace inside an empty armed inline pair (`**| **` / `*|*`) removes
-    /// the whole pair.
+    /// the start of a heading/list/quote removes the hidden prefix cleanly,
+    /// Backspace inside an empty armed inline pair (`**|**` / `*|*`) removes
+    /// the whole pair, and Backspace on a sole empty line inside a fenced code
+    /// block removes the empty code block cleanly.
     fn prose_smart_backspace(&mut self, cx: &mut Context<Self>) -> bool {
         if self.active.read_only
             || self.active.selected_range.start < self.active.selected_range.end
@@ -1084,23 +1228,41 @@ impl Editor {
             return false;
         }
         let p = self.point();
+
+        // 0. Inside an empty fenced code block (` ```\n|\n``` `): remove the whole
+        // empty code block so the cursor doesn't get trapped on a hidden fence.
+        self.prose_sync_active();
+        let empty_code_range = self.active.prose.as_deref().and_then(|pd| {
+            pd.parsed.blocks.iter().find_map(|b| {
+                if let ProseBlock::CodeBlock {
+                    open_fence,
+                    close_fence: Some(cf),
+                    code_lines,
+                    ..
+                } = b
+                    && code_lines.len() == 1
+                    && code_lines[0].is_empty()
+                    && p == code_lines[0].start
+                {
+                    Some(open_fence.start..cf.end)
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(cr) = empty_code_range {
+            self.edit(cr.clone(), "");
+            self.move_to(cr.start, cx);
+            self.prose_note_activity();
+            return true;
+        }
+
         let lr = self.active.buffer.line_range_at(p);
         let line = self.active.buffer.slice_to_string(lr.clone());
         let rel = p.saturating_sub(lr.start);
 
         // 1. Right after a hidden heading or list/quote prefix: clear the whole prefix.
-        let hashes = line.bytes().take_while(|&b| b == b'#').count();
-        let heading_prefix =
-            if hashes > 0 && hashes <= 6 && line.as_bytes().get(hashes) == Some(&b' ') {
-                hashes + 1
-            } else {
-                0
-            };
-        let block_prefix = if heading_prefix > 0 {
-            heading_prefix
-        } else {
-            existing_block_prefix_len(&line)
-        };
+        let block_prefix = concealed_line_prefix_len(&line);
         if block_prefix > 0 && rel == block_prefix {
             self.edit(lr.start..(lr.start + block_prefix), "");
             self.move_to(lr.start, cx);
@@ -1129,40 +1291,119 @@ impl Editor {
     }
 
     /// Move one visible grapheme left or right, skipping over concealed
-    /// Markdown delimiter holes so cursor motion never stalls invisibly.
+    /// Markdown delimiter holes and hidden code-block fences so cursor motion
+    /// never stalls or vanishes invisibly.
     fn prose_step_char(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.prose_sync_active();
         let cur = self.point();
         let mut next = if forward {
             self.active.buffer.next_grapheme(cur)
         } else {
             self.active.buffer.prev_grapheme(cur)
         };
-        if let Some(geom) = self.prose_geom.get(&self.selected_pane)
-            && let Some(hit) = geom
-                .lines
-                .iter()
-                .find(|l| next >= l.range.start && next <= l.range.end)
-        {
-            let rel = next - hit.range.start;
-            for h in &hit.holes {
-                if forward && rel >= h.start && rel < h.end {
-                    next = hit.range.start + h.end;
-                    break;
-                }
-                if !forward && rel > h.start && rel <= h.end {
-                    // Stepping back into a line-leading concealed prefix (`# `, `- `, `> `):
-                    // jump cleanly to the end of the previous line if available.
-                    if h.start == 0 && hit.range.start > 0 {
-                        next = self.active.buffer.prev_grapheme(hit.range.start);
+
+        // 1. Skip hidden code-block opening/closing fences in both directions.
+        next = self.prose_skip_hidden_fence(next, cur, forward);
+
+        // 2. Skip concealed inline and line-leading prefix holes.
+        let lr = self.active.buffer.line_range_at(next);
+        let holes_for_line = self
+            .prose_geom
+            .get(&self.selected_pane)
+            .and_then(|g| {
+                g.lines
+                    .iter()
+                    .find(|l| next >= l.range.start && next <= l.range.end)
+            })
+            .map(|hit| (hit.range.start, hit.holes.clone()))
+            .unwrap_or_else(|| {
+                let line = self.active.buffer.slice_to_string(lr.clone());
+                let pfx = concealed_line_prefix_len(&line);
+                let holes: Vec<Range<usize>> = if pfx > 0 {
+                    std::iter::once(0..pfx).collect()
+                } else {
+                    Vec::new()
+                };
+                (lr.start, holes)
+            });
+
+        let (line_start, holes) = holes_for_line;
+        let rel = next.saturating_sub(line_start);
+        for h in &holes {
+            if forward && rel >= h.start && rel < h.end {
+                next = line_start + h.end;
+                break;
+            }
+            if !forward && rel > h.start && rel <= h.end {
+                if h.start == 0 {
+                    if line_start > 0 {
+                        let prev = self.active.buffer.prev_grapheme(line_start);
+                        next = self.prose_skip_hidden_fence(prev, cur, false);
                     } else {
-                        next = hit.range.start + h.start;
+                        // Line 0 heading/list/quote: stay at start of visible content.
+                        next = line_start + h.end;
                     }
-                    break;
+                } else {
+                    next = line_start + h.start;
                 }
+                break;
             }
         }
         self.goto(next, cx);
         self.prose_note_activity();
+    }
+
+    /// If `pos` lands inside a hidden `CodeBlock` opening or closing fence line,
+    /// advance cleanly past the fence in `forward` direction.
+    fn prose_skip_hidden_fence(&self, pos: usize, fallback: usize, forward: bool) -> usize {
+        let Some(pd) = self.active.prose.as_deref() else {
+            return pos;
+        };
+        let buf_len = self.active.buffer.len();
+        for b in &pd.parsed.blocks {
+            let ProseBlock::CodeBlock {
+                open_fence,
+                close_fence,
+                code_lines,
+                range,
+                ..
+            } = b
+            else {
+                continue;
+            };
+            if pos >= open_fence.start && pos <= open_fence.end {
+                return if forward {
+                    if let Some(first) = code_lines.first() {
+                        first.start
+                    } else {
+                        self.active.buffer.next_grapheme(range.end).min(buf_len)
+                    }
+                } else if open_fence.start > 0 {
+                    self.active.buffer.prev_grapheme(open_fence.start)
+                } else {
+                    fallback
+                };
+            }
+            if let Some(cf) = close_fence
+                && pos >= cf.start
+                && pos <= cf.end
+            {
+                return if forward {
+                    if cf.end < buf_len {
+                        self.active.buffer.next_grapheme(cf.end)
+                    } else {
+                        fallback
+                    }
+                } else if let Some(last) = code_lines.last() {
+                    last.end
+                } else if open_fence.start > 0 {
+                    self.active.buffer.prev_grapheme(open_fence.start)
+                } else {
+                    fallback
+                };
+            }
+        }
+        pos
     }
 
     fn prose_jump_heading(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1469,29 +1710,131 @@ impl Editor {
     }
 }
 
-/// Length of an existing list or blockquote prefix at the start of `line`
-/// (`- [ ] `, `- [x] `, `- `, `* `, `+ `, `1. `, `> `), or `0` if none.
-fn existing_block_prefix_len(line: &str) -> usize {
-    if line.starts_with("- [ ] ") || line.starts_with("- [x] ") || line.starts_with("- [X] ") {
-        return 6;
+/// `(indent, marker_len)` for an existing list or blockquote prefix at the
+/// start of `line` (allowing leading spaces for indented lists), or `(0, 0)`
+/// if none.
+fn block_prefix_info(line: &str) -> (usize, usize) {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    let rest = &line[indent..];
+    if rest.starts_with("- [ ] ") || rest.starts_with("- [x] ") || rest.starts_with("- [X] ") {
+        return (indent, 6);
     }
-    if line.starts_with("- ")
-        || line.starts_with("* ")
-        || line.starts_with("+ ")
-        || line.starts_with("> ")
+    if rest.starts_with("- ")
+        || rest.starts_with("* ")
+        || rest.starts_with("+ ")
+        || (indent <= 3 && rest.starts_with("> "))
     {
-        return 2;
+        return (indent, 2);
     }
-    if line.starts_with('>') {
-        return 1;
+    if indent <= 3 && rest.starts_with('>') {
+        return (indent, 1);
     }
-    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0
         && digits <= 6
-        && matches!(line.as_bytes().get(digits), Some(b'.' | b')'))
-        && line.as_bytes().get(digits + 1) == Some(&b' ')
+        && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+        && rest.as_bytes().get(digits + 1) == Some(&b' ')
     {
-        return digits + 2;
+        return (indent, digits + 2);
     }
-    0
+    (0, 0)
+}
+
+/// Byte length of any line-leading concealed Markdown prefix on `line`:
+/// ATX heading (`# `..`###### `), list item (`  - `, `  1. `, `  - [ ] `),
+/// blockquote (`> `), or footnote definition (`[^id]: `).
+fn concealed_line_prefix_len(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    // ATX heading (up to 3 leading spaces + 1..=6 `#` + space/tab).
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
+        i += 1;
+    }
+    let hash_start = i;
+    while i < bytes.len() && bytes[i] == b'#' {
+        i += 1;
+    }
+    let hashes = i - hash_start;
+    if hashes > 0 && hashes <= 6 && (i == bytes.len() || bytes[i] == b' ' || bytes[i] == b'\t') {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        return i;
+    }
+    // Footnote definition (`[^id]: `).
+    if let Some(rest) = line.strip_prefix("[^")
+        && let Some(close) = rest.find("]:")
+        && close > 0
+        && !rest[..close].contains(char::is_whitespace)
+    {
+        let mut pfx = 2 + close + 2;
+        while pfx < bytes.len() && (bytes[pfx] == b' ' || bytes[pfx] == b'\t') {
+            pfx += 1;
+        }
+        return pfx;
+    }
+    let (indent, marker_len) = block_prefix_info(line);
+    if marker_len > 0 {
+        indent + marker_len
+    } else {
+        0
+    }
+}
+
+/// Whether `selected` itself is wrapped in `delim` (handling `*` vs `**` vs
+/// `***` so italic doesn't strip half of a `**bold**` delimiter).
+fn delim_wraps_inner(selected: &str, delim: &str) -> bool {
+    if delim == "*" || delim == "**" {
+        let lead = selected.bytes().take_while(|&b| b == b'*').count();
+        let trail = selected.bytes().rev().take_while(|&b| b == b'*').count();
+        if lead + trail > selected.len() {
+            return false;
+        }
+        return star_run_matches_delim(lead, trail, delim);
+    }
+    selected.starts_with(delim) && selected.ends_with(delim)
+}
+
+/// Whether `line[rel_s..rel_e]` is directly enclosed by `delim` in `line`
+/// (handling `*` vs `**` vs `***` star runs cleanly).
+fn delim_wraps_outside(line: &str, rel_s: usize, rel_e: usize, delim: &str) -> bool {
+    let dlen = delim.len();
+    if rel_s < dlen
+        || rel_e + dlen > line.len()
+        || !line.is_char_boundary(rel_s - dlen)
+        || !line.is_char_boundary(rel_e + dlen)
+    {
+        return false;
+    }
+    if delim == "*" || delim == "**" {
+        let lead = line[..rel_s]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'*')
+            .count();
+        let trail = line[rel_e..].bytes().take_while(|&b| b == b'*').count();
+        return star_run_matches_delim(lead, trail, delim);
+    }
+    &line[rel_s - dlen..rel_s] == delim && &line[rel_e..rel_e + dlen] == delim
+}
+
+/// True when `lead`/`trail` star counts mean the text carries `delim` (`*` or `**`).
+/// Pure bold (`2`) does NOT carry italic (`*`); pure italic (`1`) does NOT carry
+/// bold (`**`); bold+italic (`>= 3`) carries both.
+fn star_run_matches_delim(lead: usize, trail: usize, delim: &str) -> bool {
+    match delim {
+        "*" => (lead == 1 && trail == 1) || (lead >= 3 && trail >= 3),
+        "**" => lead >= 2 && trail >= 2,
+        _ => false,
+    }
+}
+
+fn span_matches_delim(kind: InlineKind, delim: &str) -> bool {
+    matches!(
+        (kind, delim),
+        (InlineKind::Bold | InlineKind::BoldItalic, "**")
+            | (InlineKind::Italic | InlineKind::BoldItalic, "*")
+            | (InlineKind::Strikethrough, "~~")
+            | (InlineKind::Code, "`")
+    )
 }

@@ -738,9 +738,10 @@ pub fn parse_inline_spans(line: &str, base: usize) -> Vec<InlineSpan> {
     let mut i = 0;
 
     while i < len {
-        // Escaped character: skip next char.
+        // Escaped character: skip next UTF-8 char cleanly.
         if bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
+            let next_len = line[i + 1..].chars().next().map_or(0, char::len_utf8);
+            i += 1 + next_len;
             continue;
         }
 
@@ -915,7 +916,11 @@ fn find_closing_single(line: &str, from: usize, ch: u8) -> Option<usize> {
     let mut i = from;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            let next_len = line
+                .get(i + 1..)
+                .and_then(|s| s.chars().next())
+                .map_or(0, char::len_utf8);
+            i += 1 + next_len;
             continue;
         }
         if bytes[i] == ch {
@@ -1005,5 +1010,23 @@ mod tests {
         assert_eq!(spans[2].meta.as_deref(), Some("https://macros.dev"));
         assert_eq!(spans[3].kind, InlineKind::FootnoteRef);
         assert_eq!(spans[3].meta.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn backslash_before_multibyte_utf8_does_not_panic() {
+        for line in [
+            "Hello \\— world",
+            "Café \\é and \\😀 tail",
+            "Trailing backslash \\",
+            "*italic \\— span* and **bold \\é span**",
+        ] {
+            let spans = parse_inline_spans(line, 0);
+            for sp in &spans {
+                assert!(line.is_char_boundary(sp.full.start));
+                assert!(line.is_char_boundary(sp.full.end));
+                assert!(line.is_char_boundary(sp.content.start));
+                assert!(line.is_char_boundary(sp.content.end));
+            }
+        }
     }
 }

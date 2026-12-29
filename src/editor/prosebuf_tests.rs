@@ -546,3 +546,301 @@ fn multiplexer_syncs_prose_mode_between_host_and_client(cx: &mut TestAppContext)
         assert_eq!(e.active.modes.major(), "markdown");
     });
 }
+
+#[gpui::test]
+fn prose_find_file_opens_disk_file_without_converting_previous_buffer(cx: &mut TestAppContext) {
+    test_context(cx);
+    let file = TempFile::new("prose-open", "essay.md", b"# Essay\n\nBody text.\n");
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| boot_startup(e, KeyStyle::Emacs, cx));
+
+    let prev_name = ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.is_none());
+        e.active.name.clone()
+    });
+
+    let p = file.to_string_lossy().into_owned();
+    ed.update(cx, |e, cx| e.prose_find_file(&p, cx));
+    settle(&ed, cx);
+
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "essay.md");
+        assert!(
+            e.active.prose.is_some(),
+            "opened file should be in prose-mode"
+        );
+        assert_eq!(e.active.modes.major(), "prose-mode");
+        let prev = e.doc(&prev_name).expect("previous buffer still exists");
+        assert!(
+            prev.prose.is_none(),
+            "previous buffer ({prev_name}) must not be converted to prose-mode"
+        );
+    });
+}
+
+#[gpui::test]
+fn prose_toggle_view_from_fundamental_avoids_duplicate_mode_and_roundtrips(
+    cx: &mut TestAppContext,
+) {
+    test_context(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| {
+        boot_startup(e, KeyStyle::Emacs, cx);
+        let doc = make_document("*notes*".into(), None, "# Notes\n\nHello.\n");
+        e.switch_to_doc(doc);
+        e.after_activation(true, cx);
+    });
+    settle(&ed, cx);
+
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.modes.names(), vec!["fundamental"]);
+    });
+
+    // Enter writer-mode, then toggle out with C-c C-t.
+    ed.update(cx, |e, cx| e.prose_enter(cx));
+    settle(&ed, cx);
+    keys(&ed, cx, "ctrl-c ctrl-t");
+    ed.read_with(cx, |e, _| {
+        assert!(e.active.prose.is_none());
+        assert_eq!(e.active.modes.major(), "fundamental");
+        let fund_count = e
+            .active
+            .modes
+            .names()
+            .into_iter()
+            .filter(|&n| n == "fundamental")
+            .count();
+        assert_eq!(
+            fund_count,
+            1,
+            "mode stack must not contain duplicate fundamental entries: {:?}",
+            e.active.modes.names()
+        );
+    });
+
+    // Pressing C-c C-t again toggles cleanly back into prose-mode (not `term`).
+    keys(&ed, cx, "ctrl-c ctrl-t");
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.name, "*notes*");
+        assert!(e.active.prose.is_some());
+        assert_eq!(e.active.modes.major(), "prose-mode");
+        assert!(!e.active.modes.minor("prose-text-mode"));
+    });
+}
+
+#[gpui::test]
+fn prose_beginning_of_line_and_left_arrow_respect_concealed_prefixes(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(
+        cx,
+        "motion.md",
+        "# Top Heading\n\n- Bullet item\n> Quote line\n",
+        "emacs",
+    );
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    // C-a on line 0 heading lands after `# `, not at byte 0.
+    ed.update(cx, |e, cx| e.goto(6, cx));
+    keys(&ed, cx, "ctrl-a");
+    assert_eq!(ed.read_with(cx, |e, _| e.point()), 2);
+
+    // Pressing <left> at start of line-0 heading stays at byte 2 (never before `# `).
+    keys(&ed, cx, "left");
+    assert_eq!(ed.read_with(cx, |e, _| e.point()), 2);
+
+    // C-a on bullet item lands after `- `.
+    ed.update(cx, |e, cx| e.goto(20, cx));
+    keys(&ed, cx, "ctrl-a");
+    let bullet_line_start = ed.read_with(cx, |e, _| e.active.buffer.line_range(2).start);
+    assert_eq!(ed.read_with(cx, |e, _| e.point()), bullet_line_start + 2);
+}
+
+#[gpui::test]
+fn prose_code_block_navigation_skips_fences_and_smart_backspace_clears_empty_block(
+    cx: &mut TestAppContext,
+) {
+    let (ed, _f) = setup(
+        cx,
+        "code.md",
+        "Before\n\n```rust\nlet x = 1;\n```\n\nAfter\n",
+        "emacs",
+    );
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    // From start of `let x = 1;` (byte 16), <left> skips hidden ` ```rust ` fence.
+    ed.update(cx, |e, cx| e.goto(16, cx));
+    keys(&ed, cx, "left");
+    let after_left = ed.read_with(cx, |e, _| {
+        let p = e.point();
+        e.active
+            .buffer
+            .line(e.active.buffer.line_index_at_byte(p))
+            .1
+    });
+    assert_ne!(after_left, "```rust");
+
+    // From end of `let x = 1;` (byte 26), <right> skips hidden closing ` ``` ` fence.
+    ed.update(cx, |e, cx| e.goto(26, cx));
+    keys(&ed, cx, "right");
+    let after_right = ed.read_with(cx, |e, _| {
+        let p = e.point();
+        e.active
+            .buffer
+            .line(e.active.buffer.line_index_at_byte(p))
+            .1
+    });
+    assert_ne!(after_right, "```");
+
+    // Insert empty code block and press Backspace: removes whole empty code block.
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("*empty-code*".into(), String::new(), cx);
+    });
+    settle(&ed, cx);
+    keys(&ed, cx, "ctrl-c f");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "```\n\n```"
+    );
+    ed.update(cx, |e, cx| {
+        e.apply_command(EditorCommand::DeleteBackwardChar, cx);
+    });
+    settle(&ed, cx);
+    assert_eq!(ed.read_with(cx, |e, _| e.active.buffer.full_text()), "");
+}
+
+#[gpui::test]
+fn prose_toggle_inline_handles_bold_italic_nesting_and_cursor_inside_span(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "fmt.md", "Hello **bold** world", "emacs");
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    // Select `bold` inside `**bold**` and toggle Italic -> `***bold***` (not `*bold*`).
+    ed.update(cx, |e, cx| {
+        e.active.selected_range = 8..12;
+        e.active.selection_reversed = false;
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::FormatItalic),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Hello ***bold*** world"
+    );
+
+    // Toggle Italic again -> unwraps back to `**bold**`.
+    ed.update(cx, |e, cx| {
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::FormatItalic),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Hello **bold** world"
+    );
+
+    // Cursor inside `**bo|ld**`: pressing C-c b unwraps cleanly to `Hello bo|ld world`.
+    ed.update(cx, |e, cx| e.move_to(10, cx));
+    keys(&ed, cx, "ctrl-c b");
+    ed.read_with(cx, |e, _| {
+        assert_eq!(e.active.buffer.full_text(), "Hello bold world");
+        assert_eq!(e.point(), 8);
+    });
+}
+
+#[gpui::test]
+fn prose_indented_list_toggle_and_smart_backspace(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "list.md", "  - Indented item\n", "emacs");
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    // Swapping bullet -> task preserves indentation.
+    ed.update(cx, |e, cx| e.move_to(6, cx));
+    keys(&ed, cx, "ctrl-c x");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "  - [ ] Indented item\n"
+    );
+
+    // Toggling task off clears the indented prefix cleanly.
+    keys(&ed, cx, "ctrl-c x");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Indented item\n"
+    );
+
+    // Smart Backspace right after `  - ` removes the entire hidden prefix.
+    ed.update(cx, |e, cx| {
+        e.prose_open_buffer("*ind-bs*".into(), "  - Indented\n".into(), cx);
+        e.move_to(4, cx);
+        e.apply_command(EditorCommand::DeleteBackwardChar, cx);
+    });
+    settle(&ed, cx);
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "Indented\n"
+    );
+}
+
+#[gpui::test]
+fn prose_footnote_avoids_collision_triple_newline_and_undoes_atomically(cx: &mut TestAppContext) {
+    let (ed, _f) = setup(cx, "fn.md", "First[^1] and second\n", "emacs");
+    keys(&ed, cx, "ctrl-c ctrl-t");
+
+    // Cursor before trailing newline; `[^1]` is already referenced (even without def).
+    ed.update(cx, |e, cx| e.move_to(20, cx));
+    keys(&ed, cx, "ctrl-c n");
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "First[^1] and second[^2]\n\n[^2]: "
+    );
+
+    // Single undo reverts both the inline reference and bottom definition.
+    ed.update(cx, |e, cx| e.apply_command(EditorCommand::Undo, cx));
+    settle(&ed, cx);
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.active.buffer.full_text()),
+        "First[^1] and second\n"
+    );
+}
+
+#[gpui::test]
+fn prose_font_size_primitive_reports_positive_effective_size(cx: &mut TestAppContext) {
+    test_context(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| {
+        boot_startup(e, KeyStyle::Emacs, cx);
+        e.prose_open_buffer("*fs*".into(), "Hello".into(), cx);
+    });
+    settle(&ed, cx);
+
+    let initial = ed.update(cx, |e, _| {
+        e.publish_point();
+        let (_, val, err) = e.script.action_handle().eval_sync("(prose-font-size)");
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        val.unwrap().parse::<f32>().unwrap()
+    });
+    assert!(
+        initial > 0.0,
+        "expected positive default font size, got {initial}"
+    );
+
+    ed.update(cx, |e, cx| {
+        e.apply_command(
+            EditorCommand::Prose(crate::prose::cmd::ProseCmd::FontLarger),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    let larger = ed.update(cx, |e, _| {
+        e.publish_point();
+        let (_, val, err) = e.script.action_handle().eval_sync("(prose-font-size)");
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        val.unwrap().parse::<f32>().unwrap()
+    });
+    assert!(
+        larger > initial,
+        "expected prose-font-size to increase after prose-font-larger ({initial} -> {larger})"
+    );
+}

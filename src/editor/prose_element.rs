@@ -94,6 +94,7 @@ pub struct ProsePrepaint {
     /// Pending geometry metadata handed off into `editor.prose_geom` after `paint`.
     content_height: f32,
     viewport_height: f32,
+    settings_font_size: f32,
     targets: Vec<ProseClickTarget>,
 }
 
@@ -2316,6 +2317,7 @@ impl Element for ProseElement {
                 y_bot: body_y + body_h,
                 content_height,
                 viewport_height: body_h,
+                settings_font_size,
                 toolbar_bounds,
                 lines: Vec::new(),
                 targets: Vec::new(),
@@ -2345,6 +2347,7 @@ impl Element for ProseElement {
             hit_lines,
             content_height,
             viewport_height: body_h,
+            settings_font_size,
             targets,
         })
     }
@@ -2474,6 +2477,7 @@ impl Element for ProseElement {
             y_bot: f32::from(p.body_bounds.bottom()),
             content_height: p.content_height,
             viewport_height: p.viewport_height,
+            settings_font_size: p.settings_font_size,
             toolbar_bounds: p.toolbar_bounds,
             lines: std::mem::take(&mut p.hit_lines),
             targets: std::mem::take(&mut p.targets),

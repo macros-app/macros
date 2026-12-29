@@ -743,21 +743,24 @@ pub(super) fn is_prose_major_mode(mode: &str) -> bool {
 fn sync_remote_prose_mode(doc: &mut Document, major_mode: &str) {
     if is_prose_major_mode(major_mode) {
         if doc.prose.is_none() {
-            let (view, prev_major) = match doc.prose_stash.take() {
-                Some(stash) => (stash.view, stash.prev_major),
+            let (view, prev_major, prev_major_lang) = match doc.prose_stash.take() {
+                Some(stash) => (stash.view, stash.prev_major, stash.prev_major_lang),
                 None => (
                     crate::prose::ProseView::default(),
                     doc.modes.major().to_string(),
+                    doc.modes.active_language().map(str::to_string),
                 ),
             };
-            let mut pdoc = prosebuf::ProseDoc::new(prev_major, view);
+            let mut pdoc = prosebuf::ProseDoc::new(prev_major, prev_major_lang, view);
             pdoc.sync(&doc.buffer.full_text());
             doc.prose = Some(Box::new(pdoc));
             let minors = doc.modes.minor_modes_cloned();
             let mut stack =
                 crate::mode::ModeStack::with_major(crate::mode::Mode::new("prose-mode"));
             for m in minors {
-                stack.push(m);
+                if m.name != "prose-text-mode" {
+                    stack.push(m);
+                }
             }
             doc.modes = stack;
         } else if let Some(p) = doc.prose.as_deref_mut() {
@@ -769,19 +772,28 @@ fn sync_remote_prose_mode(doc: &mut Document, major_mode: &str) {
         } else {
             major_mode.trim().to_string()
         };
+        let prev_major_lang = pdoc.prev_major_lang.clone();
         doc.prose_stash = Some(Box::new(prosebuf::ProseStash {
             view: pdoc.view,
             prev_major: prev_major.clone(),
+            prev_major_lang: prev_major_lang.clone(),
         }));
-        let mode = if prev_major == "markdown" {
-            crate::mode::Mode::new("markdown").with_language("markdown")
-        } else {
-            crate::mode::Mode::new(prev_major)
-        };
         let minors = doc.modes.minor_modes_cloned();
-        let mut stack = crate::mode::ModeStack::with_major(mode);
+        let mut stack = if prev_major == "fundamental" {
+            crate::mode::ModeStack::fundamental()
+        } else {
+            let mut mode = crate::mode::Mode::new(prev_major.clone());
+            if let Some(lang) = prev_major_lang {
+                mode = mode.with_language(lang);
+            } else if prev_major == "markdown" {
+                mode = mode.with_language("markdown");
+            }
+            crate::mode::ModeStack::with_major(mode)
+        };
         for m in minors {
-            stack.push(m);
+            if m.name != "prose-text-mode" {
+                stack.push(m);
+            }
         }
         doc.modes = stack;
     }

@@ -1152,6 +1152,9 @@ pub struct Editor {
     /// Identities of files whose pending read should open as hex whatever
     /// they hold (`hex-find-file`).
     hex_forced: std::collections::HashSet<PathBuf>,
+    /// Identities of files whose pending read should open in prose mode
+    /// (`prose-find-file`).
+    prose_forced: std::collections::HashSet<PathBuf>,
     /// Per-pane last painted geometry for prose buffers (mouse hits, visual
     /// wrapped-line up/down navigation, and smooth pixel scrolling).
     prose_geom: HashMap<usize, prosebuf::ProseGeom>,
@@ -2037,6 +2040,7 @@ impl Editor {
             last_terminal_is_dark: None,
             hex_ui: Default::default(),
             hex_forced: Default::default(),
+            prose_forced: Default::default(),
             prose_geom: HashMap::new(),
             prose_selecting: false,
             prose_hover_toolbar: false,
@@ -2796,20 +2800,23 @@ impl Editor {
             grid: self.active.grid.as_deref().map(|g| g.snapshot()),
             hex: self.active.hex.as_deref().map(|h| h.snapshot()),
             prose: self.active.prose.as_deref().map(|p| {
-                let mut tmp = p.snapshot();
                 let text = self.active.buffer.full_text();
-                let parsed = crate::prose::parse::parse_markdown(&text);
-                let stats = crate::prose::stats::compute_stats(&text, &parsed);
-                tmp.words = stats.words;
-                tmp.chars = stats.chars;
-                tmp.sentences = stats.sentences;
-                tmp.paragraphs = stats.paragraphs;
-                tmp.reading_minutes = stats.reading_minutes;
-                tmp.headings = parsed
-                    .headings
-                    .iter()
-                    .map(|h| (h.level, h.title.clone(), h.start, h.section_words))
-                    .collect();
+                let eff_font = p.effective_font_size(self.text_scale_steps(&self.active.name));
+                let mut tmp = p.snapshot(eff_font);
+                if !p.is_fresh(&text) {
+                    let parsed = crate::prose::parse::parse_markdown(&text);
+                    let stats = crate::prose::stats::compute_stats(&text, &parsed);
+                    tmp.words = stats.words;
+                    tmp.chars = stats.chars;
+                    tmp.sentences = stats.sentences;
+                    tmp.paragraphs = stats.paragraphs;
+                    tmp.reading_minutes = stats.reading_minutes;
+                    tmp.headings = parsed
+                        .headings
+                        .iter()
+                        .map(|h| (h.level, h.title.clone(), h.start, h.section_words))
+                        .collect();
+                }
                 tmp
             }),
             terminal_shell_env: self

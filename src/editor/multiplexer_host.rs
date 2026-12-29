@@ -3910,6 +3910,7 @@ impl Editor {
                 let mut doc = make_document(name.clone(), None, "");
                 let mut pdoc = prosebuf::ProseDoc::new(
                     "markdown".to_string(),
+                    Some("markdown".to_string()),
                     crate::prose::ProseView::default(),
                 );
                 pdoc.sync("");

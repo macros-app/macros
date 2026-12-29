@@ -583,6 +583,7 @@ impl Editor {
                     }
                 }
                 let as_hex = editor.hex_forced.remove(&identity);
+                let as_prose = editor.prose_forced.remove(&identity);
                 let install = move |editor: &mut Editor, cx: &mut Context<Editor>| {
                     let result = match result {
                         Ok(bytes) if as_hex => {
@@ -611,7 +612,12 @@ impl Editor {
                         Err(err) => Err(err),
                     };
                     match result {
-                        Ok(contents) => editor.open_file(name, path, contents, cx),
+                        Ok(contents) => {
+                            editor.open_file(name, path, contents, cx);
+                            if as_prose && editor.active.prose.is_none() {
+                                editor.prose_enter(cx);
+                            }
+                        }
                         // A missing file is the ordinary "visit a new file" flow: an
                         // empty buffer that creates the file on first save.
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound && as_grid => {
@@ -621,7 +627,10 @@ impl Editor {
                             editor.open_hex(name, path, Vec::new(), cx)
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            editor.open_file(name, path, String::new(), cx)
+                            editor.open_file(name, path, String::new(), cx);
+                            if as_prose && editor.active.prose.is_none() {
+                                editor.prose_enter(cx);
+                            }
                         }
                         // Anything else (permissions, non-UTF-8 data, …) must NOT open
                         // an empty file-visiting buffer — saving that buffer would
