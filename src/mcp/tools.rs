@@ -137,20 +137,24 @@ scripted in Steel Scheme). Prefer structured tools over `eval` for everyday acti
 `workspace_layout`, `list_buffers`, `buffer_text` (supports `start_line`/`end_line` or \
 `tail_lines`), and `messages` to inspect state; `manage_layout` to split (with `new_buffer`, \
 `file`, `buffer`, or `terminal`), focus, zoom, move, or close panes and manage tab groups; \
-`manage_buffer` to create, open_file, switch, save, kill, or rename buffers. Embedded Macros \
+`manage_buffer` to create, open_file, switch, save, kill, or rename buffers; `render_plot` \
+to render text charts (bars, stacked bars, lines, scatter, histogram, heatmap, sparkline, \
+normal) directly from JSON into a buffer or split pane. Embedded Macros \
 terminals export `MACROS_TERM_ID` and `MACROS_TAB_GROUP_ID`; when acting on \"this \
 buffer/pane/tab group\" from inside a Macros terminal, pass `terminal_id` (from \
 `$MACROS_TERM_ID`, optionally with `tab_group_id` from `$MACROS_TAB_GROUP_ID` as \
-fallback) to `manage_layout` or `manage_buffer` so mutations target your own tab group in \
-the background without stealing focus if the user switched tab groups. Use `eval` \
-to run Steel in the running editor — define or redefine functions, call commands like \
-(plot-demo), inspect state — and `press_keys` to type keys into the window as a user would. \
-Read MCP resource `macros://guides/cookbook` for idiomatic Steel recipes and gotchas \
-(live snapshots are also exposed as `macros://layout`, `macros://buffers`, \
-`macros://messages`, and `macros://buffer/{name}`). Before writing package code, call `api` \
-(supports `category`, `search`, `primitives_only`, and `limit`); `describe` and `apropos` \
-look up single names (including built-in Rust commands). Buffer and overlay positions are \
-BYTE offsets; callbacks must name a global function ('symbol or \"string\"), not a lambda.";
+fallback) to `manage_layout`, `manage_buffer`, or `render_plot` so mutations target your \
+own tab group in the background without stealing focus if the user switched tab groups. \
+Use `eval` to run Steel in the running editor — define or redefine functions, call \
+commands like (plot-demo), inspect state — and `press_keys` to type keys into the window \
+as a user would. Read MCP resources `macros://guides/cookbook` (Steel recipes), \
+`macros://guides/plotting` (charts & live dashboards), and `macros://theme` (live active \
+theme & valid face names); live snapshots are also exposed as `macros://layout`, \
+`macros://buffers`, `macros://messages`, and `macros://buffer/{name}`. Before writing \
+package code, call `api` (supports `category`, `search`, `primitives_only`, and `limit`); \
+`describe` and `apropos` look up single names (including built-in Rust commands). Buffer \
+and overlay positions are BYTE offsets; callbacks must name a global function ('symbol or \
+\"string\"), not a lambda.";
 
 /// Behavioral hints advertised in `tools/list` (`annotations`) so MCP clients
 /// can safely auto-approve read-only inspection calls while gating mutations.
@@ -376,6 +380,79 @@ const TOOLS: &[Tool] = &[
             })
         },
         run: manage_buffer_tool,
+    },
+    Tool {
+        name: "render_plot",
+        title: "Render Text Plot",
+        description: "Render a colored Macros text chart (`scheme/plot.scm`) directly from \
+        JSON into a buffer (or optionally a new split pane) without writing Steel Scheme. \
+        Chart `type` is one of `bars`, `lines`, `scatter`, `histogram`, `heatmap`, \
+        `sparkline`, or `normal`. Pass `split: \"right\" | \"below\"` (with optional \
+        `ratio`, `terminal_id`, `tab_group_id`) to open the chart beside the target pane, \
+        or `preview_only: true` to return the rendered chart text without modifying any \
+        buffer. Returns the rendered chart text.",
+        annotations: ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        },
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["bars", "lines", "scatter", "histogram", "heatmap", "sparkline", "normal"],
+                        "description": "Chart kind to render."
+                    },
+                    "data": {
+                        "description": "Chart data. `bars`: [[label, value] | [label, value, face] | [label, [[v, face], ...]], ...]. `lines`/`scatter`: [y, ...] or [[name, [y, ...] | [[x, y], ...]], ...]. `histogram`/`sparkline`: [number, ...]. `heatmap`: [[number|null, ...], ...]. `normal`: {\"mu\": number, \"sigma\": number}."
+                    },
+                    "title": {"type": "string", "description": "Optional chart title."},
+                    "width": {"type": "integer", "minimum": 1, "description": "Chart/bar width in character cells."},
+                    "height": {"type": "integer", "minimum": 1, "description": "Plot height in character rows (lines/scatter/histogram/normal)."},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["braille", "quadrant", "block", "cell", "half"],
+                        "description": "Rendering mode: braille|quadrant|block for lines/scatter, cell|half for heatmap."
+                    },
+                    "face": {"type": "string", "description": "Override face name (e.g. \"plot-ok\", \"plot-series-1\")."},
+                    "colors": {"type": "boolean", "description": "Cycle series colors across bars (bars)."},
+                    "values": {"type": "boolean", "description": "Show numeric values (bars default true; heatmap 'cell mode default false)."},
+                    "scale": {"type": "boolean", "description": "Show viridis min..max scale row (heatmap, default true)."},
+                    "legend": {"type": "boolean", "description": "Show/hide series legend (lines/scatter)."},
+                    "min": {"type": "number", "description": "Lower bound (sparkline/histogram/heatmap)."},
+                    "max": {"type": "number", "description": "Upper bound (bars/sparkline/histogram/heatmap)."},
+                    "x_min": {"type": "number", "description": "X-axis minimum (lines/scatter/normal)."},
+                    "x_max": {"type": "number", "description": "X-axis maximum (lines/scatter/normal)."},
+                    "y_min": {"type": "number", "description": "Y-axis minimum (lines/scatter)."},
+                    "y_max": {"type": "number", "description": "Y-axis maximum (lines/scatter)."},
+                    "bins": {"type": "integer", "minimum": 1, "description": "Bin count (histogram)."},
+                    "bin_width": {"type": "integer", "minimum": 1, "description": "Cells per bin (histogram)."},
+                    "cell_width": {"type": "integer", "minimum": 1, "description": "Cells per column (heatmap)."},
+                    "row_labels": {"type": "array", "items": {"type": "string"}, "description": "Row labels (heatmap 'cell mode)."},
+                    "col_labels": {"type": "array", "items": {"type": "string"}, "description": "Column labels (heatmap 'cell mode)."},
+                    "x_labels": {"type": "array", "items": {"type": "string"}, "description": "Evenly spaced X-axis labels (lines/scatter)."},
+                    "hlines": {"type": "array", "description": "Horizontal reference lines: [y | [y, face], ...] (lines/scatter)."},
+                    "vlines": {"type": "array", "description": "Vertical reference lines: [x | [x, face], ...] (lines/scatter)."},
+                    "shade": {"type": "array", "description": "Shaded x-range [a, b] or [[a, b, face?], ...] (normal)."},
+                    "buffer": {"type": "string", "description": "Target buffer name (default \"*plot*\")."},
+                    "split": {
+                        "type": "string",
+                        "enum": ["none", "right", "below"],
+                        "description": "Optionally split the target pane before rendering (default \"none\")."
+                    },
+                    "ratio": {"type": "number", "minimum": 0.1, "maximum": 0.9, "description": "Split fraction kept by original pane when `split` is right/below."},
+                    "pane_id": {"type": "integer", "minimum": 0, "description": "Pane ID to split when `split` is right/below."},
+                    "tab_group_id": {"type": "integer", "minimum": 0, "description": "Workspace tab group ID to target when splitting."},
+                    "terminal_id": {"type": "integer", "minimum": 0, "description": "Embedded terminal ID (from `$MACROS_TERM_ID`) to anchor the split."},
+                    "preview_only": {"type": "boolean", "description": "Return rendered chart text without displaying it in a buffer."}
+                },
+                "required": ["type", "data"]
+            })
+        },
+        run: render_plot_tool,
     },
     Tool {
         name: "messages",
@@ -838,6 +915,288 @@ fn manage_buffer_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     };
     backend.log(format!("manage_buffer: {}", op.action_name()));
     reply(backend.manage_buffer(op))
+}
+
+#[derive(Deserialize, Default)]
+struct RenderPlotArgs {
+    #[serde(default, deserialize_with = "lenient", rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    width: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    height: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    mode: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    face: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    colors: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    values: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    scale: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    legend: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    min: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    max: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    x_min: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    x_max: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    y_min: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    y_max: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    bins: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    bin_width: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    cell_width: Option<u64>,
+    #[serde(default)]
+    row_labels: Option<Vec<String>>,
+    #[serde(default)]
+    col_labels: Option<Vec<String>>,
+    #[serde(default)]
+    x_labels: Option<Vec<String>>,
+    #[serde(default)]
+    hlines: Option<Vec<Value>>,
+    #[serde(default)]
+    vlines: Option<Vec<Value>>,
+    #[serde(default)]
+    shade: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    buffer: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    split: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    ratio: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pane_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    tab_group_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    terminal_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    preview_only: Option<bool>,
+}
+
+/// Convert a JSON value (numbers, strings, bools, nulls, arrays) to a Steel
+/// expression suitable for `scheme/plot.scm`.
+fn json_to_steel(v: &Value) -> Result<String, String> {
+    match v {
+        Value::Null => Ok("#f".into()),
+        Value::Bool(b) => Ok(if *b { "#t".into() } else { "#f".into() }),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::String(s) => Ok(crate::script::steel_quote(s)),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(json_to_steel(item)?);
+            }
+            Ok(format!("(list {})", parts.join(" ")))
+        }
+        Value::Object(_) => Err("unexpected object in plot data".into()),
+    }
+}
+
+fn push_opt_num(opts: &mut Vec<String>, key: &str, v: Option<f64>) {
+    if let Some(n) = v.filter(|n| n.is_finite()) {
+        opts.push(format!("'{key} {n}"));
+    }
+}
+
+fn push_opt_u64(opts: &mut Vec<String>, key: &str, v: Option<u64>) {
+    if let Some(n) = v.filter(|&n| n > 0) {
+        opts.push(format!("'{key} {n}"));
+    }
+}
+
+fn push_opt_bool(opts: &mut Vec<String>, key: &str, v: Option<bool>) {
+    if let Some(b) = v {
+        opts.push(format!("'{key} {}", if b { "#t" } else { "#f" }));
+    }
+}
+
+fn push_opt_str(opts: &mut Vec<String>, key: &str, v: Option<&str>) {
+    if let Some(s) = v {
+        opts.push(format!("'{key} {}", crate::script::steel_quote(s)));
+    }
+}
+
+fn push_opt_str_list(opts: &mut Vec<String>, key: &str, v: Option<&[String]>) {
+    if let Some(xs) = v
+        && !xs.is_empty()
+    {
+        let q: Vec<String> = xs.iter().map(|s| crate::script::steel_quote(s)).collect();
+        opts.push(format!("'{key} (list {})", q.join(" ")));
+    }
+}
+
+fn build_plot_expr(args: &RenderPlotArgs) -> Result<String, String> {
+    let Some(kind) = args.kind.as_deref().map(str::trim) else {
+        return Err("missing argument: type".into());
+    };
+    let Some(data) = args.data.as_ref() else {
+        return Err("missing argument: data".into());
+    };
+    let mut opts = Vec::new();
+    push_opt_str(&mut opts, "title", args.title.as_deref());
+    push_opt_u64(&mut opts, "width", args.width);
+    push_opt_u64(&mut opts, "height", args.height);
+    if let Some(mode) = args.mode.as_deref().map(str::trim)
+        && !mode.is_empty()
+    {
+        match mode {
+            "braille" | "quadrant" | "block" | "cell" | "half" => {
+                opts.push(format!("'mode '{mode}"));
+            }
+            other => return Err(format!("unknown plot mode: {other}")),
+        }
+    }
+    push_opt_str(&mut opts, "face", args.face.as_deref());
+    push_opt_bool(&mut opts, "colors", args.colors);
+    push_opt_bool(&mut opts, "values", args.values);
+    push_opt_bool(&mut opts, "scale", args.scale);
+    push_opt_bool(&mut opts, "legend", args.legend);
+    push_opt_num(&mut opts, "min", args.min);
+    push_opt_num(&mut opts, "max", args.max);
+    push_opt_num(&mut opts, "x-min", args.x_min);
+    push_opt_num(&mut opts, "x-max", args.x_max);
+    push_opt_num(&mut opts, "y-min", args.y_min);
+    push_opt_num(&mut opts, "y-max", args.y_max);
+    push_opt_u64(&mut opts, "bins", args.bins);
+    push_opt_u64(&mut opts, "bin-width", args.bin_width);
+    push_opt_u64(&mut opts, "cell-width", args.cell_width);
+    push_opt_str_list(&mut opts, "row-labels", args.row_labels.as_deref());
+    push_opt_str_list(&mut opts, "col-labels", args.col_labels.as_deref());
+    push_opt_str_list(&mut opts, "x-labels", args.x_labels.as_deref());
+    if let Some(hs) = args.hlines.as_deref()
+        && !hs.is_empty()
+    {
+        opts.push(format!(
+            "'hlines {}",
+            json_to_steel(&Value::Array(hs.to_vec()))?
+        ));
+    }
+    if let Some(vs) = args.vlines.as_deref()
+        && !vs.is_empty()
+    {
+        opts.push(format!(
+            "'vlines {}",
+            json_to_steel(&Value::Array(vs.to_vec()))?
+        ));
+    }
+    if let Some(sh) = args.shade.as_ref() {
+        opts.push(format!("'shade {}", json_to_steel(sh)?));
+    }
+    let opt_str = if opts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", opts.join(" "))
+    };
+    match kind {
+        "bars" | "lines" | "scatter" | "histogram" | "heatmap" | "sparkline" => {
+            let Some(arr) = data.as_array() else {
+                return Err(format!("`data` for `{kind}` must be a JSON array"));
+            };
+            if arr.is_empty() {
+                return Err(format!("`data` for `{kind}` cannot be empty"));
+            }
+            let steel_data = json_to_steel(data)?;
+            Ok(format!("(plot-{kind} {steel_data}{opt_str})"))
+        }
+        "normal" => {
+            let Some(obj) = data.as_object() else {
+                return Err(
+                    "`data` for `normal` must be {\"mu\": number, \"sigma\": number}".into(),
+                );
+            };
+            let mu = obj
+                .get("mu")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "normal `data.mu` must be a finite number".to_string())?;
+            let sigma = obj
+                .get("sigma")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    "normal `data.sigma` must be a positive finite number".to_string()
+                })?;
+            Ok(format!("(plot-normal {mu} {sigma}{opt_str})"))
+        }
+        other => Err(format!("unknown plot type: {other}")),
+    }
+}
+
+fn render_plot_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
+    let args: RenderPlotArgs = parse_args(args);
+    let plot_expr = match build_plot_expr(&args) {
+        Ok(expr) => expr,
+        Err(e) => return (e, true),
+    };
+    let kind = args.kind.as_deref().unwrap_or("plot").trim();
+    let split = args.split.as_deref().unwrap_or("none").trim();
+    if !matches!(split, "none" | "right" | "below") {
+        return (format!("unknown split direction: {split}"), true);
+    }
+    let buf_name = args
+        .buffer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*plot*");
+    let preview_only = args.preview_only.unwrap_or(false);
+    backend.log(format!("render_plot: {kind}"));
+
+    if !preview_only && split != "none" {
+        let ratio = args.ratio.filter(|r| r.is_finite()).map(|r| r as f32);
+        let target = super::TabGroupTarget {
+            tab_group_id: args.tab_group_id,
+            terminal_id: args.terminal_id,
+        };
+        let op = if split == "right" {
+            LayoutOp::SplitRight {
+                pane_id: args.pane_id.map(|n| n as usize),
+                ratio,
+                buffer: Some(buf_name.to_string()),
+                new_buffer: true,
+                file: None,
+                terminal: false,
+                target,
+            }
+        } else {
+            LayoutOp::SplitBelow {
+                pane_id: args.pane_id.map(|n| n as usize),
+                ratio,
+                buffer: Some(buf_name.to_string()),
+                new_buffer: true,
+                file: None,
+                terminal: false,
+                target,
+            }
+        };
+        if let Err(e) = backend.manage_layout(op) {
+            return (e, true);
+        }
+    }
+
+    let code = if preview_only {
+        format!("(plot-text {plot_expr})")
+    } else {
+        format!(
+            "(let ((p {plot_expr})) (plot-show p {}) (plot-text p))",
+            crate::script::steel_quote(buf_name)
+        )
+    };
+    reply(scheme_text(backend, &code))
 }
 
 #[derive(Deserialize, Default)]

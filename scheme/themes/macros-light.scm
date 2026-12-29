@@ -205,6 +205,11 @@
 (set-face "plot-series-3" "#9e4fc0")
 (set-face "plot-series-4" "#9a6700")
 (set-face "plot-series-5" "#b31b3f")
+;; Traffic-light severity faces for dashboard bars & sparklines (bound to
+;; "Macros Plot" by theme-set-plot-shared-faces so blocks tile cleanly).
+(set-face "plot-ok" "#1f7a3a")
+(set-face "plot-warn" "#a86d00")
+(set-face "plot-error" "#c41030")
 ;; Area under a curve (plot-function / plot-normal 'shade): a dimmer
 ;; plot-series-0, so the curve drawn over it stays legible.
 (set-face "plot-shade" "#a9c8e4")

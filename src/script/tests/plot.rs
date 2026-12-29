@@ -377,8 +377,67 @@ mod plot_tests {
                 .commands;
             let font = cmds.iter().filter(|c| matches!(c, EditorCommand::SetFaceFont(f, fam) if f.starts_with("plot-") && fam == "Macros Plot")).count();
             let bg = cmds.iter().filter(|c| matches!(c, EditorCommand::SetFaceBackground(f, _) if f.starts_with("plot-heat-"))).count();
-            assert_eq!((font, bg), (15, 8), "{theme}");
+            // 6 series + 3 severity (ok/warn/error) + shade + 8 heat = 18 font bindings;
+            // 8 heat -bg + 8 heat -cell = 16 background bindings.
+            assert_eq!((font, bg), (18, 16), "{theme}");
         }
+    }
+
+    #[test]
+    fn plot_beside_and_rich_bars_lines_heatmaps() {
+        let e = engine_with("", 0);
+
+        // Per-bar face override, stacked bar segments, and title on plot-bars.
+        let bars = r#"(plot-bars (list (list "ok" 25 "plot-ok") (list "hot" 85 "plot-error") (list "mix" (list (list 40 "plot-series-0") (list 20 "plot-series-1")))) 'width 20 'max 100 'title "Usage %")"#;
+        assert_eq!(value(&e, &format!("(plot-test-valid? {bars})")), "#t");
+        let btext = value(&e, &format!("(plot-text {bars})"));
+        assert!(btext.contains("Usage %") && btext.contains("60"), "{btext}");
+        let bspans = value(&e, &format!("(plot-spans {bars} 0)"));
+        assert!(
+            bspans.contains("plot-ok")
+                && bspans.contains("plot-error")
+                && bspans.contains("plot-series-0")
+                && bspans.contains("plot-series-1"),
+            "{bspans}"
+        );
+
+        // plot-beside composes two uneven-height plots cleanly with valid spans.
+        let beside = r#"(plot-beside (plot-bars (list (list "a" 10) (list "b" 20) (list "c" 5)) 'width 10) (plot-bars (list (list "x" 5)) 'width 8) 'gap 3)"#;
+        assert_eq!(value(&e, &format!("(plot-test-valid? {beside})")), "#t");
+        assert_eq!(value(&e, &format!("(length {beside})")), "3");
+        let row0 = value(&e, &format!("(plot-row-text (car {beside}))"));
+        assert!(row0.contains("a ") && row0.contains("x "), "{row0}");
+
+        // plot-lines: 'hlines, 'vlines, 'x-labels, and single-end y-min nice-range.
+        let lines = r#"(plot-lines (list 5 18 26) 'width 24 'height 6 'y-min 0 'x-labels (list "20:00" "20:05" "20:10") 'hlines (list (list 20 "plot-warn")) 'vlines (list 1))"#;
+        assert_eq!(value(&e, &format!("(plot-test-valid? {lines})")), "#t");
+        let ltext = value(&e, &format!("(plot-text {lines})"));
+        assert!(
+            ltext.contains("20:00") && ltext.contains("20:10"),
+            "{ltext}"
+        );
+        // Single-end pinned y-min=0 snaps the top outward so the top row has a tick.
+        let lrows: Vec<&str> = ltext.trim_matches('"').split("\\n").collect();
+        assert!(
+            lrows[0].contains('┤'),
+            "expected top y-axis tick label: {ltext}"
+        );
+        let lspans = value(&e, &format!("(plot-spans {lines} 0)"));
+        assert!(lspans.contains("plot-warn"), "{lspans}");
+
+        // plot-heatmap 'values #t renders formatted numbers with plot-heat-N-cell faces.
+        let hm = r#"(plot-heatmap (list (list 12 88) (list 45 #f)) 'values #t 'row-labels (list "n1" "n2") 'col-labels (list "CPU" "MEM"))"#;
+        assert_eq!(value(&e, &format!("(plot-test-valid? {hm})")), "#t");
+        let htext = value(&e, &format!("(plot-text {hm})"));
+        assert!(
+            htext.contains("12") && htext.contains("88") && htext.contains("45"),
+            "{htext}"
+        );
+        let hspans = value(&e, &format!("(plot-spans {hm} 0)"));
+        assert!(
+            hspans.contains("plot-heat-0-cell") && hspans.contains("plot-heat-7-cell"),
+            "{hspans}"
+        );
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub(crate) enum McpRequest {
     ManageLayout(LayoutOp, Sender<Result<String, String>>),
     ManageBuffer(BufferOp, Sender<Result<String, String>>),
     Messages(usize, Sender<Result<String, String>>),
+    ThemePalette(Sender<Result<String, String>>),
     /// Dispatch one keystroke through the editor's window.
     PressKey(Keystroke, Sender<Result<(), String>>),
     /// What `press_keys` reports, read after its keys settle.
@@ -61,6 +62,7 @@ pub(crate) struct KeyState {
     pending: String,
     minibuffer: Option<String>,
     helm: Option<String>,
+    transient: Option<String>,
     echo_area: String,
     echo_count: usize,
     tab_group_id: u64,
@@ -207,6 +209,11 @@ impl Backend for EditorBackend {
 
     fn messages(&self, count: usize) -> Result<String, String> {
         self.ask(|tx| McpRequest::Messages(count, tx))
+            .unwrap_or_else(|| Err(EDITOR_GONE.into()))
+    }
+
+    fn theme_palette(&self) -> Result<String, String> {
+        self.ask(McpRequest::ThemePalette)
             .unwrap_or_else(|| Err(EDITOR_GONE.into()))
     }
 
@@ -464,6 +471,31 @@ fn key_name(ks: &Keystroke) -> String {
     out
 }
 
+/// Concise one-line summary of an open transient popup for `press_keys`.
+fn format_transient_state(tr: &TransientState) -> String {
+    let mut parts = Vec::new();
+    for col in &tr.columns {
+        let rows: Vec<String> = col
+            .rows
+            .iter()
+            .map(|r| format!("[{}] {}", r.key, r.label))
+            .collect();
+        if let Some(title) = col.title.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("{title}: {}", rows.join(", ")));
+        } else {
+            parts.push(rows.join(", "));
+        }
+    }
+    let sticky = if tr.sticky { " (sticky)" } else { "" };
+    if tr.title.is_empty() {
+        format!("{sticky}{}", parts.join(" | "))
+            .trim_start()
+            .to_string()
+    } else {
+        format!("{}{sticky} — {}", tr.title, parts.join(" | "))
+    }
+}
+
 /// What `press_keys` returns: the keys, then the state they left.
 fn key_report(keys: &[Keystroke], before: &KeyState, after: &KeyState, messages: &str) -> String {
     let names: Vec<String> = keys.iter().map(key_name).collect();
@@ -533,6 +565,9 @@ fn key_report(keys: &[Keystroke], before: &KeyState, after: &KeyState, messages:
     }
     if let Some(helm) = &after.helm {
         out.push_str(&format!("helm: {helm}\n"));
+    }
+    if let Some(tr) = &after.transient {
+        out.push_str(&format!("transient: {tr}\n"));
     }
     if !after.echo_area.is_empty() {
         out.push_str(&format!("echo area: {}\n", after.echo_area));
@@ -704,7 +739,14 @@ impl Editor {
                 faces,
                 reply,
             } => {
-                let _ = reply.send(self.mcp_buffer_text(name.as_deref(), lines, tail_lines, faces));
+                let theme = cx.global::<crate::theme::Theme>();
+                let _ = reply.send(self.mcp_buffer_text_with_theme(
+                    name.as_deref(),
+                    lines,
+                    tail_lines,
+                    faces,
+                    Some(theme),
+                ));
             }
             McpRequest::ListBuffers { grouped, reply } => {
                 let _ = reply.send(self.mcp_list_buffers(grouped));
@@ -725,6 +767,9 @@ impl Editor {
                 } else {
                     text
                 }));
+            }
+            McpRequest::ThemePalette(reply) => {
+                let _ = reply.send(Ok(cx.global::<crate::theme::Theme>().format_palette()));
             }
             McpRequest::KeyState(reply) => {
                 let _ = reply.send(self.key_state());
@@ -792,6 +837,7 @@ impl Editor {
                 }
             }),
             helm: self.helm.as_ref().map(|h| h.prompt_and_pattern()),
+            transient: self.transient.as_ref().map(format_transient_state),
             echo_area: self.status.to_string(),
             echo_count: self.echo_count,
             tab_group_id: active_group_id,
@@ -802,6 +848,25 @@ impl Editor {
             zoomed_pane: self.zoomed_pane(),
             pending_opens: self.pending_opens.len(),
         }
+    }
+
+    /// Cell dimensions suffix (`  80x24`) for a pane when bounds and font
+    /// metrics are known, so dashboard/plot callers can size charts accurately.
+    fn mcp_pane_cells_suffix(&self, pane_id: usize) -> String {
+        let cw = f32::from(self.char_width);
+        let lh = f32::from(self.line_height);
+        if cw <= 0.0 || lh <= 0.0 {
+            return String::new();
+        }
+        let Some((_, bounds)) = self.pane_bounds.iter().find(|(id, _)| *id == pane_id) else {
+            return String::new();
+        };
+        let cols = (f32::from(bounds.size.width) / cw).floor().max(0.0) as usize;
+        let rows = (f32::from(bounds.size.height) / lh).floor().max(0.0) as usize;
+        if cols == 0 || rows == 0 {
+            return String::new();
+        }
+        format!("  {cols}x{rows}")
     }
 
     /// Extra terminal metadata suffix (`  term_id: ...`, `  cwd: ...`, `  title: ...`,
@@ -1129,9 +1194,14 @@ impl Editor {
                 let is_selected = pane_id == selected_pane;
                 let is_zoomed = zoomed == Some(pane_id);
                 let marker = if is_selected { "*" } else { " " };
+                let size_suffix = if is_active_ws {
+                    self.mcp_pane_cells_suffix(pane_id)
+                } else {
+                    String::new()
+                };
                 if let Some(doc) = self.doc_by_name(buf_name) {
                     out.push(format!(
-                        "    {marker} pane {pane_id}: {}  [{}]{}{}{}",
+                        "    {marker} pane {pane_id}: {}  [{}]{}{}{}{}",
                         doc.name,
                         doc.modes.names().join(" "),
                         doc.path
@@ -1139,10 +1209,13 @@ impl Editor {
                             .map(|p| format!("  {}", p.display()))
                             .unwrap_or_default(),
                         self.mcp_doc_flags(doc, is_zoomed),
+                        size_suffix,
                         self.mcp_terminal_suffix(doc),
                     ));
                 } else {
-                    out.push(format!("    {marker} pane {pane_id}: {buf_name}"));
+                    out.push(format!(
+                        "    {marker} pane {pane_id}: {buf_name}{size_suffix}"
+                    ));
                 }
             }
         }
@@ -1726,12 +1799,24 @@ impl Editor {
     /// `buffer_text`: a header describing the buffer, then its text (or a
     /// line range / tail slice of it), then optionally the overlay face spans.
     /// A grid shows its cells instead ([`grid_text`]).
+    #[cfg(test)]
     pub(super) fn mcp_buffer_text(
         &self,
         name: Option<&str>,
         lines: Option<(usize, usize)>,
         tail_lines: Option<usize>,
         faces: bool,
+    ) -> Result<String, String> {
+        self.mcp_buffer_text_with_theme(name, lines, tail_lines, faces, None)
+    }
+
+    pub(super) fn mcp_buffer_text_with_theme(
+        &self,
+        name: Option<&str>,
+        lines: Option<(usize, usize)>,
+        tail_lines: Option<usize>,
+        faces: bool,
+        theme: Option<&crate::theme::Theme>,
     ) -> Result<String, String> {
         let (doc, current) = match name {
             None => (&self.active, true),
@@ -1861,7 +1946,96 @@ impl Editor {
             out.push_str("\n--- faces (start end face, absolute byte offsets)\n");
             for (r, f) in &doc.overlays.faces {
                 if r.end > byte_range.start && r.start < byte_range.end {
-                    out.push_str(&format!("{} {} {f}\n", r.start, r.end));
+                    let undef = if theme.is_some_and(|t| !t.has_face(f.as_ref())) {
+                        " (undefined)"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("{} {} {f}{undef}\n", r.start, r.end));
+                }
+            }
+            let mut lfaces: Vec<(usize, &str)> = doc
+                .line_faces
+                .iter()
+                .filter(|&(&ln, _)| ln >= from && ln < to)
+                .map(|(&ln, f)| (ln, f.as_ref()))
+                .collect();
+            lfaces.sort_unstable_by_key(|&(ln, _)| ln);
+            if !lfaces.is_empty() {
+                out.push_str("--- line faces (line face)\n");
+                for (ln, f) in lfaces {
+                    let undef = if theme.is_some_and(|t| !t.has_face(f)) {
+                        " (undefined)"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("{ln} {f}{undef}\n"));
+                }
+            }
+            let mut decs = Vec::new();
+            for fold in &doc.overlays.folds {
+                if fold.end > from && fold.start < to {
+                    decs.push(format!("fold {}..{}", fold.start, fold.end));
+                }
+            }
+            let mut scales: Vec<(usize, f32)> = doc
+                .overlays
+                .scales
+                .iter()
+                .filter(|&(&ln, _)| ln >= from && ln < to)
+                .map(|(&ln, &s)| (ln, s))
+                .collect();
+            scales.sort_unstable_by_key(|&(ln, _)| ln);
+            for (ln, s) in scales {
+                decs.push(format!("scale line {ln}: {s:.2}x"));
+            }
+            let mut dots: Vec<(usize, &str)> = doc
+                .gutter_dots
+                .iter()
+                .filter(|&(&ln, _)| ln >= from && ln < to)
+                .map(|(&ln, f)| (ln, f.as_ref()))
+                .collect();
+            dots.sort_unstable_by_key(|&(ln, _)| ln);
+            for (ln, f) in dots {
+                let undef = if theme.is_some_and(|t| !t.has_face(f)) {
+                    " (undefined)"
+                } else {
+                    ""
+                };
+                decs.push(format!("gutter-dot line {ln}: {f}{undef}"));
+            }
+            let mut icons: Vec<_> = doc
+                .line_icons
+                .iter()
+                .filter(|&(&ln, _)| ln >= from && ln < to)
+                .map(|(&ln, v)| (ln, v.as_slice()))
+                .collect();
+            icons.sort_unstable_by_key(|&(ln, _)| ln);
+            for (ln, list) in icons {
+                for (col, icon, face) in list {
+                    let fs = face.as_deref().unwrap_or("");
+                    decs.push(
+                        format!("icon line {ln} col {col}: {icon} {fs}")
+                            .trim_end()
+                            .to_string(),
+                    );
+                }
+            }
+            let mut imgs: Vec<(usize, &PathBuf, usize)> = doc
+                .line_images
+                .iter()
+                .filter(|&(&ln, _)| ln >= from && ln < to)
+                .map(|(&ln, (p, w))| (ln, p, *w))
+                .collect();
+            imgs.sort_unstable_by_key(|&(ln, _, _)| ln);
+            for (ln, p, w) in imgs {
+                decs.push(format!("image line {ln}: {} (max-width {w})", p.display()));
+            }
+            if !decs.is_empty() {
+                out.push_str("--- decorations\n");
+                for d in decs {
+                    out.push_str(&d);
+                    out.push('\n');
                 }
             }
         }
@@ -2180,6 +2354,7 @@ mod tests {
             pending: String::new(),
             minibuffer: None,
             helm: None,
+            transient: None,
             echo_area: String::new(),
             echo_count: 0,
             tab_group_id: 1,
@@ -3597,5 +3772,81 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn mcp_reports_theme_decorations_pane_cells_and_transient(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        ed.update(cx, |e, cx| {
+            // 1. ThemePalette reports active faces and dark/light polarity.
+            cx.update_global::<crate::theme::Theme, _>(|t, _| {
+                t.set_active_name("macros-dark");
+                t.set("background", crate::theme::rgb(0x18181a));
+                t.set("plot-ok", crate::theme::rgb(0x8ec07c));
+                t.set_font("plot-ok", "Macros Plot");
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            e.on_mcp_request(McpRequest::ThemePalette(tx), cx);
+            let palette = rx.recv().unwrap().unwrap();
+            assert!(palette.contains("theme: macros-dark (dark)"), "{palette}");
+            assert!(palette.contains("plot-ok"), "{palette}");
+            assert!(palette.contains("font=\"Macros Plot\""), "{palette}");
+
+            // 2. buffer_text with faces + theme annotates undefined faces & decorations.
+            open_active(e, "*dash*", None, "Title\nrow 1\nrow 2\n");
+            e.active.overlays.faces =
+                vec![(0..5, "plot-ok".into()), (6..11, "nonexistent-face".into())];
+            e.active.line_faces.insert(0, "plot-ok".into());
+            e.active.overlays.scales.insert(0, 1.35);
+            e.active.overlays.folds.push(1..3);
+            e.active.gutter_dots.insert(1, "plot-ok".into());
+            let theme = cx.global::<crate::theme::Theme>();
+            let out = e
+                .mcp_buffer_text_with_theme(None, None, None, true, Some(theme))
+                .unwrap();
+            assert!(out.contains("0 5 plot-ok\n"), "{out}");
+            assert!(out.contains("6 11 nonexistent-face (undefined)\n"), "{out}");
+            assert!(
+                out.contains("--- line faces (line face)\n0 plot-ok\n"),
+                "{out}"
+            );
+            assert!(out.contains("fold 1..3"), "{out}");
+            assert!(out.contains("scale line 0: 1.35x"), "{out}");
+            assert!(out.contains("gutter-dot line 1: plot-ok"), "{out}");
+
+            // 3. workspace_layout reports pane cell geometry when bounds are known.
+            e.char_width = px(8.0);
+            e.line_height = px(16.0);
+            let pid = e.selected_pane;
+            e.pane_bounds = vec![(
+                pid,
+                gpui::Bounds::new(
+                    gpui::point(px(0.0), px(0.0)),
+                    gpui::size(px(800.0), px(480.0)),
+                ),
+            )];
+            let layout = e.mcp_workspace_layout().unwrap();
+            assert!(layout.contains("100x30"), "{layout}");
+
+            // 4. key_state reports an open transient popup.
+            e.transient = Some(TransientState {
+                title: "Dashboard Menu".into(),
+                columns: vec![crate::script::TransientColumn {
+                    title: Some("View".into()),
+                    rows: vec![crate::script::TransientItem {
+                        key: "g".into(),
+                        label: "Refresh".into(),
+                        command: "refresh".into(),
+                    }],
+                }],
+                sticky: true,
+            });
+            let ks = e.key_state();
+            let tr = ks.transient.as_deref().unwrap_or("");
+            assert!(
+                tr.contains("Dashboard Menu (sticky)") && tr.contains("[g] Refresh"),
+                "{tr}"
+            );
+        });
     }
 }

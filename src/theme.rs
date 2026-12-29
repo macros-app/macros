@@ -216,6 +216,50 @@ impl Theme {
         self.face(name).is_some_and(|f| f.fg.is_some())
     }
 
+    /// Whether `name` has any defined face entry in the current theme.
+    pub fn has_face(&self, name: &str) -> bool {
+        self.faces.contains_key(name)
+    }
+
+    /// Whether the active theme background is dark (`lightness < 0.5`).
+    pub fn is_dark(&self) -> bool {
+        self.background().lightness < 0.5
+    }
+
+    /// Render the active theme and all defined faces as a sorted plain-text
+    /// summary (for the `macros://theme` MCP resource).
+    pub fn format_palette(&self) -> String {
+        let name = self.active_name.as_deref().unwrap_or("(default)");
+        let polarity = if self.is_dark() { "dark" } else { "light" };
+        let mut names: Vec<&str> = self.faces.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let mut out = format!("theme: {name} ({polarity})\nfaces: {}\n", names.len());
+        for fname in names {
+            let f = &self.faces[fname];
+            let mut attrs = Vec::new();
+            if let Some(fg) = f.fg {
+                attrs.push(format!("fg={}", format_hex(fg)));
+            }
+            if let Some(bg) = f.bg {
+                attrs.push(format!("bg={}", format_hex(bg)));
+            }
+            if f.bold {
+                attrs.push("bold".into());
+            }
+            if f.wavy {
+                attrs.push("wavy".into());
+            } else if f.underline {
+                attrs.push("underline".into());
+            }
+            if let Some(font) = &f.font {
+                attrs.push(format!("font={font:?}"));
+            }
+            out.push_str(&format!("  {fname:<26} {}\n", attrs.join("  ")));
+        }
+        out.truncate(out.trim_end_matches('\n').len());
+        out
+    }
+
     pub fn set_background(&mut self, name: impl Into<String>, color: Hsla) {
         self.face_mut(name).bg = Some(color);
     }
@@ -267,6 +311,32 @@ impl Theme {
     }
 }
 
+/// Format an [`Hsla`] color as `#rrggbb` (or `#rrggbbaa` when translucent).
+pub fn format_hex(c: Hsla) -> String {
+    let h = c.hue.into_positive_degrees() / 60.0;
+    let s = c.saturation.clamp(0.0, 1.0);
+    let l = c.lightness.clamp(0.0, 1.0);
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = chroma * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h as u32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = l - chroma * 0.5;
+    let byte = |v: f32| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let (r, g, b) = (byte(r1), byte(g1), byte(b1));
+    let a = (c.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
 /// Parse a `#rrggbb` or `#rrggbbaa` color string into an `Hsla`.
 pub fn parse_color(s: &str) -> Option<Hsla> {
     let hex = s.trim().trim_start_matches('#');
@@ -295,6 +365,28 @@ mod tests {
         assert!(theme.is_bold("b"));
         assert_eq!(theme.background_of("b"), None);
         assert_eq!(theme.font_of("missing"), None);
+    }
+
+    #[test]
+    fn format_palette_lists_theme_and_attributes() {
+        let mut theme = Theme::default();
+        theme.set_active_name("macros-dark");
+        theme.set("background", rgb(0x18181a));
+        theme.set("plot-ok", rgb(0x8ec07c));
+        theme.set_font("plot-ok", "Macros Plot");
+        theme.set_bold("plot-title", true);
+        theme.set_background("plot-heat-0-bg", rgb(0x440154));
+        let out = theme.format_palette();
+        assert!(
+            out.starts_with("theme: macros-dark (dark)\nfaces: 4\n"),
+            "{out}"
+        );
+        assert!(out.contains("plot-ok"), "{out}");
+        assert!(out.contains("fg=#8ec07c"), "{out}");
+        assert!(out.contains("font=\"Macros Plot\""), "{out}");
+        assert!(out.contains("bg=#440154"), "{out}");
+        assert!(out.contains("bold"), "{out}");
+        assert!(theme.has_face("plot-ok") && !theme.has_face("nope"));
     }
 
     #[test]

@@ -262,6 +262,8 @@ pub trait Backend: Send + Sync + 'static {
     fn manage_buffer(&self, op: BufferOp) -> Result<String, String>;
     /// The last `count` echo-area messages.
     fn messages(&self, count: usize) -> Result<String, String>;
+    /// Active theme name, dark/light polarity, and defined faces with attributes.
+    fn theme_palette(&self) -> Result<String, String>;
     /// Press `keys` (see the `press_keys` tool) in the editor's window, as if
     /// typed, and report the editor's state afterwards.
     fn press_keys(&self, keys: &str) -> Result<String, String>;
@@ -538,6 +540,9 @@ mod tests {
         fn messages(&self, count: usize) -> Result<String, String> {
             Ok(format!("{count} messages"))
         }
+        fn theme_palette(&self) -> Result<String, String> {
+            Ok("theme: macros-dark (dark)\nfaces: 2\n  plot-ok                    fg=#8ec07c  font=\"Macros Plot\"\n  plot-series-0              fg=#87c3ff  font=\"Macros Plot\"".into())
+        }
         fn press_keys(&self, keys: &str) -> Result<String, String> {
             if keys == "bogus" {
                 return Err("unknown key: bogus".into());
@@ -595,6 +600,7 @@ mod tests {
                 "workspace_layout",
                 "manage_layout",
                 "manage_buffer",
+                "render_plot",
                 "messages",
                 "press_keys",
                 "describe",
@@ -949,6 +955,94 @@ mod tests {
             json!({"name": "eval", "arguments": {}}),
         );
         assert_eq!(r["result"]["isError"], true);
+
+        // render_plot builds Scheme chart calls and validates inputs.
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({
+                "name": "render_plot",
+                "arguments": {
+                    "type": "bars",
+                    "data": [["web", 250, "plot-ok"], ["db", 512, "plot-warn"]],
+                    "title": "Memory (Mi)",
+                    "width": 30,
+                    "buffer": "*mem-chart*",
+                    "split": "right",
+                    "ratio": 0.45,
+                    "terminal_id": 2
+                }
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "{}", text(&r));
+        assert!(text(&r).contains("plot-bars"), "{}", text(&r));
+        assert!(text(&r).contains("plot-show"), "{}", text(&r));
+        assert!(text(&r).contains("*mem-chart*"), "{}", text(&r));
+        assert!(
+            fake.logs
+                .lock()
+                .unwrap()
+                .contains(&"render_plot: bars".to_string())
+        );
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({
+                "name": "render_plot",
+                "arguments": {
+                    "type": "lines",
+                    "data": [["cpu", [10, 25, 40]], ["mem", [30, 35, 38]]],
+                    "x_labels": ["20:30", "20:31", "20:32"],
+                    "hlines": [[70, "plot-warn"]],
+                    "preview_only": true
+                }
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "{}", text(&r));
+        assert!(text(&r).contains("plot-lines"), "{}", text(&r));
+        assert!(text(&r).contains("'hlines"), "{}", text(&r));
+        assert!(text(&r).contains("'x-labels"), "{}", text(&r));
+        assert!(!text(&r).contains("plot-show"), "{}", text(&r));
+
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({
+                "name": "render_plot",
+                "arguments": {
+                    "type": "heatmap",
+                    "data": [[10, 50], [80, 20]],
+                    "row_labels": ["a", "b"],
+                    "col_labels": ["cpu", "mem"],
+                    "values": true,
+                    "preview_only": true
+                }
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false, "{}", text(&r));
+        assert!(text(&r).contains("plot-heatmap"), "{}", text(&r));
+        assert!(text(&r).contains("'values #t"), "{}", text(&r));
+
+        for bad_args in [
+            json!({}),
+            json!({"type": "pie", "data": [1, 2]}),
+            json!({"type": "bars"}),
+            json!({"type": "bars", "data": []}),
+            json!({"type": "heatmap", "data": "bad"}),
+            json!({"type": "normal", "data": {"mu": 0, "sigma": 0}}),
+            json!({"type": "bars", "data": [["a", 1]], "split": "diagonal"}),
+        ] {
+            let r = call(
+                &fake,
+                "tools/call",
+                json!({"name": "render_plot", "arguments": bad_args}),
+            );
+            assert_eq!(
+                r["result"]["isError"], true,
+                "expected error for {bad_args}"
+            );
+        }
     }
 
     #[test]
@@ -962,6 +1056,8 @@ mod tests {
             uris,
             [
                 "macros://guides/cookbook",
+                "macros://guides/plotting",
+                "macros://theme",
                 "macros://layout",
                 "macros://buffers",
                 "macros://messages",
@@ -986,6 +1082,34 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("Byte offsets, 0-based positions")
+        );
+        // Regression: cookbook must reference real Scheme primitives & theme faces.
+        assert!(!item["text"].as_str().unwrap().contains("(load-file "));
+        assert!(
+            !item["text"]
+                .as_str()
+                .unwrap()
+                .contains("(add-overlay-face ")
+        );
+
+        let plotting = call(
+            &fake,
+            "resources/read",
+            json!({"uri": "macros://guides/plotting"}),
+        );
+        let pitem = &plotting["result"]["contents"][0];
+        assert_eq!(pitem["uri"], "macros://guides/plotting");
+        assert_eq!(pitem["mimeType"], "text/markdown");
+        assert!(pitem["text"].as_str().unwrap().contains("plot-beside"));
+        assert!(pitem["text"].as_str().unwrap().contains("Macros Plot"));
+
+        let theme = call(&fake, "resources/read", json!({"uri": "macros://theme"}));
+        assert_eq!(theme["result"]["contents"][0]["mimeType"], "text/plain");
+        assert!(
+            theme["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("macros-dark")
         );
 
         let layout = call(&fake, "resources/read", json!({"uri": "macros://layout"}));

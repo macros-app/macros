@@ -57,6 +57,34 @@
 (define (plot--prepend prefix face row)
   (plot--concat (plot--segments (list (list prefix face))) row))
 
+;; Pad row `r` with trailing spaces to `width` characters (preserving its spans).
+(define (plot--pad-row r width)
+  (let* ((t (plot-row-text r))
+         (pad (- width (string-length t))))
+    (if (> pad 0)
+        (plot-row (string-append t (string-repeat " " pad)) (plot-row-spans r))
+        r)))
+
+;; Place two plots `a` and `b` side-by-side with `'gap` spaces between them
+;; (default 2). The shorter plot is padded at the bottom with blank rows.
+(define (plot-beside a b . opts)
+  (let* ((gap (max 0 (plot--opt opts 'gap 2)))
+         (sep (plot-row (string-repeat " " gap) '()))
+         (aw (apply max (cons 0 (map (lambda (r) (string-length (plot-row-text r))) a))))
+         (blank-a (plot-row (string-repeat " " aw) '())))
+    (let loop ((ra a) (rb b) (acc '()))
+      (cond
+        ((and (null? ra) (null? rb)) (reverse acc))
+        ((null? ra)
+         (loop '() (cdr rb) (cons (plot--concat blank-a (plot--concat sep (car rb))) acc)))
+        ((null? rb)
+         (loop (cdr ra) '() (cons (plot--pad-row (car ra) aw) acc)))
+        (else
+         (loop (cdr ra) (cdr rb)
+               (cons (plot--concat (plot--pad-row (car ra) aw)
+                                   (plot--concat sep (car rb)))
+                     acc)))))))
+
 ;; --- output ------------------------------------------------------------------
 
 ;; The plot's text, rows joined by newlines (no trailing newline).
@@ -140,33 +168,78 @@
           (list (list (apply plot-sparkline-string values opts)
                       (plot--opt opts 'face "plot-series-0"))))))
 
-;; Horizontal bar chart from (label value) items. Options: 'width (bar cells
-;; at full scale, 40), 'max (default: largest value), 'face (plot-series-0),
-;; 'colors #t (cycle series faces per bar), 'values #f (hide the printed
-;; values, shown by default). Values ≤ 0 get no bar, only their printed value.
+;; Total numeric value of a bar item: `(label value [face])` or stacked
+;; `(label ((v1 face1) (v2 face2) …))`.
+(define (plot--bar-total item)
+  (let ((v (cadr item)))
+    (if (list? v)
+        (apply + (cons 0.0 (map (lambda (seg) (max 0.0 (plot--num (car seg)))) v)))
+        (plot--num v))))
+
+;; Horizontal bar chart from `(label value)`, `(label value face)`, or stacked
+;; `(label ((v1 face1) (v2 face2) …))` items. Options: 'width (bar cells at full
+;; scale, 40), 'max (default: largest value), 'face (plot-series-0), 'colors #t
+;; (cycle series faces per bar), 'values #f (hide printed values, shown by
+;; default), 'title (optional title row). Values ≤ 0 get no bar.
 (define (plot-bars items . opts)
   (let* ((width (plot--opt opts 'width 40))
-         (vals (map (lambda (it) (plot--num (cadr it))) items))
-         (mx (plot--num (plot--opt opts 'max (plot--max vals))))
+         (totals (map plot--bar-total items))
+         (mx (plot--num (plot--opt opts 'max (plot--max totals))))
          (labels (map (lambda (it) (plot--label (car it))) items))
          (lw (apply max (cons 0 (map string-length labels))))
          (face (plot--opt opts 'face "plot-series-0"))
          (cycle (plot--opt opts 'colors #f))
-         (show (plot--opt opts 'values #t)))
-    (let loop ((labels labels) (vals vals) (i 0) (rows '()))
-      (if (null? labels)
-          (reverse rows)
-          (let* ((v (car vals))
-                 (bar (textplot-hbar v mx width))
-                 (gap (string-repeat " " (- (+ width 1) (string-length bar)))))
-            (loop (cdr labels) (cdr vals) (+ i 1)
-                  (cons (plot--segments
-                          (list (list (pad-right (car labels) lw) "plot-label")
-                                (list " " #f)
-                                (list bar (if cycle (plot--series-face i) face))
-                                (list (if show (string-append gap (textplot-format v)) "")
-                                      "plot-label")))
-                        rows)))))))
+         (show (plot--opt opts 'values #t))
+         (title (plot--opt opts 'title #f))
+         (body
+           (let loop ((items items) (labels labels) (totals totals) (i 0) (rows '()))
+             (if (null? items)
+                 (reverse rows)
+                 (let* ((it (car items))
+                        (val (cadr it))
+                        (tot (car totals))
+                        (bar-segs
+                          (if (list? val)
+                              ;; Stacked segments: allocate cells proportionally to `mx`.
+                              (let sloop ((ss val) (k 0) (used 0) (acc '()))
+                                (if (null? ss)
+                                    (list (reverse acc) used)
+                                    (let* ((sv (max 0.0 (plot--num (car (car ss)))))
+                                           (sf (if (> (length (car ss)) 1)
+                                                   (cadr (car ss))
+                                                   (plot--series-face k)))
+                                           (rem (max 0 (- width used)))
+                                           (seg-bar (if (and (> sv 0.0) (> rem 0) (> mx 0.0))
+                                                        (let ((b (textplot-hbar sv mx width)))
+                                                          (if (> (string-length b) rem)
+                                                              (substring b 0 rem)
+                                                              b))
+                                                        "")))
+                                      (sloop (cdr ss) (+ k 1) (+ used (string-length seg-bar))
+                                             (if (> (string-length seg-bar) 0)
+                                                 (cons (list seg-bar sf) acc)
+                                                 acc)))))
+                              (let* ((bf (cond
+                                           ((and (> (length it) 2) (string? (nth it 2))) (nth it 2))
+                                           (cycle (plot--series-face i))
+                                           (else face)))
+                                     (bar (textplot-hbar tot mx width)))
+                                (list (list (list bar bf)) (string-length bar)))))
+                        (segs (car bar-segs))
+                        (used (cadr bar-segs))
+                        (gap (string-repeat " " (max 1 (- (+ width 1) used)))))
+                   (loop (cdr items) (cdr labels) (cdr totals) (+ i 1)
+                         (cons (plot--segments
+                                 (append
+                                   (list (list (pad-right (car labels) lw) "plot-label")
+                                         (list " " #f))
+                                   segs
+                                   (list (list (if show (string-append gap (textplot-format tot)) "")
+                                               "plot-label"))))
+                               rows)))))))
+    (if title
+        (cons (plot--segments (list (list title "plot-title"))) body)
+        body)))
 
 ;; --- axes ----------------------------------------------------------------------
 
@@ -303,6 +376,21 @@
       (list (list "" (plot--points series)))
       (map (lambda (s) (list (car s) (plot--points (cadr s)))) series)))
 
+;; Normalize `'hlines` / `'vlines` specs: each entry is a number `v` or `(v face)`.
+(define (plot--ref-lines spec default-face)
+  (if (or (not spec) (null? spec))
+      '()
+      (map (lambda (item)
+             (if (list? item)
+                 (list (plot--num (car item))
+                       (if (> (length item) 1) (cadr item) default-face))
+                 (list (plot--num item) default-face)))
+           (filter (lambda (item)
+                     (if (list? item)
+                         (and (not (null? item)) (plot--finite? (car item)))
+                         (plot--finite? item)))
+                   spec))))
+
 (define (plot--xy series opts scatter?)
   (let* ((series (plot--series series))
          (width (plot--opt opts 'width 60))
@@ -315,15 +403,43 @@
          (xr (plot--range (plot--num (plot--opt opts 'x-min (plot--min (map car all))))
                           (plot--num (plot--opt opts 'x-max (plot--max (map car all))))))
          (nticks (max 2 (quotient height 3)))
-         (yr (let ((r (plot--range (plot--num (plot--opt opts 'y-min (plot--min (map cadr all))))
-                                   (plot--num (plot--opt opts 'y-max (plot--max (map cadr all)))))))
-               (if (or (plot--opt opts 'y-min #f) (plot--opt opts 'y-max #f))
-                   r
-                   (plot--nice-range (car r) (cadr r) nticks))))
+         (y-min-opt (plot--opt opts 'y-min #f))
+         (y-max-opt (plot--opt opts 'y-max #f))
+         (yr (let* ((raw-lo (plot--num (or y-min-opt (plot--min (map cadr all)))))
+                    (raw-hi (plot--num (or y-max-opt (plot--max (map cadr all)))))
+                    (r (plot--range raw-lo raw-hi)))
+               (cond
+                 ;; Both ends pinned: honor the caller verbatim.
+                 ((and y-min-opt y-max-opt) r)
+                 ;; Neither end pinned: widen both ends to nice ticks.
+                 ((and (not y-min-opt) (not y-max-opt))
+                  (plot--nice-range (car r) (cadr r) nticks))
+                 ;; Only one end pinned (and unreversed): snap the unpinned end
+                 ;; outward so both ends still get clean axis ticks.
+                 ((and y-min-opt (> raw-hi raw-lo))
+                  (let ((nr (plot--nice-range (car r) (cadr r) nticks)))
+                    (list (car r) (cadr nr))))
+                 ((and y-max-opt (> raw-hi raw-lo))
+                  (let ((nr (plot--nice-range (car r) (cadr r) nticks)))
+                    (list (car nr) (cadr r))))
+                 (else r))))
          (xlo (car xr)) (xhi (cadr xr)) (ylo (car yr)) (yhi (cadr yr))
          (dot (lambda (p) (list (plot--scale (car p) xlo xhi dw)
                                 (plot--y->dot (cadr p) ylo yhi dh))))
-         (ops
+         ;; Reference lines drawn behind the data series so curves paint over them.
+         (ref-ops
+           (append
+             (map (lambda (h)
+                    (let ((y (plot--y->dot (car h) ylo yhi dh)))
+                      (list "line" 0 y (- dw 1) y (cadr h))))
+                  (filter (lambda (h) (and (>= (car h) ylo) (<= (car h) yhi)))
+                          (plot--ref-lines (plot--opt opts 'hlines #f) "plot-axis")))
+             (map (lambda (v)
+                    (let ((x (plot--scale (car v) xlo xhi dw)))
+                      (list "line" x 0 x (- dh 1) (cadr v))))
+                  (filter (lambda (v) (and (>= (car v) xlo) (<= (car v) xhi)))
+                          (plot--ref-lines (plot--opt opts 'vlines #f) "plot-axis")))))
+         (data-ops
            (let loop ((s series) (i 0) (acc '()))
              (if (null? s)
                  (reverse acc)
@@ -334,19 +450,51 @@
                              (append (reverse (map (lambda (p) (list "point" (car p) (cadr p) face)) pts))
                                      acc)
                              (cons (list "polyline" face (apply append pts)) acc)))))))
+         (x-ticks-opt (plot--opt opts 'x-ticks #f))
+         (x-labels-opt (plot--opt opts 'x-labels #f))
+         (dx (car dots))
+         (xtick-spec
+           (cond
+             (x-ticks-opt
+              (let ((norm
+                      (filter (lambda (t) (and (>= (car t) xlo) (<= (car t) xhi)))
+                              (map (lambda (t)
+                                     (if (list? t)
+                                         (list (plot--num (car t)) (plot--label (cadr t)))
+                                         (list (plot--num t) (plot--label t))))
+                                   x-ticks-opt))))
+                (map (lambda (t)
+                       (list (quotient (plot--int (plot--scale (car t) xlo xhi dw)) dx)
+                             (cadr t)))
+                     (sort-by car < norm))))
+             ((and (list? x-labels-opt) (not (null? x-labels-opt)))
+              (let ((n (length x-labels-opt)))
+                (if (= n 1)
+                    (list (list 0 (plot--label (car x-labels-opt))))
+                    (let loop ((ls x-labels-opt) (i 0) (acc '()))
+                      (if (null? ls)
+                          (reverse acc)
+                          (loop (cdr ls) (+ i 1)
+                                (cons (list (plot--int (* (/ (plot--num i) (- n 1.0)) (- width 1)))
+                                            (plot--label (car ls)))
+                                      acc)))))))
+             (else #f)))
          (names (map car series))
          (legend? (plot--opt opts 'legend (> (length series) 1))))
-    (plot--frame (textplot-render width height mode ops)
+    (plot--frame (textplot-render width height mode (append ref-ops data-ops))
                  ylo yhi (cadr dots) nticks
-                 (textplot-format xlo) (textplot-format xhi)
+                 (if xtick-spec xtick-spec (textplot-format xlo))
+                 (if xtick-spec #f (textplot-format xhi))
                  (plot--opt opts 'title #f)
                  (if legend? (plot--legend names) #f))))
 
 ;; Line chart. `series`: a list of y numbers, or ((name data) …) where data is
 ;; y numbers (x = index) or (x y) lists. Options: 'width 60 'height 12 (plot
 ;; area, in cells), 'mode ('braille | 'quadrant | 'block), 'x-min 'x-max
-;; 'y-min 'y-max, 'title, 'legend (default: when >1 series). Where series
-;; cross, the later one's color wins the cell.
+;; 'y-min 'y-max, 'x-ticks ((x label) … or (x …)), 'x-labels (list of strings
+;; evenly spaced across x), 'hlines ((y [face]) …), 'vlines ((x [face]) …),
+;; 'title, 'legend (default: when >1 series). Where series cross, the later
+;; one's color wins the cell.
 (define (plot-lines series . opts) (plot--xy series opts #f))
 
 ;; Scatter plot: same arguments as plot-lines, points unconnected.
@@ -582,19 +730,39 @@
 
 (define (plot--heat-face level) (string-append "plot-heat-" (number->string level)))
 
+;; Center `s` inside a cell of width `w`, truncating if longer.
+(define (plot--center-cell s w)
+  (let ((len (string-length s)))
+    (cond
+      ((>= len w) (substring s 0 w))
+      (else
+       (let* ((pad (- w len))
+              (left (quotient pad 2))
+              (right (- pad left)))
+         (string-append (string-repeat " " left) s (string-repeat " " right)))))))
+
 ;; Heatmap of a matrix (a list of rows of numbers). Options:
 ;;   'mode 'cell (default: each value is 'cell-width spaces on a background
 ;;          color — robust with any font and line height) or 'half (two data
 ;;          rows per text row via ▀ foreground + background; denser, but the
 ;;          two halves look uneven when the line height exceeds the glyph)
-;;   'cell-width 2, 'min 'max, 'row-labels and 'col-labels ('cell mode only:
+;;   'cell-width 2 (auto-widened when 'values #t and not explicitly passed),
+;;   'values #f (when #t in 'cell mode, prints each cell's formatted value with
+;;          contrast-tuned plot-heat-0..7-cell faces),
+;;   'min 'max, 'row-labels and 'col-labels ('cell mode only:
 ;;   a 'half text row holds two data rows), 'title,
 ;;   'scale #t (a min…max color-scale row).
-;; Colors: plot-heat-0…7 (foreground) / plot-heat-0…7-bg (background).
+;; Colors: plot-heat-0…7 (foreground) / plot-heat-0…7-bg (background) /
+;;         plot-heat-0…7-cell (background + contrast foreground).
 (define (plot-heatmap matrix . opts)
   (let* ((mode (plot--opt opts 'mode 'cell))
-         (cw (max 1 (plot--opt opts 'cell-width 2)))
+         (show-vals (and (not (eq? mode 'half)) (plot--opt opts 'values #f)))
          (nums (plot--numbers (apply append matrix)))
+         (cw-opt (plot--opt opts 'cell-width #f))
+         (cw (max 1 (or cw-opt
+                        (if show-vals
+                            (+ 2 (apply max (cons 2 (map (lambda (v) (string-length (textplot-format v))) nums))))
+                            2))))
          (lo (plot--num (plot--opt opts 'min (plot--min nums))))
          (hi (plot--num (plot--opt opts 'max (plot--max nums))))
          (row-labels (if (eq? mode 'half) '() (map plot--label (plot--opt opts 'row-labels '()))))
@@ -631,12 +799,14 @@
                                    (cons (list (pad-right (if (null? labels) "" (car labels)) lw)
                                                "plot-label")
                                          (map (lambda (v)
-                                                (list cell
-                                                      (if (plot--finite? v)
-                                                          (string-append
-                                                            (plot--heat-face (plot--heat-level (plot--num v) lo hi))
-                                                            "-bg")
-                                                          #f)))
+                                                (if (plot--finite? v)
+                                                    (let ((lvl (plot--heat-face
+                                                                 (plot--heat-level (plot--num v) lo hi))))
+                                                      (if show-vals
+                                                          (list (plot--center-cell (textplot-format (plot--num v)) cw)
+                                                                (string-append lvl "-cell"))
+                                                          (list cell (string-append lvl "-bg"))))
+                                                    (list cell #f)))
                                               (car rows))))
                                  acc))))))
          (header
