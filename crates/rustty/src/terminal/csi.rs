@@ -928,7 +928,13 @@ impl Terminal {
         }
 
         let mut style = self.active_screen().cursor.style;
-        let groups: Vec<&[u16]> = params.iter_groups().collect();
+        let mut groups_buf: [&[u16]; CsiParams::MAX_PARAMS] = [&[]; CsiParams::MAX_PARAMS];
+        let mut group_count = 0usize;
+        for g in params.iter_groups() {
+            groups_buf[group_count] = g;
+            group_count += 1;
+        }
+        let groups = &groups_buf[..group_count];
         let mut idx = 0;
         while idx < groups.len() {
             let g = groups[idx];
@@ -962,7 +968,7 @@ impl Terminal {
                 29 => style.flags.remove(StyleFlags::STRIKETHROUGH),
                 30..=37 => style.foreground = TerminalColor::Palette((code - 30) as u8),
                 38 => {
-                    if let Some((color, consumed)) = parse_extended_color(&groups, idx) {
+                    if let Some((color, consumed)) = parse_extended_color(groups, idx) {
                         style.foreground = color;
                         idx += consumed;
                     }
@@ -970,7 +976,7 @@ impl Terminal {
                 39 => style.foreground = TerminalColor::Default,
                 40..=47 => style.background = TerminalColor::Palette((code - 40) as u8),
                 48 => {
-                    if let Some((color, consumed)) = parse_extended_color(&groups, idx) {
+                    if let Some((color, consumed)) = parse_extended_color(groups, idx) {
                         style.background = color;
                         idx += consumed;
                     }
@@ -979,7 +985,7 @@ impl Terminal {
                 53 => style.flags.insert(StyleFlags::OVERLINE),
                 55 => style.flags.remove(StyleFlags::OVERLINE),
                 58 => {
-                    if let Some((color, consumed)) = parse_extended_color(&groups, idx) {
+                    if let Some((color, consumed)) = parse_extended_color(groups, idx) {
                         style.underline_color = color;
                         idx += consumed;
                     }
@@ -992,7 +998,7 @@ impl Terminal {
             idx += 1;
         }
 
-        let style_id = self.styles.intern(style);
+        let style_id = self.intern_style(style);
         let scr = self.active_screen_mut();
         scr.cursor.style = style;
         scr.cursor.style_id = style_id;

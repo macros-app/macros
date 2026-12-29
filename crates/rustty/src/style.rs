@@ -1,8 +1,7 @@
 //! Terminal color representation, SGR style attributes, interned `StyleTable`, and 256-color palette.
 
-use std::collections::HashMap;
-
 use crate::flags::define_flags;
+use crate::hash::FxHashMap;
 
 /// 24-bit RGB color tuple.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,7 +131,7 @@ impl CellStyle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyleTable {
     styles: Vec<CellStyle>,
-    index_map: HashMap<CellStyle, u32>,
+    index_map: FxHashMap<CellStyle, u32>,
 }
 
 impl Default for StyleTable {
@@ -143,7 +142,7 @@ impl Default for StyleTable {
 
 impl StyleTable {
     pub fn new() -> Self {
-        let mut index_map = HashMap::new();
+        let mut index_map = FxHashMap::default();
         index_map.insert(CellStyle::DEFAULT, 0);
         Self {
             styles: vec![CellStyle::DEFAULT],
@@ -157,6 +156,16 @@ impl StyleTable {
 
     pub fn is_empty(&self) -> bool {
         self.styles.is_empty()
+    }
+
+    /// Read-only lookup for an already-interned [`CellStyle`], avoiding `CowTable` cloning when
+    /// a style is already present.
+    #[inline(always)]
+    pub fn lookup(&self, style: CellStyle) -> Option<u32> {
+        if style == CellStyle::DEFAULT {
+            return Some(0);
+        }
+        self.index_map.get(&style).copied()
     }
 
     #[inline(always)]

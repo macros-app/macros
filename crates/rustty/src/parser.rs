@@ -174,6 +174,10 @@ enum State {
 
 /// Max OSC/DCS/APC buffer size (16 MiB accommodates Kitty Graphics PNG/RGBA payloads safely).
 const MAX_STRING_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Capacity watermark above which `string_buffer` shrinks back after dispatching a large payload.
+const STRING_BUFFER_SHRINK_THRESHOLD: usize = 64 * 1024;
+/// Retained steady-state capacity after shrinking a large string payload buffer.
+const STRING_BUFFER_RETAIN_CAP: usize = 4096;
 
 /// High-throughput streaming VT500 / xterm / Ghostty parser.
 #[derive(Debug, Clone)]
@@ -590,6 +594,13 @@ impl VtParser {
         self.next_is_subparam = false;
     }
 
+    fn clear_string_buffer(&mut self) {
+        self.string_buffer.clear();
+        if self.string_buffer.capacity() > STRING_BUFFER_SHRINK_THRESHOLD {
+            self.string_buffer.shrink_to(STRING_BUFFER_RETAIN_CAP);
+        }
+    }
+
     fn dispatch_current_string<H: VtActionHandler>(&mut self, state: State, handler: &mut H) {
         match state {
             State::OscString => handler.osc_dispatch(&self.string_buffer),
@@ -602,7 +613,7 @@ impl VtParser {
             ),
             _ => {}
         }
-        self.string_buffer.clear();
+        self.clear_string_buffer();
     }
 
     fn process_string_byte<H: VtActionHandler>(&mut self, byte: u8, handler: &mut H) {
@@ -630,11 +641,57 @@ impl VtParser {
             self.escape_pending_in_string = true;
         } else if byte == 0x18 || byte == 0x1A {
             self.state = State::Ground;
-            self.string_buffer.clear();
+            self.clear_string_buffer();
         } else if !matches!(current_state, State::SosPmString | State::DcsIgnore)
             && self.string_buffer.len() < MAX_STRING_PAYLOAD_BYTES
         {
             self.string_buffer.push(byte);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CountingHandler {
+        last_osc_len: usize,
+    }
+
+    impl VtActionHandler for CountingHandler {
+        fn print_ascii(&mut self, _bytes: &[u8]) {}
+        fn print_char(&mut self, _ch: char) {}
+        fn execute_control(&mut self, _byte: u8) {}
+        fn esc_dispatch(&mut self, _intermediates: &[u8], _final_byte: u8) {}
+        fn csi_dispatch(&mut self, _params: &CsiParams, _intermediates: &[u8], _final_byte: u8) {}
+        fn osc_dispatch(&mut self, payload: &[u8]) {
+            self.last_osc_len = payload.len();
+        }
+        fn dcs_dispatch(
+            &mut self,
+            _params: &CsiParams,
+            _intermediates: &[u8],
+            _final_byte: u8,
+            _payload: &[u8],
+        ) {
+        }
+        fn apc_dispatch(&mut self, _payload: &[u8]) {}
+    }
+
+    #[test]
+    fn parser_shrinks_string_buffer_after_large_payload() {
+        let mut parser = VtParser::new();
+        let mut handler = CountingHandler { last_osc_len: 0 };
+        let mut seq = Vec::with_capacity(130_000);
+        seq.extend_from_slice(b"\x1b]0;");
+        seq.resize(seq.len() + 128_000, b'A');
+        seq.push(0x07);
+        parser.feed(&seq, &mut handler);
+        assert_eq!(handler.last_osc_len, 128_002);
+        assert!(
+            parser.string_buffer.capacity() <= STRING_BUFFER_SHRINK_THRESHOLD,
+            "string_buffer retained oversized capacity {}",
+            parser.string_buffer.capacity()
+        );
     }
 }

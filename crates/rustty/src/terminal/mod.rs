@@ -9,6 +9,7 @@ use crate::event::{ProgressState, ShellEnv};
 use crate::grid::{
     Charset, CharsetState, GridRow, LineSize, PromptMark, SavedCursor, ScreenBuffer,
 };
+use crate::hash::FxHashMap;
 use crate::input::{InputEncoder, KittyKeyboardFlags, KittyKeyboardStack};
 use crate::iterm2_graphics::Iterm2GraphicsState;
 use crate::kitty_graphics::KittyGraphicsStore;
@@ -1247,113 +1248,110 @@ impl Terminal {
         let mut new_graphemes = GraphemeTable::new();
         let mut new_hyperlinks = HyperlinkTable::new();
         let mut new_scaled = ScaledTextTable::new();
-        let mut grapheme_map: std::collections::HashMap<u32, u32> =
-            std::collections::HashMap::new();
-        let mut scaled_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut grapheme_map: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut scaled_map: FxHashMap<u32, u32> = FxHashMap::default();
 
         #[allow(clippy::too_many_arguments)]
-        let remap_cell =
-            |cell: &mut Cell,
-             old_styles: &StyleTable,
-             old_graphemes: &GraphemeTable,
-             old_hyperlinks: &HyperlinkTable,
-             old_scaled: &ScaledTextTable,
-             new_styles: &mut StyleTable,
-             new_graphemes: &mut GraphemeTable,
-             new_hyperlinks: &mut HyperlinkTable,
-             new_scaled: &mut ScaledTextTable,
-             grapheme_map: &mut std::collections::HashMap<u32, u32>,
-             scaled_map: &mut std::collections::HashMap<u32, u32>| {
-                if cell.style_id != 0 {
-                    let s = old_styles.get(cell.style_id);
-                    cell.style_id = new_styles.intern(s);
-                }
-                if cell.is_scaled_lead() {
-                    let old_id = cell.codepoint;
-                    if let Some(&mapped) = scaled_map.get(&old_id) {
-                        cell.codepoint = mapped;
-                    } else if let Some(run) = old_scaled.get(old_id) {
-                        let new_id = new_scaled.store(run.clone());
-                        scaled_map.insert(old_id, new_id);
-                        cell.codepoint = new_id;
-                    } else {
-                        cell.codepoint = 0;
-                        cell.flags.remove(CellFlags::SCALED_LEAD);
-                    }
-                } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
-                    let old_id = cell.codepoint;
-                    let new_id = *grapheme_map.entry(old_id).or_insert_with(|| {
-                        let cluster = old_graphemes.get(old_id).to_string();
-                        new_graphemes.store(cluster)
-                    });
+        let remap_cell = |cell: &mut Cell,
+                          old_styles: &StyleTable,
+                          old_graphemes: &GraphemeTable,
+                          old_hyperlinks: &HyperlinkTable,
+                          old_scaled: &ScaledTextTable,
+                          new_styles: &mut StyleTable,
+                          new_graphemes: &mut GraphemeTable,
+                          new_hyperlinks: &mut HyperlinkTable,
+                          new_scaled: &mut ScaledTextTable,
+                          grapheme_map: &mut FxHashMap<u32, u32>,
+                          scaled_map: &mut FxHashMap<u32, u32>| {
+            if cell.style_id != 0 {
+                let s = old_styles.get(cell.style_id);
+                cell.style_id = new_styles.intern(s);
+            }
+            if cell.is_scaled_lead() {
+                let old_id = cell.codepoint;
+                if let Some(&mapped) = scaled_map.get(&old_id) {
+                    cell.codepoint = mapped;
+                } else if let Some(run) = old_scaled.get(old_id) {
+                    let new_id = new_scaled.store(run.clone());
+                    scaled_map.insert(old_id, new_id);
                     cell.codepoint = new_id;
+                } else {
+                    cell.codepoint = 0;
+                    cell.flags.remove(CellFlags::SCALED_LEAD);
                 }
-                if cell.hyperlink_id != 0 {
-                    if let Some(link) = old_hyperlinks.get(cell.hyperlink_id) {
-                        cell.hyperlink_id = new_hyperlinks.intern(link.clone());
-                    } else {
-                        cell.hyperlink_id = 0;
-                        cell.flags.remove(CellFlags::HAS_HYPERLINK);
-                    }
+            } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+                let old_id = cell.codepoint;
+                let new_id = *grapheme_map.entry(old_id).or_insert_with(|| {
+                    let cluster = old_graphemes.get(old_id).to_string();
+                    new_graphemes.store(cluster)
+                });
+                cell.codepoint = new_id;
+            }
+            if cell.hyperlink_id != 0 {
+                if let Some(link) = old_hyperlinks.get(cell.hyperlink_id) {
+                    cell.hyperlink_id = new_hyperlinks.intern(link.clone());
+                } else {
+                    cell.hyperlink_id = 0;
+                    cell.flags.remove(CellFlags::HAS_HYPERLINK);
                 }
-            };
+            }
+        };
 
         #[allow(clippy::too_many_arguments)]
-        let remap_screen =
-            |scr: &mut ScreenBuffer,
-             old_styles: &StyleTable,
-             old_graphemes: &GraphemeTable,
-             old_hyperlinks: &HyperlinkTable,
-             old_scaled: &ScaledTextTable,
-             new_styles: &mut StyleTable,
-             new_graphemes: &mut GraphemeTable,
-             new_hyperlinks: &mut HyperlinkTable,
-             new_scaled: &mut ScaledTextTable,
-             grapheme_map: &mut std::collections::HashMap<u32, u32>,
-             scaled_map: &mut std::collections::HashMap<u32, u32>| {
-                scr.scrollback.for_each_mut(|row| {
-                    for cell in &mut row.cells {
-                        remap_cell(
-                            cell,
-                            old_styles,
-                            old_graphemes,
-                            old_hyperlinks,
-                            old_scaled,
-                            new_styles,
-                            new_graphemes,
-                            new_hyperlinks,
-                            new_scaled,
-                            grapheme_map,
-                            scaled_map,
-                        );
-                    }
-                });
-                for row in &mut scr.lines {
-                    for cell in &mut row.cells {
-                        remap_cell(
-                            cell,
-                            old_styles,
-                            old_graphemes,
-                            old_hyperlinks,
-                            old_scaled,
-                            new_styles,
-                            new_graphemes,
-                            new_hyperlinks,
-                            new_scaled,
-                            grapheme_map,
-                            scaled_map,
-                        );
-                    }
+        let remap_screen = |scr: &mut ScreenBuffer,
+                            old_styles: &StyleTable,
+                            old_graphemes: &GraphemeTable,
+                            old_hyperlinks: &HyperlinkTable,
+                            old_scaled: &ScaledTextTable,
+                            new_styles: &mut StyleTable,
+                            new_graphemes: &mut GraphemeTable,
+                            new_hyperlinks: &mut HyperlinkTable,
+                            new_scaled: &mut ScaledTextTable,
+                            grapheme_map: &mut FxHashMap<u32, u32>,
+                            scaled_map: &mut FxHashMap<u32, u32>| {
+            scr.scrollback.for_each_mut(|row| {
+                for cell in &mut row.cells {
+                    remap_cell(
+                        cell,
+                        old_styles,
+                        old_graphemes,
+                        old_hyperlinks,
+                        old_scaled,
+                        new_styles,
+                        new_graphemes,
+                        new_hyperlinks,
+                        new_scaled,
+                        grapheme_map,
+                        scaled_map,
+                    );
                 }
-                scr.cursor.style_id = new_styles.intern(scr.cursor.style);
-                if scr.cursor.hyperlink_id != 0 {
-                    if let Some(link) = old_hyperlinks.get(scr.cursor.hyperlink_id) {
-                        scr.cursor.hyperlink_id = new_hyperlinks.intern(link.clone());
-                    } else {
-                        scr.cursor.hyperlink_id = 0;
-                    }
+            });
+            for row in &mut scr.lines {
+                for cell in &mut row.cells {
+                    remap_cell(
+                        cell,
+                        old_styles,
+                        old_graphemes,
+                        old_hyperlinks,
+                        old_scaled,
+                        new_styles,
+                        new_graphemes,
+                        new_hyperlinks,
+                        new_scaled,
+                        grapheme_map,
+                        scaled_map,
+                    );
                 }
-            };
+            }
+            scr.cursor.style_id = new_styles.intern(scr.cursor.style);
+            if scr.cursor.hyperlink_id != 0 {
+                if let Some(link) = old_hyperlinks.get(scr.cursor.hyperlink_id) {
+                    scr.cursor.hyperlink_id = new_hyperlinks.intern(link.clone());
+                } else {
+                    scr.cursor.hyperlink_id = 0;
+                }
+            }
+        };
 
         remap_screen(
             &mut self.primary_screen,
@@ -1573,12 +1571,32 @@ impl Terminal {
         });
     }
 
+    /// Looks up `style` read-only before mutating `CowTable<StyleTable>`, avoiding
+    /// copy-on-write cloning whenever an already-interned style is reused while a snapshot is live.
+    #[inline(always)]
+    pub(crate) fn intern_style(&mut self, style: CellStyle) -> u32 {
+        if let Some(existing) = self.styles.lookup(style) {
+            return existing;
+        }
+        self.styles.intern(style)
+    }
+
+    /// Looks up `link` read-only before mutating `CowTable<HyperlinkTable>`, avoiding
+    /// copy-on-write cloning when an already-interned hyperlink is reused while a snapshot is live.
+    #[inline(always)]
+    pub(crate) fn intern_hyperlink(&mut self, link: Hyperlink) -> u16 {
+        if let Some(existing) = self.hyperlinks.lookup(&link) {
+            return existing;
+        }
+        self.hyperlinks.intern(link)
+    }
+
     pub(crate) fn restore_cursor(&mut self) {
         let saved = match self.active_screen().saved_cursor {
             Some(s) => s,
             None => return,
         };
-        let style_id = self.styles.intern(saved.style);
+        let style_id = self.intern_style(saved.style);
         let scr = self.active_screen_mut();
         scr.cursor.row = saved.row.min(scr.rows() - 1);
         scr.cursor.col = saved.col.min(scr.cols() - 1);
@@ -1604,7 +1622,11 @@ impl Terminal {
             background: s.background,
             ..CellStyle::DEFAULT
         };
-        Cell::new(0, self.styles.intern(bg_only), CellFlags::EMPTY, 0)
+        if s == bg_only {
+            return Cell::new(0, style_id, CellFlags::EMPTY, 0);
+        }
+        let bg_id = self.intern_style(bg_only);
+        Cell::new(0, bg_id, CellFlags::EMPTY, 0)
     }
 
     pub(crate) fn clear_wide_pair_if_split(scr: &mut ScreenBuffer, row: usize, col: usize) {
@@ -1821,7 +1843,20 @@ impl VtActionHandler for Terminal {
         let insert_mode = self.modes.insert_mode;
         let lr_mode = self.modes.left_right_margin_mode;
         let style_id = self.active_screen().cursor.style_id;
-        let fill = self.blank_cell(style_id);
+        let needs_fill = insert_mode
+            || (auto_wrap && {
+                let scr = self.active_screen();
+                let (_, right_edge) = scr.horizontal_bounds(lr_mode);
+                let row_right =
+                    right_edge.min(scr.lines[scr.cursor.row].effective_cols().saturating_sub(1));
+                scr.cursor.pending_wrap
+                    || scr.cursor.col.min(row_right).saturating_add(bytes.len()) > row_right + 1
+            });
+        let fill = if needs_fill {
+            self.blank_cell(style_id)
+        } else {
+            Cell::EMPTY
+        };
 
         let scr = self.active_screen_mut();
         let (left_edge, right_edge) = scr.horizontal_bounds(lr_mode);
@@ -1949,7 +1984,19 @@ impl VtActionHandler for Terminal {
         let insert_mode = self.modes.insert_mode;
         let lr_mode = self.modes.left_right_margin_mode;
         let style_id = self.active_screen().cursor.style_id;
-        let fill = self.blank_cell(style_id);
+        let needs_fill = insert_mode
+            || (auto_wrap && {
+                let scr = self.active_screen();
+                let (_, right_edge) = scr.horizontal_bounds(lr_mode);
+                let cur_row_right =
+                    right_edge.min(scr.lines[scr.cursor.row].effective_cols().saturating_sub(1));
+                scr.cursor.pending_wrap || (width == 2 && scr.cursor.col >= cur_row_right)
+            });
+        let fill = if needs_fill {
+            self.blank_cell(style_id)
+        } else {
+            Cell::EMPTY
+        };
 
         let scr = self.active_screen_mut();
         let (left_edge, right_edge) = scr.horizontal_bounds(lr_mode);

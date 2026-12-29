@@ -328,7 +328,7 @@ impl Terminal {
                 link_id = Some(val.to_string());
             }
         }
-        let id = self.hyperlinks.intern(Hyperlink::new(link_id, uri));
+        let id = self.intern_hyperlink(Hyperlink::new(link_id, uri));
         self.active_screen_mut().cursor.hyperlink_id = id;
         self.maybe_compact_tables();
     }

@@ -866,6 +866,65 @@ impl ScreenBuffer {
             return;
         }
 
+        if target_cols == self.cols {
+            // Vertical-only primary screen resize: O(rows + |delta_rows|) without cloning or
+            // reflowing scrollback history.
+            let old_rows = self.rows;
+            let cur_row = self.cursor.row.min(old_rows.saturating_sub(1));
+            let mut last_sig = cur_row;
+            for r in (cur_row..old_rows).rev() {
+                if self.lines[r].trimmed_len() > 0 || self.lines[r].prompt_mark.is_some() {
+                    last_sig = r;
+                    break;
+                }
+            }
+            let active_vp = last_sig + 1;
+
+            if active_vp >= target_rows {
+                let push_count = active_vp - target_rows;
+                let mut old_lines = std::mem::take(&mut self.lines);
+                old_lines.truncate(active_vp);
+                let mut iter = old_lines.into_iter();
+                for row in iter.by_ref().take(push_count) {
+                    self.scrollback.push(row);
+                }
+                self.lines = iter.collect();
+                self.cursor.row = cur_row.saturating_sub(push_count).min(target_rows - 1);
+            } else {
+                let pull_count = (target_rows - active_vp).min(self.scrollback.len());
+                let mut pulled = Vec::with_capacity(pull_count);
+                for _ in 0..pull_count {
+                    if let Some(mut row) = self.scrollback.pop_last() {
+                        if row.cells.len() != target_cols {
+                            row.cells.resize(target_cols, Cell::EMPTY);
+                        }
+                        pulled.push(row);
+                    }
+                }
+                pulled.reverse();
+                let mut new_lines = Vec::with_capacity(target_rows);
+                new_lines.extend(pulled);
+                let mut old_lines = std::mem::take(&mut self.lines);
+                old_lines.truncate(active_vp);
+                new_lines.extend(old_lines);
+                while new_lines.len() < target_rows {
+                    new_lines.push(GridRow::new(target_cols, Cell::EMPTY));
+                }
+                self.lines = new_lines;
+                self.cursor.row = (cur_row + pull_count).min(target_rows - 1);
+            }
+
+            for row in &mut self.lines {
+                row.dirty = true;
+            }
+            self.rows = target_rows;
+            self.cursor.col = self.cursor.col.min(target_cols - 1);
+            self.cursor.pending_wrap = false;
+            self.reset_margins();
+            self.full_dirty = true;
+            return;
+        }
+
         // Primary screen: join soft-wrapped logical lines, track logical cursor offset, and reflow.
         let mut all_rows = self.scrollback.all_rows();
         let abs_cursor_row = self.scrollback.len() + self.cursor.row;

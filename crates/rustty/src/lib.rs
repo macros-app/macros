@@ -21,6 +21,7 @@ pub mod config;
 pub mod event;
 mod flags;
 pub mod grid;
+mod hash;
 pub mod input;
 pub mod iterm2_graphics;
 pub mod kitty_graphics;

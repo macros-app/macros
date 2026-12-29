@@ -233,6 +233,13 @@ impl HyperlinkTable {
         self.links.len() <= 1
     }
 
+    /// Read-only lookup for an already-interned [`Hyperlink`], avoiding `CowTable` cloning when
+    /// the link is already present.
+    #[inline(always)]
+    pub fn lookup(&self, link: &Hyperlink) -> Option<u16> {
+        self.index_map.get(link).copied()
+    }
+
     pub fn intern(&mut self, link: Hyperlink) -> u16 {
         if let Some(&existing) = self.index_map.get(&link) {
             return existing;

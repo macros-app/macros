@@ -142,6 +142,7 @@ impl TerminalSnapshot {
 
         let mut runs = Vec::with_capacity(8);
         let mut current: Option<StyledRun> = None;
+        let mut current_hyperlink_id: u16 = 0;
 
         for (c, &raw) in grid_row.cells.iter().enumerate().take(col_count) {
             if raw.is_wide_spacer() {
@@ -153,26 +154,26 @@ impl TerminalSnapshot {
                 _ => false,
             };
 
-            let resolved = self.resolve_cell(raw, c, selected);
-            let force_split = resolved.width > 1 || raw.flags.contains(CellFlags::HAS_GRAPHEME);
+            let (fg_rgb, bg_rgb, ul_rgb, ul_style, flags) =
+                self.resolve_cell_style(raw.style_id, selected);
+            let width = if raw.is_wide() { 2 } else { 1 };
+            let text_ref = self.resolve_cell_text(raw, flags);
+            let is_empty = text_ref.is_empty();
+            let force_split = width > 1 || raw.flags.contains(CellFlags::HAS_GRAPHEME);
 
             if !force_split
                 && let Some(run) = current.as_mut()
-                && run.foreground == resolved.foreground
-                && run.background == resolved.background
-                && run.underline_color == resolved.underline_color
-                && run.underline_style == resolved.underline_style
-                && run.flags == resolved.flags
-                && run.hyperlink == resolved.hyperlink
+                && run.foreground == fg_rgb
+                && run.background == bg_rgb
+                && run.underline_color == ul_rgb
+                && run.underline_style == ul_style
+                && run.flags == flags
+                && current_hyperlink_id == raw.hyperlink_id
                 && run.is_selected == selected
-                && run.is_blank == resolved.is_empty
+                && run.is_blank == is_empty
             {
-                if resolved.is_empty {
-                    run.text.push(' ');
-                } else {
-                    run.text.push_str(&resolved.text);
-                }
-                run.cell_span += resolved.width;
+                text_ref.push_into(&mut run.text);
+                run.cell_span += width;
                 continue;
             }
 
@@ -180,27 +181,34 @@ impl TerminalSnapshot {
                 runs.push(done);
             }
 
+            let hyperlink = if raw.hyperlink_id != 0 {
+                self.hyperlinks.get(raw.hyperlink_id).cloned()
+            } else {
+                None
+            };
+            let mut text =
+                String::with_capacity(if force_split { text_ref.len_hint() } else { 16 });
+            text_ref.push_into(&mut text);
+
             let next_run = StyledRun {
                 start_col: c,
-                cell_span: resolved.width,
-                text: if resolved.is_empty {
-                    " ".to_string()
-                } else {
-                    resolved.text
-                },
-                foreground: resolved.foreground,
-                background: resolved.background,
-                underline_color: resolved.underline_color,
-                underline_style: resolved.underline_style,
-                flags: resolved.flags,
-                hyperlink: resolved.hyperlink,
+                cell_span: width,
+                text,
+                foreground: fg_rgb,
+                background: bg_rgb,
+                underline_color: ul_rgb,
+                underline_style: ul_style,
+                flags,
+                hyperlink,
                 is_selected: selected,
-                is_blank: resolved.is_empty,
+                is_blank: is_empty,
             };
 
             if force_split {
                 runs.push(next_run);
+                current_hyperlink_id = 0;
             } else {
+                current_hyperlink_id = raw.hyperlink_id;
                 current = Some(next_run);
             }
         }
@@ -340,8 +348,19 @@ impl TerminalSnapshot {
         out
     }
 
-    fn resolve_cell(&self, cell: Cell, col: usize, is_selected: bool) -> ResolvedCell {
-        let style = self.styles.get(cell.style_id);
+    #[inline]
+    fn resolve_cell_style(
+        &self,
+        style_id: u32,
+        is_selected: bool,
+    ) -> (
+        TerminalRgb,
+        TerminalRgb,
+        TerminalRgb,
+        UnderlineStyle,
+        StyleFlags,
+    ) {
+        let style = self.styles.get(style_id);
 
         let mut fg_color = style.foreground;
         if self.theme.bold_is_bright
@@ -376,22 +395,41 @@ impl TerminalSnapshot {
             self.palette.resolve(style.underline_color, true)
         };
 
-        let text = if cell.is_empty()
-            || cell.is_scaled_spacer()
-            || style.flags.contains(StyleFlags::INVISIBLE)
-        {
-            String::new()
+        (fg_rgb, bg_rgb, ul_rgb, style.underline_style, style.flags)
+    }
+
+    #[inline]
+    fn resolve_cell_text(&self, cell: Cell, flags: StyleFlags) -> CellText<'_> {
+        if cell.is_empty() || cell.is_scaled_spacer() || flags.contains(StyleFlags::INVISIBLE) {
+            CellText::Empty
         } else if cell.is_scaled_lead() {
-            self.scaled_runs
-                .get(cell.codepoint)
-                .map(|r| r.text.clone())
-                .unwrap_or_default()
+            match self.scaled_runs.get(cell.codepoint) {
+                Some(r) if !r.text.is_empty() => CellText::Str(&r.text),
+                _ => CellText::Empty,
+            }
         } else if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
-            self.graphemes.get(cell.codepoint).to_string()
+            let s = self.graphemes.get(cell.codepoint);
+            if s.is_empty() {
+                CellText::Empty
+            } else {
+                CellText::Str(s)
+            }
         } else if let Some(ch) = char::from_u32(cell.codepoint) {
-            ch.to_string()
+            CellText::Char(ch)
         } else {
-            String::new()
+            CellText::Empty
+        }
+    }
+
+    fn resolve_cell(&self, cell: Cell, col: usize, is_selected: bool) -> ResolvedCell {
+        let (fg_rgb, bg_rgb, ul_rgb, ul_style, flags) =
+            self.resolve_cell_style(cell.style_id, is_selected);
+        let text_ref = self.resolve_cell_text(cell, flags);
+        let is_empty = text_ref.is_empty();
+        let text = match text_ref {
+            CellText::Empty => String::new(),
+            CellText::Char(ch) => ch.to_string(),
+            CellText::Str(s) => s.to_string(),
         };
 
         let hyperlink = if cell.hyperlink_id != 0 {
@@ -400,7 +438,6 @@ impl TerminalSnapshot {
             None
         };
 
-        let is_empty = text.is_empty();
         ResolvedCell {
             col,
             text,
@@ -408,10 +445,42 @@ impl TerminalSnapshot {
             foreground: fg_rgb,
             background: bg_rgb,
             underline_color: ul_rgb,
-            underline_style: style.underline_style,
-            flags: style.flags,
+            underline_style: ul_style,
+            flags,
             hyperlink,
             is_empty,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CellText<'a> {
+    Empty,
+    Char(char),
+    Str(&'a str),
+}
+
+impl CellText<'_> {
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline(always)]
+    fn len_hint(self) -> usize {
+        match self {
+            Self::Empty => 1,
+            Self::Char(ch) => ch.len_utf8(),
+            Self::Str(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn push_into(self, dst: &mut String) {
+        match self {
+            Self::Empty => dst.push(' '),
+            Self::Char(ch) => dst.push(ch),
+            Self::Str(s) => dst.push_str(s),
         }
     }
 }
@@ -535,5 +604,59 @@ mod tests {
                 assert_eq!(ring.page_count(), 0);
             }
         }
+    }
+
+    #[test]
+    fn cow_tables_do_not_clone_when_reusing_interned_styles_and_hyperlinks() {
+        let mut term = Terminal::new(40, 6, 100);
+        term.feed_str("\x1b[38;2;255;0;0;48;2;10;20;30mRed\x1b]8;;https://example.com\x07Link\x1b]8;;\x07\x1b[0m\r\n");
+        let s1 = term.snapshot(false);
+
+        // Switching back to already-interned styles and hyperlinks while `s1` is alive must
+        // keep the same Arc allocations without triggering CoW clones.
+        term.feed_str("\x1b[38;2;255;0;0;48;2;10;20;30mAgain\x1b]8;;https://example.com\x07Same\x1b]8;;\x07\x1b[0m");
+        let s2 = term.snapshot(false);
+        assert!(Arc::ptr_eq(&s1.styles, &s2.styles));
+        assert!(Arc::ptr_eq(&s1.hyperlinks, &s2.hyperlinks));
+
+        // Verify styled_runs groups plain cells, separates hyperlinks, and skips wide spacers.
+        let runs = s2.styled_runs_for_row(1, None, None);
+        assert!(
+            runs.iter()
+                .any(|r| r.text == "Again" && r.hyperlink.is_none())
+        );
+        assert!(runs.iter().any(|r| r.text == "Same"
+            && r.hyperlink.as_ref().map(|h| h.uri.as_str()) == Some("https://example.com")));
+    }
+
+    #[test]
+    fn vertical_only_resize_fast_path_preserves_scrollback_and_cursor() {
+        let mut term = Terminal::new(20, 4, 100);
+        for i in 0..8 {
+            if i > 0 {
+                term.feed_str("\r\n");
+            }
+            term.feed_str(&format!("line-{i}"));
+        }
+        // Scrollback: line-0..3, viewport: line-4..7, cursor at row 3.
+        assert_eq!(term.primary_screen.scrollback.len(), 4);
+        assert_eq!(term.primary_screen.cursor.row, 3);
+        assert_eq!(term.snapshot(false).row_text(0), "line-4");
+        assert_eq!(term.snapshot(false).row_text(3), "line-7");
+
+        // Shrink vertically (cols unchanged): pushes top viewport rows into scrollback.
+        term.resize(20, 2, 0, 0);
+        assert_eq!(term.primary_screen.scrollback.len(), 6);
+        assert_eq!(term.primary_screen.cursor.row, 1);
+        assert_eq!(term.snapshot(false).row_text(0), "line-6");
+        assert_eq!(term.snapshot(false).row_text(1), "line-7");
+
+        // Grow vertically beyond total lines: pulls all scrollback back into viewport + pads.
+        term.resize(20, 10, 0, 0);
+        assert_eq!(term.primary_screen.scrollback.len(), 0);
+        assert_eq!(term.primary_screen.cursor.row, 7);
+        assert_eq!(term.snapshot(false).row_text(0), "line-0");
+        assert_eq!(term.snapshot(false).row_text(7), "line-7");
+        assert_eq!(term.snapshot(false).row_text(9), "");
     }
 }
