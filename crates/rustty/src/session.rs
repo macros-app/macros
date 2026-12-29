@@ -250,10 +250,10 @@ impl TerminalSession {
         let weak_out = Arc::downgrade(&self.inner);
         let weak_exit = Arc::downgrade(&self.inner);
         let pty_callbacks = PtyCallbacks {
-            on_output: Box::new(move |bytes| {
+            on_output: Box::new(move |bytes: &[u8]| {
                 if let Some(i) = weak_out.upgrade() {
                     let (should_notify, generation) = i.with_terminal_locked(|term| {
-                        term.feed(&bytes);
+                        term.feed(bytes);
                         (!term.modes.synchronized_output, term.generation())
                     });
                     if should_notify {

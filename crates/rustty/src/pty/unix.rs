@@ -1,11 +1,13 @@
 //! Pure-POSIX non-blocking PTY driver (`posix_openpt` / `grantpt` / `unlockpt` / `fork` / `execve`)
-//! with dedicated `poll(2)` reader and non-blocking writer threads.
+//! multiplexed on a single shared `poll(2)` I/O reactor with zero-copy coalesced read batches.
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::{PtyCallbacks, PtyError, PtySize, PtySpawnConfig};
 
@@ -13,14 +15,25 @@ use super::{PtyCallbacks, PtyError, PtySize, PtySpawnConfig};
 /// thread-safe across all POSIX implementations.
 static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
 
+/// Maximum bytes drained per PTY per reactor turn before yielding to other sessions / UI.
+const MAX_READ_BATCH_BYTES: usize = 512 * 1024;
+/// Maximum wall-clock time spent draining a single PTY per reactor turn.
+const MAX_READ_DRAIN_BUDGET: Duration = Duration::from_millis(2);
+/// Delay before escalating a host-terminated child process from `SIGHUP` to `SIGKILL`.
+const REAP_SIGKILL_DELAY: Duration = Duration::from_millis(200);
+/// Hard cap on how long the reactor polls a stubborn child after `SIGKILL`.
+const REAP_MAX_WAIT: Duration = Duration::from_millis(500);
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static SHARED_REACTOR: OnceLock<UnixPtyReactor> = OnceLock::new();
+
 struct RunningState {
+    session_id: u64,
     master_fd: Arc<OwnedFd>,
-    write_tx: mpsc::Sender<Vec<u8>>,
-    wake_wr: Option<OwnedFd>,
     pid: libc::pid_t,
 }
 
-/// Non-blocking POSIX pseudoterminal (PTY) driver streaming child I/O on background OS threads.
+/// Non-blocking POSIX pseudoterminal (PTY) driver multiplexed onto a shared `poll(2)` reactor.
 pub struct PtyProcess {
     state: Mutex<Option<RunningState>>,
     running: Arc<AtomicBool>,
@@ -163,12 +176,9 @@ impl PtyProcess {
         let mut envp_ptrs: Vec<*const libc::c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
         envp_ptrs.push(std::ptr::null());
 
-        // Shutdown wakeup pipe for the reader thread.
-        let (wake_rd, wake_wr) = create_pipe()?;
-        set_cloexec(wake_rd.as_raw_fd());
-        set_cloexec(wake_wr.as_raw_fd());
-        set_nonblocking(wake_rd.as_raw_fd());
-        set_nonblocking(wake_wr.as_raw_fd());
+        // Ensure the shared reactor is initialized before `fork()` so any pipe fds it owns
+        // have `FD_CLOEXEC` set and never fail post-fork.
+        let reactor = UnixPtyReactor::global()?;
 
         let master_raw_fd = master_fd.as_raw_fd();
         let slave_raw_fd = slave_fd.as_raw_fd();
@@ -186,8 +196,6 @@ impl PtyProcess {
             // SAFETY: Valid fds and pre-allocated NUL-terminated C strings.
             unsafe {
                 libc::close(master_raw_fd);
-                libc::close(wake_rd.as_raw_fd());
-                libc::close(wake_wr.as_raw_fd());
 
                 libc::setsid();
                 libc::ioctl(slave_raw_fd, libc::TIOCSCTTY as _, 0 as libc::c_int);
@@ -226,31 +234,23 @@ impl PtyProcess {
         set_nonblocking(master_fd.as_raw_fd());
 
         let master_arc = Arc::new(master_fd);
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         self.running.store(true, Ordering::Release);
         self.child_pid.store(pid, Ordering::Release);
 
-        // Spawn non-blocking PTY writer thread so UI input never blocks.
-        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
-        let writer_fd = Arc::clone(&master_arc);
-        let _ = std::thread::Builder::new()
-            .name("rustty-pty-write".to_string())
-            .spawn(move || {
-                writer_loop(writer_fd, write_rx);
-            });
-
-        // Spawn `poll(2)` PTY reader thread.
-        let reader_fd = Arc::clone(&master_arc);
-        let running_flag = Arc::clone(&self.running);
-        let _ = std::thread::Builder::new()
-            .name("rustty-pty-read".to_string())
-            .spawn(move || {
-                reader_loop(reader_fd, wake_rd, pid, running_flag, callbacks);
-            });
+        reactor.send(ReactorCmd::Register(SessionEntry {
+            id: session_id,
+            master_fd: Arc::clone(&master_arc),
+            pid,
+            running: Arc::clone(&self.running),
+            callbacks,
+            write_queue: VecDeque::new(),
+            write_offset: 0,
+        }));
 
         *guard = Some(RunningState {
+            session_id,
             master_fd: master_arc,
-            write_tx,
-            wake_wr: Some(wake_wr),
             pid,
         });
         Ok(())
@@ -261,10 +261,20 @@ impl PtyProcess {
         if bytes.is_empty() {
             return;
         }
-        if let Ok(guard) = self.state.lock()
-            && let Some(ref st) = *guard
-        {
-            let _ = st.write_tx.send(bytes);
+        let session_id = {
+            let Ok(guard) = self.state.lock() else {
+                return;
+            };
+            let Some(ref st) = *guard else {
+                return;
+            };
+            st.session_id
+        };
+        if let Some(reactor) = SHARED_REACTOR.get() {
+            reactor.send(ReactorCmd::Write {
+                id: session_id,
+                bytes,
+            });
         }
     }
 
@@ -287,13 +297,13 @@ impl PtyProcess {
         unsafe { libc::kill(-pid, signal) == 0 || libc::kill(pid, signal) == 0 }
     }
 
-    /// Terminates the child process group and shuts down reader/writer threads promptly.
+    /// Terminates the child process group and unregisters the PTY from the shared reactor.
     pub fn terminate(&self) {
         let taken = self.state.lock().ok().and_then(|mut g| g.take());
         let was_running = self.running.swap(false, Ordering::AcqRel);
         self.child_pid.store(-1, Ordering::Release);
 
-        if let Some(mut st) = taken {
+        if let Some(st) = taken {
             if was_running && st.pid > 0 {
                 // SAFETY: `st.pid` is a valid child process ID; send SIGHUP to its process group
                 // and attempt a non-blocking reap.
@@ -305,16 +315,9 @@ impl PtyProcess {
                     libc::waitpid(st.pid, &mut status, libc::WNOHANG);
                 }
             }
-            // Write a byte and close the wakeup pipe to stop `poll()` immediately.
-            if let Some(wake_wr) = st.wake_wr.take() {
-                let b = [1u8];
-                // SAFETY: `wake_wr` is a valid pipe write descriptor.
-                unsafe {
-                    libc::write(wake_wr.as_raw_fd(), b.as_ptr().cast(), 1);
-                }
-                drop(wake_wr);
+            if let Some(reactor) = SHARED_REACTOR.get() {
+                reactor.send(ReactorCmd::Terminate { id: st.session_id });
             }
-            // Dropping `st.write_tx` stops the writer thread; `master_fd` closes when all Arcs drop.
         }
     }
 }
@@ -325,122 +328,358 @@ impl Drop for PtyProcess {
     }
 }
 
-fn reader_loop(
+struct SessionEntry {
+    id: u64,
     master_fd: Arc<OwnedFd>,
-    wake_rd: OwnedFd,
     pid: libc::pid_t,
     running: Arc<AtomicBool>,
     callbacks: PtyCallbacks,
-) {
-    let mut buf = vec![0u8; 65_536];
-    let mut terminated_by_host = false;
+    write_queue: VecDeque<Vec<u8>>,
+    write_offset: usize,
+}
+
+enum ReactorCmd {
+    Register(SessionEntry),
+    Write { id: u64, bytes: Vec<u8> },
+    Terminate { id: u64 },
+}
+
+struct PendingReap {
+    pid: libc::pid_t,
+    escalate_kill: bool,
+    sigkill_sent: bool,
+    started_at: Instant,
+    running: Arc<AtomicBool>,
+    on_exit: Option<Box<dyn Fn(i32) + Send + Sync>>,
+}
+
+struct UnixPtyReactor {
+    wake_wr: OwnedFd,
+    commands: Arc<Mutex<Vec<ReactorCmd>>>,
+}
+
+impl UnixPtyReactor {
+    fn global() -> Result<&'static Self, PtyError> {
+        if let Some(existing) = SHARED_REACTOR.get() {
+            return Ok(existing);
+        }
+        let (wake_rd, wake_wr) = create_pipe()?;
+        set_cloexec(wake_rd.as_raw_fd());
+        set_cloexec(wake_wr.as_raw_fd());
+        set_nonblocking(wake_rd.as_raw_fd());
+        set_nonblocking(wake_wr.as_raw_fd());
+
+        let commands = Arc::new(Mutex::new(Vec::<ReactorCmd>::new()));
+        let reactor_cmds = Arc::clone(&commands);
+        let reactor = Self { wake_wr, commands };
+
+        if SHARED_REACTOR.set(reactor).is_ok() {
+            let _ = std::thread::Builder::new()
+                .name("rustty-pty-reactor".to_string())
+                .spawn(move || {
+                    reactor_loop(wake_rd, reactor_cmds);
+                });
+        }
+        Ok(SHARED_REACTOR.get().expect("reactor initialized"))
+    }
+
+    fn send(&self, cmd: ReactorCmd) {
+        if let Ok(mut q) = self.commands.lock() {
+            q.push(cmd);
+        }
+        let b = [1u8];
+        // SAFETY: `wake_wr` is a valid non-blocking pipe write descriptor.
+        unsafe {
+            libc::write(self.wake_wr.as_raw_fd(), b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+fn reactor_loop(wake_rd: OwnedFd, commands: Arc<Mutex<Vec<ReactorCmd>>>) {
+    let mut sessions: HashMap<u64, SessionEntry> = HashMap::new();
+    let mut pending_reaps: Vec<PendingReap> = Vec::new();
+    let mut read_buf = vec![0u8; MAX_READ_BATCH_BYTES];
+    let mut pfds: Vec<libc::pollfd> = Vec::new();
+    let mut poll_ids: Vec<u64> = Vec::new();
 
     loop {
-        let mut pfds = [
-            libc::pollfd {
-                fd: master_fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_rd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        drain_commands(&commands, &mut sessions, &mut pending_reaps);
+        poll_pending_reaps(&mut pending_reaps);
 
-        // SAFETY: `pfds` is a valid 2-element array of `pollfd`.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        pfds.clear();
+        poll_ids.clear();
+        pfds.push(libc::pollfd {
+            fd: wake_rd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for (&id, entry) in &sessions {
+            let mut events = libc::POLLIN;
+            if !entry.write_queue.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            pfds.push(libc::pollfd {
+                fd: entry.master_fd.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+            poll_ids.push(id);
+        }
+
+        let timeout_ms: libc::c_int = if pending_reaps.is_empty() { -1 } else { 10 };
+        // SAFETY: `pfds` is a valid slice of `pollfd` structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            break;
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
         }
 
-        if pfds[1].revents != 0 {
-            terminated_by_host = true;
-            break;
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            drain_wake_pipe(wake_rd.as_raw_fd());
         }
 
-        // Always drain available POLLIN bytes before handling POLLHUP/POLLERR so fast-exiting
-        // commands never lose their final output.
-        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            let mut eof = false;
-            loop {
-                // SAFETY: `master_fd` is valid and `buf` is writable for `buf.len()` bytes.
-                let n = unsafe {
-                    libc::read(master_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-                };
-                if n > 0 {
-                    (callbacks.on_output)(buf[..n as usize].to_vec());
-                } else if n == 0 {
-                    eof = true;
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    match err.kind() {
-                        std::io::ErrorKind::WouldBlock => break,
-                        std::io::ErrorKind::Interrupted => continue,
-                        _ => {
-                            // On Linux, `EIO` on PTY master signals the slave side closed.
-                            eof = true;
-                            break;
-                        }
-                    }
+        let mut finished: Vec<u64> = Vec::new();
+        for (idx, &id) in poll_ids.iter().enumerate() {
+            let revents = pfds[idx + 1].revents;
+            if revents == 0 {
+                continue;
+            }
+            let Some(entry) = sessions.get_mut(&id) else {
+                continue;
+            };
+
+            if (revents & libc::POLLOUT) != 0 {
+                flush_write_queue(entry);
+            }
+
+            if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                let (bytes_read, saw_eof, saw_would_block) =
+                    drain_pty_read(entry.master_fd.as_raw_fd(), &mut read_buf);
+                if bytes_read > 0 {
+                    (entry.callbacks.on_output)(&read_buf[..bytes_read]);
+                }
+                let hup_or_err = (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+                // Only finalize EOF once the kernel buffer is genuinely drained so fast-exiting
+                // commands that dump >MAX_READ_BATCH_BYTES never lose trailing output.
+                if saw_eof || (hup_or_err && saw_would_block) {
+                    finished.push(id);
                 }
             }
-            if eof || (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                break;
+        }
+
+        for id in finished {
+            if let Some(entry) = sessions.remove(&id) {
+                schedule_reap(entry, false, &mut pending_reaps);
             }
         }
-    }
-
-    // Always reap the child process so terminating a terminal never leaves a
-    // permanent zombie in the process table; only notify `on_exit` on organic exits.
-    let exit_code = reap_child(pid, terminated_by_host);
-    if !terminated_by_host && running.swap(false, Ordering::AcqRel) {
-        (callbacks.on_exit)(exit_code);
     }
 }
 
-fn reap_child(pid: libc::pid_t, escalate_kill: bool) -> i32 {
-    if pid <= 0 {
-        return 0;
+fn drain_wake_pipe(fd: RawFd) {
+    let mut scratch = [0u8; 64];
+    loop {
+        // SAFETY: `fd` is a valid non-blocking pipe read descriptor.
+        let n = unsafe { libc::read(fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn drain_commands(
+    commands: &Arc<Mutex<Vec<ReactorCmd>>>,
+    sessions: &mut HashMap<u64, SessionEntry>,
+    pending_reaps: &mut Vec<PendingReap>,
+) {
+    let batch = {
+        let Ok(mut q) = commands.lock() else {
+            return;
+        };
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    for cmd in batch {
+        match cmd {
+            ReactorCmd::Register(entry) => {
+                sessions.insert(entry.id, entry);
+            }
+            ReactorCmd::Write { id, bytes } => {
+                if let Some(entry) = sessions.get_mut(&id) {
+                    entry.write_queue.push_back(bytes);
+                    flush_write_queue(entry);
+                }
+            }
+            ReactorCmd::Terminate { id } => {
+                if let Some(entry) = sessions.remove(&id) {
+                    schedule_reap(entry, true, pending_reaps);
+                }
+            }
+        }
+    }
+}
+
+fn drain_pty_read(fd: RawFd, buf: &mut [u8]) -> (usize, bool, bool) {
+    let start = Instant::now();
+    let mut total = 0usize;
+    let mut saw_eof = false;
+    let mut saw_would_block = false;
+    while total < buf.len() {
+        // SAFETY: `fd` is a valid non-blocking PTY master fd and `buf[total..]` is writable.
+        let n = unsafe { libc::read(fd, buf[total..].as_mut_ptr().cast(), buf.len() - total) };
+        if n > 0 {
+            total += n as usize;
+            if start.elapsed() >= MAX_READ_DRAIN_BUDGET {
+                break;
+            }
+        } else if n == 0 {
+            saw_eof = true;
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::WouldBlock => {
+                    saw_would_block = true;
+                    break;
+                }
+                std::io::ErrorKind::Interrupted => continue,
+                _ => {
+                    // On Linux, `EIO` on PTY master signals the slave side closed.
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+    }
+    (total, saw_eof, saw_would_block)
+}
+
+fn flush_write_queue(entry: &mut SessionEntry) {
+    let fd = entry.master_fd.as_raw_fd();
+    while let Some(front) = entry.write_queue.front() {
+        if entry.write_offset >= front.len() {
+            entry.write_queue.pop_front();
+            entry.write_offset = 0;
+            continue;
+        }
+        let slice = &front[entry.write_offset..];
+        // SAFETY: `fd` is a valid non-blocking PTY master fd and `slice` is readable.
+        let n = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
+        if n > 0 {
+            entry.write_offset += n as usize;
+            if entry.write_offset >= front.len() {
+                entry.write_queue.pop_front();
+                entry.write_offset = 0;
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => break,
+                _ => {
+                    entry.write_queue.clear();
+                    entry.write_offset = 0;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn schedule_reap(
+    entry: SessionEntry,
+    terminated_by_host: bool,
+    pending_reaps: &mut Vec<PendingReap>,
+) {
+    let on_exit = if terminated_by_host {
+        None
+    } else {
+        Some(entry.callbacks.on_exit)
+    };
+    if entry.pid <= 0 {
+        if let Some(cb) = on_exit
+            && entry.running.swap(false, Ordering::AcqRel)
+        {
+            cb(0);
+        }
+        return;
     }
     let mut status: libc::c_int = 0;
-    for _ in 0..40 {
+    // SAFETY: `entry.pid` is a valid child PID and `status` is valid stack storage.
+    let r = unsafe { libc::waitpid(entry.pid, &mut status, libc::WNOHANG) };
+    if r == entry.pid || r < 0 {
+        let code = if r == entry.pid {
+            decode_wait_status(status)
+        } else {
+            0
+        };
+        if let Some(cb) = on_exit
+            && entry.running.swap(false, Ordering::AcqRel)
+        {
+            cb(code);
+        }
+        return;
+    }
+    pending_reaps.push(PendingReap {
+        pid: entry.pid,
+        escalate_kill: terminated_by_host,
+        sigkill_sent: false,
+        started_at: Instant::now(),
+        running: entry.running,
+        on_exit,
+    });
+}
+
+fn poll_pending_reaps(pending_reaps: &mut Vec<PendingReap>) {
+    let mut i = 0;
+    while i < pending_reaps.len() {
+        let mut status: libc::c_int = 0;
         // SAFETY: `pid` is a valid child PID and `status` is valid stack storage.
-        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if r == pid {
-            return decode_wait_status(status);
-        }
-        if r < 0 {
-            return 0;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    if escalate_kill {
-        // Child ignored SIGHUP during host-initiated termination: force kill and reap.
-        // SAFETY: `pid` is a valid positive child process ID.
-        unsafe {
-            if libc::kill(-pid, libc::SIGKILL) != 0 {
-                libc::kill(pid, libc::SIGKILL);
+        let r = unsafe { libc::waitpid(pending_reaps[i].pid, &mut status, libc::WNOHANG) };
+        if r == pending_reaps[i].pid || r < 0 {
+            let item = pending_reaps.swap_remove(i);
+            let code = if r == item.pid {
+                decode_wait_status(status)
+            } else {
+                0
+            };
+            if let Some(cb) = item.on_exit
+                && item.running.swap(false, Ordering::AcqRel)
+            {
+                cb(code);
             }
-            for _ in 0..20 {
-                let r = libc::waitpid(pid, &mut status, libc::WNOHANG);
-                if r == pid {
-                    return decode_wait_status(status);
-                }
-                if r < 0 {
-                    return 0;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            continue;
         }
+        let elapsed = pending_reaps[i].started_at.elapsed();
+        if pending_reaps[i].escalate_kill
+            && !pending_reaps[i].sigkill_sent
+            && elapsed >= REAP_SIGKILL_DELAY
+        {
+            let pid = pending_reaps[i].pid;
+            // SAFETY: `pid` is a valid positive child process ID.
+            unsafe {
+                if libc::kill(-pid, libc::SIGKILL) != 0 {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            pending_reaps[i].sigkill_sent = true;
+        }
+        if elapsed >= REAP_MAX_WAIT {
+            let item = pending_reaps.swap_remove(i);
+            if let Some(cb) = item.on_exit
+                && item.running.swap(false, Ordering::AcqRel)
+            {
+                cb(0);
+            }
+            continue;
+        }
+        i += 1;
     }
-    0
 }
 
 fn decode_wait_status(status: libc::c_int) -> i32 {
@@ -448,46 +687,6 @@ fn decode_wait_status(status: libc::c_int) -> i32 {
         (status >> 8) & 0xFF
     } else {
         -(status & 0x7F)
-    }
-}
-
-fn writer_loop(master_fd: Arc<OwnedFd>, rx: mpsc::Receiver<Vec<u8>>) {
-    while let Ok(bytes) = rx.recv() {
-        let mut offset = 0;
-        while offset < bytes.len() {
-            // SAFETY: `master_fd` is valid and `bytes[offset..]` is readable.
-            let n = unsafe {
-                libc::write(
-                    master_fd.as_raw_fd(),
-                    bytes[offset..].as_ptr().cast(),
-                    bytes.len() - offset,
-                )
-            };
-            if n > 0 {
-                offset += n as usize;
-            } else {
-                let err = std::io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    Some(libc::EAGAIN) => {
-                        let mut pfd = libc::pollfd {
-                            fd: master_fd.as_raw_fd(),
-                            events: libc::POLLOUT,
-                            revents: 0,
-                        };
-                        // SAFETY: `pfd` is a valid `pollfd` struct.
-                        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
-                        if rc < 0 {
-                            let pe = std::io::Error::last_os_error();
-                            if pe.raw_os_error() != Some(libc::EINTR) {
-                                return;
-                            }
-                        }
-                    }
-                    _ => return,
-                }
-            }
-        }
     }
 }
 
@@ -694,5 +893,56 @@ mod tests {
         assert!(!args.is_empty(), "expected non-empty argv for current pid");
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = args;
+    }
+
+    #[test]
+    fn shared_reactor_multiplexes_concurrent_ptys_and_coalesces_output() {
+        use std::sync::mpsc;
+
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let pty = PtyProcess::new();
+            let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let out_cb = Arc::clone(&out);
+            let (exit_tx, exit_rx) = mpsc::channel::<i32>();
+            let cfg = PtySpawnConfig {
+                executable: "/bin/sh".to_string(),
+                arguments: vec![
+                    "-c".to_string(),
+                    format!("printf 'pty-{idx}-hello\\n'; exit {}", idx + 1),
+                ],
+                environment: std::collections::HashMap::new(),
+                working_directory: None,
+                size: PtySize::new(80, 24, 640, 384),
+                term: "xterm-256color".to_string(),
+                term_program: "Rustty".to_string(),
+                term_program_version: "0.1.0".to_string(),
+            };
+            pty.start(
+                &cfg,
+                PtyCallbacks {
+                    on_output: Box::new(move |bytes| {
+                        out_cb.lock().unwrap().extend_from_slice(bytes);
+                    }),
+                    on_exit: Box::new(move |code| {
+                        let _ = exit_tx.send(code);
+                    }),
+                },
+            )
+            .expect("spawn pty");
+            handles.push((idx, pty, out, exit_rx));
+        }
+
+        for (idx, _pty, out, exit_rx) in handles {
+            let code = exit_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("pty should exit promptly");
+            assert_eq!(code, (idx + 1) as i32);
+            let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+            assert!(
+                text.contains(&format!("pty-{idx}-hello")),
+                "missing expected output for pty {idx}: {text:?}"
+            );
+        }
     }
 }

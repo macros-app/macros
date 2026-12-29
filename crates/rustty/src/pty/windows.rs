@@ -472,7 +472,7 @@ fn reader_loop(
         if ok == 0 || n == 0 {
             break;
         }
-        (callbacks.on_output)(buf[..n as usize].to_vec());
+        (callbacks.on_output)(&buf[..n as usize]);
     }
 
     // SAFETY: `process` is a valid Win32 process handle.

@@ -71,10 +71,16 @@ impl PtySpawnConfig {
     }
 }
 
-/// Callbacks invoked by the PTY background reader thread.
+/// Callback invoked with a borrowed slice of coalesced raw bytes read from the PTY.
+pub type PtyOutputCallback = Box<dyn Fn(&[u8]) + Send + Sync>;
+/// Callback invoked when the PTY child process exits with its exit code.
+pub type PtyExitCallback = Box<dyn Fn(i32) + Send + Sync>;
+
+/// Callbacks invoked by the PTY background I/O reactor.
 pub struct PtyCallbacks {
-    pub on_output: Box<dyn Fn(Vec<u8>) + Send + Sync>,
-    pub on_exit: Box<dyn Fn(i32) + Send + Sync>,
+    /// Borrowed slice of coalesced raw bytes read from the PTY (zero-copy; valid for the call).
+    pub on_output: PtyOutputCallback,
+    pub on_exit: PtyExitCallback,
 }
 
 /// Errors surfaced when spawning or driving a PTY child process.
