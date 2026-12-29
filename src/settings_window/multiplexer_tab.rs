@@ -21,12 +21,28 @@ use super::{
     open_multiplexer_dashboard_in_workspace,
 };
 
-impl SettingsWindow {
-    pub(super) fn render_multiplexer_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let snap = self.current_multiplexer_snapshot(cx);
-        let cfg = self.current_multiplexer_config(cx);
+fn host_status_container(
+    status_details: impl IntoElement,
+    host_btn_row: impl IntoElement,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .child(status_details)
+        .child(host_btn_row)
+}
 
-        // --- Card 1: Host Status & Start/Stop Controls -----------------------
+impl SettingsWindow {
+    fn build_host_status_sections(
+        &self,
+        p: &Palette,
+        snap: &crate::script::MultiplexerUiSnapshot,
+        transport_for_start: String,
+        cx: &mut Context<Self>,
+    ) -> (gpui::Div, gpui::Div) {
         let (dot_color, status_label) = if !snap.host_active {
             (p.fg_dim, "Stopped".to_string())
         } else {
@@ -50,10 +66,6 @@ impl SettingsWindow {
         };
 
         let is_active = snap.host_active;
-        let transport_for_start = match cfg.transport {
-            TransportMode::Tailnet => "tailscale".to_string(),
-            TransportMode::LocalHttps => "local-https".to_string(),
-        };
 
         let primary_host_btn = if is_active {
             action_button(
@@ -69,7 +81,7 @@ impl SettingsWindow {
                 cx,
             )
         } else {
-            let tr = transport_for_start.clone();
+            let tr = transport_for_start;
             action_button(
                 p,
                 "multiplexer-start-host",
@@ -98,21 +110,31 @@ impl SettingsWindow {
             cx,
         );
 
-        let mut status_details = div().flex().flex_col().gap(px(2.)).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.))
-                .child(div().size(px(8.)).rounded_full().bg(dot_color))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.fg)
-                        .child(status_label),
-                ),
-        );
+        let mut status_details = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(div().size(px(8.)).flex_none().rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.fg)
+                            .child(status_label),
+                    ),
+            );
 
         if is_active && snap.host_state == "listening" {
             let endpoint = snap.host_url.clone();
@@ -122,12 +144,19 @@ impl SettingsWindow {
             status_details = status_details
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(11.5))
                         .text_color(p.accent)
-                        .child(endpoint.clone()),
+                        .child(endpoint),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(10.5))
                         .text_color(p.fg_dim)
                         .child(format!(
@@ -137,21 +166,33 @@ impl SettingsWindow {
         } else if is_active && !snap.host_auth_url.is_empty() {
             status_details = status_details.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(10.5))
                     .text_color(p.accent)
                     .child(snap.host_auth_url.clone()),
             );
         } else if !is_active {
-            status_details =
-                status_details.child(div().text_size(px(10.5)).text_color(p.fg_dim).child(
-                    "Share buffers, terminals, and grids securely with other Macros instances.",
-                ));
+            status_details = status_details.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(10.5))
+                    .text_color(p.fg_dim)
+                    .child(
+                        "Share buffers, terminals, and grids securely with other Macros instances.",
+                    ),
+            );
         }
 
         let mut host_btn_row = div()
-            .flex_none()
+            .w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(8.));
 
@@ -191,16 +232,24 @@ impl SettingsWindow {
             .child(primary_host_btn)
             .child(open_dashboard_btn);
 
-        let host_status_row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(div().flex_1().min_w_0().child(status_details))
-            .child(host_btn_row)
-            .into_any_element();
+        (status_details, host_btn_row)
+    }
+
+    pub(super) fn render_multiplexer_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let snap = self.current_multiplexer_snapshot(cx);
+        let cfg = self.current_multiplexer_config(cx);
+
+        // --- Card 1: Host Status & Start/Stop Controls -----------------------
+        let transport_for_start = match cfg.transport {
+            TransportMode::Tailnet => "tailscale".to_string(),
+            TransportMode::LocalHttps => "local-https".to_string(),
+        };
+
+        let (status_details, host_btn_row) =
+            self.build_host_status_sections(p, &snap, transport_for_start, cx);
+
+        let host_status_row =
+            host_status_container(status_details, host_btn_row).into_any_element();
 
         // --- Card 2: Host Configuration --------------------------------------
         let is_tailscale = cfg.transport == TransportMode::Tailnet;
@@ -499,13 +548,22 @@ impl SettingsWindow {
                                 .gap(px(1.))
                                 .child(
                                     div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(p.fg)
                                         .child(dev.device_name.clone()),
                                 )
                                 .child(
-                                    div().text_size(px(10.5)).text_color(p.fg_dim).child(detail),
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(10.5))
+                                        .text_color(p.fg_dim)
+                                        .child(detail),
                                 ),
                         )
                         .child(action_button(
@@ -578,9 +636,13 @@ impl SettingsWindow {
                 .flex_row()
                 .items_center()
                 .gap(px(6.))
-                .child(div().size(px(7.)).rounded_full().bg(dot))
+                .child(div().size(px(7.)).flex_none().rounded_full().bg(dot))
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(12.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.fg)
@@ -589,6 +651,7 @@ impl SettingsWindow {
             if is_focused {
                 title_row = title_row.child(
                     div()
+                        .flex_none()
                         .px(px(5.))
                         .py(px(0.5))
                         .rounded_full()
@@ -614,7 +677,15 @@ impl SettingsWindow {
                         .flex_col()
                         .gap(px(1.))
                         .child(title_row)
-                        .child(div().text_size(px(10.5)).text_color(p.fg_dim).child(detail)),
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(10.5))
+                                .text_color(p.fg_dim)
+                                .child(detail),
+                        ),
                 )
                 .child(
                     div()
@@ -714,9 +785,19 @@ impl SettingsWindow {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().size(px(7.)).rounded_full().bg(p.fg_dim.opacity(0.5)))
                                 .child(
                                     div()
+                                        .size(px(7.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(p.fg_dim.opacity(0.5)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(p.fg)
@@ -725,6 +806,9 @@ impl SettingsWindow {
                         )
                         .child(
                             div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(10.5))
                                 .text_color(p.fg_dim)
                                 .child(SharedString::from(url.clone())),
@@ -848,5 +932,173 @@ impl SettingsWindow {
             .child(section_card(p, "PAIRED DEVICES", paired_rows))
             .child(section_card(p, "REMOTE HOSTS", host_rows))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{Bounds, Entity, Pixels, TestAppContext, Window, size};
+
+    use super::*;
+    use crate::gui_settings::GuiSettingsState;
+    use crate::script::MultiplexerUiSnapshot;
+    use crate::settings::Settings;
+    use crate::theme::Theme;
+
+    struct HostStatusProbe {
+        settings_win: Entity<SettingsWindow>,
+        snap: MultiplexerUiSnapshot,
+        card_width: f32,
+        status_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        buttons_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl gpui::Render for HostStatusProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(cx.global::<Theme>(), false);
+            let snap = self.snap.clone();
+            let (status_details, host_btn_row) = self.settings_win.update(cx, |win, cx| {
+                win.build_host_status_sections(&p, &snap, "tailscale".into(), cx)
+            });
+
+            let status_slot = self.status_bounds.clone();
+            let buttons_slot = self.buttons_bounds.clone();
+
+            let status_probe = div()
+                .w_full()
+                .min_w_0()
+                .relative()
+                .child(status_details)
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            *status_slot.borrow_mut() = Some(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+
+            let buttons_probe = div().w_full().relative().child(host_btn_row).child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        *buttons_slot.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+            div()
+                .w(px(self.card_width))
+                .child(host_status_container(status_probe, buttons_probe))
+        }
+    }
+
+    #[gpui::test]
+    fn host_status_text_and_buttons_never_overlap_in_tailscale_needs_auth_or_listening(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let settings_win = cx.add_window(SettingsWindow::new).entity(cx).unwrap();
+
+        let cases = [
+            (
+                "needs-auth-default-width",
+                550.0,
+                MultiplexerUiSnapshot {
+                    host_active: true,
+                    host_state: "needs-auth".into(),
+                    host_transport: "tailscale".into(),
+                    host_auth_url: "https://login.tailscale.com/a/g5c5460528aefc3f9".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "needs-auth-narrow-width",
+                360.0,
+                MultiplexerUiSnapshot {
+                    host_active: true,
+                    host_state: "needs-auth".into(),
+                    host_transport: "tailscale".into(),
+                    host_auth_url: "https://login.tailscale.com/a/g5c5460528aefc3f9".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "listening-long-url",
+                550.0,
+                MultiplexerUiSnapshot {
+                    host_active: true,
+                    host_state: "listening".into(),
+                    host_transport: "tailscale".into(),
+                    host_url: "https://macros-kyles-macbook-pro.tail123456.ts.net".into(),
+                    ..Default::default()
+                },
+            ),
+            ("stopped", 550.0, MultiplexerUiSnapshot::default()),
+        ];
+
+        for (name, card_width, snap) in cases {
+            let status_bounds = Rc::new(RefCell::new(None));
+            let buttons_bounds = Rc::new(RefCell::new(None));
+            let sb = status_bounds.clone();
+            let bb = buttons_bounds.clone();
+            let sw = settings_win.clone();
+
+            let (_probe, vcx) = cx.add_window_view(move |_window, _cx| HostStatusProbe {
+                settings_win: sw,
+                snap,
+                card_width,
+                status_bounds: sb,
+                buttons_bounds: bb,
+            });
+            let handle = vcx.window_handle();
+            vcx.simulate_window_resize(handle, size(px(820.0), px(620.0)));
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+
+            let s = status_bounds
+                .borrow()
+                .unwrap_or_else(|| panic!("{name}: status bounds not measured"));
+            let b = buttons_bounds
+                .borrow()
+                .unwrap_or_else(|| panic!("{name}: button bounds not measured"));
+
+            assert!(
+                s.size.height > px(0.) && s.size.width > px(0.),
+                "{name}: expected non-empty status bounds, got {s:?}"
+            );
+            assert!(
+                b.size.height > px(0.) && b.size.width > px(0.),
+                "{name}: expected non-empty button bounds, got {b:?}"
+            );
+            assert!(
+                b.top() >= s.bottom(),
+                "{name}: action buttons ({b:?}) overlapped status text ({s:?})"
+            );
+            assert!(
+                s.right() <= px(card_width + 0.5) && b.right() <= px(card_width + 0.5),
+                "{name}: content exceeded card width {card_width}: status={s:?}, buttons={b:?}"
+            );
+            if name == "needs-auth-narrow-width" {
+                assert!(
+                    b.size.height > px(30.),
+                    "{name}: expected action buttons to wrap onto multiple lines at {card_width}px, got {b:?}"
+                );
+            }
+        }
     }
 }
