@@ -46,10 +46,13 @@ pub mod url_detector;
 pub use bidi::{BidiDirection, bidi_mirror_char, reorder_row_visual, row_has_rtl};
 pub use cell::{Cell, CellFlags, CowTable, GraphemeTable, Hyperlink, HyperlinkTable};
 pub use config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
-pub use event::{PointerShape, ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
+pub use event::{
+    AttentionRequest, ClipboardLocation, PointerShape, ProgressState, RichClipboardRequest,
+    ShellEnv, TerminalEvent, TerminalObservation,
+};
 pub use grid::{
-    Charset, CharsetState, CursorShape, CursorState, GridRow, LineSize, PromptMark, RowRef,
-    RowRefMut, SavedCursor, ScreenBuffer, ScrollbackRing,
+    Charset, CharsetState, CursorShape, CursorState, GridRow, LineSize, PromptKind, PromptMark,
+    RowRef, RowRefMut, SavedCursor, ScreenBuffer, ScrollbackRing,
 };
 pub use input::{
     InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, KittyKeyboardStack,

@@ -14,14 +14,20 @@
 use crate::base64;
 use crate::cell::Hyperlink;
 use crate::config::ClipboardPolicy;
-use crate::event::{PointerShape, ProgressState};
-use crate::grid::{CursorShape, PromptMark};
+use crate::event::{
+    AttentionRequest, ClipboardLocation, PointerShape, ProgressState, RichClipboardRequest,
+};
+use crate::grid::{CursorShape, PromptKind, PromptMark};
 use crate::kitty_graphics::{KittyGraphicsCommand, KittyImageFormat};
 use crate::notification::{DesktopNotification, NotificationAction, NotificationOccasion};
 use crate::parser::CsiParams;
 use crate::sixel::{SixelPalette, decode_sixel};
 use crate::style::{CellStyle, StyleFlags, TerminalColor, TerminalRgb, UnderlineStyle};
-use crate::terminal::{MAX_POINTER_STACK, Terminal};
+use crate::terminal::{MAX_POINTER_STACK, Osc5522WriteState, Terminal};
+
+const MAX_OSC5522_BYTES: usize = 16 * 1024 * 1024;
+const MAX_USER_VARS: usize = 64;
+const MAX_USER_VAR_BYTES: usize = 4096;
 
 impl Terminal {
     pub(crate) fn handle_osc(&mut self, payload: &[u8]) {
@@ -103,6 +109,7 @@ impl Terminal {
             633 => self.handle_osc633_shell_integration(body),
             777 => self.handle_osc777_notification(body),
             1337 => self.handle_osc1337_iterm2(body),
+            5522 => self.handle_osc5522_rich_clipboard(body),
             _ => {}
         }
     }
@@ -286,6 +293,60 @@ impl Terminal {
     }
 
     fn handle_osc1337_iterm2(&mut self, body: &str) {
+        if let Some(rest) = body.strip_prefix("SetUserVar=") {
+            if let Some((raw_name, raw_b64)) = rest.split_once('=') {
+                let name = raw_name.trim();
+                if !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    && let Some(decoded) = base64::decode(raw_b64.trim().as_bytes())
+                    && decoded.len() <= MAX_USER_VAR_BYTES
+                {
+                    let value = String::from_utf8_lossy(&decoded).into_owned();
+                    if self.user_vars.len() < MAX_USER_VARS || self.user_vars.contains_key(name) {
+                        self.user_vars.insert(name.to_string(), value.clone());
+                        if let Some(ref mut cb) = self.callbacks.on_user_var_change {
+                            cb(name.to_string(), value);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(dir) = body.strip_prefix("CurrentDir=") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                self.working_directory = Some(trimmed.to_string());
+                if let Some(ref mut cb) = self.callbacks.on_working_directory_change {
+                    cb(trimmed.to_string());
+                }
+            }
+            return;
+        }
+        if let Some(remote) = body.strip_prefix("RemoteHost=") {
+            let host = remote.split_once('@').map_or(remote, |(_, h)| h).trim();
+            if !host.is_empty() {
+                self.working_directory_host = Some(host.to_string());
+            }
+            return;
+        }
+        if let Some(arg) = body.strip_prefix("RequestAttention=") {
+            let req = match arg.trim().to_ascii_lowercase().as_str() {
+                "yes" | "start" => Some(AttentionRequest::Start),
+                "once" | "fireworks" => Some(AttentionRequest::Once),
+                "no" | "false" => Some(AttentionRequest::Cancel),
+                _ => None,
+            };
+            if let Some(req) = req
+                && let Some(ref mut cb) = self.callbacks.on_attention_request
+            {
+                cb(req);
+            }
+            return;
+        }
+
         let is_alt = self.modes.alternate_screen;
         let cell_px = self.cell_pixel_size();
         let grid_size = (self.cols(), self.rows());
@@ -514,14 +575,147 @@ impl Terminal {
         }
     }
 
+    /// Handle Kitty `OSC 5522` rich MIME-typed clipboard protocol (`type=write|wdata|read`).
+    fn handle_osc5522_rich_clipboard(&mut self, body: &str) {
+        if self.clipboard_policy == ClipboardPolicy::Deny {
+            return;
+        }
+        let (meta_part, payload_part) = match body.split_once(';') {
+            Some((m, p)) => (m, p),
+            None => (body, ""),
+        };
+        let mut op_type = "";
+        let mut loc = ClipboardLocation::Clipboard;
+        let mut mime: Option<String> = None;
+        let mut id: Option<String> = None;
+        for kv in meta_part.split(':') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "type" => op_type = v,
+                    "loc" => {
+                        loc = if v == "primary" {
+                            ClipboardLocation::Primary
+                        } else {
+                            ClipboardLocation::Clipboard
+                        };
+                    }
+                    "mime" => {
+                        if let Some(dec) = base64::decode(v.as_bytes()) {
+                            mime = Some(String::from_utf8_lossy(&dec).into_owned());
+                        } else {
+                            mime = Some(v.to_string());
+                        }
+                    }
+                    "id" if !v.is_empty() && v.len() <= 128 => {
+                        id = Some(v.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        match op_type {
+            "write" => {
+                self.osc5522_write = Some(Osc5522WriteState {
+                    location: loc,
+                    id: id.clone(),
+                    mime: mime.unwrap_or_else(|| "text/plain".to_string()),
+                    data: Vec::new(),
+                });
+                let id_part = id.map_or(String::new(), |v| format!(":id={v}"));
+                self.emit_response(&format!("\x1b]5522;type=write:status=OK{id_part}\x1b\\"));
+            }
+            "wdata" => {
+                if payload_part.is_empty() {
+                    if let Some(finished) = self.osc5522_write.take() {
+                        let req = RichClipboardRequest::Write {
+                            location: finished.location,
+                            mime: finished.mime,
+                            data: finished.data,
+                            id: finished.id,
+                        };
+                        if let Some(ref mut cb) = self.callbacks.on_rich_clipboard_request {
+                            cb(req);
+                        }
+                    }
+                    return;
+                }
+                if let Some(decoded) = base64::decode(payload_part.as_bytes()) {
+                    let state = self.osc5522_write.get_or_insert_with(|| Osc5522WriteState {
+                        location: loc,
+                        id: id.clone(),
+                        mime: mime.clone().unwrap_or_else(|| "text/plain".to_string()),
+                        data: Vec::new(),
+                    });
+                    if let Some(m) = mime {
+                        state.mime = m;
+                    }
+                    let avail = MAX_OSC5522_BYTES.saturating_sub(state.data.len());
+                    if avail > 0 {
+                        state
+                            .data
+                            .extend_from_slice(&decoded[..decoded.len().min(avail)]);
+                    }
+                }
+            }
+            "read" => {
+                if self.clipboard_policy != ClipboardPolicy::Allow {
+                    let id_part = id.map_or(String::new(), |v| format!(":id={v}"));
+                    self.emit_response(&format!("\x1b]5522;type=read:status=EPERM{id_part}\x1b\\"));
+                    return;
+                }
+                let mimes: Vec<String> =
+                    if let Some(decoded) = base64::decode(payload_part.as_bytes()) {
+                        String::from_utf8_lossy(&decoded)
+                            .split_whitespace()
+                            .map(str::to_string)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                if let Some(ref mut cb) = self.callbacks.on_rich_clipboard_request {
+                    cb(RichClipboardRequest::Read {
+                        location: loc,
+                        mimes,
+                        id,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_osc133_prompt_mark(&mut self, body: &str) {
         let mut parts = body.split(';');
         let Some(kind) = parts.next() else {
             return;
         };
         let mut osc133_cmdline: Option<String> = None;
+        let mut prompt_kind = PromptKind::Initial;
+        let mut prompt_aid: Option<String> = None;
+        let mut prompt_click: Option<String> = None;
         let mark = match kind {
-            "A" => PromptMark::PromptStart,
+            "A" => {
+                for param in parts {
+                    if let Some(val) = param.strip_prefix("k=") {
+                        prompt_kind = match val {
+                            "c" => PromptKind::Continuation,
+                            "s" => PromptKind::Secondary,
+                            "r" => PromptKind::Right,
+                            _ => PromptKind::Initial,
+                        };
+                    } else if let Some(val) = param.strip_prefix("aid=")
+                        && !val.is_empty()
+                    {
+                        prompt_aid = Some(val.chars().take(128).collect());
+                    } else if let Some(val) = param.strip_prefix("cl=")
+                        && !val.is_empty()
+                    {
+                        prompt_click = Some(val.chars().take(64).collect());
+                    }
+                }
+                PromptMark::PromptStart
+            }
             "B" => PromptMark::CommandStart,
             "C" => {
                 for param in parts {
@@ -543,6 +737,12 @@ impl Terminal {
             },
             _ => return,
         };
+        if let Some(aid) = prompt_aid {
+            self.last_prompt_aid = Some(aid);
+        }
+        if let Some(cl) = prompt_click {
+            self.last_prompt_click_mode = Some(cl);
+        }
         if let Some(cmd) = osc133_cmdline {
             self.last_command = Some(cmd.clone());
             if let Some(ref mut cb) = self.callbacks.on_command_change {
@@ -559,6 +759,7 @@ impl Terminal {
             match mark {
                 PromptMark::PromptStart => {
                     scr.lines[row_idx].prompt_mark = Some(PromptMark::PromptStart);
+                    scr.lines[row_idx].prompt_kind = prompt_kind;
                     scr.lines[row_idx].command_exit_code = None;
                     scr.lines[row_idx].command_executed = false;
                     scr.lines[row_idx].command_start_col = None;

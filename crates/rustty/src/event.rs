@@ -170,6 +170,43 @@ impl PointerShape {
     }
 }
 
+/// Target clipboard buffer for Kitty `OSC 5522` rich clipboard operations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipboardLocation {
+    #[default]
+    Clipboard,
+    Primary,
+}
+
+/// Rich MIME-typed clipboard request emitted via Kitty `OSC 5522`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RichClipboardRequest {
+    /// Application wrote MIME-typed bytes (e.g. `text/plain`, `text/html`, `image/png`) to clipboard.
+    Write {
+        location: ClipboardLocation,
+        mime: String,
+        data: Vec<u8>,
+        id: Option<String>,
+    },
+    /// Application requested reading one of `mimes` (or `"."` to list available MIME types).
+    Read {
+        location: ClipboardLocation,
+        mimes: Vec<String>,
+        id: Option<String>,
+    },
+}
+
+/// Attention request emitted via iTerm2 `OSC 1337;RequestAttention=...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionRequest {
+    /// Bounce/flash dock/taskbar until focused (`yes` / `start`).
+    Start,
+    /// Single brief bounce/flash (`once` / `fireworks`).
+    Once,
+    /// Cancel any active attention request (`no`).
+    Cancel,
+}
+
 /// High-level events emitted by [`TerminalSession`](crate::TerminalSession) to all registered
 /// observers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +242,12 @@ pub enum TerminalEvent {
     NotificationClosed { id: String },
     /// Mouse pointer cursor shape changed via Kitty `OSC 22`.
     PointerShapeChanged(PointerShape),
+    /// Rich MIME-typed clipboard request emitted via Kitty `OSC 5522`.
+    RichClipboard(RichClipboardRequest),
+    /// Custom user variable set via iTerm2 `OSC 1337;SetUserVar=<name>=<base64>`.
+    UserVarChanged { name: String, value: String },
+    /// Attention/bounce request emitted via iTerm2 `OSC 1337;RequestAttention=...`.
+    AttentionRequested(AttentionRequest),
     /// Terminal grid dimensions changed.
     Resized { cols: usize, rows: usize },
     /// Underlying PTY child process exited with `exit_code` (negative = terminating signal on Unix).

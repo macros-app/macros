@@ -3,13 +3,17 @@
 mod csi;
 mod osc;
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::cell::{Cell, CellFlags, CowTable, GraphemeTable, Hyperlink, HyperlinkTable};
 use crate::config::{ClipboardPolicy, TerminalConfiguration, TerminalTheme};
-use crate::event::{PointerShape, ProgressState, ShellEnv};
+use crate::event::{
+    AttentionRequest, ClipboardLocation, PointerShape, ProgressState, RichClipboardRequest,
+    ShellEnv,
+};
 use crate::grid::{
-    Charset, CharsetState, GridRow, LineSize, PromptMark, SavedCursor, ScreenBuffer,
+    Charset, CharsetState, GridRow, LineSize, PromptKind, PromptMark, SavedCursor, ScreenBuffer,
 };
 use crate::hash::FxHashMap;
 use crate::input::{InputEncoder, KittyKeyboardFlags, KittyKeyboardStack};
@@ -67,6 +71,9 @@ type ShellActionCallback = Box<dyn FnMut(String, Vec<String>) + Send>;
 type ShellEnvCallback = Box<dyn FnMut(ShellEnv) + Send>;
 type NotificationCallback = Box<dyn FnMut(DesktopNotification) + Send>;
 type PointerShapeCallback = Box<dyn FnMut(PointerShape) + Send>;
+type RichClipboardCallback = Box<dyn FnMut(RichClipboardRequest) + Send>;
+type UserVarCallback = Box<dyn FnMut(String, String) + Send>;
+type AttentionCallback = Box<dyn FnMut(AttentionRequest) + Send>;
 
 /// Event callbacks emitted by [`Terminal`] during VT stream processing.
 #[derive(Default)]
@@ -91,6 +98,21 @@ pub struct TerminalCallbacks {
     pub on_notification_close: Option<StringCallback>,
     /// OSC 22 mouse pointer cursor shape changed.
     pub on_pointer_shape_change: Option<PointerShapeCallback>,
+    /// OSC 5522 rich MIME clipboard write/read request.
+    pub on_rich_clipboard_request: Option<RichClipboardCallback>,
+    /// OSC 1337 SetUserVar change (`(name, decoded_value)`).
+    pub on_user_var_change: Option<UserVarCallback>,
+    /// OSC 1337 RequestAttention notification.
+    pub on_attention_request: Option<AttentionCallback>,
+}
+
+/// Active multi-chunk `OSC 5522` write transfer accumulator.
+#[derive(Debug, Default)]
+pub(crate) struct Osc5522WriteState {
+    pub location: ClipboardLocation,
+    pub id: Option<String>,
+    pub mime: String,
+    pub data: Vec<u8>,
 }
 
 /// Snapshot state held while Mode 2026 (Synchronized Output) is active so the
@@ -145,6 +167,12 @@ pub struct Terminal {
     pub working_directory_host: Option<String>,
     pub last_command: Option<String>,
     pub shell_env: ShellEnv,
+    /// Custom user variables reported via iTerm2 `OSC 1337;SetUserVar=<name>=<base64>`.
+    pub user_vars: BTreeMap<String, String>,
+    /// Most recent `OSC 133;A` application ID (`aid=`) and click-event policy (`cl=`).
+    pub last_prompt_aid: Option<String>,
+    pub last_prompt_click_mode: Option<String>,
+    pub(crate) osc5522_write: Option<Osc5522WriteState>,
     pub progress: ProgressState,
     pub(crate) last_exit_code: Option<i32>,
     pub callbacks: TerminalCallbacks,
@@ -216,6 +244,10 @@ impl Terminal {
             working_directory_host: None,
             last_command: None,
             shell_env: ShellEnv::default(),
+            user_vars: BTreeMap::new(),
+            last_prompt_aid: None,
+            last_prompt_click_mode: None,
+            osc5522_write: None,
             progress: ProgressState::Hidden,
             last_exit_code: None,
             callbacks,
@@ -816,6 +848,10 @@ impl Terminal {
         self.frozen_sync = None;
         self.display_offset = 0;
         self.last_exit_code = None;
+        self.user_vars.clear();
+        self.last_prompt_aid = None;
+        self.last_prompt_click_mode = None;
+        self.osc5522_write = None;
         self.progress = ProgressState::Hidden;
         if let Some(ref mut p) = self.parser {
             p.reset();
@@ -1186,13 +1222,15 @@ impl Terminal {
         Some(trimmed)
     }
 
-    /// Returns absolute line numbers of all OSC 133 semantic prompt starts.
+    /// Returns absolute line numbers of all primary OSC 133 semantic prompt starts
+    /// (`k=i`, skipping continuation/secondary/right prompt rows).
     pub fn prompt_line_indices(&self) -> Vec<usize> {
         let scr = self.active_screen();
         let mut result = Vec::new();
         for i in 0..scr.total_lines() {
             if let Some(row) = scr.row_at_absolute_line(i)
                 && row.prompt_mark == Some(PromptMark::PromptStart)
+                && row.prompt_kind == PromptKind::Initial
             {
                 result.push(i);
             }

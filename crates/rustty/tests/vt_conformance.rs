@@ -3,10 +3,11 @@
 use std::sync::{Arc, Mutex};
 
 use rustty::{
-    BidiDirection, DesktopNotification, InputEncoder, KeyEvent, KeyEventType, KeyModifiers,
-    KittyKeyboardFlags, LineSize, MouseButton, MouseEncoding, MouseEventKind, MouseTrackingMode,
-    NotificationOccasion, PointerShape, ProgressState, StyleFlags, Terminal, TerminalCallbacks,
-    TerminalKey, TerminalModes, TerminalRgb, UnderlineStyle, XTERM_RUSTTY_TERMINFO,
+    AttentionRequest, BidiDirection, ClipboardLocation, DesktopNotification, InputEncoder,
+    KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, LineSize, MouseButton, MouseEncoding,
+    MouseEventKind, MouseTrackingMode, NotificationOccasion, PointerShape, ProgressState,
+    PromptKind, RichClipboardRequest, StyleFlags, Terminal, TerminalCallbacks, TerminalKey,
+    TerminalModes, TerminalRgb, UnderlineStyle, XTERM_RUSTTY_TERMINFO,
 };
 
 #[test]
@@ -454,4 +455,98 @@ fn xtsave_xtrestore_color_stack_da3_decscnm_mode45_xtgettcap_and_wcag_contrast()
     assert!(low_fg.contrast_ratio(dark_bg) < 2.0);
     let boosted = low_fg.ensure_contrast(dark_bg, 4.5);
     assert!(boosted.contrast_ratio(dark_bg) >= 4.5);
+}
+
+#[test]
+fn osc5522_rich_clipboard_osc1337_extras_and_osc133a_prompt_options() {
+    let responses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = Arc::clone(&responses);
+    let clips = Arc::new(Mutex::new(Vec::<RichClipboardRequest>::new()));
+    let c = Arc::clone(&clips);
+    let vars = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let v = Arc::clone(&vars);
+    let attn = Arc::new(Mutex::new(Vec::<AttentionRequest>::new()));
+    let a = Arc::clone(&attn);
+
+    let mut term = Terminal::new(80, 10, 100);
+    term.callbacks = TerminalCallbacks {
+        on_response_bytes: Some(Box::new(move |b| {
+            r.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&b).into_owned());
+        })),
+        on_rich_clipboard_request: Some(Box::new(move |req| c.lock().unwrap().push(req))),
+        on_user_var_change: Some(Box::new(move |k, val| v.lock().unwrap().push((k, val)))),
+        on_attention_request: Some(Box::new(move |req| a.lock().unwrap().push(req))),
+        ..Default::default()
+    };
+
+    // 1. OSC 5522 chunked write + read query.
+    // "image/png" -> aW1hZ2UvcG5n ; "hello" -> aGVsbG8= ; " world" -> IHdvcmxk
+    term.feed_str("\x1b]5522;type=write:loc=clipboard:id=req1:mime=aW1hZ2UvcG5n;\x1b\\");
+    assert_eq!(
+        responses.lock().unwrap().last().unwrap(),
+        "\x1b]5522;type=write:status=OK:id=req1\x1b\\"
+    );
+    term.feed_str("\x1b]5522;type=wdata;aGVsbG8=\x1b\\");
+    term.feed_str("\x1b]5522;type=wdata;IHdvcmxk\x1b\\");
+    term.feed_str("\x1b]5522;type=wdata;\x1b\\");
+    // "text/plain image/png" -> dGV4dC9wbGFpbiBpbWFnZS9wbmc=
+    term.feed_str("\x1b]5522;type=read:loc=primary:id=req2;dGV4dC9wbGFpbiBpbWFnZS9wbmc=\x1b\\");
+    {
+        let list = clips.lock().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[0],
+            RichClipboardRequest::Write {
+                location: ClipboardLocation::Clipboard,
+                mime: "image/png".to_string(),
+                data: b"hello world".to_vec(),
+                id: Some("req1".to_string()),
+            }
+        );
+        assert_eq!(
+            list[1],
+            RichClipboardRequest::Read {
+                location: ClipboardLocation::Primary,
+                mimes: vec!["text/plain".to_string(), "image/png".to_string()],
+                id: Some("req2".to_string()),
+            }
+        );
+    }
+
+    // 2. OSC 1337 SetUserVar, CurrentDir, RemoteHost, RequestAttention.
+    term.feed_str("\x1b]1337;SetUserVar=gitBranch=bWFpbg==\x07");
+    term.feed_str("\x1b]1337;CurrentDir=/tmp/project\x07");
+    term.feed_str("\x1b]1337;RemoteHost=alice@devbox\x07");
+    term.feed_str("\x1b]1337;RequestAttention=fireworks\x07");
+    assert_eq!(
+        term.user_vars.get("gitBranch").map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(term.working_directory.as_deref(), Some("/tmp/project"));
+    assert_eq!(term.working_directory_host.as_deref(), Some("devbox"));
+    assert_eq!(
+        *vars.lock().unwrap(),
+        vec![("gitBranch".into(), "main".into())]
+    );
+    assert_eq!(*attn.lock().unwrap(), vec![AttentionRequest::Once]);
+
+    // 3. OSC 133;A options (`k=i|c|s|r`, `aid=`, `cl=`).
+    term.feed_str("\x1b]133;A;k=i;aid=sh-1;cl=line\x07$ first\r\n");
+    term.feed_str("\x1b]133;A;k=c\x07> cont\r\n");
+    term.feed_str("\x1b]133;A;k=s\x07? sec\r\n");
+    term.feed_str("\x1b]133;A;k=i\x07$ second");
+    assert_eq!(term.last_prompt_aid.as_deref(), Some("sh-1"));
+    assert_eq!(term.last_prompt_click_mode.as_deref(), Some("line"));
+    assert_eq!(
+        term.primary_screen.lines[1].prompt_kind,
+        PromptKind::Continuation
+    );
+    assert_eq!(
+        term.primary_screen.lines[2].prompt_kind,
+        PromptKind::Secondary
+    );
+    // Primary prompt navigation skips continuation and secondary prompts.
+    assert_eq!(term.prompt_line_indices(), vec![0, 3]);
 }

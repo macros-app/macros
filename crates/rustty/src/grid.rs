@@ -8,6 +8,21 @@ use crate::style::CellStyle;
 /// Number of scrollback rows stored per contiguous page in [`ScrollbackRing`].
 const SCROLLBACK_PAGE_ROWS: usize = 64;
 
+/// Kind of semantic shell prompt reported via `OSC 133;A;k=<kind>` (FinalTerm / Ghostty / Kitty).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PromptKind {
+    /// `k=i` (default): primary/initial interactive prompt.
+    #[default]
+    Initial = 0,
+    /// `k=c`: continuation prompt (multiline input).
+    Continuation = 1,
+    /// `k=s`: secondary prompt (e.g. PS2).
+    Secondary = 2,
+    /// `k=r`: right-aligned prompt (RPROMPT).
+    Right = 3,
+}
+
 /// Semantic shell integration prompt marker emitted via FinalTerm / Ghostty `OSC 133`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PromptMark {
@@ -55,6 +70,8 @@ pub struct GridRow {
     pub line_size: LineSize,
     /// Optional OSC 133 shell integration mark on this row.
     pub prompt_mark: Option<PromptMark>,
+    /// Semantic prompt kind from `OSC 133;A;k=i|c|s|r`.
+    pub prompt_kind: PromptKind,
     /// Exit code of the command launched from this prompt row (attached on `OSC 133;D;<code>`).
     pub command_exit_code: Option<i32>,
     /// `true` if `OSC 133;C` (command execution start) fired on this row.
@@ -71,6 +88,7 @@ impl GridRow {
             dirty: true,
             line_size: LineSize::Single,
             prompt_mark: None,
+            prompt_kind: PromptKind::Initial,
             command_exit_code: None,
             command_executed: false,
             command_start_col: None,
@@ -84,6 +102,7 @@ impl GridRow {
             dirty: true,
             line_size: LineSize::Single,
             prompt_mark,
+            prompt_kind: PromptKind::Initial,
             command_exit_code: None,
             command_executed: false,
             command_start_col: None,
@@ -96,6 +115,7 @@ impl GridRow {
         self.dirty = true;
         self.line_size = LineSize::Single;
         self.prompt_mark = None;
+        self.prompt_kind = PromptKind::Initial;
         self.command_exit_code = None;
         self.command_executed = false;
         self.command_start_col = None;
@@ -121,6 +141,7 @@ impl GridRow {
             dirty: self.dirty,
             line_size: self.line_size,
             prompt_mark: self.prompt_mark,
+            prompt_kind: self.prompt_kind,
             command_exit_code: self.command_exit_code,
             command_executed: self.command_executed,
             command_start_col: self.command_start_col,
@@ -136,6 +157,7 @@ impl GridRow {
             dirty: &mut self.dirty,
             line_size: &mut self.line_size,
             prompt_mark: &mut self.prompt_mark,
+            prompt_kind: &mut self.prompt_kind,
             command_exit_code: &mut self.command_exit_code,
             command_executed: &mut self.command_executed,
             command_start_col: &mut self.command_start_col,
@@ -200,6 +222,7 @@ pub struct RowRef<'a> {
     pub dirty: bool,
     pub line_size: LineSize,
     pub prompt_mark: Option<PromptMark>,
+    pub prompt_kind: PromptKind,
     pub command_exit_code: Option<i32>,
     pub command_executed: bool,
     pub command_start_col: Option<usize>,
@@ -238,6 +261,7 @@ impl RowRef<'_> {
             dirty: self.dirty,
             line_size: self.line_size,
             prompt_mark: self.prompt_mark,
+            prompt_kind: self.prompt_kind,
             command_exit_code: self.command_exit_code,
             command_executed: self.command_executed,
             command_start_col: self.command_start_col,
@@ -338,6 +362,7 @@ pub struct RowRefMut<'a> {
     pub dirty: &'a mut bool,
     pub line_size: &'a mut LineSize,
     pub prompt_mark: &'a mut Option<PromptMark>,
+    pub prompt_kind: &'a mut PromptKind,
     pub command_exit_code: &'a mut Option<i32>,
     pub command_executed: &'a mut bool,
     pub command_start_col: &'a mut Option<usize>,
@@ -353,6 +378,7 @@ struct RowMeta {
     is_wrapped: bool,
     dirty: bool,
     prompt_mark: Option<PromptMark>,
+    prompt_kind: PromptKind,
     command_exit_code: Option<i32>,
     command_executed: bool,
     command_start_col: Option<usize>,
@@ -406,6 +432,7 @@ impl ScrollbackPage {
             is_wrapped: row.is_wrapped,
             dirty: row.dirty,
             prompt_mark: row.prompt_mark,
+            prompt_kind: row.prompt_kind,
             command_exit_code: row.command_exit_code,
             command_executed: row.command_executed,
             command_start_col: row.command_start_col,
@@ -424,6 +451,7 @@ impl ScrollbackPage {
             dirty: m.dirty,
             line_size: m.line_size,
             prompt_mark: m.prompt_mark,
+            prompt_kind: m.prompt_kind,
             command_exit_code: m.command_exit_code,
             command_executed: m.command_executed,
             command_start_col: m.command_start_col,
@@ -441,6 +469,7 @@ impl ScrollbackPage {
             dirty: &mut m.dirty,
             line_size: &mut m.line_size,
             prompt_mark: &mut m.prompt_mark,
+            prompt_kind: &mut m.prompt_kind,
             command_exit_code: &mut m.command_exit_code,
             command_executed: &mut m.command_executed,
             command_start_col: &mut m.command_start_col,
@@ -462,6 +491,7 @@ impl ScrollbackPage {
             dirty: m.dirty,
             line_size: m.line_size,
             prompt_mark: m.prompt_mark,
+            prompt_kind: m.prompt_kind,
             command_exit_code: m.command_exit_code,
             command_executed: m.command_executed,
             command_start_col: m.command_start_col,

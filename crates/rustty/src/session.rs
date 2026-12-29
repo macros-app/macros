@@ -94,6 +94,9 @@ impl TerminalSession {
         let weak_notif = Arc::downgrade(&inner);
         let weak_notif_close = Arc::downgrade(&inner);
         let weak_pointer = Arc::downgrade(&inner);
+        let weak_rich_clip = Arc::downgrade(&inner);
+        let weak_user_var = Arc::downgrade(&inner);
+        let weak_attention = Arc::downgrade(&inner);
 
         let callbacks = TerminalCallbacks {
             on_response_bytes: Some(Box::new(move |bytes| {
@@ -189,6 +192,27 @@ impl TerminalSession {
                     && let Ok(mut q) = i.queued_events.lock()
                 {
                     q.push(TerminalEvent::PointerShapeChanged(shape));
+                }
+            })),
+            on_rich_clipboard_request: Some(Box::new(move |req| {
+                if let Some(i) = weak_rich_clip.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::RichClipboard(req));
+                }
+            })),
+            on_user_var_change: Some(Box::new(move |name, value| {
+                if let Some(i) = weak_user_var.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::UserVarChanged { name, value });
+                }
+            })),
+            on_attention_request: Some(Box::new(move |req| {
+                if let Some(i) = weak_attention.upgrade()
+                    && let Ok(mut q) = i.queued_events.lock()
+                {
+                    q.push(TerminalEvent::AttentionRequested(req));
                 }
             })),
         };
@@ -741,6 +765,21 @@ impl TerminalSession {
         self.inner
             .pty
             .write(format!("\x1b]52;{selection};{encoded}\x1b\\").into_bytes());
+    }
+
+    /// Streams an `OSC 5522` rich MIME clipboard read response back to the PTY.
+    pub fn respond_to_rich_clipboard_read(&self, id: Option<&str>, mime: &str, data: &[u8]) {
+        let id_part = id.map_or(String::new(), |v| format!(":id={v}"));
+        let mime_b64 = base64::encode(mime.as_bytes());
+        let mut out = format!("\x1b]5522;type=read:status=OK{id_part}\x1b\\");
+        for chunk in data.chunks(4096) {
+            let b64 = base64::encode(chunk);
+            out.push_str(&format!(
+                "\x1b]5522;type=read:status=DATA:mime={mime_b64}{id_part};{b64}\x1b\\"
+            ));
+        }
+        out.push_str(&format!("\x1b]5522;type=read:status=DONE{id_part}\x1b\\"));
+        self.inner.pty.write(out.into_bytes());
     }
 
     /// Reports that the user clicked/activated an `OSC 99` notification.
