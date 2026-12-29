@@ -749,12 +749,13 @@ impl Workspace {
     }
 
     /// One workspace / buffer pill tab in the title bar. Active tab gets the
-    /// elevated glass capsule style; inactive tabs render as softer recessed
-    /// pills that brighten on hover. Multi-panel workspaces display a receding
-    /// stack of up to 2 upright icons (focused buffer in front), and hovering
-    /// any tab reveals a popover listing all buffers inside it. Left-click
-    /// activates, right-click opens the context menu, and middle-click or the
-    /// hover close "×" button closes the tab.
+    /// signature accent-tinted glass capsule + matching specular rim; inactive
+    /// tabs sit quietly without a resting border and lift into a soft neutral
+    /// glass pill on hover. Multi-panel workspaces display a receding stack of
+    /// up to 2 upright icons (focused buffer in front), and hovering any tab
+    /// reveals a popover listing all buffers inside it. Left-click activates,
+    /// right-click opens the context menu, and middle-click or the hover close
+    /// "×" button closes the tab.
     fn render_titlebar_buffer_tab(
         &self,
         index: usize,
@@ -766,13 +767,15 @@ impl Workspace {
         let foreground = theme.foreground();
         let unread_dot = Self::unread_dot_color(theme);
         let pill_bg = theme.title_bar_pill_bg();
-        let (pill_fill, pill_border, shadows) = Self::titlebar_pill_style(theme);
+        let pill_border = theme.title_bar_pill_border();
+        let tab_accent = theme.title_bar_tab_accent();
         let dark = pill_bg.lightness < 0.5;
+        let active_shadows = crate::glass::active_tab_shadows(tab_accent, dark);
 
         let inactive_fg = if tab.dimmed {
             colors.dim
         } else {
-            foreground.opacity(0.74)
+            foreground.opacity(0.72)
         };
         let close_fg = foreground.opacity(0.58);
         let close_hover_fg = foreground.opacity(0.95);
@@ -890,26 +893,25 @@ impl Workspace {
             })
             .child(close_button);
 
+        let active_fg = if tab.dimmed { colors.dim } else { foreground };
         let glass = cx.global::<crate::settings::Settings>().liquid_glass();
         if glass {
-            let rest_rim = crate::glass::specular_rim_gradient(
-                dark,
-                if tab.active {
-                    crate::glass::RimIntensity::Active
-                } else {
-                    crate::glass::RimIntensity::Rest
-                },
-            );
-            let hover_rim =
-                crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Hover);
-            let rest_fill = if tab.active {
-                pill_fill
+            let (rest_rim, hover_rim, rest_fill, hover_fill) = if tab.active {
+                (
+                    crate::glass::active_tab_rim_gradient(tab_accent, dark, false),
+                    crate::glass::active_tab_rim_gradient(tab_accent, dark, true),
+                    crate::glass::active_tab_fill(pill_bg, tab_accent, dark, false),
+                    crate::glass::active_tab_fill(pill_bg, tab_accent, dark, true),
+                )
             } else {
-                crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Rest)
+                (
+                    gpui::transparent_black().into(),
+                    crate::glass::specular_rim_gradient(dark, crate::glass::RimIntensity::Rest)
+                        .opacity(0.75),
+                    gpui::transparent_black().into(),
+                    crate::glass::inactive_tab_hover_fill(pill_bg, dark),
+                )
             };
-            let hover_fill =
-                crate::glass::pill_fill(pill_bg, dark, crate::glass::RimIntensity::Hover);
-            let hover_shadows = shadows.clone();
 
             let inner = div()
                 .size_full()
@@ -923,7 +925,7 @@ impl Workspace {
                 .gap(px(6.))
                 .bg(rest_fill)
                 .group_hover(tab_group.clone(), move |style| {
-                    style.bg(hover_fill).text_color(foreground)
+                    style.bg(hover_fill).text_color(active_fg)
                 })
                 .child(icon_el)
                 .when(tab.unread, |d| d.child(Self::render_unread_dot(unread_dot)))
@@ -940,24 +942,16 @@ impl Workspace {
                 .p(px(1.))
                 .rounded(px(8.))
                 .rounded_smoothing_ios()
-                .bg(if tab.active {
-                    rest_rim
-                } else {
-                    rest_rim.opacity(0.55)
-                })
+                .bg(rest_rim)
                 .text_size(px(12.5))
                 .font_weight(if tab.active {
                     gpui::FontWeight::MEDIUM
                 } else {
                     gpui::FontWeight::NORMAL
                 })
-                .text_color(if tab.active {
-                    if tab.dimmed { colors.dim } else { foreground }
-                } else {
-                    inactive_fg
-                })
+                .text_color(if tab.active { active_fg } else { inactive_fg })
                 .cursor(gpui::CursorStyle::PointingHand)
-                .hover(move |style| style.bg(hover_rim).shadow(hover_shadows.clone()))
+                .hover(move |style| style.bg(hover_rim))
                 .on_hover(cx.listener(move |this, &hovered, _window, cx| {
                     if hovered {
                         this.tab_popover_seq = this.tab_popover_seq.wrapping_add(1);
@@ -1007,7 +1001,7 @@ impl Workspace {
                 .child(inner);
 
             if tab.active {
-                pill = pill.shadow(shadows);
+                pill = pill.shadow(active_shadows);
             }
             return pill;
         }
@@ -1082,25 +1076,31 @@ impl Workspace {
             .child(trailing_slot);
 
         if tab.active {
+            let active_bg = crate::glass::active_tab_flat_bg(pill_bg, tab_accent, dark);
+            let active_border = crate::glass::active_tab_flat_border(tab_accent, dark);
+            let active_hover_bg =
+                crate::glass::tint_color(pill_bg, tab_accent, if dark { 0.19 } else { 0.11 });
+            let active_hover_border = tab_accent.opacity(if dark { 0.62 } else { 0.40 });
             pill = pill
-                .bg(pill_fill)
-                .border_color(pill_border)
-                .shadow(shadows)
+                .bg(active_bg)
+                .border_color(active_border)
+                .shadow(active_shadows)
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(if tab.dimmed { colors.dim } else { foreground });
+                .text_color(active_fg)
+                .hover(move |style| style.bg(active_hover_bg).border_color(active_hover_border));
         } else {
-            let hover_bg = pill_bg.opacity(0.75);
-            let hover_border = pill_border.opacity(0.75);
+            let hover_bg = pill_bg.opacity(0.68);
+            let hover_border = pill_border.opacity(0.65);
             pill = pill
-                .bg(pill_bg.opacity(0.32))
-                .border_color(pill_border.opacity(0.35))
+                .bg(gpui::transparent_black())
+                .border_color(gpui::transparent_black())
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(inactive_fg)
                 .hover(move |style| {
                     style
                         .bg(hover_bg)
                         .border_color(hover_border)
-                        .text_color(foreground)
+                        .text_color(active_fg)
                 });
         }
         pill

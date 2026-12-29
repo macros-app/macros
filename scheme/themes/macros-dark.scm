@@ -24,6 +24,7 @@
 (set-face "title-bar-fg" "#ccccccb8")
 (set-face "title-bar-pill-bg" "#3c3c40")
 (set-face "title-bar-pill-border" "#ffffff33")
+(set-face "title-bar-tab-accent" "#87c3ff")
 ;; Buffer card bevel: dark outer groove + subtle lighter inner catchlight.
 (set-face "buffer-bevel-outer" "#101012")
 (set-face "buffer-bevel-inner" "#343438")

@@ -455,6 +455,19 @@ pub fn specular_rim_gradient(dark: bool, intensity: RimIntensity) -> Background 
     .color_space(ColorSpace::Oklab)
 }
 
+/// Linearly blend `tint` into `base` in sRGB by `amount` (`0.0..=1.0`),
+/// preserving `base.alpha`.
+pub fn tint_color(base: Hsla, tint: Hsla, amount: f32) -> Hsla {
+    let t = amount.clamp(0.0, 1.0);
+    let mut mixed = gpui::hsla_to_rgba(base);
+    let accent = gpui::hsla_to_rgba(tint);
+    mixed.color.red += (accent.color.red - mixed.color.red) * t;
+    mixed.color.green += (accent.color.green - mixed.color.green) * t;
+    mixed.color.blue += (accent.color.blue - mixed.color.blue) * t;
+    mixed.alpha = base.alpha;
+    gpui::rgb_to_hsla(mixed)
+}
+
 /// Interactive Liquid Glass capsule fill in [`ColorSpace::Oklab`] for titlebar
 /// pills, tabs, and icon buttons. Shifts angle and brightens its top-left sheen
 /// on hover and active states so controls feel optically responsive.
@@ -477,6 +490,121 @@ pub fn pill_fill(base: Hsla, dark: bool, intensity: RimIntensity) -> Background 
         linear_color_stop(bottom, 1.),
     )
     .color_space(ColorSpace::Oklab)
+}
+
+/// Accent-tinted Liquid Glass fill in [`ColorSpace::Oklab`] for the active
+/// title-bar buffer tab. Tinting the surface softly toward `accent` gives the
+/// active tab a signature contrast in both dark mode (smoked tinted glass) and
+/// light mode (cool frosted mist that keeps white squircle icon badges crisp).
+pub fn active_tab_fill(base: Hsla, accent: Hsla, dark: bool, hovered: bool) -> Background {
+    let (angle, top_tint, bot_tint, top_l, bot_l, top_a, bot_a) = match (dark, hovered) {
+        (true, false) => (155., 0.18, 0.13, 0.028, -0.018, 0.86, 0.90),
+        (true, true) => (145., 0.22, 0.16, 0.044, -0.008, 0.90, 0.92),
+        (false, false) => (155., 0.07, 0.11, 0.014, -0.012, 0.88, 0.92),
+        (false, true) => (145., 0.09, 0.13, 0.022, -0.005, 0.91, 0.94),
+    };
+    let mut top = tint_color(base, accent, top_tint).opacity(top_a);
+    let mut bottom = tint_color(base, accent, bot_tint).opacity(bot_a);
+    top.lightness = (top.lightness + top_l).clamp(0.0, 1.0);
+    bottom.lightness = (bottom.lightness + bot_l).clamp(0.0, 1.0);
+    linear_gradient(
+        angle,
+        linear_color_stop(top, 0.),
+        linear_color_stop(bottom, 1.),
+    )
+    .color_space(ColorSpace::Oklab)
+}
+
+/// Diagonal 135° Oklab Fresnel specular rim tinted with the theme's tab accent
+/// for the active title-bar buffer tab.
+pub fn active_tab_rim_gradient(accent: Hsla, dark: bool, hovered: bool) -> Background {
+    let (top_left, bottom_right) = match (dark, hovered) {
+        (true, false) => (
+            tint_color(gpui::white(), accent, 0.52).opacity(0.54),
+            accent.opacity(0.24),
+        ),
+        (true, true) => (
+            tint_color(gpui::white(), accent, 0.48).opacity(0.68),
+            accent.opacity(0.34),
+        ),
+        (false, false) => (
+            tint_color(gpui::white(), accent, 0.16).opacity(0.96),
+            accent.opacity(0.32),
+        ),
+        (false, true) => (
+            tint_color(gpui::white(), accent, 0.14).opacity(1.0),
+            accent.opacity(0.42),
+        ),
+    };
+    linear_gradient(
+        135.,
+        linear_color_stop(top_left, 0.),
+        linear_color_stop(bottom_right, 1.),
+    )
+    .color_space(ColorSpace::Oklab)
+}
+
+/// Elevation + inner accent catchlight shadows for the active title-bar buffer
+/// tab in both dark and light themes.
+pub fn active_tab_shadows(accent: Hsla, dark: bool) -> Vec<BoxShadow> {
+    if dark {
+        vec![
+            BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.40)).blur_radius(px(5.)),
+            BoxShadow::new(px(0.), px(0.), accent.opacity(0.16))
+                .blur_radius(px(8.))
+                .inset(),
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                tint_color(gpui::white(), accent, 0.38).opacity(0.24),
+            )
+            .blur_radius(px(1.))
+            .inset(),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.08)).blur_radius(px(5.)),
+            BoxShadow::new(px(0.), px(1.), accent.opacity(0.07)).blur_radius(px(4.)),
+            BoxShadow::new(px(0.), px(0.), accent.opacity(0.06))
+                .blur_radius(px(6.))
+                .inset(),
+            BoxShadow::new(px(0.), px(1.), gpui::white().opacity(0.75))
+                .blur_radius(px(1.))
+                .inset(),
+        ]
+    }
+}
+
+/// Gentle neutral Liquid Glass hover fill for inactive title-bar buffer tabs,
+/// clearly lifting hovered tabs off the title bar without competing with the
+/// accent-tinted active tab.
+pub fn inactive_tab_hover_fill(base: Hsla, dark: bool) -> Background {
+    let (top_l, bot_l, alpha) = if dark {
+        (0.045, -0.005, 0.52)
+    } else {
+        (0.030, -0.015, 0.58)
+    };
+    let mut top = base.opacity(alpha);
+    let mut bottom = base.opacity(alpha);
+    top.lightness = (top.lightness + top_l).clamp(0.0, 1.0);
+    bottom.lightness = (bottom.lightness + bot_l).clamp(0.0, 1.0);
+    linear_gradient(
+        150.,
+        linear_color_stop(top, 0.),
+        linear_color_stop(bottom, 1.),
+    )
+    .color_space(ColorSpace::Oklab)
+}
+
+/// Solid accent-tinted active tab fill when `liquid-glass` is disabled.
+pub fn active_tab_flat_bg(base: Hsla, accent: Hsla, dark: bool) -> Hsla {
+    tint_color(base, accent, if dark { 0.16 } else { 0.08 })
+}
+
+/// Subtle accent hairline border for the active tab when `liquid-glass` is
+/// disabled.
+pub fn active_tab_flat_border(accent: Hsla, dark: bool) -> Hsla {
+    accent.opacity(if dark { 0.50 } else { 0.30 })
 }
 
 /// Interactive hover fill in [`ColorSpace::Oklab`] for rows inside floating
@@ -1433,6 +1561,44 @@ mod tests {
             pill_fill(dark, true, RimIntensity::Hover).interpolation_space(),
             ColorSpace::Oklab
         );
+        let dark_accent = crate::theme::rgb(0x87c3ff);
+        let light_accent = crate::theme::rgb(0x5c6370);
+        let light_pill = crate::theme::rgb(0xf5f5f7);
+        let dark_pill = crate::theme::rgb(0x3c3c40);
+        assert_eq!(
+            active_tab_fill(dark_pill, dark_accent, true, false).interpolation_space(),
+            ColorSpace::Oklab
+        );
+        assert_eq!(
+            active_tab_fill(light_pill, light_accent, false, true).interpolation_space(),
+            ColorSpace::Oklab
+        );
+        assert_eq!(
+            active_tab_rim_gradient(dark_accent, true, false).interpolation_space(),
+            ColorSpace::Oklab
+        );
+        assert_eq!(
+            active_tab_rim_gradient(light_accent, false, true).interpolation_space(),
+            ColorSpace::Oklab
+        );
+        assert_eq!(
+            inactive_tab_hover_fill(dark_pill, true).interpolation_space(),
+            ColorSpace::Oklab
+        );
+        assert!(!active_tab_shadows(dark_accent, true).is_empty());
+        assert!(!active_tab_shadows(light_accent, false).is_empty());
+        // Light-mode active tab surface is subtly cooler/tinted off pure white
+        // so white-backed squircle icons retain crisp edge separation.
+        let light_flat = active_tab_flat_bg(light_pill, light_accent, false);
+        assert!(light_flat.lightness < light_pill.lightness - 0.02);
+        assert!(light_flat.saturation > 0.05);
+        // Dark-mode active tab surface picks up subtle accent saturation while
+        // staying dark enough for light foreground text.
+        let dark_flat = active_tab_flat_bg(dark_pill, dark_accent, true);
+        assert!(dark_flat.saturation > 0.10);
+        assert!(dark_flat.lightness < 0.45);
+        assert!(active_tab_flat_border(light_accent, false).alpha > 0.25);
+        assert!(active_tab_flat_border(dark_accent, true).alpha > 0.35);
         assert_eq!(
             interactive_row_hover_bg(dark, true).interpolation_space(),
             ColorSpace::Oklab

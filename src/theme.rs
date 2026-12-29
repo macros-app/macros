@@ -163,6 +163,24 @@ impl Theme {
         self.color("title-bar-pill-border", fallback)
     }
 
+    /// Accent color used to tint the active title-bar buffer tab (soft tinted
+    /// glass fill + matching specular rim). Defaults to `minibuffer-prompt`
+    /// (falling back to `keyword` and a dark/light blue) so custom themes
+    /// harmonize automatically; themes can override it via
+    /// `title-bar-tab-accent`.
+    pub fn title_bar_tab_accent(&self) -> Hsla {
+        let fallback = if self.title_bar_bg().lightness < 0.5 {
+            rgb(0x87c3ff)
+        } else {
+            rgb(0x5c6370)
+        };
+        let prompt_or_keyword = self.color("keyword", fallback);
+        self.color(
+            "title-bar-tab-accent",
+            self.color("minibuffer-prompt", prompt_or_keyword),
+        )
+    }
+
     /// Outer 1px groove around the inset buffer card.
     pub fn buffer_bevel_outer(&self) -> Hsla {
         let fallback = if self.title_bar_bg().lightness < 0.5 {
@@ -491,5 +509,28 @@ mod tests {
         dark.set("pane-drop-border", custom_border);
         assert_eq!(dark.pane_drop_bg(), custom_bg);
         assert_eq!(dark.pane_drop_border(), custom_border);
+    }
+
+    #[test]
+    fn title_bar_tab_accent_falls_back_through_prompt_keyword_and_polarity() {
+        let mut dark = Theme::default();
+        dark.set("title-bar-bg", rgb(0x242426));
+        assert_eq!(dark.title_bar_tab_accent(), rgb(0x87c3ff));
+
+        let kw = rgb(0x83d6c5);
+        dark.set("keyword", kw);
+        assert_eq!(dark.title_bar_tab_accent(), kw);
+
+        let prompt = rgb(0x61afef);
+        dark.set("minibuffer-prompt", prompt);
+        assert_eq!(dark.title_bar_tab_accent(), prompt);
+
+        let explicit = rgb(0xe394dc);
+        dark.set("title-bar-tab-accent", explicit);
+        assert_eq!(dark.title_bar_tab_accent(), explicit);
+
+        let mut light = Theme::default();
+        light.set("title-bar-bg", rgb(0xececee));
+        assert_eq!(light.title_bar_tab_accent(), rgb(0x5c6370));
     }
 }
