@@ -62,9 +62,10 @@ mode and deep ink `#121211` in dark mode, defined as CSS tokens in
 `app/globals.css` and coordinated by `app/components/ThemeProvider.tsx`.
 
 - **Homepage** — `app/page.tsx` composes the hero (`RotatingPhrase.tsx`,
-  `DownloadButton.tsx`), an unboxed capabilities workbench displaying real
-  light/dark editor screenshots (`CapabilitiesWorkbench.tsx`), and an
-  interactive Grid ↔ raw CSV wipe comparison (`GridWipe.tsx`). Styles live in
+  `DownloadButton.tsx`) and three interactive sections with light/dark
+  screenshots: core native buffers (`NativeBuffersSection.tsx`), AI-crafted
+  text dashboards (`DashboardsSection.tsx`), and the high-performance R7RS
+  Scheme runtime (`SchemeSection.tsx`). Styles live in
   `app/_home/home.module.css`.
 - **Plot font** — `app/fonts/plotFont.ts` loads the bundled `MacrosPlot` font
   for braille and block chart glyphs in code blocks.

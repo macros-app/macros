@@ -4,7 +4,7 @@ import { plotFont } from "./fonts/plotFont";
 import { ThemeProvider } from "./components/ThemeProvider";
 
 const DESCRIPTION =
-  "Macros is an Emacs-style, GPU-rendered code editor written in Rust and scripted in R7RS Scheme with a built-in ARM64/x86-64 JIT. Spreadsheet buffers, charts drawn in text, Magit, Org mode, LSP, and Emacs, evil, or helix keys — every keybinding and command is yours to redefine.";
+  "Macros is an Emacs-like, GPU-rendered application with built-in native buffers for spreadsheets, prose writing, hex editing, and a modern terminal. Build interactive text dashboards with AI using Helm, Transient menus, and a built-in plot library, all running on a high-performance JIT-compiled R7RS Scheme.";
 
 const OG_IMAGE = {
   url: "/og.png",

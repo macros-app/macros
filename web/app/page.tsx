@@ -2,8 +2,9 @@ import Link from "next/link";
 import { Footer } from "./components/Footer";
 import { DownloadButton } from "./_home/DownloadButton";
 import { RotatingPhrase } from "./_home/RotatingPhrase";
-import { CapabilitiesWorkbench } from "./_home/CapabilitiesWorkbench";
-import { GridWipe } from "./_home/GridWipe";
+import { NativeBuffersSection } from "./_home/NativeBuffersSection";
+import { DashboardsSection } from "./_home/DashboardsSection";
+import { SchemeSection } from "./_home/SchemeSection";
 import s from "./_home/home.module.css";
 
 export default function Home() {
@@ -15,10 +16,17 @@ export default function Home() {
           <div className={s.wrap}>
             <div className={s.heroMain}>
               <h1>
-                Emacs ideas.
+                An Emacs-like application.
                 <br />
                 <RotatingPhrase />
               </h1>
+              <p className={s.heroLead}>
+                Macros is an Emacs-like application built on a modern tech stack,
+                with an enhanced GUI and new first-class buffers. It includes a
+                plugin system and a rich MCP server so AI can take full advantage
+                of the editor when building interactive dashboards. Plugins can be
+                patched live and shared through public Git repositories.
+              </p>
               <div className={s.actions}>
                 <DownloadButton />
                 <Link href="/docs" className="btn-secondary">
@@ -29,17 +37,20 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ── Capabilities Split + Live Editor ─────────────────────── */}
-        <CapabilitiesWorkbench />
+        {/* ── Section 1: Core Native Buffers + Emacs Experience ────── */}
+        <NativeBuffersSection />
 
-        {/* ── Interactive Grid ↔ Raw CSV Wipe ──────────────────────── */}
-        <GridWipe />
+        {/* ── Section 2: Rich Text-Based Dashboards with AI ────────── */}
+        <DashboardsSection />
+
+        {/* ── Section 3: High-Performance R7RS Scheme ──────────────── */}
+        <SchemeSection />
 
         {/* ── Open-Canvas Closing CTA ──────────────────────────────── */}
         <section className={s.closing} aria-labelledby="closing-title">
           <div className={`${s.wrap} ${s.closingInner}`}>
             <div>
-              <h2 id="closing-title">Make the editor yours.</h2>
+              <h2 id="closing-title">Make the workspace yours.</h2>
               <p className={s.closingSub}>
                 Free and open source. Signed builds for macOS, Linux, and Windows.
               </p>

@@ -4,11 +4,10 @@ import { useEffect, useState } from "react";
 import s from "./home.module.css";
 
 const PHRASES = [
-  "A modern engine.",
-  "Scripted in Scheme.",
-  "Rendered on the GPU.",
-  "A first-class terminal experience.",
-  "A touch of Emacs nostalgia.",
+  "Built-in modern buffers.",
+  "AI-crafted text dashboards.",
+  "High-performance R7RS Scheme.",
+  "Rendered natively on the GPU.",
 ];
 
 export function RotatingPhrase() {
