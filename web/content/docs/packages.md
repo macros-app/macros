@@ -248,11 +248,11 @@ Plugins can bundle raster icons (PNG, WebP, JPEG, or GIF; up to 4 MiB and 4096×
 | `buffers` | `'buffers` | Buffer names or `*prefix-*` patterns matched automatically. |
 | `buffer_prefixes` | `'buffer-prefixes` | Case-insensitive buffer name prefixes matched automatically. |
 | `extensions` | `'extensions` | File extensions (with or without a leading `.`) matched automatically. |
-| `tier` | `'tier` | Optional title-bar tab visibility tier for matching buffers: `"primary"` (standalone tab), `"companion"` (auxiliary pane), or `"internal"` (hidden from standalone tabs; listed under the switcher's collapsible Special section). |
+| `tier` | `'tier` | Optional title-bar tab visibility tier for matching buffers: `"primary"` (standalone tab — the default for custom plugin modes), `"companion"` (auxiliary pane), or `"internal"` (hidden from standalone tabs; listed under the switcher's collapsible Special section). |
 
 #### Registering & overriding icons from Scheme
 
-Packages loaded via `init.scm` (or wanting dynamic control) can register icons and set per-buffer overrides directly in Scheme. Relative paths passed to `define-icon` resolve against `*package-directory*` while the plugin loads:
+Packages loaded via `init.scm` (or wanting dynamic control) can register icons and set per-buffer or per-mode overrides directly in Scheme. Custom-mode special buffers default to `"primary"` so plugin dashboards appear in the title bar automatically; use `define-mode-tab-tier` or `set-buffer-tab-tier` to opt auxiliary panes down to `"companion"` or `"internal"`. Relative paths passed to `define-icon` resolve against `*package-directory*` while the plugin loads:
 
 ```scheme
 (define-icon "foo" "assets/foo.png"
@@ -263,6 +263,9 @@ Packages loaded via `init.scm` (or wanting dynamic control) can register icons a
   'buffer-prefixes '("*foo:")
   'extensions      '("foo")
   'tier            'primary)
+
+;; Per-mode tier override (no custom icon required; pass "" to clear):
+(define-mode-tab-tier "foo-log-mode" "companion")
 
 ;; Per-buffer overrides (pass "" to clear and resume automatic detection):
 (set-buffer-icon "foo")           ; any built-in or custom icon name

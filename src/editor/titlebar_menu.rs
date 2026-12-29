@@ -181,11 +181,16 @@ fn classify_buffer_tier(
             || inner == "grep"
             || inner == "occur"
             || inner == "xref"
+            || inner == "lsp-xref"
+            || inner == "lsp-symbols"
             || inner == "help"
             || inner == "apropos"
             || inner == "bindings"
             || inner == "vundo"
             || inner == "org columns"
+            || inner == "shell command output"
+            || inner == "async shell command"
+            || inner == "term output"
             || inner.starts_with("dap-")
             || inner.starts_with("org-roam-")
             || matches!(
@@ -202,6 +207,8 @@ fn classify_buffer_tier(
             || mode == "diagnostics"
             || mode == "grep"
             || mode == "occur"
+            || mode == "lsp-xref"
+            || mode == "shell-output"
             || mode.starts_with("results")
             || mode == "help"
             || mode == "vundo"
@@ -265,7 +272,21 @@ fn classify_buffer_tier(
         return BufferTabTier::Primary;
     }
 
-    // 5. Fallback: unrecognized `*special*` / special buffers default to Internal.
+    // 5. Custom interactive modes (plugin dashboards and user-defined special
+    //    modes) default to Primary so third-party dashboards appear as real
+    //    tabs without requiring a custom icon manifest entry. Plugins can opt
+    //    auxiliary panes down via `plugin.json`, `(define-mode-tab-tier …)`,
+    //    or `(set-buffer-tab-tier …)`.
+    let has_custom_mode = sm
+        .as_deref()
+        .is_some_and(|m| !m.is_empty() && m != "fundamental")
+        || (!mm.is_empty() && mm != "fundamental");
+    if has_custom_mode {
+        return BufferTabTier::Primary;
+    }
+
+    // 6. Fallback: unrecognized mode-less / `fundamental` `*special*` buffers
+    //    default to Internal.
     BufferTabTier::Internal
 }
 
@@ -2085,7 +2106,10 @@ impl Editor {
                 let any_primary = visible_panes
                     .iter()
                     .any(|(_, _, tier)| *tier == BufferTabTier::Primary);
-                if !any_primary {
+                let any_non_placeholder = visible_panes
+                    .iter()
+                    .any(|(_, _, tier)| *tier != BufferTabTier::Placeholder);
+                if !any_primary && !(ws.show_non_primary && any_non_placeholder) {
                     continue;
                 }
 
@@ -3542,7 +3566,7 @@ mod tests {
             classify_buffer_tier("*terminal*", "term-mode", Some("term"), true, true),
             BufferTabTier::Primary
         );
-        // Interactive first-class tools -> Primary.
+        // Interactive first-class tools and custom plugin modes -> Primary.
         for (name, mode) in [
             ("*magit*", "magit-status"),
             ("*dired*", "dired-mode"),
@@ -3556,6 +3580,9 @@ mod tests {
             ("*plot*", "plot-mode"),
             ("*anvil*", "fundamental"),
             ("*shell*", "shell-mode"),
+            ("*k8s*", "k8s-mode"),
+            ("*psql*", "psql-dashboard-mode"),
+            ("*agent-shell*", "agent-shell-mode"),
         ] {
             assert_eq!(
                 classify_buffer_tier(name, mode, Some(mode), false, true),
@@ -3570,6 +3597,11 @@ mod tests {
             ("*diagnostics*", "diagnostics-mode"),
             ("*grep*", "grep-mode"),
             ("*occur*", "occur-mode"),
+            ("*lsp-xref*", "lsp-xref-mode"),
+            ("*lsp-symbols*", "lsp-xref-mode"),
+            ("*Shell Command Output*", "shell-output-mode"),
+            ("*Async Shell Command*", "shell-output-mode"),
+            ("*Term Output*", "compile-mode"),
             ("*Help*", "help-mode"),
             ("*apropos*", "help-mode"),
             ("*bindings*", "help-mode"),
@@ -4436,15 +4468,35 @@ mod tests {
             e.run_script_blocking(r#"(set-buffer-icon "")"#, cx);
             assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Text);
 
-            // `(set-buffer-tab-tier ...)` promotes an unrecognized `*special*`
-            // buffer into the title bar and `""` reverts it to Internal.
+            // Custom-mode `*special*` buffers default to Primary and can be
+            // opted down with `(set-buffer-tab-tier ...)` or
+            // `(define-mode-tab-tier ...)` without a custom raster icon.
             let custom_special = make_special_document(
                 "*test-custom-tool*".into(),
                 "test-custom-tool-mode",
                 "output\n",
             );
-            assert_eq!(doc_tab_tier(&custom_special), BufferTabTier::Internal);
+            assert_eq!(doc_tab_tier(&custom_special), BufferTabTier::Primary);
             e.switch_to_doc(custom_special);
+            e.run_script_blocking(r#"(set-buffer-tab-tier "companion")"#, cx);
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Companion);
+            e.run_script_blocking(r#"(set-buffer-tab-tier "")"#, cx);
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+
+            e.run_script_blocking(
+                r#"(define-mode-tab-tier "test-custom-tool-mode" "companion")"#,
+                cx,
+            );
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Companion);
+            e.run_script_blocking(r#"(define-mode-tab-tier "test-custom-tool-mode" "")"#, cx);
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+
+            // Mode-less (`fundamental`) `*special*` buffers default to Internal
+            // and can be promoted with `(set-buffer-tab-tier "primary")`.
+            let fundamental_special =
+                make_special_document("*test-internal-log*".into(), "fundamental", "log line\n");
+            assert_eq!(doc_tab_tier(&fundamental_special), BufferTabTier::Internal);
+            e.switch_to_doc(fundamental_special);
             e.run_script_blocking(r#"(set-buffer-tab-tier "primary")"#, cx);
             assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Primary);
             e.run_script_blocking(r#"(set-buffer-tab-tier "")"#, cx);
@@ -4470,6 +4522,164 @@ mod tests {
             // `(undefine-icon ...)` removes the custom icon from the registry.
             e.run_script_blocking(&format!(r#"(undefine-icon "{icon_name}")"#), cx);
             assert!(TabIcon::from_name(icon_name).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn plugin_dashboard_in_new_tab_group_appears_in_titlebar_and_switcher(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Tab group 1: normal file buffer.
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            let ws1_id = e.workspace_tabs[e.active_workspace_idx].id;
+
+            // Open a new tab group and launch a plugin dashboard with NO custom
+            // icon manifest or explicit `(set-buffer-tab-tier ...)`.
+            e.new_workspace_tab(cx);
+            let ws2_id = e.workspace_tabs[e.active_workspace_idx].id;
+            assert_ne!(ws1_id, ws2_id);
+
+            e.run_script_blocking(
+                r#"(render-buffer "*k8s-dashboard*" "k8s-dashboard-mode" "PODS\nnginx\n" '())"#,
+                cx,
+            );
+            assert_eq!(e.active.name, "*k8s-dashboard*");
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+
+            // Title bar displays both tab groups with the dashboard active.
+            let tabs = e.titlebar_tabs();
+            let summary: Vec<(&str, bool)> =
+                tabs.iter().map(|t| (t.label.as_ref(), t.active)).collect();
+            assert_eq!(summary, vec![("main.rs", false), ("*k8s-dashboard*", true)]);
+
+            // Buffer switcher places the plugin dashboard under Default (not Special).
+            e.buffer_switcher_toggle(cx);
+            let view = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            let default_rows: Vec<&str> = view.groups[0]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert!(
+                default_rows.contains(&"*k8s-dashboard*"),
+                "expected *k8s-dashboard* in Default group, got {default_rows:?}"
+            );
+            if let Some(special_group) = view.groups.iter().find(|g| g.label.as_ref() == "Special")
+            {
+                assert!(
+                    !special_group
+                        .rows
+                        .iter()
+                        .any(|r| r.label.as_ref() == "*k8s-dashboard*"),
+                    "plugin dashboard should not be buried in Special"
+                );
+            }
+            e.titlebar_dropdown_close(cx);
+
+            // Opening another tab group via `+` creates tab group 3 instead of
+            // overwriting the dashboard's tab group.
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), 3);
+            let after_third: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert!(after_third.iter().any(|l| l == "main.rs"));
+            assert!(after_third.iter().any(|l| l == "*k8s-dashboard*"));
+
+            // Switching back to tab group 2 restores the dashboard cleanly.
+            e.switch_workspace_tab(ws2_id, cx);
+            assert_eq!(e.active.name, "*k8s-dashboard*");
+        });
+    }
+
+    #[gpui::test]
+    fn non_primary_buffer_in_new_tab_group_stays_visible_without_ghosting(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            let ws1_id = e.workspace_tabs[e.active_workspace_idx].id;
+
+            // Open a new tab group and render a mode-less (`fundamental`)
+            // special buffer (which classifies as Internal).
+            e.new_workspace_tab(cx);
+            let ws2_id = e.workspace_tabs[e.active_workspace_idx].id;
+            e.run_script_blocking(
+                r#"(render-buffer "*plugin-log*" "fundamental" "ready\n" '())"#,
+                cx,
+            );
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Internal);
+
+            // Tab group 2 remains visible and active in the title bar instead
+            // of disappearing into an unreachable ghost tab group.
+            let tabs = e.titlebar_tabs();
+            let summary: Vec<(&str, bool)> =
+                tabs.iter().map(|t| (t.label.as_ref(), t.active)).collect();
+            assert_eq!(summary, vec![("main.rs", false), ("*plugin-log*", true)]);
+
+            // Switching to tab group 1 keeps tab group 2 clickable in the title bar.
+            e.switch_workspace_tab(ws1_id, cx);
+            let tabs_from_ws1 = e.titlebar_tabs();
+            let summary_ws1: Vec<(&str, bool)> = tabs_from_ws1
+                .iter()
+                .map(|t| (t.label.as_ref(), t.active))
+                .collect();
+            assert_eq!(
+                summary_ws1,
+                vec![("main.rs", true), ("*plugin-log*", false)]
+            );
+
+            // Switching back to tab group 2 and clicking `+` opens tab group 3
+            // instead of overwriting `*plugin-log*`.
+            e.switch_workspace_tab(ws2_id, cx);
+            assert_eq!(e.active.name, "*plugin-log*");
+            e.new_workspace_tab(cx);
+            assert_eq!(e.workspace_tabs.len(), 3);
+
+            // Killing `*plugin-log*` in tab group 2 resets its non-primary
+            // visibility so the fallback `*scratch*` does not linger as a tab.
+            e.switch_workspace_tab(ws2_id, cx);
+            e.kill_buffer(cx);
+            let tabs_after_kill: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert!(
+                !tabs_after_kill.iter().any(|l| l == "*scratch*"),
+                "fallback *scratch* after kill should not linger as a tab: {tabs_after_kill:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn render_buffer_preserves_tab_tier_and_icon_across_rerender(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            e.run_script_blocking(
+                r#"(render-buffer "*test-preserve*" "test-preserve-mode" "v1\n" '())"#,
+                cx,
+            );
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Primary);
+            e.run_script_blocking(r#"(set-buffer-tab-tier "companion")"#, cx);
+            e.run_script_blocking(r#"(set-buffer-icon "git")"#, cx);
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Companion);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Git);
+
+            // Background the buffer, then re-render it via `render-buffer`.
+            e.switch_to_buffer("main.rs", cx);
+            e.run_script_blocking(
+                r#"(render-buffer "*test-preserve*" "test-preserve-mode" "v2\n" '())"#,
+                cx,
+            );
+            assert_eq!(e.active.name, "*test-preserve*");
+            assert_eq!(doc_tab_tier(&e.active), BufferTabTier::Companion);
+            assert_eq!(e.pane_tab_icon(e.selected_pane), TabIcon::Git);
         });
     }
 

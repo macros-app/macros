@@ -877,6 +877,7 @@ impl Editor {
             last_pane: None,
             next_pane_id: 1,
             winner: winner::Winner::default(),
+            show_non_primary: false,
         });
         let target_idx = self.workspace_tabs.len() - 1;
         self.swap_workspace_tab_state(target_idx);
@@ -934,6 +935,7 @@ impl Editor {
             last_pane: None,
             next_pane_id: 1,
             winner: winner::Winner::default(),
+            show_non_primary: false,
         });
         let target_idx = self.workspace_tabs.len() - 1;
         self.swap_workspace_tab_state(target_idx);
@@ -1314,9 +1316,13 @@ impl Editor {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
         let active_is_remote = self.active_workspace_host().is_remote();
-        let active_ws_has_primary = self.panes.iter().any(|p| {
+        let active_show_non_primary =
+            self.workspace_tabs[self.active_workspace_idx].show_non_primary;
+        let active_ws_has_visible_tab = self.panes.iter().any(|p| {
             let doc = self.doc_by_name(&p.buffer).unwrap_or(&self.active);
-            titlebar_menu::doc_tab_tier(doc) == titlebar_menu::BufferTabTier::Primary
+            let tier = titlebar_menu::doc_tab_tier(doc);
+            tier == titlebar_menu::BufferTabTier::Primary
+                || (active_show_non_primary && tier != titlebar_menu::BufferTabTier::Placeholder)
         });
         let seed_buffer = if active_is_remote {
             self.inactive
@@ -1328,7 +1334,7 @@ impl Editor {
         } else {
             self.active.name.clone()
         };
-        if active_ws_has_primary || active_is_remote {
+        if active_ws_has_visible_tab || active_is_remote {
             self.save_selected_pane();
             let cur = self.active_workspace_idx;
             if self.workspace_tabs[cur].host.is_local() {
@@ -1355,10 +1361,12 @@ impl Editor {
                 last_pane: None,
                 next_pane_id: 1,
                 winner: winner::Winner::default(),
+                show_non_primary: false,
             });
             self.active_workspace_idx = self.workspace_tabs.len() - 1;
             self.last_local_workspace_id = Some(id);
         } else {
+            self.workspace_tabs[self.active_workspace_idx].show_non_primary = false;
             self.winner = winner::Winner::default();
         }
         self.panes = vec![Pane::new(0, seed_buffer, 0, px(0.))];
@@ -1466,6 +1474,7 @@ impl Editor {
             NewBufferMenuAction::Scratch => {
                 self.open_scratch_buffer(cx);
                 self.clear_pane_ephemeral(0);
+                self.workspace_tabs[self.active_workspace_idx].show_non_primary = true;
             }
             NewBufferMenuAction::Welcome => {
                 // Show `*welcome*` immediately (creating a placeholder if not

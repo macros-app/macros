@@ -116,6 +116,15 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         "set-buffer-tab-tier",
         EditorCommand::SetBufferTabTier,
     );
+    // `(define-mode-tab-tier mode tier)` — register or clear (`""`) a
+    // title-bar visibility tier (`"primary"`, `"companion"`, or `"internal"`)
+    // for all buffers using `mode`, without requiring a custom raster icon.
+    register_binary(
+        reg,
+        queue,
+        "define-mode-tab-tier",
+        EditorCommand::DefineModeTabTier,
+    );
     // `(tab-icon-names)` — return the sorted list of available tab icon names
     // (all built-in canonical names plus registered custom plugin icons).
     reg.register_fn("tab-icon-names", crate::tab_icons::all_icon_names);

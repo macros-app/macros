@@ -38,19 +38,41 @@ impl Editor {
             .collect();
         // Not shown anywhere: switch the selected window to a fresh buffer.
         let current = self.snapshot_active();
-        // Replace any stale buffer of the same name, then install fresh.
+        // Replace any stale buffer of the same name, preserving explicit
+        // per-buffer icon / tab-tier overrides, then install fresh.
+        let mut preserved_tab_icon: Option<String> = None;
+        let mut preserved_tab_tier: Option<crate::tab_icons::PluginTabTier> = None;
         let replaced_ids: Vec<_> = self
             .inactive
             .iter()
             .filter(|d| d.name == name)
-            .map(|d| d.id)
+            .map(|d| {
+                if preserved_tab_icon.is_none() {
+                    preserved_tab_icon = d.tab_icon.clone();
+                }
+                if preserved_tab_tier.is_none() {
+                    preserved_tab_tier = d.tab_tier;
+                }
+                d.id
+            })
             .collect();
         for old_id in replaced_ids {
             self.multiplexer_host_on_buffer_removed(old_id);
         }
         self.inactive.retain(|d| d.name != name);
         self.inactive.push(current);
-        self.install_active(make_special_document(name, &mode, &text));
+        let mut doc = make_special_document(name, &mode, &text);
+        doc.tab_icon = preserved_tab_icon;
+        doc.tab_tier = preserved_tab_tier;
+        self.install_active(doc);
+        if self.local_workspace_tab_count() >= 2 && self.active_workspace_host().is_local() {
+            let tier = super::super::titlebar_menu::doc_tab_tier(&self.active);
+            self.workspace_tabs[self.active_workspace_idx].show_non_primary = !matches!(
+                tier,
+                super::super::titlebar_menu::BufferTabTier::Primary
+                    | super::super::titlebar_menu::BufferTabTier::Placeholder
+            );
+        }
         self.active.line_faces = faces;
         self.move_to(0, cx);
         self.active.modified = false;

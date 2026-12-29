@@ -605,7 +605,20 @@ impl Editor {
             return;
         }
         match self.inactive_index(name) {
-            Some(index) => self.activate(index, deliberate, cx),
+            Some(index) => {
+                self.activate(index, deliberate, cx);
+                if deliberate
+                    && self.local_workspace_tab_count() >= 2
+                    && self.active_workspace_host().is_local()
+                {
+                    let tier = super::super::titlebar_menu::doc_tab_tier(&self.active);
+                    self.workspace_tabs[self.active_workspace_idx].show_non_primary = !matches!(
+                        tier,
+                        super::super::titlebar_menu::BufferTabTier::Primary
+                            | super::super::titlebar_menu::BufferTabTier::Placeholder
+                    );
+                }
+            }
             None => self.echo(format!("No buffer named {name}"), cx),
         }
     }
@@ -1544,6 +1557,7 @@ impl Editor {
         };
         let replacement_id = replacement.id;
         self.install_active(replacement);
+        self.workspace_tabs[self.active_workspace_idx].show_non_primary = false;
         if created_scratch {
             self.multiplexer_host_on_buffer_added(replacement_id);
         }

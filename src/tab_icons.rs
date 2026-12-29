@@ -506,6 +506,8 @@ struct CustomIconRegistry {
     entries: HashMap<u32, CustomIconEntry>,
     /// Registration order (newest last), so later registrations take precedence.
     order: Vec<u32>,
+    /// Explicit mode-to-tab-tier overrides registered via `(define-mode-tab-tier …)`.
+    mode_tiers: HashMap<String, PluginTabTier>,
 }
 
 static CUSTOM_ICON_REGISTRY: OnceLock<RwLock<CustomIconRegistry>> = OnceLock::new();
@@ -830,19 +832,53 @@ fn custom_icon_for_path_or_name(path_or_name: &str) -> Option<TabIcon> {
     None
 }
 
-/// Resolve a plugin-declared tab visibility tier for a buffer from any custom
-/// icon whose `modes`, `buffers`, or `buffer_prefixes` match it.
+/// Register or clear (`None`) an explicit title-bar tab visibility tier for a
+/// major or special mode name (used by `(define-mode-tab-tier …)` so plugins
+/// can opt auxiliary modes down to `companion`/`internal` without needing a
+/// custom raster icon).
+pub fn register_mode_tab_tier(mode: &str, tier: Option<PluginTabTier>) {
+    let norm = normalize_mode_name(mode);
+    if norm.is_empty() {
+        return;
+    }
+    if let Ok(mut reg) = custom_registry().write() {
+        match tier {
+            Some(t) => {
+                reg.mode_tiers.insert(norm, t);
+            }
+            None => {
+                reg.mode_tiers.remove(&norm);
+            }
+        }
+    }
+}
+
+/// Resolve a plugin-declared tab visibility tier for a buffer from any
+/// registered mode tier (`define-mode-tab-tier`) or custom icon whose `modes`,
+/// `buffers`, or `buffer_prefixes` match it.
 pub fn resolve_custom_tab_tier(
     name: &str,
     major_mode: &str,
     special_mode: Option<&str>,
 ) -> Option<PluginTabTier> {
     let reg = custom_registry().read().ok()?;
-    if reg.entries.is_empty() {
+    if reg.entries.is_empty() && reg.mode_tiers.is_empty() {
         return None;
     }
     let sm = special_mode.map(normalize_mode_name);
     let mm = normalize_mode_name(major_mode);
+    if let Some(ref s) = sm
+        && !s.is_empty()
+        && let Some(&tier) = reg.mode_tiers.get(s)
+    {
+        return Some(tier);
+    }
+    if !mm.is_empty()
+        && mm != "fundamental"
+        && let Some(&tier) = reg.mode_tiers.get(&mm)
+    {
+        return Some(tier);
+    }
     let bare_lower = normalize_buffer_name(name).to_ascii_lowercase();
 
     for &id in reg.order.iter().rev() {

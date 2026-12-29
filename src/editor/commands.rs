@@ -1702,6 +1702,26 @@ impl Editor {
                     );
                 }
             }
+            DefineModeTabTier(mode, tier_str) => {
+                let mode_trimmed = mode.trim();
+                let tier_trimmed = tier_str.trim();
+                if mode_trimmed.is_empty() {
+                    self.message("define-mode-tab-tier: mode name cannot be empty", cx);
+                } else if tier_trimmed.is_empty() {
+                    crate::tab_icons::register_mode_tab_tier(mode_trimmed, None);
+                    cx.notify();
+                } else if let Some(tier) = crate::tab_icons::PluginTabTier::parse(tier_trimmed) {
+                    crate::tab_icons::register_mode_tab_tier(mode_trimmed, Some(tier));
+                    cx.notify();
+                } else {
+                    self.message(
+                        format!(
+                            "define-mode-tab-tier: unknown tier \"{tier_trimmed}\" (expected primary, companion, or internal)"
+                        ),
+                        cx,
+                    );
+                }
+            }
             AddHook(mode, function) => {
                 let list = self.hooks.entry(mode).or_default();
                 if !list.contains(&function) {

@@ -4026,6 +4026,7 @@ impl Editor {
             last_pane: None,
             next_pane_id: 1,
             winner: winner::Winner::default(),
+            show_non_primary: choice == "scratch",
         });
 
         if choice == "command"

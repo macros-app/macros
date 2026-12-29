@@ -821,6 +821,9 @@ pub enum EditorCommand {
     /// (`"primary"`, `"companion"`, `"internal"`) on the active (or
     /// quiet-redirected) buffer.
     SetBufferTabTier(String),
+    /// Set or clear (`""`) the title-bar tab visibility tier for a major or
+    /// special mode name (`(define-mode-tab-tier mode tier)`).
+    DefineModeTabTier(String, String),
     Message(String),
     /// Bind a key sequence to a command in a named mode's keymap:
     /// `(define-key "steel" "ctrl-c ctrl-e" "eval-last-sexp")`.
