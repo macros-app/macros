@@ -558,50 +558,56 @@ mod tests {
         assert_eq!(term.take_dirty_rows(), vec![3]);
         assert!(term.dirty_rows().is_empty());
 
-        // 3. Paged ScrollbackRing invariants across edge capacities (0, 1, 3, 64, 65, 200).
+        // 3. Flat page-arena ScrollbackRing invariants across edge capacities (0, 1, 3, 64, 65, 200).
         for cap in [0usize, 1, 3, 64, 65, 200] {
             let mut ring = ScrollbackRing::new(cap);
             let mut expected = VecDeque::<u32>::new();
             for n in 0u32..250 {
-                let mut row = GridRow::new(4, Cell::EMPTY);
+                let mut row = GridRow::new(8, Cell::EMPTY);
                 row.cells[0].codepoint = 'A' as u32 + (n % 26);
                 row.cells[1].codepoint = n;
-                let evicted = ring.push_recycling(row);
+                ring.push_row(&row);
                 if cap == 0 {
-                    assert!(evicted.is_some());
                     assert!(ring.is_empty());
                 } else {
                     if expected.len() == cap {
-                        let old = expected.pop_front().unwrap();
-                        let ev = evicted.expect("should recycle evicted row at capacity");
-                        assert_eq!(ev.cells[1].codepoint, old);
-                    } else {
-                        assert!(evicted.is_none());
+                        expected.pop_front();
                     }
                     expected.push_back(n);
                     assert_eq!(ring.len(), expected.len());
                     assert_eq!(
-                        ring.get(0).unwrap().cells[1].codepoint,
+                        ring.get(0).unwrap().cell(1).unwrap().codepoint,
                         *expected.front().unwrap()
                     );
                     assert_eq!(
-                        ring.get(ring.len() - 1).unwrap().cells[1].codepoint,
+                        ring.get(ring.len() - 1).unwrap().cell(1).unwrap().codepoint,
                         *expected.back().unwrap()
                     );
+                    // Unwrapped rows trim trailing Cell::EMPTY cells in the flat page arena
+                    // while preserving logical column width on materialization.
+                    let expected_stored = if n == 0 { 1 } else { 2 };
+                    assert_eq!(
+                        ring.get(ring.len() - 1).unwrap().cells.len(),
+                        expected_stored
+                    );
+                    assert_eq!(ring.get(ring.len() - 1).unwrap().logical_cols, 8);
                 }
             }
             if cap > 0 {
                 assert_eq!(ring.total_evicted(), 250usize.saturating_sub(cap));
+                assert!(ring.stored_cell_count() <= (cap + 64) * 2);
                 let last_expected = expected.pop_back().unwrap();
                 let popped = ring.pop_last().unwrap();
+                assert_eq!(popped.cells.len(), 8);
                 assert_eq!(popped.cells[1].codepoint, last_expected);
                 assert_eq!(ring.len(), expected.len());
                 for (i, &val) in expected.iter().enumerate() {
-                    assert_eq!(ring.get(i).unwrap().cells[1].codepoint, val);
+                    assert_eq!(ring.get(i).unwrap().cell(1).unwrap().codepoint, val);
                 }
                 ring.clear();
                 assert!(ring.is_empty());
                 assert_eq!(ring.page_count(), 0);
+                assert_eq!(ring.stored_cell_count(), 0);
             }
         }
     }

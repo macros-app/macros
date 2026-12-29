@@ -101,34 +101,6 @@ impl GridRow {
         self.command_start_col = None;
     }
 
-    /// Zero-allocation placeholder row used when taking ownership out of a page slot.
-    const fn empty_stub() -> Self {
-        Self {
-            cells: Vec::new(),
-            is_wrapped: false,
-            dirty: false,
-            line_size: LineSize::Single,
-            prompt_mark: None,
-            command_exit_code: None,
-            command_executed: false,
-            command_start_col: None,
-        }
-    }
-
-    /// Reuses this row's existing `Vec<Cell>` allocation for a fresh viewport row of width `cols`.
-    pub(crate) fn reuse(&mut self, cols: usize, fill: Cell) {
-        let target = cols.max(1);
-        self.cells.clear();
-        self.cells.resize(target, fill);
-        self.is_wrapped = false;
-        self.dirty = true;
-        self.line_size = LineSize::Single;
-        self.prompt_mark = None;
-        self.command_exit_code = None;
-        self.command_executed = false;
-        self.command_start_col = None;
-    }
-
     /// Number of usable logical columns on this row (`cols / 2` for double-width/height lines).
     #[inline(always)]
     pub fn effective_cols(&self) -> usize {
@@ -136,6 +108,37 @@ impl GridRow {
             (self.cells.len() / 2).max(1)
         } else {
             self.cells.len()
+        }
+    }
+
+    /// Borrows this viewport row as a zero-copy [`RowRef`].
+    #[inline(always)]
+    pub fn as_row_ref(&self) -> RowRef<'_> {
+        RowRef {
+            cells: &self.cells,
+            logical_cols: self.cells.len(),
+            is_wrapped: self.is_wrapped,
+            dirty: self.dirty,
+            line_size: self.line_size,
+            prompt_mark: self.prompt_mark,
+            command_exit_code: self.command_exit_code,
+            command_executed: self.command_executed,
+            command_start_col: self.command_start_col,
+        }
+    }
+
+    /// Borrows this viewport row mutably as a zero-copy [`RowRefMut`].
+    #[inline(always)]
+    pub fn as_row_ref_mut(&mut self) -> RowRefMut<'_> {
+        RowRefMut {
+            cells: &mut self.cells,
+            is_wrapped: &mut self.is_wrapped,
+            dirty: &mut self.dirty,
+            line_size: &mut self.line_size,
+            prompt_mark: &mut self.prompt_mark,
+            command_exit_code: &mut self.command_exit_code,
+            command_executed: &mut self.command_executed,
+            command_start_col: &mut self.command_start_col,
         }
     }
 
@@ -173,14 +176,90 @@ impl GridRow {
         graphemes: &GraphemeTable,
         trim_trailing_spaces: bool,
     ) -> String {
-        if self.cells.is_empty() {
+        self.as_row_ref()
+            .plain_text(col_range, graphemes, trim_trailing_spaces)
+    }
+
+    /// Extracts plain UTF-8 text from this row alongside a `char_idx -> grid_col` table
+    /// so wide characters (2 grid columns, 1 char) map accurately to grid column offsets.
+    pub fn plain_text_with_cols(&self, graphemes: &GraphemeTable) -> (String, Vec<usize>) {
+        self.as_row_ref().plain_text_with_cols(graphemes)
+    }
+}
+
+/// Zero-copy borrowed view of a terminal row backed either by a contiguous [`ScrollbackRing`]
+/// page arena or a live viewport [`GridRow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowRef<'a> {
+    /// Stored cells for this row (trailing [`Cell::EMPTY`] cells may be elided on unwrapped
+    /// scrollback rows; use [`Self::cell`] for full `0..logical_cols` access).
+    pub cells: &'a [Cell],
+    /// Logical column width of this row.
+    pub logical_cols: usize,
+    pub is_wrapped: bool,
+    pub dirty: bool,
+    pub line_size: LineSize,
+    pub prompt_mark: Option<PromptMark>,
+    pub command_exit_code: Option<i32>,
+    pub command_executed: bool,
+    pub command_start_col: Option<usize>,
+}
+
+impl RowRef<'_> {
+    /// Returns the cell at `col` (`0..logical_cols`), synthesizing [`Cell::EMPTY`] for elided
+    /// trailing default-empty cells.
+    #[inline(always)]
+    pub fn cell(&self, col: usize) -> Option<Cell> {
+        if col >= self.logical_cols {
+            return None;
+        }
+        Some(self.cells.get(col).copied().unwrap_or(Cell::EMPTY))
+    }
+
+    /// Returns the number of cells excluding trailing empty cells.
+    #[inline]
+    pub fn trimmed_len(&self) -> usize {
+        let mut end = self.cells.len();
+        while end > 0 && self.cells[end - 1].is_empty() {
+            end -= 1;
+        }
+        end
+    }
+
+    /// Materializes a standalone owned [`GridRow`] padded to `logical_cols`.
+    pub fn to_grid_row(&self) -> GridRow {
+        let target = self.logical_cols.max(self.cells.len());
+        let mut cells = Vec::with_capacity(target);
+        cells.extend_from_slice(self.cells);
+        cells.resize(target, Cell::EMPTY);
+        GridRow {
+            cells,
+            is_wrapped: self.is_wrapped,
+            dirty: self.dirty,
+            line_size: self.line_size,
+            prompt_mark: self.prompt_mark,
+            command_exit_code: self.command_exit_code,
+            command_executed: self.command_executed,
+            command_start_col: self.command_start_col,
+        }
+    }
+
+    /// Extracts plain UTF-8 text from this row (or an inclusive sub-range of columns), combining
+    /// [`GraphemeTable`] clusters and skipping wide-character trailing spacers.
+    pub fn plain_text(
+        &self,
+        col_range: Option<std::ops::RangeInclusive<usize>>,
+        graphemes: &GraphemeTable,
+        trim_trailing_spaces: bool,
+    ) -> String {
+        if self.logical_cols == 0 {
             return String::new();
         }
         let (lo, hi) = match col_range {
             Some(range) => {
                 let lo = *range.start();
-                let hi = (*range.end()).min(self.cells.len() - 1);
-                if lo > hi || lo >= self.cells.len() {
+                let hi = (*range.end()).min(self.logical_cols - 1);
+                if lo > hi || lo >= self.logical_cols {
                     return String::new();
                 }
                 (lo, hi)
@@ -195,7 +274,8 @@ impl GridRow {
         };
 
         let mut out = String::with_capacity(hi - lo + 1);
-        for cell in &self.cells[lo..=hi] {
+        for c in lo..=hi {
+            let cell = self.cells.get(c).copied().unwrap_or(Cell::EMPTY);
             if cell.is_wide_spacer() || cell.is_scaled_spacer() || cell.is_scaled_lead() {
                 continue;
             }
@@ -249,16 +329,151 @@ impl GridRow {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ScrollbackPage {
-    rows: Vec<GridRow>,
+/// Zero-copy mutable view of a terminal row backed either by a [`ScrollbackRing`] page or a live
+/// viewport [`GridRow`].
+#[derive(Debug)]
+pub struct RowRefMut<'a> {
+    pub cells: &'a mut [Cell],
+    pub is_wrapped: &'a mut bool,
+    pub dirty: &'a mut bool,
+    pub line_size: &'a mut LineSize,
+    pub prompt_mark: &'a mut Option<PromptMark>,
+    pub command_exit_code: &'a mut Option<i32>,
+    pub command_executed: &'a mut bool,
+    pub command_start_col: &'a mut Option<usize>,
 }
 
-/// O(1) page-chunked circular ring buffer storing terminal scrollback history with bounded memory.
+/// Compact per-row metadata header stored alongside a contiguous cell arena inside [`ScrollbackPage`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RowMeta {
+    cell_offset: u32,
+    cell_len: u16,
+    logical_cols: u16,
+    line_size: LineSize,
+    is_wrapped: bool,
+    dirty: bool,
+    prompt_mark: Option<PromptMark>,
+    command_exit_code: Option<i32>,
+    command_executed: bool,
+    command_start_col: Option<usize>,
+}
+
+/// Contiguous page arena storing up to `SCROLLBACK_PAGE_ROWS` scrollback rows in a single flat
+/// `Vec<Cell>` allocation (eliminating per-row heap allocations and enabling sequential cache
+/// streaming during search, reflow, and table compaction).
+#[derive(Debug, Clone)]
+struct ScrollbackPage {
+    cells: Vec<Cell>,
+    meta: Vec<RowMeta>,
+}
+
+impl ScrollbackPage {
+    fn with_capacity(row_cap: usize, cols_hint: usize) -> Self {
+        Self {
+            cells: Vec::with_capacity(row_cap.saturating_mul(cols_hint.min(128))),
+            meta: Vec::with_capacity(row_cap),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cells.clear();
+        self.meta.clear();
+    }
+
+    fn push_row(&mut self, row: &GridRow) {
+        let logical_cols = row.cells.len();
+        // Trim trailing default-empty cells on unwrapped rows to save scrollback memory while
+        // preserving BCE non-default backgrounds and full wrapped-row spans.
+        let stored_len = if row.is_wrapped {
+            logical_cols
+        } else {
+            let mut end = logical_cols;
+            while end > 0 && row.cells[end - 1] == Cell::EMPTY {
+                end -= 1;
+            }
+            end
+        };
+        let stored_len = stored_len.min(u16::MAX as usize);
+        let cell_offset = self.cells.len() as u32;
+        if stored_len > 0 {
+            self.cells.extend_from_slice(&row.cells[..stored_len]);
+        }
+        self.meta.push(RowMeta {
+            cell_offset,
+            cell_len: stored_len as u16,
+            logical_cols: logical_cols.min(u16::MAX as usize) as u16,
+            line_size: row.line_size,
+            is_wrapped: row.is_wrapped,
+            dirty: row.dirty,
+            prompt_mark: row.prompt_mark,
+            command_exit_code: row.command_exit_code,
+            command_executed: row.command_executed,
+            command_start_col: row.command_start_col,
+        });
+    }
+
+    #[inline(always)]
+    fn row_ref(&self, slot: usize) -> Option<RowRef<'_>> {
+        let m = self.meta.get(slot)?;
+        let start = m.cell_offset as usize;
+        let end = start + m.cell_len as usize;
+        Some(RowRef {
+            cells: &self.cells[start..end],
+            logical_cols: m.logical_cols as usize,
+            is_wrapped: m.is_wrapped,
+            dirty: m.dirty,
+            line_size: m.line_size,
+            prompt_mark: m.prompt_mark,
+            command_exit_code: m.command_exit_code,
+            command_executed: m.command_executed,
+            command_start_col: m.command_start_col,
+        })
+    }
+
+    #[inline(always)]
+    fn row_ref_mut(&mut self, slot: usize) -> Option<RowRefMut<'_>> {
+        let m = self.meta.get_mut(slot)?;
+        let start = m.cell_offset as usize;
+        let end = start + m.cell_len as usize;
+        Some(RowRefMut {
+            cells: &mut self.cells[start..end],
+            is_wrapped: &mut m.is_wrapped,
+            dirty: &mut m.dirty,
+            line_size: &mut m.line_size,
+            prompt_mark: &mut m.prompt_mark,
+            command_exit_code: &mut m.command_exit_code,
+            command_executed: &mut m.command_executed,
+            command_start_col: &mut m.command_start_col,
+        })
+    }
+
+    fn pop_row(&mut self) -> Option<GridRow> {
+        let m = self.meta.pop()?;
+        let start = m.cell_offset as usize;
+        let end = start + m.cell_len as usize;
+        let target = (m.logical_cols as usize).max(m.cell_len as usize);
+        let mut cells = Vec::with_capacity(target);
+        cells.extend_from_slice(&self.cells[start..end]);
+        cells.resize(target, Cell::EMPTY);
+        self.cells.truncate(start);
+        Some(GridRow {
+            cells,
+            is_wrapped: m.is_wrapped,
+            dirty: m.dirty,
+            line_size: m.line_size,
+            prompt_mark: m.prompt_mark,
+            command_exit_code: m.command_exit_code,
+            command_executed: m.command_executed,
+            command_start_col: m.command_start_col,
+        })
+    }
+}
+
+/// O(1) flat page-arena circular ring buffer storing terminal scrollback history with bounded memory.
 ///
-/// Rows are grouped into fixed-size pages (`64` rows/page) in a [`VecDeque`] so growth up to
-/// 1M+ scrollback lines never triggers giant contiguous `Vec` reallocations, `clear()` releases
-/// memory immediately, and evictions recycle evicted [`GridRow`] cell buffers back to the screen.
+/// Each page stores up to `64` rows in a single contiguous `Vec<Cell>` arena alongside a compact
+/// `Vec<RowMeta>`, eliminating per-row heap allocations, trimming trailing default-empty cells on
+/// unwrapped rows, and recycling evicted pages without hitting the allocator at steady state.
 #[derive(Debug, Clone)]
 pub struct ScrollbackRing {
     pages: VecDeque<ScrollbackPage>,
@@ -329,31 +544,27 @@ impl ScrollbackRing {
         self.pages.len()
     }
 
-    /// Pushes a row scrolled off the top of the viewport in O(1) time.
-    pub fn push(&mut self, row: GridRow) {
-        let _ = self.push_recycling(row);
+    /// Total number of [`Cell`]s currently stored across all live scrollback page arenas.
+    pub fn stored_cell_count(&self) -> usize {
+        self.pages.iter().map(|p| p.cells.len()).sum()
     }
 
-    /// Pushes `row` in O(1) time, returning the evicted oldest [`GridRow`] when at capacity so
-    /// the caller can reuse its `Vec<Cell>` allocation without hitting the allocator.
-    pub fn push_recycling(&mut self, row: GridRow) -> Option<GridRow> {
+    /// Pushes a row scrolled off the top of the viewport into the contiguous page arena in O(1)
+    /// time without taking ownership of `row`'s `Vec<Cell>` buffer.
+    pub fn push_row(&mut self, row: &GridRow) {
         if self.capacity == 0 {
-            return Some(row);
+            return;
         }
-        let mut evicted = None;
         if self.count >= self.capacity
-            && let Some(front) = self.pages.front_mut()
+            && let Some(front) = self.pages.front()
         {
-            evicted = Some(std::mem::replace(
-                &mut front.rows[self.head_offset],
-                GridRow::empty_stub(),
-            ));
+            let front_len = front.meta.len();
             self.head_offset += 1;
             self.count -= 1;
             self.total_evicted = self.total_evicted.saturating_add(1);
-            if self.head_offset >= front.rows.len() {
+            if self.head_offset >= front_len {
                 if let Some(mut old_page) = self.pages.pop_front() {
-                    old_page.rows.clear();
+                    old_page.clear();
                     if self.free_page.is_none() {
                         self.free_page = Some(old_page);
                     }
@@ -365,32 +576,39 @@ impl ScrollbackRing {
         let need_new_page = self
             .pages
             .back()
-            .is_none_or(|p| p.rows.len() >= SCROLLBACK_PAGE_ROWS);
+            .is_none_or(|p| p.meta.len() >= SCROLLBACK_PAGE_ROWS);
         if need_new_page {
-            let mut page = self.free_page.take().unwrap_or_else(|| ScrollbackPage {
-                rows: Vec::with_capacity(SCROLLBACK_PAGE_ROWS.min(self.capacity)),
+            let mut page = self.free_page.take().unwrap_or_else(|| {
+                ScrollbackPage::with_capacity(
+                    SCROLLBACK_PAGE_ROWS.min(self.capacity),
+                    row.cells.len(),
+                )
             });
-            page.rows.clear();
-            page.rows.push(row);
+            page.clear();
+            page.push_row(row);
             self.pages.push_back(page);
         } else if let Some(back) = self.pages.back_mut() {
-            back.rows.push(row);
+            back.push_row(row);
         }
         self.count += 1;
-        evicted
     }
 
-    /// Pops the most recently pushed scrollback row.
+    /// Pushes an owned row into the scrollback ring in O(1) time.
+    pub fn push(&mut self, row: GridRow) {
+        self.push_row(&row);
+    }
+
+    /// Pops the most recently pushed scrollback row, materializing it as an owned [`GridRow`].
     pub fn pop_last(&mut self) -> Option<GridRow> {
         if self.count == 0 {
             return None;
         }
-        let row = self.pages.back_mut()?.rows.pop()?;
+        let row = self.pages.back_mut()?.pop_row()?;
         self.count -= 1;
         if self.count == 0 {
             self.pages.clear();
             self.head_offset = 0;
-        } else if self.pages.back().is_some_and(|p| p.rows.is_empty()) {
+        } else if self.pages.back().is_some_and(|p| p.meta.is_empty()) {
             self.pages.pop_back();
         }
         Some(row)
@@ -404,46 +622,55 @@ impl ScrollbackRing {
     }
 
     /// Logical index `0` is the oldest scrollback row; `len() - 1` is the newest row right above
-    /// the live viewport.
+    /// the live viewport. Returns a zero-copy [`RowRef`] into the page arena.
     #[inline(always)]
-    pub fn get(&self, index: usize) -> Option<&GridRow> {
+    pub fn get(&self, index: usize) -> Option<RowRef<'_>> {
         if index >= self.count {
             return None;
         }
         let abs = self.head_offset + index;
         let page_idx = abs / SCROLLBACK_PAGE_ROWS;
         let slot = abs % SCROLLBACK_PAGE_ROWS;
-        self.pages.get(page_idx)?.rows.get(slot)
+        self.pages.get(page_idx)?.row_ref(slot)
     }
 
+    /// Mutable zero-copy view of scrollback row `index`.
     #[inline(always)]
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut GridRow> {
+    pub fn get_mut(&mut self, index: usize) -> Option<RowRefMut<'_>> {
         if index >= self.count {
             return None;
         }
         let abs = self.head_offset + index;
         let page_idx = abs / SCROLLBACK_PAGE_ROWS;
         let slot = abs % SCROLLBACK_PAGE_ROWS;
-        self.pages.get_mut(page_idx)?.rows.get_mut(slot)
+        self.pages.get_mut(page_idx)?.row_ref_mut(slot)
     }
 
+    /// Materializes all live scrollback rows as owned [`GridRow`]s in chronological order.
     pub fn all_rows(&self) -> Vec<GridRow> {
         let mut out = Vec::with_capacity(self.count);
         for (p_idx, page) in self.pages.iter().enumerate() {
             let start = if p_idx == 0 { self.head_offset } else { 0 };
-            for row in &page.rows[start..] {
-                out.push(row.clone());
+            for slot in start..page.meta.len() {
+                if let Some(r) = page.row_ref(slot) {
+                    out.push(r.to_grid_row());
+                }
             }
         }
         out
     }
 
-    /// Visits every live scrollback row mutably in chronological order.
-    pub fn for_each_mut(&mut self, mut f: impl FnMut(&mut GridRow)) {
+    /// Streams over every live contiguous cell slice across all scrollback pages in chronological
+    /// order (one contiguous slice per page, zero per-row pointer chasing).
+    pub fn for_each_cells_mut(&mut self, mut f: impl FnMut(&mut [Cell])) {
         for (p_idx, page) in self.pages.iter_mut().enumerate() {
-            let start = if p_idx == 0 { self.head_offset } else { 0 };
-            for row in &mut page.rows[start..] {
-                f(row);
+            let start_slot = if p_idx == 0 { self.head_offset } else { 0 };
+            let Some(first_meta) = page.meta.get(start_slot) else {
+                continue;
+            };
+            let start_cell = first_meta.cell_offset as usize;
+            if start_cell < page.cells.len() {
+                f(&mut page.cells[start_cell..]);
             }
         }
     }
@@ -649,23 +876,23 @@ impl ScreenBuffer {
     }
 
     /// Reads a row by absolute line index (`0..scrollback.len()` = history,
-    /// `scrollback.len()..total_lines()` = live viewport).
-    pub fn row_at_absolute_line(&self, line: usize) -> Option<&GridRow> {
+    /// `scrollback.len()..total_lines()` = live viewport) as a zero-copy [`RowRef`].
+    pub fn row_at_absolute_line(&self, line: usize) -> Option<RowRef<'_>> {
         let sb = self.scrollback.len();
         if line < sb {
             self.scrollback.get(line)
         } else {
-            self.lines.get(line - sb)
+            self.lines.get(line - sb).map(GridRow::as_row_ref)
         }
     }
 
-    /// Mutable access to a row by absolute line index.
-    pub fn row_at_absolute_line_mut(&mut self, line: usize) -> Option<&mut GridRow> {
+    /// Mutable zero-copy access to a row by absolute line index.
+    pub fn row_at_absolute_line_mut(&mut self, line: usize) -> Option<RowRefMut<'_>> {
         let sb = self.scrollback.len();
         if line < sb {
             self.scrollback.get_mut(line)
         } else {
-            self.lines.get_mut(line - sb)
+            self.lines.get_mut(line - sb).map(GridRow::as_row_ref_mut)
         }
     }
 
@@ -731,20 +958,10 @@ impl ScreenBuffer {
         let mut pushed = 0;
 
         if is_full_horizontal {
-            if push_to_history {
-                let has_cap = self.scrollback.capacity() > 0;
+            if push_to_history && self.scrollback.capacity() > 0 {
                 for i in 0..actual {
-                    if has_cap {
-                        let row =
-                            std::mem::replace(&mut self.lines[top + i], GridRow::empty_stub());
-                        if let Some(mut recycled) = self.scrollback.push_recycling(row) {
-                            recycled.reuse(self.cols, fill);
-                            self.lines[top + i] = recycled;
-                        } else {
-                            self.lines[top + i] = GridRow::new(self.cols, fill);
-                        }
-                        pushed += 1;
-                    }
+                    self.scrollback.push_row(&self.lines[top + i]);
+                    pushed += 1;
                 }
             }
             if actual < region_height {

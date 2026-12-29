@@ -219,25 +219,25 @@ impl TerminalSelection {
             let Some(row) = screen.row_at_absolute_line(line_idx) else {
                 continue;
             };
-            if row.cells.is_empty() {
+            if row.logical_cols == 0 {
                 continue;
             }
             let (col_start, col_end_opt) = match self.mode {
                 SelectionMode::Line => {
                     let end = if row.is_wrapped {
-                        Some(row.cells.len() - 1)
+                        Some(row.logical_cols - 1)
                     } else {
                         row.trimmed_len().checked_sub(1)
                     };
                     (0, end)
                 }
-                SelectionMode::Block => (s.col, Some(e.col.min(row.cells.len() - 1))),
+                SelectionMode::Block => (s.col, Some(e.col.min(row.logical_cols - 1))),
                 SelectionMode::Character | SelectionMode::Word => {
                     let c0 = if line_idx == s.line { s.col } else { 0 };
                     let c1 = if line_idx == e.line {
-                        Some(e.col.min(row.cells.len() - 1))
+                        Some(e.col.min(row.logical_cols - 1))
                     } else if row.is_wrapped {
-                        Some(row.cells.len() - 1)
+                        Some(row.logical_cols - 1)
                     } else {
                         row.trimmed_len().checked_sub(1)
                     };
@@ -247,7 +247,7 @@ impl TerminalSelection {
 
             if let Some(col_end) = col_end_opt
                 && col_start <= col_end
-                && col_start < row.cells.len()
+                && col_start < row.logical_cols
             {
                 let trim =
                     self.mode == SelectionMode::Block || !row.is_wrapped || line_idx == e.line;
@@ -270,17 +270,17 @@ impl TerminalSelection {
         let Some(row) = screen.row_at_absolute_line(point.line) else {
             return Self::new(point, point, SelectionMode::Word);
         };
-        if row.cells.is_empty() {
+        if row.logical_cols == 0 {
             return Self::new(point, point, SelectionMode::Word);
         }
-        let col = point.col.min(row.cells.len() - 1);
+        let col = point.col.min(row.logical_cols - 1);
 
         let cell_class = |c: usize| -> u8 {
             let mut idx = c;
-            if row.cells[idx].is_wide_spacer() && idx > 0 {
+            if row.cell(idx).is_some_and(crate::cell::Cell::is_wide_spacer) && idx > 0 {
                 idx -= 1;
             }
-            let cell = row.cells[idx];
+            let cell = row.cell(idx).unwrap_or(crate::cell::Cell::EMPTY);
             if cell.is_empty() {
                 return 0;
             }
@@ -304,7 +304,7 @@ impl TerminalSelection {
             start_col -= 1;
         }
         let mut end_col = col;
-        while end_col + 1 < row.cells.len() && cell_class(end_col + 1) == target_class {
+        while end_col + 1 < row.logical_cols && cell_class(end_col + 1) == target_class {
             end_col += 1;
         }
         Self::new(

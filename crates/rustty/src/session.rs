@@ -459,8 +459,11 @@ impl TerminalSession {
     }
 
     pub fn row_at_absolute_line(&self, line: usize) -> Option<GridRow> {
-        self.inner
-            .with_terminal_locked(|t| t.active_screen().row_at_absolute_line(line).cloned())
+        self.inner.with_terminal_locked(|t| {
+            t.active_screen()
+                .row_at_absolute_line(line)
+                .map(|r| r.to_grid_row())
+        })
     }
 
     pub fn total_lines(&self) -> usize {

@@ -560,7 +560,7 @@ impl Terminal {
                 let pos = start + i;
                 if pos < avail_s0 {
                     if let Some(row) = self.primary_screen.scrollback.get(pos) {
-                        lines.push(row.clone());
+                        lines.push(row.to_grid_row());
                     } else {
                         lines.push(GridRow::new(cols, Cell::EMPTY));
                     }
@@ -599,7 +599,7 @@ impl Terminal {
             let mut out = Vec::with_capacity(scr.rows());
             for i in 0..scr.rows() {
                 if let Some(row) = scr.row_at_absolute_line(start + i) {
-                    out.push(row.clone());
+                    out.push(row.to_grid_row());
                 } else {
                     out.push(GridRow::new(scr.cols(), Cell::EMPTY));
                 }
@@ -926,7 +926,7 @@ impl Terminal {
             let Some(row) = scr.row_at_absolute_line(idx) else {
                 continue;
             };
-            out.push_str(&self.row_plain_text(row));
+            out.push_str(&row.plain_text(None, &self.graphemes, true));
             if idx + 1 < hi && !row.is_wrapped {
                 out.push('\n');
             }
@@ -1070,7 +1070,7 @@ impl Terminal {
         let row = scr.row_at_absolute_line(abs_line)?;
         let start_col = row.command_start_col?;
         let mut out = String::new();
-        if start_col < row.cells.len() {
+        if start_col < row.logical_cols {
             let trimmed = row.trimmed_len();
             if trimmed > start_col {
                 out.push_str(&row.plain_text(
@@ -1263,6 +1263,13 @@ impl Terminal {
                           new_scaled: &mut ScaledTextTable,
                           grapheme_map: &mut FxHashMap<u32, u32>,
                           scaled_map: &mut FxHashMap<u32, u32>| {
+            if cell.style_id == 0
+                && cell.hyperlink_id == 0
+                && !cell.flags.contains(CellFlags::HAS_GRAPHEME)
+                && !cell.is_scaled_lead()
+            {
+                return;
+            }
             if cell.style_id != 0 {
                 let s = old_styles.get(cell.style_id);
                 cell.style_id = new_styles.intern(s);
@@ -1309,8 +1316,8 @@ impl Terminal {
                             new_scaled: &mut ScaledTextTable,
                             grapheme_map: &mut FxHashMap<u32, u32>,
                             scaled_map: &mut FxHashMap<u32, u32>| {
-            scr.scrollback.for_each_mut(|row| {
-                for cell in &mut row.cells {
+            scr.scrollback.for_each_cells_mut(|cells| {
+                for cell in cells {
                     remap_cell(
                         cell,
                         old_styles,

@@ -46,8 +46,8 @@ pub use cell::{Cell, CellFlags, CowTable, GraphemeTable, Hyperlink, HyperlinkTab
 pub use config::{ClipboardPolicy, ShellCommand, TerminalConfiguration, TerminalTheme};
 pub use event::{ProgressState, ShellEnv, TerminalEvent, TerminalObservation};
 pub use grid::{
-    Charset, CharsetState, CursorShape, CursorState, GridRow, LineSize, PromptMark, SavedCursor,
-    ScreenBuffer, ScrollbackRing,
+    Charset, CharsetState, CursorShape, CursorState, GridRow, LineSize, PromptMark, RowRef,
+    RowRefMut, SavedCursor, ScreenBuffer, ScrollbackRing,
 };
 pub use input::{
     InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, KittyKeyboardStack,

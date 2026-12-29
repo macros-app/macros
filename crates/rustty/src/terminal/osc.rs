@@ -512,11 +512,11 @@ impl Terminal {
                     // row, storing it on the previous prompt avoids losing it when `133;A` fires).
                     for line in (0..=abs).rev() {
                         if let Some(prev) = scr.row_at_absolute_line_mut(line)
-                            && prev.prompt_mark == Some(PromptMark::PromptStart)
+                            && *prev.prompt_mark == Some(PromptMark::PromptStart)
                         {
                             if prev.command_exit_code.is_none() {
-                                prev.command_exit_code = exit_code;
-                                prev.dirty = true;
+                                *prev.command_exit_code = exit_code;
+                                *prev.dirty = true;
                             }
                             break;
                         }
