@@ -23,9 +23,9 @@ use crate::multiplexer::config::{AuthPolicyKind, TransportMode, load_config};
 use crate::multiplexer::ot::{RevisionLog, apply_edits_to_buffer};
 use crate::multiplexer::protocol::{
     BufferSummary, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta, GridMutation,
-    GridSheetMeta, GridViewportData, ServerMsg, TextMeta, ViewportHint, WireCellStyle,
-    WireGridCell, WireTermDelta, WireTermImagePlacement, WireTermPromptMark, WireTermRow,
-    WireTermSearchMatch, WireTermSnapshot,
+    GridSheetMeta, GridViewportData, ServerMsg, TextMeta, UploadResponse, ViewportHint,
+    WireCellStyle, WireGridCell, WireTermDelta, WireTermImagePlacement, WireTermPromptMark,
+    WireTermRow, WireTermSearchMatch, WireTermSnapshot,
 };
 use crate::multiplexer::server::{
     MultiplexerBackend, MultiplexerHub, MultiplexerServer, new_session_id,
@@ -39,8 +39,9 @@ use crate::multiplexer::transport::local_https::LocalHttpsTransport;
 use crate::multiplexer::transport::tailnet::{TailnetConfig, TailnetTransport};
 use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport, TransportStatus};
 use crate::multiplexer::{
-    AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, MAX_EDIT_BYTES,
-    PeerPermissions, TerminalResizePolicy, is_excluded_buffer, multiplexer_state_dir, random_hex,
+    AccessLevel, BufferId, BufferKind, ClientId, DEFAULT_EXCLUDE_PATTERNS, HOST_CLIENT_ID,
+    MAX_EDIT_BYTES, PeerPermissions, TerminalResizePolicy, is_excluded_buffer,
+    multiplexer_state_dir, random_hex,
 };
 
 static DAEMON_STOP: AtomicBool = AtomicBool::new(false);
@@ -648,6 +649,8 @@ pub struct SessionCore {
     pub resize_policy: TerminalResizePolicy,
     pub docs: HashMap<BufferId, HeadlessDoc>,
     pub blobs: HashMap<String, Vec<u8>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub uploads_dir_override: Option<PathBuf>,
     next_id: BufferId,
 }
 
@@ -664,6 +667,7 @@ impl SessionCore {
             resize_policy: TerminalResizePolicy::Active,
             docs: HashMap::new(),
             blobs: HashMap::new(),
+            uploads_dir_override: None,
             next_id: 1,
         };
         core.add_text_buffer("*scratch*".into(), None, String::new(), "fundamental");
@@ -1050,10 +1054,208 @@ fn guess_mode(path: &Path) -> &'static str {
     }
 }
 
+/// Collect content-addressed image blobs referenced by Markdown image blocks
+/// in a headless daemon Writer (`prose-mode`) buffer.
+fn collect_daemon_prose_images(
+    text: &str,
+    doc_path: Option<&Path>,
+    blobs: &mut HashMap<String, Vec<u8>>,
+) -> HashMap<String, String> {
+    use sha2::Digest as _;
+    let mut prose_images = HashMap::new();
+    let parsed = crate::prose::parse::parse_markdown(text);
+    for block in parsed.blocks {
+        let crate::prose::parse::ProseBlock::Image { src, .. } = block else {
+            continue;
+        };
+        if prose_images.contains_key(&src) {
+            continue;
+        }
+        let Some(resolved) = crate::prose::image::resolve_image_path(doc_path, &src) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&resolved) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > crate::multiplexer::protocol::MAX_UPLOAD_BYTES as u64 {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&resolved) {
+            let sha = crate::util::hex_encode(sha2::Sha256::digest(&bytes));
+            if blobs.len() >= 64 && !blobs.contains_key(&sha) {
+                blobs.clear();
+            }
+            blobs.entry(sha.clone()).or_insert(bytes);
+            prose_images.insert(src, sha);
+        }
+    }
+    prose_images
+}
+
 /// [`MultiplexerBackend`] backed directly by a thread-safe headless [`SessionCore`].
 pub struct HeadlessMultiplexerBackend {
     pub core: Arc<Mutex<SessionCore>>,
     pub hub: Arc<MultiplexerHub>,
+}
+
+impl HeadlessMultiplexerBackend {
+    fn save_daemon_buffer(&self, buf_id: BufferId, new_path: Option<&str>) -> Vec<ServerMsg> {
+        let (path, data, saved_rev, relocated_snapshot) = {
+            let mut core = self.core.lock().unwrap();
+            let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
+            if !allowed {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::BufferNotFound,
+                    message: format!("buffer {buf_id} not found"),
+                    client_op_id: None,
+                }];
+            }
+            if let Some(raw_target) = new_path {
+                let trimmed = raw_target.trim();
+                if trimmed.is_empty() {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: "save path cannot be empty".into(),
+                        client_op_id: None,
+                    }];
+                }
+                let mut target = PathBuf::from(crate::util::expand_tilde(trimmed));
+                let cur_name = core.docs[&buf_id].name.clone();
+                if trimmed.ends_with('/') || target.is_dir() {
+                    target.push(&cur_name);
+                }
+                let base = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| cur_name.clone());
+                let path_str = target.to_string_lossy();
+                if is_excluded_buffer(&base, Some(&path_str), &core.exclude_patterns) {
+                    return vec![ServerMsg::Error {
+                        code: ErrorCode::Forbidden,
+                        message: format!("path '{}' is excluded by host policy", target.display()),
+                        client_op_id: None,
+                    }];
+                }
+                let doc = core.docs.get_mut(&buf_id).unwrap();
+                doc.path = Some(target);
+                doc.name = base;
+            }
+            let Some(path) = core.docs[&buf_id].path.clone() else {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "buffer has no visited file path".into(),
+                    client_op_id: None,
+                }];
+            };
+
+            let is_prose = matches!(
+                core.docs[&buf_id].major_mode.as_str(),
+                "prose-mode" | "prose" | "writer-mode" | "writer"
+            );
+            let mut relocated_any = false;
+            if is_prose {
+                let staged_root = core
+                    .uploads_dir_override
+                    .clone()
+                    .unwrap_or_else(|| super::multiplexer_cache_dir().join("uploads"));
+                let text = core.docs[&buf_id].buffer.full_text();
+                let (updated, relocated) = crate::prose::image::relocate_staged_images_in_markdown(
+                    &text,
+                    &staged_root,
+                    &path,
+                    crate::prose::image::DEFAULT_PROSE_IMAGE_DIR,
+                );
+                if !relocated.is_empty() {
+                    relocated_any = true;
+                    let doc = core.docs.get_mut(&buf_id).unwrap();
+                    let len = doc.buffer.len();
+                    doc.buffer.replace(0..len, &updated);
+                    doc.rev_log.push_full_replace(HOST_CLIENT_ID);
+                    for r in &relocated {
+                        if let Ok(bytes) = std::fs::read(&r.dest_path) {
+                            core.blobs.entry(r.sha256.clone()).or_insert(bytes);
+                        }
+                    }
+                }
+            }
+
+            let doc = &core.docs[&buf_id];
+            let data = if let Some(grid) = doc.grid.as_deref() {
+                match grid.to_save_bytes() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return vec![ServerMsg::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: e,
+                            client_op_id: None,
+                        }];
+                    }
+                }
+            } else if let Some(hex) = &doc.hex_bytes {
+                hex.clone()
+            } else {
+                doc.buffer.full_text().into_bytes()
+            };
+            let saved_rev = doc.rev_log.current_rev();
+            let snapshot = if relocated_any || new_path.is_some() {
+                let text = doc.buffer.full_text();
+                let name = doc.name.clone();
+                let path_s = doc.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let major_mode = doc.major_mode.clone();
+                let read_only = doc.read_only;
+                let prose_images = if is_prose {
+                    collect_daemon_prose_images(&text, Some(&path), &mut core.blobs)
+                } else {
+                    HashMap::new()
+                };
+                Some(ServerMsg::TextSnapshot {
+                    buf_id,
+                    rev: saved_rev,
+                    text,
+                    meta: Box::new(TextMeta {
+                        name,
+                        path: path_s,
+                        major_mode,
+                        minor_modes: vec![],
+                        modified: false,
+                        read_only,
+                        special_mode: None,
+                        narrow: None,
+                        locals: HashMap::new(),
+                    }),
+                    decorations: Box::new(DecorationState {
+                        prose_images,
+                        ..Default::default()
+                    }),
+                })
+            } else {
+                None
+            };
+            (path, data, saved_rev, snapshot)
+        };
+        if let Err(e) = write_file_atomic(&path, &data) {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::Internal,
+                message: format!("save {}: {e}", path.display()),
+                client_op_id: None,
+            }];
+        }
+        let summary = {
+            let mut core = self.core.lock().unwrap();
+            let Some(doc) = core.docs.get_mut(&buf_id) else {
+                return vec![];
+            };
+            if doc.rev_log.current_rev() == saved_rev {
+                doc.modified = false;
+            }
+            SessionCore::summary_of(doc)
+        };
+        if let Some(snap) = relocated_snapshot {
+            self.hub.broadcast_to_subscribers(buf_id, snap);
+        }
+        self.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
+        vec![]
+    }
 }
 
 impl MultiplexerBackend for HeadlessMultiplexerBackend {
@@ -1078,6 +1280,7 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
             "term_scrollback".into(),
             "spawn_terminal".into(),
             "uploads".into(),
+            "prose_images".into(),
             "grid".into(),
             "hex".into(),
             "deflate".into(),
@@ -1189,23 +1392,40 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                     window: grid.viewport_data(sheet, r0, r1, c0, c1),
                 }])
             }
-            _ => Ok(vec![ServerMsg::TextSnapshot {
-                buf_id,
-                rev: doc.rev_log.current_rev(),
-                text: doc.buffer.full_text(),
-                meta: Box::new(TextMeta {
-                    name: doc.name.clone(),
-                    path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    major_mode: doc.major_mode.clone(),
-                    minor_modes: vec![],
-                    modified: doc.modified,
-                    read_only: doc.read_only,
-                    special_mode: None,
-                    narrow: None,
-                    locals: HashMap::new(),
-                }),
-                decorations: Box::new(DecorationState::default()),
-            }]),
+            _ => {
+                let text = doc.buffer.full_text();
+                let doc_path = doc.path.clone();
+                let is_prose = matches!(
+                    doc.major_mode.as_str(),
+                    "prose-mode" | "prose" | "writer-mode" | "writer"
+                );
+                let prose_images = if is_prose {
+                    collect_daemon_prose_images(&text, doc_path.as_deref(), &mut core.blobs)
+                } else {
+                    HashMap::new()
+                };
+                let doc = core.docs.get(&buf_id).unwrap();
+                Ok(vec![ServerMsg::TextSnapshot {
+                    buf_id,
+                    rev: doc.rev_log.current_rev(),
+                    text,
+                    meta: Box::new(TextMeta {
+                        name: doc.name.clone(),
+                        path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        major_mode: doc.major_mode.clone(),
+                        minor_modes: vec![],
+                        modified: doc.modified,
+                        read_only: doc.read_only,
+                        special_mode: None,
+                        narrow: None,
+                        locals: HashMap::new(),
+                    }),
+                    decorations: Box::new(DecorationState {
+                        prose_images,
+                        ..Default::default()
+                    }),
+                }])
+            }
         }
     }
 
@@ -1238,6 +1458,79 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
 
     fn read_blob(&self, sha256: &str) -> Option<Vec<u8>> {
         self.core.lock().unwrap().blobs.get(sha256).cloned()
+    }
+
+    fn upload_buffer_image(
+        &self,
+        buf_id: BufferId,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<UploadResponse, (ErrorCode, String)> {
+        if bytes.len() > crate::multiplexer::protocol::MAX_UPLOAD_BYTES {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                format!(
+                    "upload exceeds {} byte limit",
+                    crate::multiplexer::protocol::MAX_UPLOAD_BYTES
+                ),
+            ));
+        }
+        if !crate::prose::image::is_supported_image_path(Path::new(filename)) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("unsupported image format: {filename}"),
+            ));
+        }
+        let doc_path = {
+            let core = self.core.lock().unwrap();
+            let doc = core.docs.get(&buf_id).ok_or((
+                ErrorCode::BufferNotFound,
+                format!("buffer {buf_id} not found"),
+            ))?;
+            if !core.is_allowed(doc) {
+                return Err((ErrorCode::Forbidden, "buffer is private".into()));
+            }
+            if doc.read_only {
+                return Err((
+                    ErrorCode::ReadOnlyOrNarrowed,
+                    format!("buffer {} is read-only", doc.name),
+                ));
+            }
+            doc.path.clone()
+        };
+        let resp = if let Some(path) = doc_path {
+            let placed = crate::prose::image::place_image_beside_doc(
+                &path,
+                crate::prose::image::DEFAULT_PROSE_IMAGE_DIR,
+                filename,
+                bytes,
+            )
+            .map_err(|e| (ErrorCode::Internal, e))?;
+            UploadResponse {
+                path: placed.abs_path.to_string_lossy().into_owned(),
+                size: bytes.len(),
+                sha256: placed.sha256,
+                markdown_src: Some(placed.markdown_src),
+                staged: false,
+            }
+        } else {
+            let uploads_dir = self
+                .core
+                .lock()
+                .unwrap()
+                .uploads_dir_override
+                .clone()
+                .unwrap_or_else(|| super::multiplexer_cache_dir().join("uploads"));
+            super::server::stage_upload_in_dir(&uploads_dir, filename, bytes)?
+        };
+        let mut core = self.core.lock().unwrap();
+        if core.blobs.len() >= 64 {
+            core.blobs.clear();
+        }
+        core.blobs
+            .entry(resp.sha256.clone())
+            .or_insert_with(|| bytes.to_vec());
+        Ok(resp)
     }
 
     fn handle_client_msg(
@@ -1294,6 +1587,26 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 let (applied, inverse) = apply_edits_to_buffer(&mut doc.buffer, &rebased);
                 doc.modified = true;
                 let rev = doc.rev_log.push(client_id, applied.clone(), inverse);
+                let is_prose = matches!(
+                    doc.major_mode.as_str(),
+                    "prose-mode" | "prose" | "writer-mode" | "writer"
+                );
+                let maybe_img_edit = is_prose
+                    && applied
+                        .iter()
+                        .any(|e| e.text.contains("![") || e.text.contains(')'));
+                let prose_dec = if maybe_img_edit {
+                    let text = doc.buffer.full_text();
+                    let doc_path = doc.path.clone();
+                    let prose_images =
+                        collect_daemon_prose_images(&text, doc_path.as_deref(), &mut core.blobs);
+                    Some(DecorationState {
+                        prose_images,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
                 drop(core);
 
                 self.hub.broadcast_to_subscribers_except(
@@ -1307,13 +1620,32 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         edits: applied.clone(),
                     },
                 );
-                vec![ServerMsg::TextDelta {
+                if let Some(dec) = prose_dec.clone() {
+                    self.hub.broadcast_to_subscribers_except(
+                        buf_id,
+                        Some(client_id),
+                        ServerMsg::DecorationsDelta {
+                            buf_id,
+                            rev,
+                            decorations: Box::new(dec),
+                        },
+                    );
+                }
+                let mut reply = vec![ServerMsg::TextDelta {
                     buf_id,
                     rev,
                     origin_client: client_id,
                     ack_client_op: Some(client_op_id),
                     edits: applied,
-                }]
+                }];
+                if let Some(dec) = prose_dec {
+                    reply.push(ServerMsg::DecorationsDelta {
+                        buf_id,
+                        rev,
+                        decorations: Box::new(dec),
+                    });
+                }
+                reply
             }
             ClientMsg::TextUndo { buf_id, redo } => {
                 if !perms.can_edit {
@@ -2108,59 +2440,17 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         client_op_id: None,
                     }];
                 }
-                let (path, data, saved_rev) = {
-                    let core = self.core.lock().unwrap();
-                    let Some(doc) = core.docs.get(&buf_id).filter(|d| core.is_allowed(d)) else {
-                        return vec![ServerMsg::Error {
-                            code: ErrorCode::BufferNotFound,
-                            message: format!("buffer {buf_id} not found"),
-                            client_op_id: None,
-                        }];
-                    };
-                    let Some(path) = doc.path.clone() else {
-                        return vec![ServerMsg::Error {
-                            code: ErrorCode::InvalidRequest,
-                            message: "buffer has no visited file path".into(),
-                            client_op_id: None,
-                        }];
-                    };
-                    let data = if let Some(grid) = doc.grid.as_deref() {
-                        match grid.to_save_bytes() {
-                            Ok(b) => b,
-                            Err(e) => {
-                                return vec![ServerMsg::Error {
-                                    code: ErrorCode::InvalidRequest,
-                                    message: e,
-                                    client_op_id: None,
-                                }];
-                            }
-                        }
-                    } else if let Some(hex) = &doc.hex_bytes {
-                        hex.clone()
-                    } else {
-                        doc.buffer.full_text().into_bytes()
-                    };
-                    (path, data, doc.rev_log.current_rev())
-                };
-                if let Err(e) = write_file_atomic(&path, &data) {
+                self.save_daemon_buffer(buf_id, None)
+            }
+            ClientMsg::SaveBufferAs { buf_id, path } => {
+                if !perms.can_save {
                     return vec![ServerMsg::Error {
-                        code: ErrorCode::Internal,
-                        message: format!("save {}: {e}", path.display()),
+                        code: ErrorCode::Forbidden,
+                        message: "read-only access".into(),
                         client_op_id: None,
                     }];
                 }
-                let summary = {
-                    let mut core = self.core.lock().unwrap();
-                    let Some(doc) = core.docs.get_mut(&buf_id) else {
-                        return vec![];
-                    };
-                    if doc.rev_log.current_rev() == saved_rev {
-                        doc.modified = false;
-                    }
-                    SessionCore::summary_of(doc)
-                };
-                self.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
-                vec![]
+                self.save_daemon_buffer(buf_id, Some(&path))
             }
             ClientMsg::KillBuffer { buf_id } => {
                 if !perms.can_edit {
@@ -3021,6 +3311,117 @@ mod tests {
                 }]
             ));
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn daemon_writer_upload_buffer_image_and_save_buffer_as() {
+        let tmp = std::env::temp_dir().join(format!("macros-daemon-prose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let post = tmp.join("post.md");
+        std::fs::write(&post, "# Post\n").unwrap();
+
+        let mut core = SessionCore::new("daemon".into(), tmp.to_string_lossy().into_owned());
+        core.uploads_dir_override = Some(tmp.join("uploads"));
+        let saved_id = core.insert_loaded_file(post.clone(), b"# Post\n".to_vec());
+        core.docs.get_mut(&saved_id).unwrap().major_mode = "prose-mode".into();
+
+        let unsaved_id =
+            core.add_text_buffer("untitled.md".into(), None, "# Draft\n".into(), "prose-mode");
+        let initial_rev = core.docs[&unsaved_id].rev_log.current_rev();
+
+        let backend = HeadlessMultiplexerBackend {
+            core: Arc::new(Mutex::new(core)),
+            hub: Arc::new(MultiplexerHub::new()),
+        };
+
+        assert!(backend.capabilities().iter().any(|c| c == "prose_images"));
+
+        // 1. Saved prose buffer places image in `<doc_dir>/assets/pic.png`.
+        let png_bytes = b"\x89PNG\r\n\x1a\nFAKE-PNG-BYTES";
+        let resp = backend
+            .upload_buffer_image(saved_id, "pic.png", png_bytes)
+            .unwrap();
+        assert_eq!(resp.markdown_src.as_deref(), Some("assets/pic.png"));
+        assert!(!resp.staged);
+        assert!(tmp.join("assets/pic.png").exists());
+        assert_eq!(
+            backend.read_blob(&resp.sha256).as_deref(),
+            Some(&png_bytes[..])
+        );
+
+        // Unsupported file extension is rejected.
+        assert!(
+            backend
+                .upload_buffer_image(saved_id, "bad.rs", b"fn x(){}")
+                .is_err()
+        );
+
+        // 2. Unsaved prose buffer stages image, then SaveBufferAs relocates it beside the new file.
+        let staged_resp = backend
+            .upload_buffer_image(unsaved_id, "hero.png", png_bytes)
+            .unwrap();
+        assert!(staged_resp.staged);
+        let staged_src = staged_resp.markdown_src.clone().unwrap();
+
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+        let edit_reply = backend.handle_client_msg(
+            1,
+            &owner,
+            ClientMsg::TextEdit {
+                buf_id: unsaved_id,
+                base_rev: initial_rev,
+                client_op_id: 1,
+                edits: vec![crate::multiplexer::protocol::ByteEdit::new(
+                    8,
+                    8,
+                    format!("\n![Hero](<{staged_src}>)\n"),
+                )],
+            },
+        );
+        assert!(
+            edit_reply
+                .iter()
+                .any(|m| matches!(m, ServerMsg::DecorationsDelta { decorations, .. } if decorations.prose_images.contains_key(&staged_src))),
+            "expected DecorationsDelta with staged prose image (staged_src={staged_src:?}), got: {edit_reply:?}"
+        );
+
+        let dest_dir = tmp.join("published");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let dest_file = dest_dir.join("story.md");
+        let save_reply = backend.handle_client_msg(
+            1,
+            &owner,
+            ClientMsg::SaveBufferAs {
+                buf_id: unsaved_id,
+                path: dest_file.to_string_lossy().into_owned(),
+            },
+        );
+        assert!(
+            save_reply.is_empty(),
+            "expected clean save-as: {save_reply:?}"
+        );
+
+        let saved_text = std::fs::read_to_string(&dest_file).unwrap();
+        assert!(
+            saved_text.contains("![Hero](assets/hero.png)"),
+            "expected relocated relative path, got:\n{saved_text}"
+        );
+        assert!(dest_dir.join("assets/hero.png").exists());
+
+        // Subscribing now returns prose_images mapped to assets/hero.png.
+        let snap = backend.subscribe(2, unsaved_id, None, None).unwrap();
+        assert!(
+            snap.iter().any(|m| matches!(
+                m,
+                ServerMsg::TextSnapshot { decorations, .. }
+                    if decorations.prose_images.get("assets/hero.png") == Some(&staged_resp.sha256)
+            )),
+            "expected TextSnapshot with prose_images for assets/hero.png"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

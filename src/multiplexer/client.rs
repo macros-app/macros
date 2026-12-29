@@ -173,6 +173,24 @@ impl MultiplexerClientHandle {
         )
     }
 
+    /// Upload an image attached to `buf_id` via `POST /v1/uploads?buf_id=<id>`,
+    /// placing it beside saved buffers or staging it on the host for unsaved buffers.
+    pub fn upload_buffer_image(
+        &self,
+        buf_id: BufferId,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<UploadResponse, String> {
+        upload_buffer_image(
+            &self.cfg.url,
+            self.cfg.token.as_deref(),
+            self.cfg.pinned_fingerprint.as_deref(),
+            buf_id,
+            filename,
+            bytes,
+        )
+    }
+
     /// Close the connection and stop reconnecting.
     pub fn close(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -395,6 +413,36 @@ pub fn upload_file(
     filename: &str,
     bytes: &[u8],
 ) -> Result<UploadResponse, String> {
+    upload_file_impl(url, token, pinned_fingerprint, None, filename, bytes)
+}
+
+/// Upload an image attached to `buf_id` via `POST /v1/uploads?filename=...&buf_id=...`.
+pub fn upload_buffer_image(
+    url: &str,
+    token: Option<&str>,
+    pinned_fingerprint: Option<&str>,
+    buf_id: BufferId,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<UploadResponse, String> {
+    upload_file_impl(
+        url,
+        token,
+        pinned_fingerprint,
+        Some(buf_id),
+        filename,
+        bytes,
+    )
+}
+
+fn upload_file_impl(
+    url: &str,
+    token: Option<&str>,
+    pinned_fingerprint: Option<&str>,
+    buf_id: Option<BufferId>,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<UploadResponse, String> {
     if bytes.len() > MAX_UPLOAD_BYTES {
         return Err(format!(
             "file '{}' exceeds {} MiB upload limit",
@@ -403,7 +451,10 @@ pub fn upload_file(
         ));
     }
     let encoded_name = percent_encode_query_value(filename);
-    let path = format!("/v1/uploads?filename={encoded_name}");
+    let path = match buf_id {
+        Some(id) => format!("/v1/uploads?filename={encoded_name}&buf_id={id}"),
+        None => format!("/v1/uploads?filename={encoded_name}"),
+    };
     let resp = http_request_tls_with_timeout(
         url,
         "POST",

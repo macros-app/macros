@@ -174,6 +174,7 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "spawn_terminal".into(),
             "magit".into(),
             "uploads".into(),
+            "prose_images".into(),
             "grid".into(),
             "hex".into(),
             "lsp".into(),
@@ -216,6 +217,17 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
     ) -> Result<UploadResponse, (ErrorCode, String)> {
         let uploads_dir = multiplexer_cache_dir().join("uploads");
         stage_upload_in_dir(&uploads_dir, filename, bytes)
+    }
+    /// Upload an image attached to `buf_id` (e.g. a Writer buffer dropped image):
+    /// saved buffers place the image beside the document (relative `assets/`),
+    /// while unsaved buffers stage it under `uploads/` for relocation on save.
+    fn upload_buffer_image(
+        &self,
+        _buf_id: BufferId,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<UploadResponse, (ErrorCode, String)> {
+        self.stage_upload(filename, bytes)
     }
     /// Handle an authenticated client message (edits, viewport updates, LSP,
     /// special actions, save, open, etc.). Direct replies to this client are
@@ -1164,10 +1176,13 @@ pub fn stage_upload_in_dir(
         .map(|b| format!("{b:02x}"))
         .collect();
     let final_path = std::fs::canonicalize(&target).unwrap_or(target);
+    let path_str = final_path.to_string_lossy().into_owned();
     Ok(UploadResponse {
-        path: final_path.to_string_lossy().into_owned(),
+        markdown_src: Some(path_str.clone()),
+        path: path_str,
         size: bytes.len(),
         sha256,
+        staged: true,
     })
 }
 
@@ -1594,8 +1609,27 @@ fn serve_connection(
             })
             .or_else(|| head.headers.get("x-filename").cloned())
             .unwrap_or_else(|| "upload".into());
+        let buf_id_param: Option<BufferId> = head
+            .target
+            .split_once('?')
+            .and_then(|(_, q)| {
+                q.split('&').find_map(|pair| {
+                    pair.split_once('=')
+                        .filter(|(k, _)| *k == "buf_id")
+                        .and_then(|(_, v)| v.parse::<BufferId>().ok())
+                })
+            })
+            .or_else(|| {
+                head.headers
+                    .get("x-buffer-id")
+                    .and_then(|v| v.parse::<BufferId>().ok())
+            });
 
-        match backend.stage_upload(&raw_name, &body) {
+        let result = match buf_id_param {
+            Some(buf_id) => backend.upload_buffer_image(buf_id, &raw_name, &body),
+            None => backend.stage_upload(&raw_name, &body),
+        };
+        match result {
             Ok(resp) => {
                 backend.log(format!(
                     "staged upload ({} bytes) from {} -> {}",
@@ -1611,7 +1645,8 @@ fn serve_connection(
                 let status = match code {
                     ErrorCode::PayloadTooLarge => "413 Payload Too Large",
                     ErrorCode::Forbidden => "403 Forbidden",
-                    ErrorCode::InvalidRequest => "400 Bad Request",
+                    ErrorCode::BufferNotFound => "404 Not Found",
+                    ErrorCode::InvalidRequest | ErrorCode::ReadOnlyOrNarrowed => "400 Bad Request",
                     _ => "500 Internal Server Error",
                 };
                 let err_body = serde_json::json!({ "error": msg }).to_string();
@@ -1965,7 +2000,7 @@ fn dispatch_client_msg(
                     action: SpecialInput::Key { .. },
                     ..
                 } => !perms.can_edit,
-                ClientMsg::SaveBuffer { .. } => !perms.can_save,
+                ClientMsg::SaveBuffer { .. } | ClientMsg::SaveBufferAs { .. } => !perms.can_save,
                 ClientMsg::OpenFile { .. }
                 | ClientMsg::OpenMagit { .. }
                 | ClientMsg::SearchProject { .. }

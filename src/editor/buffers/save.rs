@@ -1015,6 +1015,28 @@ impl Editor {
         let Some(path) = self.active.path.clone() else {
             return;
         };
+        // If this local Writer buffer contains any staged images under the
+        // multiplexer uploads directory, relocate them beside `path` and
+        // rewrite their Markdown links before writing the file.
+        if self.is_prose() {
+            let staged_root = self.multiplexer_uploads_dir();
+            let asset_dir = cx
+                .global::<crate::settings::Settings>()
+                .prose_image_dir()
+                .to_string();
+            let text_now = self.active.buffer.full_text();
+            let (updated, relocated) = crate::prose::image::relocate_staged_images_in_markdown(
+                &text_now,
+                &staged_root,
+                &path,
+                &asset_dir,
+            );
+            if !relocated.is_empty() {
+                let len = self.active.buffer.len();
+                self.edit(0..len, &updated);
+                self.prose_sync_active();
+            }
+        }
         self.apply_active_save_hygiene(cx);
         // A hex buffer writes its bytes; everything else its text.
         let text = match self.active.hex.as_deref_mut() {

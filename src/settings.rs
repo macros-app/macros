@@ -305,6 +305,7 @@ const OPTIONS: &[OptionSpec] = &[
     text("terminal-passthrough-keys", "alt-x alt-:"),
     flag("show-welcome-screen", true),
     text("startup-buffer", "empty"),
+    text("prose-image-dir", "assets"),
     list("new-buffer-menu"),
     flag("restore-last-opened-files", false),
     text("split-action", "term"),
@@ -834,6 +835,9 @@ impl Settings {
         /// Default buffer type for new tabs/buffers, and for empty launches when
         /// `show-welcome-screen` is off.
         startup_buffer: str("startup-buffer");
+        /// Subdirectory beside a saved Writer (`prose-mode`) document where
+        /// uploaded or relocated images are placed (default `"assets"`).
+        prose_image_dir: str("prose-image-dir");
         /// Restore previously opened file buffers and window layout on launch (off by default).
         restore_last_opened_files: bool("restore-last-opened-files");
         /// Whether Macros checks macros.dev for a newer release at launch.

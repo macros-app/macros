@@ -886,14 +886,46 @@ impl Editor {
             .and_then(|pos| self.prose_offset_at(self.selected_pane, pos))
             .unwrap_or_else(|| self.point());
 
-        let doc_path = self.active.path.clone();
-        let mut formatted_srcs = Vec::with_capacity(paths.len());
-        let mut snippets = Vec::with_capacity(paths.len());
-        for path in paths {
-            let src = crate::prose::image::format_markdown_image_path(doc_path.as_deref(), path);
-            snippets.push(crate::prose::image::format_markdown_image("", &src));
-            formatted_srcs.push(src);
+        // Remote multiplexed Writer buffer: upload the local image bytes to the
+        // host (placing beside saved buffers, or staging for relocation on save)
+        // instead of inserting an unreachable client-local path.
+        if let Some(remote) = self.active.remote.clone() {
+            let owned: Vec<PathBuf> = paths.iter().map(|p| (*p).clone()).collect();
+            self.multiplexer_client_upload_prose_images(*remote, owned, anchor, cx);
+            return;
         }
+
+        let doc_path = self.active.path.clone();
+        let formatted_srcs: Vec<String> = paths
+            .iter()
+            .map(|path| crate::prose::image::format_markdown_image_path(doc_path.as_deref(), path))
+            .collect();
+
+        self.prose_insert_formatted_images(&formatted_srcs, anchor, cx);
+        if formatted_srcs.len() == 1 {
+            self.echo(format!("Inserted image: {}", formatted_srcs[0]), cx);
+        } else {
+            self.echo(format!("Inserted {} images", formatted_srcs.len()), cx);
+        }
+        cx.notify();
+    }
+
+    /// Splice pre-formatted Markdown image destinations (`assets/shot.png`, etc.)
+    /// as standalone image blocks near `anchor`, placing the cursor inside
+    /// `![|](src)` for single-image drops or right after the last image for batches.
+    pub(in crate::editor) fn prose_insert_formatted_images(
+        &mut self,
+        formatted_srcs: &[String],
+        anchor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active.read_only || formatted_srcs.is_empty() {
+            return;
+        }
+        let snippets: Vec<String> = formatted_srcs
+            .iter()
+            .map(|src| crate::prose::image::format_markdown_image("", src))
+            .collect();
 
         let (insert_range, prefix, suffix) = self.prose_standalone_block_slot(anchor);
         let body = snippets.join("\n\n");
@@ -909,13 +941,6 @@ impl Editor {
         };
         self.move_to(next_pos.min(self.active.buffer.len()), cx);
         self.prose_note_activity();
-
-        if formatted_srcs.len() == 1 {
-            self.echo(format!("Inserted image: {}", formatted_srcs[0]), cx);
-        } else {
-            self.echo(format!("Inserted {} images", formatted_srcs.len()), cx);
-        }
-        cx.notify();
     }
 
     /// Insert an image file chosen by path (e.g. from `prose-insert-image-prompt`).

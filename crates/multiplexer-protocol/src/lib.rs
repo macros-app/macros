@@ -386,6 +386,10 @@ pub struct DecorationState {
     pub diff_marks: HashMap<usize, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line_images: Vec<WireLineImage>,
+    /// Markdown image sources in a Writer (`prose-mode`) buffer mapped to
+    /// content-addressed host blobs (`src -> sha256`), fetched via `/v1/blobs/{sha256}`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub prose_images: HashMap<String, String>,
     /// Overlay face spans `(start_byte, end_byte, face_name)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay_faces: Vec<(usize, usize, String)>,
@@ -992,15 +996,24 @@ pub struct PairExchangeResponse {
     pub permissions: PeerPermissions,
 }
 
-/// `POST /v1/uploads` response body describing a file staged on the host.
+/// `POST /v1/uploads` response body describing a file stored on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadResponse {
-    /// Absolute path where the uploaded file was staged on the host.
+    /// Absolute path where the uploaded file was stored on the host.
     pub path: String,
     /// Number of bytes written to disk.
     pub size: usize,
     /// Lowercase hex SHA-256 digest of the uploaded bytes.
     pub sha256: String,
+    /// Markdown image destination to insert into a Writer buffer (relative path
+    /// like `assets/shot.png` when the buffer is saved, or the staged host path
+    /// when unsaved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_src: Option<String>,
+    /// `true` when stored in the host's temporary upload staging directory
+    /// (to be relocated beside the document on first save).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub staged: bool,
 }
 
 /// Messages sent from a client to the multiplexer host over `/v1/multiplexer`.
@@ -1165,6 +1178,12 @@ pub enum ClientMsg {
     },
     SaveBuffer {
         buf_id: BufferId,
+    },
+    /// Save `buf_id` under `path` on the host (Emacs `write-file` / `C-x C-w`),
+    /// relocating any staged Writer images beside the new file path.
+    SaveBufferAs {
+        buf_id: BufferId,
+        path: String,
     },
     OpenFile {
         path: String,
@@ -1737,14 +1756,24 @@ mod tests {
             path: "/tmp/macros/uploads/abc/shot.png".into(),
             size: 1234,
             sha256: "0".repeat(64),
+            markdown_src: Some("assets/shot.png".into()),
+            staged: false,
         };
         let upload_json = serde_json::to_value(&upload).unwrap();
         assert_eq!(upload_json["path"], "/tmp/macros/uploads/abc/shot.png");
         assert_eq!(upload_json["size"], 1234);
+        assert_eq!(upload_json["markdown_src"], "assets/shot.png");
         assert_eq!(
             serde_json::from_value::<UploadResponse>(upload_json).unwrap(),
             upload
         );
+        // Legacy UploadResponse JSON without `markdown_src` / `staged` still deserializes.
+        let legacy_upload: UploadResponse = serde_json::from_str(
+            r#"{"path":"/tmp/x.png","size":12,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )
+        .unwrap();
+        assert!(legacy_upload.markdown_src.is_none());
+        assert!(!legacy_upload.staged);
 
         // Legacy WireTermSnapshot JSON (without new optional fields) still deserializes.
         let legacy_term: WireTermSnapshot = serde_json::from_str(

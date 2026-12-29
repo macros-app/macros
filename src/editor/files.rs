@@ -44,6 +44,40 @@ impl Editor {
         if input.is_empty() {
             return;
         }
+        // Remote multiplexed buffer: ask the host to save under `input` (and
+        // relocate any staged Writer images beside the new path).
+        if let Some(remote) = self.active.remote.clone() {
+            if let Some(conn) = self
+                .multiplexer_clients
+                .connections
+                .get(&remote.host_alias)
+                .filter(|c| c.connected && !remote.disconnected)
+            {
+                let has_unacked_edits = remote.inflight.is_some() || !remote.pending.is_empty();
+                if has_unacked_edits {
+                    self.multiplexer_clients.pending_save_as.insert(
+                        (remote.host_alias.clone(), remote.remote_buf_id),
+                        input.to_string(),
+                    );
+                } else {
+                    conn.handle
+                        .send(crate::multiplexer::protocol::ClientMsg::SaveBufferAs {
+                            buf_id: remote.remote_buf_id,
+                            path: input.to_string(),
+                        });
+                }
+                self.echo(
+                    format!("multiplexer: saving {} as {input}…", self.active.name),
+                    cx,
+                );
+            } else {
+                self.echo(
+                    format!("multiplexer: not connected to '{}'", remote.host_alias),
+                    cx,
+                );
+            }
+            return;
+        }
         let mut target = PathBuf::from(expand_path(input));
         if input.ends_with('/') || target.is_dir() {
             let name = self

@@ -30,10 +30,10 @@ use crate::multiplexer::ot::RevisionLog;
 use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta,
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
-    RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, ViewportHint, WireCellStyle,
-    WireDiagnostic, WireGridCell, WireLineImage, WirePaneLayout, WireTabGroup, WireTermDelta,
-    WireTermImagePlacement, WireTermPromptMark, WireTermRow, WireTermSearchMatch, WireTermSnapshot,
-    WireTransientColumn, WireTransientRow, parse_transient_switch,
+    RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, UploadResponse, ViewportHint,
+    WireCellStyle, WireDiagnostic, WireGridCell, WireLineImage, WirePaneLayout, WireTabGroup,
+    WireTermDelta, WireTermImagePlacement, WireTermPromptMark, WireTermRow, WireTermSearchMatch,
+    WireTermSnapshot, WireTransientColumn, WireTransientRow, parse_transient_switch,
 };
 use crate::multiplexer::server::{
     ActivePairing, ConnectedClientInfo, MultiplexerBackend, MultiplexerHub, MultiplexerServer,
@@ -79,6 +79,12 @@ pub(crate) enum MultiplexerHostRequest {
         len: usize,
         reply: Sender<ReadBytesResult>,
     },
+    UploadBufferImage {
+        buf_id: BufferId,
+        filename: String,
+        bytes: Vec<u8>,
+        reply: Sender<Result<UploadResponse, (ErrorCode, String)>>,
+    },
     ClientMsg {
         client_id: ClientId,
         perms: PeerPermissions,
@@ -110,6 +116,9 @@ struct BufferSyncState {
     term_flush_pending: bool,
     /// Per-client requested terminal `(cols, rows)` for `Smallest`/`Active` resize.
     term_client_sizes: HashMap<ClientId, (u16, u16)>,
+    /// Last broadcast Writer (`prose-mode`) image map (`src -> sha256`), used
+    /// to broadcast `DecorationsDelta` only when the image set actually changes.
+    last_prose_images: HashMap<String, String>,
 }
 
 /// Pending remote prompt awaiting `ClientMsg::PromptResponse`.
@@ -168,6 +177,9 @@ pub(crate) struct HostSyncStore {
     explicit_private: HashSet<BufferId>,
     /// Content-addressed blob cache (`sha256 -> bytes`) for inline images.
     blobs: HashMap<String, Vec<u8>>,
+    /// Optional override for the upload staging directory (used in tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) uploads_dir_override: Option<PathBuf>,
     /// Per-buffer revision logs & terminal diff caches.
     buffers: HashMap<BufferId, BufferSyncState>,
     /// Resize policy for multiplexed terminals.
@@ -218,6 +230,7 @@ impl HostSyncStore {
             explicit_shared: HashSet::new(),
             explicit_private: HashSet::new(),
             blobs: HashMap::new(),
+            uploads_dir_override: None,
             buffers: HashMap::new(),
             resize_policy,
             pending_prompts: HashMap::new(),
@@ -376,6 +389,21 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
 
     fn read_blob(&self, sha256: &str) -> Option<Vec<u8>> {
         self.sync.lock().unwrap().blobs.get(sha256).cloned()
+    }
+
+    fn upload_buffer_image(
+        &self,
+        buf_id: BufferId,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<UploadResponse, (ErrorCode, String)> {
+        self.ask(|reply| MultiplexerHostRequest::UploadBufferImage {
+            buf_id,
+            filename: filename.to_string(),
+            bytes: bytes.to_vec(),
+            reply,
+        })
+        .unwrap_or_else(|| Err((ErrorCode::Internal, "editor did not respond".into())))
     }
 
     fn handle_client_msg(
@@ -780,6 +808,20 @@ impl Editor {
             .buf_state(buf_id)
             .rev_log
             .push(HOST_CLIENT_ID, vec![fwd.clone()], vec![inv]);
+        let prose_dec = if doc.prose.is_some()
+            || super::multiplexer_client::is_prose_major_mode(doc.modes.major())
+        {
+            let dec = self.build_decorations(doc, &mut sync);
+            let st = sync.buf_state(buf_id);
+            if dec.prose_images != st.last_prose_images {
+                st.last_prose_images = dec.prose_images.clone();
+                Some(dec)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         drop(sync);
         host.hub.broadcast_to_subscribers(
             buf_id,
@@ -791,6 +833,16 @@ impl Editor {
                 edits: vec![fwd],
             },
         );
+        if let Some(dec) = prose_dec {
+            host.hub.broadcast_to_subscribers(
+                buf_id,
+                ServerMsg::DecorationsDelta {
+                    buf_id,
+                    rev,
+                    decorations: Box::new(dec),
+                },
+            );
+        }
     }
 
     /// Broadcast a full text + decorations replacement (e.g., `render_buffer_quiet`,
@@ -1097,6 +1149,15 @@ impl Editor {
                 reply,
             } => {
                 let res = self.multiplexer_read_buffer_bytes(buf_id, offset, len);
+                let _ = reply.send(res);
+            }
+            MultiplexerHostRequest::UploadBufferImage {
+                buf_id,
+                filename,
+                bytes,
+                reply,
+            } => {
+                let res = self.multiplexer_upload_buffer_image(buf_id, &filename, &bytes, cx);
                 let _ = reply.send(res);
             }
             MultiplexerHostRequest::ClientMsg {
@@ -1894,6 +1955,10 @@ impl Editor {
 
             ClientMsg::SaveBuffer { buf_id } => self.multiplexer_save_buffer_by_id(buf_id, cx),
 
+            ClientMsg::SaveBufferAs { buf_id, path } => {
+                self.multiplexer_save_buffer_as_by_id(buf_id, &path, cx)
+            }
+
             ClientMsg::OpenFile { path } => self.multiplexer_open_file_inactive(&path, cx),
 
             ClientMsg::OpenMagit { directory } => {
@@ -2074,6 +2139,23 @@ impl Editor {
             inverse,
         );
 
+        let prose_dec = if let Some(doc) = self.doc_by_id(buf_id)
+            && (doc.prose.is_some()
+                || super::multiplexer_client::is_prose_major_mode(doc.modes.major()))
+        {
+            let mut sync = sync_arc.lock().unwrap();
+            let dec = self.build_decorations(doc, &mut sync);
+            let st = sync.buf_state(buf_id);
+            if dec.prose_images != st.last_prose_images {
+                st.last_prose_images = dec.prose_images.clone();
+                Some(dec)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         hub.broadcast_to_subscribers_except(
             buf_id,
             Some(client_id),
@@ -2085,14 +2167,33 @@ impl Editor {
                 edits: applied.clone(),
             },
         );
+        if let Some(dec) = prose_dec.clone() {
+            hub.broadcast_to_subscribers_except(
+                buf_id,
+                Some(client_id),
+                ServerMsg::DecorationsDelta {
+                    buf_id,
+                    rev,
+                    decorations: Box::new(dec),
+                },
+            );
+        }
         cx.notify();
-        vec![ServerMsg::TextDelta {
+        let mut reply = vec![ServerMsg::TextDelta {
             buf_id,
             rev,
             origin_client: client_id,
             ack_client_op: Some(client_op_id),
             edits: applied,
-        }]
+        }];
+        if let Some(dec) = prose_dec {
+            reply.push(ServerMsg::DecorationsDelta {
+                buf_id,
+                rev,
+                decorations: Box::new(dec),
+            });
+        }
+        reply
     }
 
     fn multiplexer_apply_selective_undo(
@@ -4088,12 +4189,205 @@ impl Editor {
 
     // ── Save any buffer by BufferId without stealing host focus ─────────────
 
+    pub(super) fn multiplexer_uploads_dir(&self) -> PathBuf {
+        self.multiplexer_host
+            .as_ref()
+            .and_then(|h| h.sync.lock().unwrap().uploads_dir_override.clone())
+            .unwrap_or_else(|| crate::multiplexer::multiplexer_cache_dir().join("uploads"))
+    }
+
+    fn multiplexer_upload_buffer_image(
+        &mut self,
+        buf_id: BufferId,
+        filename: &str,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<UploadResponse, (ErrorCode, String)> {
+        if bytes.len() > crate::multiplexer::protocol::MAX_UPLOAD_BYTES {
+            return Err((
+                ErrorCode::PayloadTooLarge,
+                format!(
+                    "upload exceeds {} byte limit",
+                    crate::multiplexer::protocol::MAX_UPLOAD_BYTES
+                ),
+            ));
+        }
+        if !crate::prose::image::is_supported_image_path(Path::new(filename)) {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("unsupported image format: {filename}"),
+            ));
+        }
+        let doc_path = {
+            let Some(doc) = self.doc_by_id(buf_id) else {
+                return Err((
+                    ErrorCode::BufferNotFound,
+                    format!("buffer {buf_id} not found"),
+                ));
+            };
+            let allowed = self
+                .multiplexer_host
+                .as_ref()
+                .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
+            if !allowed {
+                return Err((ErrorCode::Forbidden, "buffer is private".into()));
+            }
+            if doc.read_only {
+                return Err((
+                    ErrorCode::ReadOnlyOrNarrowed,
+                    format!("buffer {} is read-only", doc.name),
+                ));
+            }
+            doc.path.clone()
+        };
+
+        let resp = if let Some(path) = doc_path {
+            let asset_dir = cx
+                .global::<crate::settings::Settings>()
+                .prose_image_dir()
+                .to_string();
+            let placed =
+                crate::prose::image::place_image_beside_doc(&path, &asset_dir, filename, bytes)
+                    .map_err(|e| (ErrorCode::Internal, e))?;
+            UploadResponse {
+                path: placed.abs_path.to_string_lossy().into_owned(),
+                size: bytes.len(),
+                sha256: placed.sha256,
+                markdown_src: Some(placed.markdown_src),
+                staged: false,
+            }
+        } else {
+            let uploads_dir = self.multiplexer_uploads_dir();
+            crate::multiplexer::server::stage_upload_in_dir(&uploads_dir, filename, bytes)?
+        };
+
+        // Pre-register the uploaded bytes in the host blob cache so any
+        // subscribed client can immediately fetch `/v1/blobs/{sha256}`.
+        if let Some(host) = &self.multiplexer_host {
+            let mut sync = host.sync.lock().unwrap();
+            if sync.blobs.len() >= 128 {
+                sync.blobs.clear();
+            }
+            sync.blobs
+                .entry(resp.sha256.clone())
+                .or_insert_with(|| bytes.to_vec());
+        }
+        Ok(resp)
+    }
+
+    fn multiplexer_save_buffer_as_by_id(
+        &mut self,
+        buf_id: BufferId,
+        raw_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<ServerMsg> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "save path cannot be empty".into(),
+                client_op_id: None,
+            }];
+        }
+        let mut target = PathBuf::from(expand_path(trimmed));
+        {
+            let Some(doc) = self.doc_by_id(buf_id) else {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::BufferNotFound,
+                    message: format!("buffer {buf_id} not found"),
+                    client_op_id: None,
+                }];
+            };
+            let allowed = self
+                .multiplexer_host
+                .as_ref()
+                .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc));
+            if !allowed {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: "buffer is private".into(),
+                    client_op_id: None,
+                }];
+            }
+            if doc.special.is_some() || doc.grid.is_some() || doc.hex.is_some() {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("buffer {} does not support save-as", doc.name),
+                    client_op_id: None,
+                }];
+            }
+            if trimmed.ends_with('/') || target.is_dir() {
+                let name = doc
+                    .path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map_or_else(|| doc.name.clone(), |n| n.to_string_lossy().into());
+                target.push(name);
+            }
+        }
+
+        // Prevent overwriting a file visited by another buffer on the host.
+        let target_id = super::buffers::file_identity(&target);
+        let conflict = [&self.active]
+            .into_iter()
+            .chain(self.inactive.iter())
+            .find(|d| d.id != buf_id && super::buffers::visits_identity(d, &target_id))
+            .map(|d| d.name.clone());
+        if let Some(other) = conflict {
+            return vec![ServerMsg::Error {
+                code: ErrorCode::InvalidRequest,
+                message: format!("{} is already visited by {other}", target.display()),
+                client_op_id: None,
+            }];
+        }
+
+        // Check exclusion patterns for the new path.
+        if let Some(host) = &self.multiplexer_host {
+            let sync = host.sync.lock().unwrap();
+            let base = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let path_str = target.to_string_lossy();
+            if is_excluded_buffer(&base, Some(&path_str), &sync.exclude_patterns) {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::Forbidden,
+                    message: format!("path '{}' is excluded by host policy", target.display()),
+                    client_op_id: None,
+                }];
+            }
+        }
+
+        let new_base = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty());
+        let unique_name = new_base.map(|base| self.unique_buffer_name(&base, &target));
+
+        let old_name = self.doc_by_id(buf_id).map(|d| d.name.clone());
+        if let Some(doc) = self.doc_by_id_mut(buf_id) {
+            doc.path = Some(target.clone());
+        }
+        if let (Some(old), Some(new)) = (old_name, unique_name)
+            && old != new
+        {
+            let _ = self.rename_buffer_named(&old, &new, cx);
+        }
+
+        let replies = self.multiplexer_save_buffer_by_id(buf_id, cx);
+        if replies.is_empty() {
+            // Ensure all subscribed clients receive the updated visited path & metadata.
+            self.multiplexer_host_on_doc_replaced(buf_id);
+        }
+        replies
+    }
+
     fn multiplexer_save_buffer_by_id(
         &mut self,
         buf_id: BufferId,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        let (path, bytes) = {
+        let (path, is_prose) = {
             let Some(doc) = self.doc_by_id(buf_id) else {
                 return vec![ServerMsg::Error {
                     code: ErrorCode::BufferNotFound,
@@ -4119,7 +4413,62 @@ impl Editor {
                     client_op_id: None,
                 }];
             };
-            let bytes = match doc.save_bytes() {
+            let is_prose = doc.prose.is_some()
+                || super::multiplexer_client::is_prose_major_mode(doc.modes.major());
+            (path, is_prose)
+        };
+
+        // Relocate any staged Writer images into `<doc_dir>/<prose-image-dir>/`
+        // and rewrite their Markdown links before writing the buffer to disk.
+        let mut relocated_any = false;
+        if is_prose {
+            let staged_root = self.multiplexer_uploads_dir();
+            let asset_dir = cx
+                .global::<crate::settings::Settings>()
+                .prose_image_dir()
+                .to_string();
+            let current_text = self
+                .doc_by_id(buf_id)
+                .map(|d| d.buffer.full_text())
+                .unwrap_or_default();
+            let (updated, relocated) = crate::prose::image::relocate_staged_images_in_markdown(
+                &current_text,
+                &staged_root,
+                &path,
+                &asset_dir,
+            );
+            if !relocated.is_empty() {
+                relocated_any = true;
+                if let Some(doc) = self.doc_by_id_mut(buf_id) {
+                    let len = doc.buffer.len();
+                    doc.buffer.replace(0..len, &updated);
+                    let clamped_start = doc.selected_range.start.min(doc.buffer.len());
+                    let clamped_end = doc.selected_range.end.min(doc.buffer.len());
+                    doc.selected_range = clamped_start..clamped_end;
+                    if let Some(p) = doc.prose.as_deref_mut() {
+                        p.sync(&updated);
+                    }
+                }
+                if let Some(host) = &self.multiplexer_host {
+                    let mut sync = host.sync.lock().unwrap();
+                    for r in &relocated {
+                        if let Ok(bytes) = std::fs::read(&r.dest_path) {
+                            sync.blobs.entry(r.sha256.clone()).or_insert(bytes);
+                        }
+                    }
+                }
+            }
+        }
+
+        let bytes = {
+            let Some(doc) = self.doc_by_id(buf_id) else {
+                return vec![ServerMsg::Error {
+                    code: ErrorCode::BufferNotFound,
+                    message: format!("buffer {buf_id} not found"),
+                    client_op_id: None,
+                }];
+            };
+            match doc.save_bytes() {
                 Ok(b) => b,
                 Err(e) => {
                     return vec![ServerMsg::Error {
@@ -4128,8 +4477,7 @@ impl Editor {
                         client_op_id: None,
                     }];
                 }
-            };
-            (path, bytes)
+            }
         };
         let ticket = crate::save::ticket(&path);
         if let Err(e) = crate::save::write_sequenced(&ticket, &path, &bytes) {
@@ -4149,6 +4497,9 @@ impl Editor {
             self.lsp_did_save(&uri);
         }
         self.rewatch_file(&path, cx);
+        if relocated_any {
+            self.multiplexer_host_on_doc_replaced(buf_id);
+        }
         if let Some(summary) = self.multiplexer_summary_for_id(buf_id)
             && let Some(host) = &self.multiplexer_host
         {
@@ -4220,6 +4571,41 @@ impl Editor {
                 });
             }
         }
+        let mut prose_images = HashMap::new();
+        if doc.prose.is_some() || super::multiplexer_client::is_prose_major_mode(doc.modes.major())
+        {
+            let text = doc.buffer.full_text();
+            let parsed = crate::prose::parse::parse_markdown(&text);
+            for block in parsed.blocks {
+                let crate::prose::parse::ProseBlock::Image { src, .. } = block else {
+                    continue;
+                };
+                if prose_images.contains_key(&src) {
+                    continue;
+                }
+                let Some(resolved) =
+                    crate::prose::image::resolve_image_path(doc.path.as_deref(), &src)
+                else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&resolved) else {
+                    continue;
+                };
+                if !meta.is_file()
+                    || meta.len() > crate::multiplexer::protocol::MAX_UPLOAD_BYTES as u64
+                {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&resolved) {
+                    let sha = crate::util::hex_encode(Sha256::digest(&bytes));
+                    if sync.blobs.len() >= 128 && !sync.blobs.contains_key(&sha) {
+                        sync.blobs.clear();
+                    }
+                    sync.blobs.entry(sha.clone()).or_insert(bytes);
+                    prose_images.insert(src, sha);
+                }
+            }
+        }
         let uri = document_uri(doc);
         let diagnostics = self
             .diagnostics
@@ -4287,6 +4673,7 @@ impl Editor {
                 })
                 .collect(),
             line_images,
+            prose_images,
             overlay_faces: doc
                 .overlays
                 .faces
@@ -6284,5 +6671,417 @@ mod tests {
         });
         host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
         let _ = std::fs::remove_dir_all(&non_repo);
+    }
+
+    fn tiny_test_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([r, g, b, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    #[gpui::test]
+    fn remote_writer_saved_buffer_image_upload_dedup_and_blob_fetch(cx: &mut TestAppContext) {
+        test_context(cx);
+        let tmp =
+            std::env::temp_dir().join(format!("macros-mux-prose-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let blog_dir = tmp.join("blog");
+        let client_dir = tmp.join("client-desktop");
+        std::fs::create_dir_all(&blog_dir).unwrap();
+        std::fs::create_dir_all(&client_dir).unwrap();
+
+        let post_path = blog_dir.join("post.md");
+        std::fs::write(&post_path, "# Draft\n\nIntro paragraph.\n").unwrap();
+        let png_a = tiny_test_png(240, 80, 30);
+        let png_b = tiny_test_png(30, 120, 240);
+        let local_png_a = client_dir.join("chart.png");
+        std::fs::write(&local_png_a, &png_a).unwrap();
+
+        let host = cx.new(Editor::new);
+        let client = cx.new(Editor::new);
+
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+        let url = format!("https://localhost:{}", addr.port());
+
+        let post_buf_id = host.update(cx, |e, cx| {
+            let mut doc = make_document(
+                "post.md".into(),
+                Some(post_path.clone()),
+                "# Draft\n\nIntro paragraph.\n",
+            );
+            let mut pdoc = super::prosebuf::ProseDoc::new(
+                "markdown".into(),
+                Some("markdown".into()),
+                crate::prose::ProseView::default(),
+            );
+            pdoc.sync("# Draft\n\nIntro paragraph.\n");
+            doc.prose = Some(Box::new(pdoc));
+            doc.modes = crate::mode::ModeStack::with_major(crate::mode::Mode::new("prose-mode"));
+            let id = doc.id;
+            e.switch_to_doc(doc);
+            e.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "t-rw".into(),
+                    level: AccessLevel::ReadWrite,
+                },
+                "workstation".into(),
+                cx,
+            );
+            id
+        });
+
+        // Connect client Editor and open the remote Writer buffer.
+        client.update(cx, |e, cx| {
+            e.multiplexer_connect(
+                "box".into(),
+                url.clone(),
+                Some("t-rw".into()),
+                Some(fp.clone()),
+                false,
+                cx,
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if client.read_with(cx, |e, _| {
+                e.multiplexer_clients
+                    .connections
+                    .get("box")
+                    .is_some_and(|c| {
+                        c.connected && c.remote_buffers.iter().any(|b| b.buf_id == post_buf_id)
+                    })
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        client.update(cx, |e, cx| {
+            e.multiplexer_open_remote_buffer("box", "post.md", cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if client.read_with(cx, |e, _| {
+                e.active.name == "box:post.md"
+                    && e.active.prose.is_some()
+                    && e.active.buffer.full_text().contains("Intro paragraph.")
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Drop a client-local PNG onto the remote Writer buffer.
+        client.update(cx, |e, cx| {
+            let end = e.active.buffer.len();
+            e.move_to(end, cx);
+            e.prose_drop_images(&[&local_png_a], None, cx);
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            let synced_on_host = host.read_with(cx, |e, _| {
+                e.doc_by_id(post_buf_id)
+                    .is_some_and(|d| d.buffer.full_text().contains("![](assets/chart.png)"))
+            });
+            let cached_on_client = client.read_with(cx, |e, _| {
+                e.active.prose_remote_blobs.contains_key("assets/chart.png")
+                    && e.active
+                        .buffer
+                        .full_text()
+                        .contains("![](assets/chart.png)")
+            });
+            if synced_on_host && cached_on_client {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Host placed the image beside post.md in blog/assets/chart.png.
+        let placed = blog_dir.join("assets/chart.png");
+        assert!(placed.exists(), "expected {} on host", placed.display());
+        assert_eq!(std::fs::read(&placed).unwrap(), png_a);
+
+        // Client inserted clean relative Markdown and warmed its remote blob cache.
+        client.read_with(cx, |e, _| {
+            assert!(
+                e.active
+                    .buffer
+                    .full_text()
+                    .contains("![](assets/chart.png)")
+            );
+            let cached = e
+                .active
+                .prose_remote_blobs
+                .get("assets/chart.png")
+                .expect("client should map assets/chart.png to cached blob");
+            assert_eq!(std::fs::read(cached).unwrap(), png_a);
+        });
+
+        // Direct HTTP verification on background thread (while GPUI pumps host requests):
+        // 1) Duplicate identical upload reuses assets/chart.png.
+        // 2) Different bytes with same filename gets assets/chart-2.png.
+        // 3) Host serves blob bytes at GET /v1/blobs/{sha256}.
+        // 4) Non-image extension on ?buf_id=... is rejected with 400.
+        let url_c = url.clone();
+        let fp_c = fp.clone();
+        let png_a_c = png_a.clone();
+        let png_b_c = png_b.clone();
+        let http_thread = std::thread::spawn(move || {
+            let dup = crate::multiplexer::client::upload_buffer_image(
+                &url_c,
+                Some("t-rw"),
+                Some(&fp_c),
+                post_buf_id,
+                "chart.png",
+                &png_a_c,
+            )
+            .unwrap();
+            assert_eq!(dup.markdown_src.as_deref(), Some("assets/chart.png"));
+            assert!(!dup.staged);
+
+            let diff = crate::multiplexer::client::upload_buffer_image(
+                &url_c,
+                Some("t-rw"),
+                Some(&fp_c),
+                post_buf_id,
+                "chart.png",
+                &png_b_c,
+            )
+            .unwrap();
+            assert_eq!(diff.markdown_src.as_deref(), Some("assets/chart-2.png"));
+            assert!(!diff.staged);
+
+            let fetched = crate::multiplexer::client::fetch_blob(
+                &url_c,
+                Some("t-rw"),
+                Some(&fp_c),
+                &diff.sha256,
+            )
+            .unwrap();
+            assert_eq!(fetched, png_b_c);
+
+            let bad = crate::multiplexer::client::upload_buffer_image(
+                &url_c,
+                Some("t-rw"),
+                Some(&fp_c),
+                post_buf_id,
+                "main.rs",
+                b"fn main() {}",
+            );
+            assert!(bad.is_err(), "non-image extension must be rejected");
+        });
+        while !http_thread.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        http_thread.join().unwrap();
+
+        assert_eq!(
+            std::fs::read(blog_dir.join("assets/chart-2.png")).unwrap(),
+            png_b
+        );
+
+        client.update(cx, |e, cx| e.multiplexer_disconnect("box", cx));
+        host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn remote_writer_unsaved_buffer_stages_image_and_relocates_on_save_as(cx: &mut TestAppContext) {
+        test_context(cx);
+        let tmp =
+            std::env::temp_dir().join(format!("macros-mux-prose-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let uploads_dir = tmp.join("host-uploads");
+        let blog_dir = tmp.join("blog");
+        let client_dir = tmp.join("client-desktop");
+        std::fs::create_dir_all(&uploads_dir).unwrap();
+        std::fs::create_dir_all(&blog_dir).unwrap();
+        std::fs::create_dir_all(&client_dir).unwrap();
+
+        let png_bytes = tiny_test_png(40, 200, 110);
+        let local_png = client_dir.join("diagram.png");
+        std::fs::write(&local_png, &png_bytes).unwrap();
+        let final_doc_path = blog_dir.join("final.md");
+
+        let host = cx.new(Editor::new);
+        let client = cx.new(Editor::new);
+
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+        let url = format!("https://localhost:{}", addr.port());
+
+        let draft_buf_id = host.update(cx, |e, cx| {
+            // Create an UNSAVED Writer buffer (`path: None`).
+            e.prose_open_buffer("untitled.md".into(), "# Notes\n".into(), cx);
+            let id = e.active.id;
+            e.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "t-owner".into(),
+                    level: AccessLevel::Owner,
+                },
+                "workstation".into(),
+                cx,
+            );
+            if let Some(h) = &e.multiplexer_host {
+                h.sync.lock().unwrap().uploads_dir_override = Some(uploads_dir.clone());
+            }
+            id
+        });
+
+        client.update(cx, |e, cx| {
+            e.multiplexer_connect(
+                "box".into(),
+                url.clone(),
+                Some("t-owner".into()),
+                Some(fp.clone()),
+                false,
+                cx,
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if client.read_with(cx, |e, _| {
+                e.multiplexer_clients
+                    .connections
+                    .get("box")
+                    .is_some_and(|c| {
+                        c.connected && c.remote_buffers.iter().any(|b| b.buf_id == draft_buf_id)
+                    })
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        client.update(cx, |e, cx| {
+            e.multiplexer_open_remote_buffer("box", "untitled.md", cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if client.read_with(cx, |e, _| {
+                e.active.name == "box:untitled.md"
+                    && e.active.prose.is_some()
+                    && e.active.buffer.full_text().contains("# Notes")
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 1. Drop local PNG onto the unsaved remote Writer buffer → stages under host uploads_dir.
+        client.update(cx, |e, cx| {
+            let end = e.active.buffer.len();
+            e.move_to(end, cx);
+            e.prose_drop_images(&[&local_png], None, cx);
+        });
+
+        let uploads_canon = std::fs::canonicalize(&uploads_dir).unwrap();
+        let uploads_prefix = uploads_canon.to_string_lossy().into_owned();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            let host_has_staged = host.read_with(cx, |e, _| {
+                e.doc_by_id(draft_buf_id).is_some_and(|d| {
+                    let t = d.buffer.full_text();
+                    t.contains(&uploads_prefix) && t.contains("diagram.png")
+                })
+            });
+            let client_has_staged = client.read_with(cx, |e, _| {
+                let t = e.active.buffer.full_text();
+                t.contains(&uploads_prefix) && t.contains("diagram.png")
+            });
+            if host_has_staged && client_has_staged {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Type alt text inside `![|](staged_path)` on client, then SaveAs via `write_file`.
+        client.update(cx, |e, cx| {
+            let p = e.point();
+            e.edit(p..p, "System");
+            assert!(
+                e.active.buffer.full_text().contains("![System]("),
+                "expected alt text inside image block, got: {:?}",
+                e.active.buffer.full_text()
+            );
+            e.write_file(&final_doc_path.to_string_lossy(), true, cx);
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            let saved_on_disk = final_doc_path.exists()
+                && std::fs::read_to_string(&final_doc_path)
+                    .unwrap_or_default()
+                    .contains("![System](assets/diagram.png)");
+            let client_rewritten = client.read_with(cx, |e, _| {
+                e.active
+                    .buffer
+                    .full_text()
+                    .contains("![System](assets/diagram.png)")
+                    && e.active
+                        .prose_remote_blobs
+                        .contains_key("assets/diagram.png")
+            });
+            if saved_on_disk && client_rewritten {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Verify disk contents, relocated image, and host cleanup of staged copy.
+        let disk_md = std::fs::read_to_string(&final_doc_path).unwrap();
+        assert!(
+            disk_md.contains("![System](assets/diagram.png)"),
+            "saved file should contain rewritten relative path with preserved alt text, got:\n{disk_md}"
+        );
+        assert!(
+            !disk_md.contains(&uploads_prefix),
+            "staged upload path should be completely rewritten"
+        );
+        let relocated = blog_dir.join("assets/diagram.png");
+        assert!(
+            relocated.exists(),
+            "expected relocated image at {}",
+            relocated.display()
+        );
+        assert_eq!(std::fs::read(&relocated).unwrap(), png_bytes);
+
+        client.read_with(cx, |e, _| {
+            assert!(
+                e.active
+                    .buffer
+                    .full_text()
+                    .contains("![System](assets/diagram.png)")
+            );
+            assert!(
+                e.active
+                    .prose_remote_blobs
+                    .contains_key("assets/diagram.png"),
+                "client remote blob map should be updated to assets/diagram.png"
+            );
+        });
+
+        client.update(cx, |e, cx| e.multiplexer_disconnect("box", cx));
+        host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -651,6 +651,8 @@ impl Element for ProseElement {
             ensure_cursor,
             cached_images,
             skip_image_loads,
+            is_remote_doc,
+            remote_blobs,
         ) = {
             let editor = self.editor.read(cx);
             let doc = editor.pane_doc(pane);
@@ -696,16 +698,23 @@ impl Element for ProseElement {
                 .map(|ov| ov.0.clone())
                 .collect();
             let search_ranges = editor.search_matches_in(&text);
+            let is_remote = doc.remote.is_some();
+            let remote_blobs = doc.prose_remote_blobs.clone();
             let mut imgs: Vec<(PathBuf, Arc<RenderImage>, u32, u32)> = Vec::new();
             let mut skip_image_loads: Vec<PathBuf> = Vec::new();
             for b in &p.parsed.blocks {
-                if let ProseBlock::Image { src, .. } = b
-                    && let Some(resolved) = resolve_image_path(doc.path.as_deref(), src)
-                {
-                    if let Some(cached) = editor.image_cache.get(&resolved) {
-                        imgs.push((resolved, cached.data.clone(), cached.width, cached.height));
-                    } else if editor.image_loading.contains(&resolved) {
-                        skip_image_loads.push(resolved);
+                if let ProseBlock::Image { src, .. } = b {
+                    let resolved = if is_remote {
+                        remote_blobs.get(src).cloned()
+                    } else {
+                        resolve_image_path(doc.path.as_deref(), src)
+                    };
+                    if let Some(resolved) = resolved {
+                        if let Some(cached) = editor.image_cache.get(&resolved) {
+                            imgs.push((resolved, cached.data.clone(), cached.width, cached.height));
+                        } else if editor.image_loading.contains(&resolved) {
+                            skip_image_loads.push(resolved);
+                        }
                     }
                 }
             }
@@ -728,6 +737,8 @@ impl Element for ProseElement {
                 p.ensure_cursor_visible,
                 imgs,
                 skip_image_loads,
+                is_remote,
+                remote_blobs,
             )
         };
 
@@ -1482,7 +1493,11 @@ impl Element for ProseElement {
                 }
 
                 ProseBlock::Image { alt, src, range } => {
-                    let resolved = resolve_image_path(doc_path.as_deref(), src);
+                    let resolved = if is_remote_doc {
+                        remote_blobs.get(src).cloned()
+                    } else {
+                        resolve_image_path(doc_path.as_deref(), src)
+                    };
                     let decoded = resolved.as_ref().and_then(|rp| {
                         cached_images
                             .iter()

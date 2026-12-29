@@ -606,6 +606,21 @@ pub(crate) enum MultiplexerClientUiEvent {
         errors: Vec<String>,
         skipped_dirs: usize,
     },
+    ProseImageUploadComplete {
+        local_buf_id: BufferId,
+        host_alias: String,
+        anchor: usize,
+        uploaded: Vec<UploadedProseImage>,
+        errors: Vec<String>,
+    },
+}
+
+/// One image successfully uploaded from a client into a remote Writer buffer.
+pub(crate) struct UploadedProseImage {
+    pub filename: String,
+    pub markdown_src: String,
+    pub cached_blob_path: Option<PathBuf>,
+    pub staged: bool,
 }
 
 /// Manager owned by [`Editor`] holding all remote host connections and remote
@@ -614,6 +629,9 @@ pub(crate) enum MultiplexerClientUiEvent {
 pub(crate) struct MultiplexerClientManager {
     pub connections: HashMap<String, MultiplexerHostConnection>,
     pub remote_terminals: HashMap<u64, RemoteTerminalState>,
+    /// Remote `SaveBufferAs` requests deferred until in-flight Jupiter OT text
+    /// edits for `(host_alias, remote_buf_id)` are acknowledged by the host.
+    pub pending_save_as: HashMap<(String, BufferId), String>,
     /// Active remote-focused host alias (`None` = hybrid local+remote mode).
     pub focused_host: Option<String>,
     /// One-shot flag set by `macros --attach`: auto-focuses the newly attached
@@ -3070,6 +3088,140 @@ impl Editor {
         });
     }
 
+    /// Upload locally dropped images for a remote multiplexed Writer (`prose-mode`)
+    /// buffer on a background thread. Saved host buffers place the image beside the
+    /// document (e.g. `assets/shot.png`); unsaved host buffers stage it under the
+    /// host's uploads directory for automatic relocation on first save.
+    pub(super) fn multiplexer_client_upload_prose_images(
+        &mut self,
+        remote: RemoteDocHandle,
+        files: Vec<PathBuf>,
+        anchor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let host_alias = remote.host_alias;
+        let remote_buf_id = remote.remote_buf_id;
+        let local_buf_id = self.active.id;
+        let Some(conn) = self.multiplexer_clients.connections.get(&host_alias) else {
+            self.echo(format!("multiplexer: not connected to '{host_alias}'"), cx);
+            return;
+        };
+        if !conn.connected || remote.disconnected {
+            self.echo(format!("multiplexer: not connected to '{host_alias}'"), cx);
+            return;
+        }
+        let mut supports_prose_images = true;
+        if let Some(session) = conn.session.as_ref() {
+            if !session.permissions.can_edit {
+                self.echo(format!("multiplexer: '{host_alias}' is read-only"), cx);
+                return;
+            }
+            if !session.capabilities.is_empty()
+                && !session
+                    .capabilities
+                    .iter()
+                    .any(|c| c == "prose_images" || c == "uploads")
+            {
+                self.echo(
+                    format!("multiplexer: host '{host_alias}' does not support image uploads"),
+                    cx,
+                );
+                return;
+            }
+            if !session.capabilities.is_empty() {
+                supports_prose_images = session.capabilities.iter().any(|c| c == "prose_images");
+            }
+        }
+
+        let handle = conn.handle.clone();
+        let tx = self.multiplexer_clients.ensure_drain(cx);
+        let status_msg = if files.len() == 1 {
+            let label = files[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| files[0].to_string_lossy().into_owned());
+            format!("Uploading {label} to {host_alias}...")
+        } else {
+            format!("Uploading {} images to {host_alias}...", files.len())
+        };
+        self.echo(status_msg, cx);
+
+        std::thread::spawn(move || {
+            let blob_dir = multiplexer_cache_dir().join("blobs");
+            let mut uploaded = Vec::new();
+            let mut errors = Vec::new();
+            for path in files {
+                let filename = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "image.png".into());
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.len() > MAX_UPLOAD_BYTES as u64 => {
+                        errors.push(format!(
+                            "'{filename}' exceeds {} MiB upload limit",
+                            MAX_UPLOAD_BYTES >> 20
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        errors.push(format!("cannot read '{filename}': {e}"));
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("cannot read '{filename}': {e}"));
+                        continue;
+                    }
+                };
+                let res = if supports_prose_images {
+                    handle.upload_buffer_image(remote_buf_id, &filename, &bytes)
+                } else {
+                    handle.upload_file(&filename, &bytes)
+                };
+                match res {
+                    Ok(resp) => {
+                        let markdown_src = resp.markdown_src.unwrap_or(resp.path);
+                        // Pre-populate the client's local blob cache so the image
+                        // renders immediately without waiting for a host blob fetch.
+                        let cached_blob_path = if resp.sha256.len() == 64
+                            && resp.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            let target =
+                                blob_dir.join(format!("{}.png", resp.sha256.to_ascii_lowercase()));
+                            if target.exists()
+                                || write_bytes_atomic_private(&target, &bytes).is_ok()
+                            {
+                                Some(target)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        uploaded.push(UploadedProseImage {
+                            filename,
+                            markdown_src,
+                            cached_blob_path,
+                            staged: resp.staged,
+                        });
+                    }
+                    Err(e) => errors.push(format!("'{filename}': {e}")),
+                }
+            }
+            let _ = tx.unbounded_send(MultiplexerClientUiEvent::ProseImageUploadComplete {
+                local_buf_id,
+                host_alias,
+                anchor,
+                uploaded,
+                errors,
+            });
+        });
+    }
+
     /// Forward terminal viewport resize to a remote terminal (debounced by size).
     pub(super) fn multiplexer_client_send_term_resize(
         &mut self,
@@ -3290,6 +3442,74 @@ impl Editor {
                     cx.notify();
                 } else if !errors.is_empty() {
                     self.echo(format!("multiplexer upload failed: {}", errors[0]), cx);
+                }
+            }
+            MultiplexerClientUiEvent::ProseImageUploadComplete {
+                local_buf_id,
+                host_alias,
+                anchor,
+                uploaded,
+                errors,
+            } => {
+                if !uploaded.is_empty() {
+                    let mut to_decode = Vec::new();
+                    let srcs: Vec<String> =
+                        uploaded.iter().map(|u| u.markdown_src.clone()).collect();
+                    if let Some(doc) = self.doc_by_id_mut(local_buf_id) {
+                        for u in &uploaded {
+                            if let Some(blob_path) = u.cached_blob_path.clone() {
+                                doc.prose_remote_blobs
+                                    .insert(u.markdown_src.clone(), blob_path.clone());
+                                to_decode.push(blob_path);
+                            }
+                        }
+                    }
+                    for p in to_decode {
+                        self.ensure_remote_image_decoded(p, cx);
+                    }
+                    if self.active.id == local_buf_id && self.is_prose() && !self.active.read_only {
+                        self.prose_insert_formatted_images(&srcs, anchor, cx);
+                    } else if let Some(target_name) = self
+                        .doc_by_id(local_buf_id)
+                        .filter(|d| d.prose.is_some() && !d.read_only)
+                        .map(|d| d.name.clone())
+                    {
+                        let prev = self.active.name.clone();
+                        self.switch_to_buffer(&target_name, cx);
+                        self.prose_insert_formatted_images(&srcs, anchor, cx);
+                        self.switch_to_buffer(&prev, cx);
+                    }
+                    let any_staged = uploaded.iter().any(|u| u.staged);
+                    let mut msg = if uploaded.len() == 1 {
+                        if uploaded[0].staged {
+                            format!(
+                                "Uploaded {} to {host_alias} (staged; will move to assets/ on save)",
+                                uploaded[0].filename
+                            )
+                        } else {
+                            format!(
+                                "Uploaded {} -> {} on {host_alias}",
+                                uploaded[0].filename, uploaded[0].markdown_src
+                            )
+                        }
+                    } else if any_staged {
+                        format!(
+                            "Uploaded {} images to {host_alias} (staged; will move to assets/ on save)",
+                            uploaded.len()
+                        )
+                    } else {
+                        format!("Uploaded {} images to {host_alias}", uploaded.len())
+                    };
+                    if !errors.is_empty() {
+                        msg.push_str(&format!(" ({} failed: {})", errors.len(), errors[0]));
+                    }
+                    self.echo(msg, cx);
+                    cx.notify();
+                } else if !errors.is_empty() {
+                    self.echo(
+                        format!("multiplexer image upload failed: {}", errors[0]),
+                        cx,
+                    );
                 }
             }
             MultiplexerClientUiEvent::Client { conn_id, event } => {
@@ -3763,6 +3983,20 @@ impl Editor {
                             client_op_id: next_op_id,
                             edits: pending_edits,
                         });
+                    }
+                } else {
+                    let all_acked = self
+                        .remote_doc_mut(alias, buf_id)
+                        .and_then(|d| d.remote.as_deref())
+                        .is_some_and(|r| r.inflight.is_none() && r.pending.is_empty());
+                    if all_acked
+                        && let Some(path) = self
+                            .multiplexer_clients
+                            .pending_save_as
+                            .remove(&(alias.to_string(), buf_id))
+                        && let Some(conn) = self.multiplexer_clients.connections.get(alias)
+                    {
+                        conn.handle.send(ClientMsg::SaveBufferAs { buf_id, path });
                     }
                 }
                 if is_active {
@@ -4376,6 +4610,14 @@ impl Editor {
         let blob_dir = multiplexer_cache_dir().join("blobs");
         let _ = std::fs::create_dir_all(&blob_dir);
 
+        let host_has_prose_images = self
+            .multiplexer_clients
+            .connections
+            .get(alias)
+            .and_then(|c| c.session.as_ref())
+            .is_none_or(|s| {
+                s.capabilities.is_empty() || s.capabilities.iter().any(|c| c == "prose_images")
+            });
         let mut to_fetch: Vec<String> = Vec::new();
         let mut to_decode: Vec<PathBuf> = Vec::new();
         if let Some(doc) = self.remote_doc_mut(alias, buf_id) {
@@ -4447,6 +4689,22 @@ impl Editor {
                     doc.line_images.insert(img.line, (cached, img.width));
                     to_fetch.push(sha);
                 }
+            }
+            if host_has_prose_images {
+                doc.prose_remote_blobs.clear();
+            }
+            for (src, raw_sha) in dec.prose_images {
+                if raw_sha.len() != 64 || !raw_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let sha = raw_sha.to_ascii_lowercase();
+                let cached = blob_dir.join(format!("{sha}.png"));
+                if cached.exists() {
+                    to_decode.push(cached.clone());
+                } else {
+                    to_fetch.push(sha);
+                }
+                doc.prose_remote_blobs.insert(src, cached);
             }
         }
         for path in to_decode {

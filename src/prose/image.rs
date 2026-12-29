@@ -11,6 +11,11 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use sha2::{Digest as _, Sha256};
+
+/// Default subdirectory beside a saved Markdown document for uploaded/relocated images.
+pub const DEFAULT_PROSE_IMAGE_DIR: &str = "assets";
+
 /// Supported raster image extensions (matching `Cargo.toml`'s `image` crate features).
 const SUPPORTED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -268,6 +273,250 @@ fn path_to_markdown_slashes(path: &Path) -> String {
     }
 }
 
+/// Result of placing an image file beside a saved Markdown document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedImage {
+    /// Absolute (best-effort canonical) path written on disk.
+    pub abs_path: PathBuf,
+    /// Relative Markdown destination using forward slashes (e.g. `assets/shot.png`).
+    pub markdown_src: String,
+    /// Lowercase hex SHA-256 of the image bytes.
+    pub sha256: String,
+}
+
+/// One staged image relocated into a document's asset directory on save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelocatedImage {
+    pub old_src: String,
+    pub new_src: String,
+    pub dest_path: PathBuf,
+    pub sha256: String,
+}
+
+/// Sanitize a user-supplied or uploaded image filename into a safe single-segment
+/// basename (no directory separators, NULs, control chars, or `..`).
+pub fn sanitize_image_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('.');
+    let mut cleaned: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
+        .collect();
+    cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "image.png".into()
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitize a relative asset subdirectory name (e.g. `"assets"`, `"images/blog"`,
+/// or `""` / `"."` for placing directly beside the document). Rejects absolute
+/// paths and `..` components, falling back to [`DEFAULT_PROSE_IMAGE_DIR`].
+pub fn sanitize_asset_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return PathBuf::new();
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return PathBuf::from(DEFAULT_PROSE_IMAGE_DIR);
+            }
+        }
+    }
+    out
+}
+
+/// Write `bytes` into `<doc_dir>/<asset_dir>/<sanitized_filename>`, creating
+/// `<asset_dir>` if needed.
+///
+/// - If the target file already exists with identical bytes, it is reused.
+/// - If it exists with different bytes, `-2`, `-3`, … suffixes are tried.
+/// - Writes atomically via a temporary sibling file + rename.
+pub fn place_image_beside_doc(
+    doc_path: &Path,
+    asset_dir: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PlacedImage, String> {
+    let doc_dir = doc_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "document path '{}' has no parent directory",
+                doc_path.display()
+            )
+        })?;
+    let rel_dir = sanitize_asset_dir(asset_dir);
+    let target_dir = if rel_dir.as_os_str().is_empty() {
+        doc_dir.to_path_buf()
+    } else {
+        doc_dir.join(&rel_dir)
+    };
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("create image dir {}: {e}", target_dir.display()))?;
+
+    let safe_name = sanitize_image_filename(filename);
+    let safe_path = Path::new(&safe_name);
+    let stem = safe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+    let ext = safe_path.extension().and_then(|s| s.to_str());
+
+    let sha256 = hex_sha256(bytes);
+
+    let mut chosen_name = safe_name.clone();
+    let mut chosen_path = target_dir.join(&chosen_name);
+    let mut reuse_existing = false;
+    let mut suffix = 2u32;
+    loop {
+        if !chosen_path.exists() {
+            break;
+        }
+        if let Ok(existing) = std::fs::read(&chosen_path)
+            && existing == bytes
+        {
+            reuse_existing = true;
+            break;
+        }
+        chosen_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}-{suffix}.{e}"),
+            _ => format!("{stem}-{suffix}"),
+        };
+        chosen_path = target_dir.join(&chosen_name);
+        suffix = suffix.saturating_add(1);
+    }
+
+    if !reuse_existing {
+        let tmp_name = format!(".{chosen_name}.tmp-{}-{}", std::process::id(), &sha256[..8]);
+        let tmp_path = target_dir.join(tmp_name);
+        std::fs::write(&tmp_path, bytes)
+            .map_err(|e| format!("write temp image {}: {e}", tmp_path.display()))?;
+        if let Err(e) = std::fs::rename(&tmp_path, &chosen_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("rename image {}: {e}", chosen_path.display()));
+        }
+    }
+
+    let rel_path = if rel_dir.as_os_str().is_empty() {
+        PathBuf::from(&chosen_name)
+    } else {
+        rel_dir.join(&chosen_name)
+    };
+    let abs_path = best_effort_canonical(&chosen_path);
+    Ok(PlacedImage {
+        abs_path,
+        markdown_src: path_to_markdown_slashes(&rel_path),
+        sha256,
+    })
+}
+
+/// Relocate any standalone Markdown images in `markdown` that point inside
+/// `staged_root` (e.g. multiplexer upload staging dir) into `<doc_dir>/<asset_dir>/`,
+/// rewriting each link to its new relative path while preserving alt text.
+///
+/// Old staged files (and their now-empty nonce subdirectories) are cleaned up
+/// best-effort after the destination file is written.
+pub fn relocate_staged_images_in_markdown(
+    markdown: &str,
+    staged_root: &Path,
+    doc_path: &Path,
+    asset_dir: &str,
+) -> (String, Vec<RelocatedImage>) {
+    let Ok(canon_staged_root) = std::fs::canonicalize(staged_root) else {
+        return (markdown.to_string(), Vec::new());
+    };
+    let parsed = crate::prose::parse::parse_markdown(markdown);
+    let mut replacements: Vec<(std::ops::Range<usize>, String, RelocatedImage, PathBuf)> =
+        Vec::new();
+
+    for block in parsed.blocks {
+        let crate::prose::parse::ProseBlock::Image { alt, src, range } = block else {
+            continue;
+        };
+        let Some(resolved) = resolve_image_path(Some(doc_path), &src) else {
+            continue;
+        };
+        if !resolved.is_file() {
+            continue;
+        }
+        let canon_src = best_effort_canonical(&resolved);
+        if !canon_src.starts_with(&canon_staged_root) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&canon_src) else {
+            continue;
+        };
+        let filename = canon_src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png");
+        let Ok(placed) = place_image_beside_doc(doc_path, asset_dir, filename, &bytes) else {
+            continue;
+        };
+        let new_line = format_markdown_image(&alt, &placed.markdown_src);
+        let reloc = RelocatedImage {
+            old_src: src,
+            new_src: placed.markdown_src,
+            dest_path: placed.abs_path,
+            sha256: placed.sha256,
+        };
+        replacements.push((range, new_line, reloc, canon_src));
+    }
+
+    if replacements.is_empty() {
+        return (markdown.to_string(), Vec::new());
+    }
+
+    let mut updated = markdown.to_string();
+    for (range, new_line, _, _) in replacements.iter().rev() {
+        if range.start <= range.end && range.end <= updated.len() {
+            updated.replace_range(range.clone(), new_line);
+        }
+    }
+
+    // Best-effort cleanup of relocated staged files & empty nonce dirs.
+    let mut relocated = Vec::with_capacity(replacements.len());
+    for (_, _, reloc, old_file) in replacements {
+        if old_file != reloc.dest_path {
+            let _ = std::fs::remove_file(&old_file);
+            if let Some(parent) = old_file.parent()
+                && parent != canon_staged_root
+                && parent.starts_with(&canon_staged_root)
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+        relocated.push(reloc);
+    }
+
+    (updated, relocated)
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +646,77 @@ mod tests {
             Some("images/my photo (1).png")
         );
         assert_eq!(percent_decode_path("images/plain.png"), None);
+    }
+
+    #[test]
+    fn place_image_beside_doc_deduplicates_and_avoids_collisions() {
+        let tmp = std::env::temp_dir().join(format!("macros-prose-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let doc = tmp.join("post.md");
+        std::fs::write(&doc, "# Hello\n").unwrap();
+
+        let bytes_a = b"PNG-A-BYTES";
+        let bytes_b = b"PNG-B-BYTES";
+
+        let p1 =
+            place_image_beside_doc(&doc, DEFAULT_PROSE_IMAGE_DIR, "shot.png", bytes_a).unwrap();
+        assert_eq!(p1.markdown_src, "assets/shot.png");
+        assert_eq!(std::fs::read(&p1.abs_path).unwrap(), bytes_a);
+
+        // Identical bytes reuse existing path instead of creating shot-2.png.
+        let p2 =
+            place_image_beside_doc(&doc, DEFAULT_PROSE_IMAGE_DIR, "shot.png", bytes_a).unwrap();
+        assert_eq!(p2.markdown_src, "assets/shot.png");
+        assert_eq!(p2.abs_path, p1.abs_path);
+
+        // Different bytes get a numeric suffix.
+        let p3 =
+            place_image_beside_doc(&doc, DEFAULT_PROSE_IMAGE_DIR, "shot.png", bytes_b).unwrap();
+        assert_eq!(p3.markdown_src, "assets/shot-2.png");
+        assert_eq!(std::fs::read(&p3.abs_path).unwrap(), bytes_b);
+
+        // Path traversal in asset_dir or filename is neutralized.
+        let p4 = place_image_beside_doc(&doc, "../../etc", "../../../evil.png", bytes_b).unwrap();
+        assert_eq!(p4.markdown_src, "assets/evil.png");
+        assert!(p4.abs_path.starts_with(best_effort_canonical(&tmp)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relocate_staged_images_rewrites_markdown_and_cleans_up_stage() {
+        let tmp = std::env::temp_dir().join(format!("macros-prose-reloc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let staged_root = tmp.join("uploads");
+        let staged_nonce = staged_root.join("deadbeef");
+        let blog_dir = tmp.join("blog");
+        std::fs::create_dir_all(&staged_nonce).unwrap();
+        std::fs::create_dir_all(&blog_dir).unwrap();
+
+        let staged_img = staged_nonce.join("Screen Shot 1.png");
+        std::fs::write(&staged_img, b"FAKE-PNG-DATA").unwrap();
+        let external_img = blog_dir.join("existing.png");
+        std::fs::write(&external_img, b"EXISTING").unwrap();
+
+        let doc = blog_dir.join("entry.md");
+        let staged_str = staged_img.to_string_lossy();
+        let md = format!("# Title\n\n![Architecture](<{staged_str}>)\n\n![Keep](existing.png)\n");
+
+        let (updated, relocated) =
+            relocate_staged_images_in_markdown(&md, &staged_root, &doc, DEFAULT_PROSE_IMAGE_DIR);
+
+        assert_eq!(relocated.len(), 1);
+        assert_eq!(relocated[0].new_src, "assets/Screen Shot 1.png");
+        assert!(updated.contains("![Architecture](<assets/Screen Shot 1.png>)"));
+        assert!(updated.contains("![Keep](existing.png)"));
+        assert!(blog_dir.join("assets/Screen Shot 1.png").exists());
+        assert!(!staged_img.exists(), "staged file should be cleaned up");
+        assert!(
+            !staged_nonce.exists(),
+            "empty nonce dir should be cleaned up"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

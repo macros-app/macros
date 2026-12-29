@@ -387,6 +387,10 @@ struct Document {
     /// in the editor-wide [`Editor::image_cache`]; this just records which lines
     /// display which image (Org inline images / LaTeX previews).
     line_images: HashMap<usize, (PathBuf, usize)>,
+    /// For remote multiplexed Writer (`prose-mode`) buffers: maps each Markdown
+    /// image `src` string to its locally cached blob path fetched from the host
+    /// via `GET /v1/blobs/{sha256}`.
+    prose_remote_blobs: HashMap<String, PathBuf>,
     /// Overlays / text properties / folds for this buffer.
     overlays: Overlays,
     /// Buffer-local variables (Scheme `buffer-local-set`/`-get`).
@@ -3107,6 +3111,7 @@ fn blank_document(
         line_icons: HashMap::new(),
         gutter_dots: HashMap::new(),
         line_images: HashMap::new(),
+        prose_remote_blobs: HashMap::new(),
         overlays: Overlays::default(),
         locals: HashMap::new(),
         diff_marks: HashMap::new(),
