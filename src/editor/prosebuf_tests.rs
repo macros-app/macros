@@ -477,6 +477,8 @@ fn multiplexer_syncs_prose_mode_between_host_and_client(cx: &mut TestAppContext)
         read_only: false,
         rev: 1,
         size_hint: 15,
+        command_running: false,
+        has_unread: false,
     };
 
     // Simulate a remote proxy doc created from a host buffer in prose-mode.

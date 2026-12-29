@@ -79,9 +79,9 @@ pub(crate) fn gix_status_branch_line(repo: &gix::Repository) -> String {
 /// One porcelain status row: a `path` with its staged (`x`) and unstaged (`y`)
 /// codes. `x`/`y` are `' '` (unchanged), `M`/`A`/`D`, or `?` (untracked).
 pub(crate) struct StatusEntry {
-    pub(super) path: String,
-    pub(super) x: char,
-    pub(super) y: char,
+    pub(crate) path: String,
+    pub(crate) x: char,
+    pub(crate) y: char,
 }
 
 /// `XY`-classified change rows for `gix-status`: tracked changes sorted by

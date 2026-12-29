@@ -3158,6 +3158,8 @@ mod tests {
                             rev: 1,
                             special_mode: None,
                             size_hint: 0,
+                            command_running: false,
+                            has_unread: false,
                         },
                     )
                     .collect(),
@@ -3697,6 +3699,8 @@ mod tests {
                             rev: 1,
                             special_mode: None,
                             size_hint: 0,
+                            command_running: false,
+                            has_unread: false,
                         },
                         crate::multiplexer::protocol::BufferSummary {
                             buf_id: 2,
@@ -3709,6 +3713,8 @@ mod tests {
                             rev: 1,
                             special_mode: Some("term".into()),
                             size_hint: 0,
+                            command_running: false,
+                            has_unread: false,
                         },
                         crate::multiplexer::protocol::BufferSummary {
                             buf_id: 3,
@@ -3721,6 +3727,8 @@ mod tests {
                             rev: 1,
                             special_mode: Some("magit-status".into()),
                             size_hint: 0,
+                            command_running: false,
+                            has_unread: false,
                         },
                         crate::multiplexer::protocol::BufferSummary {
                             buf_id: 4,
@@ -3733,6 +3741,8 @@ mod tests {
                             rev: 1,
                             special_mode: Some("help-mode".into()),
                             size_hint: 0,
+                            command_running: false,
+                            has_unread: false,
                         },
                     ],
                     remote_tab_groups: Vec::new(),

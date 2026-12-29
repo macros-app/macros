@@ -97,6 +97,124 @@ pub fn build_syntax_highlights_from_parts(
     }
 }
 
+/// Maximum directory entries returned in a single `ServerMsg::DirectoryListing`.
+pub const MAX_DIRECTORY_ENTRIES: usize = 2000;
+
+/// List one host directory for `ClientMsg::ListDirectory`, filtering sensitive
+/// paths via `exclude_patterns`, annotating git porcelain status when inside a
+/// repository, and sorting directories before files (case-insensitive).
+pub fn list_directory_entries(
+    dir: &std::path::Path,
+    exclude_patterns: &[String],
+) -> Result<(String, Vec<protocol::WireDirEntry>), String> {
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !resolved.is_dir() {
+        return Err(format!("not a directory: {}", resolved.display()));
+    }
+    let dir_str = resolved.to_string_lossy().into_owned();
+    let dir_base = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir_str.clone());
+    if is_excluded_buffer(&dir_base, Some(&dir_str), exclude_patterns) {
+        return Err("directory is excluded by host privacy rules".into());
+    }
+
+    // Best-effort git status map keyed by workdir-relative path (`/`-separated).
+    let git_info: Option<(PathBuf, std::collections::HashMap<String, String>)> =
+        gix::discover(&resolved).ok().and_then(|repo| {
+            let workdir = repo.workdir()?.to_path_buf();
+            let canon_workdir = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+            let entries = crate::git::gix_status_entries(&repo).ok()?;
+            let mut map = std::collections::HashMap::with_capacity(entries.len());
+            for e in entries {
+                map.insert(e.path, format!("{}{}", e.x, e.y));
+            }
+            Some((canon_workdir, map))
+        });
+
+    let read = std::fs::read_dir(&resolved)
+        .map_err(|e| format!("failed to read directory {}: {e}", resolved.display()))?;
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let entry_path = item.path();
+        let entry_str = entry_path.to_string_lossy().into_owned();
+        if is_excluded_buffer(&name, Some(&entry_str), exclude_patterns) {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&entry_path) {
+            let cstr = canon.to_string_lossy();
+            let cbase = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| cstr.to_string());
+            if is_excluded_buffer(&cbase, Some(&cstr), exclude_patterns) {
+                continue;
+            }
+        }
+        let meta = std::fs::metadata(&entry_path).ok();
+        let is_dir = meta
+            .as_ref()
+            .map(|m| m.is_dir())
+            .unwrap_or_else(|| item.file_type().is_ok_and(|t| t.is_dir()));
+        let size = if is_dir {
+            0
+        } else {
+            meta.map(|m| m.len()).unwrap_or(0)
+        };
+
+        let git_status = git_info.as_ref().and_then(|(workdir, status_map)| {
+            let rel = entry_path.strip_prefix(workdir).ok()?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if let Some(exact) = status_map.get(&rel_str) {
+                return Some(exact.clone());
+            }
+            if is_dir {
+                let prefix = format!("{rel_str}/");
+                let mut found_untracked = false;
+                for (k, v) in status_map {
+                    if k.starts_with(&prefix) {
+                        if v != "??" {
+                            return Some(" M".to_string());
+                        }
+                        found_untracked = true;
+                    }
+                }
+                if found_untracked {
+                    return Some("??".to_string());
+                }
+            }
+            None
+        });
+
+        entries.push(protocol::WireDirEntry {
+            name,
+            path: entry_str,
+            is_dir,
+            size,
+            git_status,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries.truncate(MAX_DIRECTORY_ENTRIES);
+    Ok((dir_str, entries))
+}
+
 /// Generate a human-readable 8-character single-use pairing code (`XXXX-XXXX`),
 /// omitting ambiguous glyphs (`0/O`, `1/I/L`).
 pub fn random_pair_code() -> Result<String, String> {

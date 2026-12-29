@@ -161,6 +161,12 @@ pub struct BufferSummary {
     pub special_mode: Option<String>,
     /// Approximate size (bytes for text/hex, row count for grid, scrollback lines for term).
     pub size_hint: usize,
+    /// `true` when a foreground command or agent is actively running in this terminal buffer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub command_running: bool,
+    /// `true` when this buffer has an unread completion or alert badge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_unread: bool,
 }
 
 /// Recursive binary split-pane layout tree for a host workspace tab group.
@@ -465,8 +471,56 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// One discoverable host command or mode-specific action for touch command
+/// palettes (`M-x`) and context-aware mobile toolbars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCommandInfo {
+    /// Command name invocable via `ClientMsg::EvalCommand` (e.g. `"magit-status"`).
+    pub name: String,
+    /// Optional documentation string scraped from host docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// Optional key sequence bound to this command in the target buffer's mode
+    /// (e.g. `"s"`, `"c c"`, `"C-x C-s"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Mode name owning `key`, when mode-specific (e.g. `"magit-status"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// One entry inside a structured directory listing (`ServerMsg::DirectoryListing`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDirEntry {
+    /// Basename (e.g. `"main.rs"`, `"src"`).
+    pub name: String,
+    /// Full host path suitable for `ClientMsg::OpenFile` or nested `ListDirectory`.
+    pub path: String,
+    pub is_dir: bool,
+    /// File size in bytes (`0` for directories).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub size: u64,
+    /// Optional two-character git porcelain status code (e.g. `" M"`, `"A "`, `"??"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_status: Option<String>,
+}
+
+/// One buffer subscription target inside `ClientMsg::BatchSubscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchSubscribeItem {
+    pub buf_id: BufferId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<ViewportHint>,
 }
 
 /// One styled run inside a serialized terminal row (RLE-friendly).
@@ -1083,9 +1137,21 @@ pub enum ClientMsg {
         #[serde(default)]
         viewport: Option<ViewportHint>,
     },
+    /// Subscribe to multiple buffers in a single round-trip (e.g. resuming a
+    /// dual-pane mobile layout).
+    BatchSubscribe {
+        buffers: Vec<BatchSubscribeItem>,
+    },
     Unsubscribe {
         buf_id: BufferId,
     },
+    /// Inform the host that the client is entering background: pause non-essential
+    /// live broadcasts (preventing `SlowConsumer` disconnects) and release
+    /// terminal resize ownership back to the host or other active clients.
+    Suspend,
+    /// Inform the host that the client returned to the foreground: resume live
+    /// broadcasts and immediately send fresh snapshots for all subscribed buffers.
+    Resume,
     UpdateViewport {
         buf_id: BufferId,
         viewport: ViewportHint,
@@ -1213,6 +1279,22 @@ pub enum ClientMsg {
     CompletePath {
         req_id: u64,
         prefix: String,
+    },
+    /// Structured directory listing (respecting host exclude patterns and
+    /// `can_open_files` permissions), defaulting to host `cwd` when `path` is `None`.
+    ListDirectory {
+        req_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// Discover host commands, docstrings, and mode-specific keybindings for
+    /// native mobile command palettes (`M-x`) and contextual toolbars.
+    ListCommands {
+        req_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buf_id: Option<BufferId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
     },
     SearchProject {
         req_id: u64,
@@ -1440,6 +1522,21 @@ pub enum ServerMsg {
         selection: String,
         text: String,
     },
+    /// Terminal activity, bell, OSC 9/777/99 notification, or command-completion
+    /// event. Sent to connected clients that advertised `"term_notifications"` in `Hello`.
+    TermNotification {
+        buf_id: BufferId,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        bell: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        command_running: bool,
+    },
     /// Response to `ClientMsg::TermScroll` with rows at the requested offset.
     TermScrollbackPage {
         buf_id: BufferId,
@@ -1502,6 +1599,17 @@ pub enum ServerMsg {
     PathCompletions {
         req_id: u64,
         entries: Vec<String>,
+    },
+    /// Response to `ClientMsg::ListDirectory`.
+    DirectoryListing {
+        req_id: u64,
+        path: String,
+        entries: Vec<WireDirEntry>,
+    },
+    /// Response to `ClientMsg::ListCommands`.
+    CommandList {
+        req_id: u64,
+        commands: Vec<WireCommandInfo>,
     },
     SearchResults {
         req_id: u64,
@@ -2167,5 +2275,91 @@ mod tests {
             serde_json::from_value::<ServerMsg>(theme_val).unwrap(),
             theme_msg
         );
+
+        // Golden JSON for mobile/Duo protocol additions: BatchSubscribe, Suspend/Resume,
+        // ListDirectory/DirectoryListing, ListCommands/CommandList, TermNotification,
+        // and BufferSummary running/unread flags (plus legacy default deserialization).
+        let legacy_summary: BufferSummary = serde_json::from_str(
+            r#"{"buf_id":1,"name":"*term*","kind":"terminal","major_mode":"term-mode","modified":false,"read_only":false,"rev":0,"size_hint":24}"#,
+        )
+        .unwrap();
+        assert!(!legacy_summary.command_running);
+        assert!(!legacy_summary.has_unread);
+
+        let mobile_client_msgs = [
+            ClientMsg::BatchSubscribe {
+                buffers: vec![
+                    BatchSubscribeItem {
+                        buf_id: 1,
+                        last_seen_rev: Some(5),
+                        viewport: None,
+                    },
+                    BatchSubscribeItem {
+                        buf_id: 2,
+                        last_seen_rev: None,
+                        viewport: None,
+                    },
+                ],
+            },
+            ClientMsg::Suspend,
+            ClientMsg::Resume,
+            ClientMsg::ListDirectory {
+                req_id: 10,
+                path: Some("/work/src".into()),
+            },
+            ClientMsg::ListCommands {
+                req_id: 11,
+                buf_id: Some(3),
+                query: Some("magit".into()),
+            },
+        ];
+        for m in mobile_client_msgs {
+            let s = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<ClientMsg>(&s).unwrap(), m);
+        }
+
+        let mobile_server_msgs = [
+            ServerMsg::TermNotification {
+                buf_id: 2,
+                title: "*terminal*".into(),
+                body: "cargo test — ✓ (4s)".into(),
+                exit_code: Some(0),
+                bell: false,
+                command_running: false,
+            },
+            ServerMsg::DirectoryListing {
+                req_id: 10,
+                path: "/work/src".into(),
+                entries: vec![
+                    WireDirEntry {
+                        name: "editor".into(),
+                        path: "/work/src/editor".into(),
+                        is_dir: true,
+                        size: 0,
+                        git_status: Some(" M".into()),
+                    },
+                    WireDirEntry {
+                        name: "main.rs".into(),
+                        path: "/work/src/main.rs".into(),
+                        is_dir: false,
+                        size: 1234,
+                        git_status: None,
+                    },
+                ],
+            },
+            ServerMsg::CommandList {
+                req_id: 11,
+                commands: vec![WireCommandInfo {
+                    name: "magit-stage".into(),
+                    doc: Some("Stage the item at point.".into()),
+                    key: Some("s".into()),
+                    mode: Some("magit-status".into()),
+                }],
+            },
+        ];
+        for m in mobile_server_msgs {
+            let s = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), m);
+        }
     }
 }

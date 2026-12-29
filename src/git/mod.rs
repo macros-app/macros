@@ -17,12 +17,10 @@ pub(crate) use diff::{gix_diff_text, gix_show};
 pub(crate) use gutter::diff_line_marks;
 pub(crate) use gutter::git_diff_marks;
 pub(crate) use log::{gix_log, gix_log_decorated, gix_log_file, gix_log_oneline, gix_log_range};
-pub(crate) use status::{gix_branch, gix_status};
+pub(crate) use status::{gix_branch, gix_status, gix_status_entries};
 
 #[cfg(test)]
 use diff::index_mode_str;
-#[cfg(test)]
-use status::gix_status_entries;
 
 /// Resolve `path` to a path relative to `repo`'s working directory.
 pub(super) fn repo_rel_path(

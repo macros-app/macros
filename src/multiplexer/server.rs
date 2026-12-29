@@ -182,6 +182,12 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "transients".into(),
             "tab_groups".into(),
             "syntax_highlights".into(),
+            "term_notifications".into(),
+            "redo".into(),
+            "commands".into(),
+            "directory".into(),
+            "suspend_resume".into(),
+            "batch_subscribe".into(),
             "deflate".into(),
         ]
     }
@@ -253,6 +259,9 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
         bytes: &[u8],
     );
     fn on_client_unsubscribed(&self, _client_id: ClientId, _buf_id: BufferId) {}
+    /// Called when a client sends `ClientMsg::Suspend` (e.g. mobile app entering
+    /// background), allowing the host to release its terminal resize claims.
+    fn on_client_suspended(&self, _client_id: ClientId) {}
     fn on_client_disconnected(&self, client_id: ClientId);
     /// Optional notification hook fired when host status changes (e.g. client
     /// connects/disconnects or a pairing code is redeemed) so UI surfaces can refresh.
@@ -474,6 +483,7 @@ pub(crate) struct ClientCaps {
     pub(crate) allow_tab_groups: bool,
     pub(crate) allow_syntax_highlights: bool,
     pub(crate) allow_theme: bool,
+    pub(crate) allow_term_notifications: bool,
 }
 
 struct ClientSlot {
@@ -485,6 +495,8 @@ struct ClientSlot {
     allow_tab_groups: bool,
     allow_syntax_highlights: bool,
     allow_theme: bool,
+    allow_term_notifications: bool,
+    suspended: bool,
     subscriptions: HashSet<BufferId>,
     outbox: Arc<ClientOutbox>,
     connected_since: Instant,
@@ -559,6 +571,8 @@ impl MultiplexerHub {
                 allow_tab_groups: caps.allow_tab_groups,
                 allow_syntax_highlights: caps.allow_syntax_highlights,
                 allow_theme: caps.allow_theme,
+                allow_term_notifications: caps.allow_term_notifications,
+                suspended: false,
                 subscriptions: HashSet::new(),
                 outbox: outbox.clone(),
                 connected_since: Instant::now(),
@@ -651,6 +665,20 @@ impl MultiplexerHub {
         self.broadcast_to_subscribers_except(buf_id, None, msg);
     }
 
+    /// Mark `client_id` as suspended (mobile background) or active again.
+    /// Returns the client's sorted subscribed `BufferId`s so `Resume` can
+    /// re-snapshot every open buffer in deterministic order.
+    pub fn set_suspended(&self, client_id: ClientId, suspended: bool) -> Vec<BufferId> {
+        let mut clients = self.clients.lock().unwrap();
+        let Some(slot) = clients.get_mut(&client_id) else {
+            return Vec::new();
+        };
+        slot.suspended = suspended;
+        let mut subs: Vec<BufferId> = slot.subscriptions.iter().copied().collect();
+        subs.sort_unstable();
+        subs
+    }
+
     /// Broadcast a message to all clients subscribed to `buf_id`, optionally
     /// excluding `exclude_client` (so the originating client receives its own
     /// `ack_client_op: Some(...)` delta without a duplicate unacked copy).
@@ -665,7 +693,11 @@ impl MultiplexerHub {
             .lock()
             .unwrap()
             .values()
-            .filter(|c| c.subscriptions.contains(&buf_id) && exclude_client != Some(c.client_id))
+            .filter(|c| {
+                !c.suspended
+                    && c.subscriptions.contains(&buf_id)
+                    && exclude_client != Some(c.client_id)
+            })
             .map(|c| c.outbox.clone())
             .collect();
         for outbox in targets {
@@ -682,15 +714,14 @@ impl MultiplexerHub {
             .is_some_and(|c| c.allow_syntax_highlights)
     }
 
-    /// Whether any client currently subscribed to `buf_id` opted into
-    /// `"syntax_highlights"` (fast-path guard to skip tree-sitter queries when
-    /// only desktop Macros clients are attached).
+    /// Whether any active (non-suspended) client currently subscribed to `buf_id`
+    /// opted into `"syntax_highlights"`.
     pub fn has_syntax_highlight_subscribers(&self, buf_id: BufferId) -> bool {
         self.clients
             .lock()
             .unwrap()
             .values()
-            .any(|c| c.allow_syntax_highlights && c.subscriptions.contains(&buf_id))
+            .any(|c| !c.suspended && c.allow_syntax_highlights && c.subscriptions.contains(&buf_id))
     }
 
     /// Broadcast a `ServerMsg::SyntaxHighlights` frame only to clients subscribed
@@ -713,10 +744,37 @@ impl MultiplexerHub {
             .unwrap()
             .values()
             .filter(|c| {
-                c.allow_syntax_highlights
+                !c.suspended
+                    && c.allow_syntax_highlights
                     && c.subscriptions.contains(&buf_id)
                     && exclude_client != Some(c.client_id)
             })
+            .map(|c| c.outbox.clone())
+            .collect();
+        for outbox in targets {
+            let _ = outbox.try_push(msg.clone());
+        }
+    }
+
+    /// Whether any active connected client opted into `"term_notifications"` during `Hello`.
+    pub fn has_term_notification_subscribers(&self) -> bool {
+        self.clients
+            .lock()
+            .unwrap()
+            .values()
+            .any(|c| !c.suspended && c.allow_term_notifications)
+    }
+
+    /// Broadcast a `ServerMsg::TermNotification` to all active connected clients
+    /// that advertised `"term_notifications"` during `Hello` (regardless of
+    /// whether they are currently subscribed to that terminal's live grid).
+    pub fn broadcast_term_notification(&self, msg: ServerMsg) {
+        let targets: Vec<Arc<ClientOutbox>> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| !c.suspended && c.allow_term_notifications)
             .map(|c| c.outbox.clone())
             .collect();
         for outbox in targets {
@@ -737,7 +795,7 @@ impl MultiplexerHub {
             .lock()
             .unwrap()
             .values()
-            .filter(|c| c.allow_theme)
+            .filter(|c| !c.suspended && c.allow_theme)
             .map(|c| c.outbox.clone())
             .collect();
         if targets.is_empty() {
@@ -759,7 +817,7 @@ impl MultiplexerHub {
             .lock()
             .unwrap()
             .values()
-            .filter(|c| c.allow_tab_groups)
+            .filter(|c| !c.suspended && c.allow_tab_groups)
             .map(|c| c.outbox.clone())
             .collect();
         if targets.is_empty() {
@@ -1880,6 +1938,9 @@ fn serve_websocket(
                     allow_tab_groups: capabilities.iter().any(|c| c == "tab_groups"),
                     allow_syntax_highlights: capabilities.iter().any(|c| c == "syntax_highlights"),
                     allow_theme: capabilities.iter().any(|c| c == "theme"),
+                    allow_term_notifications: capabilities
+                        .iter()
+                        .any(|c| c == "term_notifications"),
                 };
                 (client_name, caps)
             }
@@ -2061,6 +2122,41 @@ fn serve_websocket(
     backend.log(format!("client #{client_id} disconnected"));
 }
 
+fn subscribe_one(
+    client_id: ClientId,
+    buf_id: BufferId,
+    last_seen_rev: Option<u64>,
+    viewport: Option<ViewportHint>,
+    backend: &Arc<dyn MultiplexerBackend>,
+    hub: &Arc<MultiplexerHub>,
+    outbox: &Arc<ClientOutbox>,
+) {
+    // Subscribe before snapshotting so concurrent broadcasts are never missed.
+    hub.set_subscribed(client_id, buf_id, true);
+    match backend.subscribe(client_id, buf_id, last_seen_rev, viewport.clone()) {
+        Ok(mut replies) => {
+            // Fall back to a single full snapshot if catchup deltas would crowd the outbox.
+            if last_seen_rev.is_some()
+                && replies.len() > CLIENT_QUEUE_CAP / 2
+                && let Ok(full) = backend.subscribe(client_id, buf_id, None, viewport)
+            {
+                replies = full;
+            }
+            for r in replies {
+                let _ = outbox.try_push(r);
+            }
+        }
+        Err((code, message)) => {
+            hub.set_subscribed(client_id, buf_id, false);
+            let _ = outbox.try_push(ServerMsg::Error {
+                code,
+                message,
+                client_op_id: None,
+            });
+        }
+    }
+}
+
 fn dispatch_client_msg(
     client_id: ClientId,
     perms: &PeerPermissions,
@@ -2085,34 +2181,58 @@ fn dispatch_client_msg(
             last_seen_rev,
             viewport,
         } => {
-            // Subscribe before snapshotting so concurrent broadcasts are never missed.
-            hub.set_subscribed(client_id, buf_id, true);
-            match backend.subscribe(client_id, buf_id, last_seen_rev, viewport.clone()) {
-                Ok(mut replies) => {
-                    // Fall back to a single full snapshot if catchup deltas would crowd the outbox.
-                    if last_seen_rev.is_some()
-                        && replies.len() > CLIENT_QUEUE_CAP / 2
-                        && let Ok(full) = backend.subscribe(client_id, buf_id, None, viewport)
-                    {
-                        replies = full;
-                    }
-                    for r in replies {
-                        let _ = outbox.try_push(r);
-                    }
-                }
-                Err((code, message)) => {
-                    hub.set_subscribed(client_id, buf_id, false);
-                    let _ = outbox.try_push(ServerMsg::Error {
-                        code,
-                        message,
-                        client_op_id: None,
-                    });
-                }
+            subscribe_one(
+                client_id,
+                buf_id,
+                last_seen_rev,
+                viewport,
+                backend,
+                hub,
+                outbox,
+            );
+        }
+        ClientMsg::BatchSubscribe { buffers } => {
+            for item in buffers.into_iter().take(64) {
+                subscribe_one(
+                    client_id,
+                    item.buf_id,
+                    item.last_seen_rev,
+                    item.viewport,
+                    backend,
+                    hub,
+                    outbox,
+                );
             }
         }
         ClientMsg::Unsubscribe { buf_id } => {
             hub.set_subscribed(client_id, buf_id, false);
             backend.on_client_unsubscribed(client_id, buf_id);
+        }
+        ClientMsg::Suspend => {
+            hub.set_suspended(client_id, true);
+            backend.on_client_suspended(client_id);
+        }
+        ClientMsg::Resume => {
+            let subs = hub.set_suspended(client_id, false);
+            for buf_id in subs {
+                match backend.subscribe(client_id, buf_id, None, None) {
+                    Ok(replies) => {
+                        for r in replies {
+                            let _ = outbox.try_push(r);
+                        }
+                    }
+                    Err((ErrorCode::BufferNotFound | ErrorCode::Forbidden, _)) => {
+                        hub.set_subscribed(client_id, buf_id, false);
+                    }
+                    Err((code, message)) => {
+                        let _ = outbox.try_push(ServerMsg::Error {
+                            code,
+                            message,
+                            client_op_id: None,
+                        });
+                    }
+                }
+            }
         }
         ClientMsg::Presence { buf_id, cursor } => {
             hub.update_presence(client_id, buf_id, cursor);
@@ -2154,7 +2274,8 @@ fn dispatch_client_msg(
                 ClientMsg::OpenFile { .. }
                 | ClientMsg::OpenMagit { .. }
                 | ClientMsg::SearchProject { .. }
-                | ClientMsg::CompletePath { .. } => !perms.can_open_files,
+                | ClientMsg::CompletePath { .. }
+                | ClientMsg::ListDirectory { .. } => !perms.can_open_files,
                 ClientMsg::EvalCommand { .. } => !perms.can_eval_commands,
                 _ => false,
             };
@@ -2254,6 +2375,8 @@ mod tests {
                 rev: log.current_rev(),
                 special_mode: None,
                 size_hint: text.len(),
+                command_running: false,
+                has_unread: false,
             }]
         }
         fn subscribe(
@@ -2911,5 +3034,84 @@ mod tests {
             desktop_msgs.is_empty(),
             "desktop client must not receive highlight/theme frames without opting in"
         );
+    }
+
+    #[test]
+    fn hub_suspend_pauses_broadcasts_and_gates_term_notifications() {
+        let hub = MultiplexerHub::new();
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+        let (ios_id, ios_outbox) = hub
+            .register_client_with_token(
+                "ios-duo".into(),
+                "ios-duo".into(),
+                owner.clone(),
+                None,
+                ClientCaps {
+                    allow_syntax_highlights: true,
+                    allow_theme: true,
+                    allow_term_notifications: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (desktop_id, desktop_outbox) = hub
+            .register_client_with_token(
+                "desktop".into(),
+                "desktop".into(),
+                owner,
+                None,
+                ClientCaps::default(),
+            )
+            .unwrap();
+
+        hub.set_subscribed(ios_id, 10, true);
+        hub.set_subscribed(ios_id, 2, true);
+        hub.set_subscribed(desktop_id, 10, true);
+
+        // Active iOS receives TermNotification; desktop does not.
+        assert!(hub.has_term_notification_subscribers());
+        hub.broadcast_term_notification(ServerMsg::TermNotification {
+            buf_id: 99,
+            title: "*build*".into(),
+            body: "cargo test — ✓".into(),
+            exit_code: Some(0),
+            bell: false,
+            command_running: false,
+        });
+        assert_eq!(ios_outbox.drain_batch().0.len(), 1);
+        assert!(desktop_outbox.drain_batch().0.is_empty());
+
+        // Suspending iOS suppresses broadcasts to iOS while desktop still receives them.
+        let subs_on_suspend = hub.set_suspended(ios_id, true);
+        assert_eq!(subs_on_suspend, vec![2, 10]);
+        assert!(!hub.has_term_notification_subscribers());
+        assert!(!hub.has_syntax_highlight_subscribers(10));
+
+        hub.broadcast_to_subscribers(
+            10,
+            ServerMsg::TextDelta {
+                buf_id: 10,
+                rev: 1,
+                origin_client: 0,
+                ack_client_op: None,
+                edits: vec![],
+            },
+        );
+        hub.broadcast_term_notification(ServerMsg::TermNotification {
+            buf_id: 99,
+            title: "*build*".into(),
+            body: "bg".into(),
+            exit_code: None,
+            bell: true,
+            command_running: false,
+        });
+        assert!(ios_outbox.drain_batch().0.is_empty());
+        assert_eq!(desktop_outbox.drain_batch().0.len(), 1);
+
+        // Resuming returns sorted subscriptions and re-enables broadcasts.
+        let subs_on_resume = hub.set_suspended(ios_id, false);
+        assert_eq!(subs_on_resume, vec![2, 10]);
+        assert!(hub.has_term_notification_subscribers());
+        assert!(hub.has_syntax_highlight_subscribers(10));
     }
 }

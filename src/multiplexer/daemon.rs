@@ -776,10 +776,12 @@ impl SessionCore {
             let Some(core_strong) = core_weak.upgrade() else {
                 return;
             };
-            let (broadcast, renamed_summary) = {
+            let (broadcast, renamed_summary, status_summary, notif_msg) = {
                 let mut core = core_strong.lock().unwrap();
                 let mut new_blobs: HashMap<String, Vec<u8>> = HashMap::new();
                 let mut check_rename = false;
+                let mut notif_msg: Option<ServerMsg> = None;
+                let mut status_summary: Option<BufferSummary> = None;
                 let msg = {
                     let Some(doc) = core.docs.get_mut(&buf_id) else {
                         return;
@@ -808,12 +810,48 @@ impl SessionCore {
                         }
                         rustty::TerminalEvent::PromptEvent { mark, .. } => match mark {
                             rustty::PromptMark::CommandExecuted => {
+                                let was_running = term.command_running;
                                 term.command_running = true;
                                 term.refresh_foreground_args(true);
                                 check_rename = true;
+                                if !was_running {
+                                    notif_msg = Some(ServerMsg::TermNotification {
+                                        buf_id,
+                                        title: doc.name.clone(),
+                                        body: String::new(),
+                                        exit_code: None,
+                                        bell: false,
+                                        command_running: true,
+                                    });
+                                }
                             }
-                            rustty::PromptMark::CommandFinished { .. }
-                            | rustty::PromptMark::PromptStart => {
+                            rustty::PromptMark::CommandFinished { exit_code } => {
+                                let was_running = term.command_running;
+                                term.command_running = false;
+                                term.current_command_reported = false;
+                                term.refresh_foreground_args(true);
+                                check_rename = true;
+                                if was_running {
+                                    let cmd_label = term
+                                        .last_command
+                                        .clone()
+                                        .unwrap_or_else(|| doc.name.clone());
+                                    let status = match exit_code {
+                                        Some(0) => "✓".to_string(),
+                                        Some(c) => format!("✗ exit {c}"),
+                                        None => "finished".to_string(),
+                                    };
+                                    notif_msg = Some(ServerMsg::TermNotification {
+                                        buf_id,
+                                        title: doc.name.clone(),
+                                        body: format!("{cmd_label} — {status}"),
+                                        exit_code,
+                                        bell: false,
+                                        command_running: false,
+                                    });
+                                }
+                            }
+                            rustty::PromptMark::PromptStart => {
                                 term.command_running = false;
                                 term.current_command_reported = false;
                                 term.refresh_foreground_args(true);
@@ -821,6 +859,42 @@ impl SessionCore {
                             }
                             rustty::PromptMark::CommandStart => {}
                         },
+                        rustty::TerminalEvent::Bell => {
+                            let title = if term.title.is_empty() {
+                                doc.name.clone()
+                            } else {
+                                term.title.clone()
+                            };
+                            let running = term.command_running;
+                            drop(core);
+                            hub_bg.broadcast_term_notification(ServerMsg::TermNotification {
+                                buf_id,
+                                title,
+                                body: String::new(),
+                                exit_code: None,
+                                bell: true,
+                                command_running: running,
+                            });
+                            return;
+                        }
+                        rustty::TerminalEvent::Notification(notif) => {
+                            let title = if notif.title.is_empty() {
+                                doc.name.clone()
+                            } else {
+                                notif.title
+                            };
+                            let running = term.command_running;
+                            drop(core);
+                            hub_bg.broadcast_term_notification(ServerMsg::TermNotification {
+                                buf_id,
+                                title,
+                                body: notif.body,
+                                exit_code: None,
+                                bell: false,
+                                command_running: running,
+                            });
+                            return;
+                        }
                         rustty::TerminalEvent::ClipboardWrite { selection, text } => {
                             if text.len() <= 4 * 1024 * 1024 {
                                 drop(core);
@@ -837,6 +911,7 @@ impl SessionCore {
                         }
                         rustty::TerminalEvent::ProcessExited { .. } => {
                             term.exited = true;
+                            term.command_running = false;
                         }
                         rustty::TerminalEvent::DidUpdate { .. } => {
                             term.refresh_foreground_args(false);
@@ -844,6 +919,10 @@ impl SessionCore {
                         }
                         _ => return,
                     }
+                    if notif_msg.is_some() {
+                        status_summary = Some(SessionCore::summary_of(doc));
+                    }
+                    let term = doc.terminal.as_mut().unwrap();
                     let snap = snapshot_headless_terminal(term, &mut new_blobs);
                     let dirty_rows = diff_term_rows(term.last_rows.as_deref(), &snap.lines);
                     let prompt_marks = (snap.prompt_marks != term.last_prompt_marks)
@@ -885,11 +964,14 @@ impl SessionCore {
                 } else {
                     None
                 };
-                (msg, renamed_summary)
+                (msg, renamed_summary, status_summary, notif_msg)
             };
             hub_bg.broadcast_to_subscribers(buf_id, broadcast);
-            if let Some(summary) = renamed_summary {
+            if let Some(summary) = renamed_summary.or(status_summary) {
                 hub_bg.broadcast_all(ServerMsg::BufferUpdated { summary });
+            }
+            if let Some(notif) = notif_msg {
+                hub_bg.broadcast_term_notification(notif);
             }
         });
 
@@ -1067,6 +1149,7 @@ impl SessionCore {
         } else {
             doc.buffer.len()
         };
+        let command_running = doc.terminal.as_ref().is_some_and(|t| t.command_running);
         BufferSummary {
             buf_id: doc.id,
             name: doc.name.clone(),
@@ -1078,6 +1161,8 @@ impl SessionCore {
             rev: doc.rev_log.current_rev(),
             special_mode: None,
             size_hint,
+            command_running,
+            has_unread: false,
         }
     }
 }
@@ -1732,13 +1817,6 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                         client_op_id: None,
                     }];
                 }
-                if redo {
-                    return vec![ServerMsg::Error {
-                        code: ErrorCode::InvalidRequest,
-                        message: "remote redo is not supported yet".into(),
-                        client_op_id: None,
-                    }];
-                }
                 let mut core = self.core.lock().unwrap();
                 let allowed = core.docs.get(&buf_id).is_some_and(|d| core.is_allowed(d));
                 if !allowed {
@@ -1752,23 +1830,40 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 if doc.kind != BufferKind::Text || doc.read_only {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::ReadOnlyOrNarrowed,
-                        message: "buffer cannot be undone".into(),
+                        message: if redo {
+                            "buffer cannot be redone".into()
+                        } else {
+                            "buffer cannot be undone".into()
+                        },
                         client_op_id: None,
                     }];
                 }
-                let Some(undo_edits) = doc.rev_log.prepare_selective_undo(client_id) else {
+                let prepared = if redo {
+                    doc.rev_log.prepare_selective_redo(client_id)
+                } else {
+                    doc.rev_log.prepare_selective_undo(client_id)
+                };
+                let Some(edits) = prepared else {
                     return vec![ServerMsg::Error {
                         code: ErrorCode::InvalidRequest,
-                        message: "no recent edit to undo".into(),
+                        message: if redo {
+                            "no recent undo to redo".into()
+                        } else {
+                            "no recent edit to undo".into()
+                        },
                         client_op_id: None,
                     }];
                 };
-                let (applied, inverse) = apply_edits_to_buffer(&mut doc.buffer, &undo_edits);
+                let (applied, inverse) = apply_edits_to_buffer(&mut doc.buffer, &edits);
                 if let Some((_, hl)) = doc.highlighter.as_mut() {
                     hl.set_text(doc.buffer.rope());
                 }
                 doc.modified = true;
-                let rev = doc.rev_log.push_undo(client_id, applied.clone(), inverse);
+                let rev = if redo {
+                    doc.rev_log.push_redo(client_id, applied.clone(), inverse)
+                } else {
+                    doc.rev_log.push_undo(client_id, applied.clone(), inverse)
+                };
                 let hl_msg = self.hub.has_syntax_highlight_subscribers(buf_id).then(|| {
                     let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
                     build_daemon_syntax_highlights(doc, rev, 0, end)
@@ -2660,6 +2755,32 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
                 }
                 vec![]
             }
+            ClientMsg::ListDirectory { req_id, path } => {
+                let (cwd, exclude) = {
+                    let core = self.core.lock().unwrap();
+                    (core.cwd.clone(), core.exclude_patterns.clone())
+                };
+                let dir_path = path
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(cwd));
+                match crate::multiplexer::list_directory_entries(&dir_path, &exclude) {
+                    Ok((resolved_path, entries)) => vec![ServerMsg::DirectoryListing {
+                        req_id,
+                        path: resolved_path,
+                        entries,
+                    }],
+                    Err(message) => vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message,
+                        client_op_id: None,
+                    }],
+                }
+            }
+            ClientMsg::ListCommands { req_id, .. } => vec![ServerMsg::CommandList {
+                req_id,
+                commands: Vec::new(),
+            }],
             ClientMsg::RequestHighlights {
                 buf_id,
                 start_byte,
@@ -2758,6 +2879,10 @@ impl MultiplexerBackend for HeadlessMultiplexerBackend {
         if let Some((session, c, r)) = resize_op {
             session.resize(c, r, c * 8, r * 16);
         }
+    }
+
+    fn on_client_suspended(&self, client_id: ClientId) {
+        self.on_client_disconnected(client_id);
     }
 
     fn on_client_disconnected(&self, client_id: ClientId) {
@@ -3778,5 +3903,157 @@ mod tests {
         // Client 1 unsubscribes -> PTY hands back to client 2's 48x22.
         backend.on_client_unsubscribed(1, term_id);
         assert_eq!(term_dims(), (48, 22));
+    }
+
+    #[test]
+    fn headless_daemon_supports_redo_directory_listing_and_suspend_resize_release() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macros-daemon-mobile-{}",
+            crate::multiplexer::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(tmp.join("subdir")).unwrap();
+        std::fs::write(tmp.join("alpha.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(tmp.join(".env"), "SECRET=123\n").unwrap();
+        std::fs::write(tmp.join("id_rsa"), "PRIVATE\n").unwrap();
+
+        let mut core = SessionCore::new("mobile-box".into(), tmp.to_string_lossy().into());
+        let rs_id = core.add_text_buffer(
+            "alpha.rs".into(),
+            Some(tmp.join("alpha.rs")),
+            "fn a() {}\n".into(),
+            "rust-mode",
+        );
+        let core_arc = Arc::new(Mutex::new(core));
+        let hub = Arc::new(MultiplexerHub::new());
+        let term_id =
+            SessionCore::spawn_terminal(&core_arc, &hub, "*term*".into(), None, 80, 24).unwrap();
+        let owner = PeerPermissions::for_level(AccessLevel::Owner);
+        let (ios_id, _) = hub
+            .register_client_with_token(
+                "ios".into(),
+                "ios".into(),
+                owner.clone(),
+                None,
+                crate::multiplexer::server::ClientCaps {
+                    allow_syntax_highlights: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        hub.set_subscribed(ios_id, rs_id, true);
+
+        let backend = HeadlessMultiplexerBackend {
+            core: core_arc.clone(),
+            hub: hub.clone(),
+        };
+
+        // 1. Edit -> Undo -> Redo round-trip (with updated highlights).
+        let _ = backend.handle_client_msg(
+            ios_id,
+            &owner,
+            ClientMsg::TextEdit {
+                buf_id: rs_id,
+                base_rev: 0,
+                client_op_id: 1,
+                edits: vec![crate::multiplexer::protocol::ByteEdit::new(0, 0, "// hi\n")],
+            },
+        );
+        assert!(
+            core_arc.lock().unwrap().docs[&rs_id]
+                .buffer
+                .full_text()
+                .starts_with("// hi\n")
+        );
+
+        let undo_reply = backend.handle_client_msg(
+            ios_id,
+            &owner,
+            ClientMsg::TextUndo {
+                buf_id: rs_id,
+                redo: false,
+            },
+        );
+        assert!(matches!(undo_reply[0], ServerMsg::TextDelta { .. }));
+        assert_eq!(
+            core_arc.lock().unwrap().docs[&rs_id].buffer.full_text(),
+            "fn a() {}\n"
+        );
+
+        let redo_reply = backend.handle_client_msg(
+            ios_id,
+            &owner,
+            ClientMsg::TextUndo {
+                buf_id: rs_id,
+                redo: true,
+            },
+        );
+        assert!(matches!(redo_reply[0], ServerMsg::TextDelta { .. }));
+        assert!(redo_reply.iter().any(|m| matches!(
+            m,
+            ServerMsg::SyntaxHighlights { spans, .. } if spans.iter().any(|s| s.face == "comment")
+        )));
+        assert_eq!(
+            core_arc.lock().unwrap().docs[&rs_id].buffer.full_text(),
+            "// hi\nfn a() {}\n"
+        );
+
+        // 2. ListDirectory sorts dirs first and hides sensitive excluded files.
+        let dir_reply = backend.handle_client_msg(
+            ios_id,
+            &owner,
+            ClientMsg::ListDirectory {
+                req_id: 55,
+                path: None,
+            },
+        );
+        match &dir_reply[0] {
+            ServerMsg::DirectoryListing {
+                req_id: 55,
+                entries,
+                ..
+            } => {
+                assert_eq!(
+                    entries.len(),
+                    2,
+                    "expected subdir + alpha.rs only: {entries:?}"
+                );
+                assert_eq!(entries[0].name, "subdir");
+                assert!(entries[0].is_dir);
+                assert_eq!(entries[1].name, "alpha.rs");
+                assert!(!entries[1].is_dir);
+                assert!(entries[1].size > 0);
+            }
+            other => panic!("expected DirectoryListing, got {other:?}"),
+        }
+
+        // 3. Suspending active terminal client hands PTY size back to other client.
+        backend.handle_client_msg(
+            10,
+            &owner,
+            ClientMsg::TermResize {
+                buf_id: term_id,
+                cols: 100,
+                rows: 30,
+            },
+        );
+        backend.handle_client_msg(
+            ios_id,
+            &owner,
+            ClientMsg::TermResize {
+                buf_id: term_id,
+                cols: 44,
+                rows: 20,
+            },
+        );
+        backend.on_client_suspended(ios_id);
+        let snap = core_arc.lock().unwrap().docs[&term_id]
+            .terminal
+            .as_ref()
+            .unwrap()
+            .session
+            .snapshot();
+        assert_eq!((snap.cols, snap.rows), (100, 30));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

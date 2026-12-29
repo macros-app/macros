@@ -276,16 +276,24 @@ impl RevisionLog {
     }
 
     /// Record a freshly applied edit batch and return its new `rev`.
+    /// Clears `origin_client`'s redo stack (any prior undone-via-undo entries)
+    /// because a fresh normal edit starts a new branch of history.
     pub fn push(
         &mut self,
         origin_client: ClientId,
         edits: Vec<ByteEdit>,
         inverse: Vec<ByteEdit>,
     ) -> u64 {
+        for e in &mut self.entries {
+            if e.origin_client == origin_client && e.is_undo && !e.undone {
+                e.undone = true;
+            }
+        }
         self.push_entry(origin_client, edits, inverse, false, false)
     }
 
-    /// Record a selective-undo edit batch so subsequent undos skip it.
+    /// Record a selective-undo edit batch so subsequent undos skip it while
+    /// [`Self::prepare_selective_redo`] can reverse it.
     pub fn push_undo(
         &mut self,
         origin_client: ClientId,
@@ -293,6 +301,18 @@ impl RevisionLog {
         inverse: Vec<ByteEdit>,
     ) -> u64 {
         self.push_entry(origin_client, edits, inverse, true, false)
+    }
+
+    /// Record a selective-redo edit batch (undoable again via
+    /// [`Self::prepare_selective_undo`], without clearing any remaining older
+    /// undo entries on `origin_client`'s redo stack).
+    pub fn push_redo(
+        &mut self,
+        origin_client: ClientId,
+        edits: Vec<ByteEdit>,
+        inverse: Vec<ByteEdit>,
+    ) -> u64 {
+        self.push_entry(origin_client, edits, inverse, false, false)
     }
 
     /// Record a full-document replacement barrier (forces resync for older `base_rev`).
@@ -378,6 +398,32 @@ impl RevisionLog {
     pub fn prepare_selective_undo(&mut self, target_client: ClientId) -> Option<Vec<ByteEdit>> {
         let idx = self.entries.iter().rposition(|e| {
             e.origin_client == target_client && !e.undone && !e.is_undo && !e.full_replace
+        })?;
+        let target_rev = self.entries[idx].rev;
+        if self
+            .entries
+            .iter()
+            .any(|e| e.rev > target_rev && e.full_replace)
+        {
+            return None;
+        }
+        let mut inverse = self.entries[idx].inverse.clone();
+        self.entries[idx].undone = true;
+        for later in self.entries.iter().filter(|e| e.rev > target_rev) {
+            let (next_inv, _) =
+                transform_batch(&inverse, &later.edits, target_client, later.origin_client);
+            inverse = next_inv;
+        }
+        Some(inverse)
+    }
+
+    /// Compute a selective redo edit batch for `target_client`: finds the most
+    /// recent non-redone selective-undo revision authored by `target_client`,
+    /// marks it consumed (`undone = true`), and rebases its inverse edits
+    /// forward through every subsequent revision.
+    pub fn prepare_selective_redo(&mut self, target_client: ClientId) -> Option<Vec<ByteEdit>> {
+        let idx = self.entries.iter().rposition(|e| {
+            e.origin_client == target_client && e.is_undo && !e.undone && !e.full_replace
         })?;
         let target_rev = self.entries[idx].rev;
         if self
@@ -588,5 +634,73 @@ mod tests {
         let del = ByteEdit::new(3, 8, "");
         assert_eq!(transform_pos(5, &del, true), 3);
         assert_eq!(transform_pos(10, &del, true), 5);
+    }
+
+    #[test]
+    fn selective_redo_replays_undone_edits_and_converges_across_concurrent_peers() {
+        let mut doc = String::new();
+        let mut log = RevisionLog::new(0);
+
+        // Client 1 inserts "A", then "B" -> "AB".
+        let (a1, i1) = apply_edits_to_string(&mut doc, &[ByteEdit::new(0, 0, "A")]);
+        log.push(1, a1, i1);
+        let (a2, i2) = apply_edits_to_string(&mut doc, &[ByteEdit::new(1, 1, "B")]);
+        log.push(1, a2, i2);
+        assert_eq!(doc, "AB");
+
+        // Client 1 undoes B, then undoes A -> "".
+        let u1 = log.prepare_selective_undo(1).unwrap();
+        let (au1, iu1) = apply_edits_to_string(&mut doc, &u1);
+        log.push_undo(1, au1, iu1);
+        assert_eq!(doc, "A");
+
+        let u2 = log.prepare_selective_undo(1).unwrap();
+        let (au2, iu2) = apply_edits_to_string(&mut doc, &u2);
+        log.push_undo(1, au2, iu2);
+        assert_eq!(doc, "");
+
+        // Client 2 concurrently inserts "X" at 0 -> "X".
+        let (ac2, ic2) = apply_edits_to_string(&mut doc, &[ByteEdit::new(0, 0, "X")]);
+        log.push(2, ac2, ic2);
+        assert_eq!(doc, "X");
+
+        // Client 1 redoes A -> "AX" (tie-break client 1 < client 2 at offset 0),
+        // then redoes B -> "ABX".
+        let r1 = log.prepare_selective_redo(1).unwrap();
+        let (ar1, ir1) = apply_edits_to_string(&mut doc, &r1);
+        log.push_redo(1, ar1, ir1);
+        assert_eq!(doc, "AX");
+
+        let r2 = log.prepare_selective_redo(1).unwrap();
+        let (ar2, ir2) = apply_edits_to_string(&mut doc, &r2);
+        log.push_redo(1, ar2, ir2);
+        assert_eq!(doc, "ABX");
+
+        // Nothing left to redo for client 1.
+        assert!(log.prepare_selective_redo(1).is_none());
+
+        // Client 1 can undo B again, then a fresh edit "C" clears client 1's redo stack.
+        let u3 = log.prepare_selective_undo(1).unwrap();
+        let (au3, iu3) = apply_edits_to_string(&mut doc, &u3);
+        log.push_undo(1, au3, iu3);
+        assert_eq!(doc, "AX");
+
+        let (ac1, ic1) = apply_edits_to_string(&mut doc, &[ByteEdit::new(1, 1, "C")]);
+        log.push(1, ac1, ic1);
+        assert_eq!(doc, "ACX");
+        assert!(log.prepare_selective_redo(1).is_none());
+    }
+
+    #[test]
+    fn selective_redo_stops_at_full_replace_barrier() {
+        let mut doc = String::new();
+        let mut log = RevisionLog::new(0);
+        let (a1, i1) = apply_edits_to_string(&mut doc, &[ByteEdit::new(0, 0, "hi")]);
+        log.push(1, a1, i1);
+        let u1 = log.prepare_selective_undo(1).unwrap();
+        let (au1, iu1) = apply_edits_to_string(&mut doc, &u1);
+        log.push_undo(1, au1, iu1);
+        log.push_full_replace(0);
+        assert!(log.prepare_selective_redo(1).is_none());
     }
 }

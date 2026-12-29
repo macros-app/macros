@@ -31,9 +31,9 @@ use crate::multiplexer::protocol::{
     BufferSummary, ByteEdit, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta,
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
     RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, UploadResponse, ViewportHint,
-    WireCellStyle, WireDiagnostic, WireGridCell, WireLineImage, WirePaneLayout, WireTabGroup,
-    WireTermDelta, WireTermImagePlacement, WireTermPromptMark, WireTermRow, WireTermSearchMatch,
-    WireTermSnapshot, WireThemePalette, WireTransientColumn, WireTransientRow,
+    WireCellStyle, WireCommandInfo, WireDiagnostic, WireGridCell, WireLineImage, WirePaneLayout,
+    WireTabGroup, WireTermDelta, WireTermImagePlacement, WireTermPromptMark, WireTermRow,
+    WireTermSearchMatch, WireTermSnapshot, WireThemePalette, WireTransientColumn, WireTransientRow,
     parse_transient_switch,
 };
 use crate::multiplexer::server::{
@@ -103,6 +103,7 @@ pub(crate) enum MultiplexerHostRequest {
         client_id: ClientId,
         buf_id: BufferId,
     },
+    ClientSuspended(ClientId),
     ClientDisconnected(ClientId),
     OwnerResolved {
         user_id: Option<u64>,
@@ -372,6 +373,12 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
             "tab_groups".into(),
             "syntax_highlights".into(),
             "theme".into(),
+            "term_notifications".into(),
+            "redo".into(),
+            "commands".into(),
+            "directory".into(),
+            "suspend_resume".into(),
+            "batch_subscribe".into(),
             "deflate".into(),
         ];
         caps.dedup();
@@ -485,6 +492,28 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
                     .collect();
                 vec![ServerMsg::PathCompletions { req_id, entries }]
             }
+            ClientMsg::ListDirectory { req_id, path } => {
+                let (cwd, exclude) = {
+                    let sync = self.sync.lock().unwrap();
+                    (sync.cwd.clone(), sync.exclude_patterns.clone())
+                };
+                let dir_path = path
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(cwd));
+                match crate::multiplexer::list_directory_entries(&dir_path, &exclude) {
+                    Ok((resolved_path, entries)) => vec![ServerMsg::DirectoryListing {
+                        req_id,
+                        path: resolved_path,
+                        entries,
+                    }],
+                    Err(message) => vec![ServerMsg::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message,
+                        client_op_id: None,
+                    }],
+                }
+            }
             ClientMsg::SearchProject {
                 req_id,
                 query,
@@ -533,6 +562,12 @@ impl MultiplexerBackend for EditorMultiplexerBackend {
         let _ = self
             .tx
             .unbounded_send(MultiplexerHostRequest::ClientUnsubscribed { client_id, buf_id });
+    }
+
+    fn on_client_suspended(&self, client_id: ClientId) {
+        let _ = self
+            .tx
+            .unbounded_send(MultiplexerHostRequest::ClientSuspended(client_id));
     }
 
     fn on_client_disconnected(&self, client_id: ClientId) {
@@ -813,6 +848,14 @@ impl Editor {
                 .unwrap_or(0),
             BufferKind::Text | BufferKind::Special => doc.buffer.len(),
         };
+        let command_running = if kind == BufferKind::Terminal {
+            self.terminals
+                .values()
+                .find(|t| t.buffer_name == doc.name)
+                .is_some_and(|t| t.is_running_activity())
+        } else {
+            false
+        };
         BufferSummary {
             buf_id: doc.id,
             name: doc.name.clone(),
@@ -824,6 +867,8 @@ impl Editor {
             rev,
             special_mode: doc.special.clone(),
             size_hint,
+            command_running,
+            has_unread: doc.has_unread_completion,
         }
     }
 
@@ -962,6 +1007,46 @@ impl Editor {
         let end = doc.buffer.len().min(AUTO_HIGHLIGHT_MAX_BYTES);
         let msg = build_syntax_highlights_for_doc(doc, buf_id, rev, 0, end);
         host.hub.broadcast_syntax_highlights(buf_id, msg);
+    }
+
+    /// Broadcast a terminal activity, bell, OSC 99 notification, or command-completion
+    /// event to `"term_notifications"`-capable clients, and update `BufferSummary`
+    /// badges (`command_running`, `has_unread`) for all connected clients.
+    pub(super) fn multiplexer_host_on_term_notification(
+        &self,
+        buf_name: &str,
+        title: String,
+        body: String,
+        exit_code: Option<i32>,
+        bell: bool,
+        command_running: bool,
+    ) {
+        let Some(host) = &self.multiplexer_host else {
+            return;
+        };
+        let Some(doc) = self.doc_by_name(buf_name) else {
+            return;
+        };
+        let (buf_id, summary) = {
+            let sync = host.sync.lock().unwrap();
+            if !sync.is_buffer_allowed(doc) {
+                return;
+            }
+            let rev = sync.current_rev(doc.id);
+            (doc.id, self.multiplexer_summary_of(doc, rev))
+        };
+        host.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
+        if host.hub.has_term_notification_subscribers() {
+            host.hub
+                .broadcast_term_notification(ServerMsg::TermNotification {
+                    buf_id,
+                    title,
+                    body,
+                    exit_code,
+                    bell,
+                    command_running,
+                });
+        }
     }
 
     /// Broadcast the updated host theme palette to all connected clients that
@@ -1309,6 +1394,21 @@ impl Editor {
                         .and_then(|state| state.term_resize.on_remote_leave(policy, client_id))
                 });
                 if let Some((c, r)) = resize {
+                    self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
+                }
+            }
+            MultiplexerHostRequest::ClientSuspended(client_id) => {
+                let mut resizes: Vec<(BufferId, u16, u16)> = Vec::new();
+                if let Some(host) = &self.multiplexer_host {
+                    let mut sync = host.sync.lock().unwrap();
+                    let policy = sync.resize_policy;
+                    for (&buf_id, state) in sync.buffers.iter_mut() {
+                        if let Some((c, r)) = state.term_resize.on_remote_leave(policy, client_id) {
+                            resizes.push((buf_id, c, r));
+                        }
+                    }
+                }
+                for (buf_id, c, r) in resizes {
                     self.multiplexer_resize_terminal_buf(buf_id, c, r, cx);
                 }
             }
@@ -1695,15 +1795,7 @@ impl Editor {
             ),
 
             ClientMsg::TextUndo { buf_id, redo } => {
-                if redo {
-                    vec![ServerMsg::Error {
-                        code: ErrorCode::InvalidRequest,
-                        message: "remote redo is not supported yet".into(),
-                        client_op_id: None,
-                    }]
-                } else {
-                    self.multiplexer_apply_selective_undo(client_id, buf_id, cx)
-                }
+                self.multiplexer_apply_selective_undo_or_redo(client_id, buf_id, redo, cx)
             }
 
             ClientMsg::UpdateViewport { buf_id, viewport } => {
@@ -2138,6 +2230,15 @@ impl Editor {
                 }
             }
 
+            ClientMsg::ListCommands {
+                req_id,
+                buf_id,
+                query,
+            } => {
+                let commands = self.multiplexer_list_commands(buf_id, query.as_deref());
+                vec![ServerMsg::CommandList { req_id, commands }]
+            }
+
             ClientMsg::RequestHighlights {
                 buf_id,
                 start_byte,
@@ -2373,10 +2474,116 @@ impl Editor {
         reply
     }
 
-    fn multiplexer_apply_selective_undo(
+    fn multiplexer_list_commands(
+        &self,
+        buf_id: Option<BufferId>,
+        query: Option<&str>,
+    ) -> Vec<WireCommandInfo> {
+        let mut mode_keys: HashMap<String, (String, String)> = HashMap::new();
+        if let Some(id) = buf_id
+            && let Some(doc) = self.doc_by_id(id)
+            && self
+                .multiplexer_host
+                .as_ref()
+                .is_some_and(|h| h.sync.lock().unwrap().is_buffer_allowed(doc))
+        {
+            let mut mode_names: Vec<&str> = Vec::new();
+            if let Some(special) = doc.special.as_deref() {
+                mode_names.push(special);
+            }
+            for name in doc.modes.resolution_order_with(self.keymap.global_minors()) {
+                if !mode_names.contains(&name) {
+                    mode_names.push(name);
+                }
+            }
+            for mode in mode_names {
+                if let Some(bindings) = self.keymap.mode_bindings(mode) {
+                    let mut pairs: Vec<(&String, &String)> = bindings.iter().collect();
+                    pairs.sort_by_key(|(k, _)| *k);
+                    for (seq, expr) in pairs {
+                        let trimmed = expr.trim();
+                        if let Some(inner) = trimmed
+                            .strip_prefix('(')
+                            .and_then(|s| s.strip_suffix(')'))
+                            .map(str::trim)
+                            && !inner.is_empty()
+                            && !inner.contains(char::is_whitespace)
+                        {
+                            mode_keys
+                                .entry(inner.to_string())
+                                .or_insert_with(|| (seq.clone(), mode.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let scheme_docs: HashMap<&str, &str> = crate::runtime::builtin_docs()
+            .iter()
+            .map(|d| (d.name.as_str(), d.doc.as_str()))
+            .collect();
+        let lookup_doc = |name: &str| -> Option<String> {
+            crate::script::rust_doc(name)
+                .or_else(|| scheme_docs.get(name).copied())
+                .map(|s| s.lines().next().unwrap_or(s).trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
+        let mut names: HashSet<String> = self.script.command_names().iter().cloned().collect();
+        for cmd in mode_keys.keys() {
+            names.insert(cmd.clone());
+        }
+
+        let q = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut out: Vec<WireCommandInfo> = names
+            .into_iter()
+            .filter_map(|name| {
+                let doc = lookup_doc(&name);
+                let (key, mode) = match mode_keys.get(&name) {
+                    Some((k, m)) => (Some(k.clone()), Some(m.clone())),
+                    None => (None, None),
+                };
+                if let Some(ref q) = q {
+                    let matches_name = name.to_ascii_lowercase().contains(q);
+                    let matches_doc = doc
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(q));
+                    let matches_key = key
+                        .as_deref()
+                        .is_some_and(|k| k.to_ascii_lowercase().contains(q));
+                    if !matches_name && !matches_doc && !matches_key {
+                        return None;
+                    }
+                }
+                Some(WireCommandInfo {
+                    name,
+                    doc,
+                    key,
+                    mode,
+                })
+            })
+            .collect();
+
+        // Put mode-bound commands first (contextual mobile toolbar), then alphabetical.
+        out.sort_by(|a, b| {
+            b.key
+                .is_some()
+                .cmp(&a.key.is_some())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out.truncate(500);
+        out
+    }
+
+    fn multiplexer_apply_selective_undo_or_redo(
         &mut self,
         client_id: ClientId,
         buf_id: BufferId,
+        redo: bool,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
         let Some(host) = self.multiplexer_host.as_ref() else {
@@ -2385,7 +2592,7 @@ impl Editor {
         let hub = host.hub.clone();
         let sync_arc = host.sync.clone();
 
-        let undo_edits = {
+        let edits = {
             let Some(doc) = self.doc_by_id(buf_id) else {
                 return Vec::new();
             };
@@ -2393,11 +2600,16 @@ impl Editor {
             if !sync.is_buffer_allowed(doc) || doc.read_only {
                 return Vec::new();
             }
-            let Some(edits) = sync
-                .buf_state(buf_id)
-                .rev_log
-                .prepare_selective_undo(client_id)
-            else {
+            let prepared = if redo {
+                sync.buf_state(buf_id)
+                    .rev_log
+                    .prepare_selective_redo(client_id)
+            } else {
+                sync.buf_state(buf_id)
+                    .rev_log
+                    .prepare_selective_undo(client_id)
+            };
+            let Some(edits) = prepared else {
                 return Vec::new();
             };
             if let Some(narrow) = &doc.narrow {
@@ -2405,7 +2617,11 @@ impl Editor {
                     if e.start < narrow.start || e.end > narrow.end {
                         return vec![ServerMsg::Error {
                             code: ErrorCode::ReadOnlyOrNarrowed,
-                            message: "undo falls outside buffer narrowing".into(),
+                            message: if redo {
+                                "redo falls outside buffer narrowing".into()
+                            } else {
+                                "undo falls outside buffer narrowing".into()
+                            },
                             client_op_id: None,
                         }];
                     }
@@ -2415,15 +2631,18 @@ impl Editor {
         };
 
         sync_arc.lock().unwrap().suppress_host_broadcast = true;
-        let (applied, inverse) = self.apply_document_text_edits(buf_id, &undo_edits);
+        let (applied, inverse) = self.apply_document_text_edits(buf_id, &edits);
         sync_arc.lock().unwrap().suppress_host_broadcast = false;
 
-        let rev = sync_arc
-            .lock()
-            .unwrap()
-            .buf_state(buf_id)
-            .rev_log
-            .push_undo(client_id, applied.clone(), inverse);
+        let rev = {
+            let mut sync = sync_arc.lock().unwrap();
+            let log = &mut sync.buf_state(buf_id).rev_log;
+            if redo {
+                log.push_redo(client_id, applied.clone(), inverse)
+            } else {
+                log.push_undo(client_id, applied.clone(), inverse)
+            }
+        };
 
         hub.broadcast_to_subscribers(
             buf_id,
@@ -6008,6 +6227,8 @@ mod tests {
                     rev: 0,
                     special_mode: None,
                     size_hint: 0,
+                    command_running: false,
+                    has_unread: false,
                 }]
             }
             fn subscribe(
@@ -6251,6 +6472,8 @@ mod tests {
                     rev: 0,
                     special_mode: None,
                     size_hint: 0,
+                    command_running: false,
+                    has_unread: false,
                 }]
             }
             fn subscribe(
@@ -6455,6 +6678,8 @@ mod tests {
                             rev: 0,
                             special_mode: None,
                             size_hint: 0,
+                            command_running: false,
+                            has_unread: false,
                         };
                         self.hub.broadcast_all(ServerMsg::BufferAdded { summary });
                         vec![]
@@ -7768,5 +7993,403 @@ mod tests {
         ios_thread.join().unwrap().unwrap();
 
         host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
+    }
+
+    #[gpui::test]
+    fn gui_host_supports_mobile_duo_redo_commands_directory_suspend_and_term_notifications(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::multiplexer::protocol::BatchSubscribeItem;
+        use crate::multiplexer::transport::local_https::client_tls_config;
+        use ::net::ws;
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConnection, StreamOwned};
+        use std::net::TcpStream;
+
+        test_context(cx);
+        let tmp = std::env::temp_dir().join(format!(
+            "macros-gui-mobile-{}",
+            crate::multiplexer::random_hex(6).unwrap()
+        ));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("README.md"), "# Duo\n").unwrap();
+        std::fs::write(tmp.join(".env"), "TOP_SECRET=1\n").unwrap();
+
+        let host = cx.new(Editor::new);
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let addr = transport.local_addr();
+        let fp = transport.cert_fingerprint().unwrap();
+
+        let (code_buf_id, term_buf_id, tid) = host.update(cx, |e, cx| {
+            e.process_cwd = tmp.to_string_lossy().into_owned();
+            e.active.name = "app.rs".into();
+            e.active.modes = crate::mode::ModeStack::with_major(
+                crate::mode::Mode::new("rust").with_language("rust"),
+            );
+            e.keymap.define("rust", "C-c C-t", "(rust-test)");
+            e.active.highlighter = highlights::Highlighter::for_language("rust");
+            let end = e.active.buffer.len();
+            e.edit(0..end, "fn main() {}\n");
+            e.parse_full();
+            let code_id = e.active.id;
+
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id: 902,
+                    name: "*duo-term*".into(),
+                    program: String::new(),
+                    args: Vec::new(),
+                    directory: String::new(),
+                    env: Default::default(),
+                },
+                cx,
+            );
+            let tid = e
+                .active_terminal_id()
+                .expect("expected local terminal to open");
+            let term_id = e.active.id;
+            assert!(e.terminal_resize_fit(tid, 120, 40, 8, 16));
+
+            e.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "t-owner".into(),
+                    level: AccessLevel::Owner,
+                },
+                "workstation".into(),
+                cx,
+            );
+            (code_id, term_id, tid)
+        });
+
+        let (phase1_tx, phase1_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (phase2_tx, phase2_rx) = std::sync::mpsc::channel::<()>();
+        let (phase3_tx, phase3_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (phase4_tx, phase4_rx) = std::sync::mpsc::channel::<()>();
+
+        let ws_thread = std::thread::spawn(move || {
+            let tls_cfg = client_tls_config(Some(&fp)).unwrap();
+            let sock = TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn =
+                ClientConnection::new(tls_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+            let tls = StreamOwned::new(conn, sock);
+            let mut ws = ws::client_with_config(
+                &format!("wss://localhost:{}/v1/multiplexer", addr.port()),
+                &[("Authorization", "Bearer t-owner")],
+                tls,
+                None,
+            )
+            .unwrap();
+
+            let send_msg = |ws: &mut ws::WebSocket<StreamOwned<ClientConnection, TcpStream>>,
+                            msg: &ClientMsg| {
+                ws.send(ws::Message::Text(serde_json::to_string(msg).unwrap()))
+                    .unwrap();
+            };
+            let read_msg =
+                |ws: &mut ws::WebSocket<StreamOwned<ClientConnection, TcpStream>>| -> Result<ServerMsg, String> {
+                    let frame = ws.read().map_err(|e| format!("ws read: {e}"))?;
+                    let txt = frame.to_text().map_err(|e| format!("ws text: {e}"))?;
+                    serde_json::from_str::<ServerMsg>(txt).map_err(|e| format!("json: {e}"))
+                };
+
+            send_msg(
+                &mut ws,
+                &ClientMsg::Hello {
+                    protocol_min: 1,
+                    protocol_max: 1,
+                    client_name: "iphone-duo".into(),
+                    capabilities: vec![
+                        "syntax_highlights".into(),
+                        "term_notifications".into(),
+                        "redo".into(),
+                        "commands".into(),
+                        "directory".into(),
+                        "suspend_resume".into(),
+                        "batch_subscribe".into(),
+                    ],
+                },
+            );
+
+            // 1. Welcome advertises all mobile capabilities.
+            match read_msg(&mut ws)? {
+                ServerMsg::Welcome { capabilities, .. } => {
+                    for cap in [
+                        "redo",
+                        "term_notifications",
+                        "commands",
+                        "directory",
+                        "suspend_resume",
+                        "batch_subscribe",
+                    ] {
+                        if !capabilities.iter().any(|c| c == cap) {
+                            return Err(format!("missing capability {cap}: {capabilities:?}"));
+                        }
+                    }
+                }
+                other => return Err(format!("expected Welcome, got {other:?}")),
+            }
+
+            // 2. BatchSubscribe subscribes to both unfolded Duo panes in one frame.
+            send_msg(
+                &mut ws,
+                &ClientMsg::BatchSubscribe {
+                    buffers: vec![
+                        BatchSubscribeItem {
+                            buf_id: code_buf_id,
+                            last_seen_rev: None,
+                            viewport: None,
+                        },
+                        BatchSubscribeItem {
+                            buf_id: term_buf_id,
+                            last_seen_rev: None,
+                            viewport: None,
+                        },
+                    ],
+                },
+            );
+            let mut got_text = false;
+            let mut got_hl = false;
+            let mut got_term = false;
+            while !(got_text && got_hl && got_term) {
+                match read_msg(&mut ws)? {
+                    ServerMsg::TextSnapshot { buf_id, .. } if buf_id == code_buf_id => {
+                        got_text = true;
+                    }
+                    ServerMsg::SyntaxHighlights { buf_id, .. } if buf_id == code_buf_id => {
+                        got_hl = true;
+                    }
+                    ServerMsg::TermSnapshot { buf_id, .. } if buf_id == term_buf_id => {
+                        got_term = true;
+                    }
+                    other => return Err(format!("unexpected batch sub msg: {other:?}")),
+                }
+            }
+
+            // 3. ListCommands for `app.rs` puts mode-bound `rust-test` first with key `C-c C-t`.
+            send_msg(
+                &mut ws,
+                &ClientMsg::ListCommands {
+                    req_id: 1,
+                    buf_id: Some(code_buf_id),
+                    query: Some("rust-test".into()),
+                },
+            );
+            match read_msg(&mut ws)? {
+                ServerMsg::CommandList {
+                    req_id: 1,
+                    commands,
+                } => {
+                    if !commands.iter().any(|c| {
+                        c.name == "rust-test"
+                            && c.key.as_deref() == Some("C-c C-t")
+                            && c.mode.as_deref() == Some("rust")
+                    }) {
+                        return Err(format!("missing rust-test command: {commands:?}"));
+                    }
+                }
+                other => return Err(format!("expected CommandList, got {other:?}")),
+            }
+
+            // 4. ListDirectory returns `src` dir then `README.md`, excluding `.env`.
+            send_msg(
+                &mut ws,
+                &ClientMsg::ListDirectory {
+                    req_id: 2,
+                    path: None,
+                },
+            );
+            match read_msg(&mut ws)? {
+                ServerMsg::DirectoryListing {
+                    req_id: 2, entries, ..
+                } => {
+                    if entries.len() != 2
+                        || entries[0].name != "src"
+                        || !entries[0].is_dir
+                        || entries[1].name != "README.md"
+                    {
+                        return Err(format!("unexpected directory listing: {entries:?}"));
+                    }
+                }
+                other => return Err(format!("expected DirectoryListing, got {other:?}")),
+            }
+
+            // 5. TextEdit -> Undo -> Redo on GUI host.
+            send_msg(
+                &mut ws,
+                &ClientMsg::TextEdit {
+                    buf_id: code_buf_id,
+                    base_rev: 0,
+                    client_op_id: 10,
+                    edits: vec![ByteEdit::new(0, 0, "// duo\n")],
+                },
+            );
+            // Drain TextDelta + SyntaxHighlights for edit.
+            let _ = read_msg(&mut ws)?;
+            let _ = read_msg(&mut ws)?;
+
+            send_msg(
+                &mut ws,
+                &ClientMsg::TextUndo {
+                    buf_id: code_buf_id,
+                    redo: false,
+                },
+            );
+            let _ = read_msg(&mut ws)?; // TextDelta (undo)
+            let _ = read_msg(&mut ws)?; // SyntaxHighlights (undo)
+
+            send_msg(
+                &mut ws,
+                &ClientMsg::TextUndo {
+                    buf_id: code_buf_id,
+                    redo: true,
+                },
+            );
+            let mut got_redo_delta = false;
+            let mut got_redo_hl = false;
+            while !(got_redo_delta && got_redo_hl) {
+                match read_msg(&mut ws)? {
+                    ServerMsg::TextDelta { edits, .. }
+                        if edits.iter().any(|e| e.text == "// duo\n") =>
+                    {
+                        got_redo_delta = true;
+                    }
+                    ServerMsg::SyntaxHighlights { spans, .. }
+                        if spans.iter().any(|s| s.face == "comment") =>
+                    {
+                        got_redo_hl = true;
+                    }
+                    other => return Err(format!("unexpected redo msg: {other:?}")),
+                }
+            }
+
+            // 6. Resize terminal to phone width, then Suspend -> host should restore 120x40.
+            send_msg(
+                &mut ws,
+                &ClientMsg::TermResize {
+                    buf_id: term_buf_id,
+                    cols: 46,
+                    rows: 22,
+                },
+            );
+            send_msg(&mut ws, &ClientMsg::Ping { seq: 100 });
+            loop {
+                if matches!(read_msg(&mut ws)?, ServerMsg::Pong { seq: 100 }) {
+                    break;
+                }
+            }
+            send_msg(&mut ws, &ClientMsg::Suspend);
+            send_msg(&mut ws, &ClientMsg::Ping { seq: 101 });
+            loop {
+                if matches!(read_msg(&mut ws)?, ServerMsg::Pong { seq: 101 }) {
+                    break;
+                }
+            }
+            let _ = phase1_tx.send(Ok(()));
+            phase2_rx.recv().map_err(|e| e.to_string())?;
+
+            // 7. Resume -> receives fresh TextSnapshot + TermSnapshot, then receives TermNotification!
+            send_msg(&mut ws, &ClientMsg::Resume);
+            let mut resumed_text = false;
+            let mut resumed_term = false;
+            while !(resumed_text && resumed_term) {
+                match read_msg(&mut ws)? {
+                    ServerMsg::TextSnapshot { buf_id, .. } if buf_id == code_buf_id => {
+                        resumed_text = true;
+                    }
+                    ServerMsg::TermSnapshot { buf_id, .. } if buf_id == term_buf_id => {
+                        resumed_term = true;
+                    }
+                    ServerMsg::SyntaxHighlights { .. } | ServerMsg::TermOutput { .. } => {}
+                    other => return Err(format!("unexpected resume msg: {other:?}")),
+                }
+            }
+            let _ = phase3_tx.send(Ok(()));
+            phase4_rx.recv().map_err(|e| e.to_string())?;
+
+            // Wait for TermNotification from terminal bell.
+            loop {
+                match read_msg(&mut ws)? {
+                    ServerMsg::TermNotification {
+                        buf_id, bell: true, ..
+                    } if buf_id == term_buf_id => break,
+                    ServerMsg::BufferUpdated { .. } | ServerMsg::TermOutput { .. } => {}
+                    other => return Err(format!("unexpected notif msg: {other:?}")),
+                }
+            }
+
+            let _ = ws.close();
+            Ok(())
+        });
+
+        // Pump GPUI until phase 1 (Suspend verified).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            match phase1_rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => panic!("phase 1 failed: {e}"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    assert!(std::time::Instant::now() < deadline, "timed out in phase 1");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("ws_thread died early: {:?}", ws_thread.join().unwrap());
+                }
+            }
+        }
+
+        // Verify Suspend released terminal resize back to desktop 120x40 and redo text stuck!
+        host.read_with(cx, |e, _| {
+            assert_eq!(
+                e.terminals[&tid].size(),
+                crate::terminal::TermSize {
+                    columns: 120,
+                    screen_lines: 40,
+                }
+            );
+            let doc = e.doc_by_id(code_buf_id).unwrap();
+            assert_eq!(doc.buffer.full_text(), "// duo\nfn main() {}\n");
+        });
+        let _ = phase2_tx.send(());
+
+        // Pump GPUI until phase 3 (Resume snapshots received).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            match phase3_rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => panic!("phase 3 failed: {e}"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    assert!(std::time::Instant::now() < deadline, "timed out in phase 3");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("ws_thread died early: {:?}", ws_thread.join().unwrap());
+                }
+            }
+        }
+
+        // Emit a terminal Bell on the host and let ws_thread verify TermNotification arrives.
+        let _ = phase4_tx.send(());
+        host.update(cx, |e, cx| {
+            e.on_terminal_event(tid, crate::terminal::TermEvent::Bell, cx);
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ws_thread.is_finished() {
+            cx.run_until_parked();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for TermNotification"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ws_thread.join().unwrap().unwrap();
+
+        host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

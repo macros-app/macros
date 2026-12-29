@@ -385,6 +385,11 @@ impl Keymap {
             .map(String::as_str)
     }
 
+    /// All key bindings registered directly on `mode`, if any.
+    pub fn mode_bindings(&self, mode: &str) -> Option<&HashMap<String, String>> {
+        self.maps.get(mode)
+    }
+
     /// Resolve a sequence against a single named mode's keymap, ignoring the
     /// mode stack. Used for transient overlays (e.g. the completion popup) that
     /// borrow their bindings from one mode regardless of the active buffer.

@@ -2153,6 +2153,8 @@ mod tests {
                         rev: 1,
                         special_mode: None,
                         size_hint: 100,
+                        command_running: false,
+                        has_unread: false,
                     }],
                     remote_tab_groups: Vec::new(),
                     last_active_remote_group_id: None,
