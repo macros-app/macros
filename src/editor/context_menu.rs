@@ -1385,15 +1385,21 @@ impl Editor {
             ContextMenuAction::BufferOpenRemote { alias, remote_name } => {
                 self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
             }
-            ContextMenuAction::BufferOpenSplit { target, axis } => {
-                let new_id = self.next_pane_id;
-                self.split_window_ratio_local(axis, 0.5, cx);
-                self.select_pane(new_id, cx);
-                match target {
-                    BufferSplitTarget::Local(name) => {
-                        self.switch_to_buffer_in_current_pane(&name, true, cx);
-                    }
-                    BufferSplitTarget::Remote { alias, remote_name } => {
+            ContextMenuAction::BufferOpenSplit { target, axis } => match target {
+                BufferSplitTarget::Local(name) => {
+                    self.ensure_local_workspace(cx);
+                    let new_id = self.next_pane_id;
+                    self.split_window_ratio_local(axis, 0.5, cx);
+                    self.select_pane(new_id, cx);
+                    self.switch_to_buffer_in_current_pane(&name, true, cx);
+                }
+                BufferSplitTarget::Remote { alias, remote_name } => {
+                    if self.active_workspace_host().remote_alias() != Some(alias.as_str()) {
+                        self.multiplexer_open_remote_buffer(&alias, &remote_name, cx);
+                    } else {
+                        let new_id = self.next_pane_id;
+                        self.split_window_ratio_local(axis, 0.5, cx);
+                        self.select_pane(new_id, cx);
                         self.multiplexer_open_remote_buffer_in_current_pane(
                             &alias,
                             &remote_name,
@@ -1401,7 +1407,7 @@ impl Editor {
                         );
                     }
                 }
-            }
+            },
             ContextMenuAction::BufferRenameLocal(name) => {
                 let prompt = format!("Rename buffer {name} to: ");
                 self.open_minibuffer(

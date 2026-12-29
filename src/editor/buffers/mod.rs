@@ -347,18 +347,17 @@ impl Editor {
     }
 
     /// `C-x <right>`: cycle forward through buffers in the current tab group
-    /// (avoiding pulling buffers that belong to another tab group into this
-    /// pane). If every other buffer belongs to another tab group, shift to the
-    /// next tab group instead.
+    /// (avoiding pulling buffers that belong to another tab group or host into
+    /// this pane). If every other buffer on this host belongs to another tab
+    /// group, shift to the next tab group on this host instead.
     pub(super) fn next_buffer(&mut self, cx: &mut Context<Self>) {
-        if self.inactive.is_empty() {
-            self.echo("No other buffer", cx);
-            return;
-        }
+        let cur_host = self.active_workspace_host().remote_alias();
+        let same_host =
+            |d: &Document| d.remote.as_deref().map(|r| r.host_alias.as_str()) == cur_host;
         if let Some(idx) = self
             .inactive
             .iter()
-            .position(|d| self.find_buffer_in_other_tab_group(&d.name).is_none())
+            .position(|d| same_host(d) && self.find_buffer_in_other_tab_group(&d.name).is_none())
         {
             let target = self.inactive.remove(idx);
             self.cycle_to(target, true, cx);
@@ -377,22 +376,25 @@ impl Editor {
             self.echo(name, cx);
             return;
         }
-        let target = self.inactive.remove(0);
-        self.cycle_to(target, true, cx);
+        if let Some(idx) = self.inactive.iter().position(same_host) {
+            let target = self.inactive.remove(idx);
+            self.cycle_to(target, true, cx);
+        } else {
+            self.echo("No other buffer", cx);
+        }
     }
 
     /// `C-x <left>`: cycle backward — the exact inverse of `next-buffer`,
-    /// staying within the current tab group unless only other tab groups have
-    /// buffers.
+    /// staying within the current tab group and host unless only other tab
+    /// groups on this host have buffers.
     pub(super) fn previous_buffer(&mut self, cx: &mut Context<Self>) {
-        if self.inactive.is_empty() {
-            self.echo("No other buffer", cx);
-            return;
-        }
+        let cur_host = self.active_workspace_host().remote_alias();
+        let same_host =
+            |d: &Document| d.remote.as_deref().map(|r| r.host_alias.as_str()) == cur_host;
         if let Some(idx) = self
             .inactive
             .iter()
-            .rposition(|d| self.find_buffer_in_other_tab_group(&d.name).is_none())
+            .rposition(|d| same_host(d) && self.find_buffer_in_other_tab_group(&d.name).is_none())
         {
             let target = self.inactive.remove(idx);
             self.cycle_to(target, false, cx);
@@ -412,8 +414,12 @@ impl Editor {
             self.echo(name, cx);
             return;
         }
-        let target = self.inactive.pop().unwrap();
-        self.cycle_to(target, false, cx);
+        if let Some(idx) = self.inactive.iter().rposition(same_host) {
+            let target = self.inactive.remove(idx);
+            self.cycle_to(target, false, cx);
+        } else {
+            self.echo("No other buffer", cx);
+        }
     }
 
     pub(super) fn cycle_to(
@@ -655,11 +661,31 @@ impl Editor {
         }
         if let Some(index) = self.inactive.iter().position(visits) {
             let name = self.inactive[index].name.clone();
+            let is_local = self.inactive[index].remote.is_none();
             if shift_tab_group && self.switch_to_other_tab_group_for_buffer(&name, true, cx) {
                 self.echo(format!("Switched to {}", self.active.name), cx);
                 return true;
             }
-            self.activate(index, true, cx);
+            if is_local
+                && self.active_workspace_host().is_remote()
+                && !self.suppress_tab_group_shift
+            {
+                self.ensure_local_workspace(cx);
+                if let Some(pane_id) = self.pane_showing_buffer(&name) {
+                    if pane_id != self.selected_pane {
+                        self.select_pane(pane_id, cx);
+                    }
+                    self.echo(format!("Switched to {}", self.active.name), cx);
+                    return true;
+                }
+                if self.active.name == name {
+                    self.echo(format!("Switched to {}", self.active.name), cx);
+                    return true;
+                }
+            }
+            if let Some(idx) = self.inactive_index(&name) {
+                self.activate(idx, true, cx);
+            }
             self.echo(format!("Switched to {}", self.active.name), cx);
             return true;
         }
@@ -697,6 +723,9 @@ impl Editor {
         let goto = super::server::take_server_goto(&path);
         if self.switch_to_visiting(&file_identity(&path), cx) {
             return;
+        }
+        if self.active_workspace_host().is_remote() && !self.suppress_tab_group_shift {
+            self.ensure_local_workspace(cx);
         }
         let name = self.unique_buffer_name(&name, &path);
         // A file we can't write opens read-only, as in Emacs.

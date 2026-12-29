@@ -540,6 +540,9 @@ impl Editor {
         if self.switch_to_visiting(&super::buffers::file_identity(&path), cx) {
             return;
         }
+        if self.active_workspace_host().is_remote() && !self.suppress_tab_group_shift {
+            self.ensure_local_workspace(cx);
+        }
         let name = self.unique_buffer_name(&name, &path);
         let read_only = path.exists() && !crate::save::writable(&path);
         let size = bytes.len();

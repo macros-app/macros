@@ -1032,8 +1032,8 @@ pub struct Editor {
     workspace_tabs: Vec<WorkspaceTab>,
     /// Index into `workspace_tabs` of the currently displayed workspace.
     active_workspace_idx: usize,
-    /// Most recently active local (`remote_group.is_none()`) workspace tab id,
-    /// restored when switching back from a remote multiplexer host tab group.
+    /// Most recently active local ([`WorkspaceHost::Local`]) workspace tab id,
+    /// restored when switching back from a remote multiplexer host.
     last_local_workspace_id: Option<u64>,
     /// When `true`, `switch_to_visiting` stays in the current tab group rather
     /// than shifting to another tab group (set during background tab-group MCP
@@ -1262,12 +1262,59 @@ fn coalesce_inserts(commands: Vec<EditorCommand>) -> Vec<EditorCommand> {
 /// An in-progress divider drag: which split (by path from the layout root) and
 /// its axis ([`SplitAxis::Vertical`] = the divider is horizontal / stacked
 /// split).
+/// Which host domain a [`WorkspaceTab`] belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceHost {
+    /// Local workspace tab ("Default"). Only displays local buffers.
+    Local,
+    /// Dedicated remote workspace tab for `host_alias` when viewing a remote
+    /// host outside a mirrored structured tab group (single-tab/single-pane
+    /// host, legacy host without `tab_groups`, offline proxy, or an unattached
+    /// remote buffer not shown in any structured remote tab group).
+    RemoteHost(String),
+    /// Materialized mirror of a specific structured tab group on `alias`.
+    RemoteTabGroup { alias: String, group_id: u64 },
+}
+
+impl WorkspaceHost {
+    pub(super) fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub(super) fn is_remote(&self) -> bool {
+        !self.is_local()
+    }
+
+    pub(super) fn remote_alias(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::RemoteHost(alias) | Self::RemoteTabGroup { alias, .. } => Some(alias.as_str()),
+        }
+    }
+
+    pub(super) fn remote_tab_group(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::RemoteTabGroup { alias, group_id } => Some((alias.as_str(), *group_id)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn matches_remote_group(&self, alias: &str, group_id: u64) -> bool {
+        matches!(
+            self,
+            Self::RemoteTabGroup {
+                alias: a,
+                group_id: g,
+            } if a == alias && *g == group_id
+        )
+    }
+}
+
 /// Saved layout snapshot for one title-bar workspace tab.
 struct WorkspaceTab {
     id: u64,
-    /// When `Some((alias, group_id))`, this workspace tab mirrors a remote
-    /// multiplexer host's tab group instead of being a local workspace tab.
-    remote_group: Option<(String, u64)>,
+    /// Host domain owning this workspace tab (local vs remote host/tab group).
+    host: WorkspaceHost,
     panes: Vec<Pane>,
     layout: WindowLayout,
     selected_pane: usize,
@@ -1919,7 +1966,7 @@ impl Editor {
             mode_line_format: default_mode_line_format(),
             workspace_tabs: vec![WorkspaceTab {
                 id: 1,
-                remote_group: None,
+                host: WorkspaceHost::Local,
                 panes: Vec::new(),
                 layout: WindowLayout::Leaf(0),
                 selected_pane: 0,

@@ -1532,7 +1532,7 @@ impl Editor {
             return Vec::new();
         }
         let single_pane_single_ws =
-            local_count == 1 && self.active_remote_tab_group().is_none() && self.panes.len() == 1;
+            local_count == 1 && self.active_workspace_host().is_local() && self.panes.len() == 1;
         if single_pane_single_ws {
             let buffers: Vec<String> = self
                 .docs()
@@ -1542,7 +1542,7 @@ impl Editor {
             let first_local_id = self
                 .workspace_tabs
                 .iter()
-                .find(|w| w.remote_group.is_none())
+                .find(|w| w.host.is_local())
                 .map(|w| w.id)
                 .unwrap_or(1);
             return vec![crate::script::TabGroupSnap {
@@ -1557,7 +1557,7 @@ impl Editor {
         let mut label_counts: HashMap<String, usize> = HashMap::new();
 
         for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
-            if ws.remote_group.is_some() {
+            if ws.host.is_remote() {
                 continue;
             }
             let is_active_ws = ws_idx == self.active_workspace_idx;
@@ -1569,6 +1569,9 @@ impl Editor {
                 .iter()
                 .filter_map(|p| {
                     let doc = self.doc_by_name(&p.buffer)?;
+                    if doc.remote.is_some() {
+                        return None;
+                    }
                     Some((p, doc, doc_tab_tier(doc)))
                 })
                 .collect();
@@ -1744,11 +1747,7 @@ impl Editor {
                         .workspace_tabs
                         .iter()
                         .enumerate()
-                        .find(|(_, w)| {
-                            w.remote_group
-                                .as_ref()
-                                .is_some_and(|(a, gid)| a == alias && *gid == group.id)
-                        })
+                        .find(|(_, w)| w.host.matches_remote_group(alias, group.id))
                         .map(|(ws_idx, ws)| {
                             if ws_idx == self.active_workspace_idx {
                                 self.selected_pane
@@ -1954,7 +1953,7 @@ impl Editor {
             // document-id ordering across open Primary local buffers (files,
             // grids, hex, terminals, and interactive first-class tools).
             let single_pane_single_ws = self.local_workspace_tab_count() == 1
-                && self.active_remote_tab_group().is_none()
+                && self.active_workspace_host().is_local()
                 && self.panes.len() == 1;
             if single_pane_single_ws {
                 let mut local_docs: Vec<&Document> = self
@@ -1994,7 +1993,7 @@ impl Editor {
             let mut tabs = Vec::new();
 
             for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
-                if ws.remote_group.is_some() {
+                if ws.host.is_remote() {
                     continue;
                 }
                 let is_active_ws = ws_idx == self.active_workspace_idx;
@@ -2008,11 +2007,17 @@ impl Editor {
                 }
                 let mut ordered_panes: Vec<(&Pane, &Document, BufferTabTier)> = panes_slice
                     .iter()
-                    .map(|p| {
+                    .filter_map(|p| {
                         let doc = self.doc_by_name(&p.buffer).unwrap_or(&self.active);
-                        (p, doc, doc_tab_tier(doc))
+                        if doc.remote.is_some() {
+                            return None;
+                        }
+                        Some((p, doc, doc_tab_tier(doc)))
                     })
                     .collect();
+                if ordered_panes.is_empty() {
+                    continue;
+                }
                 ordered_panes.sort_by_key(|(p, _, _)| p.id);
 
                 let has_non_placeholder = ordered_panes
@@ -2315,27 +2320,38 @@ impl Editor {
         self.buffer_switcher_fold();
         match host_alias {
             None => {
-                if self.active_remote_tab_group().is_some()
+                self.multiplexer_clear_focused_host_quiet();
+                if self.active_workspace_host().is_remote()
                     && let Some(local_ws_id) = self.preferred_local_workspace_id()
                 {
                     self.switch_workspace_tab(local_ws_id, cx);
-                    return;
+                    if self.active.remote.is_none() {
+                        return;
+                    }
                 }
                 let local_name = if self.active.remote.is_some() {
-                    self.docs()
+                    self.inactive
+                        .iter()
+                        .rev()
                         .find(|d| d.remote.is_none() && doc_tab_tier(d) == BufferTabTier::Primary)
                         .or_else(|| {
-                            self.docs().find(|d| {
+                            self.inactive.iter().rev().find(|d| {
                                 d.remote.is_none() && doc_tab_tier(d) != BufferTabTier::Placeholder
                             })
                         })
-                        .or_else(|| self.docs().find(|d| d.remote.is_none()))
+                        .or_else(|| self.inactive.iter().rev().find(|d| d.remote.is_none()))
                         .map(|d| d.name.clone())
                 } else {
                     None
                 };
                 if let Some(name) = local_name {
-                    self.switch_to_buffer(&name, cx);
+                    if let Some(pane_id) = self.pane_showing_buffer(&name)
+                        && self.active_workspace_host().is_local()
+                    {
+                        self.select_pane(pane_id, cx);
+                    } else {
+                        self.switch_to_buffer(&name, cx);
+                    }
                 } else {
                     cx.notify();
                 }
@@ -2360,22 +2376,63 @@ impl Editor {
                     {
                         return;
                     }
+                    // If we already have a dedicated remote workspace for this
+                    // host displaying a live buffer for it, restore it directly
+                    // (preserving the exact remote buffer and cursor/scroll).
+                    if let Some(ws_id) =
+                        self.workspace_tabs.iter().enumerate().find_map(|(i, w)| {
+                            if !matches!(&w.host, WorkspaceHost::RemoteHost(a) if a == alias) {
+                                return None;
+                            }
+                            let (panes, sel) = if i == self.active_workspace_idx {
+                                (self.panes.as_slice(), self.selected_pane)
+                            } else {
+                                (w.panes.as_slice(), w.selected_pane)
+                            };
+                            let buf = panes
+                                .iter()
+                                .find(|p| p.id == sel)
+                                .or_else(|| panes.first())
+                                .map(|p| p.buffer.as_str())?;
+                            self.doc_by_name(buf)
+                                .and_then(|d| d.remote.as_deref())
+                                .is_some_and(|r| r.host_alias == alias)
+                                .then_some(w.id)
+                        })
+                    {
+                        self.switch_workspace_tab(ws_id, cx);
+                        return;
+                    }
                     // Prefer the most recently visited Primary proxy buffer for this host.
                     let existing_proxy = self
-                        .docs()
-                        .find_map(|d| {
-                            let r = d.remote.as_deref()?;
-                            (r.host_alias == alias && doc_tab_tier(d) == BufferTabTier::Primary)
-                                .then(|| d.name.clone())
+                        .active
+                        .remote
+                        .as_deref()
+                        .and_then(|r| {
+                            (r.host_alias == alias
+                                && doc_tab_tier(&self.active) == BufferTabTier::Primary)
+                                .then(|| self.active.name.clone())
                         })
                         .or_else(|| {
-                            self.docs().find_map(|d| {
+                            self.inactive.iter().rev().find_map(|d| {
+                                let r = d.remote.as_deref()?;
+                                (r.host_alias == alias && doc_tab_tier(d) == BufferTabTier::Primary)
+                                    .then(|| d.name.clone())
+                            })
+                        })
+                        .or_else(|| {
+                            self.active.remote.as_deref().and_then(|r| {
+                                (r.host_alias == alias).then(|| self.active.name.clone())
+                            })
+                        })
+                        .or_else(|| {
+                            self.inactive.iter().rev().find_map(|d| {
                                 let r = d.remote.as_deref()?;
                                 (r.host_alias == alias).then(|| d.name.clone())
                             })
                         });
                     if let Some(full_name) = existing_proxy {
-                        self.switch_to_buffer(&full_name, cx);
+                        self.switch_to_remote_host_workspace(alias, &full_name, cx);
                         return;
                     }
                     let first_remote =
@@ -2420,12 +2477,19 @@ impl Editor {
                             cx,
                         );
                     } else {
-                        let proxy_name = self.docs().find_map(|d| {
-                            let r = d.remote.as_deref()?;
-                            (r.host_alias == alias).then(|| d.name.clone())
-                        });
+                        let proxy_name = self
+                            .active
+                            .remote
+                            .as_deref()
+                            .and_then(|r| (r.host_alias == alias).then(|| self.active.name.clone()))
+                            .or_else(|| {
+                                self.inactive.iter().rev().find_map(|d| {
+                                    let r = d.remote.as_deref()?;
+                                    (r.host_alias == alias).then(|| d.name.clone())
+                                })
+                            });
                         if let Some(full_name) = proxy_name {
-                            self.switch_to_buffer(&full_name, cx);
+                            self.switch_to_remote_host_workspace(alias, &full_name, cx);
                         } else {
                             cx.notify();
                         }
@@ -2565,6 +2629,7 @@ impl Editor {
     pub fn buffer_switcher_new_buffer(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.buffer_switcher_fold();
+        self.ensure_local_workspace(cx);
         self.new_empty_buffer(cx);
     }
 
@@ -4228,6 +4293,290 @@ mod tests {
             // `(undefine-icon ...)` removes the custom icon from the registry.
             e.run_script_blocking(&format!(r#"(undefine-icon "{icon_name}")"#), cx);
             assert!(TabIcon::from_name(icon_name).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn switching_to_single_pane_remote_host_and_back_preserves_local_tab_groups_and_splits(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Local Tab group 1: split with `local-a.rs` and a local terminal panel.
+            e.switch_to_doc(make_document("local-a.rs".into(), None, "fn a() {}\n"));
+            let ws1_id = e.workspace_tabs[e.active_workspace_idx].id;
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right_pane = e.layout.leaves()[1];
+            e.select_pane(right_pane, cx);
+            let mut local_term = make_document("zsh · local".into(), None, "");
+            local_term.special = Some("term".into());
+            e.switch_to_doc(local_term);
+            let left_pane = e.layout.leaves()[0];
+            e.select_pane(left_pane, cx);
+            assert_eq!(e.active.name, "local-a.rs");
+            assert_eq!(e.panes.len(), 2);
+
+            // Local Tab group 2: `local-b.rs`.
+            e.new_workspace_tab(cx);
+            e.switch_to_doc(make_document("local-b.rs".into(), None, "fn b() {}\n"));
+            let ws2_id = e.workspace_tabs[e.active_workspace_idx].id;
+
+            // Return to Tab group 1 before switching to the remote host.
+            e.switch_workspace_tab(ws1_id, cx);
+            assert_eq!(e.active.name, "local-a.rs");
+            assert_eq!(e.panes.len(), 2);
+
+            // Connect a single-pane/non-structured remote host (`has_structured_tab_groups == false`).
+            add_connected_host(
+                e,
+                1,
+                "mac-mini",
+                "https://mac-mini.ts.net",
+                vec![(10, "remote.rs", false), (20, "other.rs", false)],
+            );
+
+            // 1. Switch from Default to `mac-mini`: must isolate into a remote workspace
+            //    with NO local split panels visible, leaving Tab group 1 completely intact.
+            e.buffer_switcher_select_host(Some("mac-mini"), cx);
+            assert_eq!(e.active.name, "mac-mini:remote.rs");
+            assert!(e.active_workspace_host().is_remote());
+            assert_eq!(
+                e.panes.len(),
+                1,
+                "remote host context must not display local split panels"
+            );
+            assert_eq!(e.panes[0].buffer, "mac-mini:remote.rs");
+            let ws1_saved = e.workspace_tabs.iter().find(|w| w.id == ws1_id).unwrap();
+            let ws1_bufs: Vec<&str> = ws1_saved.panes.iter().map(|p| p.buffer.as_str()).collect();
+            assert_eq!(ws1_bufs, vec!["local-a.rs", "zsh · local"]);
+
+            // Scheme `(tab-groups)` must report only local tab groups with zero remote buffers.
+            let snaps = e.tab_group_snapshots();
+            assert_eq!(snaps.len(), 2);
+            assert!(
+                snaps
+                    .iter()
+                    .all(|g| g.buffers.iter().all(|b| !b.starts_with("mac-mini:")))
+            );
+
+            // Switch to a second remote buffer on `mac-mini` to verify MRU restoration later.
+            e.multiplexer_open_remote_buffer("mac-mini", "other.rs", cx);
+            assert_eq!(e.active.name, "mac-mini:other.rs");
+            assert_eq!(e.panes.len(), 1);
+
+            // 2. Switch back to Default via the host header: restores Tab group 1 + both local panels.
+            e.buffer_switcher_select_host(None, cx);
+            assert!(e.active.remote.is_none());
+            assert!(e.active_workspace_host().is_local());
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws1_id);
+            assert_eq!(e.active.name, "local-a.rs");
+            let active_bufs: Vec<&str> = e.panes.iter().map(|p| p.buffer.as_str()).collect();
+            assert_eq!(active_bufs, vec!["local-a.rs", "zsh · local"]);
+
+            // 3. Switch back to `mac-mini`: restores `mac-mini:other.rs` (last viewed) cleanly.
+            e.buffer_switcher_select_host(Some("mac-mini"), cx);
+            assert_eq!(e.active.name, "mac-mini:other.rs");
+            assert_eq!(e.panes.len(), 1);
+
+            // 4. Switch from `mac-mini` to Tab group 2 by activating `local-b.rs` directly,
+            //    then click Tab group 1 in the Default title bar: must stay on Default and
+            //    NEVER snap back to `mac-mini`!
+            e.switch_to_buffer("local-b.rs", cx);
+            assert!(e.active.remote.is_none());
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, ws2_id);
+
+            let tabs = e.titlebar_tabs();
+            assert_eq!(tabs.len(), 2);
+            let ws1_tab = tabs
+                .iter()
+                .find(|t| t.target == TitlebarTabTarget::Workspace { id: ws1_id })
+                .expect("Tab group 1 must appear in Default titlebar");
+            assert!(ws1_tab.buffers.iter().all(
+                |b| !b.title.as_ref().contains("remote") && !b.title.as_ref().contains("other")
+            ));
+
+            e.titlebar_tab_activate(&ws1_tab.target, cx);
+            assert!(
+                e.active.remote.is_none(),
+                "opening local Tab group 1 must stay on Default, not switch back to remote host"
+            );
+            assert!(
+                !e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT)
+                    .trigger_remote
+            );
+            assert_eq!(e.active.name, "local-a.rs");
+            let restored_bufs: Vec<&str> = e.panes.iter().map(|p| p.buffer.as_str()).collect();
+            assert_eq!(restored_bufs, vec!["local-a.rs", "zsh · local"]);
+        });
+    }
+
+    #[gpui::test]
+    fn switching_between_remote_hosts_unattached_remote_buffers_and_default_keeps_hosts_isolated(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Local split workspace: `main.rs` | `lib.rs`.
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            let local_ws_id = e.workspace_tabs[e.active_workspace_idx].id;
+            e.split_window(SplitAxis::Horizontal, cx);
+            let right_pane = e.layout.leaves()[1];
+            e.select_pane(right_pane, cx);
+            e.switch_to_doc(make_document("lib.rs".into(), None, "pub fn x() {}\n"));
+            let left_pane = e.layout.leaves()[0];
+            e.select_pane(left_pane, cx);
+
+            // Connect `box1` with structured tab groups (2 groups) PLUS an unattached background buffer `bg.rs`.
+            add_connected_host(
+                e,
+                1,
+                "box1",
+                "https://box1.ts.net",
+                vec![(1, "a.rs", false), (2, "b.rs", false), (3, "bg.rs", false)],
+            );
+            e.multiplexer_clients
+                .connections
+                .get_mut("box1")
+                .unwrap()
+                .remote_tab_groups = vec![
+                crate::multiplexer::protocol::WireTabGroup {
+                    id: 100,
+                    active: true,
+                    layout: crate::multiplexer::protocol::WirePaneLayout::Leaf {
+                        pane_id: 0,
+                        buf_id: 1,
+                    },
+                    selected_pane: 0,
+                    zoomed_pane: None,
+                    directory: None,
+                },
+                crate::multiplexer::protocol::WireTabGroup {
+                    id: 200,
+                    active: false,
+                    layout: crate::multiplexer::protocol::WirePaneLayout::Leaf {
+                        pane_id: 0,
+                        buf_id: 2,
+                    },
+                    selected_pane: 0,
+                    zoomed_pane: None,
+                    directory: None,
+                },
+            ];
+
+            // Connect `box2` (single-pane/non-structured).
+            add_connected_host(
+                e,
+                2,
+                "box2",
+                "https://box2.ts.net",
+                vec![(10, "srv.rs", false)],
+            );
+
+            // Open `box1`'s unattached background buffer `bg.rs`: must NOT overwrite local split!
+            e.multiplexer_open_remote_buffer("box1", "bg.rs", cx);
+            assert_eq!(e.active.name, "box1:bg.rs");
+            assert_eq!(e.panes.len(), 1);
+            assert!(e.active_workspace_host().is_remote());
+
+            // Switch to `box1`'s structured group, then hop to `box2`, with `focused_host` set.
+            e.multiplexer_open_remote_buffer("box1", "a.rs", cx);
+            assert_eq!(e.active.name, "box1:a.rs");
+            assert_eq!(e.active_remote_tab_group(), Some(("box1", 100)));
+
+            e.multiplexer_set_focused_host(Some("box2".into()), cx);
+            e.buffer_switcher_select_host(Some("box2"), cx);
+            assert_eq!(e.active.name, "box2:srv.rs");
+            assert_eq!(e.panes.len(), 1);
+
+            // Switching back to Default clears `focused_host` and restores the intact local split.
+            e.buffer_switcher_select_host(None, cx);
+            assert!(e.multiplexer_clients.focused_host.is_none());
+            assert!(e.active.remote.is_none());
+            assert_eq!(e.workspace_tabs[e.active_workspace_idx].id, local_ws_id);
+            let bufs: Vec<&str> = e.panes.iter().map(|p| p.buffer.as_str()).collect();
+            assert_eq!(bufs, vec!["main.rs", "lib.rs"]);
+
+            // Creating a new local buffer from the switcher's Default `+` while on `box2`
+            // returns to Default instead of placing `[No Name]` inside `box2`'s workspace.
+            e.buffer_switcher_select_host(Some("box2"), cx);
+            assert_eq!(e.active.name, "box2:srv.rs");
+            e.buffer_switcher_new_buffer(cx);
+            assert!(e.active_workspace_host().is_local());
+            assert_eq!(e.active.name, "[No Name]");
+            // `box2` still cleanly remembers `box2:srv.rs`.
+            e.buffer_switcher_select_host(Some("box2"), cx);
+            assert_eq!(e.active.name, "box2:srv.rs");
+            assert_eq!(e.panes.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn buffer_cycling_and_killing_respect_host_workspace_isolation(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            e.switch_to_doc(make_document("Cargo.toml".into(), None, "[package]\n"));
+
+            add_connected_host(
+                e,
+                1,
+                "mac-mini",
+                "https://mac-mini.ts.net",
+                vec![(10, "remote.rs", false)],
+            );
+
+            // Visit remote host and return to Default.
+            e.buffer_switcher_select_host(Some("mac-mini"), cx);
+            assert_eq!(e.active.name, "mac-mini:remote.rs");
+            e.buffer_switcher_select_host(None, cx);
+            assert_eq!(e.active.name, "Cargo.toml");
+
+            // Cycling buffers on Default must never pull `mac-mini:remote.rs` into the local pane.
+            for _ in 0..6 {
+                e.next_buffer(cx);
+                assert!(
+                    e.active.remote.is_none(),
+                    "next_buffer on Default pulled remote buffer {}",
+                    e.active.name
+                );
+            }
+            for _ in 0..6 {
+                e.previous_buffer(cx);
+                assert!(
+                    e.active.remote.is_none(),
+                    "previous_buffer on Default pulled remote buffer {}",
+                    e.active.name
+                );
+            }
+
+            // Killing a local buffer must never pull a remote proxy buffer into Default.
+            e.switch_to_buffer("Cargo.toml", cx);
+            e.kill_active_buffer(cx);
+            assert!(e.active.remote.is_none());
+            assert!(e.active_workspace_host().is_local());
+
+            // `:q` (`close_active_buffer_without_confirm`) on the sole local workspace tab
+            // must NOT delete the local tab group and jump to the remote host.
+            e.switch_to_buffer("main.rs", cx);
+            e.close_active_buffer_without_confirm(cx);
+            assert!(e.active.remote.is_none());
+            assert!(e.active_workspace_host().is_local());
+            assert_eq!(e.local_workspace_tab_count(), 1);
+
+            // Killing the sole open remote proxy buffer returns cleanly to Default
+            // instead of stranding `*scratch*` inside a remote workspace tab.
+            e.buffer_switcher_select_host(Some("mac-mini"), cx);
+            assert_eq!(e.active.name, "mac-mini:remote.rs");
+            e.kill_active_buffer(cx);
+            assert!(e.active.remote.is_none());
+            assert!(e.active_workspace_host().is_local());
+            assert!(
+                e.workspace_tabs.iter().all(|w| w.host.is_local()),
+                "empty remote workspace tab should be removed when its sole buffer is killed"
+            );
         });
     }
 }

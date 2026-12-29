@@ -910,6 +910,16 @@ impl Editor {
         self.multiplexer_clients.connections.contains_key(alias)
     }
 
+    /// Silently clear remote-focused mode when explicitly switching back to
+    /// local `Default` from the workspace switcher.
+    pub(super) fn multiplexer_clear_focused_host_quiet(&mut self) {
+        if self.multiplexer_clients.focused_host.take().is_some() {
+            self.multiplexer_clients.auto_focus_on_attach = false;
+            self.set_mode_line_slot("multiplexer-focus".into(), String::new());
+            self.publish_multiplexer_ui_snapshot();
+        }
+    }
+
     /// Enter remote-focused mode for `alias`, or exit back to hybrid mode (`None`).
     pub(crate) fn multiplexer_set_focused_host(
         &mut self,
@@ -1204,11 +1214,10 @@ impl Editor {
             return false;
         }
 
-        let existing_idx = self.workspace_tabs.iter().position(|w| {
-            w.remote_group
-                .as_ref()
-                .is_some_and(|(a, gid)| a == alias && *gid == group_id)
-        });
+        let existing_idx = self
+            .workspace_tabs
+            .iter()
+            .position(|w| w.host.matches_remote_group(alias, group_id));
 
         // If this remote tab group is already materialized and its layout still
         // matches the host's layout, simply switch to it (preserving any local
@@ -1291,7 +1300,10 @@ impl Editor {
             self.next_workspace_id += 1;
             self.workspace_tabs.push(WorkspaceTab {
                 id: ws_id,
-                remote_group: Some((alias.to_string(), group_id)),
+                host: WorkspaceHost::RemoteTabGroup {
+                    alias: alias.to_string(),
+                    group_id,
+                },
                 panes: Vec::new(),
                 layout: WindowLayout::Leaf(0),
                 selected_pane: 0,
@@ -1422,11 +1434,11 @@ impl Editor {
         // Remove any materialized remote workspace tab for `(alias, group_id)`
         // before killing its exclusive buffers.
         let neighbor_gid = self.adjacent_remote_tab_group_id(alias, group_id, -1);
-        if let Some(ws_idx) = self.workspace_tabs.iter().position(|w| {
-            w.remote_group
-                .as_ref()
-                .is_some_and(|(a, gid)| a == alias && *gid == group_id)
-        }) {
+        if let Some(ws_idx) = self
+            .workspace_tabs
+            .iter()
+            .position(|w| w.host.matches_remote_group(alias, group_id))
+        {
             if ws_idx == self.active_workspace_idx {
                 if let Some(next_gid) = neighbor_gid {
                     self.multiplexer_open_remote_tab_group(alias, next_gid, None, cx);
@@ -1434,11 +1446,11 @@ impl Editor {
                     self.switch_workspace_tab(local_id, cx);
                 }
             }
-            if let Some(rm_idx) = self.workspace_tabs.iter().position(|w| {
-                w.remote_group
-                    .as_ref()
-                    .is_some_and(|(a, gid)| a == alias && *gid == group_id)
-            }) && rm_idx != self.active_workspace_idx
+            if let Some(rm_idx) = self
+                .workspace_tabs
+                .iter()
+                .position(|w| w.host.matches_remote_group(alias, group_id))
+                && rm_idx != self.active_workspace_idx
             {
                 self.workspace_tabs.remove(rm_idx);
                 if rm_idx < self.active_workspace_idx {
@@ -1486,9 +1498,13 @@ impl Editor {
             if Some(w.id) == active_id {
                 return true;
             }
-            !w.remote_group
-                .as_ref()
-                .is_some_and(|(a, gid)| a == alias && !live_ids.contains(gid))
+            !matches!(
+                &w.host,
+                WorkspaceHost::RemoteTabGroup {
+                    alias: a,
+                    group_id: gid,
+                } if a == alias && !live_ids.contains(gid)
+            )
         });
         if let Some(aid) = active_id
             && let Some(new_idx) = self.workspace_tabs.iter().position(|w| w.id == aid)
@@ -1609,11 +1625,11 @@ impl Editor {
                 if !switched && let Some(local_id) = self.preferred_local_workspace_id() {
                     self.switch_workspace_tab(local_id, cx);
                 }
-                if let Some(rm_idx) = self.workspace_tabs.iter().position(|w| {
-                    w.remote_group
-                        .as_ref()
-                        .is_some_and(|(a, gid)| a == alias && *gid == active_gid)
-                }) && rm_idx != self.active_workspace_idx
+                if let Some(rm_idx) = self
+                    .workspace_tabs
+                    .iter()
+                    .position(|w| w.host.matches_remote_group(alias, active_gid))
+                    && rm_idx != self.active_workspace_idx
                 {
                     self.workspace_tabs.remove(rm_idx);
                     if rm_idx < self.active_workspace_idx {
@@ -1629,26 +1645,30 @@ impl Editor {
             .map(|r| r.remote_buf_id)
         {
             // Client is viewing a remote buffer on `alias` in single-pane mode
-            // and the host's tab group for that buffer just transitioned to a
-            // split layout (e.g. remote `compile` opened `*compilation*` below).
-            let newly_split_gid = self
+            // (`RemoteHost`) and the host just gained structured tab groups
+            // (a split layout or multiple tab groups).
+            let newly_structured_gid = self
                 .multiplexer_clients
                 .connections
                 .get(alias)
+                .filter(|c| c.has_structured_tab_groups())
                 .and_then(|c| {
                     let g = c
                         .remote_tab_groups
                         .iter()
                         .find(|g| g.layout.find_buffer_pane(active_buf_id).is_some())?;
+                    let prev_had_structured = prev_groups.len() > 1
+                        || prev_groups.iter().any(|p| p.layout.leaf_count() >= 2);
                     let prev_leaves = prev_groups
                         .iter()
                         .find(|p| p.id == g.id)
                         .map(|p| p.layout.leaf_count())
                         .unwrap_or(1);
-                    (g.layout.leaf_count() >= 2 && g.layout.leaf_count() > prev_leaves)
+                    (!prev_had_structured
+                        || (g.layout.leaf_count() >= 2 && g.layout.leaf_count() > prev_leaves))
                         .then_some(g.id)
                 });
-            if let Some(gid) = newly_split_gid {
+            if let Some(gid) = newly_structured_gid {
                 self.multiplexer_open_remote_tab_group(alias, gid, None, cx);
             }
         }
@@ -1928,10 +1948,58 @@ impl Editor {
         false
     }
 
+    /// If connected host `alias` advertises structured tab groups and
+    /// `remote_name` is displayed in one of them, switch into that remote tab
+    /// group and focus its pane. Returns `true` when handled.
+    pub(super) fn multiplexer_open_remote_buffer_in_structured_group(
+        &mut self,
+        alias: &str,
+        remote_name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let group_hit = self
+            .multiplexer_clients
+            .connections
+            .get(alias)
+            .filter(|c| c.connected && c.has_structured_tab_groups())
+            .and_then(|c| {
+                let bid = c
+                    .remote_buffers
+                    .iter()
+                    .find(|b| b.name == remote_name)
+                    .map(|b| b.buf_id)?;
+                let cur_gid = self
+                    .active_remote_tab_group()
+                    .filter(|(a, _)| *a == alias)
+                    .map(|(_, g)| g);
+                // Prefer the currently active remote tab group if it contains
+                // this buffer, else the host's active group, else first match.
+                if let Some(gid) = cur_gid
+                    && let Some(pid) = c
+                        .remote_tab_groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .and_then(|g| g.layout.find_buffer_pane(bid))
+                {
+                    return Some((gid, pid));
+                }
+                c.remote_tab_groups
+                    .iter()
+                    .filter_map(|g| g.layout.find_buffer_pane(bid).map(|pid| (g, pid)))
+                    .min_by_key(|(g, _)| !g.active)
+                    .map(|(g, pid)| (g.id, pid))
+            });
+        group_hit.is_some_and(|(group_id, pane_id)| {
+            self.multiplexer_open_remote_tab_group(alias, group_id, Some(pane_id), cx)
+        })
+    }
+
     /// Open (or switch to) a remote buffer `remote_name` on connected host `alias`.
     /// When the host has structured tab groups and `remote_name` belongs to one
     /// of them, activates that remote tab group (preserving its split-pane
-    /// layout) and focuses the pane displaying `remote_name`.
+    /// layout) and focuses the pane displaying `remote_name`. Otherwise opens
+    /// the buffer inside a dedicated [`WorkspaceHost::RemoteHost`] workspace tab
+    /// for `alias` so local workspace tabs and split panes are never overwritten.
     pub(crate) fn multiplexer_open_remote_buffer(
         &mut self,
         alias: &str,
@@ -1939,43 +2007,37 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if !self.suppress_tab_group_shift {
-            let group_hit = self
+            if self.multiplexer_open_remote_buffer_in_structured_group(alias, remote_name, cx) {
+                return;
+            }
+            let Some((handle, connected, summary)) = self
                 .multiplexer_clients
                 .connections
                 .get(alias)
-                .filter(|c| c.connected && c.has_structured_tab_groups())
-                .and_then(|c| {
-                    let bid = c
+                .and_then(|conn| {
+                    let s = conn
                         .remote_buffers
                         .iter()
-                        .find(|b| b.name == remote_name)
-                        .map(|b| b.buf_id)?;
-                    let cur_gid = self
-                        .active_remote_tab_group()
-                        .filter(|(a, _)| *a == alias)
-                        .map(|(_, g)| g);
-                    // Prefer the currently active remote tab group if it contains
-                    // this buffer, else the host's active group, else first match.
-                    if let Some(gid) = cur_gid
-                        && let Some(pid) = c
-                            .remote_tab_groups
-                            .iter()
-                            .find(|g| g.id == gid)
-                            .and_then(|g| g.layout.find_buffer_pane(bid))
-                    {
-                        return Some((gid, pid));
-                    }
-                    c.remote_tab_groups
-                        .iter()
-                        .filter_map(|g| g.layout.find_buffer_pane(bid).map(|pid| (g, pid)))
-                        .min_by_key(|(g, _)| !g.active)
-                        .map(|(g, pid)| (g.id, pid))
-                });
-            if let Some((group_id, pane_id)) = group_hit
-                && self.multiplexer_open_remote_tab_group(alias, group_id, Some(pane_id), cx)
-            {
+                        .find(|b| b.name == remote_name)?
+                        .clone();
+                    Some((conn.handle.clone(), conn.connected, s))
+                })
+            else {
+                if !self.multiplexer_clients.connections.contains_key(alias) {
+                    self.echo(format!("multiplexer: host '{alias}' is not connected"), cx);
+                } else {
+                    self.echo(
+                        format!("multiplexer: remote buffer '{remote_name}' not found on {alias}"),
+                        cx,
+                    );
+                }
                 return;
-            }
+            };
+            let full_name = self.ensure_remote_proxy_doc(alias, &summary, connected, &handle);
+            self.switch_to_remote_host_workspace(alias, &full_name, cx);
+            self.publish_multiplexer_ui_snapshot();
+            cx.notify();
+            return;
         }
         self.multiplexer_open_remote_buffer_in_current_pane(alias, remote_name, cx);
     }

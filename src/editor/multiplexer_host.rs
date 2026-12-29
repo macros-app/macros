@@ -1256,7 +1256,7 @@ impl Editor {
         let mut out = Vec::new();
         for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
             // Never re-export remote tab groups hosted on another machine.
-            if ws.remote_group.is_some() {
+            if ws.host.is_remote() {
                 continue;
             }
             let is_active_ws = ws_idx == self.active_workspace_idx;
@@ -3623,7 +3623,7 @@ impl Editor {
             }
         }
         for (ws_idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
-            if ws_idx == self.active_workspace_idx || ws.remote_group.is_some() {
+            if ws_idx == self.active_workspace_idx || ws.host.is_remote() {
                 continue;
             }
             if tab_group_id.is_some_and(|gid| ws.id != gid) {
@@ -3650,20 +3650,20 @@ impl Editor {
             && self
                 .workspace_tabs
                 .iter()
-                .any(|w| w.id == gid && w.remote_group.is_none())
+                .any(|w| w.id == gid && w.host.is_local())
         {
             return Some(gid);
         }
         if let Some(bid) = buf_id
             && let Some(doc_name) = self.doc_by_id(bid).map(|d| d.name.as_str())
         {
-            if self.active_remote_tab_group().is_none()
+            if self.active_workspace_host().is_local()
                 && self.panes.iter().any(|p| p.buffer == doc_name)
             {
                 return self.active_tab_group_id();
             }
             for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
-                if ws.remote_group.is_some() || ws_idx == self.active_workspace_idx {
+                if ws.host.is_remote() || ws_idx == self.active_workspace_idx {
                     continue;
                 }
                 if ws.panes.iter().any(|p| p.buffer == doc_name) {
@@ -3959,7 +3959,7 @@ impl Editor {
         self.next_workspace_id += 1;
         self.workspace_tabs.push(WorkspaceTab {
             id: ws_id,
-            remote_group: None,
+            host: WorkspaceHost::Local,
             panes: vec![Pane::new(0, buf_name, 0, px(0.))],
             layout: WindowLayout::Leaf(0),
             selected_pane: 0,

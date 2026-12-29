@@ -262,7 +262,7 @@ impl Editor {
             .workspace_tabs
             .iter()
             .enumerate()
-            .filter(|(_, ws)| ws.remote_group.is_none())
+            .filter(|(_, ws)| ws.host.is_local())
             .map(|(idx, ws)| {
                 if idx == self.active_workspace_idx {
                     (true, active_layout.clone())
@@ -547,7 +547,7 @@ impl Editor {
                 live = Some((layout, panes, target, next_pane_id));
                 new_tabs.push(WorkspaceTab {
                     id,
-                    remote_group: None,
+                    host: WorkspaceHost::Local,
                     panes: Vec::new(),
                     layout: WindowLayout::Leaf(0),
                     selected_pane: 0,
@@ -559,7 +559,7 @@ impl Editor {
             } else {
                 new_tabs.push(WorkspaceTab {
                     id,
-                    remote_group: None,
+                    host: WorkspaceHost::Local,
                     panes,
                     layout,
                     selected_pane: target,

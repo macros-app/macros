@@ -718,27 +718,69 @@ impl Editor {
         for pane in &mut self.panes {
             pane.forget_history(name);
         }
-        let fallback = if self.active.name != name {
+        let local_fallback = if self.active.name != name && self.active.remote.is_none() {
             self.active.name.clone()
         } else {
-            "*scratch*".to_string()
+            self.inactive
+                .iter()
+                .rev()
+                .find(|d| d.name != name && d.remote.is_none())
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "*scratch*".to_string())
         };
-        for (idx, ws) in self.workspace_tabs.iter_mut().enumerate() {
-            if idx != self.active_workspace_idx {
-                for pane in &mut ws.panes {
-                    pane.forget_history(name);
-                    if pane.buffer == name {
-                        let replacement = pane
-                            .history
-                            .iter()
-                            .rev()
-                            .find(|h| h.as_str() != name)
-                            .cloned()
-                            .unwrap_or_else(|| fallback.clone());
-                        pane.buffer = replacement;
-                        pane.point = 0;
-                        pane.scroll = px(0.);
+        for idx in 0..self.workspace_tabs.len() {
+            if idx == self.active_workspace_idx {
+                continue;
+            }
+            for pane in &mut self.workspace_tabs[idx].panes {
+                pane.forget_history(name);
+            }
+            let ws_host = self.workspace_tabs[idx]
+                .host
+                .remote_alias()
+                .map(str::to_string);
+            let mut repairs: Vec<(usize, String)> = Vec::new();
+            for pane in &self.workspace_tabs[idx].panes {
+                if pane.buffer == name {
+                    let replacement = pane
+                        .history
+                        .iter()
+                        .rev()
+                        .find(|h| {
+                            h.as_str() != name
+                                && self.doc_by_name(h).is_some_and(|d| {
+                                    d.remote.as_deref().map(|r| r.host_alias.as_str())
+                                        == ws_host.as_deref()
+                                })
+                        })
+                        .cloned()
+                        .or_else(|| {
+                            if ws_host.is_none() {
+                                Some(local_fallback.clone())
+                            } else {
+                                self.docs()
+                                    .find(|d| {
+                                        d.name != name
+                                            && d.remote.as_deref().map(|r| r.host_alias.as_str())
+                                                == ws_host.as_deref()
+                                    })
+                                    .map(|d| d.name.clone())
+                            }
+                        });
+                    if let Some(replacement) = replacement {
+                        repairs.push((pane.id, replacement));
                     }
+                }
+            }
+            for (pane_id, replacement) in repairs {
+                if let Some(pane) = self.workspace_tabs[idx]
+                    .panes
+                    .iter_mut()
+                    .find(|p| p.id == pane_id)
+                {
+                    pane.buffer = replacement;
+                    pane.point = 0;
+                    pane.scroll = px(0.);
                 }
             }
         }
@@ -751,52 +793,147 @@ impl Editor {
             .map(|w| w.id)
     }
 
-    /// `(host_alias, remote_group_id)` if the currently active workspace tab
-    /// mirrors a remote multiplexer host's tab group.
-    pub(super) fn active_remote_tab_group(&self) -> Option<(&str, u64)> {
+    /// Host domain of the currently active workspace tab.
+    pub(super) fn active_workspace_host(&self) -> &WorkspaceHost {
         self.workspace_tabs
             .get(self.active_workspace_idx)
-            .and_then(|w| w.remote_group.as_ref())
-            .map(|(alias, gid)| (alias.as_str(), *gid))
+            .map_or(&WorkspaceHost::Local, |w| &w.host)
     }
 
-    /// Preferred local (`remote_group.is_none()`) workspace tab id to restore
+    /// `(host_alias, remote_group_id)` if the currently active workspace tab
+    /// mirrors a remote multiplexer host's structured tab group.
+    pub(super) fn active_remote_tab_group(&self) -> Option<(&str, u64)> {
+        self.active_workspace_host().remote_tab_group()
+    }
+
+    /// Preferred local ([`WorkspaceHost::Local`]) workspace tab id to restore
     /// when switching back from a remote multiplexer host.
     pub(super) fn preferred_local_workspace_id(&self) -> Option<u64> {
         if let Some(id) = self.last_local_workspace_id
             && self
                 .workspace_tabs
                 .iter()
-                .any(|w| w.id == id && w.remote_group.is_none())
+                .any(|w| w.id == id && w.host.is_local())
         {
             return Some(id);
         }
         self.workspace_tabs
             .iter()
-            .find(|w| w.remote_group.is_none())
+            .find(|w| w.host.is_local())
             .map(|w| w.id)
     }
 
     /// Workspace tab IDs belonging to the same host domain (local vs a given
     /// remote host alias) as the currently active workspace tab.
     pub(super) fn same_host_workspace_tab_ids(&self) -> Vec<u64> {
-        let cur_host = self
-            .workspace_tabs
-            .get(self.active_workspace_idx)
-            .and_then(|w| w.remote_group.as_ref().map(|(a, _)| a.as_str()));
+        let cur_host = self.active_workspace_host().remote_alias();
         self.workspace_tabs
             .iter()
-            .filter(|w| w.remote_group.as_ref().map(|(a, _)| a.as_str()) == cur_host)
+            .filter(|w| w.host.remote_alias() == cur_host)
             .map(|w| w.id)
             .collect()
     }
 
-    /// Count of local (`remote_group.is_none()`) workspace tabs.
+    /// Count of local ([`WorkspaceHost::Local`]) workspace tabs.
     pub(super) fn local_workspace_tab_count(&self) -> usize {
         self.workspace_tabs
             .iter()
-            .filter(|w| w.remote_group.is_none())
+            .filter(|w| w.host.is_local())
             .count()
+    }
+
+    /// Return from any remote workspace tab to the preferred local workspace
+    /// tab (creating a fresh local workspace tab if none exists).
+    pub(super) fn ensure_local_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.active_workspace_host().is_local() {
+            return;
+        }
+        if let Some(local_ws_id) = self.preferred_local_workspace_id() {
+            self.switch_workspace_tab(local_ws_id, cx);
+            return;
+        }
+        let local_seed = self
+            .inactive
+            .iter()
+            .rev()
+            .find(|d| d.remote.is_none())
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "*scratch*".to_string());
+        let id = self.next_workspace_id;
+        self.next_workspace_id += 1;
+        self.workspace_tabs.push(WorkspaceTab {
+            id,
+            host: WorkspaceHost::Local,
+            panes: vec![Pane::new(0, local_seed, 0, px(0.))],
+            layout: WindowLayout::Leaf(0),
+            selected_pane: 0,
+            zoomed_pane: None,
+            last_pane: None,
+            next_pane_id: 1,
+            winner: winner::Winner::default(),
+        });
+        let target_idx = self.workspace_tabs.len() - 1;
+        self.swap_workspace_tab_state(target_idx);
+        self.sync_active_buffer_to_selected_pane(cx);
+        self.sync_tab_groups();
+        cx.notify();
+    }
+
+    /// Switch into (or create) the dedicated ad-hoc remote workspace tab
+    /// ([`WorkspaceHost::RemoteHost`]) for `alias` and display `target_buf` in
+    /// it, preserving all local workspace tabs and any mirrored structured
+    /// remote tab groups intact.
+    pub(super) fn switch_to_remote_host_workspace(
+        &mut self,
+        alias: &str,
+        target_buf: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_idx = self
+            .workspace_tabs
+            .iter()
+            .position(|w| matches!(&w.host, WorkspaceHost::RemoteHost(a) if a == alias));
+        if let Some(idx) = existing_idx {
+            if idx != self.active_workspace_idx {
+                self.swap_workspace_tab_state(idx);
+            }
+            if let Some(pane_id) = self.pane_showing_buffer(target_buf) {
+                if pane_id != self.selected_pane {
+                    self.save_selected_pane();
+                    self.last_pane = Some(self.selected_pane);
+                    self.selected_pane = pane_id;
+                    if self.zoomed_pane.is_some_and(|z| z != pane_id) {
+                        self.clear_zoom();
+                    }
+                }
+                self.sync_active_buffer_to_selected_pane_ex(true, cx);
+            } else {
+                // Ensure the selected pane points to a valid buffer for `alias`
+                // before switching to `target_buf`.
+                self.switch_to_buffer_in_current_pane(target_buf, true, cx);
+            }
+            self.sync_tab_groups();
+            cx.notify();
+            return;
+        }
+        let ws_id = self.next_workspace_id;
+        self.next_workspace_id += 1;
+        self.workspace_tabs.push(WorkspaceTab {
+            id: ws_id,
+            host: WorkspaceHost::RemoteHost(alias.to_string()),
+            panes: vec![Pane::new(0, target_buf.to_string(), 0, px(0.))],
+            layout: WindowLayout::Leaf(0),
+            selected_pane: 0,
+            zoomed_pane: None,
+            last_pane: None,
+            next_pane_id: 1,
+            winner: winner::Winner::default(),
+        });
+        let target_idx = self.workspace_tabs.len() - 1;
+        self.swap_workspace_tab_state(target_idx);
+        self.sync_active_buffer_to_selected_pane_ex(true, cx);
+        self.sync_tab_groups();
+        cx.notify();
     }
 
     /// Run `f` inside `target_tab_group_id` without switching the user's active
@@ -908,7 +1045,7 @@ impl Editor {
         }
         self.save_selected_pane();
         let cur = self.active_workspace_idx;
-        if self.workspace_tabs[cur].remote_group.is_none() {
+        if self.workspace_tabs[cur].host.is_local() {
             self.last_local_workspace_id = Some(self.workspace_tabs[cur].id);
         }
         let saved_panes = std::mem::take(&mut self.panes);
@@ -937,7 +1074,7 @@ impl Editor {
         self.next_pane_id = self.workspace_tabs[target_idx].next_pane_id;
         self.winner = std::mem::take(&mut self.workspace_tabs[target_idx].winner);
         self.active_workspace_idx = target_idx;
-        if self.workspace_tabs[target_idx].remote_group.is_none() {
+        if self.workspace_tabs[target_idx].host.is_local() {
             self.last_local_workspace_id = Some(self.workspace_tabs[target_idx].id);
         }
         self.pane_bounds.clear();
@@ -958,29 +1095,50 @@ impl Editor {
         self.panes.iter().find(|p| p.buffer == name).map(|p| p.id)
     }
 
-    /// If `name` is NOT displayed in the currently focused tab group, search
-    /// other workspace tab groups for a pane displaying `name`, returning
-    /// `(workspace_idx, pane_id)` (preferring that tab group's selected pane).
+    /// If `name` is NOT displayed in the currently focused tab group (of its
+    /// own host domain), search other workspace tab groups belonging to the
+    /// same host domain for a pane displaying `name`, returning
+    /// `(workspace_idx, pane_id)` (preferring structured remote tab groups over
+    /// ad-hoc remote host tabs, and preferring that tab group's selected pane).
     pub(super) fn find_buffer_in_other_tab_group(&self, name: &str) -> Option<(usize, usize)> {
-        if self.workspace_tabs.len() <= 1 || self.panes.iter().any(|p| p.buffer == name) {
+        let target_host = self
+            .doc_by_name(name)
+            .and_then(|d| d.remote.as_deref())
+            .map(|r| r.host_alias.as_str());
+        if self.workspace_tabs.len() <= 1
+            || (self.active_workspace_host().remote_alias() == target_host
+                && self.panes.iter().any(|p| p.buffer == name))
+        {
             return None;
         }
+        let mut fallback_remote_host: Option<(usize, usize)> = None;
         for (ws_idx, ws) in self.workspace_tabs.iter().enumerate() {
-            if ws_idx == self.active_workspace_idx {
+            if ws_idx == self.active_workspace_idx || ws.host.remote_alias() != target_host {
                 continue;
             }
-            if ws
+            let hit = if ws
                 .panes
                 .iter()
                 .any(|p| p.id == ws.selected_pane && p.buffer == name)
             {
-                return Some((ws_idx, ws.selected_pane));
-            }
-            if let Some(pane) = ws.panes.iter().find(|p| p.buffer == name) {
-                return Some((ws_idx, pane.id));
+                Some((ws_idx, ws.selected_pane))
+            } else {
+                ws.panes
+                    .iter()
+                    .find(|p| p.buffer == name)
+                    .map(|pane| (ws_idx, pane.id))
+            };
+            if let Some(hit) = hit {
+                if matches!(ws.host, WorkspaceHost::RemoteHost(_)) {
+                    if fallback_remote_host.is_none() {
+                        fallback_remote_host = Some(hit);
+                    }
+                } else {
+                    return Some(hit);
+                }
             }
         }
-        None
+        fallback_remote_host
     }
 
     /// Whether `name` is displayed in any pane other than `exclude_pane_id` in
@@ -1146,16 +1304,25 @@ impl Editor {
     fn prepare_new_workspace_tab(&mut self) {
         self.context_menu = None;
         self.buffer_switcher_fold_menu();
-        let active_is_remote = self.active_remote_tab_group().is_some();
+        let active_is_remote = self.active_workspace_host().is_remote();
         let active_ws_has_primary = self.panes.iter().any(|p| {
             let doc = self.doc_by_name(&p.buffer).unwrap_or(&self.active);
             titlebar_menu::doc_tab_tier(doc) == titlebar_menu::BufferTabTier::Primary
         });
-        let seed_buffer = self.active.name.clone();
+        let seed_buffer = if active_is_remote {
+            self.inactive
+                .iter()
+                .rev()
+                .find(|d| d.remote.is_none())
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "*scratch*".to_string())
+        } else {
+            self.active.name.clone()
+        };
         if active_ws_has_primary || active_is_remote {
             self.save_selected_pane();
             let cur = self.active_workspace_idx;
-            if self.workspace_tabs[cur].remote_group.is_none() {
+            if self.workspace_tabs[cur].host.is_local() {
                 self.last_local_workspace_id = Some(self.workspace_tabs[cur].id);
             }
             self.workspace_tabs[cur].panes = std::mem::take(&mut self.panes);
@@ -1171,7 +1338,7 @@ impl Editor {
             self.next_workspace_id += 1;
             self.workspace_tabs.push(WorkspaceTab {
                 id,
-                remote_group: None,
+                host: WorkspaceHost::Local,
                 panes: Vec::new(),
                 layout: WindowLayout::Leaf(0),
                 selected_pane: 0,
@@ -1414,14 +1581,14 @@ impl Editor {
             return;
         };
         let closing_host = self.workspace_tabs[idx]
-            .remote_group
-            .as_ref()
-            .map(|(a, _)| a.clone());
+            .host
+            .remote_alias()
+            .map(str::to_string);
         let same_host_indices: Vec<usize> = self
             .workspace_tabs
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.remote_group.as_ref().map(|(a, _)| a) == closing_host.as_ref())
+            .filter(|(_, w)| w.host.remote_alias() == closing_host.as_deref())
             .map(|(i, _)| i)
             .collect();
         if same_host_indices.len() <= 1 {
@@ -1520,10 +1687,29 @@ impl Editor {
             }
             return;
         }
-        if self.workspace_tabs.len() > 1 && self.layout.leaves().len() < 2 && !pane_has_prev {
+        let cur_host = self
+            .active_workspace_host()
+            .remote_alias()
+            .map(str::to_string);
+        let same_host_indices: Vec<usize> = self
+            .workspace_tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.host.remote_alias() == cur_host.as_deref())
+            .map(|(i, _)| i)
+            .collect();
+        if same_host_indices.len() > 1 && self.layout.leaves().len() < 2 && !pane_has_prev {
             let killed = self.active.name.clone();
             let idx = self.active_workspace_idx;
-            let neighbor = if idx > 0 { idx - 1 } else { 1 };
+            let pos = same_host_indices
+                .iter()
+                .position(|&i| i == idx)
+                .unwrap_or(0);
+            let neighbor = if pos > 0 {
+                same_host_indices[pos - 1]
+            } else {
+                same_host_indices[1]
+            };
             self.swap_workspace_tab_state(neighbor);
             self.sync_active_buffer_to_selected_pane(cx);
             self.workspace_tabs.remove(idx);
@@ -1540,16 +1726,20 @@ impl Editor {
         self.kill_active_buffer(cx);
     }
 
-    /// Most recent live buffer previously displayed in `pane_id` that is not
-    /// currently displayed in any other pane (or in `pane_id` itself).
+    /// Most recent live buffer previously displayed in `pane_id` (within the
+    /// active workspace's host domain) that is not currently displayed in any
+    /// other pane (or in `pane_id` itself).
     pub(super) fn pane_previous_buffer(&self, pane_id: usize) -> Option<String> {
         let pane = self.pane(pane_id)?;
+        let cur_host = self.active_workspace_host().remote_alias();
         pane.history
             .iter()
             .rev()
             .find(|name| {
                 **name != pane.buffer
-                    && self.has_buffer(name)
+                    && self.doc_by_name(name).is_some_and(|d| {
+                        d.remote.as_deref().map(|r| r.host_alias.as_str()) == cur_host
+                    })
                     && !self
                         .panes
                         .iter()
@@ -2421,7 +2611,7 @@ impl Editor {
     /// Remove `dead` panes from inactive workspace tab `idx`, dropping the tab
     /// group if zero panes remain. Returns `true` when the tab group itself was
     /// removed (so the caller should keep `idx` unchanged while iterating).
-    fn remove_inactive_workspace_panes(&mut self, idx: usize, dead: &[usize]) -> bool {
+    pub(super) fn remove_inactive_workspace_panes(&mut self, idx: usize, dead: &[usize]) -> bool {
         let ws = &mut self.workspace_tabs[idx];
         for &removed in dead {
             let layout = std::mem::replace(&mut ws.layout, WindowLayout::Leaf(0));

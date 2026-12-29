@@ -542,21 +542,49 @@ impl Editor {
             cx.notify();
             return;
         }
-        if deliberate && self.switch_to_other_tab_group_for_buffer(name, true, cx) {
-            return;
-        }
-        // When currently viewing a remote tab group workspace and deliberately
-        // switching to a local buffer not shown in any local pane, return to a
-        // local workspace tab first so the remote tab group's split is preserved.
-        if deliberate
-            && self.active_remote_tab_group().is_some()
-            && self.doc_by_name(name).is_some_and(|d| d.remote.is_none())
-            && let Some(local_ws_id) = self.preferred_local_workspace_id()
-        {
-            self.switch_workspace_tab(local_ws_id, cx);
-            if self.active.name == name {
-                cx.notify();
+        if deliberate && !self.suppress_tab_group_shift {
+            if self.switch_to_other_tab_group_for_buffer(name, true, cx) {
                 return;
+            }
+            // Enforce host-workspace isolation: never display a remote buffer
+            // inside a local workspace tab (or another host's workspace tab),
+            // and never display a local buffer inside a remote workspace tab.
+            if let Some(target_doc) = self.doc_by_name(name) {
+                if let Some(remote) = target_doc.remote.as_deref() {
+                    let alias = remote.host_alias.clone();
+                    let remote_name = remote.remote_name.clone();
+                    if self.multiplexer_open_remote_buffer_in_structured_group(
+                        &alias,
+                        &remote_name,
+                        cx,
+                    ) {
+                        return;
+                    }
+                    let needs_remote_ws = match self.active_workspace_host() {
+                        WorkspaceHost::Local => true,
+                        WorkspaceHost::RemoteHost(a) => a != &alias,
+                        WorkspaceHost::RemoteTabGroup { alias: a, .. } => {
+                            a != &alias || !self.panes.iter().any(|p| p.buffer == name)
+                        }
+                    };
+                    if needs_remote_ws {
+                        self.switch_to_remote_host_workspace(&alias, name, cx);
+                        return;
+                    }
+                } else if self.active_workspace_host().is_remote() {
+                    self.ensure_local_workspace(cx);
+                    if let Some(pane_id) = self.pane_showing_buffer(name) {
+                        if pane_id != self.selected_pane {
+                            self.select_pane(pane_id, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    if self.active.name == name {
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         }
         self.switch_to_buffer_in_current_pane(name, deliberate, cx);
@@ -1439,10 +1467,18 @@ impl Editor {
             self.multiplexer_client_cleanup_remote(killed_id, &remote);
         }
         // Prefer the most recent live buffer previously shown in this pane
-        // (and not already shown in another pane), then an inactive buffer not
-        // shown in another pane, then the global MRU inactive buffer, else a
-        // fresh `*scratch*`.
+        // (within the active workspace's host domain and not already shown in
+        // another pane), then an inactive buffer on the same host, else for a
+        // local workspace a fresh `*scratch*` (or for an empty remote workspace
+        // return cleanly to the preferred local workspace).
         let selected_pane = self.selected_pane;
+        let active_ws_host = self
+            .active_workspace_host()
+            .remote_alias()
+            .map(str::to_string);
+        let matches_host = |doc: &Document| {
+            doc.remote.as_deref().map(|r| r.host_alias.as_str()) == active_ws_host.as_deref()
+        };
         let replacement_idx = self
             .pane_previous_buffer(selected_pane)
             .and_then(|name| self.inactive_index(&name))
@@ -1451,30 +1487,61 @@ impl Editor {
                 // pane so killing a buffer does not jump to `*Messages*` or
                 // `*scratch*` when another real buffer is open.
                 self.inactive.iter().rposition(|doc| {
-                    Self::is_real_buffer_doc(doc)
+                    matches_host(doc)
+                        && Self::is_real_buffer_doc(doc)
                         && !self.buffer_in_any_other_pane(Some(selected_pane), &doc.name)
                 })
             })
             .or_else(|| {
                 // Prefer an unattached buffer not displayed in any other pane
                 // (neither in this tab group nor in another tab group).
-                self.inactive
-                    .iter()
-                    .rposition(|doc| !self.buffer_in_any_other_pane(Some(selected_pane), &doc.name))
+                self.inactive.iter().rposition(|doc| {
+                    matches_host(doc)
+                        && !self.buffer_in_any_other_pane(Some(selected_pane), &doc.name)
+                })
             })
             .or_else(|| {
                 self.inactive.iter().rposition(|doc| {
-                    !self
-                        .panes
-                        .iter()
-                        .any(|p| p.id != selected_pane && p.buffer == doc.name)
+                    matches_host(doc)
+                        && !self
+                            .panes
+                            .iter()
+                            .any(|p| p.id != selected_pane && p.buffer == doc.name)
                 })
             })
-            .or_else(|| self.inactive.len().checked_sub(1));
-        let created_scratch = replacement_idx.is_none();
-        let replacement = replacement_idx
-            .map(|idx| self.inactive.remove(idx))
-            .unwrap_or_else(|| make_document("*scratch*".to_string(), None, ""));
+            .or_else(|| self.inactive.iter().rposition(matches_host));
+
+        let (replacement, created_scratch) = if let Some(idx) = replacement_idx {
+            (self.inactive.remove(idx), false)
+        } else if active_ws_host.is_some()
+            && let Some(local_ws_id) = self.preferred_local_workspace_id()
+            && let Some(local_idx) = self.workspace_tabs.iter().position(|w| w.id == local_ws_id)
+        {
+            // Last open proxy buffer on this remote workspace was killed:
+            // switch cleanly back to the local workspace and drop the empty
+            // remote workspace tab instead of putting `*scratch*` inside it.
+            let dead_ws_idx = self.active_workspace_idx;
+            self.swap_workspace_tab_state(local_idx);
+            self.workspace_tabs.remove(dead_ws_idx);
+            if dead_ws_idx < self.active_workspace_idx {
+                self.active_workspace_idx -= 1;
+            }
+            let target_local_name = self
+                .pane(self.selected_pane)
+                .map(|p| p.buffer.clone())
+                .unwrap_or_default();
+            let local_idx_in_inactive = self
+                .inactive_index(&target_local_name)
+                .filter(|&i| self.inactive[i].remote.is_none())
+                .or_else(|| self.inactive.iter().rposition(|d| d.remote.is_none()));
+            if let Some(i) = local_idx_in_inactive {
+                (self.inactive.remove(i), false)
+            } else {
+                (make_document("*scratch*".to_string(), None, ""), true)
+            }
+        } else {
+            (make_document("*scratch*".to_string(), None, ""), true)
+        };
         let replacement_id = replacement.id;
         self.install_active(replacement);
         if created_scratch {
@@ -1524,17 +1591,25 @@ impl Editor {
         }
 
         // Also repoint any panes in inactive workspace tab groups so no tab
-        // group retains a dangling reference to the killed buffer.
-        for idx in 0..self.workspace_tabs.len() {
+        // group retains a dangling reference to the killed buffer (staying
+        // strictly within each workspace tab's host domain).
+        let mut idx = 0;
+        while idx < self.workspace_tabs.len() {
             if idx == self.active_workspace_idx {
+                idx += 1;
                 continue;
             }
+            let ws_host = self.workspace_tabs[idx]
+                .host
+                .remote_alias()
+                .map(str::to_string);
             let matching_ids: Vec<usize> = self.workspace_tabs[idx]
                 .panes
                 .iter()
                 .filter(|p| p.buffer == from)
                 .map(|p| p.id)
                 .collect();
+            let mut dead_remote_panes: Vec<usize> = Vec::new();
             for id in matching_ids {
                 let prev = {
                     let ws_panes = &self.workspace_tabs[idx].panes;
@@ -1544,7 +1619,10 @@ impl Editor {
                             .rev()
                             .find(|name| {
                                 **name != from
-                                    && self.has_buffer(name)
+                                    && self.doc(name).is_some_and(|d| {
+                                        d.remote.as_deref().map(|r| r.host_alias.as_str())
+                                            == ws_host.as_deref()
+                                    })
                                     && !ws_panes
                                         .iter()
                                         .any(|other| other.id != id && other.buffer == **name)
@@ -1552,25 +1630,50 @@ impl Editor {
                             .cloned()
                     })
                 };
-                let (target, point) = match prev {
+                let replacement = match prev {
                     Some(prev) => {
                         let pt = self.doc(&prev).map_or(0, |d| d.selected_range.end);
-                        (prev, pt)
+                        Some((prev, pt))
                     }
-                    None => (fallback_buffer.to_string(), fallback_point),
+                    None => {
+                        let fallback_matches = self.doc(fallback_buffer).is_some_and(|d| {
+                            d.remote.as_deref().map(|r| r.host_alias.as_str()) == ws_host.as_deref()
+                        });
+                        if fallback_matches {
+                            Some((fallback_buffer.to_string(), fallback_point))
+                        } else {
+                            self.docs()
+                                .find(|d| {
+                                    d.name != from
+                                        && d.remote.as_deref().map(|r| r.host_alias.as_str())
+                                            == ws_host.as_deref()
+                                })
+                                .map(|d| (d.name.clone(), d.selected_range.end))
+                        }
+                    }
                 };
-                if let Some(pane) = self.workspace_tabs[idx]
-                    .panes
-                    .iter_mut()
-                    .find(|p| p.id == id)
-                {
-                    pane.buffer = target;
-                    pane.history.retain(|b| b != &pane.buffer && b != from);
-                    pane.point = point;
-                    pane.scroll = px(0.0);
-                    pane.ephemeral_initial = false;
+                if let Some((target, point)) = replacement {
+                    if let Some(pane) = self.workspace_tabs[idx]
+                        .panes
+                        .iter_mut()
+                        .find(|p| p.id == id)
+                    {
+                        pane.buffer = target;
+                        pane.history.retain(|b| b != &pane.buffer && b != from);
+                        pane.point = point;
+                        pane.scroll = px(0.0);
+                        pane.ephemeral_initial = false;
+                    }
+                } else if ws_host.is_some() {
+                    dead_remote_panes.push(id);
                 }
             }
+            if !dead_remote_panes.is_empty()
+                && self.remove_inactive_workspace_panes(idx, &dead_remote_panes)
+            {
+                continue;
+            }
+            idx += 1;
         }
     }
 

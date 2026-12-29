@@ -95,6 +95,9 @@ impl Editor {
         if self.switch_to_visiting(&super::buffers::file_identity(&path), cx) {
             return;
         }
+        if self.active_workspace_host().is_remote() && !self.suppress_tab_group_shift {
+            self.ensure_local_workspace(cx);
+        }
         let ext = ext_of(&path);
         // Its sheets are open in buffers of their own: join that workbook.
         if ext.as_deref() == Some("xlsx") && self.grid_open_live_book(&path, cx) {
