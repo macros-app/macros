@@ -65,9 +65,7 @@ yanked = "deny"
 # arrive via gpui and ureq and can only be dropped upstream; flagging
 # them would make every run red with nothing for us to act on.
 unmaintained = "workspace"
-ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "zbus 6.x is bumped to 6.9.0; zbus 5.19.0 is pinned to ^5 by gpui_ce_linux 0.3.0 transitive deps (accesskit_unix, ashpd, atspi, oo7) with no 5.x fix. Macros is a desktop session-bus client, not a system D-Bus service. Lift once gpui_ce_linux updates those deps to zbus >= 6.9.0 or a 5.x patch ships." },
-]
+ignore = []
 
 [bans]
 # gpui, gix and the tree-sitter grammars each pin their own versions of
