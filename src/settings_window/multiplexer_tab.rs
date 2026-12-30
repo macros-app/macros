@@ -21,6 +21,18 @@ use super::{
     open_multiplexer_dashboard_in_workspace,
 };
 
+fn format_pairing_ttl(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins == 0 {
+        format!("{rem}s")
+    } else if rem == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m {rem}s")
+    }
+}
+
 fn host_status_container(
     status_details: impl IntoElement,
     host_btn_row: impl IntoElement,
@@ -36,6 +48,51 @@ fn host_status_container(
 }
 
 impl SettingsWindow {
+    /// Copy the active `macros+pair://` pairing URL (including the full SHA-256
+    /// cert fingerprint in Local HTTPS mode), minting a fresh 5-minute single-use
+    /// pairing code on demand if none is currently active.
+    pub(super) fn copy_or_create_pairing_url(&mut self, cx: &mut Context<Self>) {
+        let snap = self.current_multiplexer_snapshot(cx);
+        if !snap.pairing_uri.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(snap.pairing_uri.clone()));
+            let msg = if snap.pairing_code.is_empty() {
+                "Copied pairing URL to clipboard".to_string()
+            } else {
+                format!("Copied pairing URL ({}) to clipboard", snap.pairing_code)
+            };
+            self.status_note = Some(StatusNote::Info(msg.into()));
+            cx.notify();
+            return;
+        }
+
+        dispatch_multiplexer_command(EditorCommand::MultiplexerHostCreatePairing, cx);
+        let updated = self.current_multiplexer_snapshot(cx);
+        if !updated.pairing_uri.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(updated.pairing_uri.clone()));
+            let msg = if updated.pairing_code.is_empty() {
+                "Copied pairing URL to clipboard (expires in 5m)".to_string()
+            } else {
+                format!(
+                    "Copied pairing URL ({}) to clipboard (expires in 5m)",
+                    updated.pairing_code
+                )
+            };
+            self.status_note = Some(StatusNote::Info(msg.into()));
+        } else {
+            self.status_note = Some(StatusNote::Info(
+                "Start hosting before generating a pairing URL".into(),
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Revoke the currently active pairing code.
+    pub(super) fn revoke_pairing_code(&mut self, cx: &mut Context<Self>) {
+        dispatch_multiplexer_command(EditorCommand::MultiplexerHostRevokePairing, cx);
+        self.status_note = Some(StatusNote::Info("Pairing code revoked".into()));
+        cx.notify();
+    }
+
     fn build_host_status_sections(
         &self,
         p: &Palette,
@@ -138,12 +195,14 @@ impl SettingsWindow {
 
         if is_active && snap.host_state == "listening" {
             let endpoint = snap.host_url.clone();
+            let copy_endpoint = endpoint.clone();
             let clients_n = snap.host_clients.len();
             let shared_n = snap.shared_count;
             let excl_n = snap.excluded_count;
             status_details = status_details
                 .child(
                     div()
+                        .id("multiplexer-copy-endpoint")
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
@@ -151,6 +210,19 @@ impl SettingsWindow {
                         .text_ellipsis()
                         .text_size(px(11.5))
                         .text_color(p.accent)
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !copy_endpoint.is_empty() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy_endpoint.clone(),
+                                ));
+                                this.status_note = Some(StatusNote::Info(
+                                    "Copied host endpoint URL to clipboard".into(),
+                                ));
+                                cx.notify();
+                            }
+                        }))
                         .child(endpoint),
                 )
                 .child(
@@ -163,6 +235,32 @@ impl SettingsWindow {
                             "{clients_n} connected client(s) · {shared_n} shared, {excl_n} private buffer(s)"
                         )),
                 );
+            if !snap.pairing_uri.is_empty() {
+                let pairing_line = match (snap.pairing_code.is_empty(), snap.pairing_ttl_secs) {
+                    (false, secs) if secs > 0 => format!(
+                        "Pairing code {} · single-use (expires in {})",
+                        snap.pairing_code,
+                        format_pairing_ttl(secs)
+                    ),
+                    (false, _) => format!("Pairing code {} · single-use", snap.pairing_code),
+                    (true, secs) if secs > 0 => format!(
+                        "Pairing URL active · single-use (expires in {})",
+                        format_pairing_ttl(secs)
+                    ),
+                    (true, _) => "Pairing URL active · single-use".to_string(),
+                };
+                status_details = status_details.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(10.5))
+                        .text_color(p.success)
+                        .child(pairing_line),
+                );
+            }
         } else if is_active && !snap.host_auth_url.is_empty() {
             status_details = status_details.child(
                 div()
@@ -197,21 +295,24 @@ impl SettingsWindow {
             .gap(px(8.));
 
         if is_active && snap.host_state == "listening" && !snap.host_url.is_empty() {
-            let copy_url = snap.host_url.clone();
             host_btn_row = host_btn_row.child(action_button(
                 p,
-                "multiplexer-copy-url",
-                "Copy URL",
+                "multiplexer-copy-pairing-url",
+                "Copy Pairing URL",
                 ButtonStyle::Secondary,
-                move |this, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_url.clone()));
-                    this.status_note = Some(StatusNote::Info(
-                        "Copied host endpoint URL to clipboard".into(),
-                    ));
-                    cx.notify();
-                },
+                |this, cx| this.copy_or_create_pairing_url(cx),
                 cx,
             ));
+            if !snap.pairing_uri.is_empty() {
+                host_btn_row = host_btn_row.child(action_button(
+                    p,
+                    "multiplexer-revoke-pairing",
+                    "Revoke Code",
+                    ButtonStyle::Secondary,
+                    |this, cx| this.revoke_pairing_code(cx),
+                    cx,
+                ));
+            }
         } else if is_active && !snap.host_auth_url.is_empty() {
             let auth_url = snap.host_auth_url.clone();
             host_btn_row = host_btn_row.child(action_button(
@@ -1048,6 +1149,40 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "listening-active-pairing-default-width",
+                550.0,
+                MultiplexerUiSnapshot {
+                    host_active: true,
+                    host_state: "listening".into(),
+                    host_transport: "local-https".into(),
+                    host_url: "https://127.0.0.1:7820".into(),
+                    pairing_code: "K7M4-Q9PX".into(),
+                    pairing_uri: format!(
+                        "macros+pair://127.0.0.1:7820?fp={}&code=K7M4-Q9PX",
+                        "a".repeat(64)
+                    ),
+                    pairing_ttl_secs: 285,
+                    ..Default::default()
+                },
+            ),
+            (
+                "listening-active-pairing-narrow-width",
+                360.0,
+                MultiplexerUiSnapshot {
+                    host_active: true,
+                    host_state: "listening".into(),
+                    host_transport: "local-https".into(),
+                    host_url: "https://127.0.0.1:7820".into(),
+                    pairing_code: "K7M4-Q9PX".into(),
+                    pairing_uri: format!(
+                        "macros+pair://127.0.0.1:7820?fp={}&code=K7M4-Q9PX",
+                        "a".repeat(64)
+                    ),
+                    pairing_ttl_secs: 285,
+                    ..Default::default()
+                },
+            ),
             ("stopped", 550.0, MultiplexerUiSnapshot::default()),
         ];
 
@@ -1093,12 +1228,124 @@ mod tests {
                 s.right() <= px(card_width + 0.5) && b.right() <= px(card_width + 0.5),
                 "{name}: content exceeded card width {card_width}: status={s:?}, buttons={b:?}"
             );
-            if name == "needs-auth-narrow-width" {
+            if name == "needs-auth-narrow-width" || name == "listening-active-pairing-narrow-width"
+            {
                 assert!(
                     b.size.height > px(30.),
                     "{name}: expected action buttons to wrap onto multiple lines at {card_width}px, got {b:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn format_pairing_ttl_formats_minutes_and_seconds() {
+        assert_eq!(format_pairing_ttl(0), "0s");
+        assert_eq!(format_pairing_ttl(45), "45s");
+        assert_eq!(format_pairing_ttl(60), "1m");
+        assert_eq!(format_pairing_ttl(300), "5m");
+        assert_eq!(format_pairing_ttl(285), "4m 45s");
+    }
+
+    #[gpui::test]
+    fn copy_pairing_url_generates_full_fingerprint_uri_reuses_active_and_revokes(
+        cx: &mut TestAppContext,
+    ) {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+
+        use crate::editor::Editor;
+        use crate::multiplexer::AccessLevel;
+        use crate::multiplexer::config::parse_pair_uri;
+        use crate::multiplexer::transport::local_https::LocalHttpsTransport;
+        use crate::multiplexer::transport::{AuthPolicy, MultiplexerTransport};
+        use crate::workspace::Workspace;
+
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let expected_fp = transport
+            .cert_fingerprint()
+            .expect("LocalHttpsTransport should expose a SHA-256 cert fingerprint");
+        assert_eq!(expected_fp.len(), 64);
+
+        let editor = ws.read_with(cx, |w, _| w.editor().clone()).unwrap();
+        editor.update(cx, |ed, cx| {
+            ed.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "test-token".into(),
+                    level: AccessLevel::Owner,
+                },
+                "test-host".into(),
+                cx,
+            );
+        });
+
+        let settings_win = cx.add_window(SettingsWindow::new).entity(cx).unwrap();
+
+        // Initially no pairing code is active.
+        let initial_snap = settings_win.update(cx, |win, cx| win.current_multiplexer_snapshot(cx));
+        assert!(initial_snap.host_active);
+        assert_eq!(initial_snap.host_state, "listening");
+        assert!(initial_snap.pairing_uri.is_empty());
+        assert!(initial_snap.pairing_code.is_empty());
+
+        // First click generates a complete macros+pair:// URI with the full SHA-256 fingerprint
+        // and copies it to the clipboard.
+        settings_win.update(cx, |win, cx| win.copy_or_create_pairing_url(cx));
+        let first_clip = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .expect("clipboard should contain the generated pairing URL");
+        let parsed_first = parse_pair_uri(&first_clip)
+            .unwrap_or_else(|e| panic!("invalid pairing URI {first_clip:?}: {e}"));
+        assert_eq!(parsed_first.authority, transport.authority());
+        assert_eq!(
+            parsed_first.fingerprint.as_deref(),
+            Some(expected_fp.as_str()),
+            "pairing URL must include the full 64-char SHA-256 cert fingerprint"
+        );
+        assert!(!parsed_first.code.is_empty());
+
+        // Calling copy_or_create_pairing_url again while the code is still active re-copies
+        // the same pairing URL instead of rotating the code.
+        settings_win.update(cx, |win, cx| win.copy_or_create_pairing_url(cx));
+        let second_clip = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .expect("clipboard should contain the active pairing URL");
+        assert_eq!(second_clip, first_clip);
+
+        // Revoking clears the active pairing code.
+        settings_win.update(cx, |win, cx| win.revoke_pairing_code(cx));
+        let revoked_snap = settings_win.update(cx, |win, cx| win.current_multiplexer_snapshot(cx));
+        assert!(revoked_snap.pairing_uri.is_empty());
+        assert!(revoked_snap.pairing_code.is_empty());
+
+        // Next click mints a fresh pairing code with the same full cert fingerprint.
+        settings_win.update(cx, |win, cx| win.copy_or_create_pairing_url(cx));
+        let third_clip = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .expect("clipboard should contain the newly generated pairing URL");
+        let parsed_third = parse_pair_uri(&third_clip).unwrap();
+        assert_eq!(
+            parsed_third.fingerprint.as_deref(),
+            Some(expected_fp.as_str())
+        );
+        assert_ne!(parsed_third.code, parsed_first.code);
+
+        // Clean up host + temporary QR PNG.
+        editor.update(cx, |ed, cx| ed.stop_multiplexer_host("test cleanup", cx));
     }
 }
