@@ -23,7 +23,7 @@ export const OG_IMAGE: OgImage = {
   url: "/og.png",
   width: 1200,
   height: 630,
-  alt: "Macros — Emacs ideas, a modern engine. GPU-rendered code editor in Rust with JIT R7RS Scheme, native buffers, and AI text dashboards.",
+  alt: "Macros — A hackable text workspace. GPU-rendered code editor in Rust with JIT R7RS Scheme, native buffers, and AI text dashboards.",
 };
 
 export const DOCS_OG_IMAGE: OgImage = {

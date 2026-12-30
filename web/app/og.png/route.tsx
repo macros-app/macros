@@ -8,7 +8,7 @@ export const dynamic = "force-static";
 export function GET() {
   return renderSplitOgCard({
     domainLabel: "macros.dev",
-    headline: ["Emacs ideas.", "A modern engine."],
+    headline: ["A hackable", "text workspace."],
     subtitle:
       "GPU-rendered in Rust and scripted in JIT-compiled R7RS Scheme, with native buffers and an MCP server.",
     tags: ["Spreadsheets", "Writer", "Hex", "Terminal", "AI Dashboards", "MCP"],
