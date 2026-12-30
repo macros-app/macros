@@ -461,3 +461,78 @@ fn regression_deep_nesting_and_infinite_macro_recursion_return_errors() {
     // Engine remains usable afterward.
     assert_eq!(engine.eval_as::<i64>("(+ 40 2)").unwrap(), 42);
 }
+
+#[test]
+fn regression_match_patterns_avoid_exponential_ast_blowup() {
+    let mut engine = Engine::new();
+
+    // 1. Valid `or` patterns with shared variable bindings and guards.
+    let res: Vec<i64> = engine
+        .eval_as(
+            r#"
+            (define (pick v)
+              (match v
+                ((or (cons a _) (vector a)) a)
+                ((or 1 2 3) 100)
+                (_ -1)))
+            (define (swap-sum v)
+              (match v
+                ((or (cons a (cons b '())) (vector b a)) (+ (* a 10) b))
+                (_ 0)))
+            (list (pick '(7 . 9))
+                  (pick #(11))
+                  (pick 2)
+                  (pick 'nope)
+                  (swap-sum '(3 4))
+                  (swap-sum #(4 3)))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(res, vec![7, 11, 100, -1, 34, 34]);
+
+    // 2. Mismatched variable bindings across `or` branches must error cleanly.
+    assert!(
+        engine
+            .eval_named("(match 1 ((or (cons a _) 1) 42))", "bad_or.scm")
+            .is_err()
+    );
+
+    // 3. Many sequential `(or ...)` subpatterns must expand linearly, not exponentially.
+    let mut seq_or = String::from("(match (vector");
+    for _ in 0..24 {
+        seq_or.push_str(" 2");
+    }
+    seq_or.push_str(") ((vector");
+    for _ in 0..24 {
+        seq_or.push_str(" (or 1 2)");
+    }
+    seq_or.push_str(") 99) (_ 0))");
+    assert_eq!(engine.eval_as::<i64>(&seq_or).unwrap(), 99);
+
+    // 4. Many `((list x) ...)` clauses must thunk `on_fail` rather than doubling the tail.
+    let mut many_lists = String::from("(match 0");
+    for i in 0..32 {
+        many_lists.push_str(&format!(" ((list x) (+ x {i}))"));
+    }
+    many_lists.push_str(" (_ 77))");
+    assert_eq!(engine.eval_as::<i64>(&many_lists).unwrap(), 77);
+
+    // 5. Many multi-fail-site arms inside a single `or` must thunk `on_fail` per arm.
+    let mut big_or = String::from("(match #(99 99) ((or");
+    for i in 0..24 {
+        big_or.push_str(&format!(" (vector {i} {i})"));
+    }
+    big_or.push_str(" (vector 99 99)) 123) (_ 0))");
+    assert_eq!(engine.eval_as::<i64>(&big_or).unwrap(), 123);
+
+    // 6. Deeply nested patterns must hit expansion depth cleanly instead of hanging/overflowing.
+    let deep_pat = format!(
+        "(match 1 ({}x{} 1) (_ 0))",
+        "(foo ".repeat(150),
+        ")".repeat(150)
+    );
+    assert!(engine.eval_named(&deep_pat, "deep_match.scm").is_err());
+
+    // Engine remains usable afterward.
+    assert_eq!(engine.eval_as::<i64>("42").unwrap(), 42);
+}

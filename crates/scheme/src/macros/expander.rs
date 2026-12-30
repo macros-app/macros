@@ -96,24 +96,41 @@ impl MacroExpander {
         forms.iter().map(|d| self.expand(d)).collect()
     }
 
-    pub fn expand(&mut self, datum: &Datum) -> SchemeResult<Datum> {
-        self.expand_steps += 1;
+    pub(super) fn charge_expand_steps(
+        &mut self,
+        steps: usize,
+        span: &SourceSpan,
+    ) -> SchemeResult<()> {
+        self.expand_steps = self.expand_steps.saturating_add(steps);
         if self.expand_steps > MAX_EXPAND_STEPS {
             return Err(SchemeError::macro_err(
                 "Maximum macro expansion steps exceeded (possible infinite macro recursion)",
-                datum.span.clone(),
+                span.clone(),
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn with_expand_depth<T>(
+        &mut self,
+        span: &SourceSpan,
+        f: impl FnOnce(&mut Self) -> SchemeResult<T>,
+    ) -> SchemeResult<T> {
         if self.expand_depth >= MAX_EXPAND_DEPTH {
             return Err(SchemeError::macro_err(
                 "Maximum macro expansion nesting depth exceeded",
-                datum.span.clone(),
+                span.clone(),
             ));
         }
         self.expand_depth += 1;
-        let res = self.expand_inner(datum);
+        let res = f(self);
         self.expand_depth -= 1;
         res
+    }
+
+    pub fn expand(&mut self, datum: &Datum) -> SchemeResult<Datum> {
+        self.charge_expand_steps(1, &datum.span)?;
+        self.with_expand_depth(&datum.span, |this| this.expand_inner(datum))
     }
 
     fn expand_inner(&mut self, datum: &Datum) -> SchemeResult<Datum> {
