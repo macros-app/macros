@@ -35,11 +35,11 @@ export default function Home() {
                 <RotatingPhrase />
               </h1>
               <p className={s.heroLead}>
-                Macros is an Emacs-like application built on a modern tech stack,
-                with an enhanced GUI and new first-class buffers. It includes a
-                plugin system and a rich MCP server so AI can take full advantage
-                of the editor when building interactive dashboards. Plugins can be
-                patched live and shared through public Git repositories.
+                Macros is an Emacs-inspired workspace built on a modern,
+                GPU-rendered stack with native buffers for code, spreadsheets,
+                prose, hex, and terminals. A live-patchable plugin system and
+                built-in MCP server let AI build interactive applications and
+                dashboards right inside the editor, ready to share through Git.
               </p>
               <div className={s.actions}>
                 <DownloadButton />
