@@ -259,15 +259,71 @@ fn term_in_directory_overrides_perspective_while_term_follows_project_directory(
         out.commands
     );
 
-    // `(term)` (used by buffer header split right/down) still follows
-    // `(project-directory)` -> active perspective.
+    // `(term)` (used by buffer header split right/down) falls back to
+    // `(project-directory)` -> active perspective when the active tab group
+    // has no directory of its own (`tab_group_directory` is empty).
     let out = engine.eval("(term)").unwrap();
     assert!(
         out.commands.iter().any(|c| matches!(
             c,
             EditorCommand::MakeTerminal(a) if a.name.is_empty() && a.directory == root
         )),
-        "term should still follow active perspective: {:?}",
+        "term should fall back to active perspective when tab group has no dir: {:?}",
+        out.commands
+    );
+
+    // When the active tab group has a live terminal CWD, `(term)` and
+    // `(term-open)` use that exact CWD over the global sticky perspective.
+    let tg_term_dir = format!("{root}/crates/rustty");
+    engine.set_snapshot(EditorSnapshot {
+        name: "zsh".into(),
+        directory: tg_term_dir.clone(),
+        tab_group_directory: tg_term_dir.clone(),
+        tab_group_directory_is_terminal: true,
+        ..EditorSnapshot::default()
+    });
+    let out = engine.eval("(term)").unwrap();
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::MakeTerminal(a) if a.name.is_empty() && a.directory == tg_term_dir
+        )),
+        "term should preserve active tab group's terminal CWD over sticky perspective: {:?}",
+        out.commands
+    );
+
+    // When the active tab group's directory comes from a file inside a project,
+    // `(term)` resolves to that file's enclosing project root.
+    let tg_file_dir = format!("{root}/src/editor");
+    engine.set_snapshot(EditorSnapshot {
+        name: "panes.rs".into(),
+        directory: tg_file_dir.clone(),
+        tab_group_directory: tg_file_dir,
+        tab_group_directory_is_terminal: false,
+        ..EditorSnapshot::default()
+    });
+    let out = engine.eval("(term)").unwrap();
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::MakeTerminal(a) if a.name.is_empty() && a.directory == root
+        )),
+        "term should resolve file tab-group dir to project root: {:?}",
+        out.commands
+    );
+
+    // `(term-open-in-directory program dir)` ignores both sticky perspective
+    // and active tab-group directory so `+` hold-click agents start in `$HOME`.
+    let out = engine
+        .eval(&format!(r#"(term-open-in-directory "claude" "{home}")"#))
+        .unwrap();
+    assert!(
+        out.commands.iter().any(|c| matches!(
+            c,
+            EditorCommand::MakeTerminal(a)
+                if a.name.is_empty() && a.program == "claude" && a.directory == home
+        )),
+        "term-open-in-directory should spawn program in explicit directory: {:?}",
         out.commands
     );
 }

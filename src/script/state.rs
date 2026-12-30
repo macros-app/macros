@@ -132,6 +132,16 @@ pub struct EditorSnapshot {
     /// Buffer's directory — visited file's parent, else the process cwd
     /// (Emacs's buffer-local `default-directory`).
     pub directory: String,
+    /// Active tab group's local directory — the active buffer's live terminal
+    /// CWD or visited file parent, else the tab group's lead pane directory
+    /// (matching the title-bar tab group), or `""` when no pane in the active
+    /// tab group has a local directory.
+    pub tab_group_directory: String,
+    /// Whether `tab_group_directory` came from a live embedded terminal's CWD
+    /// (exact directory should be preserved) rather than a file's parent
+    /// directory (which should resolve to its enclosing project root when one
+    /// exists).
+    pub tab_group_directory_is_terminal: bool,
     /// The visited file's full path, or "" for a buffer with no file (Emacs's
     /// `buffer-file-name`). Lets Scheme reveal the current file in dired etc.
     pub path: String,

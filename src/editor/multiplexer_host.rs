@@ -4084,6 +4084,7 @@ impl Editor {
         requested_name: Option<String>,
         program: Option<&str>,
         directory: Option<String>,
+        tab_group_id: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Result<(BufferId, String), String> {
         let explicit_name = requested_name
@@ -4130,9 +4131,10 @@ impl Editor {
             id += 1;
         }
 
-        let launch = crate::terminal::TerminalLaunchConfig::from_settings(
+        let mut launch = crate::terminal::TerminalLaunchConfig::from_settings(
             cx.global::<crate::settings::Settings>(),
         );
+        launch.tab_group_id = tab_group_id;
         let env = crate::process::EnvOverrides::default();
         let program_spec = program.and_then(|s| {
             let mut parts = s.split_whitespace();
@@ -4184,7 +4186,7 @@ impl Editor {
         directory: Option<String>,
         cx: &mut Context<Self>,
     ) -> Vec<ServerMsg> {
-        match self.multiplexer_create_inactive_terminal(requested_name, None, directory, cx) {
+        match self.multiplexer_create_inactive_terminal(requested_name, None, directory, None, cx) {
             Ok((_, term_name)) => {
                 if !self.is_single_pane_single_local_ws() {
                     self.attach_inactive_buffer_to_new_local_tab_group(term_name, false);
@@ -4507,10 +4509,16 @@ impl Editor {
                     }
                     "" | "term" | "terminal" | "new-terminal" => {
                         let start_dir = ed
-                            .doc_directory(&ed.active)
+                            .active_tab_group_terminal_directory()
                             .map(|p| p.to_string_lossy().into_owned());
-                        let (_, term_name) =
-                            ed.multiplexer_create_inactive_terminal(None, None, start_dir, cx)?;
+                        let tab_group_id = ed.active_tab_group_id();
+                        let (_, term_name) = ed.multiplexer_create_inactive_terminal(
+                            None,
+                            None,
+                            start_dir,
+                            tab_group_id,
+                            cx,
+                        )?;
                         let new_id = ed.next_pane_id;
                         ed.split_window_ratio_local(axis, split_ratio, cx);
                         ed.select_pane(new_id, cx);
@@ -4522,12 +4530,14 @@ impl Editor {
                             return Err("program split action requires an argument".into());
                         }
                         let start_dir = ed
-                            .doc_directory(&ed.active)
+                            .active_tab_group_terminal_directory()
                             .map(|p| p.to_string_lossy().into_owned());
+                        let tab_group_id = ed.active_tab_group_id();
                         let (_, term_name) = ed.multiplexer_create_inactive_terminal(
                             None,
                             Some(prog),
                             start_dir,
+                            tab_group_id,
                             cx,
                         )?;
                         let new_id = ed.next_pane_id;
@@ -4630,7 +4640,7 @@ impl Editor {
                     .as_str()
                 {
                     "terminal" | "term" => ed
-                        .multiplexer_create_inactive_terminal(None, None, home_or_dir, cx)
+                        .multiplexer_create_inactive_terminal(None, None, home_or_dir, None, cx)
                         .map(|(id, name)| (Some(id), name))
                         .map_err(|e| (ErrorCode::Internal, e)),
                     "program" => {
@@ -4641,9 +4651,15 @@ impl Editor {
                                 "program action requires an argument".into(),
                             ));
                         };
-                        ed.multiplexer_create_inactive_terminal(None, Some(prog), home_or_dir, cx)
-                            .map(|(id, name)| (Some(id), name))
-                            .map_err(|e| (ErrorCode::Internal, e))
+                        ed.multiplexer_create_inactive_terminal(
+                            None,
+                            Some(prog),
+                            home_or_dir,
+                            None,
+                            cx,
+                        )
+                        .map(|(id, name)| (Some(id), name))
+                        .map_err(|e| (ErrorCode::Internal, e))
                     }
                     "grid" => {
                         let mut n = 1usize;

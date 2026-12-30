@@ -867,6 +867,47 @@ pub struct BufferSwitcherView {
 }
 
 /// Shorten a filesystem path by replacing the user's home directory prefix with `~`.
+/// Walk upward from `dir` to find its enclosing project root, matching
+/// `scheme/core.scm`'s `project-root-walk`:
+/// - Outermost VCS marker (`.git` / `.hg`) wins over nested build-tool markers
+///   (`.projectile`, `Cargo.toml`, `package.json`, `go.mod`).
+/// - A `.git` file (linked worktree or submodule) stops the walk so it never
+///   escapes into the enclosing checkout.
+pub(super) fn resolve_project_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if dir.as_os_str().is_empty() || crate::remote::is_remote(dir) {
+        return None;
+    }
+    const VCS_MARKERS: [&str; 2] = [".git", ".hg"];
+    const PROJECT_MARKERS: [&str; 6] = [
+        ".git",
+        ".hg",
+        ".projectile",
+        "Cargo.toml",
+        "package.json",
+        "go.mod",
+    ];
+    let mut cur = dir;
+    let mut vcs_root: Option<std::path::PathBuf> = None;
+    let mut nearest: Option<std::path::PathBuf> = None;
+    loop {
+        if VCS_MARKERS.iter().any(|m| cur.join(m).exists()) {
+            vcs_root = Some(cur.to_path_buf());
+        }
+        if nearest.is_none() && PROJECT_MARKERS.iter().any(|m| cur.join(m).exists()) {
+            nearest = Some(cur.to_path_buf());
+        }
+        let git_path = cur.join(".git");
+        if git_path.exists() && !git_path.is_dir() {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur && !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+    vcs_root.or(nearest)
+}
+
 fn shorten_home_path(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
@@ -1565,6 +1606,84 @@ impl Editor {
             .and_then(|p| p.parent())
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
+    }
+
+    /// Local directory associated with `doc` and whether it came from a live
+    /// embedded terminal (`true`) vs. a local file buffer (`false`). Returns
+    /// `None` for remote multiplexer proxies, remote `/ssh:` paths, and
+    /// fileless buffers.
+    pub(super) fn doc_directory_source(
+        &self,
+        doc: &Document,
+    ) -> Option<(std::path::PathBuf, bool)> {
+        if doc.remote.is_some() {
+            return None;
+        }
+        if buffers::is_terminal_doc(doc) {
+            return self
+                .terminals
+                .values()
+                .find(|t| t.buffer_name == doc.name)
+                .and_then(|t| t.cwd.clone())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|cwd| (cwd, true));
+        }
+        let path = doc.path.as_deref()?;
+        if crate::remote::is_remote(path) {
+            return None;
+        }
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| (p.to_path_buf(), false))
+    }
+
+    /// Local directory for the currently active workspace tab group, along
+    /// with whether it came from a live terminal (`true`) or a file (`false`).
+    /// Prefers the focused buffer, then falls back to sibling panes in the
+    /// active tab group using the same `(BufferTabTier, pane.id)` priority as
+    /// `titlebar_tabs()`. Performs no filesystem syscalls so it is safe to
+    /// call on every `publish_point()`.
+    pub(super) fn active_tab_group_directory_source(&self) -> Option<(std::path::PathBuf, bool)> {
+        if !self.active_workspace_host().is_local() {
+            return None;
+        }
+        if let Some(src) = self.doc_directory_source(&self.active) {
+            return Some(src);
+        }
+        let mut ordered: Vec<(usize, &Document, BufferTabTier)> = self
+            .panes
+            .iter()
+            .filter_map(|p| {
+                let doc = self.doc_by_name(&p.buffer)?;
+                if doc.remote.is_some() {
+                    return None;
+                }
+                Some((p.id, doc, doc_tab_tier(doc)))
+            })
+            .collect();
+        let has_non_placeholder = ordered
+            .iter()
+            .any(|(_, _, tier)| *tier != BufferTabTier::Placeholder);
+        if has_non_placeholder {
+            ordered.retain(|(_, _, tier)| *tier != BufferTabTier::Placeholder);
+        }
+        ordered.sort_by_key(|(pid, _, tier)| (*tier, *pid));
+        ordered
+            .into_iter()
+            .find_map(|(_, doc, _)| self.doc_directory_source(doc))
+    }
+
+    /// Preferred starting directory for a new local terminal created inside
+    /// the active tab group: preserves a live terminal's exact CWD, or
+    /// resolves a file's parent directory to its enclosing project root (else
+    /// the parent directory itself).
+    pub(super) fn active_tab_group_terminal_directory(&self) -> Option<std::path::PathBuf> {
+        let (dir, is_terminal) = self.active_tab_group_directory_source()?;
+        if is_terminal {
+            Some(dir)
+        } else {
+            Some(resolve_project_root(&dir).unwrap_or(dir))
+        }
     }
 
     /// Whether `doc` currently has an active running command or subprocess.
@@ -5187,5 +5306,36 @@ mod tests {
                 vec![("a.rs", false), ("*scratch*", false), ("bg.rs", true)]
             );
         });
+    }
+
+    #[test]
+    fn resolve_project_root_matches_vcs_worktree_and_build_marker_rules() {
+        let base =
+            std::env::temp_dir().join(format!("macros-resolve-proj-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let crate_src = repo.join("crates/sub/src");
+        let worktree_src = repo.join("wt/sub/src");
+        let plain = base.join("plain/nested");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&crate_src).unwrap();
+        std::fs::write(repo.join("crates/sub/Cargo.toml"), "").unwrap();
+        std::fs::create_dir_all(&worktree_src).unwrap();
+        std::fs::write(repo.join("wt/.git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+
+        // Outermost VCS root wins over nested Cargo.toml.
+        assert_eq!(resolve_project_root(&crate_src), Some(repo.clone()));
+        // Linked worktree `.git` file stops the walk before enclosing repo.
+        assert_eq!(resolve_project_root(&worktree_src), Some(repo.join("wt")));
+        // Directory without markers returns None.
+        assert_eq!(resolve_project_root(&plain), None);
+        // Remote SSH paths never stat local FS.
+        assert_eq!(
+            resolve_project_root(std::path::Path::new("/ssh:host:/srv/app/src")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

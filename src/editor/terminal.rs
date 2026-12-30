@@ -178,22 +178,18 @@ impl Editor {
         } else {
             Some((program, args))
         };
-        // Prefer an explicit directory (term.scm passes the current project's
-        // root so terminals follow the title-bar project); otherwise fall back
-        // to the active buffer's directory, then the resolved startup cwd
-        // (which already maps `/` to `$HOME` for Dock/Finder launches).
-        let cwd = if directory.trim().is_empty() {
-            self.active
-                .path
-                .as_deref()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-                .or_else(|| self.active_terminal_cwd())
-                .or_else(|| {
-                    (!self.process_cwd.is_empty()).then(|| PathBuf::from(&self.process_cwd))
-                })
+        // Prefer an explicit local directory (term.scm passes the active tab
+        // group's resolved directory, or `$HOME` for `+` new-tab terminals);
+        // otherwise fall back to the active tab group's terminal directory,
+        // then the resolved startup cwd (which already maps `/` to `$HOME` for
+        // Dock/Finder launches).
+        let explicit_dir = directory.trim();
+        let cwd = if explicit_dir.is_empty() || crate::remote::is_remote(Path::new(explicit_dir)) {
+            self.active_tab_group_terminal_directory().or_else(|| {
+                (!self.process_cwd.is_empty()).then(|| PathBuf::from(&self.process_cwd))
+            })
         } else {
-            Some(std::path::PathBuf::from(directory))
+            Some(std::path::PathBuf::from(explicit_dir))
         };
 
         let mut launch =

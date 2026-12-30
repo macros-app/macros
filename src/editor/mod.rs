@@ -2732,6 +2732,10 @@ impl Editor {
                     .map(|d| d.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| self.process_cwd.clone());
+        let (tab_group_directory, tab_group_directory_is_terminal) = self
+            .active_tab_group_directory_source()
+            .map(|(dir, is_term)| (dir.to_string_lossy().into_owned(), is_term))
+            .unwrap_or_default();
         let region = self.region().map(|r| (r.start, r.end));
         let selections = self.all_selections();
         let props = self
@@ -2764,6 +2768,8 @@ impl Editor {
             name: self.active.name.clone(),
             line: self.active.buffer.line_index_at_byte(point),
             directory,
+            tab_group_directory,
+            tab_group_directory_is_terminal,
             path: self
                 .active
                 .path

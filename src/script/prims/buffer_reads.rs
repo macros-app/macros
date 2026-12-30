@@ -12,6 +12,17 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     // The active buffer's directory — its visited file's parent, or the cwd
     // for fileless buffers (Emacs's buffer-local `default-directory`).
     register_snapshot_read(reg, snapshot, "buffer-directory", |s| s.directory.clone());
+    // The active tab group's local directory (active pane's terminal CWD or
+    // file parent, else the tab group's lead pane directory), or "" when no
+    // pane in the tab group has a local directory.
+    register_snapshot_read(reg, snapshot, "tab-group-directory", |s| {
+        s.tab_group_directory.clone()
+    });
+    // Whether `(tab-group-directory)` came from a live terminal's CWD (keep
+    // exact CWD) vs. a file buffer's parent (resolve to project root if any).
+    register_snapshot_read(reg, snapshot, "tab-group-directory-is-terminal?", |s| {
+        s.tab_group_directory_is_terminal
+    });
     // The visited file's full path, or "" for a buffer with no file (Emacs's
     // `buffer-file-name`).
     register_snapshot_read(reg, snapshot, "buffer-file-name", |s| s.path.clone());

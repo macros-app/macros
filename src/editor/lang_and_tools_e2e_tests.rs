@@ -1995,10 +1995,13 @@ fn titlebar_plus_terminal_always_starts_in_home_directory(cx: &mut TestAppContex
 }
 
 /// Creating terminals from a buffer title bar's Split Right / Split Down
-/// buttons (`pane_header_split`) follows `(project-directory)` priority:
-/// 1. `*perspective-current*`
-/// 2. `(project-root (buffer-directory))`
-/// 3. `(buffer-directory)` (active file parent -> active terminal CWD -> process_cwd).
+/// buttons (`pane_header_split`) resolves the directory from the active tab
+/// group first, then falls back to `(project-directory)`:
+/// 1. Active local terminal -> exact live terminal CWD (preserving subdirs).
+/// 2. Active local file -> enclosing project root if in a project, else parent dir.
+/// 3. Active fileless buffer inside a tab group -> sibling lead pane's resolved dir.
+/// 4. Tab group with no local directory (e.g. sole `*scratch*`) -> `*perspective-current*`
+///    -> `process_cwd`.
 #[gpui::test]
 fn pane_header_split_terminal_follows_directory_priority(cx: &mut TestAppContext) {
     let ed = setup(cx, "");
@@ -2106,7 +2109,8 @@ fn pane_header_split_terminal_follows_directory_priority(cx: &mut TestAppContext
         tid
     });
 
-    // 4. Sticky active perspective -> perspective root wins over non-project buffer.
+    // 4. Active tab group's own file directory wins over a sticky global
+    //    perspective from another project.
     let persp_str = persp_dir.to_string_lossy().into_owned();
     let persp_file_str = persp_file.to_string_lossy().into_owned();
     ed.update(cx, |e, cx| {
@@ -2136,8 +2140,195 @@ fn pane_header_split_terminal_follows_directory_priority(cx: &mut TestAppContext
         let tid = e.active_terminal_id().expect("split terminal 4");
         assert_eq!(
             e.terminals[&tid].cwd.as_deref(),
+            Some(plain_dir.as_ref()),
+            "split down on plain file should use its tab group's directory over stale perspective"
+        );
+        tid
+    });
+
+    // 5. Fileless tab group (sole `*scratch*` with no file or terminal panes)
+    //    falls back to the active perspective root.
+    ed.update(cx, |e, cx| {
+        e.delete_other_windows(cx);
+        e.open_scratch_buffer(cx);
+        let pane = e.selected_pane;
+        e.pane_header_split(pane, SplitAxis::Vertical, cx);
+    });
+    settle(&ed, cx);
+    let tid5 = ed.read_with(cx, |e, _| {
+        let tid = e.active_terminal_id().expect("split terminal 5");
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
             Some(persp_dir.as_ref()),
-            "split down with active perspective should use perspective root"
+            "split down on fileless tab group should fall back to active perspective root"
+        );
+        tid
+    });
+
+    // Clean up spawned terminals.
+    ed.update(cx, |e, cx| {
+        for tid in [tid5, tid4, tid3, tid2, tid1] {
+            e.on_terminal_event(tid, TermEvent::Exit, cx);
+        }
+    });
+    settle(&ed, cx);
+}
+
+/// Regression tests for tab-group-scoped terminal startup directories across
+/// multiple workspace tab groups, terminal subdirectories, fileless sibling
+/// panes, `split_window_with_terminal`, and `+` hold-click `TermProgram`.
+#[gpui::test]
+fn new_terminal_cwd_matches_tab_group_across_workspace_tabs_and_splits(cx: &mut TestAppContext) {
+    let expected_home = crate::runtime::home_dir().expect("test environment must define HOME");
+    let ed = setup(cx, "");
+    cx.update(|cx| {
+        let s = cx.global_mut::<crate::settings::Settings>();
+        s.set(
+            "terminal-shell".into(),
+            crate::settings::OptionValue::Str("/bin/sh".into()),
+        );
+        s.set(
+            "terminal-login-shell".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+        s.set(
+            "terminal-shell-integration".into(),
+            crate::settings::OptionValue::Bool(false),
+        );
+    });
+
+    let repo_a = TempDir::new("tg-cwd-repo-a");
+    repo_a.write_file("Cargo.toml", "[package]\nname = \"a\"\n");
+    std::fs::create_dir_all(repo_a.join("crates/sub")).unwrap();
+    let file_a = repo_a.join("crates/sub/lib.rs");
+    std::fs::write(&file_a, "pub fn a() {}\n").unwrap();
+
+    let repo_b = TempDir::new("tg-cwd-repo-b");
+    repo_b.write_file("Cargo.toml", "[package]\nname = \"b\"\n");
+    let file_b = repo_b.write_file("main.rs", "fn main() {}\n");
+
+    let repo_b_str = repo_b.to_string_lossy().into_owned();
+    let file_b_str = file_b.to_string_lossy().into_owned();
+
+    // Tab group 1: file inside repo_a/crates/sub.
+    let ws1_id = ed.update(cx, |e, cx| {
+        e.switch_to_doc(make_document(
+            "lib.rs".into(),
+            Some(file_a.clone()),
+            "pub fn a() {}\n",
+        ));
+        e.after_activation(true, cx);
+        e.active_tab_group_id().expect("tab group 1 id")
+    });
+    settle(&ed, cx);
+
+    // Tab group 2: file inside repo_b, pinning `*perspective-current*` to repo_b.
+    ed.update(cx, |e, cx| {
+        e.new_workspace_tab_with_action(titlebar_menu::NewBufferMenuAction::NewEmptyBuffer, cx);
+        e.switch_to_doc(make_document(
+            "main.rs".into(),
+            Some(file_b.clone()),
+            "fn main() {}\n",
+        ));
+        e.after_activation(true, cx);
+        e.run_script_blocking(
+            &format!(
+                r#"(begin (perspective-update "{repo_b_str}" "{file_b_str}") (perspective-open "{repo_b_str}"))"#
+            ),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+
+    // 1. Switch back to Tab Group 1 (repo_a) and split to create a terminal:
+    //    must start in repo_a, NOT repo_b.
+    ed.update(cx, |e, cx| {
+        e.switch_workspace_tab(ws1_id, cx);
+        let pane = e.selected_pane;
+        e.pane_header_split(pane, SplitAxis::Horizontal, cx);
+    });
+    settle(&ed, cx);
+    let tid1 = ed.read_with(cx, |e, _| {
+        let tid = e.active_terminal_id().expect("tab group 1 terminal");
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(repo_a.as_ref()),
+            "splitting in tab group 1 must start in repo_a, not tab group 2's perspective"
+        );
+        tid
+    });
+
+    // 2. cd that terminal into repo_a/crates/sub, then split via
+    //    `split_window_with_terminal`: must preserve exact terminal CWD
+    //    (`repo_a/crates/sub`), not jump back up to repo_a or repo_b.
+    let sub_dir = repo_a.join("crates/sub");
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(
+            tid1,
+            TermEvent::WorkingDirectory(sub_dir.to_string_lossy().into_owned()),
+            cx,
+        );
+        e.split_window_with_terminal(SplitAxis::Vertical, cx);
+    });
+    settle(&ed, cx);
+    let tid2 = ed.read_with(cx, |e, _| {
+        let tid = e.active_terminal_id().expect("split terminal from subdir");
+        assert_ne!(tid, tid1);
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(sub_dir.as_path()),
+            "splitting a terminal must preserve its exact live subdirectory CWD"
+        );
+        tid
+    });
+
+    // 3. Split a fileless `[No Name]` pane inside Tab Group 1 (which still has
+    //    `lib.rs` in pane 0): must inherit Tab Group 1's directory (`repo_a`)
+    //    from its sibling primary pane rather than `process_cwd` or `repo_b`.
+    ed.update(cx, |e, cx| {
+        let pane = e.selected_pane;
+        e.pane_header_split_with_action(
+            pane,
+            SplitAxis::Horizontal,
+            titlebar_menu::NewBufferMenuAction::NewEmptyBuffer,
+            cx,
+        );
+        let empty_pane = e.selected_pane;
+        e.pane_header_split(empty_pane, SplitAxis::Vertical, cx);
+    });
+    settle(&ed, cx);
+    let tid3 = ed.read_with(cx, |e, _| {
+        let tid = e
+            .active_terminal_id()
+            .expect("terminal split from sibling [No Name] pane");
+        assert_ne!(tid, tid1);
+        assert_ne!(tid, tid2);
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(repo_a.as_ref()),
+            "splitting a fileless pane inside a tab group should inherit the tab group's lead directory"
+        );
+        tid
+    });
+
+    // 4. Title-bar `+` hold-click `TermProgram` in a new workspace tab starts
+    //    in `$HOME` (matching `+` -> Terminal), not Tab Group 1's directory or
+    //    sticky perspective.
+    ed.update(cx, |e, cx| {
+        e.new_workspace_tab_with_action(
+            titlebar_menu::NewBufferMenuAction::TermProgram("/bin/sh".into()),
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let tid4 = ed.read_with(cx, |e, _| {
+        let tid = e
+            .active_terminal_id()
+            .expect("new workspace tab TermProgram terminal");
+        assert_eq!(
+            e.terminals[&tid].cwd.as_deref(),
+            Some(expected_home.as_path()),
+            "title-bar '+' TermProgram must start in $HOME, not previous tab group or perspective"
         );
         tid
     });

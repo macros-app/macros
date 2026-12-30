@@ -2875,12 +2875,42 @@ impl Editor {
             self.echo(format!("multiplexer: '{target_alias}' is read-only"), cx);
             return;
         }
-        let dir = directory.filter(|d| !d.trim().is_empty()).or_else(|| {
-            self.multiplexer_clients
-                .remote_term_for_buffer(&self.active.name)
-                .filter(|rt| rt.host_alias == target_alias)
-                .and_then(|rt| rt.snapshot.cwd.clone())
-        });
+        let active_remote_buf_id = self
+            .active
+            .remote
+            .as_deref()
+            .filter(|r| r.host_alias == target_alias)
+            .map(|r| r.remote_buf_id);
+        let active_remote_gid = self
+            .active_remote_tab_group()
+            .filter(|(a, _)| *a == target_alias.as_str())
+            .map(|(_, gid)| gid);
+        let dir = directory
+            .filter(|d| !d.trim().is_empty())
+            .or_else(|| {
+                self.multiplexer_clients
+                    .remote_term_for_buffer(&self.active.name)
+                    .filter(|rt| rt.host_alias == target_alias)
+                    .and_then(|rt| rt.snapshot.cwd.clone())
+            })
+            .or_else(|| {
+                let bid = active_remote_buf_id?;
+                conn.remote_buffers
+                    .iter()
+                    .find(|b| b.buf_id == bid)
+                    .and_then(|b| b.path.as_deref())
+                    .and_then(|p| Path::new(p).parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .or_else(|| {
+                let gid = active_remote_gid?;
+                conn.remote_tab_groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .and_then(|g| g.directory.clone())
+                    .filter(|d| !d.trim().is_empty())
+            });
         *self
             .multiplexer_clients
             .pending_spawn_terminals

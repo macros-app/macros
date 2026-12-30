@@ -59,7 +59,7 @@ pub(crate) enum Reply {
 
 pub(crate) enum Task {
     Eval(String),
-    Call(String, Option<String>),
+    Call(String, Vec<String>),
     /// Like `Call`, but the argument is a secret (a `read-passwd` result): an
     /// error is reported WITHOUT Steel's message, which quotes the offending
     /// value verbatim (`+ expects a number, found: "hunter2"`) and would put
@@ -448,7 +448,10 @@ impl ScriptEngine {
     #[allow(dead_code)]
     pub fn call_action(&self, name: &str, candidate: Option<&str>) -> Vec<EditorCommand> {
         self.handle
-            .run_sync(Task::Call(name.to_string(), candidate.map(str::to_string)))
+            .run_sync(Task::Call(
+                name.to_string(),
+                candidate.map(str::to_string).into_iter().collect(),
+            ))
             .map(|raw| raw.commands)
             .unwrap_or_default()
     }
@@ -465,7 +468,7 @@ impl ScriptEngine {
     ) -> (Vec<EditorCommand>, Option<String>) {
         match self
             .handle
-            .run_sync_within(Task::Call(name.to_string(), None), timeout)
+            .run_sync_within(Task::Call(name.to_string(), Vec::new()), timeout)
         {
             Ok(raw) => (raw.commands, raw.error),
             Err(error) => (Vec::new(), Some(error)),
@@ -506,6 +509,12 @@ impl ScriptEngine {
     /// Async action call (Helm actions, mode hooks).
     pub fn dispatch_action(&self, name: &str, candidate: Option<&str>) {
         self.handle.dispatch_action(name, candidate);
+    }
+
+    /// Async action call passing an explicit list of string arguments directly
+    /// as Scheme strings (no source quoting required).
+    pub fn dispatch_action_args(&self, name: &str, args: Vec<String>) {
+        self.handle.dispatch_action_args(name, args);
     }
 
     /// Async call of `name` with a secret argument (see [`Task::CallSecret`]).
@@ -660,9 +669,17 @@ impl ActionHandle {
     /// Async action call (Helm actions, mode hooks, worker-thread callbacks).
     pub fn dispatch_action(&self, name: &str, candidate: Option<&str>) {
         self.send_async(
-            Task::Call(name.to_string(), candidate.map(str::to_string)),
+            Task::Call(
+                name.to_string(),
+                candidate.map(str::to_string).into_iter().collect(),
+            ),
             false,
         );
+    }
+
+    /// Async action call with multiple string arguments.
+    pub fn dispatch_action_args(&self, name: &str, args: Vec<String>) {
+        self.send_async(Task::Call(name.to_string(), args), false);
     }
 }
 
@@ -781,10 +798,10 @@ fn run_task(
                 error: Some(steel_error_string(&error)),
             },
         },
-        Task::Call(name, arg) => {
-            let args: Vec<SchemeValue> = arg
-                .map(IntoSchemeVal::into_scheme_val)
+        Task::Call(name, raw_args) => {
+            let args: Vec<SchemeValue> = raw_args
                 .into_iter()
+                .map(IntoSchemeVal::into_scheme_val)
                 .collect();
             let error = engine
                 .call(&name, &args)

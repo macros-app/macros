@@ -15,15 +15,30 @@
 ;; with `<2>`, `<3>`, etc. Calling `(make-terminal "custom" ...)` with a
 ;; non-empty name keeps the explicit name and reuses any existing buffer with
 ;; that name.
+;; Preferred starting directory for a new terminal in the current tab group:
+;; - When the active tab group has a directory (from the focused pane or a
+;;   sibling lead pane): keep a live terminal's exact CWD, or resolve a file's
+;;   parent to its enclosing project root (falling back to the parent itself).
+;;   This scopes terminals to their tab group instead of leaking a stale global
+;;   perspective from another tab group.
+;; - When the tab group has no directory of its own (e.g. sole *scratch*,
+;;   [No Name], *welcome*, or a headless snapshot), fall back to
+;;   `(project-directory)`.
+(define (terminal-directory)
+  (let ((tg-dir (tab-group-directory)))
+    (if (and (string? tg-dir) (not (equal? tg-dir "")))
+        (if (tab-group-directory-is-terminal?)
+            tg-dir
+            (or (project-root tg-dir) tg-dir))
+        (project-directory))))
+
 (define (term-open-args-in program args dir)
   (make-terminal "" program args dir)
   (message "Terminal opened — keys go to the shell; C-x, M-x, and M-: go to the editor"))
 
 (define (term-open program) (term-open-args program (list)))
 (define (term-open-args program args)
-  ;; Launch in the SELECTED project (title-bar perspective), not whatever
-  ;; buffer is current, so switching projects repoints new terminals too.
-  (term-open-args-in program args (project-directory)))
+  (term-open-args-in program args (terminal-directory)))
 
 ;; The login shell ("" = the backend picks $SHELL / the default shell).
 ;; When Remote-Focused Mode is active for a multiplexer host, spawns a new
@@ -44,6 +59,13 @@
     (if (not (equal? focused ""))
         (multiplexer-spawn-terminal focused "")
         (term-open-args-in "" (list) dir))))
+
+;; Open a specific program in a specific directory `dir` (empty string falls
+;; back to the backend default). Used by the title-bar `+` hold-click menu so
+;; coding agents and CLI programs launched in a new workspace tab start in
+;; `$HOME` (matching `+` -> Terminal) rather than the previous tab's directory.
+(define (term-open-in-directory program dir)
+  (term-open-args-in program (list) dir))
 
 ;; Open a terminal running a specific program (M-x term-run). The input is a
 ;; command line: its first word is the program, the rest its arguments
