@@ -1297,3 +1297,73 @@ fn startup_shows_welcome_by_default_and_empty_when_welcome_disabled(cx: &mut Tes
         assert!(!e.active.modes.minor("spell-mode"));
     });
 }
+
+#[gpui::test]
+fn welcome_startup_controls_live_update_and_dismiss_to_selected_buffer(cx: &mut TestAppContext) {
+    super::test_context(cx);
+    let ed = cx.new(Editor::new);
+    ed.update(cx, |e, cx| {
+        super::test_harness::boot_startup(e, KeyStyle::Emacs, cx);
+        e.run_after_init(cx);
+    });
+    settle(&ed, cx);
+
+    // Initial `*welcome*` shows checked toggle, active `[empty]`, and `q for empty buffer`.
+    ed.read_with(cx, |e, cx| {
+        assert_eq!(e.active.name, "*welcome*");
+        let text = e.active.buffer.full_text();
+        assert!(text.contains("[✓] Show welcome on startup"), "{text}");
+        assert!(text.contains("q for empty buffer"), "{text}");
+        assert!(
+            cx.global::<crate::settings::Settings>()
+                .show_welcome_screen()
+        );
+        assert_eq!(
+            cx.global::<crate::settings::Settings>().startup_buffer(),
+            "empty"
+        );
+    });
+
+    // Triggering the startup toggle saves `show-welcome-screen = #f` and re-renders `*welcome*` live.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(welcome-toggle-show-on-startup)", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, cx| {
+        assert!(
+            !cx.global::<crate::settings::Settings>()
+                .show_welcome_screen()
+        );
+        assert_eq!(e.active.name, "*welcome*");
+        let text = e.active.buffer.full_text();
+        assert!(text.contains("[ ] Show welcome on startup"), "{text}");
+    });
+
+    // Selecting Writer saves `startup-buffer = "prose"` and updates the footer hint live.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(r#"(welcome-select-startup-buffer "prose" "Writer")"#, cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, cx| {
+        assert_eq!(
+            cx.global::<crate::settings::Settings>().startup_buffer(),
+            "prose"
+        );
+        assert_eq!(e.active.name, "*welcome*");
+        let text = e.active.buffer.full_text();
+        assert!(text.contains("q for Writer"), "{text}");
+    });
+
+    // Pressing `q` (`welcome-dismiss`) closes `*welcome*` and opens the selected Writer buffer.
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking("(welcome-dismiss)", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.active.prose.is_some(),
+            "expected q to dismiss *welcome* into a Writer buffer, got {}",
+            e.active.name
+        );
+    });
+}

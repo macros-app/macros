@@ -3676,4 +3676,82 @@ mod tests {
             &crate::runtime::config_directory(),
         ));
     }
+
+    #[gpui::test]
+    fn save_option_from_scheme_persists_and_warns_on_init_override(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        ws.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("init") {
+                w.eval(src, cx);
+            }
+            w.mark_config_loaded(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let opts = cx.global::<Settings>().snapshot();
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.builtin_options = opts;
+            });
+        });
+
+        // Calling `(save-option ...)` from Scheme persists into `GuiSettingsState`.
+        ws.update(cx, |w, _, cx| {
+            w.eval(r#"(save-option "show-welcome-screen" #f)"#, cx);
+            w.eval(r#"(save-option "startup-buffer" "terminal")"#, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!cx.global::<Settings>().show_welcome_screen());
+            assert_eq!(cx.global::<Settings>().startup_buffer(), "terminal");
+            let state = cx.global::<GuiSettingsState>();
+            assert!(state.is_option_modified("show-welcome-screen"));
+            assert!(state.is_option_modified("startup-buffer"));
+            assert_eq!(
+                state.saved.options.get("show-welcome-screen"),
+                Some(&serde_json::Value::Bool(false))
+            );
+            assert_eq!(
+                state.saved.options.get("startup-buffer"),
+                Some(&serde_json::Value::String("terminal".to_string()))
+            );
+        });
+
+        // When `init.scm` overrides the option, `save-option` echoes an override note.
+        cx.update(|cx| {
+            cx.update_global::<GuiSettingsState, _>(|s, _| {
+                s.user_overrides
+                    .options
+                    .insert("show-welcome-screen".to_string());
+            });
+        });
+        ws.update(cx, |w, _, cx| {
+            w.eval(r#"(save-option "show-welcome-screen" #t)"#, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        ws.read_with(cx, |w, cx| {
+            let status = w.editor().read(cx).status.clone();
+            assert!(
+                status.contains("overridden by init.scm"),
+                "expected init.scm override note, got: {status:?}"
+            );
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
 }

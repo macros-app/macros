@@ -807,6 +807,9 @@ pub enum EditorCommand {
     /// number, boolean, or string; it is coerced to the option's declared type
     /// when applied (see [`crate::settings::Settings::set`]).
     SetOption(String, crate::settings::OptionValue),
+    /// Set a tunable option globally, persist it to `settings.json`, and sync
+    /// every open window (including Settings): `(save-option "show-welcome-screen" #f)`.
+    SaveOption(String, crate::settings::OptionValue),
     /// Declare a typed plugin option for the Settings GUI (via `define-option`).
     DefineOption(Box<crate::plugins::DefinedOption>),
     /// Register (or update) a custom plugin/user tab and buffer-header icon

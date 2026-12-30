@@ -17,6 +17,16 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         });
     }
     {
+        // `save-option` sets an editor option globally, persists it to
+        // `settings.json`, and syncs every open window (including Settings).
+        // Unlike `set-option`, changes survive restarts unless overridden in
+        // the user's `init.scm`.
+        let q = queue.clone();
+        reg.register_fn("save-option", move |key: String, value: SchemeValue| {
+            q.push(EditorCommand::SaveOption(key, option_from_steelval(&value)));
+        });
+    }
+    {
         // Read-side bridge: `(get-option "name")` returns the option's current
         // value as a native bool / number / string, or #f if it isn't set.
         // An option set to a secret reference (`(secret-get host user)`)

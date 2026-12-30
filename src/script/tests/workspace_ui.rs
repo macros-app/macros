@@ -2805,6 +2805,223 @@ mod startup_buffer {
     }
 
     #[test]
+    fn welcome_startup_prefs_toggle_and_default_buffer_picker() {
+        let (engine, _rx) = engine();
+        engine.set_snapshot(EditorSnapshot {
+            name: "*welcome*".to_string(),
+            directory: "/tmp/proj".to_string(),
+            viewport_cols: 120,
+            viewport_rows: 46,
+            ..EditorSnapshot::default()
+        });
+
+        let out = engine.eval("(welcome)").expect("(welcome) should succeed");
+        let text = out
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::RenderBuffer { name, text, .. } if name == "*welcome*" => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .expect("(welcome) must render *welcome*");
+
+        // Wide layout (>= 83 cols): toggle and default-buffer picker share one centered line.
+        let prefs_idx = text
+            .lines()
+            .position(|l| l.contains("[✓] Show welcome on startup") && l.contains("Default:"))
+            .expect("wide layout should render startup toggle and default picker on one line");
+        let prefs_line = text.lines().nth(prefs_idx).unwrap();
+        assert!(
+            text.contains("q for empty buffer"),
+            "footer should reflect configured startup-buffer: {text:?}"
+        );
+
+        // Active pill `[empty]` receives `welcome-section` face while inactive pills get `comment`.
+        let empty_byte = text.find("[empty]").unwrap();
+        let term_byte = text.find("[term]").unwrap();
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::OverlayFace { start, end, face }
+                    if *start == empty_byte && *end == empty_byte + "[empty]".len() && face == "welcome-section"
+            )),
+            "active [empty] pill should be highlighted with welcome-section face"
+        );
+        assert!(
+            out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::OverlayFace { start, end, face }
+                    if *start == term_byte && *end == term_byte + "[term]".len() && face == "comment"
+            )),
+            "inactive [term] pill should use comment face"
+        );
+
+        // Clicking `[✓] Show welcome on startup` saves `show-welcome-screen` = #f.
+        let toggle_col = prefs_line.find("Show welcome").unwrap();
+        let toggle_out = engine
+            .eval(&format!(
+                "(let ((a (welcome-action-at {prefs_idx} {toggle_col}))) (if a (begin (a) \"ran\") \"none\"))"
+            ))
+            .unwrap();
+        assert_eq!(toggle_out.value.as_deref(), Some("\"ran\""));
+        assert!(
+            toggle_out.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::SaveOption(k, OptionValue::Bool(false))
+                    if k == "show-welcome-screen"
+            )),
+            "clicking startup toggle should emit SaveOption(show-welcome-screen, false): {:?}",
+            toggle_out.commands
+        );
+
+        // Clicking the `·` separator between toggle and picker does nothing.
+        let sep_col = prefs_line.find('·').unwrap();
+        let sep_out = engine
+            .eval(&format!(
+                "(if (welcome-action-at {prefs_idx} {sep_col}) \"ran\" \"none\")"
+            ))
+            .unwrap();
+        assert_eq!(sep_out.value.as_deref(), Some("\"none\""));
+
+        // Clicking each default-buffer pill persists its `startup-buffer` option value.
+        for (pill, expected_val) in [
+            ("[empty]", "empty"),
+            ("[term]", "terminal"),
+            ("[writer]", "prose"),
+            ("[scratch]", "scratch"),
+        ] {
+            let col = prefs_line.find(pill).unwrap();
+            let act_out = engine
+                .eval(&format!(
+                    "(let ((a (welcome-action-at {prefs_idx} {col}))) (if a (begin (a) \"ran\") \"none\"))"
+                ))
+                .unwrap();
+            assert_eq!(
+                act_out.value.as_deref(),
+                Some("\"ran\""),
+                "expected clickable action for {pill}"
+            );
+            assert!(
+                act_out.commands.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::SaveOption(k, OptionValue::Str(v))
+                        if k == "startup-buffer" && v == expected_val
+                )),
+                "clicking {pill} should save startup-buffer={expected_val:?}: {:?}",
+                act_out.commands
+            );
+        }
+
+        // Narrow pane (< 83 cols) with `show-welcome-screen = #f` and `startup-buffer = "prose"`:
+        // wraps onto two centered lines, shows `[ ]`, and clicking re-enables welcome.
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(false)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("prose".to_string()),
+            ),
+        ]));
+        engine.set_snapshot(EditorSnapshot {
+            name: "*welcome*".to_string(),
+            directory: "/tmp/proj".to_string(),
+            viewport_cols: 80,
+            viewport_rows: 36,
+            ..EditorSnapshot::default()
+        });
+        let narrow = engine.eval("(welcome)").unwrap();
+        let narrow_text = narrow
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                EditorCommand::RenderBuffer { name, text, .. } if name == "*welcome*" => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let toggle_idx = narrow_text
+            .lines()
+            .position(|l| l.contains("[ ] Show welcome on startup"))
+            .expect("narrow layout should show unchecked startup toggle on its own line");
+        let picker_idx = narrow_text
+            .lines()
+            .position(|l| l.contains("Default:") && l.contains("[writer]"))
+            .expect("narrow layout should show default picker on its own line");
+        assert_eq!(picker_idx, toggle_idx + 1);
+        assert!(
+            narrow_text.contains("q for Writer"),
+            "footer should reflect Writer startup-buffer: {narrow_text:?}"
+        );
+
+        let reenable = engine
+            .eval(&format!(
+                "(let ((a (welcome-action-at {toggle_idx} 0))) (if a (begin (a) \"ran\") \"none\"))"
+            ))
+            .unwrap();
+        assert_eq!(reenable.value.as_deref(), Some("\"ran\""));
+        assert!(
+            reenable.commands.iter().any(|c| matches!(
+                c,
+                EditorCommand::SaveOption(k, OptionValue::Bool(true))
+                    if k == "show-welcome-screen"
+            )),
+            "clicking unchecked toggle should re-enable show-welcome-screen: {:?}",
+            reenable.commands
+        );
+
+        // `welcome-dismiss` (`q`) kills `*welcome*` and opens the configured `startup-buffer`.
+        let dismiss_prose = engine.eval("(welcome-dismiss)").unwrap();
+        assert!(
+            dismiss_prose
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::KillBuffer))
+                && dismiss_prose.commands.iter().any(|c| matches!(
+                    c,
+                    EditorCommand::Prose(crate::prose::cmd::ProseCmd::NewEmpty)
+                )),
+            "welcome-dismiss with prose should kill *welcome* and open Writer: {:?}",
+            dismiss_prose.commands
+        );
+
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(true)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("terminal".to_string()),
+            ),
+        ]));
+        let dismiss_term = engine.eval("(welcome-dismiss)").unwrap();
+        assert!(
+            dismiss_term
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::MakeTerminal(a) if a.name.is_empty())),
+            "welcome-dismiss with terminal should spawn an auto-named terminal: {:?}",
+            dismiss_term.commands
+        );
+
+        engine.set_options(std::collections::HashMap::from([
+            ("show-welcome-screen".to_string(), OptionValue::Bool(true)),
+            (
+                "startup-buffer".to_string(),
+                OptionValue::Str("scratch".to_string()),
+            ),
+        ]));
+        let dismiss_scratch = engine.eval("(welcome-dismiss)").unwrap();
+        assert!(
+            dismiss_scratch
+                .commands
+                .iter()
+                .any(|c| matches!(c, EditorCommand::SwitchToBufferNamed(n) if n == "*scratch*")),
+            "welcome-dismiss with scratch should switch to *scratch*: {:?}",
+            dismiss_scratch.commands
+        );
+    }
+
+    #[test]
     fn list_buffers_and_ibuffer_group_by_tab_group_with_indented_buffers() {
         let (engine, _rx) = ScriptEngine::new();
         for src in crate::runtime::startup_scripts() {

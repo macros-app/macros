@@ -12,6 +12,8 @@
 ;;   * "Switch project"  -> projectile-switch-project
 ;;   * "Settings"        -> open-settings
 ;;   * a recent project  -> open a default file in that project
+;;   * startup prefs     -> toggle `show-welcome-screen` and pick `startup-buffer`
+;;                          (persisted immediately to settings.json via `save-option`)
 ;;
 ;; Recent projects come from projectile's persisted ring (*projectile-recent*,
 ;; written to ~/.config/macros/projects and reloaded at startup), so the list is
@@ -35,6 +37,41 @@
 ;; Minimum pane width (cols) to show the side-by-side two-column hero layout
 ;; (`27 + 5 + 58 = 90` plus 2 cols margin on each side).
 (define *welcome-side-by-side-min-cols* 94)
+
+;; Selectable `startup-buffer` values: `(option-value pill-label display-name)`.
+(define *welcome-startup-buffers*
+  (list (list "empty"    "[empty]"   "empty buffer")
+        (list "terminal" "[term]"    "terminal")
+        (list "prose"    "[writer]"  "Writer")
+        (list "scratch"  "[scratch]" "scratch")))
+
+(define (welcome-normalize-startup-buffer val)
+  (cond
+    ((or (equal? val "terminal") (equal? val "term")) "terminal")
+    ((or (equal? val "prose") (equal? val "writer"))  "prose")
+    ((equal? val "scratch")                           "scratch")
+    (else                                             "empty")))
+
+(define (welcome-startup-buffer-label choice)
+  (cond
+    ((equal? choice "terminal") "terminal")
+    ((equal? choice "prose")    "Writer")
+    ((equal? choice "scratch")  "scratch")
+    (else                       "empty buffer")))
+
+(define (welcome-show-on-startup?)
+  (if (get-option "show-welcome-screen") #t #f))
+
+(define (welcome-toggle-show-on-startup)
+  (let ((next (not (welcome-show-on-startup?))))
+    (message (if next
+                 "Welcome screen will show on startup"
+                 "Welcome screen hidden on startup (re-open with M-x welcome)"))
+    (save-option "show-welcome-screen" next)))
+
+(define (welcome-select-startup-buffer value label)
+  (message (string-append "Default buffer set to " label))
+  (save-option "startup-buffer" value))
 
 ;; --- Macros `()` gradient logo ----------------------------------------------
 ;; High-resolution 2x2 quadrant-block rasterization of `assets/brand/logo.svg`
@@ -415,6 +452,15 @@
     (list (welcome-card-blank-row)
           (welcome-card-bottom-row))))
 
+;; Shift a list of `(lo hi thunk)` action ranges by `shift` bytes.
+(define (welcome-shift-actions actions shift)
+  (map (lambda (act)
+         (let ((lo (car act)) (hi (cadr act)) (thunk (caddr act)))
+           (if (and lo hi)
+               (list (+ lo shift) (+ hi shift) thunk)
+               (list #f #f thunk))))
+       actions))
+
 ;; Shift a card row's icon & click byte ranges by `shift` and emit with `prefix-segs`.
 (define (welcome-emit-prefixed-card-row prefix-segs card-row)
   (let* ((shift   (welcome-segs-bytes prefix-segs))
@@ -423,13 +469,95 @@
          (r-acts  (caddr card-row))
          (icon    (and r-icon
                        (list (+ (car r-icon) shift) (cadr r-icon) (caddr r-icon))))
-         (actions (map (lambda (act)
-                         (let ((lo (car act)) (hi (cadr act)) (thunk (caddr act)))
-                           (if (and lo hi)
-                               (list (+ lo shift) (+ hi shift) thunk)
-                               (list #f #f thunk))))
-                       r-acts)))
+         (actions (welcome-shift-actions r-acts shift)))
     (welcome-emit-rich (append prefix-segs r-segs) icon actions)))
+
+;; Build `(segments actions display-width)` for the "Show welcome on startup"
+;; checkbox, with action byte offsets relative to column 0 of the fragment.
+(define (welcome-startup-toggle-part show?)
+  (let* ((box        (if show? "[✓]" "[ ]"))
+         (label      " Show welcome on startup")
+         (box-face   (if show? "welcome-section" "comment"))
+         (label-face (if show? "foreground" "comment"))
+         (segs       (list (list box box-face) (list label label-face)))
+         (bytes      (+ (utf8-length box) (utf8-length label)))
+         (width      (+ (string-length box) (string-length label)))
+         (acts       (list (list 0 bytes (lambda () (welcome-toggle-show-on-startup))))))
+    (list segs acts width)))
+
+;; Build `(segments actions display-width)` for the default-buffer pill selector,
+;; with action byte offsets relative to column 0 of the fragment.
+(define (welcome-startup-picker-part active-choice)
+  (let ((prefix "Default: "))
+    (let loop ((items *welcome-startup-buffers*)
+               (first? #t)
+               (segs (list (list prefix "comment")))
+               (acts '())
+               (pos (utf8-length prefix))
+               (width (string-length prefix)))
+      (if (null? items)
+          (list (reverse segs) (reverse acts) width)
+          (let* ((item    (car items))
+                 (val     (car item))
+                 (pill    (cadr item))
+                 (display (caddr item))
+                 (segs1   (if first? segs (cons (list "  " #f) segs)))
+                 (pos1    (if first? pos (+ pos 2)))
+                 (width1  (if first? width (+ width 2)))
+                 (face    (if (equal? val active-choice) "welcome-section" "comment"))
+                 (p-bytes (utf8-length pill))
+                 (act     (list pos1 (+ pos1 p-bytes)
+                                (lambda () (welcome-select-startup-buffer val display)))))
+            (loop (cdr items)
+                  #f
+                  (cons (list pill face) segs1)
+                  (cons act acts)
+                  (+ pos1 p-bytes)
+                  (+ width1 (string-length pill))))))))
+
+;; Minimum pane width (cols) to fit the startup toggle and default-buffer picker
+;; on a single centered line (`27 + 7 + 45 = 79` plus 2 cols margin per side).
+(define *welcome-prefs-single-line-min-cols* 83)
+
+;; Emit the centered startup-preferences strip (single line when wide, stacked
+;; across two centered lines in narrow panes).
+(define (welcome-emit-startup-prefs cols show? active-choice)
+  (let* ((toggle   (welcome-startup-toggle-part show?))
+         (t-segs   (car toggle))
+         (t-acts   (cadr toggle))
+         (t-width  (caddr toggle))
+         (picker   (welcome-startup-picker-part active-choice))
+         (p-segs   (car picker))
+         (p-acts   (cadr picker))
+         (p-width  (caddr picker))
+         (sep      "   ·   ")
+         (comb-w   (+ t-width (string-length sep) p-width)))
+    (if (>= cols *welcome-prefs-single-line-min-cols*)
+        (let* ((pad      (welcome-margin cols comb-w))
+               (pad-b    (utf8-length pad))
+               (t-bytes  (welcome-segs-bytes t-segs))
+               (p-shift  (+ pad-b t-bytes (utf8-length sep))))
+          (welcome-emit-rich
+            (append (list (list pad #f))
+                    t-segs
+                    (list (list sep "comment"))
+                    p-segs)
+            #f
+            (append (welcome-shift-actions t-acts pad-b)
+                    (welcome-shift-actions p-acts p-shift))))
+        (let* ((t-pad   (welcome-margin cols t-width))
+               (t-pad-b (utf8-length t-pad))
+               (p-pad   (welcome-margin cols p-width))
+               (p-pad-b (utf8-length p-pad)))
+          (welcome-emit-rich
+            (cons (list t-pad #f) t-segs)
+            #f
+            (append (welcome-shift-actions t-acts t-pad-b)
+                    (list (list #f #f (lambda () (welcome-toggle-show-on-startup))))))
+          (welcome-emit-rich
+            (cons (list p-pad #f) p-segs)
+            #f
+            (welcome-shift-actions p-acts p-pad-b))))))
 
 ;; Emit a centered 44-column horizontal hairline sweeping smoothly through the
 ;; viridis palette (indigo -> teal -> emerald -> lime -> gold -> ... -> indigo).
@@ -466,13 +594,18 @@
          (logo-h    (length logo-rows))
          (cards-h   (length card-rows))
          (side-by-side? (>= cols *welcome-side-by-side-min-cols*))
+         (show-startup? (welcome-show-on-startup?))
+         (startup-choice (welcome-normalize-startup-buffer (get-option "startup-buffer")))
+         (prefs-h   (if (>= cols *welcome-prefs-single-line-min-cols*) 1 2))
          (tagline   "The Emacs you know, with a modern engine")
-         (footer    "RET or click to open  ·  q for scratch  ·  M-x commands")
+         (footer    (string-append "RET or click to open  ·  q for "
+                                   (welcome-startup-buffer-label startup-choice)
+                                   "  ·  M-x commands"))
          ;; Total rendered height for vertical centering.
          (hero-h    (if side-by-side?
                         (max logo-h cards-h)
                         (+ logo-h 2 cards-h)))
-         (content-h (+ hero-h 5)) ; blank + tagline + rule + blank + footer
+         (content-h (+ hero-h 6 prefs-h)) ; blank + tagline + rule + blank + prefs + blank + footer
          (top-pad   (max 1 (quotient (- rows content-h) 2))))
 
     ;; Vertical centering margin.
@@ -522,11 +655,13 @@
                   (welcome-emit-prefixed-card-row (list (list card-pad #f)) r-row)))
             card-rows)))
 
-    ;; Subtle centered tagline, viridis gradient rule, and footer hints.
+    ;; Subtle centered tagline, viridis gradient rule, startup prefs, and footer hints.
     (welcome-emit "" #f #f)
     (welcome-emit (string-append (welcome-margin cols (string-length tagline)) tagline)
                   "comment" #f)
     (welcome-emit-gradient-rule cols)
+    (welcome-emit "" #f #f)
+    (welcome-emit-startup-prefs cols show-startup? startup-choice)
     (welcome-emit "" #f #f)
     (welcome-emit (string-append (welcome-margin cols (string-length footer)) footer)
                   "comment" #f))
@@ -577,10 +712,21 @@
   (when (equal? (current-buffer) "*welcome*")
     (welcome-render)))
 
-;; q dismisses the splash to the scratch buffer.
+;; Re-render `*welcome*` live when startup preferences change (from `*welcome*`
+;; itself or from the Settings window).
+(define (welcome-on-option-change _val)
+  (when (equal? (current-buffer) "*welcome*")
+    (welcome-render)))
+
+;; q dismisses the splash to the configured `startup-buffer`.
 (define (welcome-dismiss)
-  (kill-buffer)
-  (switch-to-buffer "*scratch*"))
+  (let ((choice (welcome-normalize-startup-buffer (get-option "startup-buffer"))))
+    (kill-buffer)
+    (cond
+      ((equal? choice "terminal") (term))
+      ((equal? choice "prose")    (new-prose-buffer))
+      ((equal? choice "scratch")  (switch-to-buffer "*scratch*"))
+      (else                       (new-empty-buffer)))))
 
 ;; Keep the welcome canvas crisp and distraction-free (no gutter line numbers,
 ;; no soft wrap breaking centered graphics, no full-width hl-line bar cutting
@@ -616,6 +762,8 @@
 
 (register-command 'welcome)
 (add-hook "window-resize-hook" 'welcome-on-resize)
+(add-option-watcher "show-welcome-screen" welcome-on-option-change)
+(add-option-watcher "startup-buffer"      welcome-on-option-change)
 
 ;; Open the welcome screen (when `show-welcome-screen` is on, the default) or
 ;; the configured `startup-buffer` ("empty" by default, or "terminal" / "prose"
@@ -630,11 +778,11 @@
              (equal? (current-buffer) "*scratch*"))
     (if (get-option "show-welcome-screen")
         (welcome)
-        (let ((choice (or (get-option "startup-buffer") "empty")))
+        (let ((choice (welcome-normalize-startup-buffer (get-option "startup-buffer"))))
           (cond
-            ((or (equal? choice "terminal") (equal? choice "term")) (term))
-            ((equal? choice "scratch") #f)
-            ((or (equal? choice "prose") (equal? choice "writer")) (new-prose-buffer))
-            (else (new-empty-buffer)))))))
+            ((equal? choice "terminal") (term))
+            ((equal? choice "scratch")  #f)
+            ((equal? choice "prose")    (new-prose-buffer))
+            (else                       (new-empty-buffer)))))))
 
 (add-hook "after-init-hook" 'startup-open-initial-buffer)
