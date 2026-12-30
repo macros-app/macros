@@ -415,8 +415,12 @@ pub struct Terminal {
     /// `true` once the currently active AI agent has emitted a Kitty `OSC 99`
     /// desktop notification, so Macros does not stack a duplicate generic
     /// completion banner on top of the agent's own notifications. Reset when
-    /// the active agent changes or exits.
+    /// switching agents or returning to a confirmed interactive shell.
     agent_uses_osc99: bool,
+    /// Latch suppressing duplicate multiplexer `TermNotification` bursts from
+    /// an oscillating background terminal until the user sends input (local or
+    /// remote), pastes, or executes a new shell command.
+    wire_notified_since_input: bool,
     image_cache: Mutex<HashMap<ImageCacheKey, CachedKittyImage>>,
     retired_images: Mutex<Vec<Arc<RenderImage>>>,
     snapshot_cache: Mutex<Option<CachedTermSnapshot>>,
@@ -584,6 +588,7 @@ impl Terminal {
             },
             osc99_focus_on_activate: HashMap::new(),
             agent_uses_osc99: false,
+            wire_notified_since_input: false,
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
             snapshot_cache: Mutex::new(None),
@@ -644,6 +649,7 @@ impl Terminal {
             },
             osc99_focus_on_activate: HashMap::new(),
             agent_uses_osc99: false,
+            wire_notified_since_input: false,
             image_cache: Mutex::new(HashMap::new()),
             retired_images: Mutex::new(Vec::new()),
             snapshot_cache: Mutex::new(None),
@@ -813,7 +819,12 @@ impl Terminal {
         self.agent_activity
             .sync_agent(agent, std::time::Instant::now());
         if agent != prev {
-            self.agent_uses_osc99 = false;
+            let returned_to_shell = agent.is_none()
+                && crate::terminal_name::is_interactive_shell_args(&self.foreground_args);
+            let switched_agent = prev.is_some() && agent.is_some();
+            if returned_to_shell || switched_agent {
+                self.agent_uses_osc99 = false;
+            }
             if agent.is_some() {
                 let (out_gen, text_hash) = self.session.output_fingerprint();
                 self.last_agent_output_gen = out_gen;
@@ -949,6 +960,23 @@ impl Terminal {
     /// notifications in this session.
     pub fn agent_uses_osc99(&self) -> bool {
         self.agent_uses_osc99
+    }
+
+    /// Whether a multiplexer `TermNotification` has already been emitted for
+    /// this terminal since the last user input / command start.
+    pub fn wire_notified_since_input(&self) -> bool {
+        self.wire_notified_since_input
+    }
+
+    /// Mark that a multiplexer `TermNotification` was sent for this terminal.
+    pub fn mark_wire_notified(&mut self) {
+        self.wire_notified_since_input = true;
+    }
+
+    /// Reset the multiplexer notification latch (on user input, paste, focus,
+    /// or a new shell command starting).
+    pub fn reset_wire_notification_latch(&mut self) {
+        self.wire_notified_since_input = false;
     }
 
     /// Remaining duration before an active AI agent's quiet-idle deadline

@@ -24,8 +24,8 @@ use crate::multiplexer::ot::{RevisionLog, apply_edits_to_buffer};
 use crate::multiplexer::protocol::{
     BufferSummary, ClientMsg, DecorationState, ErrorCode, GridAppliedDelta, GridMeta, GridMutation,
     GridSheetMeta, GridViewportData, ServerMsg, TextMeta, UploadResponse, ViewportHint,
-    WireCellStyle, WireGridCell, WireTermDelta, WireTermImagePlacement, WireTermPromptMark,
-    WireTermRow, WireTermSearchMatch, WireTermSnapshot,
+    WireCellStyle, WireGridCell, WireTermDelta, WireTermImagePlacement, WireTermNotificationKind,
+    WireTermPromptMark, WireTermRow, WireTermSearchMatch, WireTermSnapshot,
 };
 use crate::multiplexer::server::{
     MultiplexerBackend, MultiplexerHub, MultiplexerServer, new_session_id,
@@ -145,6 +145,11 @@ fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Minimum shell command duration (in seconds) before the headless daemon emits
+/// a `CommandFinished` multiplexer `TermNotification` (mirrors desktop's default
+/// `terminal-notify-min-seconds`).
+const DAEMON_TERM_NOTIFY_MIN_SECS: u64 = 10;
+
 /// One live PTY terminal owned by [`SessionCore`] (powered by pure-Rust `rustty`).
 pub struct HeadlessTerminal {
     pub session: Arc<rustty::TerminalSession>,
@@ -157,8 +162,11 @@ pub struct HeadlessTerminal {
     pub last_command: Option<String>,
     pub last_command_from_shell: bool,
     pub command_running: bool,
+    pub command_started_at: Option<std::time::Instant>,
     pub current_command_reported: bool,
     pub agent_prompt: crate::terminal_name::AgentPromptTracker,
+    pub agent_uses_osc99: bool,
+    pub wire_notified_since_input: bool,
     pub last_fg_poll: Option<std::time::Instant>,
     pub title: String,
     pub cwd: Option<String>,
@@ -215,14 +223,24 @@ impl HeadlessTerminal {
     }
 
     fn sync_active_agent(&mut self) {
+        let prev = self.agent_prompt.active_agent();
         let agent = crate::terminal_name::detect_active_agent(&self.name_input());
         self.agent_prompt.sync_agent(agent);
+        if agent != prev {
+            let returned_to_shell = agent.is_none()
+                && crate::terminal_name::is_interactive_shell_args(&self.foreground_args);
+            let switched_agent = prev.is_some() && agent.is_some();
+            if returned_to_shell || switched_agent {
+                self.agent_uses_osc99 = false;
+            }
+        }
     }
 
     fn record_input_bytes(&mut self, bytes: &[u8]) -> bool {
         if self.agent_prompt.active_agent().is_none() {
             self.refresh_foreground_args(false);
         }
+        self.wire_notified_since_input = false;
         self.agent_prompt.record_input_bytes(bytes)
     }
 
@@ -230,6 +248,7 @@ impl HeadlessTerminal {
         if self.agent_prompt.active_agent().is_none() {
             self.refresh_foreground_args(false);
         }
+        self.wire_notified_since_input = false;
         self.agent_prompt.record_paste(text);
     }
 
@@ -780,6 +799,7 @@ impl SessionCore {
                 let mut core = core_strong.lock().unwrap();
                 let mut new_blobs: HashMap<String, Vec<u8>> = HashMap::new();
                 let mut check_rename = false;
+                let mut status_changed = false;
                 let mut notif_msg: Option<ServerMsg> = None;
                 let mut status_summary: Option<BufferSummary> = None;
                 let msg = {
@@ -812,54 +832,89 @@ impl SessionCore {
                             rustty::PromptMark::CommandExecuted => {
                                 let was_running = term.command_running;
                                 term.command_running = true;
+                                term.command_started_at = Some(std::time::Instant::now());
+                                term.wire_notified_since_input = false;
                                 term.refresh_foreground_args(true);
                                 check_rename = true;
                                 if !was_running {
-                                    notif_msg = Some(ServerMsg::TermNotification {
-                                        buf_id,
-                                        title: doc.name.clone(),
-                                        body: String::new(),
-                                        exit_code: None,
-                                        bell: false,
-                                        command_running: true,
-                                    });
+                                    status_changed = true;
                                 }
                             }
                             rustty::PromptMark::CommandFinished { exit_code } => {
                                 let was_running = term.command_running;
+                                let elapsed = term.command_started_at.take().map(|t| t.elapsed());
                                 term.command_running = false;
                                 term.current_command_reported = false;
                                 term.refresh_foreground_args(true);
                                 check_rename = true;
                                 if was_running {
-                                    let cmd_label = term
-                                        .last_command
-                                        .clone()
-                                        .unwrap_or_else(|| doc.name.clone());
-                                    let status = match exit_code {
-                                        Some(0) => "✓".to_string(),
-                                        Some(c) => format!("✗ exit {c}"),
-                                        None => "finished".to_string(),
-                                    };
-                                    notif_msg = Some(ServerMsg::TermNotification {
-                                        buf_id,
-                                        title: doc.name.clone(),
-                                        body: format!("{cmd_label} — {status}"),
-                                        exit_code,
-                                        bell: false,
-                                        command_running: false,
+                                    status_changed = true;
+                                    let is_agent = term.agent_prompt.active_agent().is_some();
+                                    let is_tui = term.last_command.as_deref().is_some_and(
+                                        crate::terminal_name::is_interactive_tui_command,
+                                    );
+                                    let meets_min = elapsed.is_some_and(|d| {
+                                        d >= Duration::from_secs(DAEMON_TERM_NOTIFY_MIN_SECS)
                                     });
+                                    if !term.exited
+                                        && !is_agent
+                                        && !is_tui
+                                        && meets_min
+                                        && !term.wire_notified_since_input
+                                    {
+                                        term.wire_notified_since_input = true;
+                                        let cmd_label = term
+                                            .last_command
+                                            .clone()
+                                            .unwrap_or_else(|| doc.name.clone());
+                                        let status = match exit_code {
+                                            Some(0) => "✓".to_string(),
+                                            Some(c) => format!("✗ exit {c}"),
+                                            None => "finished".to_string(),
+                                        };
+                                        let dur_part = elapsed
+                                            .map(|d| format!(" ({}s)", d.as_secs()))
+                                            .unwrap_or_default();
+                                        notif_msg = Some(ServerMsg::TermNotification {
+                                            buf_id,
+                                            title: doc.name.clone(),
+                                            body: format!("{cmd_label} — {status}{dur_part}"),
+                                            exit_code,
+                                            bell: false,
+                                            command_running: false,
+                                            kind: Some(WireTermNotificationKind::CommandFinished),
+                                            notif_id: None,
+                                            duration_ms: elapsed.map(|d| d.as_millis() as u64),
+                                            urgency: None,
+                                        });
+                                    }
                                 }
                             }
                             rustty::PromptMark::PromptStart => {
+                                let was_running = term.command_running;
                                 term.command_running = false;
+                                term.command_started_at = None;
                                 term.current_command_reported = false;
                                 term.refresh_foreground_args(true);
                                 check_rename = true;
+                                if was_running {
+                                    status_changed = true;
+                                }
                             }
                             rustty::PromptMark::CommandStart => {}
                         },
                         rustty::TerminalEvent::Bell => {
+                            // Only forward actionable AI-agent bells (when the
+                            // agent is not managing its own OSC 99 banners);
+                            // skip plain shell bells (backspace, tab-complete, vim Esc).
+                            if term.exited
+                                || term.agent_prompt.active_agent().is_none()
+                                || term.agent_uses_osc99
+                                || term.wire_notified_since_input
+                            {
+                                return;
+                            }
+                            term.wire_notified_since_input = true;
                             let title = if term.title.is_empty() {
                                 doc.name.clone()
                             } else {
@@ -874,16 +929,34 @@ impl SessionCore {
                                 exit_code: None,
                                 bell: true,
                                 command_running: running,
+                                kind: Some(WireTermNotificationKind::Bell),
+                                notif_id: None,
+                                duration_ms: None,
+                                urgency: None,
                             });
                             return;
                         }
                         rustty::TerminalEvent::Notification(notif) => {
+                            if term.agent_prompt.active_agent().is_some() {
+                                term.agent_uses_osc99 = true;
+                            }
+                            if notif.urgency == rustty::NotificationUrgency::Low {
+                                return;
+                            }
+                            let is_critical =
+                                notif.urgency == rustty::NotificationUrgency::Critical;
+                            if term.wire_notified_since_input && !is_critical {
+                                return;
+                            }
+                            term.wire_notified_since_input = true;
                             let title = if notif.title.is_empty() {
                                 doc.name.clone()
                             } else {
                                 notif.title
                             };
                             let running = term.command_running;
+                            let notif_id = (!notif.id.is_empty()).then_some(notif.id);
+                            let urgency = Some(notif.urgency as u8);
                             drop(core);
                             hub_bg.broadcast_term_notification(ServerMsg::TermNotification {
                                 buf_id,
@@ -892,6 +965,10 @@ impl SessionCore {
                                 exit_code: None,
                                 bell: false,
                                 command_running: running,
+                                kind: Some(WireTermNotificationKind::Desktop),
+                                notif_id,
+                                duration_ms: None,
+                                urgency,
                             });
                             return;
                         }
@@ -912,6 +989,8 @@ impl SessionCore {
                         rustty::TerminalEvent::ProcessExited { .. } => {
                             term.exited = true;
                             term.command_running = false;
+                            term.command_started_at = None;
+                            status_changed = true;
                         }
                         rustty::TerminalEvent::DidUpdate { .. } => {
                             term.refresh_foreground_args(false);
@@ -919,7 +998,7 @@ impl SessionCore {
                         }
                         _ => return,
                     }
-                    if notif_msg.is_some() {
+                    if status_changed || notif_msg.is_some() {
                         status_summary = Some(SessionCore::summary_of(doc));
                     }
                     let term = doc.terminal.as_mut().unwrap();
@@ -1006,8 +1085,11 @@ impl SessionCore {
             last_command: None,
             last_command_from_shell: false,
             command_running: false,
+            command_started_at: None,
             current_command_reported: false,
             agent_prompt: crate::terminal_name::AgentPromptTracker::default(),
+            agent_uses_osc99: false,
+            wire_notified_since_input: false,
             last_fg_poll: Some(std::time::Instant::now()),
             title: String::new(),
             cwd: Some(launch_cwd),

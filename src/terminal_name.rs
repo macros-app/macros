@@ -194,7 +194,7 @@ pub fn is_shell_executable(token: &str) -> bool {
 /// Returns `true` when `args` looks like an interactive shell itself (e.g.
 /// `["-zsh"]`, `["/bin/bash", "--login"]`) rather than a shell executing a `-c`
 /// command or wrapper script (e.g. `["/bin/sh", "/usr/local/bin/agy"]`).
-fn is_interactive_shell_args(args: &[String]) -> bool {
+pub(crate) fn is_interactive_shell_args(args: &[String]) -> bool {
     let Some(first) = args.first() else {
         return false;
     };
@@ -231,6 +231,73 @@ fn is_session_wrapper(token: &str) -> bool {
     matches!(
         normalize_executable_stem(token).as_str(),
         "ssh" | "mosh" | "mosh-client" | "tmux" | "screen" | "zellij"
+    )
+}
+
+/// Returns `true` when `cmd` invokes an interactive TUI, pager, editor, or
+/// remote session wrapper whose exit is normally user-initiated rather than a
+/// batch command finishing (and therefore should not fire a completion banner).
+pub fn is_interactive_tui_command(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let stem = normalize_executable_stem(tok);
+        if stem == "env" {
+            i += 1;
+            while i < tokens.len() && (tokens[i].starts_with('-') || tokens[i].contains('=')) {
+                i += 1;
+            }
+        } else if stem == "exec" || (tok.contains('=') && !tok.starts_with('=')) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(tok) = tokens.get(i) else {
+        return false;
+    };
+    let first = normalize_executable_stem(tok);
+    matches!(
+        first.as_str(),
+        "vi" | "vim"
+            | "nvim"
+            | "nano"
+            | "pico"
+            | "emacs"
+            | "helix"
+            | "hx"
+            | "kak"
+            | "micro"
+            | "less"
+            | "more"
+            | "most"
+            | "man"
+            | "info"
+            | "top"
+            | "htop"
+            | "btop"
+            | "atop"
+            | "glances"
+            | "lazygit"
+            | "tig"
+            | "gitui"
+            | "k9s"
+            | "ranger"
+            | "yazi"
+            | "lf"
+            | "nnn"
+            | "mc"
+            | "fzf"
+            | "ncdu"
+            | "ssh"
+            | "mosh"
+            | "mosh-client"
+            | "sftp"
+            | "telnet"
+            | "tmux"
+            | "screen"
+            | "zellij"
     )
 }
 
@@ -1565,12 +1632,16 @@ impl AgentActivityTracker {
             self.burst_first_at = None;
             self.last_completion_explicit = false;
         } else {
+            let was_processing = self.is_processing(now);
+            let in_startup_grace = self.startup_grace_until.is_some_and(|until| now < until);
             self.osc_progress_active = false;
             self.title_spinner_active = false;
             self.active_until = None;
             self.burst_first_at = None;
             self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
-            self.last_completion_explicit = true;
+            if was_processing && !in_startup_grace {
+                self.last_completion_explicit = true;
+            }
         }
     }
 
@@ -1586,12 +1657,16 @@ impl AgentActivityTracker {
             self.burst_first_at = None;
             self.last_completion_explicit = false;
         } else {
+            let was_processing = self.is_processing(now);
+            let in_startup_grace = self.startup_grace_until.is_some_and(|until| now < until);
             let was_spinning = std::mem::replace(&mut self.title_spinner_active, false);
             if was_spinning || title_has_idle_marker(title) {
                 self.active_until = None;
                 self.burst_first_at = None;
                 self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
-                self.last_completion_explicit = true;
+                if was_spinning || (was_processing && !in_startup_grace) {
+                    self.last_completion_explicit = true;
+                }
             }
         }
     }
@@ -1602,11 +1677,14 @@ impl AgentActivityTracker {
         if self.active_agent.is_none() || self.osc_progress_active {
             return;
         }
+        let was_processing = self.is_processing(now);
         self.title_spinner_active = false;
         self.active_until = None;
         self.burst_first_at = None;
         self.suppress_output_until = Some(now + AGENT_COMPLETION_QUIET_WINDOW);
-        self.last_completion_explicit = true;
+        if was_processing {
+            self.last_completion_explicit = true;
+        }
     }
 
     /// Consume whether the latest completion transition came from an explicit
@@ -2477,5 +2555,33 @@ mod tests {
         activity.on_title_changed("⠋ Working", t_bell);
         activity.on_bell(t_bell + Duration::from_secs(1));
         assert!(activity.take_explicit_completion());
+
+        // Already-idle OSC 9;4;0, idle title refresh, or BEL must NOT arm
+        // explicit completion.
+        let t_idle = t_bell + Duration::from_secs(5);
+        activity.on_osc_progress(rustty::ProgressState::Hidden, t_idle);
+        assert!(!activity.take_explicit_completion());
+        activity.on_title_changed("✳ Claude Code", t_idle + Duration::from_secs(1));
+        assert!(!activity.take_explicit_completion());
+        activity.on_bell(t_idle + Duration::from_secs(2));
+        assert!(!activity.take_explicit_completion());
+    }
+
+    #[test]
+    fn interactive_tui_command_detection() {
+        assert!(is_interactive_tui_command("nvim src/main.rs"));
+        assert!(is_interactive_tui_command(
+            "env TERM=xterm-256color less /tmp/log"
+        ));
+        assert!(is_interactive_tui_command("FOO=1 exec ssh prod-box"));
+        assert!(is_interactive_tui_command("htop"));
+        assert!(is_interactive_tui_command("lazygit"));
+        assert!(is_interactive_tui_command("tmux attach"));
+        assert!(is_interactive_tui_command("man cargo"));
+        assert!(!is_interactive_tui_command("cargo test --workspace"));
+        assert!(!is_interactive_tui_command("python3 train.py"));
+        assert!(!is_interactive_tui_command("git push origin main"));
+        assert!(!is_interactive_tui_command("make -j8"));
+        assert!(!is_interactive_tui_command(""));
     }
 }

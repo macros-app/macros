@@ -292,12 +292,27 @@ impl Editor {
                                 let min_secs = cx
                                     .global::<crate::settings::Settings>()
                                     .terminal_notify_min_seconds();
+                                let elapsed = started_at.elapsed();
                                 let allow_os_banner = min_secs == 0
-                                    || started_at.elapsed() >= Duration::from_secs(min_secs as u64);
+                                    || elapsed >= Duration::from_secs(min_secs as u64);
+                                let wire_notif = allow_os_banner.then(|| {
+                                    super::multiplexer_host::TermNotificationPayload {
+                                        title: buf_name.clone(),
+                                        body: format!("{buf_name} finished"),
+                                        exit_code: Some(*code),
+                                        bell: false,
+                                        command_running: false,
+                                        kind: crate::multiplexer::protocol::WireTermNotificationKind::CommandFinished,
+                                        notif_id: None,
+                                        duration_ms: Some(elapsed.as_millis() as u64),
+                                        urgency: None,
+                                    }
+                                });
                                 editor.on_buffer_processing_finished_with_options(
                                     &buf_name,
                                     None,
                                     allow_os_banner,
+                                    wire_notif,
                                     cx,
                                 );
                             }

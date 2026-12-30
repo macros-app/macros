@@ -33,25 +33,40 @@ fn osc9_and_osc777_notifications_disambiguate_from_progress_and_support_win32_mo
     assert_eq!(term.progress, ProgressState::Normal(50));
     assert!(notifs.lock().unwrap().is_empty());
 
+    // ConEmu / Windows Terminal OSC 9 subcommands (CWD `9;9;...`, tab title `9;3;...`,
+    // sleep `9;1;...`, wait-for-input `9;5` / `9;12`, etc.) must not leak as notifications.
+    term.feed_str("\x1b]9;9;/Users/kyle/repos/macros\x07");
+    term.feed_str("\x1b]9;9;C:\\Users\\kyle\x1b\\");
+    term.feed_str("\x1b]9;3;Tab Title\x07");
+    term.feed_str("\x1b]9;1;100\x07");
+    term.feed_str("\x1b]9;5\x07");
+    term.feed_str("\x1b]9;12\x07");
+    assert!(
+        notifs.lock().unwrap().is_empty(),
+        "ConEmu OSC 9 subcommands must not fire desktop notifications"
+    );
+
     // Plain OSC 9;<msg> fires an unfocused DesktopNotification without altering progress.
     term.feed_str("\x1b]9;Build complete\x07");
+    term.feed_str("\x1b]9;42 tests passed\x07");
     assert_eq!(term.progress, ProgressState::Normal(50));
     {
         let list = notifs.lock().unwrap();
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0].title, "");
         assert_eq!(list[0].body, "Build complete");
         assert_eq!(list[0].occasion, NotificationOccasion::Unfocused);
+        assert_eq!(list[1].body, "42 tests passed");
     }
 
     // OSC 777;notify;<title>;<body> fires a titled unfocused DesktopNotification.
     term.feed_str("\x1b]777;notify;Tests;All 42 passed\x1b\\");
     {
         let list = notifs.lock().unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[1].title, "Tests");
-        assert_eq!(list[1].body, "All 42 passed");
-        assert_eq!(list[1].occasion, NotificationOccasion::Unfocused);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[2].title, "Tests");
+        assert_eq!(list[2].body, "All 42 passed");
+        assert_eq!(list[2].occasion, NotificationOccasion::Unfocused);
     }
 
     // DECSET 9001 (Win32 Input Mode) toggles and responds accurately in DECRQM.

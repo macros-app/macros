@@ -222,6 +222,11 @@ impl Editor {
         if self.blink.window_active {
             self.active.has_unread_completion = false;
             self.active.banner_sent_since_focus = false;
+            if let Some(tid) = self.active_terminal_id()
+                && let Some(t) = self.terminals.get_mut(&tid)
+            {
+                t.reset_wire_notification_latch();
+            }
         }
         // A keyboard selection belongs to the buffer just left.
         self.special_select_drop();

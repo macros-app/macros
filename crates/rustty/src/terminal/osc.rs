@@ -494,7 +494,7 @@ impl Terminal {
         }
 
         let msg: String = body.trim().chars().take(4096).collect();
-        if msg.is_empty() {
+        if msg.is_empty() || is_conemu_osc9_subcommand(&msg) {
             return;
         }
         if let Some(ref mut cb) = self.callbacks.on_notification {
@@ -984,6 +984,23 @@ impl Terminal {
             i += 2;
         }
     }
+}
+
+/// Returns `true` when an `OSC 9;<body>` payload (already excluding `OSC 9;4`)
+/// matches a ConEmu / Windows Terminal control subcommand such as `9;9;<cwd>`
+/// (current working directory), `9;3;<title>`, `9;1;<ms>` (sleep), or `9;5`/`9;12`
+/// (wait for input), which must not be surfaced as an iTerm2 desktop notification.
+fn is_conemu_osc9_subcommand(body: &str) -> bool {
+    if matches!(body, "5" | "9" | "12") {
+        return true;
+    }
+    if let Some((head, _)) = body.split_once(';') {
+        return matches!(
+            head,
+            "1" | "2" | "3" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12"
+        );
+    }
+    false
 }
 
 fn is_allowed_shell_env_var(name: &str) -> bool {

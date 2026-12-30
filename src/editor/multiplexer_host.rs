@@ -32,9 +32,9 @@ use crate::multiplexer::protocol::{
     GridMutation, GridSheetMeta, GridViewportData, HexMutation, PromptKind, RemoteLspKind,
     RemoteLspResult, SearchHit, ServerMsg, SpecialInput, TextMeta, UploadResponse, ViewportHint,
     WireCellStyle, WireCommandInfo, WireDiagnostic, WireGridCell, WireLineImage, WirePaneLayout,
-    WireTabGroup, WireTermDelta, WireTermImagePlacement, WireTermPromptMark, WireTermRow,
-    WireTermSearchMatch, WireTermSnapshot, WireThemePalette, WireTransientColumn, WireTransientRow,
-    parse_transient_switch,
+    WireTabGroup, WireTermDelta, WireTermImagePlacement, WireTermNotificationKind,
+    WireTermPromptMark, WireTermRow, WireTermSearchMatch, WireTermSnapshot, WireThemePalette,
+    WireTransientColumn, WireTransientRow, parse_transient_switch,
 };
 use crate::multiplexer::server::{
     ActivePairing, ConnectedClientInfo, MultiplexerBackend, MultiplexerHub, MultiplexerServer,
@@ -62,6 +62,19 @@ const DEFAULT_HEX_PAGE: usize = 64 * 1024;
 const TERM_THROTTLE: Duration = Duration::from_millis(16);
 
 type ReadBytesResult = Result<(Vec<u8>, usize), (ErrorCode, String)>;
+
+/// Structured payload for an actionable multiplexer `ServerMsg::TermNotification`.
+pub(super) struct TermNotificationPayload {
+    pub title: String,
+    pub body: String,
+    pub exit_code: Option<i32>,
+    pub bell: bool,
+    pub command_running: bool,
+    pub kind: WireTermNotificationKind,
+    pub notif_id: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub urgency: Option<u8>,
+}
 
 /// Work a background `MultiplexerServer` thread asks the GPUI foreground [`Editor`] to do.
 pub(crate) enum MultiplexerHostRequest {
@@ -1012,17 +1025,35 @@ impl Editor {
         host.hub.broadcast_syntax_highlights(buf_id, msg);
     }
 
-    /// Broadcast a terminal activity, bell, OSC 99 notification, or command-completion
-    /// event to `"term_notifications"`-capable clients, and update `BufferSummary`
-    /// badges (`command_running`, `has_unread`) for all connected clients.
+    /// Broadcast ONLY `ServerMsg::BufferUpdated { summary }` for `buf_name` so
+    /// connected clients see updated `command_running` / `has_unread` badges
+    /// without firing a user-facing `ServerMsg::TermNotification`.
+    pub(super) fn multiplexer_host_sync_buffer_summary(&self, buf_name: &str) {
+        let Some(host) = &self.multiplexer_host else {
+            return;
+        };
+        let Some(doc) = self.doc_by_name(buf_name) else {
+            return;
+        };
+        let summary = {
+            let sync = host.sync.lock().unwrap();
+            if !sync.is_buffer_allowed(doc) {
+                return;
+            }
+            let rev = sync.current_rev(doc.id);
+            self.multiplexer_summary_of(doc, rev)
+        };
+        host.hub.broadcast_all(ServerMsg::BufferUpdated { summary });
+    }
+
+    /// Broadcast an actionable terminal notification (explicit `OSC 9`/`777`/`99`,
+    /// long-running command completion, or explicit AI agent completion/bell) to
+    /// `"term_notifications"`-capable clients, and update `BufferSummary` badges
+    /// (`command_running`, `has_unread`) for all connected clients.
     pub(super) fn multiplexer_host_on_term_notification(
         &self,
         buf_name: &str,
-        title: String,
-        body: String,
-        exit_code: Option<i32>,
-        bell: bool,
-        command_running: bool,
+        payload: TermNotificationPayload,
     ) {
         let Some(host) = &self.multiplexer_host else {
             return;
@@ -1043,11 +1074,15 @@ impl Editor {
             host.hub
                 .broadcast_term_notification(ServerMsg::TermNotification {
                     buf_id,
-                    title,
-                    body,
-                    exit_code,
-                    bell,
-                    command_running,
+                    title: payload.title,
+                    body: payload.body,
+                    exit_code: payload.exit_code,
+                    bell: payload.bell,
+                    command_running: payload.command_running,
+                    kind: Some(payload.kind),
+                    notif_id: payload.notif_id,
+                    duration_ms: payload.duration_ms,
+                    urgency: payload.urgency,
                 });
         }
     }
@@ -8598,12 +8633,28 @@ mod tests {
             let _ = phase3_tx.send(Ok(()));
             phase4_rx.recv().map_err(|e| e.to_string())?;
 
-            // Wait for TermNotification from terminal bell.
+            // Wait for actionable TermNotification (explicit OSC 99 desktop notification).
             loop {
                 match read_msg(&mut ws)? {
                     ServerMsg::TermNotification {
+                        buf_id,
+                        title,
+                        body,
+                        kind: Some(WireTermNotificationKind::Desktop),
+                        notif_id,
+                        ..
+                    } if buf_id == term_buf_id
+                        && title == "Claude"
+                        && body == "Build ready"
+                        && notif_id.as_deref() == Some("n-1") =>
+                    {
+                        break;
+                    }
+                    ServerMsg::TermNotification {
                         buf_id, bell: true, ..
-                    } if buf_id == term_buf_id => break,
+                    } if buf_id == term_buf_id => {
+                        return Err("plain shell Bell must not emit TermNotification".into());
+                    }
                     ServerMsg::BufferUpdated { .. }
                     | ServerMsg::TermOutput { .. }
                     | ServerMsg::TermNotification { .. } => {}
@@ -8663,10 +8714,21 @@ mod tests {
             }
         }
 
-        // Emit a terminal Bell on the host and let ws_thread verify TermNotification arrives.
+        // Emit a stray plain-shell Bell (must be filtered out) followed by an
+        // explicit OSC 99 desktop notification (must arrive as TermNotification).
         let _ = phase4_tx.send(());
         host.update(cx, |e, cx| {
             e.on_terminal_event(tid, crate::terminal::TermEvent::Bell, cx);
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Notification(rustty::DesktopNotification {
+                    id: "n-1".into(),
+                    title: "Claude".into(),
+                    body: "Build ready".into(),
+                    ..Default::default()
+                }),
+                cx,
+            );
         });
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -8682,5 +8744,190 @@ mod tests {
 
         host.update(cx, |e, cx| e.stop_multiplexer_host("test done", cx));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn multiplexer_term_notifications_filter_noise_and_dedupe_for_ios(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        test_context(cx);
+        let ed = cx.new(Editor::new);
+        let transport =
+            Arc::new(LocalHttpsTransport::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, None).unwrap());
+        let (tid, ios_outbox) = ed.update(cx, |e, cx| {
+            e.make_terminal(
+                crate::script::MakeTerminalArgs {
+                    id: 903,
+                    name: String::new(),
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 30".into()],
+                    directory: "/tmp".into(),
+                    env: Default::default(),
+                },
+                cx,
+            );
+            let tid = e
+                .active_terminal_id()
+                .expect("expected local terminal to open");
+            e.start_multiplexer_host(
+                transport.clone(),
+                AuthPolicy::Token {
+                    token: "t-owner".into(),
+                    level: AccessLevel::Owner,
+                },
+                "test-host".into(),
+                cx,
+            );
+            let owner = PeerPermissions::for_level(AccessLevel::Owner);
+            let (_ios_id, outbox) = e
+                .multiplexer_host
+                .as_ref()
+                .unwrap()
+                .hub
+                .register_client_with_token(
+                    "ios-test".into(),
+                    "ios-test".into(),
+                    owner,
+                    None,
+                    crate::multiplexer::server::ClientCaps {
+                        allow_term_notifications: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            (tid, outbox)
+        });
+        let drain_notifs = || -> Vec<ServerMsg> {
+            ios_outbox
+                .drain_batch()
+                .0
+                .into_iter()
+                .filter(|m| matches!(m, ServerMsg::TermNotification { .. }))
+                .collect()
+        };
+
+        // 1. Short shell command start + finish + stray plain-shell BEL -> ZERO TermNotifications.
+        ed.update(cx, |e, cx| {
+            e.on_terminal_event(tid, crate::terminal::TermEvent::Command("ls".into()), cx);
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Prompt(rustty::PromptMark::CommandExecuted),
+                cx,
+            );
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Prompt(rustty::PromptMark::CommandFinished {
+                    exit_code: Some(0),
+                }),
+                cx,
+            );
+            e.on_terminal_event(tid, crate::terminal::TermEvent::Bell, cx);
+        });
+        assert!(
+            drain_notifs().is_empty(),
+            "command start, short ls, and plain shell bell must not send TermNotification"
+        );
+
+        // 2. Switch to AI agent: running BEL sends EXACTLY ONE AgentFinished notification
+        //    (not double-fired as Bell + AgentFinished), and oscillating again is deduped.
+        ed.update(cx, |e, cx| {
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Command("claude".into()),
+                cx,
+            );
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Title("✳ Claude Code".into()),
+                cx,
+            );
+            let _ = ios_outbox.drain_batch();
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Title("⠋ Working".into()),
+                cx,
+            );
+            e.on_terminal_event(tid, crate::terminal::TermEvent::Bell, cx);
+            // Oscillate again without user input -> deduped on wire!
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Progress(rustty::ProgressState::Indeterminate),
+                cx,
+            );
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Progress(rustty::ProgressState::Hidden),
+                cx,
+            );
+        });
+        let agent_notifs = drain_notifs();
+        assert_eq!(
+            agent_notifs.len(),
+            1,
+            "running agent BEL + oscillation must emit exactly one TermNotification: {agent_notifs:?}"
+        );
+        assert!(matches!(
+            agent_notifs[0],
+            ServerMsg::TermNotification {
+                bell: true,
+                command_running: false,
+                kind: Some(WireTermNotificationKind::AgentFinished),
+                ..
+            }
+        ));
+
+        // 3. Remote input resets the wire latch so the next turn notifies iOS again,
+        //    and OSC 99 Low urgency is ignored while Normal/Critical carry structured metadata.
+        ed.update(cx, |e, cx| {
+            e.terminal_input_remote(tid, b"next\r".to_vec(), cx);
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Notification(rustty::DesktopNotification {
+                    id: "low-1".into(),
+                    title: "Claude".into(),
+                    body: "Background".into(),
+                    urgency: rustty::NotificationUrgency::Low,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            e.on_terminal_event(
+                tid,
+                crate::terminal::TermEvent::Notification(rustty::DesktopNotification {
+                    id: "turn-2".into(),
+                    title: "Claude".into(),
+                    body: "Ready".into(),
+                    urgency: rustty::NotificationUrgency::Normal,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            // Once OSC 99 has been used, subsequent BELs must not emit duplicate wire notifications.
+            e.terminal_input_remote(tid, b"more\r".to_vec(), cx);
+            e.on_terminal_event(tid, crate::terminal::TermEvent::Bell, cx);
+        });
+        let osc_notifs = drain_notifs();
+        assert_eq!(
+            osc_notifs.len(),
+            1,
+            "expected only the Normal OSC 99 notification (no Low, no post-OSC99 BEL): {osc_notifs:?}"
+        );
+        assert!(matches!(
+            &osc_notifs[0],
+            ServerMsg::TermNotification {
+                title,
+                body,
+                kind: Some(WireTermNotificationKind::Desktop),
+                notif_id,
+                urgency: Some(1),
+                ..
+            } if title == "Claude" && body == "Ready" && notif_id.as_deref() == Some("turn-2")
+        ));
+
+        ed.update(cx, |e, cx| {
+            e.on_terminal_event(tid, crate::terminal::TermEvent::Exit, cx);
+            e.stop_multiplexer_host("test done", cx);
+        });
     }
 }

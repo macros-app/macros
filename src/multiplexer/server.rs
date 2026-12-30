@@ -3079,6 +3079,10 @@ mod tests {
             exit_code: Some(0),
             bell: false,
             command_running: false,
+            kind: Some(crate::multiplexer::protocol::WireTermNotificationKind::CommandFinished),
+            notif_id: None,
+            duration_ms: Some(15_000),
+            urgency: None,
         });
         assert_eq!(ios_outbox.drain_batch().0.len(), 1);
         assert!(desktop_outbox.drain_batch().0.is_empty());
@@ -3106,6 +3110,10 @@ mod tests {
             exit_code: None,
             bell: true,
             command_running: false,
+            kind: Some(crate::multiplexer::protocol::WireTermNotificationKind::Bell),
+            notif_id: None,
+            duration_ms: None,
+            urgency: None,
         });
         assert!(ios_outbox.drain_batch().0.is_empty());
         assert_eq!(desktop_outbox.drain_batch().0.len(), 1);

@@ -430,10 +430,18 @@ impl Editor {
             t.selection_clear(); // typing dismisses any mouse selection
             t.scroll_to_bottom();
             let agent_cmd_changed = t.record_input_bytes(&bytes);
+            t.reset_wire_notification_latch();
             let buf_name = t.buffer_name.clone();
             t.input(bytes);
+            let app_active = self.is_app_active(cx);
             if let Some(doc) = self.doc_mut(&buf_name) {
-                doc.banner_sent_since_focus = false;
+                if !from_remote {
+                    doc.banner_sent_since_focus = false;
+                } else if !app_active {
+                    // User is actively driving this terminal from a remote client
+                    // (e.g. iOS); keep macOS desktop banners quiet until desktop refocuses.
+                    doc.banner_sent_since_focus = true;
+                }
             }
             if agent_cmd_changed {
                 self.maybe_auto_rename_terminal(id);
@@ -1038,7 +1046,17 @@ impl Editor {
             t.selection_clear();
             t.scroll_to_bottom();
             t.record_paste_text(text);
+            t.reset_wire_notification_latch();
+            let buf_name = t.buffer_name.clone();
             t.paste(text);
+            let app_active = self.is_app_active(cx);
+            if let Some(doc) = self.doc_mut(&buf_name) {
+                if !from_remote {
+                    doc.banner_sent_since_focus = false;
+                } else if !app_active {
+                    doc.banner_sent_since_focus = true;
+                }
+            }
             cx.notify();
             true
         } else if self.multiplexer_client_send_term_paste(id, text.to_string()) {
@@ -1259,7 +1277,7 @@ impl Editor {
         buffer_name: &str,
         cx: &mut Context<Self>,
     ) {
-        self.on_buffer_processing_finished_with_options(buffer_name, None, true, cx);
+        self.on_buffer_processing_finished_with_options(buffer_name, None, true, None, cx);
     }
 
     pub(super) fn on_buffer_processing_finished_with_options(
@@ -1267,10 +1285,16 @@ impl Editor {
         buffer_name: &str,
         custom_body: Option<String>,
         allow_os_banner: bool,
+        wire_notif: Option<super::multiplexer_host::TermNotificationPayload>,
         cx: &mut Context<Self>,
     ) {
         let window_active = self.blink.window_active;
         if window_active && self.active.name == buffer_name {
+            if let Some(payload) = wire_notif {
+                self.multiplexer_host_on_term_notification(buffer_name, payload);
+            } else {
+                self.multiplexer_host_sync_buffer_summary(buffer_name);
+            }
             return;
         }
         let app_active = self.is_app_active(cx);
@@ -1297,26 +1321,29 @@ impl Editor {
                 .unwrap_or_else(|| format!("{display_name} finished"));
             crate::notify::send_completion_banner(cx, buffer_name, crate::notify::APP_NAME, &body);
         }
-        let body = custom_body.unwrap_or_else(|| format!("{display_name} finished"));
-        self.multiplexer_host_on_term_notification(
-            buffer_name,
-            display_name,
-            body,
-            None,
-            false,
-            false,
-        );
+        if let Some(mut payload) = wire_notif {
+            if payload.title.is_empty() {
+                payload.title = display_name.clone();
+            }
+            if payload.body.is_empty() && !payload.bell {
+                payload.body = custom_body.unwrap_or_else(|| format!("{display_name} finished"));
+            }
+            self.multiplexer_host_on_term_notification(buffer_name, payload);
+        } else {
+            self.multiplexer_host_sync_buffer_summary(buffer_name);
+        }
         cx.notify();
     }
 
     /// Observe any running-state transition on terminal `id`:
     /// - idle → running clears any stale unread completion dot on its buffer;
-    /// - running → idle marks an unread completion (and fires an OS banner if
-    ///   Macros is unfocused). Normal shell commands require a known duration
-    ///   meeting `terminal-notify-min-seconds`; AI agents only fire OS banners
-    ///   on explicit completion signals (`OSC 9;4`, title spinner/idle marker,
-    ///   or `BEL`) and defer to `OSC 99` when the agent emits its own banners.
-    fn reconcile_terminal_activity(&mut self, id: u64, cx: &mut Context<Self>) {
+    /// - running → idle marks an unread completion (and fires an OS banner /
+    ///   multiplexer `TermNotification` when actionable). Normal shell commands
+    ///   require a known duration meeting `terminal-notify-min-seconds` and
+    ///   exclude interactive TUIs; AI agents only fire alerts on explicit
+    ///   completion signals (`OSC 9;4`, title spinner/idle marker, or `BEL`)
+    ///   and defer to `OSC 99` when the agent emits its own banners.
+    fn reconcile_terminal_activity(&mut self, id: u64, from_bell: bool, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         let min_secs = cx
             .global::<crate::settings::Settings>()
@@ -1324,9 +1351,11 @@ impl Editor {
         let (
             buf_name,
             transition,
+            exited,
             is_agent,
             explicit_completion,
             agent_uses_osc99,
+            wire_notified,
             cmd,
             exit_code,
             duration,
@@ -1344,9 +1373,11 @@ impl Editor {
             (
                 t.buffer_name.clone(),
                 tr,
+                t.exited,
                 is_agent,
                 explicit,
                 t.agent_uses_osc99(),
+                t.wire_notified_since_input(),
                 t.last_command.clone(),
                 t.last_command_exit_code,
                 t.last_command_duration,
@@ -1361,17 +1392,28 @@ impl Editor {
                 if was_unread && app_active {
                     crate::notify::dismiss_completion_banner(cx, &buf_name);
                 }
-                self.multiplexer_host_on_term_notification(
-                    &buf_name,
-                    buf_name.clone(),
-                    String::new(),
-                    None,
-                    false,
-                    true,
-                );
+                self.multiplexer_host_sync_buffer_summary(&buf_name);
             }
             Some((false, running_elapsed)) => {
+                if exited {
+                    self.multiplexer_host_sync_buffer_summary(&buf_name);
+                    return;
+                }
                 let effective_dur = duration.or(running_elapsed);
+                let is_interactive_tui = !is_agent
+                    && cmd
+                        .as_deref()
+                        .is_some_and(crate::terminal_name::is_interactive_tui_command);
+                if !is_agent
+                    && (is_interactive_tui
+                        || (min_secs > 0
+                            && !effective_dur.is_some_and(|d| {
+                                d >= std::time::Duration::from_secs(min_secs as u64)
+                            })))
+                {
+                    self.multiplexer_host_sync_buffer_summary(&buf_name);
+                    return;
+                }
                 let custom_body = if !is_agent && let Some(cmd) = cmd {
                     let status = match exit_code {
                         Some(0) => "✓".to_string(),
@@ -1385,43 +1427,39 @@ impl Editor {
                 } else {
                     None
                 };
-                if !is_agent
-                    && min_secs > 0
-                    && !effective_dur
-                        .is_some_and(|d| d >= std::time::Duration::from_secs(min_secs as u64))
-                {
-                    self.multiplexer_host_on_term_notification(
-                        &buf_name,
-                        buf_name.clone(),
-                        custom_body.unwrap_or_default(),
-                        exit_code,
-                        false,
-                        false,
-                    );
-                    return;
-                }
                 let allow_os_banner = !is_agent || (explicit_completion && !agent_uses_osc99);
-                let notify_body = custom_body
-                    .clone()
-                    .unwrap_or_else(|| format!("{buf_name} finished"));
+                let wire_notif = if allow_os_banner && !wire_notified {
+                    if let Some(t) = self.terminals.get_mut(&id) {
+                        t.mark_wire_notified();
+                    }
+                    let kind = if is_agent {
+                        crate::multiplexer::protocol::WireTermNotificationKind::AgentFinished
+                    } else {
+                        crate::multiplexer::protocol::WireTermNotificationKind::CommandFinished
+                    };
+                    Some(super::multiplexer_host::TermNotificationPayload {
+                        title: buf_name.clone(),
+                        body: custom_body
+                            .clone()
+                            .unwrap_or_else(|| format!("{buf_name} finished")),
+                        exit_code: (!is_agent).then_some(exit_code).flatten(),
+                        bell: is_agent && from_bell,
+                        command_running: false,
+                        kind,
+                        notif_id: None,
+                        duration_ms: effective_dur.map(|d| d.as_millis() as u64),
+                        urgency: None,
+                    })
+                } else {
+                    None
+                };
                 self.on_buffer_processing_finished_with_options(
                     &buf_name,
                     custom_body,
                     allow_os_banner,
+                    wire_notif,
                     cx,
                 );
-                // Always deliver exit_code on the multiplexer wire even when the
-                // host desktop window had focus (which suppresses local unread).
-                if self.blink.window_active && self.active.name == buf_name {
-                    self.multiplexer_host_on_term_notification(
-                        &buf_name,
-                        buf_name.clone(),
-                        notify_body,
-                        exit_code,
-                        false,
-                        false,
-                    );
-                }
             }
             None => {}
         }
@@ -1431,7 +1469,16 @@ impl Editor {
     /// agent activity is backed by an idle-expiry deadline so the titlebar
     /// running dots automatically disappear once the agent goes quiet.
     pub(super) fn sync_terminal_activity_timer(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.reconcile_terminal_activity(id, cx);
+        self.sync_terminal_activity_timer_inner(id, false, cx);
+    }
+
+    fn sync_terminal_activity_timer_inner(
+        &mut self,
+        id: u64,
+        from_bell: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconcile_terminal_activity(id, from_bell, cx);
         let Some(delay) = self
             .terminals
             .get(&id)
@@ -1495,6 +1542,7 @@ impl Editor {
     /// Apply a terminal event from its background event loop.
     pub(super) fn on_terminal_event(&mut self, id: u64, event: TermEvent, cx: &mut Context<Self>) {
         let mut check_rename = false;
+        let mut from_bell = false;
         match event {
             TermEvent::Wakeup => {
                 if let Some(t) = self.terminals.get_mut(&id) {
@@ -1524,6 +1572,7 @@ impl Editor {
                     check_rename = true;
                     match mark {
                         rustty::PromptMark::CommandExecuted => {
+                            t.reset_wire_notification_latch();
                             let cmd = t.last_command.as_deref().unwrap_or("");
                             start_hook_arg = Some(format!("{}	{cmd}", t.buffer_name));
                         }
@@ -1565,40 +1614,51 @@ impl Editor {
                 }
             }
             TermEvent::Bell => {
-                let mut idle_agent: Option<(String, bool)> = None;
-                let mut bell_info: Option<(String, String, bool)> = None;
+                from_bell = true;
+                let mut idle_agent: Option<(String, String, bool, bool)> = None;
                 if let Some(t) = self.terminals.get_mut(&id) {
                     let was_running = t.is_running_activity();
                     t.record_bell();
-                    let title = if t.title.is_empty() {
-                        t.buffer_name.clone()
-                    } else {
-                        t.title.clone()
-                    };
-                    bell_info = Some((t.buffer_name.clone(), title, t.is_running_activity()));
                     // An AI agent ringing BEL while already idle (e.g. awaiting
-                    // approval) should still surface an unread completion dot
-                    // and (unless the agent manages its own OSC 99 banners) an
-                    // OS notification banner when unfocused.
+                    // approval) should surface an unread completion dot and
+                    // (unless the agent manages its own OSC 99 banners) a single
+                    // OS banner / multiplexer notification. When `was_running`
+                    // was true, `reconcile_terminal_activity` below handles the
+                    // single running -> idle transition so we never double-fire.
+                    // Plain shell BELs (backspace, tab-complete, vim Esc) do
+                    // not fire desktop or multiplexer notifications.
                     if !was_running && !t.exited && t.active_agent().is_some() {
-                        idle_agent = Some((t.buffer_name.clone(), !t.agent_uses_osc99()));
+                        let allow_alert = !t.agent_uses_osc99();
+                        let send_wire = allow_alert && !t.wire_notified_since_input();
+                        if send_wire {
+                            t.mark_wire_notified();
+                        }
+                        let title = if t.title.is_empty() {
+                            t.buffer_name.clone()
+                        } else {
+                            t.title.clone()
+                        };
+                        idle_agent = Some((t.buffer_name.clone(), title, allow_alert, send_wire));
                     }
                 }
-                if let Some((buf_name, title, running)) = bell_info {
-                    self.multiplexer_host_on_term_notification(
-                        &buf_name,
-                        title,
-                        String::new(),
-                        None,
-                        true,
-                        running,
-                    );
-                }
-                if let Some((buf_name, allow_os_banner)) = idle_agent {
+                if let Some((buf_name, title, allow_os_banner, send_wire)) = idle_agent {
+                    let wire_notif =
+                        send_wire.then(|| super::multiplexer_host::TermNotificationPayload {
+                            title,
+                            body: String::new(),
+                            exit_code: None,
+                            bell: true,
+                            command_running: false,
+                            kind: crate::multiplexer::protocol::WireTermNotificationKind::Bell,
+                            notif_id: None,
+                            duration_ms: None,
+                            urgency: None,
+                        });
                     self.on_buffer_processing_finished_with_options(
                         &buf_name,
                         None,
                         allow_os_banner,
+                        wire_notif,
                         cx,
                     );
                 }
@@ -1678,47 +1738,78 @@ impl Editor {
                 let app_active = self.is_app_active(cx);
                 let is_active_term =
                     self.blink.window_active && self.active_terminal_id() == Some(id);
-                let should_show_os =
-                    !app_active && cx.global::<crate::settings::Settings>().notify_on_finish();
-                let Some((buf_name, fallback, is_running)) = self.terminals.get_mut(&id).map(|t| {
-                    if should_show_os {
-                        t.record_osc99_notification(&notif);
-                    } else {
+                let is_low = notif.urgency == rustty::NotificationUrgency::Low;
+                let is_critical = notif.urgency == rustty::NotificationUrgency::Critical;
+                let Some((buf_name, fallback, is_running, wire_notified)) =
+                    self.terminals.get_mut(&id).map(|t| {
+                        let fallback = if t.title.is_empty() {
+                            crate::notify::APP_NAME.to_string()
+                        } else {
+                            t.title.clone()
+                        };
                         t.mark_agent_uses_osc99();
-                    }
-                    let fallback = if t.title.is_empty() {
-                        crate::notify::APP_NAME.to_string()
-                    } else {
-                        t.title.clone()
-                    };
-                    (t.buffer_name.clone(), fallback, t.is_running_activity())
-                }) else {
+                        (
+                            t.buffer_name.clone(),
+                            fallback,
+                            t.is_running_activity(),
+                            t.wire_notified_since_input(),
+                        )
+                    })
+                else {
                     return;
                 };
                 if !is_active_term && let Some(doc) = self.doc_mut(&buf_name) {
                     doc.has_unread_completion = true;
                 }
-                let wire_title = if notif.title.is_empty() {
-                    fallback.clone()
+                if is_low {
+                    self.multiplexer_host_sync_buffer_summary(&buf_name);
                 } else {
-                    notif.title.clone()
-                };
-                self.multiplexer_host_on_term_notification(
-                    &buf_name,
-                    wire_title,
-                    notif.body.clone(),
-                    None,
-                    false,
-                    is_running,
-                );
-                if should_show_os {
-                    if let Some(doc) = self.doc_mut(&buf_name) {
-                        doc.banner_sent_since_focus = true;
+                    let already_notified = self
+                        .doc_by_name(&buf_name)
+                        .is_some_and(|doc| doc.banner_sent_since_focus);
+                    let should_show_os = !app_active
+                        && cx.global::<crate::settings::Settings>().notify_on_finish()
+                        && (!already_notified || is_critical);
+                    let should_send_wire = !wire_notified || is_critical;
+                    if should_show_os && let Some(t) = self.terminals.get_mut(&id) {
+                        t.record_osc99_notification(&notif);
                     }
-                    // Replace any earlier generic completion banner for this
-                    // terminal so the richer OSC 99 banner never stacks with it.
-                    crate::notify::dismiss_completion_banner(cx, &buf_name);
-                    crate::notify::send_terminal_notification(cx, id, &notif, &fallback);
+                    if should_send_wire {
+                        if let Some(t) = self.terminals.get_mut(&id) {
+                            t.mark_wire_notified();
+                        }
+                        let wire_title = if notif.title.is_empty() {
+                            fallback.clone()
+                        } else {
+                            notif.title.clone()
+                        };
+                        self.multiplexer_host_on_term_notification(
+                            &buf_name,
+                            super::multiplexer_host::TermNotificationPayload {
+                                title: wire_title,
+                                body: notif.body.clone(),
+                                exit_code: None,
+                                bell: false,
+                                command_running: is_running,
+                                kind:
+                                    crate::multiplexer::protocol::WireTermNotificationKind::Desktop,
+                                notif_id: (!notif.id.is_empty()).then_some(notif.id.clone()),
+                                duration_ms: None,
+                                urgency: Some(notif.urgency as u8),
+                            },
+                        );
+                    } else {
+                        self.multiplexer_host_sync_buffer_summary(&buf_name);
+                    }
+                    if should_show_os {
+                        if let Some(doc) = self.doc_mut(&buf_name) {
+                            doc.banner_sent_since_focus = true;
+                        }
+                        // Replace any earlier generic completion banner for this
+                        // terminal so the richer OSC 99 banner never stacks with it.
+                        crate::notify::dismiss_completion_banner(cx, &buf_name);
+                        crate::notify::send_terminal_notification(cx, id, &notif, &fallback);
+                    }
                 }
             }
             TermEvent::NotificationClose(notif_id) => {
@@ -1748,7 +1839,7 @@ impl Editor {
         if check_rename {
             self.maybe_auto_rename_terminal(id);
         }
-        self.sync_terminal_activity_timer(id, cx);
+        self.sync_terminal_activity_timer_inner(id, from_bell, cx);
         self.sync_terminal_animation_timer(id, cx);
         self.multiplexer_host_on_terminal_wakeup(id, cx);
         cx.notify();

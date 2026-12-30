@@ -1395,6 +1395,142 @@ fn os_notifications_dedupe_osc99_oscillation_and_short_commands(cx: &mut TestApp
     settle(&ed, cx);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn os_notifications_dedupe_repeated_osc99_respect_urgency_remote_input_and_tuis(
+    cx: &mut TestAppContext,
+) {
+    let ed = setup(cx, "");
+    ed.update(cx, |e, cx| {
+        e.run_script_blocking(
+            r#"(make-terminal "" "/bin/sh" (list "-c" "sleep 30") "/tmp")"#,
+            cx,
+        );
+    });
+    settle(&ed, cx);
+    let id = ed.read_with(cx, |e, _| *e.terminals.keys().next().expect("a terminal"));
+
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Command("claude".into()), cx);
+        e.on_terminal_event(id, TermEvent::Title("✳ Claude Code".into()), cx);
+        e.sync_terminal_activity_timer(id, cx);
+        e.set_window_active(false, cx);
+    });
+
+    // 1. Low-urgency OSC 99 (`u=0`) must NOT pop an OS banner.
+    let low_notif = rustty::DesktopNotification {
+        id: "low-1".into(),
+        title: "Claude".into(),
+        body: "Indexing cache".into(),
+        urgency: rustty::NotificationUrgency::Low,
+        ..Default::default()
+    };
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Notification(low_notif), cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        0,
+        "low-urgency OSC 99 must not pop an OS banner"
+    );
+
+    // 2. Normal OSC 99 fires once while unfocused; a second Normal OSC 99 before
+    //    refocusing is suppressed by banner_sent_since_focus, while Critical (`u=2`)
+    //    still breaks through.
+    let normal_1 = rustty::DesktopNotification {
+        id: "turn-1".into(),
+        title: "Claude".into(),
+        body: "Turn 1 done".into(),
+        urgency: rustty::NotificationUrgency::Normal,
+        ..Default::default()
+    };
+    let normal_2 = rustty::DesktopNotification {
+        id: "turn-2".into(),
+        title: "Claude".into(),
+        body: "Turn 2 done".into(),
+        urgency: rustty::NotificationUrgency::Normal,
+        ..Default::default()
+    };
+    let critical = rustty::DesktopNotification {
+        id: "crit-1".into(),
+        title: "Claude".into(),
+        body: "Approval needed".into(),
+        urgency: rustty::NotificationUrgency::Critical,
+        ..Default::default()
+    };
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Notification(normal_1), cx);
+        e.on_terminal_event(id, TermEvent::Notification(normal_2.clone()), cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        1,
+        "repeated normal OSC 99 while unfocused must not spam OS banners"
+    );
+    ed.update(cx, |e, cx| {
+        e.on_terminal_event(id, TermEvent::Notification(critical), cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        2,
+        "critical OSC 99 must break through unfocused banner dedupe"
+    );
+
+    // 3. Remote input (from iOS) while desktop is unfocused must NOT re-arm
+    //    desktop OS banners.
+    ed.update(cx, |e, cx| {
+        e.terminal_input_remote(id, b"continue\r".to_vec(), cx);
+        e.on_terminal_event(id, TermEvent::Notification(normal_2), cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        2,
+        "remote input must not re-arm unfocused desktop OS banners"
+    );
+
+    // 4. Interactive TUIs (`nvim`, `ssh`) and terminal process exits must NOT
+    //    fire OS completion banners even when terminal-notify-min-seconds is 0.
+    ed.update(cx, |e, cx| {
+        cx.update_global::<crate::settings::Settings, _>(|s, _| {
+            s.set(
+                "terminal-notify-min-seconds".into(),
+                crate::settings::OptionValue::Int(0),
+            );
+        });
+        e.run_script_blocking(r#"(make-terminal "" "/bin/sh" (list) "/tmp")"#, cx);
+    });
+    settle(&ed, cx);
+    let sh_id = ed.read_with(cx, |e, _| {
+        *e.terminals
+            .keys()
+            .find(|&&k| k != id)
+            .expect("shell terminal")
+    });
+    ed.update(cx, |e, cx| {
+        e.set_window_active(false, cx);
+        e.on_terminal_event(sh_id, TermEvent::Command("nvim src/main.rs".into()), cx);
+        e.on_terminal_event(
+            sh_id,
+            TermEvent::Prompt(rustty::PromptMark::CommandExecuted),
+            cx,
+        );
+        e.on_terminal_event(
+            sh_id,
+            TermEvent::Prompt(rustty::PromptMark::CommandFinished { exit_code: Some(0) }),
+            cx,
+        );
+        e.on_terminal_event(sh_id, TermEvent::Exit, cx);
+    });
+    assert_eq!(
+        cx.shown_system_notifications().len(),
+        2,
+        "interactive TUIs and terminal exits must not emit OS notification banners"
+    );
+
+    ed.update(cx, |e, cx| e.on_terminal_event(id, TermEvent::Exit, cx));
+    settle(&ed, cx);
+}
+
 /// Lisp reindent leaves multi-line string content alone — including a docstring
 /// line that starts with `(`, which must not be taken for a top-level form.
 #[gpui::test]

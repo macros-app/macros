@@ -1421,6 +1421,22 @@ pub enum ClientMsg {
     },
 }
 
+/// Category of an actionable terminal notification delivered over the
+/// multiplexer protocol. Passive status updates (`command_running`,
+/// `has_unread`) travel on [`ServerMsg::BufferUpdated`] instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireTermNotificationKind {
+    /// Explicit terminal desktop notification (`OSC 99`, `OSC 777`, or `OSC 9`).
+    Desktop,
+    /// A long-running shell command or bound process finished (`>= min_secs`).
+    CommandFinished,
+    /// An AI coding agent explicitly signaled completion or needs user input.
+    AgentFinished,
+    /// An actionable terminal bell (e.g. an AI agent approval chime).
+    Bell,
+}
+
 /// Messages sent from the multiplexer host to a client over `/v1/multiplexer`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1532,8 +1548,11 @@ pub enum ServerMsg {
         selection: String,
         text: String,
     },
-    /// Terminal activity, bell, OSC 9/777/99 notification, or command-completion
-    /// event. Sent to connected clients that advertised `"term_notifications"` in `Hello`.
+    /// Actionable terminal notification (explicit `OSC 9`/`777`/`99` desktop
+    /// notification, long-running command completion, or AI agent completion /
+    /// approval bell). Sent to active clients that advertised
+    /// `"term_notifications"` in `Hello`. Passive status changes
+    /// (`command_running`, `has_unread`) travel on `BufferUpdated` instead.
     TermNotification {
         buf_id: BufferId,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1546,6 +1565,14 @@ pub enum ServerMsg {
         bell: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         command_running: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<WireTermNotificationKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notif_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        urgency: Option<u8>,
     },
     /// Response to `ClientMsg::TermScroll` with rows at the requested offset.
     TermScrollbackPage {
@@ -2346,6 +2373,22 @@ mod tests {
                 exit_code: Some(0),
                 bell: false,
                 command_running: false,
+                kind: Some(WireTermNotificationKind::CommandFinished),
+                notif_id: None,
+                duration_ms: Some(4_000),
+                urgency: None,
+            },
+            ServerMsg::TermNotification {
+                buf_id: 3,
+                title: "Claude".into(),
+                body: "Needs approval".into(),
+                exit_code: None,
+                bell: false,
+                command_running: false,
+                kind: Some(WireTermNotificationKind::Desktop),
+                notif_id: Some("turn-1".into()),
+                duration_ms: None,
+                urgency: Some(2),
             },
             ServerMsg::DirectoryListing {
                 req_id: 10,
@@ -2381,5 +2424,26 @@ mod tests {
             let s = serde_json::to_string(&m).unwrap();
             assert_eq!(serde_json::from_str::<ServerMsg>(&s).unwrap(), m);
         }
+
+        // Legacy TermNotification without kind/notif_id/duration_ms/urgency still deserializes.
+        let legacy_notif: ServerMsg = serde_json::from_str(
+            r#"{"type":"term_notification","buf_id":2,"title":"*term*","body":"done","exit_code":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_notif,
+            ServerMsg::TermNotification {
+                buf_id: 2,
+                title: "*term*".into(),
+                body: "done".into(),
+                exit_code: Some(0),
+                bell: false,
+                command_running: false,
+                kind: None,
+                notif_id: None,
+                duration_ms: None,
+                urgency: None,
+            }
+        );
     }
 }
