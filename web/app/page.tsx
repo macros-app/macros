@@ -30,7 +30,7 @@ export default function Home() {
           <div className={s.wrap}>
             <div className={s.heroMain}>
               <h1>
-                An Emacs-like application.
+                A hackable text workspace.
                 <br />
                 <RotatingPhrase />
               </h1>
