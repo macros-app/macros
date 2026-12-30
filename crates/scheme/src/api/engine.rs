@@ -362,6 +362,10 @@ impl Engine {
         self.vm.collect_garbage();
     }
 
+    pub fn set_gc_threshold_bytes(&mut self, bytes: usize) {
+        self.vm.heap.gc_threshold_bytes = bytes.max(1024);
+    }
+
     pub fn heap_statistics(&self) -> HeapStatistics {
         self.vm.heap.statistics()
     }

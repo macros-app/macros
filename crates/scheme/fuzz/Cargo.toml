@@ -62,3 +62,24 @@ path = "fuzz_targets/crypto_and_bignum.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vm_control_gc"
+path = "fuzz_targets/vm_control_gc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "modules_and_ports"
+path = "fuzz_targets/modules_and_ports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "async_and_http"
+path = "fuzz_targets/async_and_http.rs"
+test = false
+doc = false
+bench = false

@@ -13,7 +13,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ALL_TARGETS=(lexer_parser macro_expander eval_sandbox eval_jit json_roundtrip regex_engine crypto_and_bignum)
+ALL_TARGETS=(lexer_parser macro_expander eval_sandbox eval_jit json_roundtrip regex_engine crypto_and_bignum vm_control_gc modules_and_ports async_and_http)
 
 if ! command -v cargo-fuzz >/dev/null 2>&1; then
     echo "error: cargo-fuzz is not installed. Install with: cargo install cargo-fuzz" >&2
@@ -31,7 +31,7 @@ run_target() {
     shift 2
     local dict_args=()
     case "${target}" in
-        lexer_parser|macro_expander|eval_sandbox|eval_jit)
+        lexer_parser|macro_expander|eval_sandbox|eval_jit|vm_control_gc|modules_and_ports)
             if [[ -f "${REPO_ROOT}/crates/scheme/fuzz/scheme.dict" ]]; then
                 dict_args=("-dict=fuzz/scheme.dict")
             fi

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,14 +103,15 @@ impl HttpTransport for Http1Transport {
     }
 }
 
-struct ParsedUrl {
-    scheme: String,
-    host: String,
-    port: u16,
-    path_and_query: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path_and_query: String,
 }
 
-fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
+pub fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| format!("invalid URL '{url}'"))?;
@@ -152,7 +153,7 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
     })
 }
 
-fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
+pub fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
     if location.contains("://") {
         location.to_string()
     } else if location.starts_with('/') {
@@ -222,6 +223,15 @@ fn execute_single_http1(
     let _ = stream.flush();
 
     let mut reader = BufReader::new(stream);
+    read_http1_response(&mut reader, max_response_bytes)
+}
+
+/// Parses an HTTP/1.1 response (status line, headers, and fixed-length / chunked / EOF body)
+/// from `reader`, enforcing `max_response_bytes` without pre-allocating untrusted lengths.
+pub fn read_http1_response<R: BufRead>(
+    reader: &mut R,
+    max_response_bytes: Option<usize>,
+) -> Result<HttpResponse, String> {
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
@@ -243,6 +253,9 @@ fn execute_single_http1(
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        if resp_headers.len() >= 1024 {
+            return Err("too many HTTP response headers".to_string());
+        }
         if let Some((k, v)) = line.split_once(':') {
             let klc = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
@@ -259,11 +272,15 @@ fn execute_single_http1(
     let mut resp_body = Vec::new();
 
     if is_chunked {
+        let mut buf = [0u8; 4096];
         loop {
             let mut size_line = String::new();
-            reader
+            let n = reader
                 .read_line(&mut size_line)
                 .map_err(|e| format!("read chunk size failed: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF reading chunk size".to_string());
+            }
             let hex = size_line.split(';').next().unwrap_or("").trim();
             let chunk_size = usize::from_str_radix(hex, 16)
                 .map_err(|_| format!("invalid chunk size '{hex}'"))?;
@@ -273,11 +290,18 @@ fn execute_single_http1(
             if resp_body.len().saturating_add(chunk_size) > limit {
                 return Err(format!("RESPONSE_TOO_LARGE:{limit}"));
             }
-            let start = resp_body.len();
-            resp_body.resize(start + chunk_size, 0);
-            reader
-                .read_exact(&mut resp_body[start..])
-                .map_err(|e| format!("read chunk body failed: {e}"))?;
+            let mut remaining = chunk_size;
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let got = reader
+                    .read(&mut buf[..want])
+                    .map_err(|e| format!("read chunk body failed: {e}"))?;
+                if got == 0 {
+                    return Err("unexpected EOF reading chunk body".to_string());
+                }
+                resp_body.extend_from_slice(&buf[..got]);
+                remaining -= got;
+            }
             let mut crlf = [0u8; 2];
             let _ = reader.read_exact(&mut crlf);
         }
@@ -285,10 +309,19 @@ fn execute_single_http1(
         if cl > limit {
             return Err(format!("RESPONSE_TOO_LARGE:{limit}"));
         }
-        resp_body.resize(cl, 0);
-        reader
-            .read_exact(&mut resp_body)
-            .map_err(|e| format!("read body failed: {e}"))?;
+        let mut buf = [0u8; 4096];
+        let mut remaining = cl;
+        while remaining > 0 {
+            let want = remaining.min(buf.len());
+            let got = reader
+                .read(&mut buf[..want])
+                .map_err(|e| format!("read body failed: {e}"))?;
+            if got == 0 {
+                return Err("unexpected EOF reading response body".to_string());
+            }
+            resp_body.extend_from_slice(&buf[..got]);
+            remaining -= got;
+        }
     } else {
         let mut buf = [0u8; 4096];
         loop {
