@@ -848,6 +848,179 @@ impl Editor {
             .count()
     }
 
+    /// True when the editor has exactly one local workspace tab and that tab
+    /// currently displays a single pane (the mode where [`Self::titlebar_tabs`]
+    /// renders every open Primary local buffer as its own tab).
+    pub(super) fn is_single_pane_single_local_ws(&self) -> bool {
+        let mut local_idx: Option<usize> = None;
+        for (idx, ws) in self.workspace_tabs.iter().enumerate() {
+            if ws.host.is_local() {
+                if local_idx.is_some() {
+                    return false;
+                }
+                local_idx = Some(idx);
+            }
+        }
+        let Some(idx) = local_idx else {
+            return false;
+        };
+        let pane_count = if idx == self.active_workspace_idx {
+            self.panes.len()
+        } else {
+            self.workspace_tabs[idx].panes.len()
+        };
+        pane_count == 1
+    }
+
+    /// When leaving single-workspace, single-pane mode (e.g. creating a second
+    /// tab group or splitting from a multiplexer client), promote any unattached
+    /// `Primary` local buffers that were visible as tabs into their own
+    /// single-pane local [`WorkspaceTab`]s in stable document-ID order so no
+    /// existing tab disappears from the title bar.
+    pub(super) fn promote_single_workspace_primary_buffers_to_tab_groups(
+        &mut self,
+        exclude_buf_id: Option<crate::multiplexer::BufferId>,
+    ) {
+        if !self.is_single_pane_single_local_ws() {
+            return;
+        }
+        let Some(mut local_ws_idx) = self.workspace_tabs.iter().position(|w| w.host.is_local())
+        else {
+            return;
+        };
+        let sole_buf_name = if local_ws_idx == self.active_workspace_idx {
+            self.panes.first().map(|p| p.buffer.clone())
+        } else {
+            self.workspace_tabs[local_ws_idx]
+                .panes
+                .first()
+                .map(|p| p.buffer.clone())
+        };
+        let sole_doc_id = sole_buf_name.as_deref().and_then(|name| {
+            self.doc_by_name(name)
+                .filter(|d| {
+                    d.remote.is_none()
+                        && titlebar_menu::doc_tab_tier(d) == titlebar_menu::BufferTabTier::Primary
+                })
+                .map(|d| d.id)
+        });
+
+        let mut unattached: Vec<(crate::multiplexer::BufferId, String, usize, Pixels)> = self
+            .docs()
+            .filter(|d| {
+                d.remote.is_none()
+                    && titlebar_menu::doc_tab_tier(d) == titlebar_menu::BufferTabTier::Primary
+                    && sole_buf_name.as_deref() != Some(d.name.as_str())
+                    && exclude_buf_id != Some(d.id)
+            })
+            .map(|d| (d.id, d.name.clone(), d.selected_range.end, d.scroll_offset))
+            .collect();
+        if unattached.is_empty() {
+            return;
+        }
+        unattached.sort_by_key(|(id, _, _, _)| *id);
+
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for item in unattached {
+            if sole_doc_id.is_none_or(|sid| item.0 < sid) {
+                before.push(item);
+            } else {
+                after.push(item);
+            }
+        }
+
+        for (_, name, point, scroll) in before {
+            let ws_id = self.next_workspace_id;
+            self.next_workspace_id += 1;
+            self.workspace_tabs.insert(
+                local_ws_idx,
+                WorkspaceTab {
+                    id: ws_id,
+                    host: WorkspaceHost::Local,
+                    panes: vec![Pane::new(0, name, point, scroll)],
+                    layout: WindowLayout::Leaf(0),
+                    selected_pane: 0,
+                    zoomed_pane: None,
+                    last_pane: None,
+                    next_pane_id: 1,
+                    winner: winner::Winner::default(),
+                    show_non_primary: false,
+                },
+            );
+            if local_ws_idx <= self.active_workspace_idx {
+                self.active_workspace_idx += 1;
+            }
+            local_ws_idx += 1;
+        }
+
+        for (insert_after, (_, name, point, scroll)) in (local_ws_idx + 1..).zip(after) {
+            let ws_id = self.next_workspace_id;
+            self.next_workspace_id += 1;
+            self.workspace_tabs.insert(
+                insert_after,
+                WorkspaceTab {
+                    id: ws_id,
+                    host: WorkspaceHost::Local,
+                    panes: vec![Pane::new(0, name, point, scroll)],
+                    layout: WindowLayout::Leaf(0),
+                    selected_pane: 0,
+                    zoomed_pane: None,
+                    last_pane: None,
+                    next_pane_id: 1,
+                    winner: winner::Winner::default(),
+                    show_non_primary: false,
+                },
+            );
+            if insert_after <= self.active_workspace_idx {
+                self.active_workspace_idx += 1;
+            }
+        }
+    }
+
+    /// Attach a local buffer into its own background local [`WorkspaceTab`] if
+    /// it is not already displayed in any local workspace tab, without stealing
+    /// the host user's active tab group.
+    pub(super) fn attach_inactive_buffer_to_new_local_tab_group(
+        &mut self,
+        buf_name: String,
+        show_non_primary: bool,
+    ) -> Option<u64> {
+        let already_shown = self.workspace_tabs.iter().enumerate().any(|(idx, ws)| {
+            if ws.host.is_remote() {
+                return false;
+            }
+            let panes = if idx == self.active_workspace_idx {
+                self.panes.as_slice()
+            } else {
+                ws.panes.as_slice()
+            };
+            panes.iter().any(|p| p.buffer == buf_name)
+        });
+        if already_shown {
+            return None;
+        }
+        let (point, scroll) = self
+            .doc_by_name(&buf_name)
+            .map(|d| (d.selected_range.end, d.scroll_offset))
+            .unwrap_or((0, px(0.)));
+        let ws_id = self.next_workspace_id;
+        self.next_workspace_id += 1;
+        self.workspace_tabs.push(WorkspaceTab {
+            id: ws_id,
+            host: WorkspaceHost::Local,
+            panes: vec![Pane::new(0, buf_name, point, scroll)],
+            layout: WindowLayout::Leaf(0),
+            selected_pane: 0,
+            zoomed_pane: None,
+            last_pane: None,
+            next_pane_id: 1,
+            winner: winner::Winner::default(),
+            show_non_primary,
+        });
+        Some(ws_id)
+    }
+
     /// Return from any remote workspace tab to the preferred local workspace
     /// tab (creating a fresh local workspace tab if none exists).
     pub(super) fn ensure_local_workspace(&mut self, cx: &mut Context<Self>) {
@@ -1335,6 +1508,7 @@ impl Editor {
             self.active.name.clone()
         };
         if active_ws_has_visible_tab || active_is_remote {
+            self.promote_single_workspace_primary_buffers_to_tab_groups(None);
             self.save_selected_pane();
             let cur = self.active_workspace_idx;
             if self.workspace_tabs[cur].host.is_local() {

@@ -249,6 +249,11 @@ pub struct WireTabGroup {
     /// label multi-pane tab groups consistently with the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    /// Whether this tab group remains visible in the title bar even when none
+    /// of its panes display a `Primary` buffer (e.g. an explicitly opened
+    /// `*scratch*` or mode-less plugin buffer tab group).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_non_primary: bool,
 }
 
 /// Host session summary returned by `GET /v1/session`.
@@ -1383,6 +1388,11 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         directory: Option<String>,
     },
+    /// Close an entire workspace tab group on the host (removing the tab group
+    /// and killing buffers exclusive to it).
+    CloseTabGroup {
+        tab_group_id: u64,
+    },
     EvalCommand {
         command: String,
         #[serde(default)]
@@ -2128,6 +2138,7 @@ mod tests {
                         }),
                     },
                     directory: Some("/work/macros".into()),
+                    show_non_primary: false,
                 }],
             },
             ServerMsg::TabGroupsUpdated {
@@ -2141,6 +2152,7 @@ mod tests {
                         buf_id: 30,
                     },
                     directory: None,
+                    show_non_primary: true,
                 }],
             },
             ServerMsg::Echo {
@@ -2158,6 +2170,13 @@ mod tests {
         assert!(
             matches!(legacy_bl, ServerMsg::BufferList { buffers, tab_groups } if buffers.is_empty() && tab_groups.is_empty())
         );
+
+        // Legacy `WireTabGroup` JSON without `show_non_primary` defaults to `false`.
+        let legacy_tg: WireTabGroup = serde_json::from_str(
+            r#"{"id":5,"active":true,"selected_pane":0,"layout":{"kind":"leaf","pane_id":0,"buf_id":1}}"#,
+        )
+        .unwrap();
+        assert!(!legacy_tg.show_non_primary);
 
         // ClientMsg tab-group & pane mutation round-trips.
         let layout_msgs = [
@@ -2178,6 +2197,7 @@ mod tests {
                 arg: None,
                 directory: Some("/tmp".into()),
             },
+            ClientMsg::CloseTabGroup { tab_group_id: 2 },
             ClientMsg::BufferScroll {
                 buf_id: 10,
                 tab_group_id: Some(1),

@@ -156,6 +156,9 @@ fn classify_buffer_tier(
             inner,
             "scratch"
                 | "messages"
+                | "lsp-log"
+                | "mcp-server"
+                | "multiplexer-log"
                 | "which-key"
                 | "magit-process"
                 | "register list"
@@ -165,8 +168,10 @@ fn classify_buffer_tier(
     {
         return BufferTabTier::Internal;
     }
-    if matches!(sm.as_deref(), Some("which-key" | "skim-source"))
-        || matches!(mm.as_str(), "which-key" | "skim-source")
+    if matches!(
+        sm.as_deref(),
+        Some("messages" | "which-key" | "skim-source")
+    ) || matches!(mm.as_str(), "messages" | "which-key" | "skim-source")
     {
         return BufferTabTier::Internal;
     }
@@ -1806,7 +1811,10 @@ impl Editor {
                     let any_primary = visible_panes
                         .iter()
                         .any(|(_, _, _, tier)| *tier == BufferTabTier::Primary);
-                    if !any_primary {
+                    let any_non_placeholder = visible_panes
+                        .iter()
+                        .any(|(_, _, _, tier)| *tier != BufferTabTier::Placeholder);
+                    if !any_primary && !(group.show_non_primary && any_non_placeholder) {
                         continue;
                     }
 
@@ -1934,6 +1942,34 @@ impl Editor {
                         target: TitlebarTabTarget::RemoteTabGroup {
                             alias: alias.clone(),
                             group_id: group.id,
+                        },
+                    });
+                }
+
+                // If the client is actively viewing an unattached Primary remote
+                // buffer not belonging to any remote tab group (e.g. a background
+                // host buffer opened from the switcher), surface it as an active
+                // tab pill instead of showing zero active tabs.
+                if active_remote_gid.is_none()
+                    && fallback_active_gid.is_none()
+                    && doc_tab_tier(&self.active) == BufferTabTier::Primary
+                {
+                    let icon = self.tab_icon_for_doc(&self.active);
+                    let item = self.tab_buffer_item_for_doc(&self.active, true, None);
+                    tabs.push(TitlebarTab {
+                        label: active_remote.remote_name.clone().into(),
+                        subtitle: None,
+                        icon,
+                        icons: vec![icon],
+                        buffers: vec![item],
+                        active: true,
+                        modified: self.active.modified,
+                        unread: self.active.has_unread_completion,
+                        dimmed: active_remote.disconnected || !connected,
+                        target: TitlebarTabTarget::Remote {
+                            alias: alias.clone(),
+                            buf_id: active_remote.remote_buf_id,
+                            remote_name: active_remote.remote_name.clone(),
                         },
                     });
                 }
@@ -4848,6 +4884,7 @@ mod tests {
                     selected_pane: 0,
                     zoomed_pane: None,
                     directory: None,
+                    show_non_primary: false,
                 },
                 crate::multiplexer::protocol::WireTabGroup {
                     id: 200,
@@ -4859,6 +4896,7 @@ mod tests {
                     selected_pane: 0,
                     zoomed_pane: None,
                     directory: None,
+                    show_non_primary: false,
                 },
             ];
 
@@ -4973,6 +5011,171 @@ mod tests {
             assert!(
                 e.workspace_tabs.iter().all(|w| w.host.is_local()),
                 "empty remote workspace tab should be removed when its sole buffer is killed"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn internal_log_buffers_are_never_primary_tabs(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            e.switch_to_doc(make_document("main.rs".into(), None, "fn main() {}\n"));
+            e.append_to_log_buffer("*multiplexer-log*", "client connected");
+            e.append_to_log_buffer("*lsp-log*", "server started");
+            e.append_to_log_buffer("*mcp-server*", "listening");
+
+            for log_name in ["*multiplexer-log*", "*lsp-log*", "*mcp-server*"] {
+                let doc = e.doc_by_name(log_name).expect("log buffer created");
+                assert_eq!(
+                    doc_tab_tier(doc),
+                    BufferTabTier::Internal,
+                    "{log_name} should classify as Internal, not Primary"
+                );
+            }
+
+            let tabs: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(tabs, vec!["main.rs"]);
+
+            // Switcher keeps all internal log buffers inside the Special group.
+            e.buffer_switcher_toggle(cx);
+            let view = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            let default_rows: Vec<&str> = view.groups[0]
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert_eq!(default_rows, vec!["main.rs"]);
+            e.buffer_switcher_toggle_special_section(cx);
+            let expanded = e.buffer_switcher_view(BUFFER_SWITCHER_MAX_HEIGHT);
+            let special_rows: Vec<&str> = expanded
+                .groups
+                .iter()
+                .find(|g| g.label.as_ref() == "Special")
+                .expect("Special group")
+                .rows
+                .iter()
+                .map(|r| r.label.as_ref())
+                .collect();
+            assert!(special_rows.contains(&"*multiplexer-log*"));
+            assert!(special_rows.contains(&"*lsp-log*"));
+            assert!(special_rows.contains(&"*mcp-server*"));
+        });
+    }
+
+    #[gpui::test]
+    fn new_workspace_tab_preserves_unattached_primary_buffers_in_order(cx: &mut TestAppContext) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            // Single-workspace single-pane mode with 3 Primary buffers open;
+            // switch to the middle one (`b.rs`) so `a.rs` and `c.rs` sit in `inactive`.
+            e.switch_to_doc(make_document("a.rs".into(), None, "a\n"));
+            e.switch_to_doc(make_document("b.rs".into(), None, "b\n"));
+            e.switch_to_doc(make_document("c.rs".into(), None, "c\n"));
+            e.switch_to_buffer("b.rs", cx);
+
+            let before: Vec<String> = e
+                .titlebar_tabs()
+                .into_iter()
+                .map(|t| t.label.to_string())
+                .collect();
+            assert_eq!(before, vec!["a.rs", "b.rs", "c.rs"]);
+
+            // Clicking "+" promotes `a.rs` and `c.rs` into tab groups in exact order
+            // rather than hiding them when leaving single-workspace mode.
+            e.new_workspace_tab_with_action(NewBufferMenuAction::NewEmptyBuffer, cx);
+            let after_tabs = e.titlebar_tabs();
+            let after: Vec<(&str, bool)> = after_tabs
+                .iter()
+                .map(|t| (t.label.as_ref(), t.active))
+                .collect();
+            assert_eq!(
+                after,
+                vec![
+                    ("a.rs", false),
+                    ("b.rs", false),
+                    ("c.rs", false),
+                    ("[No Name]", true),
+                ]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_structured_titlebar_shows_non_primary_groups_and_active_unattached_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor::test_context(cx);
+        let ed = cx.new(Editor::new);
+        ed.update(cx, |e, cx| {
+            add_connected_host(
+                e,
+                1,
+                "box1",
+                "https://box1.ts.net",
+                vec![
+                    (1, "a.rs", false),
+                    (2, "*scratch*", false),
+                    (3, "bg.rs", false),
+                ],
+            );
+            e.multiplexer_clients
+                .connections
+                .get_mut("box1")
+                .unwrap()
+                .remote_tab_groups = vec![
+                crate::multiplexer::protocol::WireTabGroup {
+                    id: 100,
+                    active: true,
+                    layout: crate::multiplexer::protocol::WirePaneLayout::Leaf {
+                        pane_id: 0,
+                        buf_id: 1,
+                    },
+                    selected_pane: 0,
+                    zoomed_pane: None,
+                    directory: None,
+                    show_non_primary: false,
+                },
+                crate::multiplexer::protocol::WireTabGroup {
+                    id: 200,
+                    active: false,
+                    layout: crate::multiplexer::protocol::WirePaneLayout::Leaf {
+                        pane_id: 0,
+                        buf_id: 2,
+                    },
+                    selected_pane: 0,
+                    zoomed_pane: None,
+                    directory: None,
+                    show_non_primary: true,
+                },
+            ];
+
+            // Remote group 200 (`*scratch*` with `show_non_primary: true`) stays visible.
+            e.multiplexer_open_remote_buffer("box1", "a.rs", cx);
+            let raw_tabs = e.titlebar_tabs();
+            let tabs: Vec<(&str, bool)> = raw_tabs
+                .iter()
+                .map(|t| (t.label.as_ref(), t.active))
+                .collect();
+            assert_eq!(tabs, vec![("a.rs", true), ("*scratch*", false)]);
+            assert_eq!(e.adjacent_remote_tab_group_id("box1", 100, 1), Some(200));
+
+            // Opening an unattached Primary remote buffer (`bg.rs`) still surfaces it
+            // as an active tab in the client's title bar.
+            e.multiplexer_open_remote_buffer("box1", "bg.rs", cx);
+            let raw_tabs_bg = e.titlebar_tabs();
+            let tabs_bg: Vec<(&str, bool)> = raw_tabs_bg
+                .iter()
+                .map(|t| (t.label.as_ref(), t.active))
+                .collect();
+            assert_eq!(
+                tabs_bg,
+                vec![("a.rs", false), ("*scratch*", false), ("bg.rs", true)]
             );
         });
     }

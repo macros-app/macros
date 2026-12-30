@@ -181,6 +181,7 @@ pub trait MultiplexerBackend: Send + Sync + 'static {
             "prompts".into(),
             "transients".into(),
             "tab_groups".into(),
+            "close_tab_group".into(),
             "syntax_highlights".into(),
             "term_notifications".into(),
             "redo".into(),
@@ -2253,6 +2254,7 @@ fn dispatch_client_msg(
                 | ClientMsg::SplitPane { .. }
                 | ClientMsg::ClosePane { .. }
                 | ClientMsg::NewTabGroup { .. }
+                | ClientMsg::CloseTabGroup { .. }
                 | ClientMsg::PromptResponse { .. }
                 | ClientMsg::TransientInvoke { .. }
                 | ClientMsg::TransientDismiss { .. }
