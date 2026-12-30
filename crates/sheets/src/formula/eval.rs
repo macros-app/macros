@@ -307,26 +307,69 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Bit-exact row equality using [`same_value`].
+#[inline]
+fn same_row(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_value(x, y))
+}
+
+/// Whether broadcast row `r` (`r > 0`) of an `n_r × n_c` array has the exact
+/// same values in every column as broadcast row `r - 1`.
+#[inline]
+fn row_matches_prev(r: usize, n_r: usize, n_c: usize, data: &[Value]) -> bool {
+    if n_r == 1 || r > n_r {
+        true
+    } else if r < n_r {
+        same_row(&data[(r - 1) * n_c..r * n_c], &data[r * n_c..(r + 1) * n_c])
+    } else {
+        false
+    }
+}
+
+/// Element at `(r, c)` of an `n_r × n_c` array under Excel's broadcasting
+/// rules, or `na` (`#N/A`) past a mismatched axis.
+#[inline]
+fn cell_at<'a>(
+    data: &'a [Value],
+    n_r: usize,
+    n_c: usize,
+    r: usize,
+    c: usize,
+    na: &'a Value,
+) -> &'a Value {
+    let rr = if n_r == 1 { 0 } else { r };
+    let cc = if n_c == 1 { 0 } else { c };
+    if rr >= n_r || cc >= n_c {
+        na
+    } else {
+        &data[rr * n_c + cc]
+    }
+}
+
 fn map1(ev: Ev, ctx: &mut dyn Ctx, f: impl Fn(Value) -> Value) -> Ev {
     if !is_multi(&ev) {
         return Ev::V(f(to_scalar(ev, ctx)));
     }
     let o = origin(&ev);
     let (rows, cols, data) = materialize(ev, ctx);
-    let mut prev: Option<(Value, Value)> = None;
-    let out = data
-        .into_iter()
-        .map(|v| {
-            if let Some((px, pr)) = &prev
-                && same_value(px, &v)
-            {
-                return pr.clone();
+    let mut out: Vec<Value> = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        if r > 0 && row_matches_prev(r, rows, cols, &data) {
+            let prev = (r - 1) * cols;
+            out.extend_from_within(prev..prev + cols);
+            continue;
+        }
+        let row = &data[r * cols..(r + 1) * cols];
+        for (c, v) in row.iter().enumerate() {
+            if c > 0 && same_value(&row[c - 1], v) {
+                out.push(out[out.len() - 1].clone());
+            } else if r > 0 && same_value(&data[(r - 1) * cols + c], v) {
+                out.push(out[(r - 1) * cols + c].clone());
+            } else {
+                out.push(f(v.clone()));
             }
-            let r = f(v.clone());
-            prev = Some((v, r.clone()));
-            r
-        })
-        .collect();
+        }
+    }
     Ev::A(
         Array {
             rows,
@@ -355,71 +398,82 @@ fn map2(a: Ev, b: Ev, ctx: &mut dyn Ctx, f: impl Fn(Value, Value) -> Value) -> E
     if func::dense_cells(rows, cols).is_err() {
         return Ev::V(Value::Error(ErrorKind::Num));
     }
-    let mut data = Vec::with_capacity(rows * cols);
-    // Fast paths with 1-entry run-length memoization: tall sparse ranges and
-    // chained broadcasts repeat identical values across millions of rows, so
-    // reusing the last pure result avoids millions of redundant `format!`/`Arc`
-    // allocations while remaining bit-exact.
+    let mut data: Vec<Value> = Vec::with_capacity(rows * cols);
+    // 2D neighbor + whole-row memoization: tall multi-column sparse ranges and
+    // chained broadcasts repeat identical rows across millions of rows (where
+    // a 1-cell cache misses on every alternating column), and wide rows repeat
+    // across columns. Reusing identical pure results avoids millions of
+    // redundant `format!`/`Arc` allocations while remaining bit-exact.
     if br == 1 && bc == 1 {
         let y = &bd[0];
-        let mut prev: Option<(Value, Value)> = None;
-        for x in ad {
-            if let Some((px, pr)) = &prev
-                && same_value(px, &x)
-            {
-                data.push(pr.clone());
+        for r in 0..rows {
+            if r > 0 && row_matches_prev(r, ar, ac, &ad) {
+                let prev = (r - 1) * cols;
+                data.extend_from_within(prev..prev + cols);
                 continue;
             }
-            let r = f(x.clone(), y.clone());
-            prev = Some((x, r.clone()));
-            data.push(r);
+            let row = &ad[r * cols..(r + 1) * cols];
+            for (c, x) in row.iter().enumerate() {
+                if c > 0 && same_value(&row[c - 1], x) {
+                    data.push(data[data.len() - 1].clone());
+                } else if r > 0 && same_value(&ad[(r - 1) * cols + c], x) {
+                    data.push(data[(r - 1) * cols + c].clone());
+                } else {
+                    data.push(f(x.clone(), y.clone()));
+                }
+            }
         }
         return Ev::A(Array { rows, cols, data }, o);
     }
     if ar == 1 && ac == 1 {
         let x = &ad[0];
-        let mut prev: Option<(Value, Value)> = None;
-        for y in bd {
-            if let Some((py, pr)) = &prev
-                && same_value(py, &y)
-            {
-                data.push(pr.clone());
+        for r in 0..rows {
+            if r > 0 && row_matches_prev(r, br, bc, &bd) {
+                let prev = (r - 1) * cols;
+                data.extend_from_within(prev..prev + cols);
                 continue;
             }
-            let r = f(x.clone(), y.clone());
-            prev = Some((y, r.clone()));
-            data.push(r);
+            let row = &bd[r * cols..(r + 1) * cols];
+            for (c, y) in row.iter().enumerate() {
+                if c > 0 && same_value(&row[c - 1], y) {
+                    data.push(data[data.len() - 1].clone());
+                } else if r > 0 && same_value(&bd[(r - 1) * cols + c], y) {
+                    data.push(data[(r - 1) * cols + c].clone());
+                } else {
+                    data.push(f(x.clone(), y.clone()));
+                }
+            }
         }
         return Ev::A(Array { rows, cols, data }, o);
     }
     let na = Value::Error(ErrorKind::NA);
-    let mut prev: Option<(Value, Value, Value)> = None;
     for r in 0..rows {
-        let ra = if ar == 1 { 0 } else { r };
-        let rb = if br == 1 { 0 } else { r };
+        if r > 0 && row_matches_prev(r, ar, ac, &ad) && row_matches_prev(r, br, bc, &bd) {
+            let prev = (r - 1) * cols;
+            data.extend_from_within(prev..prev + cols);
+            continue;
+        }
+        let mut prev_cell: Option<(&Value, &Value)> = None;
         for c in 0..cols {
-            let ca = if ac == 1 { 0 } else { c };
-            let cb = if bc == 1 { 0 } else { c };
-            let x = if ra >= ar || ca >= ac {
-                &na
-            } else {
-                &ad[ra * ac + ca]
-            };
-            let y = if rb >= br || cb >= bc {
-                &na
-            } else {
-                &bd[rb * bc + cb]
-            };
-            if let Some((px, py, pr)) = &prev
+            let x = cell_at(&ad, ar, ac, r, c, &na);
+            let y = cell_at(&bd, br, bc, r, c, &na);
+            if let Some((px, py)) = prev_cell
                 && same_value(px, x)
                 && same_value(py, y)
             {
-                data.push(pr.clone());
+                data.push(data[data.len() - 1].clone());
                 continue;
             }
-            let res = f(x.clone(), y.clone());
-            prev = Some((x.clone(), y.clone(), res.clone()));
-            data.push(res);
+            if r > 0
+                && same_value(cell_at(&ad, ar, ac, r - 1, c, &na), x)
+                && same_value(cell_at(&bd, br, bc, r - 1, c, &na), y)
+            {
+                data.push(data[(r - 1) * cols + c].clone());
+                prev_cell = Some((x, y));
+                continue;
+            }
+            data.push(f(x.clone(), y.clone()));
+            prev_cell = Some((x, y));
         }
     }
     Ev::A(Array { rows, cols, data }, o)
@@ -442,22 +496,45 @@ fn map_n(evs: Vec<Ev>, ctx: &mut dyn Ctx, f: impl Fn(&[Value]) -> Value) -> Ev {
     if func::dense_cells(rows, cols).is_err() {
         return Ev::V(Value::Error(ErrorKind::Num));
     }
-    let pick = |r: usize, c: usize, (n_r, n_c, d): &(usize, usize, Vec<Value>)| -> Value {
-        let rr = if *n_r == 1 { 0 } else { r };
-        let cc = if *n_c == 1 { 0 } else { c };
-        if rr >= *n_r || cc >= *n_c {
-            Value::Error(ErrorKind::NA)
-        } else {
-            d[rr * n_c + cc].clone()
-        }
-    };
-    let mut data = Vec::with_capacity(rows * cols);
+    let na = Value::Error(ErrorKind::NA);
+    let mut data: Vec<Value> = Vec::with_capacity(rows * cols);
     let mut args = Vec::with_capacity(mats.len());
     for r in 0..rows {
+        if r > 0
+            && mats
+                .iter()
+                .all(|(n_r, n_c, d)| row_matches_prev(r, *n_r, *n_c, d))
+        {
+            let prev = (r - 1) * cols;
+            data.extend_from_within(prev..prev + cols);
+            continue;
+        }
         for c in 0..cols {
+            if c > 0
+                && mats.iter().all(|(n_r, n_c, d)| {
+                    same_value(
+                        cell_at(d, *n_r, *n_c, r, c - 1, &na),
+                        cell_at(d, *n_r, *n_c, r, c, &na),
+                    )
+                })
+            {
+                data.push(data[data.len() - 1].clone());
+                continue;
+            }
+            if r > 0
+                && mats.iter().all(|(n_r, n_c, d)| {
+                    same_value(
+                        cell_at(d, *n_r, *n_c, r - 1, c, &na),
+                        cell_at(d, *n_r, *n_c, r, c, &na),
+                    )
+                })
+            {
+                data.push(data[(r - 1) * cols + c].clone());
+                continue;
+            }
             args.clear();
-            for m in &mats {
-                args.push(pick(r, c, m));
+            for (n_r, n_c, d) in &mats {
+                args.push(cell_at(d, *n_r, *n_c, r, c, &na).clone());
             }
             data.push(f(&args));
         }
@@ -811,6 +888,54 @@ pub(crate) mod tests {
         assert_eq!(ev("=SUM({1,2;3,4}*10)", &mut c), n(100.0));
         assert_eq!(ev("=SUM({1,2,3}+{10;20})", &mut c), n(102.0));
         assert_eq!(ev("=SUM(IFERROR({1,0}/{1,0},5))", &mut c), n(6.0));
+    }
+
+    #[test]
+    fn broadcast_memoization_handles_tall_multi_column_and_mismatched_rows() {
+        // Mismatched row heights + alternating multi-column values across all three
+        // map helpers (`map1`, `map2`, `map_n`).
+        let mut c = MockCtx::with(&[
+            ("A1", n(10.0)),
+            ("B1", n(20.0)),
+            ("A2", Value::text("apple")),
+            ("B2", Value::Bool(true)),
+            ("A3", n(3.5)),
+            ("B3", Value::Error(ErrorKind::NA)),
+        ]);
+        // Verify exact row-by-row values across the height boundary (row 2 vs row 3 -> #N/A).
+        let expr = parse("=(A1:B2 & \"-\" & A1:B3)").unwrap();
+        let Outcome::Array(arr) = eval_formula(&expr, &mut c) else {
+            panic!("expected array outcome");
+        };
+        assert_eq!((arr.rows, arr.cols), (3, 2));
+        assert_eq!(
+            arr.data,
+            vec![
+                Value::text("10-10"),
+                Value::text("20-20"),
+                Value::text("apple-apple"),
+                Value::text("TRUE-TRUE"),
+                Value::Error(ErrorKind::NA),
+                Value::Error(ErrorKind::NA),
+            ]
+        );
+
+        // Regression: chained multi-column broadcast over a tall sparse row range
+        // (`2:200000`) previously missed the 1-entry cache on every alternating column.
+        let tall = parse("=080<3&8--2:2-iE2-0--2E14-2:200000&0--2:0086").unwrap();
+        let Outcome::Array(tall_arr) = eval_formula(&tall, &mut c) else {
+            panic!("expected tall array outcome");
+        };
+        assert_eq!(tall_arr.rows, 199_999);
+        assert_eq!(tall_arr.cols, 2);
+        // Col 0 (`A2 = "apple"`) propagates `#VALUE!` left-first; col 1 (`B2 = TRUE`)
+        // evaluates cleanly until row 85 where `2:0086` ends and broadcasts `#N/A`.
+        assert_eq!(tall_arr.data[85 * 2], Value::Error(ErrorKind::Value));
+        assert_eq!(tall_arr.data[85 * 2 + 1], Value::Error(ErrorKind::NA));
+        assert_eq!(
+            tall_arr.data[(tall_arr.rows - 1) * 2 + 1],
+            Value::Error(ErrorKind::NA)
+        );
     }
 
     #[test]
