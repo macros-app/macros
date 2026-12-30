@@ -2117,6 +2117,11 @@ fn pane_header_split_terminal_follows_directory_priority(cx: &mut TestAppContext
             ),
             cx,
         );
+    });
+    // Drain the queued `open-file` command from `perspective-open` before switching to `note.txt`
+    // and splitting, so it doesn't land after `pane_header_split` and replace the active terminal.
+    settle(&ed, cx);
+    ed.update(cx, |e, cx| {
         e.switch_to_doc(make_document(
             "note.txt".into(),
             Some(plain_file.clone()),
