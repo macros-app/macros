@@ -8164,6 +8164,7 @@ mod tests {
                     ServerMsg::TermSnapshot { buf_id, .. } if buf_id == term_buf_id => {
                         got_term = true;
                     }
+                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
                     other => return Err(format!("unexpected batch sub msg: {other:?}")),
                 }
             }
@@ -8177,20 +8178,24 @@ mod tests {
                     query: Some("rust-test".into()),
                 },
             );
-            match read_msg(&mut ws)? {
-                ServerMsg::CommandList {
-                    req_id: 1,
-                    commands,
-                } => {
-                    if !commands.iter().any(|c| {
-                        c.name == "rust-test"
-                            && c.key.as_deref() == Some("C-c C-t")
-                            && c.mode.as_deref() == Some("rust")
-                    }) {
-                        return Err(format!("missing rust-test command: {commands:?}"));
+            loop {
+                match read_msg(&mut ws)? {
+                    ServerMsg::CommandList {
+                        req_id: 1,
+                        commands,
+                    } => {
+                        if !commands.iter().any(|c| {
+                            c.name == "rust-test"
+                                && c.key.as_deref() == Some("C-c C-t")
+                                && c.mode.as_deref() == Some("rust")
+                        }) {
+                            return Err(format!("missing rust-test command: {commands:?}"));
+                        }
+                        break;
                     }
+                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    other => return Err(format!("expected CommandList, got {other:?}")),
                 }
-                other => return Err(format!("expected CommandList, got {other:?}")),
             }
 
             // 4. ListDirectory returns `src` dir then `README.md`, excluding `.env`.
@@ -8201,19 +8206,23 @@ mod tests {
                     path: None,
                 },
             );
-            match read_msg(&mut ws)? {
-                ServerMsg::DirectoryListing {
-                    req_id: 2, entries, ..
-                } => {
-                    if entries.len() != 2
-                        || entries[0].name != "src"
-                        || !entries[0].is_dir
-                        || entries[1].name != "README.md"
-                    {
-                        return Err(format!("unexpected directory listing: {entries:?}"));
+            loop {
+                match read_msg(&mut ws)? {
+                    ServerMsg::DirectoryListing {
+                        req_id: 2, entries, ..
+                    } => {
+                        if entries.len() != 2
+                            || entries[0].name != "src"
+                            || !entries[0].is_dir
+                            || entries[1].name != "README.md"
+                        {
+                            return Err(format!("unexpected directory listing: {entries:?}"));
+                        }
+                        break;
                     }
+                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    other => return Err(format!("expected DirectoryListing, got {other:?}")),
                 }
-                other => return Err(format!("expected DirectoryListing, got {other:?}")),
             }
 
             // 5. TextEdit -> Undo -> Redo on GUI host.
@@ -8227,8 +8236,20 @@ mod tests {
                 },
             );
             // Drain TextDelta + SyntaxHighlights for edit.
-            let _ = read_msg(&mut ws)?;
-            let _ = read_msg(&mut ws)?;
+            let mut got_edit_delta = false;
+            let mut got_edit_hl = false;
+            while !(got_edit_delta && got_edit_hl) {
+                match read_msg(&mut ws)? {
+                    ServerMsg::TextDelta { buf_id, .. } if buf_id == code_buf_id => {
+                        got_edit_delta = true;
+                    }
+                    ServerMsg::SyntaxHighlights { buf_id, .. } if buf_id == code_buf_id => {
+                        got_edit_hl = true;
+                    }
+                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    other => return Err(format!("unexpected edit msg: {other:?}")),
+                }
+            }
 
             send_msg(
                 &mut ws,
@@ -8237,8 +8258,20 @@ mod tests {
                     redo: false,
                 },
             );
-            let _ = read_msg(&mut ws)?; // TextDelta (undo)
-            let _ = read_msg(&mut ws)?; // SyntaxHighlights (undo)
+            let mut got_undo_delta = false;
+            let mut got_undo_hl = false;
+            while !(got_undo_delta && got_undo_hl) {
+                match read_msg(&mut ws)? {
+                    ServerMsg::TextDelta { buf_id, .. } if buf_id == code_buf_id => {
+                        got_undo_delta = true;
+                    }
+                    ServerMsg::SyntaxHighlights { buf_id, .. } if buf_id == code_buf_id => {
+                        got_undo_hl = true;
+                    }
+                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    other => return Err(format!("unexpected undo msg: {other:?}")),
+                }
+            }
 
             send_msg(
                 &mut ws,
@@ -8261,6 +8294,7 @@ mod tests {
                     {
                         got_redo_hl = true;
                     }
+                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
                     other => return Err(format!("unexpected redo msg: {other:?}")),
                 }
             }
