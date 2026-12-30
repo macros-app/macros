@@ -4,7 +4,12 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use rustty::base64;
 use rustty::sixel::{SixelPalette, decode_sixel};
-use rustty::{Iterm2GraphicsState, KittyGraphicsCommand, KittyGraphicsStore, TerminalRgb};
+use rustty::{
+    Cell, CellFlags, CellStyle, GraphemeTable, Iterm2GraphicsState, KITTY_DIACRITICS,
+    KITTY_PLACEHOLDER_CHAR, KittyGraphicsCommand, KittyGraphicsStore, StyleTable, TerminalColor,
+    TerminalRgb, decode_placeholder_cell, diacritic_to_index, index_to_diacritic,
+    is_placeholder_cell, sniff_image_dimensions,
+};
 
 #[derive(Arbitrary, Debug)]
 enum KittyOp {
@@ -55,6 +60,16 @@ enum KittyOp {
         cell_w: u8,
         cell_h: u8,
     },
+    SniffImageHeader(Vec<u8>),
+    UnicodePlaceholder {
+        fg_rgb: Option<(u8, u8, u8)>,
+        fg_palette: Option<u8>,
+        ul_rgb: Option<(u8, u8, u8)>,
+        d1: Option<u16>,
+        d2: Option<u16>,
+        d3: Option<u16>,
+        extra_chars: String,
+    },
     Clear,
 }
 
@@ -64,6 +79,8 @@ fuzz_target!(|ops: Vec<KittyOp>| {
     store.allow_local_transfers = false;
     let mut sixel_palette = SixelPalette::new();
     let mut iterm2 = Iterm2GraphicsState::new();
+    let mut styles = StyleTable::new();
+    let mut graphemes = GraphemeTable::new();
 
     for op in ops.into_iter().take(64) {
         match op {
@@ -209,6 +226,65 @@ fuzz_target!(|ops: Vec<KittyOp>| {
                         grid,
                         cell,
                     );
+                }
+            }
+            KittyOp::SniffImageHeader(bytes) => {
+                let slice = &bytes[..bytes.len().min(4096)];
+                if let Some((w, h)) = sniff_image_dimensions(slice) {
+                    assert!(w > 0 && h > 0, "sniffed image dimensions must be non-zero");
+                }
+            }
+            KittyOp::UnicodePlaceholder {
+                fg_rgb,
+                fg_palette,
+                ul_rgb,
+                d1,
+                d2,
+                d3,
+                extra_chars,
+            } => {
+                let mut style = CellStyle::DEFAULT;
+                style.foreground = if let Some((r, g, b)) = fg_rgb {
+                    TerminalColor::Rgb(r, g, b)
+                } else if let Some(idx) = fg_palette {
+                    TerminalColor::Palette(idx)
+                } else {
+                    TerminalColor::Default
+                };
+                if let Some((r, g, b)) = ul_rgb {
+                    style.underline_color = TerminalColor::Rgb(r, g, b);
+                }
+                let style_id = styles.intern(style);
+
+                let mut cluster = String::new();
+                cluster.push(KITTY_PLACEHOLDER_CHAR);
+                for idx_opt in [d1, d2, d3] {
+                    if let Some(raw_idx) = idx_opt {
+                        let idx = usize::from(raw_idx) % (KITTY_DIACRITICS.len() + 4);
+                        if let Some(ch) = index_to_diacritic(idx) {
+                            assert_eq!(diacritic_to_index(ch), Some(idx));
+                            cluster.push(ch);
+                        }
+                    }
+                }
+                for ch in extra_chars.chars().take(4) {
+                    cluster.push(ch);
+                }
+
+                let cell = if cluster.chars().count() == 1 {
+                    Cell::new(
+                        KITTY_PLACEHOLDER_CHAR as u32,
+                        style_id,
+                        CellFlags::from_bits(0),
+                        0,
+                    )
+                } else {
+                    let gid = graphemes.store(cluster);
+                    Cell::new(gid, style_id, CellFlags::HAS_GRAPHEME, 0)
+                };
+                assert!(is_placeholder_cell(cell, &graphemes));
+                if let Some(dec) = decode_placeholder_cell(cell, &styles, &graphemes) {
+                    assert!(dec.image_id != 0);
                 }
             }
             KittyOp::Clear => {

@@ -1,40 +1,107 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rustty::{ScreenBuffer, Terminal};
+use rustty::{
+    Cell, CellFlags, ClipboardPolicy, GridPoint, ScreenBuffer, Terminal, TerminalCallbacks,
+    TerminalConfiguration,
+};
 
-fn assert_screen_invariants(screen: &ScreenBuffer) {
+fn new_fuzz_terminal(cols: usize, rows: usize, max_scrollback: usize) -> Terminal {
+    Terminal::with_configuration(
+        TerminalConfiguration {
+            cols,
+            rows,
+            max_scrollback,
+            clipboard_policy: ClipboardPolicy::Allow,
+            // Never touch host filesystem paths or POSIX shared memory during fuzzing.
+            allow_file_graphics_transfer: false,
+            ..TerminalConfiguration::default()
+        },
+        TerminalCallbacks::default(),
+    )
+}
+
+fn assert_row_cell_invariants(cells: &[Cell], context: &str, term: &Terminal) {
+    let cols = cells.len();
+    for (c, cell) in cells.iter().enumerate() {
+        if cell.is_wide() {
+            assert!(
+                c + 1 < cols,
+                "wide lead cell at last column {c} of {context} (cols={cols})"
+            );
+            assert!(
+                cells[c + 1].is_wide_spacer(),
+                "wide lead cell at ({context}, {c}) not followed by WIDE_SPACER"
+            );
+        }
+        if cell.is_wide_spacer() {
+            assert!(c > 0, "orphan WIDE_SPACER at col 0 of {context}");
+            assert!(
+                cells[c - 1].is_wide(),
+                "orphan WIDE_SPACER at ({context}, {c}) not preceded by WIDE"
+            );
+        }
+        if cell.is_scaled_lead() {
+            assert!(
+                term.scaled_runs.get(cell.codepoint).is_some(),
+                "SCALED_LEAD at ({context}, {c}) references missing scaled_runs entry {}",
+                cell.codepoint
+            );
+        }
+        if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+            assert!(
+                cell.codepoint > 0 && (cell.codepoint as usize) < term.graphemes.len(),
+                "HAS_GRAPHEME at ({context}, {c}) references out-of-bounds grapheme {}",
+                cell.codepoint
+            );
+        }
+        if cell.hyperlink_id != 0 {
+            assert!(
+                term.hyperlinks.get(cell.hyperlink_id).is_some(),
+                "cell at ({context}, {c}) references missing hyperlink {}",
+                cell.hyperlink_id
+            );
+        }
+        assert!(
+            (cell.style_id as usize) < term.styles.len(),
+            "cell at ({context}, {c}) references out-of-bounds style {}",
+            cell.style_id
+        );
+    }
+}
+
+fn assert_screen_invariants(screen: &ScreenBuffer, label: &str, term: &Terminal) {
     let rows = screen.rows();
     let cols = screen.cols();
-    assert!(rows >= 1, "rows must be >= 1");
-    assert!(cols >= 1, "cols must be >= 1");
+    assert!(rows >= 1, "{label}: rows must be >= 1");
+    assert!(cols >= 1, "{label}: cols must be >= 1");
     assert_eq!(
         screen.lines.len(),
         rows,
-        "viewport line count must equal rows"
+        "{label}: viewport line count must equal rows"
     );
     assert!(
         screen.cursor.row < rows,
-        "cursor.row {} out of bounds for rows {}",
+        "{label}: cursor.row {} out of bounds for rows {}",
         screen.cursor.row,
         rows
     );
     assert!(
         screen.cursor.col < cols,
-        "cursor.col {} out of bounds for cols {}",
+        "{label}: cursor.col {} out of bounds for cols {}",
         screen.cursor.col,
         cols
     );
     assert!(
         screen.scroll_top <= screen.scroll_bottom && screen.scroll_bottom < rows,
-        "invalid vertical scroll margins: {}..={} (rows={})",
+        "{label}: invalid vertical scroll margins: {}..={} (rows={})",
         screen.scroll_top,
         screen.scroll_bottom,
         rows
     );
     assert!(
         screen.scroll_left <= screen.scroll_right && screen.scroll_right < cols,
-        "invalid horizontal scroll margins: {}..={} (cols={})",
+        "{label}: invalid horizontal scroll margins: {}..={} (cols={})",
         screen.scroll_left,
         screen.scroll_right,
         cols
@@ -44,28 +111,24 @@ fn assert_screen_invariants(screen: &ScreenBuffer) {
         assert_eq!(
             row.cells.len(),
             cols,
-            "row {r} cell count {} != cols {cols}",
+            "{label}: row {r} cell count {} != cols {cols}",
             row.cells.len()
         );
-        for (c, cell) in row.cells.iter().enumerate() {
-            if cell.is_wide() {
-                assert!(
-                    c + 1 < cols,
-                    "wide lead cell at last column {c} of row {r} (cols={cols})"
-                );
-                assert!(
-                    row.cells[c + 1].is_wide_spacer(),
-                    "wide lead cell at ({r}, {c}) not followed by WIDE_SPACER"
-                );
-            }
-            if cell.is_wide_spacer() {
-                assert!(c > 0, "orphan WIDE_SPACER at col 0 of row {r}");
-                assert!(
-                    row.cells[c - 1].is_wide(),
-                    "orphan WIDE_SPACER at ({r}, {c}) not preceded by WIDE"
-                );
-            }
-        }
+        assert_row_cell_invariants(&row.cells, label, term);
+    }
+
+    for i in 0..screen.scrollback.len() {
+        let row = screen
+            .scrollback
+            .get(i)
+            .expect("scrollback index within len must exist");
+        assert!(
+            row.cells.len() <= row.logical_cols,
+            "{label}: scrollback row {i} cells len {} > logical_cols {}",
+            row.cells.len(),
+            row.logical_cols
+        );
+        assert_row_cell_invariants(row.cells, label, term);
     }
 }
 
@@ -77,26 +140,14 @@ fuzz_target!(|data: &[u8]| {
 
     // 1. Feed entire slice at once on a compact grid (16x6, scrollback 32) so
     //    wrapping, scrolling, ring eviction, and wide-char boundaries trigger often.
-    let mut bulk = Terminal::new(16, 6, 32);
+    let mut bulk = new_fuzz_terminal(16, 6, 32);
     bulk.feed(data);
 
-    assert_screen_invariants(&bulk.primary_screen);
-    assert_screen_invariants(&bulk.alternate_screen);
+    assert_screen_invariants(&bulk.primary_screen, "primary", &bulk);
+    assert_screen_invariants(&bulk.alternate_screen, "alternate", &bulk);
 
-    // Verify all SCALED_LEAD cells resolve in `scaled_runs`.
-    for row in &bulk.primary_screen.lines {
-        for cell in &row.cells {
-            if cell.is_scaled_lead() {
-                assert!(
-                    bulk.scaled_runs.get(cell.codepoint).is_some(),
-                    "SCALED_LEAD references missing scaled_runs entry {}",
-                    cell.codepoint
-                );
-            }
-        }
-    }
-
-    // Exercise snapshot, placeholder resolution, animation ticking, and table GC.
+    // Exercise snapshot, BiDi visual rows, placeholder resolution, prompt/URL queries,
+    // animation ticking, and table GC.
     let snap_sync = bulk.snapshot(true);
     let snap_live = bulk.snapshot(false);
     let _ = snap_sync.visible_text();
@@ -104,13 +155,20 @@ fuzz_target!(|data: &[u8]| {
     let _ = snap_live.resolve_unicode_placeholders();
     let _ = bulk.visible_text_hash();
     let _ = bulk.next_animation_delay_ms();
+    let _ = bulk.last_command_output();
+    let _ = bulk.prompt_line_indices();
+    let _ = bulk.url_at(GridPoint::new(bulk.active_screen().scrollback.len(), 0));
     for r in 0..snap_live.rows {
         let _ = snap_live.styled_runs_for_row(r, None, None);
+        if let Some(vrow) = snap_live.visual_row(r) {
+            assert_eq!(vrow.cells.len(), snap_live.cols);
+            let _ = snap_live.styled_runs(&vrow, None, None);
+        }
     }
 
     // 2. Differential streaming check: splitting PTY reads at arbitrary boundaries
     //    must produce identical terminal screen state, cursor, and modes.
-    let mut chunked = Terminal::new(16, 6, 32);
+    let mut chunked = new_fuzz_terminal(16, 6, 32);
     let chunk_sizes = [1usize, 2, 3, 5, 1, 7, 13, 1];
     let mut pos = 0usize;
     let mut ci = 0usize;
@@ -150,7 +208,7 @@ fuzz_target!(|data: &[u8]| {
         hash_before_gc,
         "compact_tables altered visible_text_hash"
     );
-    assert_screen_invariants(&bulk.primary_screen);
-    assert_screen_invariants(&bulk.alternate_screen);
+    assert_screen_invariants(&bulk.primary_screen, "primary-gc", &bulk);
+    assert_screen_invariants(&bulk.alternate_screen, "alternate-gc", &bulk);
     let _ = bulk.tick_animations(50);
 });

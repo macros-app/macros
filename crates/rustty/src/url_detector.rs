@@ -226,13 +226,14 @@ impl NfaProgram {
         let mut p = RegexCompiler {
             chars: &chars,
             pos: 0,
+            depth: 0,
             states: Vec::new(),
         };
         let (start, ends) = p.parse_alt()?;
         if p.pos != p.chars.len() {
             return Err(format!("unexpected character at position {}", p.pos));
         }
-        let match_id = p.push(NfaState::Match);
+        let match_id = p.push(NfaState::Match)?;
         p.patch(&ends, match_id);
         Ok(Self {
             states: p.states,
@@ -351,16 +352,22 @@ impl NfaProgram {
 struct RegexCompiler<'a> {
     chars: &'a [char],
     pos: usize,
+    depth: usize,
     states: Vec<NfaState>,
 }
 
 const UNPATCHED: usize = usize::MAX;
+const MAX_REGEX_NESTING_DEPTH: usize = 64;
+const MAX_REGEX_STATES: usize = 4096;
 
 impl<'a> RegexCompiler<'a> {
-    fn push(&mut self, state: NfaState) -> usize {
+    fn push(&mut self, state: NfaState) -> Result<usize, String> {
+        if self.states.len() >= MAX_REGEX_STATES {
+            return Err("regex exceeds maximum complexity".to_string());
+        }
         let id = self.states.len();
         self.states.push(state);
-        id
+        Ok(id)
     }
 
     fn patch(&mut self, outs: &[(usize, bool)], target: usize) {
@@ -390,7 +397,7 @@ impl<'a> RegexCompiler<'a> {
         while self.peek() == Some('|') {
             self.pos += 1;
             let (rhs_start, mut rhs_outs) = self.parse_concat()?;
-            let split = self.push(NfaState::Split(start, rhs_start));
+            let split = self.push(NfaState::Split(start, rhs_start))?;
             start = split;
             outs.append(&mut rhs_outs);
         }
@@ -412,11 +419,14 @@ impl<'a> RegexCompiler<'a> {
                 }
             });
         }
-        Ok(first.unwrap_or_else(|| {
-            // Empty branch: epsilon split to unpatched target.
-            let s = self.push(NfaState::Split(UNPATCHED, UNPATCHED));
-            (s, vec![(s, false), (s, true)])
-        }))
+        match first {
+            Some(frag) => Ok(frag),
+            None => {
+                // Empty branch: epsilon split to unpatched target.
+                let s = self.push(NfaState::Split(UNPATCHED, UNPATCHED))?;
+                Ok((s, vec![(s, false), (s, true)]))
+            }
+        }
     }
 
     fn parse_quantified(&mut self) -> Result<(usize, Vec<(usize, bool)>), String> {
@@ -425,19 +435,19 @@ impl<'a> RegexCompiler<'a> {
             match q {
                 '*' => {
                     self.pos += 1;
-                    let split = self.push(NfaState::Split(start, UNPATCHED));
+                    let split = self.push(NfaState::Split(start, UNPATCHED))?;
                     self.patch(&outs, split);
                     return Ok((split, vec![(split, true)]));
                 }
                 '+' => {
                     self.pos += 1;
-                    let split = self.push(NfaState::Split(start, UNPATCHED));
+                    let split = self.push(NfaState::Split(start, UNPATCHED))?;
                     self.patch(&outs, split);
                     return Ok((start, vec![(split, true)]));
                 }
                 '?' => {
                     self.pos += 1;
-                    let split = self.push(NfaState::Split(start, UNPATCHED));
+                    let split = self.push(NfaState::Split(start, UNPATCHED))?;
                     outs.push((split, true));
                     return Ok((split, outs));
                 }
@@ -454,7 +464,13 @@ impl<'a> RegexCompiler<'a> {
         self.pos += 1;
         match ch {
             '(' => {
-                let inner = self.parse_alt()?;
+                if self.depth >= MAX_REGEX_NESTING_DEPTH {
+                    return Err("regex nesting depth exceeded".to_string());
+                }
+                self.depth += 1;
+                let inner = self.parse_alt();
+                self.depth -= 1;
+                let inner = inner?;
                 if self.peek() != Some(')') {
                     return Err("unclosed '(' in regex".to_string());
                 }
@@ -462,15 +478,15 @@ impl<'a> RegexCompiler<'a> {
                 Ok(inner)
             }
             '^' => {
-                let s = self.push(NfaState::StartAnchor(UNPATCHED));
+                let s = self.push(NfaState::StartAnchor(UNPATCHED))?;
                 Ok((s, vec![(s, false)]))
             }
             '$' => {
-                let s = self.push(NfaState::EndAnchor(UNPATCHED));
+                let s = self.push(NfaState::EndAnchor(UNPATCHED))?;
                 Ok((s, vec![(s, false)]))
             }
             '.' => {
-                let s = self.push(NfaState::Consume(RegexClass::Any, UNPATCHED));
+                let s = self.push(NfaState::Consume(RegexClass::Any, UNPATCHED))?;
                 Ok((s, vec![(s, false)]))
             }
             '[' => self.parse_char_class(),
@@ -488,12 +504,12 @@ impl<'a> RegexCompiler<'a> {
                     'S' => RegexClass::Space(true),
                     other => RegexClass::Literal(other),
                 };
-                let s = self.push(NfaState::Consume(cls, UNPATCHED));
+                let s = self.push(NfaState::Consume(cls, UNPATCHED))?;
                 Ok((s, vec![(s, false)]))
             }
             '*' | '+' | '?' => Err(format!("nothing to repeat before '{ch}'")),
             lit => {
-                let s = self.push(NfaState::Consume(RegexClass::Literal(lit), UNPATCHED));
+                let s = self.push(NfaState::Consume(RegexClass::Literal(lit), UNPATCHED))?;
                 Ok((s, vec![(s, false)]))
             }
         }
@@ -513,7 +529,7 @@ impl<'a> RegexCompiler<'a> {
                 let s = self.push(NfaState::Consume(
                     RegexClass::Set { negated, ranges },
                     UNPATCHED,
-                ));
+                ))?;
                 return Ok((s, vec![(s, false)]));
             }
             let c = self.next_class_char()?;
@@ -614,5 +630,12 @@ mod tests {
 
         // Invalid regex returns Err cleanly without panicking.
         assert!(term.search_regex("(unclosed", false).is_err());
+
+        // Deeply nested parentheses and overly large patterns are rejected safely.
+        let deep = format!("{}a{}", "(".repeat(256), ")".repeat(256));
+        assert!(term.search_regex(&deep, false).is_err());
+
+        let huge = "a*".repeat(MAX_REGEX_STATES);
+        assert!(term.search_regex(&huge, false).is_err());
     }
 }

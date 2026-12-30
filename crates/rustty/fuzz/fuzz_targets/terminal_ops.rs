@@ -2,8 +2,11 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use rustty::base64;
 use rustty::{
-    GridPoint, ScreenBuffer, SelectionMode, Side, Terminal, TerminalSelection, UrlDetector,
+    Cell, CellFlags, ClipboardPolicy, GridPoint, KITTY_PLACEHOLDER_CHAR, ScreenBuffer,
+    SelectionMode, Side, Terminal, TerminalCallbacks, TerminalConfiguration, TerminalSelection,
+    TerminalTheme, UrlDetector, index_to_diacritic,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -59,6 +62,9 @@ enum TermOp {
         respecting_sync: bool,
         offset: Option<u16>,
     },
+    TakeSnapshot {
+        respecting_sync: bool,
+    },
     Select {
         anchor_line: u16,
         anchor_col: u16,
@@ -75,6 +81,26 @@ enum TermOp {
     Search {
         query: String,
         case_sensitive: bool,
+    },
+    SearchRegex {
+        pattern: String,
+        case_sensitive: bool,
+    },
+    UrlAt {
+        line: u16,
+        col: u16,
+    },
+    PromptQueries {
+        row: u16,
+        col: u16,
+    },
+    SetColorScheme(bool),
+    PlaceUnicodePlaceholder {
+        image_id: u16,
+        placement_id: u8,
+        cols: u8,
+        rows: u8,
+        with_diacritics: bool,
     },
     TextRange {
         start: u16,
@@ -96,10 +122,56 @@ struct FuzzProgram {
     init_cols: u8,
     init_rows: u8,
     max_scrollback: u8,
+    ambiguous_width_is_wide: bool,
+    min_contrast_mode: u8,
     ops: Vec<TermOp>,
 }
 
-fn check_screen(screen: &ScreenBuffer) {
+fn check_cells(cells: &[Cell], term: &Terminal) {
+    let cols = cells.len();
+    for (c, cell) in cells.iter().enumerate() {
+        if cell.is_wide() {
+            assert!(
+                c + 1 < cols && cells[c + 1].is_wide_spacer(),
+                "broken wide lead at col {c} with cols={cols}"
+            );
+        }
+        if cell.is_wide_spacer() {
+            assert!(
+                c > 0 && cells[c - 1].is_wide(),
+                "orphan wide spacer at col {c} with cols={cols}"
+            );
+        }
+        if cell.is_scaled_lead() {
+            assert!(
+                term.scaled_runs.get(cell.codepoint).is_some(),
+                "SCALED_LEAD references missing scaled_runs entry {}",
+                cell.codepoint
+            );
+        }
+        if cell.flags.contains(CellFlags::HAS_GRAPHEME) {
+            assert!(
+                cell.codepoint > 0 && (cell.codepoint as usize) < term.graphemes.len(),
+                "HAS_GRAPHEME references out-of-bounds grapheme {}",
+                cell.codepoint
+            );
+        }
+        if cell.hyperlink_id != 0 {
+            assert!(
+                term.hyperlinks.get(cell.hyperlink_id).is_some(),
+                "cell references missing hyperlink {}",
+                cell.hyperlink_id
+            );
+        }
+        assert!(
+            (cell.style_id as usize) < term.styles.len(),
+            "cell references out-of-bounds style {}",
+            cell.style_id
+        );
+    }
+}
+
+fn check_screen(screen: &ScreenBuffer, term: &Terminal) {
     let rows = screen.rows();
     let cols = screen.cols();
     assert!(rows >= 1);
@@ -110,22 +182,17 @@ fn check_screen(screen: &ScreenBuffer) {
     assert!(screen.scroll_top <= screen.scroll_bottom && screen.scroll_bottom < rows);
     assert!(screen.scroll_left <= screen.scroll_right && screen.scroll_right < cols);
 
-    for (r, row) in screen.lines.iter().enumerate() {
+    for row in &screen.lines {
         assert_eq!(row.cells.len(), cols);
-        for (c, cell) in row.cells.iter().enumerate() {
-            if cell.is_wide() {
-                assert!(
-                    c + 1 < cols && row.cells[c + 1].is_wide_spacer(),
-                    "broken wide lead at ({r}, {c}) with cols={cols}"
-                );
-            }
-            if cell.is_wide_spacer() {
-                assert!(
-                    c > 0 && row.cells[c - 1].is_wide(),
-                    "orphan wide spacer at ({r}, {c}) with cols={cols}"
-                );
-            }
-        }
+        check_cells(&row.cells, term);
+    }
+    for i in 0..screen.scrollback.len() {
+        let row = screen
+            .scrollback
+            .get(i)
+            .expect("scrollback row within len must exist");
+        assert!(row.cells.len() <= row.logical_cols);
+        check_cells(row.cells, term);
     }
 }
 
@@ -134,7 +201,27 @@ fuzz_target!(|program: FuzzProgram| {
     let rows = (program.init_rows as usize % 40).max(1);
     let scrollback = program.max_scrollback as usize % 128;
 
-    let mut term = Terminal::new(cols, rows, scrollback);
+    let mut theme = TerminalTheme::default();
+    theme.minimum_contrast_x10 = match program.min_contrast_mode % 3 {
+        1 => 45,
+        2 => 70,
+        _ => 0,
+    };
+
+    let mut term = Terminal::with_configuration(
+        TerminalConfiguration {
+            cols,
+            rows,
+            max_scrollback: scrollback,
+            theme,
+            clipboard_policy: ClipboardPolicy::Allow,
+            // Never touch host filesystem paths or POSIX shared memory during fuzzing.
+            allow_file_graphics_transfer: false,
+            ambiguous_width_is_wide: program.ambiguous_width_is_wide,
+            ..TerminalConfiguration::default()
+        },
+        TerminalCallbacks::default(),
+    );
 
     for op in program.ops.into_iter().take(48) {
         match op {
@@ -179,14 +266,26 @@ fuzz_target!(|program: FuzzProgram| {
                     None => term.snapshot(respecting_sync),
                 };
                 assert_eq!(snap.lines.len(), snap.rows);
+                let _ = snap.dirty_rows();
+                assert_eq!(snap.dirty_row_mask().len(), snap.rows);
                 let _ = snap.resolve_unicode_placeholders();
                 for r in 0..snap.rows {
                     let row_text = snap.row_text(r);
                     let _ = UrlDetector::detect_urls(&row_text, r);
                     let _ = snap.styled_runs_for_row(r, None, None);
+                    if let Some(vrow) = snap.visual_row(r) {
+                        assert_eq!(vrow.cells.len(), snap.cols);
+                        let _ = snap.styled_runs(&vrow, None, None);
+                    }
                     let _ = snap.cell(0, r, false);
                     let _ = snap.hyperlink(0, r);
                 }
+            }
+            TermOp::TakeSnapshot { respecting_sync } => {
+                let snap = term.take_snapshot(respecting_sync);
+                assert_eq!(snap.lines.len(), snap.rows);
+                let _ = snap.dirty_rows();
+                let _ = snap.resolve_unicode_placeholders();
             }
             TermOp::Select {
                 anchor_line,
@@ -228,6 +327,98 @@ fuzz_target!(|program: FuzzProgram| {
                 let total = term.active_screen().total_lines();
                 for m in &matches {
                     assert!(m.line < total, "search match line out of bounds");
+                    assert!(m.length > 0, "search match length must be > 0");
+                }
+            }
+            TermOp::SearchRegex {
+                pattern,
+                case_sensitive,
+            } => {
+                let pat: String = pattern.chars().take(64).collect();
+                if let Ok(matches) = term.search_regex(&pat, case_sensitive) {
+                    let total = term.active_screen().total_lines();
+                    for m in &matches {
+                        assert!(m.line < total, "regex search match line out of bounds");
+                        assert!(m.length > 0, "regex search match length must be > 0");
+                    }
+                }
+            }
+            TermOp::UrlAt { line, col } => {
+                if let Some((url, start, end)) =
+                    term.url_at(GridPoint::new(line as usize, col as usize))
+                {
+                    assert!(!url.is_empty(), "url_at returned empty URL");
+                    assert!(start <= end, "url_at returned inverted column span");
+                }
+            }
+            TermOp::PromptQueries { row, col } => {
+                let prompts = term.prompt_line_indices();
+                let total = term.active_screen().total_lines();
+                for &p in &prompts {
+                    assert!(p < total, "prompt line index out of bounds");
+                    let _ = term.command_start_col_at(p);
+                    let _ = term.command_text_at_row(p);
+                }
+                let _ = term.last_command_output();
+                let _ = term.prompt_input_column_delta(row as usize, col as usize);
+            }
+            TermOp::SetColorScheme(is_dark) => {
+                term.set_color_scheme(is_dark);
+                assert_eq!(term.is_dark_color_scheme(), is_dark);
+            }
+            TermOp::PlaceUnicodePlaceholder {
+                image_id,
+                placement_id,
+                cols: p_cols,
+                rows: p_rows,
+                with_diacritics,
+            } => {
+                let id = u32::from(image_id).max(1);
+                let pid = u32::from(placement_id);
+                let c = (usize::from(p_cols) % 4).max(1);
+                let r = (usize::from(p_rows) % 3).max(1);
+                let pixel_b64 = base64::encode(&[255u8; 16]); // 2x2 RGBA
+                let apc = if pid > 0 {
+                    format!(
+                        "\x1b_Ga=T,f=32,s=2,v=2,i={id},p={pid},U=1,c={c},r={r};{pixel_b64}\x1b\\"
+                    )
+                } else {
+                    format!("\x1b_Ga=T,f=32,s=2,v=2,i={id},U=1,c={c},r={r};{pixel_b64}\x1b\\")
+                };
+                term.feed(apc.as_bytes());
+                let fg_r = (id >> 16) & 0xFF;
+                let fg_g = (id >> 8) & 0xFF;
+                let fg_b = id & 0xFF;
+                let mut seq = format!("\x1b[38;2;{fg_r};{fg_g};{fg_b}m");
+                if pid > 0 {
+                    seq.push_str(&format!("\x1b[58:5:{pid}m"));
+                }
+                for row_i in 0..r {
+                    for col_i in 0..c {
+                        seq.push(KITTY_PLACEHOLDER_CHAR);
+                        if with_diacritics {
+                            if let Some(d_r) = index_to_diacritic(row_i) {
+                                seq.push(d_r);
+                            }
+                            if col_i == 0
+                                && let Some(d_c) = index_to_diacritic(col_i)
+                            {
+                                seq.push(d_c);
+                            }
+                        }
+                    }
+                    seq.push_str("\r\n");
+                }
+                seq.push_str("\x1b[0m");
+                term.feed(seq.as_bytes());
+                let snap = term.snapshot(false);
+                let runs = snap.resolve_unicode_placeholders();
+                for run in runs {
+                    assert!(run.viewport_row < snap.rows);
+                    assert!(run.viewport_col < snap.cols);
+                    assert!(run.columns >= 1);
+                    assert!(run.rows >= 1);
+                    assert!(run.src_w >= 1 && run.src_h >= 1);
                 }
             }
             TermOp::TextRange { start, end } => {
@@ -256,8 +447,8 @@ fuzz_target!(|program: FuzzProgram| {
             }
         }
 
-        check_screen(&term.primary_screen);
-        check_screen(&term.alternate_screen);
+        check_screen(&term.primary_screen, &term);
+        check_screen(&term.alternate_screen, &term);
         assert!(
             term.display_offset() <= term.primary_screen.scrollback.len(),
             "display_offset exceeds scrollback length"
