@@ -56,8 +56,14 @@ impl Default for AsyncEngine {
 }
 
 impl AsyncEngine {
+    /// Sandbox-safe constructor: no host capabilities. See [`Engine::new`].
     pub fn new() -> Self {
         Self::with_config(SandboxConfig::default(), JITTieringConfig::default())
+    }
+
+    /// Full-authority constructor for **trusted** host scripts. See [`Engine::new_unrestricted`].
+    pub fn new_unrestricted() -> Self {
+        Self::with_config(SandboxConfig::unrestricted(), JITTieringConfig::default())
     }
 
     pub fn with_config(sandbox: SandboxConfig, jit_config: JITTieringConfig) -> Self {

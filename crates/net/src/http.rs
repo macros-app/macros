@@ -392,6 +392,24 @@ impl HttpResponse {
         Ok(buf)
     }
 
+    /// Like [`read_to_vec`], but refuses bodies past `max` bytes so a hostile
+    /// origin can't stream an unbounded response into memory.
+    pub fn read_to_vec_capped(mut self, max: usize) -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        // Read one byte past the cap so an exactly-oversized body is detected
+        // rather than silently truncated to `max`.
+        (&mut self.reader)
+            .take(max as u64 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "response body exceeds the size limit",
+            ));
+        }
+        Ok(buf)
+    }
+
     pub fn read_to_string(self) -> io::Result<String> {
         let bytes = self.read_to_vec()?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())

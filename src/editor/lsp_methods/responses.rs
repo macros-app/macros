@@ -43,7 +43,15 @@ impl Editor {
         let mut candidates = Vec::new();
         for loc in &locations {
             let path = lsp::uri_to_path(&loc.uri);
+            // A server-named path outside every running server's workspace is
+            // listed but never read from disk: previews would hand a
+            // malicious server's chosen files to the picker (and leak their
+            // contents into the UI) before the user picks anything.
+            let allowed = PathBuf::from(&path);
             let lines = file_cache.entry(path.clone()).or_insert_with(|| {
+                if !self.server_path_allowed(&allowed) {
+                    return Vec::new();
+                }
                 std::fs::read_to_string(&path)
                     .unwrap_or_default()
                     .lines()
@@ -75,6 +83,11 @@ impl Editor {
     /// file with the target line marked, shown in the Helm preview pane.
     pub(in crate::editor) fn location_preview(&self, loc: &lsp::Location) -> String {
         let path = lsp::uri_to_path(&loc.uri);
+        // Same boundary as the picker: no disk read for server-named paths
+        // outside the workspace roots (or open buffers).
+        if !self.server_path_allowed(&PathBuf::from(&path)) {
+            return String::new();
+        }
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         let lines: Vec<&str> = content.lines().collect();
         let target = loc.start.line;
@@ -104,8 +117,24 @@ impl Editor {
         self.xref_push_marker();
         let path = PathBuf::from(lsp::uri_to_path(&uri));
         let same = self.active.path.as_deref() == Some(path.as_path());
-        if !same && !self.visit_path(&path, || uri.clone(), cx) {
-            return; // unreadable target — stay put (the error was echoed)
+        if !same {
+            // A server-chosen path outside every running server's workspace
+            // (and not an open buffer) is never opened: visiting it would
+            // read the file and `didOpen` its full text back to the server
+            // that named it.
+            if !self.server_path_allowed(&path) {
+                self.echo(
+                    format!(
+                        "Refusing to open {}: outside the language server's workspace",
+                        path.display()
+                    ),
+                    cx,
+                );
+                return;
+            }
+            if !self.visit_path(&path, || uri.clone(), cx) {
+                return; // unreadable target — stay put (the error was echoed)
+            }
         }
         let offset = self.active.buffer.position_to_byte(line, character);
         self.move_to(offset, cx);
@@ -625,7 +654,9 @@ impl Editor {
         }
         let had_edit = action.edit.is_some();
         if let Some(edit) = action.edit {
-            self.apply_workspace_edit(edit, cx);
+            // A code action comes from the server: its edit targets are bound
+            // by the same workspace boundary as applyEdit/rename.
+            self.apply_server_workspace_edit(edit, cx);
         }
         if let Some((command, arguments)) = action.command {
             self.lsp_execute_command(command, arguments, cx);

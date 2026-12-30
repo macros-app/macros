@@ -173,20 +173,43 @@ pub fn to_json(rows: &[Vec<String>], header: bool, first_col: usize) -> String {
     out
 }
 
-/// RFC 4180 CSV: fields holding a comma, quote, or line break are quoted.
+/// Whether a spreadsheet would evaluate `value` as a formula when the file is
+/// opened: a leading `=`, `@`, or a `+`/`-` that doesn't start a plain signed
+/// number. Callers neutralize with a leading apostrophe — the standard "this
+/// is text" marker Excel and LibreOffice honor (CWE-1236).
+pub(crate) fn formula_risky(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some('=') | Some('@') => true,
+        Some(sign @ ('+' | '-')) => {
+            let rest = &value[sign.len_utf8()..];
+            !(rest.is_empty() || rest.parse::<f64>().is_ok())
+        }
+        _ => false,
+    }
+}
+
+/// RFC 4180 CSV: fields holding a comma, quote, or line break are quoted, and
+/// fields a spreadsheet would evaluate as formulas are neutralized with a
+/// leading apostrophe.
 pub fn to_csv(rows: &[Vec<String>]) -> String {
     to_delimited(rows, ',')
 }
 
 /// Rows joined by `delim`, one per line; a field holding the delimiter, a
 /// quote, or a line break is quoted, its quotes doubled (RFC 4180, and how
-/// Excel copies cells as tab-separated text).
+/// Excel copies cells as tab-separated text). A field starting with `=`, `@`,
+/// or a formula-like `+`/`-` is prefixed with `'` so hostile cell content
+/// from an imported document can't execute in the app that opens the export.
 pub fn to_delimited(rows: &[Vec<String>], delim: char) -> String {
     let mut out = String::new();
     for row in rows {
         for (i, v) in row.iter().enumerate() {
             if i > 0 {
                 out.push(delim);
+            }
+            if formula_risky(v) {
+                out.push('\'');
             }
             if v.contains([delim, '"', '\n', '\r']) {
                 out.push('"');
@@ -293,6 +316,14 @@ mod tests {
             to_csv(&block(&[&["a,b", "say \"hi\""]])),
             "\"a,b\",\"say \"\"hi\"\"\"\n"
         );
+    }
+
+    #[test]
+    fn grid_export_csv_neutralizes_formula_cells() {
+        // Plain numbers and placeholders are data; formula-looking cells get a
+        // leading apostrophe so the recipient's app doesn't evaluate them.
+        let rows = block(&[&["-5", "+1", "-"], &["=cmd", "+cmd", "@cmd"]]);
+        assert_eq!(to_csv(&rows), "-5,+1,-\n'=cmd,'+cmd,'@cmd\n");
     }
 
     #[test]

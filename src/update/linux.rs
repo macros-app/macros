@@ -6,10 +6,20 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use super::download;
+
 /// Where our `.deb` / `.rpm` installs the binary (see `nfpm.yaml`).
 const INSTALLED_BIN: &str = "/usr/bin/macros";
 /// The package name in `nfpm.yaml`.
 const PACKAGE_NAME: &str = "macros";
+
+/// Ed25519 public key (64 hex chars) that the `.sig` sidecar of a Linux
+/// update artifact must verify against — the release pipeline embeds it via
+/// `MACROS_RELEASE_SIGNING_PUBKEY` (compare `cargo:rustc-env`). When unset
+/// (local builds, and releases before signing was introduced), the Linux
+/// self-update keeps its historical same-origin SHA-256 verification only;
+/// the macOS and Windows arms pin Team ID / Authenticode independently.
+const RELEASE_PUBKEY_HEX: Option<&str> = option_env!("MACROS_RELEASE_SIGNING_PUBKEY");
 
 #[derive(Clone, Copy)]
 pub enum Package {
@@ -66,6 +76,55 @@ pub(super) fn dpkg_owner_is_ours(output: &str) -> bool {
                 .split(", ")
                 .any(|o| o.split(':').next() == Some(PACKAGE_NAME))
         })
+    })
+}
+
+/// Verify `sig` (64 ed25519 bytes) over `artifact` with `pubkey`. Pure, so
+/// tests can exercise the crypto path without network or an embedded key.
+fn verify_signature(pubkey: &[u8], artifact: &[u8], sig: &[u8]) -> Result<(), String> {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+
+    UnparsedPublicKey::new(&ED25519, pubkey)
+        .verify(artifact, sig)
+        .map_err(|_| {
+            "the update package's signature is missing or invalid — refusing to \
+             install it; install the new version from the downloads page instead"
+                .to_string()
+        })
+}
+
+/// Verify the ed25519 signature of the downloaded package against the
+/// embedded release key before anything runs as root. A same-origin SHA-256
+/// sidecar (see `download::fetch_sha256`) doesn't help when the update origin
+/// itself is compromised, so the artifact must additionally be signed by the
+/// release key; the `.sig` sidecar can sit on the compromised origin freely —
+/// it's worthless without the private key. No-op while no key is embedded.
+pub fn verify_artifact_signature(url: &str, file: &Path) -> Result<(), String> {
+    let Some(hex) = RELEASE_PUBKEY_HEX else {
+        // Fail-loud, not fail-open: a release build without an embedded key
+        // silently downgrades to checksum-only verification, indistinguishable
+        // from a legacy release. Make the downgrade visible at runtime so a
+        // pipeline regression (missing/renamed env var) is noticeable.
+        if cfg!(not(debug_assertions)) {
+            eprintln!(
+                "warning: this release build has no MACROS_RELEASE_SIGNING_PUBKEY — \
+                 Linux self-update falls back to checksum-only verification"
+            );
+        }
+        return Ok(());
+    };
+    let key: [u8; 32] = crate::util::hex_decode(hex.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| {
+            "MACROS_RELEASE_SIGNING_PUBKEY is not 64 hex chars — release build \
+             misconfiguration; refusing to self-update"
+                .to_string()
+        })?;
+    let sig = download::fetch_signature(url)?;
+    let artifact = std::fs::read(file).map_err(|e| format!("reading downloaded package: {e}"))?;
+    verify_signature(&key, &artifact, &sig).inspect_err(|_msg| {
+        let _ = std::fs::remove_file(file);
     })
 }
 
@@ -127,4 +186,54 @@ pub fn relaunch() -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("spawning relaunch helper: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_is_a_noop_until_a_release_key_is_embedded() {
+        if RELEASE_PUBKEY_HEX.is_some() {
+            // A signing key was baked into this build (release CI); the
+            // no-op path doesn't apply and there's nothing to assert here.
+            return;
+        }
+        // Without an embedded key the Linux arm keeps its historical
+        // checksum-only behavior, exactly like pre-signing releases.
+        let artifact = std::env::temp_dir().join(format!("macros-sig-test-{}", std::process::id()));
+        std::fs::write(&artifact, b"not really a package").unwrap();
+        let res = verify_artifact_signature("https://macros.dev/fake.deb", &artifact);
+        let _ = std::fs::remove_file(&artifact);
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn signature_verification_rejects_tampered_or_foreign_artifacts() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let key_pair =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        let pubkey = key_pair.public_key().as_ref();
+        let artifact = b"macros .deb bytes";
+        let good_sig = key_pair.sign(artifact);
+
+        // The genuine signature over the genuine artifact verifies.
+        assert!(verify_signature(pubkey, artifact, good_sig.as_ref()).is_ok());
+        // One flipped byte in the artifact breaks it.
+        assert!(verify_signature(pubkey, b"macros .deb bytEz", good_sig.as_ref()).is_err());
+        // A different keypair rejects the signature...
+        let other =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        assert!(
+            verify_signature(other.public_key().as_ref(), artifact, good_sig.as_ref()).is_err()
+        );
+        // ...and so does a truncated or empty signature.
+        assert!(verify_signature(pubkey, artifact, &good_sig.as_ref()[..63]).is_err());
+        assert!(verify_signature(pubkey, artifact, &[]).is_err());
+    }
 }

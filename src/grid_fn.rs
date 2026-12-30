@@ -211,7 +211,10 @@ fn run(
     ready: Sender<()>,
 ) {
     let _shutdown = ShutdownOnDrop(watch.clone());
-    let mut engine = Engine::new();
+    // Grid custom functions are authored by the local user (like init.scm), a trusted
+    // host-script context; the sandboxed `Engine::new` default would deny them stdlib
+    // capabilities they legitimately use.
+    let mut engine = Engine::new_unrestricted();
     *controller.lock().unwrap() = engine.cancellation_token();
     let _ = ready.send(());
     while let Ok(job) = jobs.recv() {

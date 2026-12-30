@@ -1115,7 +1115,7 @@ fn build_nullary() -> Vec<(&'static str, EditorCommand, &'static str)> {
 /// the engine thread (the engine is `!Send`).
 pub(crate) fn build_engine(shared: &EngineShared) -> (Engine, Vec<String>) {
     let EngineShared { queue, .. } = shared;
-    let mut engine = Engine::new();
+    let mut engine = Engine::new_unrestricted();
     let mut names: Vec<String> = Vec::new();
     let mut api: Vec<ApiEntry> = Vec::new();
     // Filled once registration finishes; `api-reference` reads it lazily.

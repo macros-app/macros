@@ -1744,6 +1744,11 @@ struct LspServer {
     exited: bool,
     /// URIs we've sent `didOpen` for to this server.
     open: HashSet<String>,
+    /// The workspace root the server was started against (`None` for the
+    /// in-process builtin). Server-initiated flows may only touch files under
+    /// a running server's root (or already-open buffers) — see
+    /// [`Editor::server_path_allowed`].
+    root: Option<PathBuf>,
     versions: HashMap<String, i32>,
     /// The in-flight completion request, if any.
     pending_completion: Option<PendingCompletion>,

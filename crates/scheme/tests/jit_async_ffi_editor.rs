@@ -269,7 +269,8 @@ impl UserData for EditorBuffer {
 
 #[test]
 fn ergonomic_ffi_userdata_gc_rooted_callbacks_and_introspection() {
-    let mut engine = Engine::new();
+    // Trusted host-script context (FFI editor bridge, stdio capture).
+    let mut engine = Engine::new_unrestricted();
 
     // Typed register_fn (infallible + fallible Result)
     engine

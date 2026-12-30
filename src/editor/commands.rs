@@ -1974,10 +1974,13 @@ impl Editor {
                         return None;
                     }
                     if let Some((id, lvl)) = t.rsplit_once(':') {
-                        let access = match lvl {
-                            "ro" | "read-only" => AccessLevel::ReadOnly,
+                        let access = match lvl.to_ascii_lowercase().as_str() {
+                            "ro" | "read-only" | "readonly" => AccessLevel::ReadOnly,
                             "owner" => AccessLevel::Owner,
-                            _ => AccessLevel::ReadWrite,
+                            // Fail closed: an unrecognized suffix (":RO", a
+                            // typo, a trailing ':') must never silently widen
+                            // to read-write — degrade to read-only instead.
+                            _ => AccessLevel::ReadOnly,
                         };
                         Some((id.to_string(), access))
                     } else {

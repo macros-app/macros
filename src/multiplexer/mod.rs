@@ -39,6 +39,7 @@ pub use multiplexer_protocol::{
     AccessLevel, BufferId, BufferKind, ClientId, HOST_CLIENT_ID, MAX_EDIT_BYTES, MAX_UPLOAD_BYTES,
     PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, PeerPermissions, TerminalResizePolicy,
 };
+
 pub use tailnet::fs::{
     constant_time_eq, random_hex, write_bytes_atomic_private, write_json_atomic,
 };

@@ -669,7 +669,9 @@ fn main() {
             }
         }
     } else {
-        Engine::with_config(SandboxConfig::default(), jit_cfg)
+        // Interactive developer REPL running the user's own code: trusted host
+        // context. Use --sandbox <policy.json> for a restricted engine.
+        Engine::with_config(SandboxConfig::unrestricted(), jit_cfg)
     };
 
     if let Some(expr) = eval_expr {

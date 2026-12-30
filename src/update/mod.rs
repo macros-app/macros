@@ -269,6 +269,9 @@ pub fn install(
 
     let expected = fetch_sha256(url)?;
     download_verified(url, &expected, &dest, on_progress)?;
+    // Artifact-level signature check (mirror of the macOS Team-ID and
+    // Windows Authenticode pins): the package is about to run as root.
+    linux::verify_artifact_signature(url, &dest)?;
     let result = linux::install_package(kind, &dest);
     let _ = std::fs::remove_file(&dest);
     result?;

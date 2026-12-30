@@ -266,12 +266,14 @@ impl Terminal {
     }
 
     pub fn new(cols: usize, rows: usize, max_scrollback: usize) -> Self {
+        // Inherits the `WriteOnly` clipboard policy: terminal output can write the
+        // clipboard but never read it. Hosts that want read access must set
+        // `ClipboardPolicy::Allow` explicitly in a `TerminalConfiguration`.
         Self::with_configuration(
             TerminalConfiguration {
                 cols,
                 rows,
                 max_scrollback,
-                clipboard_policy: ClipboardPolicy::Allow,
                 ..TerminalConfiguration::default()
             },
             TerminalCallbacks::default(),

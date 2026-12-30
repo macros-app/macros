@@ -4892,6 +4892,7 @@ dependencies = [
  "raw-window-handle",
  "rcgen",
  "regex",
+ "ring",
  "ropey",
  "rusqlite",
  "rustc-hash 2.1.5",

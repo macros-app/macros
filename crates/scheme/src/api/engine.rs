@@ -30,8 +30,17 @@ impl Default for Engine {
 }
 
 impl Engine {
+    /// Sandbox-safe constructor: no host capabilities (file, network, environment,
+    /// clock, stdio are all denied). Use this default whenever scripts may be
+    /// untrusted; trusted hosts must opt in with [`Engine::new_unrestricted`].
     pub fn new() -> Self {
         Self::with_config(SandboxConfig::default(), JITTieringConfig::default())
+    }
+
+    /// Full-authority constructor for **trusted** host scripts. Grants file, network,
+    /// environment, clock, and stdio capabilities with no resource limits.
+    pub fn new_unrestricted() -> Self {
+        Self::with_config(SandboxConfig::unrestricted(), JITTieringConfig::default())
     }
 
     pub fn with_config(sandbox: SandboxConfig, jit_config: JITTieringConfig) -> Self {

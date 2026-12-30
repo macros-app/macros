@@ -328,12 +328,16 @@ pub struct SandboxConfig {
 }
 
 impl Default for SandboxConfig {
+    /// Deny-by-default: no host capabilities. This is the security invariant for any
+    /// embedding that constructs a configuration without stating its intent — use
+    /// [`SandboxConfig::strict`] for resource bounds or [`SandboxConfig::unrestricted`]
+    /// for fully trusted scripts.
     fn default() -> Self {
         Self {
             instruction_limit: None,
             max_heap_bytes: None,
             max_call_depth: 4096,
-            capabilities: SandboxCapabilities::ALL,
+            capabilities: SandboxCapabilities::SANDBOXED,
             filesystem: FilesystemPolicy::default(),
             environment: EnvironmentPolicy::default(),
             modules: ModulePolicy::default(),
@@ -369,6 +373,22 @@ impl SandboxConfig {
                 max_response_bytes: Some(10 * 1024 * 1024),
                 timeout_seconds: 30.0,
             },
+        }
+    }
+
+    /// Full-authority preset for **trusted** host scripts (file, network, environment,
+    /// clock, stdio; no resource limits). This was the historical `Default`; it must be
+    /// requested explicitly so an embedding can never fail open by accident.
+    pub fn unrestricted() -> Self {
+        Self {
+            instruction_limit: None,
+            max_heap_bytes: None,
+            max_call_depth: 4096,
+            capabilities: SandboxCapabilities::ALL,
+            filesystem: FilesystemPolicy::default(),
+            environment: EnvironmentPolicy::default(),
+            modules: ModulePolicy::default(),
+            network: NetworkPolicy::default(),
         }
     }
 

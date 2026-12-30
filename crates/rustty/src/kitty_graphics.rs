@@ -22,6 +22,23 @@ const MAX_ANIMATION_DIM: usize = 4096;
 /// Default frame gap in milliseconds when `z=0` on an active animation frame.
 const DEFAULT_FRAME_GAP_MS: u64 = 40;
 
+/// Cap on the reassembled base64 of one chunked upload (32 MiB ≈ 24 MiB
+/// decoded). The VT parser already caps a single APC payload at 16 MiB, so any
+/// legitimate image fits; a client dribbling endless `m=1` chunks hits this and
+/// the transfer is abandoned instead of growing the buffer forever.
+const MAX_PENDING_BASE64_CHARS: usize = 32 << 20;
+
+/// Cap on the sum of decoded image bytes kept in the store (256 MiB). New
+/// uploads evict the oldest images (lowest revision) to make room.
+const MAX_TOTAL_IMAGE_BYTES: usize = 256 << 20;
+
+/// Cap on stored image ids. Oldest uploads are evicted with the same rule as
+/// the byte budget.
+const MAX_IMAGES: usize = 64;
+
+/// Cap on active placements. Pushing past the cap drops the oldest placement.
+const MAX_PLACEMENTS: usize = 4096;
+
 /// Playback state of an animated [`KittyImage`] (`a=a,s=1|2|3`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -430,6 +447,12 @@ impl KittyGraphicsCommand {
 
 /// Manages chunked Kitty Graphics Protocol uploads, decoded images, and active viewport placements
 /// (also backing iTerm2 `OSC 1337` inline images).
+///
+/// Every store is bounded: terminal output is attacker-influenced (any program
+/// running in the pane, or a remote multiplexer peer's forwarded output), so a
+/// runaway client must not be able to exhaust editor memory. See
+/// [`MAX_PENDING_BASE64_CHARS`], [`MAX_TOTAL_IMAGE_BYTES`], [`MAX_IMAGES`] and
+/// [`MAX_PLACEMENTS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KittyGraphicsStore {
     pub images: HashMap<u32, KittyImage>,
@@ -453,7 +476,10 @@ impl KittyGraphicsStore {
         Self {
             images: HashMap::new(),
             placements: Vec::new(),
-            allow_local_transfers: true,
+            // Secure default: `t=f`/`t=t`/`t=s` local transfers are opt-in. Terminal
+            // output is untrusted (any pane program can emit these sequences), and in
+            // the multiplexer the host reads files on behalf of remote peers.
+            allow_local_transfers: false,
             next_auto_id: 1,
             next_revision: 1,
             pending_command: None,
@@ -514,8 +540,15 @@ impl KittyGraphicsStore {
             if self.pending_command.is_none() {
                 self.pending_base64 = cmd.base64_payload.clone();
                 self.pending_command = Some(cmd.clone());
-            } else if self.pending_base64.len() < MAX_IMAGE_PAYLOAD_BYTES * 2 {
+            } else {
                 self.pending_base64.push_str(&cmd.base64_payload);
+            }
+            if self.pending_base64.len() > MAX_PENDING_BASE64_CHARS {
+                // Over-budget transfer: abandon it rather than grow without
+                // bound. A later `m=1` simply starts a fresh (capped) transfer.
+                self.pending_command = None;
+                self.pending_base64.clear();
+                return GraphicsCommandOutcome::default();
             }
             if cmd.more_chunks {
                 return GraphicsCommandOutcome::default();
@@ -575,7 +608,7 @@ impl KittyGraphicsStore {
         };
         let id = self.alloc_auto_id();
         let rev = self.alloc_revision();
-        self.images.insert(
+        let stored = self.insert_image_bounded(
             id,
             KittyImage {
                 id,
@@ -594,7 +627,11 @@ impl KittyGraphicsStore {
                 elapsed_ms: 0,
             },
         );
-        self.placements.push(KittyImagePlacement {
+        if !stored {
+            // Individually over-budget image: dropped instead of stored.
+            return id;
+        }
+        self.push_or_replace_placement(KittyImagePlacement {
             image_id: id,
             placement_id: 0,
             row: cursor_row,
@@ -692,6 +729,40 @@ impl KittyGraphicsStore {
             min_delay = Some(min_delay.map_or(rem, |m| m.min(rem)));
         }
         min_delay
+    }
+
+    /// Insert an image, evicting the oldest uploads (lowest revision) when the
+    /// count or byte budget would be exceeded. An individually over-budget
+    /// image is dropped instead of inserted (the invariant is local, not
+    /// dependent on the parser's payload cap). Evicted images' placements are
+    /// dropped with them, so no placement references a missing image. Returns
+    /// whether the image was stored.
+    fn insert_image_bounded(&mut self, id: u32, image: KittyImage) -> bool {
+        if image.data.len() > MAX_TOTAL_IMAGE_BYTES {
+            return false;
+        }
+        self.images.insert(id, image);
+        loop {
+            let total: usize = self.images.values().map(|i| i.data.len()).sum();
+            if self.images.len() <= MAX_IMAGES && total <= MAX_TOTAL_IMAGE_BYTES {
+                break;
+            }
+            // Evict the lowest-revision (oldest) image; the new image is
+            // always within budget on its own, so this loop terminates with
+            // it still present.
+            let oldest = self
+                .images
+                .values()
+                .min_by_key(|i| i.revision)
+                .map(|i| i.id)
+                .expect("bounded store evicted from an empty store");
+            if oldest == id {
+                break;
+            }
+            self.images.remove(&oldest);
+            self.placements.retain(|p| p.image_id != oldest);
+        }
+        true
     }
 
     fn alloc_auto_id(&mut self) -> u32 {
@@ -844,7 +915,7 @@ impl KittyGraphicsStore {
                     self.alloc_auto_id()
                 };
                 let rev = self.alloc_revision();
-                self.images.insert(
+                let stored = self.insert_image_bounded(
                     assigned_id,
                     KittyImage {
                         id: assigned_id,
@@ -865,7 +936,7 @@ impl KittyGraphicsStore {
                 );
 
                 let mut cursor_advance = None;
-                if cmd.action == 'T' {
+                if cmd.action == 'T' && stored {
                     self.push_or_replace_placement(KittyImagePlacement {
                         image_id: assigned_id,
                         placement_id: cmd.placement_id,
@@ -895,6 +966,20 @@ impl KittyGraphicsStore {
                             cell_px,
                         );
                     }
+                }
+                if cmd.action == 'T' && !stored {
+                    // The image was dropped as over-budget; don't answer OK.
+                    return GraphicsCommandOutcome {
+                        reply: (cmd.quiet < 2).then(|| {
+                            format_reply(
+                                assigned_id,
+                                cmd.image_number,
+                                cmd.placement_id,
+                                "ERROR:image exceeds the terminal's memory budget",
+                            )
+                        }),
+                        cursor_advance: None,
+                    };
                 }
                 // Per the Kitty Graphics Protocol spec, terminals must not send
                 // a response when the client supplied neither `i=` nor `I=`.
@@ -1291,10 +1376,15 @@ impl KittyGraphicsStore {
         }
     }
 
+    /// Push a placement, replacing a same-id placement, and dropping the
+    /// oldest placement past [`MAX_PLACEMENTS`].
     fn push_or_replace_placement(&mut self, pl: KittyImagePlacement) {
         if pl.placement_id != 0 {
             self.placements
                 .retain(|p| !(p.image_id == pl.image_id && p.placement_id == pl.placement_id));
+        }
+        if self.placements.len() >= MAX_PLACEMENTS {
+            self.placements.remove(0);
         }
         self.placements.push(pl);
     }
@@ -1481,6 +1571,12 @@ impl KittyGraphicsStore {
                     return Err("EACCES:file transfer disabled");
                 }
                 let path = parse_safe_path(&decoded_payload)?;
+                // `t=f` may only read files in the temp area with the protocol's
+                // marker name — the same policy as `t=t` — never an arbitrary
+                // absolute path chosen by terminal output.
+                if !is_allowed_kitty_temp_file(&path) {
+                    return Err("EACCES:path outside allowed temp directory");
+                }
                 read_regular_file_bounded(&path, cmd.data_offset, cmd.data_size)
             }
             KittyTransmissionMedium::TempFile => {
@@ -1488,9 +1584,11 @@ impl KittyGraphicsStore {
                     return Err("EACCES:file transfer disabled");
                 }
                 let path = parse_safe_path(&decoded_payload)?;
-                let is_valid_temp = is_allowed_kitty_temp_file(&path);
+                if !is_allowed_kitty_temp_file(&path) {
+                    return Err("EACCES:path outside allowed temp directory");
+                }
                 let data = read_regular_file_bounded(&path, cmd.data_offset, cmd.data_size);
-                if is_valid_temp {
+                if data.is_ok() {
                     let _ = std::fs::remove_file(&path);
                 }
                 data
@@ -1852,5 +1950,93 @@ fn composite_rgba_rect(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feed an APC command string (base64 body already in place).
+    fn feed(store: &mut KittyGraphicsStore, apc: &str, row: usize) {
+        let payload = format!("G{apc}");
+        if let Some(cmd) = KittyGraphicsCommand::parse(payload.as_bytes()) {
+            store.process_on_screen(cmd, row, 0, false, 0);
+        }
+    }
+
+    #[test]
+    fn unbounded_chunked_upload_hits_the_pending_cap() {
+        let mut store = KittyGraphicsStore::new();
+        // 16 MiB base64 per APC string is the parser cap; two full chunks sit
+        // exactly at the 32 MiB reassembly budget, a third must trip it.
+        let chunk = "A".repeat(16 << 20);
+        feed(&mut store, &format!("f=24,s=1,v=1,m=1;{chunk}"), 0);
+        assert!(store.pending_command.is_some());
+        feed(&mut store, &format!("m=1;{chunk}"), 0);
+        assert_eq!(store.pending_base64.len(), MAX_PENDING_BASE64_CHARS);
+        feed(&mut store, &format!("m=1;{chunk}"), 0);
+        assert!(store.pending_command.is_none());
+        assert!(store.pending_base64.is_empty());
+        // A later chunk starts a fresh, bounded transfer rather than resuming.
+        feed(&mut store, &format!("m=1;{chunk}"), 0);
+        assert!(store.pending_command.is_some());
+        assert!(store.pending_base64.len() <= MAX_PENDING_BASE64_CHARS);
+    }
+
+    #[test]
+    fn image_store_evicts_oldest_when_over_budget() {
+        let mut store = KittyGraphicsStore::new();
+        // Each upload is 1 KiB decoded; the count cap (64) fires first.
+        for i in 0..80u32 {
+            let body = base64::encode(&vec![0u8; 1024]);
+            feed(
+                &mut store,
+                &format!("f=24,s=1,v=1,i={},q=2;{body}", i + 1),
+                0,
+            );
+        }
+        assert_eq!(store.images.len(), MAX_IMAGES);
+        // The oldest ids (1..=16) were evicted; the newest remain.
+        assert!(!store.images.contains_key(&1));
+        assert!(store.images.contains_key(&80));
+        // Byte budget in isolation: 40 × 7 MiB = 280 MiB trips the 256 MiB
+        // cap while staying under the 64-count cap, so the byte check (not
+        // the count check) is what the assertions below exercise.
+        for i in 0..40u32 {
+            let body = base64::encode(&vec![0u8; 7 << 20]);
+            feed(
+                &mut store,
+                &format!("f=24,s=1,v=1,i={},q=2;{body}", 100 + i),
+                0,
+            );
+        }
+        let total: usize = store.images.values().map(|i| i.data.len()).sum();
+        assert!(total <= MAX_TOTAL_IMAGE_BYTES);
+        assert!(store.images.len() < MAX_IMAGES); // count cap never bound here
+        assert!(!store.images.contains_key(&100)); // oldest of this run gone
+        assert!(store.images.contains_key(&139)); // newest stays
+    }
+
+    #[test]
+    fn placements_are_capped_and_evicted_oldest_first() {
+        let mut store = KittyGraphicsStore::new();
+        let body = base64::encode(&[0u8; 16]);
+        // Upload the image once (`a=t`), then place it repeatedly (`a=p`):
+        // without an explicit action the default is transmit-only, which
+        // creates no placement.
+        feed(&mut store, &format!("a=t,f=24,s=1,v=1,i=1,q=2;{body}"), 0);
+        for i in 0..(MAX_PLACEMENTS + 10) {
+            feed(&mut store, &format!("a=p,i=1,p={},q=2", i + 1), i);
+        }
+        assert_eq!(store.placements.len(), MAX_PLACEMENTS);
+        // Oldest placements were dropped, so the first pushed placement id is gone.
+        assert!(!store.placements.iter().any(|p| p.placement_id == 1));
+        assert!(
+            store
+                .placements
+                .iter()
+                .any(|p| p.placement_id == MAX_PLACEMENTS as u32 + 10)
+        );
     }
 }

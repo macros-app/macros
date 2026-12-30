@@ -81,6 +81,7 @@ impl Editor {
 
         // `"builtin"` selects the in-process Steel/Scheme server; anything else
         // is a shell command for an external server (the usual case).
+        let mut server_root = None;
         let started = if is_builtin_lsp(&command) {
             // Only the editor-aware `macros-scheme` server gets the editor API
             // seeded; the plain `scheme` server stays a vanilla interpreter.
@@ -102,6 +103,7 @@ impl Editor {
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
             let init_options = self.lsp_init_options.get(&language).cloned();
+            server_root = Some(root.clone());
             LspClient::start_with_options(&command, &root, &env, init_options)
                 .map(|(c, rx)| (Box::new(c) as Box<dyn LanguageServer>, rx))
         };
@@ -143,6 +145,7 @@ impl Editor {
                 exited: false,
                 caps: lsp::ServerCapabilities::default(),
                 open: HashSet::new(),
+                root: server_root,
                 versions: HashMap::new(),
                 pending_completion: None,
                 pending: HashMap::new(),
@@ -382,6 +385,80 @@ impl Editor {
         }
     }
 
+    /// The workspace roots server-initiated flows may touch: the union of the
+    /// roots the running external servers were started against. Falls back to
+    /// the process working directory while only the in-process builtin (which
+    /// has no root of its own) is running.
+    fn server_workspace_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .servers
+            .values()
+            .filter_map(|s| s.root.clone())
+            .collect();
+        if roots.is_empty() {
+            roots = std::env::current_dir().into_iter().collect();
+        }
+        roots
+    }
+
+    /// Whether `path`, resolved from a server-supplied URI, may be read from
+    /// disk or written by a server-initiated flow (navigation targets,
+    /// `workspace/applyEdit`, rename, code actions). It must be an open buffer
+    /// — the server already knows those — or inside a running server's
+    /// workspace root. `file_identity` canonicalizes, so `..`, percent-encoded
+    /// and symlink spellings can't dodge the check, and a
+    /// `file://host/…` authority can't smuggle in a path outside it. A
+    /// malicious or compromised language server is otherwise one
+    /// `workspace/applyEdit` away from planting edits in `~/.bashrc` or
+    /// exfiltrating any readable file via a didOpen echo.
+    pub(super) fn server_path_allowed(&self, path: &Path) -> bool {
+        let identity = super::buffers::file_identity(path);
+        if self.is_visiting(&identity) {
+            return true;
+        }
+        self.server_workspace_roots()
+            .iter()
+            .any(|root| identity.starts_with(root))
+    }
+
+    /// Apply a server-initiated workspace edit (from `workspace/applyEdit`, a
+    /// rename response, or a code action): first drop every target the server
+    /// may not touch, reporting each refusal, then apply the rest. Returns the
+    /// per-target failures (refusals included) so the server's
+    /// `applied: false` answer reflects them.
+    pub(super) fn apply_server_workspace_edit(
+        &mut self,
+        edit: lsp::WorkspaceEdit,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let (allowed, refused): (Vec<_>, Vec<_>) = edit
+            .changes
+            .into_iter()
+            .partition(|(uri, _)| self.server_path_allowed(&PathBuf::from(lsp::uri_to_path(uri))));
+        let mut failed: Vec<String> = refused
+            .iter()
+            .map(|(uri, _)| format!("{uri}: outside the language server's workspace"))
+            .collect();
+        if !refused.is_empty() {
+            self.echo(
+                format!(
+                    "Refused {} edit target(s) outside the workspace: {}",
+                    refused.len(),
+                    refused
+                        .iter()
+                        .map(|(uri, _)| uri.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                cx,
+            );
+        }
+        if !allowed.is_empty() {
+            failed.extend(self.apply_workspace_edit(lsp::WorkspaceEdit { changes: allowed }, cx));
+        }
+        failed
+    }
+
     /// Answer a server→client request. `workspace/applyEdit` edits buffers, so
     /// it's handled here; everything else gets the stateless default reply
     /// (`MethodNotFound` for methods we don't implement).
@@ -395,7 +472,7 @@ impl Editor {
     ) {
         if method == "workspace/applyEdit" {
             let edit = lsp::parse_workspace_edit(&params["edit"]);
-            let failed = self.apply_workspace_edit(edit, cx);
+            let failed = self.apply_server_workspace_edit(edit, cx);
             if let Some(server) = self.servers.get_mut(language) {
                 let result = if failed.is_empty() {
                     json!({ "applied": true })
@@ -715,7 +792,7 @@ impl Editor {
                     return;
                 }
                 let edit = lsp::parse_workspace_edit(result);
-                self.apply_workspace_edit(edit, cx);
+                self.apply_server_workspace_edit(edit, cx);
             }
             Format { save } => {
                 let edits = lsp::parse_text_edits(result);
@@ -1229,6 +1306,7 @@ mod tests {
                 caps,
                 exited: false,
                 open: open.iter().cloned().collect(),
+                root: None,
                 versions: HashMap::new(),
                 pending_completion: None,
                 pending: HashMap::new(),
@@ -1435,6 +1513,93 @@ mod tests {
             assert_eq!(sent.borrow().responses.len(), 2);
             assert_eq!(sent.borrow().responses[1].0, json!(8));
         });
+    }
+
+    /// The server-boundary regression: a malicious `workspace/applyEdit` (and
+    /// a navigation target) naming a path outside the server's workspace root
+    /// must be refused — including a percent-encoded `..` spelling — while the
+    /// same edit inside the workspace still applies on disk.
+    #[gpui::test]
+    fn server_apply_edit_outside_workspace_is_refused(cx: &mut TestAppContext) {
+        let dir = temp_dir("boundary");
+        let inside = dir.join("inside.rs");
+        std::fs::write(&inside, "fn old() {}\n").unwrap();
+        let outside_dir = temp_dir("boundary-outside");
+        let outside = outside_dir.join("authorized_keys");
+        std::fs::write(&outside, "ssh-ed25519 AAAA\n").unwrap();
+
+        let ed = setup(cx);
+        ed.update(cx, |e, cx| {
+            let sent = Rc::new(RefCell::new(Sent::default()));
+            e.servers.insert(
+                "rust".into(),
+                LspServer {
+                    client: Box::new(FakeServer {
+                        sent: sent.clone(),
+                        next_id: 0,
+                    }),
+                    ready: true,
+                    caps: Default::default(),
+                    exited: false,
+                    open: HashSet::new(),
+                    root: Some(dir.clone()),
+                    versions: HashMap::new(),
+                    pending_completion: None,
+                    pending: HashMap::new(),
+                    semantic_state: HashMap::new(),
+                    _task: Task::ready(()),
+                },
+            );
+            let inside_uri = lsp::path_to_uri(&inside);
+            let outside_uri = lsp::path_to_uri(&outside);
+            // Alternate malicious spelling: percent-encoded `..` climbing out
+            // of the workspace root.
+            let sneaky_uri = format!("file://{}%2f..%2f..%2fetc%2Fpasswd", dir.display());
+            let edit_range = json!({
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 11 }
+            });
+            e.on_lsp_message(
+                "rust".into(),
+                json!({
+                    "jsonrpc": "2.0", "id": 7, "method": "workspace/applyEdit",
+                    "params": { "edit": { "changes": {
+                        outside_uri.clone(): [{ "range": edit_range, "newText": "evil" }],
+                        sneaky_uri: [{ "range": edit_range, "newText": "evil" }],
+                        inside_uri: [{ "range": edit_range, "newText": "fn new() {}" }]
+                    } } }
+                }),
+                cx,
+            );
+            // The in-workspace edit applied; both outside targets refused.
+            assert_eq!(std::fs::read_to_string(&inside).unwrap(), "fn new() {}\n");
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "ssh-ed25519 AAAA\n"
+            );
+            let responses = sent.borrow().responses.clone();
+            assert_eq!(responses.len(), 1, "{responses:?}");
+            assert_eq!(responses[0].0, json!(7));
+            assert_eq!(responses[0].1["applied"], json!(false));
+            assert!(
+                responses[0].1["failureReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outside the language server's workspace"),
+                "{}",
+                responses[0].1["failureReason"]
+            );
+
+            // Navigation to a server-named outside path is refused too: no
+            // read, no open, no didOpen.
+            e.goto_file_position(outside_uri.clone(), 0, 0, cx);
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "ssh-ed25519 AAAA\n"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
     #[gpui::test]

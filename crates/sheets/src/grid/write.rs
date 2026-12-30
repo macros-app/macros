@@ -14,20 +14,25 @@
 //! - Whether the file ended with a newline, the BOM and the encoding are kept.
 //!
 //! [`to_bytes_with_dialect`] rewrites every row with another dialect (save-as
-//! `.tsv`/`.csv`).
+//! `.tsv`/`.csv`). Because that produces a file meant to be opened elsewhere,
+//! it also prefixes a `'` before fields a spreadsheet would evaluate as
+//! formulas (`=`, `@`, or a formula-like `+`/`-`), so hostile cell content
+//! from an imported document can't execute in the app that opens it. A plain
+//! save stays byte-faithful instead.
 
 use super::dialect::{self, Dialect, Escape};
+use super::export::formula_risky;
 use super::model::Workbook;
 use super::sheet::{RowView, Terminator};
 
 /// Sheet 0 in the workbook's own dialect, raw bytes kept for clean rows.
 pub fn to_bytes(wb: &Workbook) -> Vec<u8> {
-    write_sheet(wb, 0, wb.dialect(), true)
+    write_sheet(wb, 0, wb.dialect(), true, false)
 }
 
 /// Sheet 0 with every row re-serialized in `dialect` (save-as).
 pub fn to_bytes_with_dialect(wb: &Workbook, dialect: &Dialect) -> Vec<u8> {
-    write_sheet(wb, 0, dialect, false)
+    write_sheet(wb, 0, dialect, false, true)
 }
 
 /// A character typed into the sheet that its file's encoding can't store
@@ -63,7 +68,10 @@ fn needs_quotes(value: &str, d: &Dialect) -> bool {
         .any(|b| b == d.delimiter || b == d.quote || b == b'\r' || b == b'\n')
 }
 
-fn push_field(out: &mut String, value: &str, d: &Dialect) {
+fn push_field(out: &mut String, value: &str, d: &Dialect, guard_formulas: bool) {
+    if guard_formulas && formula_risky(value) {
+        out.push('\'');
+    }
     if !needs_quotes(value, d) {
         out.push_str(value);
         return;
@@ -84,16 +92,22 @@ fn push_field(out: &mut String, value: &str, d: &Dialect) {
     out.push(quote);
 }
 
-fn push_record(out: &mut String, row: &RowView, width: usize, d: &Dialect) {
+fn push_record(out: &mut String, row: &RowView, width: usize, d: &Dialect, guard_formulas: bool) {
     for col in 0..width {
         if col > 0 {
             out.push(d.delimiter as char);
         }
-        push_field(out, row.cell(col), d);
+        push_field(out, row.cell(col), d, guard_formulas);
     }
 }
 
-fn write_sheet(wb: &Workbook, sheet: usize, d: &Dialect, keep_raw: bool) -> Vec<u8> {
+fn write_sheet(
+    wb: &Workbook,
+    sheet: usize,
+    d: &Dialect,
+    keep_raw: bool,
+    guard_formulas: bool,
+) -> Vec<u8> {
     let s = wb.sheet(sheet);
     let source = s.source();
     let end = s.last_kept_row().map_or(0, |r| r + 1);
@@ -109,7 +123,7 @@ fn write_sheet(wb: &Workbook, sheet: usize, d: &Dialect, keep_raw: bool) -> Vec<
         };
         match raw {
             Some(range) => out.push_str(&source[range]),
-            None => push_record(&mut out, &view, width, d),
+            None => push_record(&mut out, &view, width, d, guard_formulas),
         }
         let own = if keep_raw {
             meta.term.or(line_ending)
@@ -327,6 +341,17 @@ mod tests {
         assert_eq!(back.cell(0, 0, 1), "b\tc");
         let csv = to_bytes_with_dialect(&back, &back.dialect().with_delimiter(b','));
         assert_eq!(csv, b"a,b\tc,d\r\n1,2,3\r\n");
+    }
+
+    #[test]
+    fn grid_save_as_neutralizes_formula_cells() {
+        let wb = load("v\n-5\n+1\n-\nx\n=1+1\n+cmd\n@cmd\n-cmd\n");
+        // A plain save stays byte-faithful.
+        assert_eq!(to_bytes(&wb), b"v\n-5\n+1\n-\nx\n=1+1\n+cmd\n@cmd\n-cmd\n");
+        // Save-as rewrites every row and neutralizes what a spreadsheet would
+        // evaluate, while plain numbers and placeholders stay as they are.
+        let out = String::from_utf8(to_bytes_with_dialect(&wb, wb.dialect())).unwrap();
+        assert_eq!(out, "v\n-5\n+1\n-\nx\n'=1+1\n'+cmd\n'@cmd\n'-cmd\n");
     }
 
     #[test]

@@ -112,6 +112,7 @@ function parseArgs(argv) {
     else if (a.startsWith("--dir=")) args.dir = a.slice("--dir=".length);
     else if (a === "--version") args.version = argv[++i];
     else if (a.startsWith("--version=")) args.version = a.slice("--version=".length);
+    else if (a === "--allow-unsigned") args.allowUnsigned = true;
     else {
       console.error(`Unknown argument: ${a}`);
       process.exit(2);
@@ -290,6 +291,18 @@ async function main() {
       const r2Key = filename; // flat layout; filename already encodes os/arch/version
       const publicUrl = `${base.replace(/\/+$/, "")}/${r2Key}`;
 
+      // Fail closed BEFORE anything lands on the origin: Linux packages
+      // install as root, so an unsigned one in the release pipeline is
+      // exactly the vulnerability the ed25519 control exists to close.
+      // Refuse unless explicitly overridden with --allow-unsigned.
+      const willSign = Boolean(process.env.MACROS_RELEASE_SIGNING_KEY);
+      if (!willSign && (format === "deb" || format === "rpm") && !args.allowUnsigned) {
+        throw new Error(
+          `${filename} is a Linux package but MACROS_RELEASE_SIGNING_KEY is not set — ` +
+            `refusing to publish it unsigned. Set the key, or pass --allow-unsigned.`,
+        );
+      }
+
       console.log(`\n[${os}-${arch} ${format} ${fileVersion}]`);
       console.log(`  file:   ${file}`);
       console.log(`  size:   ${stat.size} bytes`);
@@ -329,6 +342,38 @@ async function main() {
         console.log(`  sidecar verified at public URL.`);
       } catch (e) {
         console.warn(`  warning: sidecar not yet visible at public URL (${e.message ?? e}); R2 has it, CDN should catch up.`);
+      }
+
+      // Ed25519 signature sidecar: `<artifact>.sig` with the 64-byte signature
+      // hex-encoded. The Linux updater verifies this against the release key
+      // embedded at build time (`MACROS_RELEASE_SIGNING_PUBKEY`) before
+      // installing the package as root — a compromised update origin can't
+      // forge it. Sign when `MACROS_RELEASE_SIGNING_KEY` (a PEM ed25519 private
+      // key) is present; without it the release publishes unsigned and Linux
+      // builds without an embedded pubkey keep the checksum-only behavior.
+      if (process.env.MACROS_RELEASE_SIGNING_KEY) {
+        const privateKey = crypto.createPrivateKey(process.env.MACROS_RELEASE_SIGNING_KEY);
+        if (privateKey.asymmetricKeyType !== "ed25519") {
+          throw new Error("MACROS_RELEASE_SIGNING_KEY must be an ed25519 private key");
+        }
+        const sig = crypto
+          .sign(null, fs.readFileSync(file), privateKey)
+          .toString("hex");
+        const sigKey = `${r2Key}.sig`;
+        const sigUrl = `${publicUrl}.sig`;
+        const sigPath = `${file}.sig`;
+        fs.writeFileSync(sigPath, `${sig}\n`);
+        const sigSize = fs.statSync(sigPath).size;
+        console.log(`  uploading signature ${sigKey} (${sigSize} bytes)…`);
+        await uploadAndVerifyR2(r2, sigPath, sigKey, "text/plain; charset=utf-8", sigSize, "signature");
+        try {
+          await headWithRetry(sigUrl, sigSize);
+          console.log(`  signature verified at public URL.`);
+        } catch (e) {
+          console.warn(`  warning: signature not yet visible at public URL (${e.message ?? e}); R2 has it, CDN should catch up.`);
+        }
+      } else {
+        console.warn(`  warning: MACROS_RELEASE_SIGNING_KEY is not set — ${filename} is published UNSIGNED; Linux updaters with an embedded release key will refuse it.`);
       }
     } catch (e) {
       console.error(`\n[${filename}] FAILED: ${e.message ?? e}`);

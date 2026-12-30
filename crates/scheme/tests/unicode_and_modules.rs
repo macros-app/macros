@@ -190,7 +190,8 @@ fn file_backed_modules_relative_imports_sld_and_cycle_detection() {
         "#,
     );
 
-    let mut engine = Engine::new();
+    // Trusted module-loading context: file-backed `require` needs FILE_READ.
+    let mut engine = Engine::with_config(SandboxConfig::unrestricted(), JITTieringConfig::DISABLED);
     engine.add_module_search_path(dir.path.to_string_lossy().to_string());
 
     // Direct require + lexical privacy (secret-offset must not leak)

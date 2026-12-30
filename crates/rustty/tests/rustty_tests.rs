@@ -1436,6 +1436,33 @@ fn osc99_notifications_chunking_base64_queries_and_reporting() {
 }
 
 #[test]
+fn terminal_new_defaults_to_writeonly_clipboard_and_denies_osc52_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Terminal::new inherits the WriteOnly configuration default: writes pass
+    // through, read queries (`OSC 52 ; ?`) never reach the host callback.
+    let mut term = Terminal::new(80, 24, 10);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let r_cb = Arc::clone(&reads);
+    let w_cb = Arc::clone(&writes);
+    term.callbacks.on_clipboard_request = Some(Box::new(move |_, data| {
+        if data.is_none() {
+            r_cb.fetch_add(1, Ordering::SeqCst);
+        } else {
+            w_cb.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+
+    let clip_b64 = base64::encode(b"host-clipboard");
+    term.feed_str(&format!("\x1b]52;c;{clip_b64}\x07")); // write: allowed
+    term.feed_str("\x1b]52;c;?\x07"); // read query: must be denied
+
+    assert_eq!(writes.load(Ordering::SeqCst), 1, "write must reach host");
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "read query must be denied");
+}
+
+#[test]
 fn kitty_graphics_zlib_file_temp_crop_cursor_and_delete_matrix() {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
@@ -1490,8 +1517,13 @@ fn kitty_graphics_zlib_file_temp_crop_cursor_and_delete_matrix() {
     assert_eq!(term.graphics.placements[0].placement_id, 1);
 
     // 4. Local file transfer (`t=f`) with offset `O` and size `S`, plus temp file (`t=t`) auto-unlink.
-    let tmp_regular =
-        std::env::temp_dir().join(format!("rustty-regular-file-{}.bin", std::process::id()));
+    // Transfers are opt-in since terminal output is untrusted: enable them explicitly here.
+    term.graphics.allow_local_transfers = true;
+
+    let tmp_regular = std::env::temp_dir().join(format!(
+        "tty-graphics-protocol-rustty-regular-{}.bin",
+        std::process::id()
+    ));
     let mut file_bytes = vec![0xAA, 0xBB];
     file_bytes.extend_from_slice(&raw_rgba);
     file_bytes.push(0xCC);
@@ -1505,7 +1537,18 @@ fn kitty_graphics_zlib_file_temp_crop_cursor_and_delete_matrix() {
         raw_rgba.as_slice()
     );
     assert!(tmp_regular.exists(), "t=f must not unlink regular file");
-    let _ = std::fs::remove_file(&tmp_regular);
+
+    // `t=f` outside the temp area is refused even with transfers enabled.
+    let outside = std::env::temp_dir().join(format!("rustty-outside-{}.bin", std::process::id()));
+    std::fs::write(&outside, &file_bytes).unwrap();
+    let outside_b64 = base64::encode(outside.to_string_lossy().as_bytes());
+    replies.lock().unwrap().clear();
+    term.feed_str(&format!(
+        "\x1b_Ga=t,t=f,f=32,s=2,v=2,i=14;{outside_b64}\x1b\\"
+    ));
+    assert!(!term.graphics.images.contains_key(&14));
+    assert!(replies.lock().unwrap().join("").contains("EACCES"));
+    let _ = std::fs::remove_file(&outside);
 
     let tmp_ephemeral = std::env::temp_dir().join(format!(
         "tty-graphics-protocol-rustty-test-{}.bin",
@@ -1522,6 +1565,7 @@ fn kitty_graphics_zlib_file_temp_crop_cursor_and_delete_matrix() {
         !tmp_ephemeral.exists(),
         "t=t must unlink temp file containing tty-graphics-protocol"
     );
+    let _ = std::fs::remove_file(&tmp_regular);
 
     // 5. Disabling local file transfers rejects `t=f` with EACCES.
     term.graphics.allow_local_transfers = false;

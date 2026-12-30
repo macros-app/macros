@@ -3,11 +3,12 @@
 use std::sync::{Arc, Mutex};
 
 use rustty::{
-    AttentionRequest, BidiDirection, ClipboardLocation, DesktopNotification, InputEncoder,
-    KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, LineSize, MouseButton, MouseEncoding,
-    MouseEventKind, MouseTrackingMode, NotificationOccasion, PointerShape, ProgressState,
-    PromptKind, RichClipboardRequest, StyleFlags, Terminal, TerminalCallbacks, TerminalKey,
-    TerminalModes, TerminalRgb, UnderlineStyle, XTERM_RUSTTY_TERMINFO,
+    AttentionRequest, BidiDirection, ClipboardLocation, ClipboardPolicy, DesktopNotification,
+    InputEncoder, KeyEvent, KeyEventType, KeyModifiers, KittyKeyboardFlags, LineSize, MouseButton,
+    MouseEncoding, MouseEventKind, MouseTrackingMode, NotificationOccasion, PointerShape,
+    ProgressState, PromptKind, RichClipboardRequest, StyleFlags, Terminal, TerminalCallbacks,
+    TerminalConfiguration, TerminalKey, TerminalModes, TerminalRgb, UnderlineStyle,
+    XTERM_RUSTTY_TERMINFO,
 };
 
 #[test]
@@ -483,7 +484,18 @@ fn osc5522_rich_clipboard_osc1337_extras_and_osc133a_prompt_options() {
     let attn = Arc::new(Mutex::new(Vec::<AttentionRequest>::new()));
     let a = Arc::clone(&attn);
 
-    let mut term = Terminal::new(80, 10, 100);
+    let mut term = Terminal::with_configuration(
+        TerminalConfiguration {
+            cols: 80,
+            rows: 10,
+            max_scrollback: 100,
+            // This test exercises the OSC 5522 read round-trip; the secure
+            // `Terminal::new` default is WriteOnly, which denies reads.
+            clipboard_policy: ClipboardPolicy::Allow,
+            ..TerminalConfiguration::default()
+        },
+        TerminalCallbacks::default(),
+    );
     term.callbacks = TerminalCallbacks {
         on_response_bytes: Some(Box::new(move |b| {
             r.lock()

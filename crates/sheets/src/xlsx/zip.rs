@@ -58,6 +58,22 @@ pub struct Entry {
 pub struct Archive<'a> {
     data: &'a [u8],
     pub entries: Vec<Entry>,
+    /// Sum of decompressed bytes handed out so far, bounded by
+    /// [`MAX_TOTAL_OUTPUT`]. (`Cell` keeps `read` callable through `&self`,
+    /// as callers iterate `entries` while reading.)
+    total_inflated: std::cell::Cell<usize>,
+}
+
+/// The hard ceiling on the whole workbook's decompressed parts: 1 GiB total.
+/// A single part is already capped at [`MAX_OUTPUT`]; without a cumulative
+/// budget an archive of many near-cap parts could still allocate several
+/// gigabytes transiently. Real workbooks inflate to a few tens of MiB.
+pub const MAX_TOTAL_OUTPUT: usize = 1 << 30;
+
+/// Whether admitting `next` more inflated bytes keeps the running total
+/// (see [`MAX_TOTAL_OUTPUT`]) within budget.
+fn cumulative_ok(current: usize, next: usize) -> bool {
+    current.saturating_add(next) <= MAX_TOTAL_OUTPUT
 }
 
 impl<'a> Archive<'a> {
@@ -125,7 +141,11 @@ impl<'a> Archive<'a> {
             });
             at += 46 + name_len + extra_len + comment_len;
         }
-        Ok(Archive { data, entries })
+        Ok(Archive {
+            data,
+            entries,
+            total_inflated: std::cell::Cell::new(0),
+        })
     }
 
     /// The entry named `name`. Package part names are case-insensitive
@@ -161,6 +181,16 @@ impl<'a> Archive<'a> {
                 e.name
             )));
         }
+        // Cumulative "zip bomb" budget: each part is individually capped, but
+        // an archive of many near-cap parts must not add up to gigabytes.
+        // Pre-check with the declared size so a doomed part is refused before
+        // its inflate allocation is ever made; `e.size` is untrusted, so the
+        // post-inflate check below (against actual output length) stays as
+        // the authoritative one.
+        let total = self.total_inflated.get();
+        if !cumulative_ok(total, e.size) {
+            return Err(self.over_budget_error());
+        }
         let out = match e.method {
             0 => raw.to_vec(),
             8 => inflate(raw, e.size).map_err(|err| corrupt(&format!("{}: {err}", e.name)))?,
@@ -177,7 +207,18 @@ impl<'a> Archive<'a> {
         if crc32(&out) != e.crc {
             return Err(corrupt(&format!("{}: CRC-32 mismatch", e.name)));
         }
+        if !cumulative_ok(total, out.len()) {
+            return Err(self.over_budget_error());
+        }
+        self.total_inflated.set(total + out.len());
         Ok(out)
+    }
+
+    fn over_budget_error(&self) -> XlsxError {
+        XlsxError::Unsupported(format!(
+            "workbook inflates to more than {} MiB in total",
+            MAX_TOTAL_OUTPUT >> 20
+        ))
     }
 }
 
@@ -326,6 +367,39 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0], ("a.txt".into(), b"alpha".to_vec()));
         assert_eq!(files[1], ("b.txt".into(), b"beta".to_vec()));
+    }
+
+    #[test]
+    fn cumulative_budget_admits_normal_workbooks_and_rejects_excess() {
+        // Well under budget.
+        assert!(cumulative_ok(0, 1 << 20));
+        assert!(cumulative_ok(MAX_TOTAL_OUTPUT - 100, 100));
+        // Exactly at budget is fine; one byte over is not.
+        assert!(cumulative_ok(MAX_TOTAL_OUTPUT, 0));
+        assert!(!cumulative_ok(MAX_TOTAL_OUTPUT, 1));
+        // A saturating near-max current must not wrap into an admission: with
+        // wrapping_add, (usize::MAX - 5) + 10 would wrap to 4 and pass.
+        assert!(!cumulative_ok(usize::MAX - 5, 10));
+        assert!(!cumulative_ok(usize::MAX, 0));
+    }
+
+    #[test]
+    fn archive_read_enforces_the_cumulative_budget() {
+        let a = Archive::open(DEFLATED).unwrap();
+        let e = &a.entries[0]; // "hello.txt", 12 bytes
+        assert_eq!(e.size, b"Hello, zip!\n".len());
+        // Budget leaves exactly room for this part: admitted, counter advances.
+        a.total_inflated.set(MAX_TOTAL_OUTPUT - e.size);
+        assert!(a.read(e).is_ok());
+        assert_eq!(a.total_inflated.get(), MAX_TOTAL_OUTPUT);
+        // One byte over the remaining budget: refused as over-budget.
+        a.total_inflated.set(MAX_TOTAL_OUTPUT - e.size + 1);
+        assert!(matches!(
+            a.read(e),
+            Err(XlsxError::Unsupported(m)) if m.contains("more than")
+        ));
+        // The refused part must not have been charged to the budget.
+        assert_eq!(a.total_inflated.get(), MAX_TOTAL_OUTPUT - e.size + 1);
     }
 
     #[test]

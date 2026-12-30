@@ -206,7 +206,10 @@ impl Default for TerminalConfiguration {
             term_program: "Rustty".to_string(),
             term_program_version: env!("CARGO_PKG_VERSION").to_string(),
             clipboard_policy: ClipboardPolicy::WriteOnly,
-            allow_file_graphics_transfer: true,
+            // Terminal output is untrusted; Kitty `t=f`/`t=t`/`t=s` transfers let it
+            // read host files and delete temp/shm objects. Opt in only for trusted
+            // local sessions.
+            allow_file_graphics_transfer: false,
             ambiguous_width_is_wide: false,
             sync_output_timeout: Duration::from_secs(1),
         }
