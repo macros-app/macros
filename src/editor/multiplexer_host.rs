@@ -8164,7 +8164,9 @@ mod tests {
                     ServerMsg::TermSnapshot { buf_id, .. } if buf_id == term_buf_id => {
                         got_term = true;
                     }
-                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("unexpected batch sub msg: {other:?}")),
                 }
             }
@@ -8193,7 +8195,9 @@ mod tests {
                         }
                         break;
                     }
-                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("expected CommandList, got {other:?}")),
                 }
             }
@@ -8220,7 +8224,9 @@ mod tests {
                         }
                         break;
                     }
-                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("expected DirectoryListing, got {other:?}")),
                 }
             }
@@ -8246,7 +8252,9 @@ mod tests {
                     ServerMsg::SyntaxHighlights { buf_id, .. } if buf_id == code_buf_id => {
                         got_edit_hl = true;
                     }
-                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("unexpected edit msg: {other:?}")),
                 }
             }
@@ -8268,7 +8276,9 @@ mod tests {
                     ServerMsg::SyntaxHighlights { buf_id, .. } if buf_id == code_buf_id => {
                         got_undo_hl = true;
                     }
-                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("unexpected undo msg: {other:?}")),
                 }
             }
@@ -8294,7 +8304,9 @@ mod tests {
                     {
                         got_redo_hl = true;
                     }
-                    ServerMsg::TermOutput { .. } | ServerMsg::BufferUpdated { .. } => {}
+                    ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("unexpected redo msg: {other:?}")),
                 }
             }
@@ -8336,7 +8348,10 @@ mod tests {
                     ServerMsg::TermSnapshot { buf_id, .. } if buf_id == term_buf_id => {
                         resumed_term = true;
                     }
-                    ServerMsg::SyntaxHighlights { .. } | ServerMsg::TermOutput { .. } => {}
+                    ServerMsg::SyntaxHighlights { .. }
+                    | ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("unexpected resume msg: {other:?}")),
                 }
             }
@@ -8349,7 +8364,9 @@ mod tests {
                     ServerMsg::TermNotification {
                         buf_id, bell: true, ..
                     } if buf_id == term_buf_id => break,
-                    ServerMsg::BufferUpdated { .. } | ServerMsg::TermOutput { .. } => {}
+                    ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermOutput { .. }
+                    | ServerMsg::TermNotification { .. } => {}
                     other => return Err(format!("unexpected notif msg: {other:?}")),
                 }
             }
