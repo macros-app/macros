@@ -219,8 +219,8 @@ impl Editor {
     }
 
     /// Keep the cursor within the visible columns when word-wrap is off, by
-    /// scrolling horizontally. Approximates the cursor's x as (byte-column ×
-    /// char-width) — exact for ASCII, close enough for scroll-follow otherwise.
+    /// scrolling horizontally. Uses display columns (expanding tabs to
+    /// `tab_width` stops and accounting for wide glyphs) × `char_width`.
     /// With word-wrap on, the buffer never scrolls horizontally.
     pub(super) fn ensure_cursor_visible_horizontal(&mut self) {
         if self.word_wrap {
@@ -237,7 +237,8 @@ impl Editor {
             .buffer
             .line_range(self.active.buffer.line_index_at_byte(self.point()))
             .start;
-        let cursor_x = (self.point() - line_start) as f32 * cw;
+        let prefix = self.active.buffer.slice_to_string(line_start..self.point());
+        let cursor_x = crate::rect::display_width(&prefix, self.tab_width) as f32 * cw;
         let max_margin = (vw / 2.0 - cw).max(0.0);
         let margin = (self.hscroll_margin as f32 * cw).min(max_margin);
         let mut h = f32::from(self.h_scroll_offset);

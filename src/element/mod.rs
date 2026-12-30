@@ -30,11 +30,11 @@ use decorations::{
 use gutter::{DiagnosticColors, GutterCfg, layout_gutter};
 pub use line_map::LineLayout;
 use line_map::{
-    char_col_byte_in, display_end, ghost_to_display, inject_ghost_run, punch_runs, remove_holes,
-    to_display,
+    char_col_byte_in, display_end, expand_tab_runs, expand_tabs, ghost_to_display,
+    inject_ghost_run, punch_runs, remove_holes, tabs_to_display, to_display,
 };
 #[cfg(test)]
-use line_map::{from_display, ghost_from_display};
+use line_map::{from_display, ghost_from_display, tabs_from_display};
 pub(crate) use popup::{PopupLayout, build_popup};
 use runs::{ghost_run, line_runs, plain_run};
 pub use terminal::TerminalElement;
@@ -180,15 +180,28 @@ struct LineCtx<'a> {
     /// Ghost text spliced into the display text at `(display index, byte len)`
     /// — see [`LineLayout::ghost`].
     ghost: Option<(usize, usize)>,
+    /// Tab expansions applied after `holes` and `ghost` — see [`LineLayout::tabs`].
+    tabs: &'a [(usize, usize)],
 }
 
 impl LineCtx<'_> {
     /// Display index of an absolute buffer offset at or after the line start.
     fn disp(&self, offset: usize) -> usize {
-        ghost_to_display(
-            to_display(offset.saturating_sub(self.range.start), self.holes),
-            self.ghost,
+        tabs_to_display(
+            ghost_to_display(
+                to_display(offset.saturating_sub(self.range.start), self.holes),
+                self.ghost,
+            ),
+            self.tabs,
         )
+    }
+
+    /// Whether ghost text is anchored at `offset` (checked in pre-tab display
+    /// coordinates, matching how `ghost`'s insertion index is stored).
+    fn ghost_at(&self, offset: usize) -> bool {
+        self.ghost.is_some_and(|(at, _)| {
+            to_display(offset.saturating_sub(self.range.start), self.holes) == at
+        })
     }
 
     /// Display index just past *everything* on the line, including ghost text
@@ -196,9 +209,12 @@ impl LineCtx<'_> {
     /// (an index at the anchor is point, which renders before it), so virtual
     /// suffixes placed there would overlap the suggestion.
     fn disp_end(&self) -> usize {
-        display_end(
-            to_display(self.range.end - self.range.start, self.holes),
-            self.ghost,
+        tabs_to_display(
+            display_end(
+                to_display(self.range.end - self.range.start, self.holes),
+                self.ghost,
+            ),
+            self.tabs,
         )
     }
 
@@ -512,6 +528,13 @@ impl FrameCtx<'_> {
                 ghost_run(len, &self.font, self.ghost_color),
             );
         }
+        // Platform text shapers (CoreText/HarfBuzz) render literal `\t` as a
+        // missing-glyph tofu box (`.notdef`) instead of advancing to a tab
+        // stop. Expand `\t` to ASCII spaces up to the next `tab_width` stop
+        // and stretch the covering runs to match, keeping a compact mapping
+        // for cursor, selection, IME and mouse hit-testing.
+        let (display_text, tabs) = expand_tabs(display_text, self.tab_width);
+        let display_runs = expand_tab_runs(display_runs, &tabs);
         let wrapped = window.text_system().shape_text(
             SharedString::from(display_text),
             line_font_size,
@@ -554,6 +577,7 @@ impl FrameCtx<'_> {
             line_origin,
             line_height: self.line_height,
             ghost: line_ghost,
+            tabs: &tabs,
         };
 
         // Gutter: line number, fold chevron, diagnostic dot, git bar.
@@ -673,6 +697,7 @@ impl FrameCtx<'_> {
             &self.font,
             self.font_size,
             self.em,
+            self.tab_width,
             &self.diagnostics,
             self.diag_colors,
             window,
@@ -688,6 +713,7 @@ impl FrameCtx<'_> {
             height: line_h,
             content_dy,
             ghost: line_ghost,
+            tabs,
         });
         *y += line_h;
 
@@ -699,10 +725,12 @@ impl FrameCtx<'_> {
         if ghost_here.is_some() {
             for t in &self.ghost_tail {
                 if !t.is_empty() {
+                    let (expanded, _) = expand_tabs(t.to_string(), self.tab_width);
+                    let len = expanded.len();
                     let shaped = window.text_system().shape_line(
-                        SharedString::from(t.to_string()),
+                        SharedString::from(expanded),
                         self.font_size,
-                        &[ghost_run(t.len(), &self.font, self.ghost_color)],
+                        &[ghost_run(len, &self.font, self.ghost_color)],
                     );
                     acc.virtual_text
                         .push((shaped, point(lx, self.bounds.top() + *y)));

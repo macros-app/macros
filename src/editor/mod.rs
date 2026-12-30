@@ -856,6 +856,8 @@ pub struct Editor {
     scroll_margin: usize,
     /// Mirror of `hscroll-margin` (horizontal scroll margin in characters).
     hscroll_margin: usize,
+    /// Mirror of `tab-width` for horizontal scroll display-column math.
+    tab_width: usize,
     /// Mirror of `completion-case-insensitive` for live popup filtering.
     completion_case_insensitive: bool,
     /// Mirror of `completion-fuzzy` for live popup filtering.
@@ -1950,6 +1952,7 @@ impl Editor {
             word_wrap: true,
             scroll_margin: 0,
             hscroll_margin: 1,
+            tab_width: 4,
             completion_case_insensitive: false,
             completion_fuzzy: false,
             lines: Vec::new(),

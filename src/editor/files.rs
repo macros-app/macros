@@ -26,6 +26,7 @@ impl Editor {
             .then(|| settings.backup_directory());
         self.scroll_margin = settings.scroll_margin();
         self.hscroll_margin = settings.hscroll_margin();
+        self.tab_width = settings.tab_width();
         self.completion_case_insensitive = settings.completion_case_insensitive();
         self.completion_fuzzy = settings.completion_fuzzy();
         crate::save::set_backup_directory(backups);

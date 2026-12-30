@@ -400,3 +400,145 @@ fn hidden_range_splices_text_and_runs() {
     );
     assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![5]);
 }
+
+#[test]
+fn expand_tabs_expands_to_tab_stops_without_literal_tabs() {
+    // Fast path: no tabs, unchanged text and empty map.
+    let (out, tabs) = expand_tabs("plain text".into(), 4);
+    assert_eq!(out, "plain text");
+    assert!(tabs.is_empty());
+
+    // Leading tabs (e.g. Info.plist indentation).
+    let (out, tabs) = expand_tabs("\t\t<dict>".into(), 4);
+    assert_eq!(out, "        <dict>");
+    assert_eq!(tabs, vec![(0, 4), (1, 4)]);
+    assert!(!out.contains('\t'));
+
+    // Mid-line tabs stop at the next multiple of tab_width.
+    let (out, tabs) = expand_tabs("ab\tc".into(), 4);
+    assert_eq!(out, "ab  c");
+    assert_eq!(tabs, vec![(2, 2)]);
+
+    // A 1-column tab is still replaced by a space (no tofu glyph) and adds no shift.
+    let (out, tabs) = expand_tabs("abc\td".into(), 4);
+    assert_eq!(out, "abc d");
+    assert!(tabs.is_empty());
+
+    // Wide CJK characters (2 columns each) determine the column before a tab.
+    let (out, tabs) = expand_tabs("日本\tx".into(), 4);
+    assert_eq!(out, "日本    x");
+    assert_eq!(tabs, vec![(6, 4)]);
+
+    // tab_width == 0 clamps to 1 instead of panicking on `% 0`.
+    let (out, tabs) = expand_tabs("\tx".into(), 0);
+    assert_eq!(out, " x");
+    assert!(tabs.is_empty());
+}
+
+#[test]
+fn expand_tab_runs_stretches_covering_runs_to_match_display_len() {
+    let font = font("Lilex");
+    let a: Hsla = rgb(0x111111);
+    let b: Hsla = rgb(0x222222);
+
+    // "\t<key>": runs [1 ("\t"), 5 ("<key>")] -> [4 ("    "), 5 ("<key>")].
+    let (expanded, tabs) = expand_tabs("\t<key>".into(), 4);
+    let runs = expand_tab_runs(
+        vec![plain_run(1, font.clone(), a), plain_run(5, font.clone(), b)],
+        &tabs,
+    );
+    assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![4, 5]);
+    assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), expanded.len());
+
+    // Single run covering multiple tabs: "\t\t<dict>" (len 8) -> len 14.
+    let (expanded, tabs) = expand_tabs("\t\t<dict>".into(), 4);
+    let runs = expand_tab_runs(vec![plain_run(8, font.clone(), a)], &tabs);
+    assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), vec![14]);
+    assert_eq!(runs[0].len, expanded.len());
+
+    // Multibyte UTF-8 before a tab: "日本\tx" (runs [6, 1, 1]) -> [6, 4, 1].
+    let (expanded, tabs) = expand_tabs("日本\tx".into(), 4);
+    let runs = expand_tab_runs(
+        vec![
+            plain_run(6, font.clone(), a),
+            plain_run(1, font.clone(), b),
+            plain_run(1, font.clone(), a),
+        ],
+        &tabs,
+    );
+    assert_eq!(
+        runs.iter().map(|r| r.len).collect::<Vec<_>>(),
+        vec![6, 4, 1]
+    );
+    assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), expanded.len());
+}
+
+#[test]
+fn tab_display_mapping_round_trips_and_snaps_interior_clicks() {
+    // "\t\tx" with tab_width = 4 -> "        x" (len 9), tabs = [(0, 4), (1, 4)].
+    let (expanded, tabs) = expand_tabs("\t\tx".into(), 4);
+    assert_eq!(expanded.len(), 9);
+    assert_eq!(tabs_to_display(0, &tabs), 0);
+    assert_eq!(tabs_to_display(1, &tabs), 4);
+    assert_eq!(tabs_to_display(2, &tabs), 8);
+    assert_eq!(tabs_to_display(3, &tabs), 9);
+
+    // Every source offset round-trips exactly.
+    for src in 0..=3 {
+        assert_eq!(tabs_from_display(tabs_to_display(src, &tabs), &tabs), src);
+    }
+
+    // Interior clicks snap to the nearer tab edge (ties stay on the tab), and
+    // stay monotonically non-decreasing across the full display length.
+    let mapped: Vec<usize> = (0..=expanded.len())
+        .map(|d| tabs_from_display(d, &tabs))
+        .collect();
+    assert_eq!(mapped, vec![0, 0, 0, 1, 1, 1, 1, 2, 2, 3]);
+}
+
+#[test]
+fn line_layout_maps_holes_ghost_and_tabs_together() {
+    // Buffer line "**a\tb" (len 5), hole [0, 2) hides "**" -> "a\tb".
+    // Ghost "X\tY" inserted at buffer offset 3 (post-hole index 1) -> "aX\tY\tb".
+    let text = "**a\tb";
+    let holes = vec![(0usize, 2usize)];
+    let mut disp = remove_holes(text, &holes);
+    let ghost_at = to_display(3, &holes);
+    let ghost = Some((ghost_at, 3usize));
+    disp.insert_str(ghost_at, "X\tY");
+    let (expanded, tabs) = expand_tabs(disp, 4);
+    assert_eq!(expanded, "aX  Y   b");
+
+    let layout = LineLayout {
+        wrapped: WrappedLine::default(),
+        top: px(0.),
+        range: 0..text.len(),
+        holes,
+        indent: px(0.),
+        height: px(20.),
+        content_dy: px(0.),
+        ghost,
+        tabs,
+    };
+
+    // Visible buffer offsets map to their exact bytes in "aX  Y   b":
+    assert_eq!(layout.to_display(2), 0); // 'a'
+    assert_eq!(layout.to_display(3), 1); // point before ghost "X  Y"
+    assert_eq!(layout.to_display(4), 8); // 'b'
+    assert_eq!(layout.to_display(5), 9); // EOL
+
+    // Visible buffer offsets round-trip.
+    for rel in 2..=5 {
+        assert_eq!(layout.from_display(layout.to_display(rel)), rel);
+    }
+    // Clicking anywhere inside the ghost text ("X  Y", display 1..5) collapses to point (3).
+    for d in 1..5 {
+        assert_eq!(layout.from_display(d), 3);
+    }
+    // Clicking inside the buffer's expanded tab (display 5..8) snaps to 3 or 4.
+    assert_eq!(layout.from_display(5), 3);
+    assert_eq!(layout.from_display(6), 3);
+    assert_eq!(layout.from_display(7), 4);
+    assert_eq!(layout.from_display(8), 4);
+    assert_eq!(layout.from_display(9), 5);
+}

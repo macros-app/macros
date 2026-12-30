@@ -7,7 +7,7 @@ use crate::theme::Theme;
 
 use super::{
     Accum, BLOCK_CURSOR_ALPHA, DiagnosticColors, ICON_SCALE, LineCtx, SCROLLBAR_MIN_THUMB,
-    WrappedLine, plain_run, to_display,
+    WrappedLine, expand_tabs, plain_run,
 };
 
 /// Cursor styling resolved once per frame, shared by the primary and
@@ -45,7 +45,7 @@ pub(super) fn layout_cursor(
         // next buffer grapheme renders past the whole suggestion — measuring
         // to it would stretch the block across the ghost, so fall back to one
         // character's advance (the block sits over the ghost's first char).
-        let ghost_at_cursor = line.ghost.is_some_and(|(at, _)| line.disp(cursor) == at);
+        let ghost_at_cursor = line.ghost_at(cursor);
         let next = buffer.next_grapheme(cursor);
         let npos = (!ghost_at_cursor && next > cursor && next <= line.range.end)
             .then(|| {
@@ -107,6 +107,7 @@ pub(super) fn layout_decorations(
     font: &Font,
     font_size: Pixels,
     em: Pixels,
+    tab_width: usize,
     diagnostics: &[crate::lsp::Diagnostic],
     diag_colors: DiagnosticColors,
     window: &mut Window,
@@ -121,7 +122,7 @@ pub(super) fn layout_decorations(
         let ipos = line
             .wrapped
             .position_for_index(
-                to_display(col.min(range.end - range.start), line.holes),
+                line.disp(range.start + col.min(range.end - range.start)),
                 line.line_height,
             )
             .unwrap_or_default();
@@ -172,7 +173,7 @@ pub(super) fn layout_decorations(
         let suffix = if suffix.contains(['\n', '\r']) {
             crate::util::single_line(suffix)
         } else {
-            suffix.to_string()
+            expand_tabs(suffix.to_string(), tab_width).0
         };
         let label = SharedString::from(format!("  {suffix}"));
         let n = label.len();

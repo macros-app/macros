@@ -121,7 +121,13 @@ pub(crate) fn build_popup(
         debug_assert!(!text.contains('\n'), "completion row text has a newline");
         let text: String = text
             .chars()
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .map(|c| {
+                if matches!(c, '\n' | '\r' | '\t') {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect();
         let line = window
             .text_system()

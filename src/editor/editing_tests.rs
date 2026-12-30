@@ -486,3 +486,55 @@ fn search_match_ranges_are_scoped_to_the_window(cx: &mut TestAppContext) {
         assert_eq!(e.search_match_ranges_in(0, 9), [1..3, 4..6, 7..9]);
     });
 }
+
+#[gpui::test]
+fn tab_indented_lines_paint_expanded_and_scroll_by_display_columns(cx: &mut TestAppContext) {
+    let sample = "<dict>\n\t<key>CFBundleName</key>\n\t\t<string>Macros</string>\n";
+    let (ed, vcx) = setup(cx, sample);
+    for _ in 0..3 {
+        ed.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+
+    ed.read_with(vcx, |e, _| {
+        assert!(e.lines.len() >= 3, "expected at least 3 laid-out lines");
+        // Line 0: "<dict>" (no tabs)
+        assert_eq!(e.lines[0].wrapped.len(), 6);
+        assert!(e.lines[0].tabs.is_empty());
+
+        // Line 1: "\t<key>CFBundleName</key>" (1 tab -> 4 spaces, +23 chars = 27)
+        assert_eq!(e.lines[1].tabs, vec![(0, 4)]);
+        assert_eq!(e.lines[1].wrapped.len(), 27);
+        assert_eq!(e.lines[1].to_display(0), 0);
+        assert_eq!(e.lines[1].to_display(1), 4);
+        assert_eq!(e.lines[1].from_display(4), 1);
+
+        // Line 2: "\t\t<string>Macros</string>" (2 tabs -> 8 spaces, +23 chars = 31)
+        assert_eq!(e.lines[2].tabs, vec![(0, 4), (1, 4)]);
+        assert_eq!(e.lines[2].wrapped.len(), 31);
+        assert_eq!(e.lines[2].to_display(0), 0);
+        assert_eq!(e.lines[2].to_display(1), 4);
+        assert_eq!(e.lines[2].to_display(2), 8);
+        assert_eq!(e.lines[2].from_display(8), 2);
+    });
+
+    // Horizontal scroll accounts for expanded tab width (10 tabs * 4 = 40 cols > 20-col viewport).
+    ed.update(vcx, |e, _| {
+        e.word_wrap = false;
+        e.char_width = gpui::px(10.0);
+        e.viewport_width = gpui::px(200.0);
+        e.hscroll_margin = 1;
+        e.tab_width = 4;
+        e.h_scroll_offset = gpui::px(0.0);
+        e.active.buffer = crate::buffer::Buffer::new("\t\t\t\t\t\t\t\t\t\tx");
+        e.active.selected_range = 10..10;
+        e.ensure_cursor_visible_horizontal();
+        // Display column 40 -> x = 400px, viewport 200px, margin 10px -> h = 400 - 200 + 10 = 210px.
+        assert!(
+            (f32::from(e.h_scroll_offset) - 210.0).abs() < 0.5,
+            "expected h_scroll_offset ~210px, got {:?}",
+            e.h_scroll_offset
+        );
+    });
+}
