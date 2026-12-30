@@ -1606,6 +1606,7 @@ impl Editor {
                 self.script
                     .set_options(cx.global::<crate::settings::Settings>().snapshot());
                 if let Some(ref k) = notify_key {
+                    self.publish_point();
                     self.script
                         .dispatch_action("run-option-watchers", Some(k.as_str()));
                 }

@@ -605,6 +605,7 @@ impl Editor {
         if !self.config_pending
             && let Some(key) = touched_key
         {
+            self.publish_point();
             self.script
                 .dispatch_action("run-option-watchers", Some(key));
         }
