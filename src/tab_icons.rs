@@ -154,13 +154,28 @@ pub enum TabIcon {
     Java,
     Ruby,
     Lua,
+    Swift,
+    CSharp,
+    Kotlin,
+    Php,
+    Nix,
+    Elixir,
+    Haskell,
+    OCaml,
+    R,
+    Scala,
+    Shell,
+    Docker,
     Html,
     Css,
     Json,
+    Yaml,
+    Toml,
     Config,
     Sql,
     Markdown,
     Org,
+    Prose,
     Grid,
     Hex,
     Git,
@@ -205,13 +220,28 @@ impl TabIcon {
         Self::Java,
         Self::Ruby,
         Self::Lua,
+        Self::Swift,
+        Self::CSharp,
+        Self::Kotlin,
+        Self::Php,
+        Self::Nix,
+        Self::Elixir,
+        Self::Haskell,
+        Self::OCaml,
+        Self::R,
+        Self::Scala,
+        Self::Shell,
+        Self::Docker,
         Self::Html,
         Self::Css,
         Self::Json,
+        Self::Yaml,
+        Self::Toml,
         Self::Config,
         Self::Sql,
         Self::Markdown,
         Self::Org,
+        Self::Prose,
         Self::Grid,
         Self::Hex,
         Self::Git,
@@ -252,13 +282,28 @@ impl TabIcon {
             Self::Java => Some("icons/tabs/java.png"),
             Self::Ruby => Some("icons/tabs/ruby.png"),
             Self::Lua => Some("icons/tabs/lua.png"),
+            Self::Swift => Some("icons/tabs/swift.png"),
+            Self::CSharp => Some("icons/tabs/csharp.png"),
+            Self::Kotlin => Some("icons/tabs/kotlin.png"),
+            Self::Php => Some("icons/tabs/php.png"),
+            Self::Nix => Some("icons/tabs/nix.png"),
+            Self::Elixir => Some("icons/tabs/elixir.png"),
+            Self::Haskell => Some("icons/tabs/haskell.png"),
+            Self::OCaml => Some("icons/tabs/ocaml.png"),
+            Self::R => Some("icons/tabs/r.png"),
+            Self::Scala => Some("icons/tabs/scala.png"),
+            Self::Shell => Some("icons/tabs/shell.png"),
+            Self::Docker => Some("icons/tabs/docker.png"),
             Self::Html => Some("icons/tabs/html.png"),
             Self::Css => Some("icons/tabs/css.png"),
             Self::Json => Some("icons/tabs/json.png"),
+            Self::Yaml => Some("icons/tabs/yaml.png"),
+            Self::Toml => Some("icons/tabs/toml.png"),
             Self::Config => Some("icons/tabs/config.png"),
             Self::Sql => Some("icons/tabs/sql.png"),
             Self::Markdown => Some("icons/tabs/markdown.png"),
             Self::Org => Some("icons/tabs/org.png"),
+            Self::Prose => Some("icons/tabs/prose.png"),
             Self::Grid => Some("icons/tabs/grid.png"),
             Self::Hex => Some("icons/tabs/hex.png"),
             Self::Git => Some("icons/tabs/git.png"),
@@ -348,13 +393,28 @@ impl TabIcon {
         "java",
         "ruby",
         "lua",
+        "swift",
+        "csharp",
+        "kotlin",
+        "php",
+        "nix",
+        "elixir",
+        "haskell",
+        "ocaml",
+        "r",
+        "scala",
+        "shell",
+        "docker",
         "html",
         "css",
         "json",
+        "yaml",
+        "toml",
         "config",
         "sql",
         "markdown",
         "org",
+        "prose",
         "grid",
         "hex",
         "git",
@@ -379,7 +439,7 @@ impl TabIcon {
             "copilot" => Some(Self::Copilot),
             "aider" => Some(Self::Aider),
             "opencode" => Some(Self::OpenCode),
-            "terminal" | "term" | "shell" | "eshell" => Some(Self::Terminal),
+            "terminal" | "term" | "eshell" => Some(Self::Terminal),
             "macros" | "scratch" | "welcome" | "anvil" | "ibuffer" | "multiplexer" => {
                 Some(Self::Macros)
             }
@@ -395,13 +455,28 @@ impl TabIcon {
             "java" => Some(Self::Java),
             "ruby" | "rb" => Some(Self::Ruby),
             "lua" => Some(Self::Lua),
+            "swift" => Some(Self::Swift),
+            "csharp" | "c#" | "cs" => Some(Self::CSharp),
+            "kotlin" | "kt" => Some(Self::Kotlin),
+            "php" => Some(Self::Php),
+            "nix" => Some(Self::Nix),
+            "elixir" | "ex" | "exs" => Some(Self::Elixir),
+            "haskell" | "hs" => Some(Self::Haskell),
+            "ocaml" | "ml" => Some(Self::OCaml),
+            "r" => Some(Self::R),
+            "scala" | "sbt" => Some(Self::Scala),
+            "shell" | "bash" | "sh" | "zsh" | "fish" | "powershell" | "ps1" => Some(Self::Shell),
+            "docker" | "dockerfile" | "container" => Some(Self::Docker),
             "html" | "xml" => Some(Self::Html),
             "css" | "scss" => Some(Self::Css),
             "json" => Some(Self::Json),
-            "config" | "toml" | "yaml" | "yml" => Some(Self::Config),
+            "yaml" | "yml" => Some(Self::Yaml),
+            "toml" => Some(Self::Toml),
+            "config" => Some(Self::Config),
             "sql" => Some(Self::Sql),
             "markdown" | "md" => Some(Self::Markdown),
             "org" | "org-agenda" => Some(Self::Org),
+            "prose" | "writer" => Some(Self::Prose),
             "grid" | "spreadsheet" | "sheet" | "csv" | "xlsx" => Some(Self::Grid),
             "hex" | "hexl" | "binary" => Some(Self::Hex),
             "git" | "magit" | "diff" | "ediff" => Some(Self::Git),
@@ -1316,6 +1391,7 @@ pub struct TabIconInput<'a> {
     pub major_mode: &'a str,
     pub special_mode: Option<&'a str>,
     pub is_terminal: bool,
+    pub is_prose: bool,
     pub is_grid: bool,
     pub is_hex: bool,
     pub active_agent: Option<AiAgent>,
@@ -1410,21 +1486,35 @@ fn icon_from_special_or_mode(mode: &str) -> Option<TabIcon> {
         "cpp" | "c++" => Some(TabIcon::Cpp),
         "go" | "golang" => Some(TabIcon::Go),
         "zig" => Some(TabIcon::Zig),
-        "java" | "scala" | "kotlin" => Some(TabIcon::Java),
+        "java" => Some(TabIcon::Java),
         "ruby" => Some(TabIcon::Ruby),
         "lua" => Some(TabIcon::Lua),
+        "swift" => Some(TabIcon::Swift),
+        "csharp" | "c#" => Some(TabIcon::CSharp),
+        "kotlin" => Some(TabIcon::Kotlin),
+        "php" => Some(TabIcon::Php),
+        "nix" => Some(TabIcon::Nix),
+        "elixir" => Some(TabIcon::Elixir),
+        "haskell" => Some(TabIcon::Haskell),
+        "ocaml" => Some(TabIcon::OCaml),
+        "r" => Some(TabIcon::R),
+        "scala" => Some(TabIcon::Scala),
+        "bash" | "sh" | "zsh" | "fish" | "powershell" => Some(TabIcon::Shell),
+        "dockerfile" | "docker" => Some(TabIcon::Docker),
         "html" | "xml" => Some(TabIcon::Html),
         "css" | "scss" | "sass" => Some(TabIcon::Css),
         "json" | "jsonc" => Some(TabIcon::Json),
-        "toml" | "yaml" | "yml" | "ini" | "conf" | "dockerfile" | "makefile" => {
-            Some(TabIcon::Config)
-        }
+        "yaml" | "yml" => Some(TabIcon::Yaml),
+        "toml" => Some(TabIcon::Toml),
+        "ini" | "conf" | "makefile" | "hcl" | "terraform" => Some(TabIcon::Config),
         "sql" => Some(TabIcon::Sql),
         "markdown" | "gfm" | "md" => Some(TabIcon::Markdown),
-        "bash" | "sh" | "zsh" | "fish" | "powershell" => Some(TabIcon::Terminal),
-        "text" | "prose" | "writer" => Some(TabIcon::Text),
-        "ocaml" | "haskell" | "elixir" | "r" | "swift" | "csharp" | "php" | "dart" | "nix"
-        | "perl" | "erlang" | "julia" | "nim" => Some(TabIcon::Code),
+        "prose" | "writer" => Some(TabIcon::Prose),
+        "text" => Some(TabIcon::Text),
+        "dart" | "perl" | "erlang" | "julia" | "nim" | "vue" | "svelte" | "astro" | "graphql"
+        | "protobuf" | "gleam" | "odin" | "groovy" | "cmake" | "wgsl" | "glsl" => {
+            Some(TabIcon::Code)
+        }
         _ => None,
     }
 }
@@ -1487,12 +1577,31 @@ fn icon_from_filename_or_ext(path_or_name: &str) -> Option<TabIcon> {
         .unwrap_or(path_or_name);
     let lower_name = file_name.to_ascii_lowercase();
 
-    // Well-known extensionless filenames & dotfiles.
+    // Well-known extensionless filenames, container files, & dotfiles.
+    if matches!(
+        lower_name.as_str(),
+        "dockerfile"
+            | "containerfile"
+            | ".dockerignore"
+            | "docker-compose.yml"
+            | "docker-compose.yaml"
+            | "compose.yml"
+            | "compose.yaml"
+    ) || lower_name.starts_with("dockerfile.")
+        || lower_name.starts_with("containerfile.")
+        || (lower_name.starts_with("docker-compose.")
+            && (lower_name.ends_with(".yml") || lower_name.ends_with(".yaml")))
+        || (lower_name.starts_with("compose.")
+            && (lower_name.ends_with(".yml") || lower_name.ends_with(".yaml")))
+    {
+        return Some(TabIcon::Docker);
+    }
+
     match lower_name.as_str() {
-        "makefile" | "gnumakefile" | "dockerfile" | "containerfile" | "justfile"
-        | "cmakelists.txt" | "cargo.lock" | "flake.lock" | "package-lock.json"
-        | "pnpm-lock.yaml" | "yarn.lock" | ".gitignore" | ".gitattributes" | ".gitmodules"
-        | ".editorconfig" | ".env" | ".env.local" | "rust-toolchain" => {
+        "makefile" | "gnumakefile" | "justfile" | "cmakelists.txt" | "cargo.lock"
+        | "flake.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | ".gitignore"
+        | ".gitattributes" | ".gitmodules" | ".editorconfig" | ".env" | ".env.local"
+        | "rust-toolchain" => {
             return Some(TabIcon::Config);
         }
         "dune" | "dune-project" | "dune-workspace" => return Some(TabIcon::Scheme),
@@ -1513,29 +1622,43 @@ fn icon_from_filename_or_ext(path_or_name: &str) -> Option<TabIcon> {
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(TabIcon::Cpp),
         "go" => Some(TabIcon::Go),
         "zig" => Some(TabIcon::Zig),
-        "java" | "scala" | "sc" | "sbt" | "kt" | "kts" => Some(TabIcon::Java),
+        "java" => Some(TabIcon::Java),
         "rb" | "rake" | "gemspec" => Some(TabIcon::Ruby),
         "lua" => Some(TabIcon::Lua),
+        "swift" => Some(TabIcon::Swift),
+        "cs" | "csx" => Some(TabIcon::CSharp),
+        "kt" | "kts" => Some(TabIcon::Kotlin),
+        "php" | "phtml" => Some(TabIcon::Php),
+        "nix" => Some(TabIcon::Nix),
+        "ex" | "exs" => Some(TabIcon::Elixir),
+        "hs" | "lhs" => Some(TabIcon::Haskell),
+        "ml" | "mli" => Some(TabIcon::OCaml),
+        "r" | "rmd" => Some(TabIcon::R),
+        "scala" | "sc" | "sbt" => Some(TabIcon::Scala),
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "psd1" | "bat" | "cmd" => {
+            Some(TabIcon::Shell)
+        }
+        "dockerfile" | "containerfile" => Some(TabIcon::Docker),
         "html" | "htm" | "xhtml" | "xml" | "plist" | "wxs" | "wxi" => Some(TabIcon::Html),
         "css" | "scss" | "sass" | "less" => Some(TabIcon::Css),
         "json" | "jsonc" | "json5" => Some(TabIcon::Json),
-        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "env" | "lock" | "properties"
-        | "desktop" => Some(TabIcon::Config),
+        "yaml" | "yml" => Some(TabIcon::Yaml),
+        "toml" => Some(TabIcon::Toml),
+        "ini" | "cfg" | "conf" | "env" | "lock" | "properties" | "desktop" | "tf" | "tfvars"
+        | "hcl" | "nomad" => Some(TabIcon::Config),
         "sql" | "sqlite" | "db" => Some(TabIcon::Sql),
         "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx" => Some(TabIcon::Markdown),
         "org" => Some(TabIcon::Org),
         "csv" | "tsv" | "tab" | "psv" | "xlsx" | "xls" => Some(TabIcon::Grid),
-        "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "psd1" | "bat" | "cmd" => {
-            Some(TabIcon::Terminal)
-        }
         "diff" | "patch" => Some(TabIcon::Git),
         "tex" | "sty" | "cls" | "typ" | "rst" | "adoc" => Some(TabIcon::Help),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "icns" | "bmp" | "mmd"
         | "mermaid" => Some(TabIcon::Image),
         "txt" | "text" | "log" => Some(TabIcon::Text),
         "bin" | "wasm" | "o" | "so" | "dylib" | "dll" | "exe" | "a" | "class" => Some(TabIcon::Hex),
-        "ml" | "mli" | "hs" | "ex" | "exs" | "r" | "swift" | "cs" | "php" | "dart" | "nix"
-        | "v" | "sv" | "nim" | "erl" | "hrl" | "jl" | "pl" | "pm" => Some(TabIcon::Code),
+        "dart" | "v" | "sv" | "nim" | "erl" | "hrl" | "jl" | "pl" | "pm" | "vue" | "svelte"
+        | "astro" | "graphql" | "gql" | "proto" | "gleam" | "odin" | "groovy" | "gradle"
+        | "prisma" | "sol" | "wgsl" | "glsl" | "hlsl" | "metal" | "cmake" => Some(TabIcon::Code),
         _ => None,
     }
 }
@@ -1562,7 +1685,10 @@ pub fn resolve_tab_icon(input: TabIconInput<'_>) -> TabIcon {
         return TabIcon::Terminal;
     }
 
-    // 2. First-class non-text buffer kinds.
+    // 2. First-class non-text / rich-view buffer kinds.
+    if input.is_prose {
+        return TabIcon::Prose;
+    }
     if input.is_grid {
         return TabIcon::Grid;
     }
@@ -1834,8 +1960,95 @@ mod tests {
                 name: "Cargo.toml",
                 ..Default::default()
             }),
+            TabIcon::Toml
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: ".editorconfig",
+                ..Default::default()
+            }),
             TabIcon::Config
         );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "notes.md",
+                major_mode: "prose-mode",
+                is_prose: true,
+                ..Default::default()
+            }),
+            TabIcon::Prose
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "notes.md",
+                major_mode: "markdown",
+                ..Default::default()
+            }),
+            TabIcon::Markdown
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "build.sh",
+                major_mode: "bash",
+                ..Default::default()
+            }),
+            TabIcon::Shell
+        );
+        assert_eq!(
+            resolve_tab_icon(TabIconInput {
+                name: "*shell*",
+                special_mode: Some("shell-mode"),
+                ..Default::default()
+            }),
+            TabIcon::Terminal
+        );
+        for docker_name in [
+            "Dockerfile",
+            "Dockerfile.prod",
+            "Containerfile",
+            "docker-compose.yml",
+            "docker-compose.override.yaml",
+            "compose.yaml",
+            ".dockerignore",
+        ] {
+            assert_eq!(
+                resolve_tab_icon(TabIconInput {
+                    name: docker_name,
+                    ..Default::default()
+                }),
+                TabIcon::Docker,
+                "expected Docker icon for {docker_name}"
+            );
+        }
+        for (name, expected) in [
+            ("ci.yml", TabIcon::Yaml),
+            ("nfpm.yaml", TabIcon::Yaml),
+            ("App.swift", TabIcon::Swift),
+            ("Program.cs", TabIcon::CSharp),
+            ("Main.kt", TabIcon::Kotlin),
+            ("index.php", TabIcon::Php),
+            ("flake.nix", TabIcon::Nix),
+            ("app.ex", TabIcon::Elixir),
+            ("Main.hs", TabIcon::Haskell),
+            ("lexer.ml", TabIcon::OCaml),
+            ("analysis.R", TabIcon::R),
+            ("Build.scala", TabIcon::Scala),
+            ("build.sbt", TabIcon::Scala),
+            ("App.vue", TabIcon::Code),
+            ("Page.svelte", TabIcon::Code),
+            ("schema.graphql", TabIcon::Code),
+            ("service.proto", TabIcon::Code),
+            ("main.tf", TabIcon::Config),
+        ] {
+            assert_eq!(
+                resolve_tab_icon(TabIconInput {
+                    name,
+                    ..Default::default()
+                }),
+                expected,
+                "unexpected icon for {name}"
+            );
+        }
         assert_eq!(
             resolve_tab_icon(TabIconInput {
                 name: "data.csv",
@@ -1898,6 +2111,23 @@ mod tests {
         assert_eq!(TabIcon::from_name("magit"), Some(TabIcon::Git));
         assert_eq!(TabIcon::from_name("dired"), Some(TabIcon::Folder));
         assert_eq!(TabIcon::from_name("browser"), Some(TabIcon::Web));
+        assert_eq!(TabIcon::from_name("writer"), Some(TabIcon::Prose));
+        assert_eq!(TabIcon::from_name("prose"), Some(TabIcon::Prose));
+        assert_eq!(TabIcon::from_name("shell"), Some(TabIcon::Shell));
+        assert_eq!(TabIcon::from_name("bash"), Some(TabIcon::Shell));
+        assert_eq!(TabIcon::from_name("docker"), Some(TabIcon::Docker));
+        assert_eq!(TabIcon::from_name("yaml"), Some(TabIcon::Yaml));
+        assert_eq!(TabIcon::from_name("toml"), Some(TabIcon::Toml));
+        assert_eq!(TabIcon::from_name("swift"), Some(TabIcon::Swift));
+        assert_eq!(TabIcon::from_name("c#"), Some(TabIcon::CSharp));
+        assert_eq!(TabIcon::from_name("kotlin"), Some(TabIcon::Kotlin));
+        assert_eq!(TabIcon::from_name("php"), Some(TabIcon::Php));
+        assert_eq!(TabIcon::from_name("nix"), Some(TabIcon::Nix));
+        assert_eq!(TabIcon::from_name("elixir"), Some(TabIcon::Elixir));
+        assert_eq!(TabIcon::from_name("haskell"), Some(TabIcon::Haskell));
+        assert_eq!(TabIcon::from_name("ocaml"), Some(TabIcon::OCaml));
+        assert_eq!(TabIcon::from_name("r"), Some(TabIcon::R));
+        assert_eq!(TabIcon::from_name("scala"), Some(TabIcon::Scala));
         assert_eq!(TabIcon::from_name("unknown-icon-xyz"), None);
     }
 

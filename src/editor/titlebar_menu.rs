@@ -525,16 +525,19 @@ fn infer_icon_for_action(action: &NewBufferMenuAction) -> TabIcon {
         NewBufferMenuAction::NewEmptyBuffer => TabIcon::File,
         NewBufferMenuAction::Terminal => TabIcon::Terminal,
         NewBufferMenuAction::NewGridBuffer => TabIcon::Grid,
-        NewBufferMenuAction::NewProseBuffer => TabIcon::Text,
+        NewBufferMenuAction::NewProseBuffer => TabIcon::Prose,
         NewBufferMenuAction::Scratch | NewBufferMenuAction::Welcome => TabIcon::Macros,
         NewBufferMenuAction::TermProgram(prog) => detect_agent_from_program(prog)
             .map(TabIcon::from_agent)
             .unwrap_or(TabIcon::Terminal),
         NewBufferMenuAction::Command { name, .. } => {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower == "shell" || lower == "eshell" || lower.starts_with("term") {
+                return TabIcon::Terminal;
+            }
             if let Some(icon) = TabIcon::from_name(name) {
                 return icon;
             }
-            let lower = name.trim().to_ascii_lowercase();
             if lower.starts_with("magit") || lower.starts_with("git") || lower.starts_with("ediff")
             {
                 TabIcon::Git
@@ -619,7 +622,7 @@ pub(crate) fn resolve_new_buffer_menu_rows(
             });
             parsed.push(ParsedMenuItem::Entry {
                 label: "Writer".to_string(),
-                icon: TabIcon::Text,
+                icon: TabIcon::Prose,
                 action: NewBufferMenuAction::NewProseBuffer,
             });
             parsed.push(ParsedMenuItem::Entry {
@@ -1027,6 +1030,8 @@ impl Editor {
             .as_deref()
             .map_or(doc.name.as_str(), |r| r.remote_name.as_str());
         let path_str = doc.path.as_ref().map(|p| p.to_string_lossy());
+        let is_prose = doc.prose.is_some()
+            || super::multiplexer_client::is_prose_major_mode(doc.modes.major());
         let is_grid = doc.grid.is_some()
             || doc
                 .remote
@@ -1043,6 +1048,7 @@ impl Editor {
             major_mode: doc.modes.major(),
             special_mode: doc.special.as_deref(),
             is_terminal,
+            is_prose,
             is_grid,
             is_hex,
             active_agent,
@@ -1058,6 +1064,7 @@ impl Editor {
         let is_terminal = summary.kind == crate::multiplexer::BufferKind::Terminal
             || summary.special_mode.as_deref() == Some("term")
             || matches!(summary.major_mode.as_str(), "term" | "term-mode");
+        let is_prose = super::multiplexer_client::is_prose_major_mode(&summary.major_mode);
         let is_grid = summary.kind == crate::multiplexer::BufferKind::Grid;
         let is_hex = summary.kind == crate::multiplexer::BufferKind::Hex;
         resolve_tab_icon(TabIconInput {
@@ -1066,6 +1073,7 @@ impl Editor {
             major_mode: &summary.major_mode,
             special_mode: summary.special_mode.as_deref(),
             is_terminal,
+            is_prose,
             is_grid,
             is_hex,
             active_agent: None,
@@ -4219,7 +4227,7 @@ mod tests {
         ));
         assert!(matches!(
             &rows[3],
-            NewBufferMenuRow::Item { label, icon: TabIcon::Text, selectable_index: 3, action: NewBufferMenuAction::NewProseBuffer }
+            NewBufferMenuRow::Item { label, icon: TabIcon::Prose, selectable_index: 3, action: NewBufferMenuAction::NewProseBuffer }
             if label.as_ref() == "Writer"
         ));
         assert!(matches!(
@@ -4384,6 +4392,7 @@ mod tests {
             assert_eq!(e.workspace_tabs.len(), 4);
             assert_eq!(e.active.name, "untitled.md");
             assert!(e.active.prose.is_some());
+            assert_eq!(e.tab_icon_for_doc(&e.active), TabIcon::Prose);
 
             // Open menu and activate "Scratch" (index 4).
             assert!(e.new_buffer_menu_open(cx));

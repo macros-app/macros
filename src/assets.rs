@@ -117,6 +117,21 @@ mod tests {
         assert!(registry.load("icons/tabs/codex.png").is_some());
         assert!(registry.load("icons/tabs/macros.png").is_some());
         assert!(registry.load("icons/tabs/macros-light.png").is_some());
+        assert!(registry.load("icons/tabs/prose.png").is_some());
+        assert!(registry.load("icons/tabs/shell.png").is_some());
+        assert!(registry.load("icons/tabs/docker.png").is_some());
+        assert!(registry.load("icons/tabs/yaml.png").is_some());
+        assert!(registry.load("icons/tabs/toml.png").is_some());
+        assert!(registry.load("icons/tabs/swift.png").is_some());
+        assert!(registry.load("icons/tabs/csharp.png").is_some());
+        assert!(registry.load("icons/tabs/kotlin.png").is_some());
+        assert!(registry.load("icons/tabs/php.png").is_some());
+        assert!(registry.load("icons/tabs/nix.png").is_some());
+        assert!(registry.load("icons/tabs/elixir.png").is_some());
+        assert!(registry.load("icons/tabs/haskell.png").is_some());
+        assert!(registry.load("icons/tabs/ocaml.png").is_some());
+        assert!(registry.load("icons/tabs/r.png").is_some());
+        assert!(registry.load("icons/tabs/scala.png").is_some());
     }
 
     #[test]
