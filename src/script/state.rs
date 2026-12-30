@@ -574,6 +574,10 @@ pub(crate) type SharedTabGroups = Arc<Mutex<Vec<TabGroupSnap>>>;
 /// The published [`MultiplexerUiSnapshot`], shared with the engine thread.
 pub(crate) type SharedMultiplexerUi = Arc<Mutex<MultiplexerUiSnapshot>>;
 
+/// Interactive Scheme commands registered via `(register-command ...)` / `(define-command ...)`,
+/// mirrored from Scheme so Rust callers (e.g. multiplexer `ListCommands`) see them alongside builtins.
+pub(crate) type RegisteredCommands = Arc<Mutex<Vec<String>>>;
+
 /// Every handle the engine thread's primitives share with the editor (and
 /// with each other), bundled so they travel as one value: from
 /// [`ScriptEngine::new`] into the engine thread and through registration.
@@ -589,6 +593,7 @@ pub(crate) struct EngineShared {
     pub(crate) options: Options,
     pub(crate) session: SharedSession,
     pub(crate) multiplexer: SharedMultiplexerUi,
+    pub(crate) registered_commands: RegisteredCommands,
     /// The id source shared by `make-process`, `make-terminal`, `dap-*`,
     /// `make-http-stream` and the async sockets (see [`IdGen`]). Each lives in
     /// its own editor-side map keyed by id, so it needn't share the marker

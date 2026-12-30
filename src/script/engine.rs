@@ -334,6 +334,11 @@ impl ScriptEngine {
         &self.command_names
     }
 
+    /// Scheme commands registered at runtime via `(register-command ...)` / `(define-command ...)`.
+    pub fn registered_commands(&self) -> Vec<String> {
+        super::state::lock_recover(&self.shared.registered_commands).clone()
+    }
+
     /// Every registered global name, for the built-in Steel LSP. Recorded on
     /// the engine thread as functions are registered; the first call waits for
     /// registration to finish (fast — it happens before any job is processed).

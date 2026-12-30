@@ -547,7 +547,8 @@
 (define (register-command name)
   (let ((name (if (symbol? name) (symbol->string name) name)))
     (when (not (member name *interactive-commands*))
-      (set! *interactive-commands* (cons name *interactive-commands*)))))
+      (set! *interactive-commands* (cons name *interactive-commands*))
+      (register-command-impl name))))
 
 ;; (define-command (name args …) body …) — define a command AND register it for
 ;; M-x in one form, so the name isn't repeated as a separate string. Mirrors a

@@ -1326,6 +1326,11 @@ fn command_registration_accepts_symbols() {
         Some("1"),
         "define-command should register the name"
     );
+    let mirrored = engine.registered_commands();
+    assert!(
+        mirrored.iter().any(|c| c == "foo-cmd") && mirrored.iter().any(|c| c == "bar-cmd"),
+        "registered_commands() should mirror Scheme commands to Rust, got {mirrored:?}"
+    );
 
     // define-key resolves a 'symbol command to its bare name.
     let bound = engine

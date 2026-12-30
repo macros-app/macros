@@ -2547,6 +2547,9 @@ impl Editor {
         };
 
         let mut names: HashSet<String> = self.script.command_names().iter().cloned().collect();
+        for cmd in self.script.registered_commands() {
+            names.insert(cmd);
+        }
         for cmd in mode_keys.keys() {
             names.insert(cmd.clone());
         }
@@ -2585,12 +2588,32 @@ impl Editor {
             })
             .collect();
 
-        // Put mode-bound commands first (contextual mobile toolbar), then alphabetical.
+        // When searching, rank exact/prefix name matches first; otherwise put mode-bound
+        // commands first (contextual mobile toolbar), then alphabetical.
         out.sort_by(|a, b| {
-            b.key
-                .is_some()
-                .cmp(&a.key.is_some())
-                .then_with(|| a.name.cmp(&b.name))
+            if let Some(ref q) = q {
+                let rank = |name: &str| -> u8 {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == *q {
+                        0
+                    } else if lower.starts_with(q.as_str()) {
+                        1
+                    } else if lower.contains(q.as_str()) {
+                        2
+                    } else {
+                        3
+                    }
+                };
+                rank(&a.name)
+                    .cmp(&rank(&b.name))
+                    .then_with(|| b.key.is_some().cmp(&a.key.is_some()))
+                    .then_with(|| a.name.cmp(&b.name))
+            } else {
+                b.key
+                    .is_some()
+                    .cmp(&a.key.is_some())
+                    .then_with(|| a.name.cmp(&b.name))
+            }
         });
         out.truncate(500);
         out
@@ -8268,6 +8291,9 @@ mod tests {
                 crate::mode::Mode::new("rust").with_language("rust"),
             );
             e.keymap.define("rust", "C-c C-t", "(rust-test)");
+            e.script
+                .eval(r#"(begin (register-command-impl "magit") (register-command-impl "magit-status"))"#)
+                .unwrap();
             e.active.highlighter = highlights::Highlighter::for_language("rust");
             let end = e.active.buffer.len();
             e.edit(0..end, "fn main() {}\n");
@@ -8432,6 +8458,36 @@ mod tests {
                                 && c.mode.as_deref() == Some("rust")
                         }) {
                             return Err(format!("missing rust-test command: {commands:?}"));
+                        }
+                        break;
+                    }
+                    ServerMsg::TermOutput { .. }
+                    | ServerMsg::BufferUpdated { .. }
+                    | ServerMsg::TermNotification { .. } => {}
+                    other => return Err(format!("expected CommandList, got {other:?}")),
+                }
+            }
+
+            // 3b. ListCommands with query="magit" surfaces Scheme-registered commands (`magit`, `magit-status`), exact match first.
+            send_msg(
+                &mut ws,
+                &ClientMsg::ListCommands {
+                    req_id: 11,
+                    buf_id: Some(code_buf_id),
+                    query: Some("magit".into()),
+                },
+            );
+            loop {
+                match read_msg(&mut ws)? {
+                    ServerMsg::CommandList {
+                        req_id: 11,
+                        commands,
+                    } => {
+                        let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+                        if names.first() != Some(&"magit") || !names.contains(&"magit-status") {
+                            return Err(format!(
+                                "expected magit & magit-status in CommandList, got: {names:?}"
+                            ));
                         }
                         break;
                     }

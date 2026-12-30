@@ -6,7 +6,11 @@ use std::sync::{Arc, Mutex};
 use super::*;
 
 pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
-    let EngineShared { queue, .. } = ctx;
+    let EngineShared {
+        queue,
+        registered_commands,
+        ..
+    } = ctx;
     reg.section(Section::Keymaps);
     // Shadow of every binding (mode -> chord -> command), for help/discoverability
     // read bridges. Written alongside the DefineKey command; lives on the engine
@@ -73,5 +77,20 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             .map(|(n, _, _)| n.to_string())
             .collect();
         reg.register_fn("command-list", move || -> Vec<String> { names.clone() });
+    }
+    {
+        // `(register-command-impl name)` → mirror a Scheme `(register-command ...)`
+        // name into shared Rust state so remote `ListCommands` (`M-x`) sees Scheme commands too.
+        let cmds = registered_commands.clone();
+        reg.register_fn("register-command-impl", move |name: String| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let mut list = lock_recover(&cmds);
+            if !list.iter().any(|existing| existing == trimmed) {
+                list.push(trimmed.to_string());
+            }
+        });
     }
 }
