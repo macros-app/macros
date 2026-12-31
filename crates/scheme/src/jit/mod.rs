@@ -8,6 +8,8 @@ pub mod arm64_float;
 pub mod arm64_guarded;
 pub mod interface;
 #[cfg(feature = "jit")]
+mod verify;
+#[cfg(feature = "jit")]
 pub mod x86_64_assembler;
 #[cfg(feature = "jit")]
 pub mod x86_64_fixnum;

@@ -283,26 +283,6 @@ impl ARM64BaselineJIT {
     }
 
     #[cfg(feature = "jit")]
-    pub(crate) fn record_branch_target(
-        target_ip: isize,
-        code_count: usize,
-        stack: &[AbstractSlot],
-        stacks_at_ip: &mut [Option<Vec<AbstractSlot>>],
-        worklist: &mut Vec<usize>,
-    ) -> bool {
-        if target_ip < 0 || (target_ip as usize) >= code_count {
-            return false;
-        }
-        let tip = target_ip as usize;
-        if let Some(existing) = &stacks_at_ip[tip] {
-            return existing.as_slice() == stack;
-        }
-        stacks_at_ip[tip] = Some(stack.to_vec());
-        worklist.push(tip);
-        true
-    }
-
-    #[cfg(feature = "jit")]
     pub(crate) fn value_slot_count(stack: &[AbstractSlot]) -> usize {
         stack.iter().filter(|&&s| s == AbstractSlot::Value).count()
     }

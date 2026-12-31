@@ -6,6 +6,7 @@ use super::arm64_assembler::{ARM64Assembler, Condition, FPReg, Reg};
 use super::interface::{
     ARM64BaselineJIT, AbstractSlot, Float64Entry, JITCompiledFunction, JITEntryKind,
 };
+use super::verify::{VerifiedNumericCfg, verify_float64};
 
 impl ARM64BaselineJIT {
     /// Tier 2 ARM64 JIT compiler: unboxed IEEE-754 `f64` scalar FP loops & recursion (`D0–D19`).
@@ -14,176 +15,11 @@ impl ARM64BaselineJIT {
         let code = &prototype.chunk.code;
         let self_sym_id = prototype.global_self_symbol_id;
         let arity = prototype.arity;
-
-        let mut stacks_at_ip: Vec<Option<Vec<AbstractSlot>>> = vec![None; code.len()];
-        let mut worklist: Vec<usize> = vec![0];
-        stacks_at_ip[0] = Some(Vec::new());
-        let mut has_non_tail_recursive_call = false;
-        let mut uses_global_self = false;
-
-        while let Some(ip) = worklist.pop() {
-            let mut stk = stacks_at_ip[ip].clone()?;
-            let mut cur = ip;
-            while cur < code.len() {
-                let instr = code[cur];
-                let vcount = Self::value_slot_count(&stk);
-                match instr.opcode() {
-                    OpCode::GetLocal => {
-                        if (instr.operand() as usize) >= arity || vcount >= 6 {
-                            return None;
-                        }
-                        stk.push(AbstractSlot::Value);
-                        cur += 1;
-                    }
-                    OpCode::LoadSmallInt => {
-                        if vcount >= 6 {
-                            return None;
-                        }
-                        stk.push(AbstractSlot::Value);
-                        cur += 1;
-                    }
-                    OpCode::LoadConst => {
-                        let idx = instr.operand() as usize;
-                        if idx >= prototype.chunk.constants.len() || vcount >= 6 {
-                            return None;
-                        }
-                        let c = prototype.chunk.constants[idx];
-                        if !c.is_float() && !c.is_fixnum() {
-                            return None;
-                        }
-                        stk.push(AbstractSlot::Value);
-                        cur += 1;
-                    }
-                    OpCode::GetGlobal => {
-                        if self_sym_id != Some(instr.operand()) || stk.len() >= 8 {
-                            return None;
-                        }
-                        uses_global_self = true;
-                        stk.push(AbstractSlot::SelfCallee);
-                        cur += 1;
-                    }
-                    OpCode::Add2 | OpCode::Sub2 | OpCode::Mul2 | OpCode::Div2 => {
-                        if stk.len() < 2
-                            || stk[stk.len() - 1] != AbstractSlot::Value
-                            || stk[stk.len() - 2] != AbstractSlot::Value
-                        {
-                            return None;
-                        }
-                        stk.pop();
-                        cur += 1;
-                    }
-                    OpCode::Lt2 | OpCode::Le2 | OpCode::Gt2 | OpCode::Ge2 | OpCode::NumEq2 => {
-                        if cur + 1 >= code.len()
-                            || code[cur + 1].opcode() != OpCode::JumpIfFalse
-                            || stk.len() < 2
-                            || stk[stk.len() - 1] != AbstractSlot::Value
-                            || stk[stk.len() - 2] != AbstractSlot::Value
-                        {
-                            return None;
-                        }
-                        stk.truncate(stk.len() - 2);
-                        let target = (cur + 2) as isize + code[cur + 1].signed_operand() as isize;
-                        if !Self::record_branch_target(
-                            target,
-                            code.len(),
-                            &stk,
-                            &mut stacks_at_ip,
-                            &mut worklist,
-                        ) {
-                            return None;
-                        }
-                        if !Self::record_branch_target(
-                            (cur + 2) as isize,
-                            code.len(),
-                            &stk,
-                            &mut stacks_at_ip,
-                            &mut worklist,
-                        ) {
-                            return None;
-                        }
-                        cur = code.len();
-                    }
-                    OpCode::Jump => {
-                        let target = cur as isize + 1 + instr.signed_operand() as isize;
-                        if !Self::record_branch_target(
-                            target,
-                            code.len(),
-                            &stk,
-                            &mut stacks_at_ip,
-                            &mut worklist,
-                        ) {
-                            return None;
-                        }
-                        cur = code.len();
-                    }
-                    OpCode::SelfTailCall => {
-                        if instr.operand() as usize != arity || stk.len() < arity {
-                            return None;
-                        }
-                        for i in 0..arity {
-                            if stk[stk.len() - 1 - i] != AbstractSlot::Value {
-                                return None;
-                            }
-                        }
-                        cur = code.len();
-                    }
-                    OpCode::TailCall => {
-                        if instr.operand() as usize != arity || stk.len() < arity + 1 {
-                            return None;
-                        }
-                        let cpos = stk.len() - arity - 1;
-                        if stk[cpos] != AbstractSlot::SelfCallee {
-                            return None;
-                        }
-                        for i in 0..arity {
-                            if stk[cpos + 1 + i] != AbstractSlot::Value {
-                                return None;
-                            }
-                        }
-                        cur = code.len();
-                    }
-                    OpCode::SelfCall => {
-                        if instr.operand() as usize != arity || stk.len() < arity {
-                            return None;
-                        }
-                        for i in 0..arity {
-                            if stk[stk.len() - 1 - i] != AbstractSlot::Value {
-                                return None;
-                            }
-                        }
-                        has_non_tail_recursive_call = true;
-                        stk.truncate(stk.len() - arity);
-                        stk.push(AbstractSlot::Value);
-                        cur += 1;
-                    }
-                    OpCode::Call => {
-                        if instr.operand() as usize != arity || stk.len() < arity + 1 {
-                            return None;
-                        }
-                        let cpos = stk.len() - arity - 1;
-                        if stk[cpos] != AbstractSlot::SelfCallee {
-                            return None;
-                        }
-                        for i in 0..arity {
-                            if stk[cpos + 1 + i] != AbstractSlot::Value {
-                                return None;
-                            }
-                        }
-                        has_non_tail_recursive_call = true;
-                        stk.truncate(stk.len() - (arity + 1));
-                        stk.push(AbstractSlot::Value);
-                        cur += 1;
-                    }
-                    OpCode::ReturnVal => {
-                        if stk.len() != 1 || stk[0] != AbstractSlot::Value {
-                            return None;
-                        }
-                        cur = code.len();
-                    }
-                    _ => return None,
-                }
-            }
-        }
+        let VerifiedNumericCfg {
+            stacks_at_ip,
+            has_non_tail_recursive_call,
+            uses_global_self,
+        } = verify_float64(prototype)?;
 
         let arg_fp_regs = [FPReg::D0, FPReg::D1, FPReg::D2, FPReg::D3];
         let saved_fp_regs = [FPReg::D8, FPReg::D9, FPReg::D10, FPReg::D11];
