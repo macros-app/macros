@@ -7,9 +7,10 @@ use gpui::{AnyElement, ColorExt, Context, PathPromptOptions, SharedString, div, 
 
 use crate::gui_settings::GuiSettingsState;
 use crate::plugins::{
-    PluginOptionKind, PluginOptionSpec, PluginRegistry, PluginSource, PluginStatus, SavedPlugin,
-    derive_plugin_id_from_path, derive_plugin_id_from_url, known_plugin_id_for_url, load_manifest,
-    manifest_display_icon, plugin_dir,
+    PluginBinaryCheck, PluginManifest, PluginOptionKind, PluginOptionSpec, PluginRegistry,
+    PluginSource, PluginStatus, SavedPlugin, derive_plugin_id_from_path, derive_plugin_id_from_url,
+    known_plugin_id_for_url, load_manifest, manifest_display_icon, plugin_dir,
+    scan_plugin_binaries,
 };
 use crate::settings::{OptionValue, Settings};
 
@@ -24,6 +25,40 @@ use super::{
 };
 
 impl SettingsWindow {
+    /// Spawn a background PATH scan for local binary dependencies declared by
+    /// installed plugins. Uses a monotonic token so newer scans supersede older
+    /// ones cleanly without blocking the UI thread.
+    pub(super) fn trigger_plugin_binary_scan(&mut self, cx: &mut Context<Self>) {
+        self.plugin_binary_scan_token = self.plugin_binary_scan_token.wrapping_add(1);
+        let token = self.plugin_binary_scan_token;
+        self.plugin_binaries_scanning = true;
+
+        let plugins = cx
+            .try_global::<GuiSettingsState>()
+            .map(|s| s.saved.plugins.clone())
+            .unwrap_or_default();
+        let manifests = cx
+            .try_global::<PluginRegistry>()
+            .map(|r| r.manifests.clone())
+            .unwrap_or_default();
+        let options = cx.global::<Settings>().snapshot();
+
+        cx.spawn(async move |this, cx| {
+            let checks = cx
+                .background_executor()
+                .spawn(async move { scan_plugin_binaries(&plugins, &manifests, &options) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.plugin_binary_scan_token == token {
+                    view.plugin_binary_checks = checks;
+                    view.plugin_binaries_scanning = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Start installing a confirmed plugin (cloning Git repos off-thread, or
     /// registering a local directory immediately), then load it live across all
     /// open editor windows.
@@ -100,6 +135,7 @@ impl SettingsWindow {
             .insert(FieldId::PluginRef, TextFieldState::default());
         self.expanded_plugin = Some(plugin.id.clone());
         self.sync_plugin_option_fields(&plugin.id, cx);
+        self.trigger_plugin_binary_scan(cx);
 
         self.status_note = Some(StatusNote::Info(
             match load_res {
@@ -134,6 +170,7 @@ impl SettingsWindow {
                         if plugin.enabled {
                             let _ = load_plugin_all_windows(&plugin, cx);
                         }
+                        view.trigger_plugin_binary_scan(cx);
                         view.status_note = Some(StatusNote::Info(format!("{id}: {msg}").into()));
                     }
                     Err(err) => {
@@ -495,6 +532,28 @@ impl SettingsWindow {
         let update_plugin = plugin.clone();
         let is_git = matches!(plugin.source, PluginSource::Git { .. });
         let opt_count = options.len();
+        let binary_checks = self.plugin_binary_checks.get(&plugin.id);
+        let missing_required: Vec<&PluginBinaryCheck> = binary_checks
+            .map(|list| list.iter().filter(|c| c.is_missing_required()).collect())
+            .unwrap_or_default();
+        let missing_binaries_pill = (!missing_required.is_empty()).then(|| {
+            let label = if missing_required.len() == 1 {
+                format!("Missing {}", missing_required[0].spec.name)
+            } else {
+                format!("{} missing binaries", missing_required.len())
+            };
+            div()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(p.warning.opacity(0.16))
+                .border_1()
+                .border_color(p.warning.opacity(0.4))
+                .text_size(px(9.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(p.warning)
+                .child(label)
+        });
 
         let header = div()
             .w_full()
@@ -575,7 +634,8 @@ impl SettingsWindow {
                                                 .child(ver),
                                         )
                                     })
-                                    .child(status_pill),
+                                    .child(status_pill)
+                                    .when_some(missing_binaries_pill, |d, pill| d.child(pill)),
                             )
                             .child(
                                 div()
@@ -594,6 +654,7 @@ impl SettingsWindow {
                 plugin.enabled,
                 move |this, checked, cx| {
                     let msg = set_plugin_enabled_all_windows(&toggle_id, checked, cx);
+                    this.trigger_plugin_binary_scan(cx);
                     this.status_note = Some(StatusNote::Info(msg.into()));
                     cx.notify();
                 },
@@ -639,6 +700,7 @@ impl SettingsWindow {
                     move |this, cx| {
                         let res = load_plugin_all_windows(&reload_plugin, cx);
                         this.sync_plugin_option_fields(&reload_plugin.id, cx);
+                        this.trigger_plugin_binary_scan(cx);
                         this.status_note = Some(StatusNote::Info(
                             match res {
                                 Ok(()) => format!("Reloaded \"{}\"", reload_plugin.id),
@@ -658,6 +720,7 @@ impl SettingsWindow {
                 ButtonStyle::Danger,
                 move |this, cx| {
                     let msg = remove_plugin_all_windows(&remove_id, cx);
+                    this.plugin_binary_checks.remove(&remove_id);
                     if this.expanded_plugin.as_deref() == Some(remove_id.as_str()) {
                         this.expanded_plugin = None;
                     }
@@ -667,6 +730,17 @@ impl SettingsWindow {
                 cx,
             ));
             body = body.child(toolbar);
+
+            // Local binary dependencies declared in plugin.json
+            if let Some(section) = self.render_plugin_binaries_section(
+                p,
+                &plugin.id,
+                &manifest,
+                binary_checks.map(Vec::as_slice),
+                cx,
+            ) {
+                body = body.child(section);
+            }
 
             // Auto-generated option rows from plugin.json / (define-option …)
             if opt_count == 0 {
@@ -686,6 +760,228 @@ impl SettingsWindow {
         }
 
         container.into_any_element()
+    }
+
+    fn render_plugin_binaries_section(
+        &self,
+        p: &Palette,
+        plugin_id: &str,
+        manifest: &PluginManifest,
+        checks: Option<&[PluginBinaryCheck]>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let applicable_count = manifest
+            .binaries
+            .iter()
+            .filter(|b| !b.name.trim().is_empty() && b.applies_to_current_platform())
+            .count();
+        if applicable_count == 0 && checks.is_none_or(|c| c.is_empty()) {
+            return None;
+        }
+
+        let summary: (String, gpui::Hsla) = match checks {
+            Some(list) if !list.is_empty() => {
+                let found = list.iter().filter(|c| c.is_found()).count();
+                let missing_req = list.iter().filter(|c| c.is_missing_required()).count();
+                if missing_req > 0 {
+                    (
+                        format!(
+                            "{found}/{} found · {missing_req} required missing",
+                            list.len()
+                        ),
+                        p.warning,
+                    )
+                } else if found == list.len() {
+                    (format!("{found}/{} found", list.len()), p.success)
+                } else {
+                    (format!("{found}/{} found", list.len()), p.fg_dim)
+                }
+            }
+            _ => ("Checking…".into(), p.fg_dim),
+        };
+
+        let recheck_label = if self.plugin_binaries_scanning {
+            "Checking…"
+        } else {
+            "Re-check"
+        };
+
+        let mut section = div().w_full().flex().flex_col().gap(px(5.)).child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.fg_muted)
+                                .child("Local Binaries"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(summary.1)
+                                .child(summary.0),
+                        ),
+                )
+                .child(action_button(
+                    p,
+                    format!("plugin-recheck-binaries-{plugin_id}"),
+                    recheck_label,
+                    ButtonStyle::Secondary,
+                    |this, cx| {
+                        this.trigger_plugin_binary_scan(cx);
+                        cx.notify();
+                    },
+                    cx,
+                )),
+        );
+
+        if let Some(list) = checks {
+            for check in list {
+                let (dot_color, status_text, status_color) = if check.is_found() {
+                    (p.success, "Found", p.success)
+                } else if check.spec.optional {
+                    (p.fg_dim, "Not found", p.fg_dim)
+                } else {
+                    (p.warning, "Not found", p.warning)
+                };
+                let req_label = if check.spec.optional {
+                    "optional"
+                } else {
+                    "required"
+                };
+
+                let detail_line: (String, gpui::Hsla) = if let Some(ref path) = check.resolved {
+                    (path.display().to_string(), p.fg_dim)
+                } else if let Some(ref hint) = check.spec.install_hint {
+                    let prefix = if check.query != check.spec.name {
+                        format!("Not found (`{}`) — install with: {hint}", check.query)
+                    } else {
+                        format!("Not found on PATH — install with: {hint}")
+                    };
+                    (
+                        prefix,
+                        if check.spec.optional {
+                            p.fg_dim
+                        } else {
+                            p.warning
+                        },
+                    )
+                } else if let Some(ref opt) = check.spec.option
+                    && check.query != check.spec.name
+                {
+                    (
+                        format!("Not found (`{}` via option `{opt}`)", check.query),
+                        if check.spec.optional {
+                            p.fg_dim
+                        } else {
+                            p.warning
+                        },
+                    )
+                } else {
+                    (
+                        "Not found on PATH".to_string(),
+                        if check.spec.optional {
+                            p.fg_dim
+                        } else {
+                            p.warning
+                        },
+                    )
+                };
+
+                let mut row = div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(p.control_bg.opacity(0.45))
+                    .border_1()
+                    .border_color(if check.is_missing_required() {
+                        p.warning.opacity(0.35)
+                    } else {
+                        p.border.opacity(0.6)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.fg)
+                                            .child(check.spec.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(0.5))
+                                            .rounded(px(4.))
+                                            .bg(p.card_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(9.))
+                                            .text_color(p.fg_dim)
+                                            .child(req_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(status_color)
+                                    .child(status_text),
+                            ),
+                    );
+
+                if !check.spec.description.trim().is_empty() {
+                    row = row.child(
+                        div()
+                            .pl(px(12.))
+                            .text_size(px(10.))
+                            .text_color(p.fg_muted)
+                            .child(check.spec.description.clone()),
+                    );
+                }
+
+                row = row.child(
+                    div()
+                        .pl(px(12.))
+                        .text_size(px(10.))
+                        .text_color(detail_line.1)
+                        .child(detail_line.0),
+                );
+
+                section = section.child(row);
+            }
+        }
+
+        Some(section.into_any_element())
     }
 
     fn render_init_scm_plugin_row(
@@ -756,6 +1052,7 @@ impl SettingsWindow {
                         this.fields
                             .insert(FieldId::PluginOption(rk.clone()), TextFieldState::new(def));
                     }
+                    this.trigger_plugin_binary_scan(cx);
                 },
                 cx,
             )
@@ -865,8 +1162,9 @@ impl SettingsWindow {
                     items,
                     false,
                     170.,
-                    move |_, val, cx| {
+                    move |this, val, cx| {
                         apply_option_all_windows(&k, OptionValue::Str(val), cx);
+                        this.trigger_plugin_binary_scan(cx);
                     },
                     cx,
                 )
@@ -960,5 +1258,126 @@ impl SettingsWindow {
         };
 
         setting_row(p, spec.label.clone(), desc, overridden, reset, control)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::gui_settings::GuiSettingsState;
+    use crate::plugins::{PluginBinarySpec, PluginManifest, PluginRegistry};
+    use crate::settings_window::SettingsTab;
+    use crate::theme::Theme;
+
+    #[gpui::test]
+    fn plugins_tab_scans_and_renders_local_binary_dependencies(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+
+        let existing_bin = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .to_string();
+
+        let plugin = SavedPlugin {
+            id: "demo-cli".into(),
+            source: PluginSource::Local {
+                path: "/tmp/demo-cli".into(),
+            },
+            enabled: true,
+            entry: None,
+        };
+        let manifest = PluginManifest {
+            id: Some("demo-cli".into()),
+            name: Some("Demo CLI".into()),
+            binaries: vec![
+                PluginBinarySpec {
+                    name: existing_bin.clone(),
+                    optional: false,
+                    description: "Present executable".into(),
+                    install_hint: None,
+                    option: None,
+                    platforms: vec![],
+                },
+                PluginBinarySpec {
+                    name: "definitely-not-installed-macros-req-bin".into(),
+                    optional: false,
+                    description: "Required CLI tool".into(),
+                    install_hint: Some("brew install demo-cli".into()),
+                    option: Some("demo-cli-bin-path".into()),
+                    platforms: vec![],
+                },
+                PluginBinarySpec {
+                    name: "definitely-not-installed-macros-opt-bin".into(),
+                    optional: true,
+                    description: "Optional helper".into(),
+                    install_hint: None,
+                    option: None,
+                    platforms: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            let mut gui_state = GuiSettingsState::default();
+            gui_state.saved.plugins = vec![plugin.clone()];
+            cx.set_global(gui_state);
+            let mut reg = PluginRegistry::default();
+            reg.register_manifest(plugin.id.clone(), manifest);
+            reg.statuses.insert(plugin.id.clone(), PluginStatus::Loaded);
+            cx.set_global(reg);
+        });
+
+        let win = cx.add_window(|window, cx| {
+            let mut view = SettingsWindow::new(window, cx);
+            view.active_tab = SettingsTab::Plugins;
+            view.trigger_plugin_binary_scan(cx);
+            view
+        });
+        cx.run_until_parked();
+
+        // Collapsed view has scanned results: 1 found, 1 required missing, 1 optional missing.
+        win.update(cx, |view, _window, cx| {
+            let checks = view
+                .plugin_binary_checks
+                .get("demo-cli")
+                .expect("binary checks should be populated");
+            assert_eq!(checks.len(), 3);
+            assert!(checks[0].is_found());
+            assert!(checks[1].is_missing_required());
+            assert!(!checks[2].is_found());
+            assert!(!checks[2].is_missing_required());
+
+            // Expand plugin card to exercise expanded Local Binaries rendering.
+            view.expanded_plugin = Some("demo-cli".into());
+            cx.notify();
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Pointing the linked option at an existing binary resolves it on re-scan.
+        win.update(cx, |view, _window, cx| {
+            cx.update_global::<Settings, _>(|settings, _| {
+                settings.set("demo-cli-bin-path".into(), OptionValue::Str(existing_bin));
+            });
+            view.trigger_plugin_binary_scan(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        win.read_with(cx, |view, _| {
+            let checks = view
+                .plugin_binary_checks
+                .get("demo-cli")
+                .expect("binary checks after option override");
+            assert!(checks[1].is_found());
+            assert!(!checks[1].is_missing_required());
+        })
+        .unwrap();
     }
 }

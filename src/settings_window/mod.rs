@@ -174,6 +174,7 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                         view.refresh_secrets_from_disk(cx);
                     } else if tab == SettingsTab::Plugins {
                         view.refresh_secrets_from_disk(cx);
+                        view.trigger_plugin_binary_scan(cx);
                     }
                 }
                 view.sync_from_disk_and_editors(cx);
@@ -222,6 +223,7 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                     view.refresh_secrets_from_disk(cx);
                 } else if tab == SettingsTab::Plugins {
                     view.refresh_secrets_from_disk(cx);
+                    view.trigger_plugin_binary_scan(cx);
                 }
             }
             view
@@ -1498,6 +1500,9 @@ pub struct SettingsWindow {
     pub(super) expanded_plugin: Option<String>,
     pub(super) pending_plugin_install: Option<PendingPluginInstall>,
     pub(super) plugin_busy: Option<String>,
+    pub(super) plugin_binary_checks: HashMap<String, Vec<crate::plugins::PluginBinaryCheck>>,
+    pub(super) plugin_binaries_scanning: bool,
+    pub(super) plugin_binary_scan_token: u64,
     pub(super) secrets_gpg_status: Option<Result<PathBuf, String>>,
     pub(super) secrets_busy: bool,
     pub(super) secrets_show_change_pass: bool,
@@ -1556,6 +1561,9 @@ impl SettingsWindow {
             expanded_plugin: None,
             pending_plugin_install: None,
             plugin_busy: None,
+            plugin_binary_checks: HashMap::new(),
+            plugin_binaries_scanning: false,
+            plugin_binary_scan_token: 0,
             secrets_gpg_status: None,
             secrets_busy: false,
             secrets_show_change_pass: false,
@@ -1585,8 +1593,11 @@ impl SettingsWindow {
         self.load_terminal_field_buffers(cx);
         if self.active_tab == SettingsTab::Mcp {
             self.refresh_mcp_client_statuses(cx);
-        } else if matches!(self.active_tab, SettingsTab::Secrets | SettingsTab::Plugins) {
+        } else if self.active_tab == SettingsTab::Secrets {
             self.refresh_secrets_from_disk(cx);
+        } else if self.active_tab == SettingsTab::Plugins {
+            self.refresh_secrets_from_disk(cx);
+            self.trigger_plugin_binary_scan(cx);
         }
     }
 
@@ -2086,6 +2097,7 @@ impl SettingsWindow {
             }
             FieldId::PluginOption(key) => {
                 apply_option_all_windows(&key, OptionValue::Str(value), cx);
+                self.trigger_plugin_binary_scan(cx);
             }
             FieldId::MultiplexerHostname => {
                 dispatch_multiplexer_command(
@@ -2567,6 +2579,7 @@ impl Render for SettingsWindow {
                         this.refresh_secrets_from_disk(cx);
                     } else if tab == SettingsTab::Plugins {
                         this.refresh_secrets_from_disk(cx);
+                        this.trigger_plugin_binary_scan(cx);
                         if let Some(pid) = this.expanded_plugin.clone() {
                             this.sync_plugin_option_fields(&pid, cx);
                         }

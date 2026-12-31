@@ -142,6 +142,245 @@ pub struct PluginIconSpec {
     pub tier: Option<crate::tab_icons::PluginTabTier>,
 }
 
+/// One local binary dependency declared in `plugin.json`.
+///
+/// Accepts either a bare executable name (`"kubectl"`, required by default) or
+/// an object with optional metadata:
+/// ```json
+/// {
+///   "name": "psql",
+///   "optional": false,
+///   "description": "Runs SQL queries against PostgreSQL",
+///   "install_hint": "brew install libpq",
+///   "option": "psql-binary-path",
+///   "platforms": ["macos", "linux"]
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PluginBinarySpec {
+    /// Executable name (or explicit path) to locate on `PATH`.
+    pub name: String,
+    /// When `true`, a missing binary is shown as informational rather than a
+    /// missing-dependency warning. Defaults to `false` (required).
+    #[serde(default)]
+    pub optional: bool,
+    /// Optional short explanation of why the plugin uses this binary.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional install command or guidance shown when the binary is not found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+    /// Optional plugin option key whose string value overrides `name` when probing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    /// Optional target platforms (`"macos"`, `"linux"`, `"windows"`). Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PluginBinarySpecRaw {
+    Name(String),
+    Detailed {
+        name: String,
+        #[serde(default)]
+        optional: Option<bool>,
+        #[serde(default)]
+        required: Option<bool>,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        install_hint: Option<String>,
+        #[serde(default)]
+        option: Option<String>,
+        #[serde(default)]
+        platforms: Vec<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for PluginBinarySpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match PluginBinarySpecRaw::deserialize(deserializer)? {
+            PluginBinarySpecRaw::Name(name) => Ok(Self {
+                name,
+                optional: false,
+                description: String::new(),
+                install_hint: None,
+                option: None,
+                platforms: Vec::new(),
+            }),
+            PluginBinarySpecRaw::Detailed {
+                name,
+                optional,
+                required,
+                description,
+                install_hint,
+                option,
+                platforms,
+            } => {
+                let optional = optional.unwrap_or_else(|| required.is_some_and(|req| !req));
+                Ok(Self {
+                    name,
+                    optional,
+                    description,
+                    install_hint: install_hint.filter(|s| !s.trim().is_empty()),
+                    option: option.filter(|s| !s.trim().is_empty()),
+                    platforms,
+                })
+            }
+        }
+    }
+}
+
+impl PluginBinarySpec {
+    /// Whether this binary dependency applies on the current OS.
+    pub fn applies_to_current_platform(&self) -> bool {
+        self.applies_to_platform(std::env::consts::OS)
+    }
+
+    /// Whether this binary dependency applies on `os` (a `std::env::consts::OS`
+    /// value such as `"macos"`, `"linux"`, or `"windows"`).
+    pub fn applies_to_platform(&self, os: &str) -> bool {
+        if self.platforms.is_empty() {
+            return true;
+        }
+        self.platforms.iter().any(|p| {
+            let norm = p.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "macos" | "darwin" | "osx" => os == "macos",
+                "linux" => os == "linux",
+                "windows" | "win" | "win32" => os == "windows",
+                "freebsd" => os == "freebsd",
+                other => other == os,
+            }
+        })
+    }
+}
+
+/// Result of probing one declared local binary dependency on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginBinaryCheck {
+    pub spec: PluginBinarySpec,
+    /// Effective executable name or path probed (from `spec.option` when set, else `spec.name`).
+    pub query: String,
+    /// Resolved executable path when found on `PATH` (or at an explicit path).
+    pub resolved: Option<PathBuf>,
+}
+
+impl PluginBinaryCheck {
+    pub fn is_found(&self) -> bool {
+        self.resolved.is_some()
+    }
+
+    pub fn is_missing_required(&self) -> bool {
+        !self.spec.optional && self.resolved.is_none()
+    }
+}
+
+/// Resolve the effective executable query for `spec`, honoring `spec.option`
+/// when configured to a non-empty string or symbol in `options`.
+pub fn effective_binary_query(
+    spec: &PluginBinarySpec,
+    options: &HashMap<String, OptionValue>,
+) -> String {
+    if let Some(opt_key) = spec
+        .option
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(raw) = options.get(opt_key).and_then(|v| match v {
+            OptionValue::Str(s) | OptionValue::Symbol(s) => Some(s.trim()),
+            _ => None,
+        })
+        && !raw.is_empty()
+    {
+        return raw.to_string();
+    }
+    spec.name.trim().to_string()
+}
+
+/// Probe a single binary query via `finder`, supporting `~/` expansion and
+/// command strings with arguments (e.g. `"psql --no-psqlrc"`).
+pub fn probe_binary_with<F>(query: &str, mut finder: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = crate::util::expand_tilde(trimmed);
+    if let Some(found) = finder(&expanded) {
+        return Some(found);
+    }
+    if let Some(bin) = crate::lsp_catalog::command_binary(trimmed)
+        && bin != trimmed
+    {
+        let bin_expanded = crate::util::expand_tilde(bin);
+        return finder(&bin_expanded);
+    }
+    None
+}
+
+/// Probe all platform-applicable local binaries declared by `manifest`.
+pub fn check_manifest_binaries_with<F>(
+    manifest: &PluginManifest,
+    options: &HashMap<String, OptionValue>,
+    os: &str,
+    mut finder: F,
+) -> Vec<PluginBinaryCheck>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    manifest
+        .binaries
+        .iter()
+        .filter(|spec| !spec.name.trim().is_empty() && spec.applies_to_platform(os))
+        .map(|spec| {
+            let query = effective_binary_query(spec, options);
+            let resolved = probe_binary_with(&query, &mut finder);
+            PluginBinaryCheck {
+                spec: spec.clone(),
+                query,
+                resolved,
+            }
+        })
+        .collect()
+}
+
+/// Probe local binary dependencies for every installed plugin. Intended to run
+/// on a background executor so rendering Settings → Plugins never blocks on I/O.
+pub fn scan_plugin_binaries(
+    plugins: &[SavedPlugin],
+    manifests: &HashMap<String, PluginManifest>,
+    options: &HashMap<String, OptionValue>,
+) -> HashMap<String, Vec<PluginBinaryCheck>> {
+    let mut out = HashMap::new();
+    for plugin in plugins {
+        let manifest = manifests
+            .get(&plugin.id)
+            .cloned()
+            .unwrap_or_else(|| load_manifest(&plugin_dir(plugin), &plugin.id));
+        if manifest.binaries.is_empty() {
+            continue;
+        }
+        let checks = check_manifest_binaries_with(
+            &manifest,
+            options,
+            std::env::consts::OS,
+            crate::util::executable_find,
+        );
+        if !checks.is_empty() {
+            out.insert(plugin.id.clone(), checks);
+        }
+    }
+    out
+}
+
 /// Optional `plugin.json` manifest placed at the root of a Macros plugin repo.
 /// Plugins without a manifest still work via zero-manifest fallback
 /// (`entry = "<id>.scm"`).
@@ -160,6 +399,9 @@ pub struct PluginManifest {
     /// path representing this plugin in Settings → Plugins.
     pub icon: Option<String>,
     pub depends: Vec<String>,
+    /// Optional local binary dependencies (required or optional) shown in
+    /// Settings → Plugins along with whether each binary was found on `PATH`.
+    pub binaries: Vec<PluginBinarySpec>,
     pub options: Vec<PluginOptionSpec>,
     /// Custom tab and buffer-header icons bundled with this plugin.
     pub icons: Vec<PluginIconSpec>,
@@ -1154,5 +1396,108 @@ mod tests {
             c,
             crate::script::EditorCommand::SetBufferTabTier(t) if t == "companion"
         )));
+    }
+
+    #[test]
+    fn manifest_binaries_parse_shorthand_and_detailed_specs() {
+        let dir = std::env::temp_dir().join(format!(
+            "macros-plugin-binaries-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "macros-k8s",
+                "name": "Kubernetes",
+                "binaries": [
+                    "kubectl",
+                    {
+                        "name": "helm",
+                        "optional": true,
+                        "description": "Manage Helm releases",
+                        "install_hint": "brew install helm"
+                    },
+                    {
+                        "name": "psql",
+                        "required": false,
+                        "option": "k8s-psql-path",
+                        "platforms": ["macos", "linux"]
+                    },
+                    {
+                        "name": "winget-only",
+                        "required": true,
+                        "platforms": ["windows"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let manifest = load_manifest(&dir, "macros-k8s");
+        assert_eq!(manifest.binaries.len(), 4);
+        assert_eq!(manifest.binaries[0].name, "kubectl");
+        assert!(!manifest.binaries[0].optional);
+        assert_eq!(manifest.binaries[1].name, "helm");
+        assert!(manifest.binaries[1].optional);
+        assert_eq!(manifest.binaries[1].description, "Manage Helm releases");
+        assert_eq!(
+            manifest.binaries[1].install_hint.as_deref(),
+            Some("brew install helm")
+        );
+        assert_eq!(manifest.binaries[2].name, "psql");
+        assert!(manifest.binaries[2].optional);
+        assert_eq!(
+            manifest.binaries[2].option.as_deref(),
+            Some("k8s-psql-path")
+        );
+        assert!(!manifest.binaries[3].optional);
+
+        // Platform filtering and option-override probing.
+        let mut options = HashMap::new();
+        options.insert(
+            "k8s-psql-path".to_string(),
+            OptionValue::Str("/opt/homebrew/bin/psql --no-psqlrc".to_string()),
+        );
+
+        let checks = check_manifest_binaries_with(&manifest, &options, "macos", |bin| match bin {
+            "kubectl" => Some(PathBuf::from("/usr/local/bin/kubectl")),
+            "/opt/homebrew/bin/psql" => Some(PathBuf::from("/opt/homebrew/bin/psql")),
+            _ => None,
+        });
+        // `winget-only` is filtered out on macOS.
+        assert_eq!(checks.len(), 3);
+        assert!(checks[0].is_found());
+        assert!(!checks[0].is_missing_required());
+        assert_eq!(
+            checks[0].resolved,
+            Some(PathBuf::from("/usr/local/bin/kubectl"))
+        );
+
+        assert!(!checks[1].is_found());
+        assert!(
+            !checks[1].is_missing_required(),
+            "optional missing binary should not count as missing required"
+        );
+
+        assert!(checks[2].is_found());
+        assert_eq!(checks[2].query, "/opt/homebrew/bin/psql --no-psqlrc");
+        assert_eq!(
+            checks[2].resolved,
+            Some(PathBuf::from("/opt/homebrew/bin/psql"))
+        );
+
+        // On Windows, `winget-only` applies and is missing-required.
+        let win_checks =
+            check_manifest_binaries_with(&manifest, &HashMap::new(), "windows", |_| None);
+        let win_names: Vec<&str> = win_checks.iter().map(|c| c.spec.name.as_str()).collect();
+        assert_eq!(win_names, vec!["kubectl", "helm", "winget-only"]);
+        assert!(win_checks[0].is_missing_required());
+        assert!(!win_checks[1].is_missing_required());
+        assert!(win_checks[2].is_missing_required());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

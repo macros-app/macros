@@ -171,6 +171,17 @@ An optional **`plugin.json`** at the repo root integrates your plugin deeply wit
   "entry": "macros-foo.scm",
   "icon": "foo",
   "depends": [],
+  "binaries": [
+    "kubectl",
+    {
+      "name": "helm",
+      "optional": true,
+      "description": "Manage Helm releases",
+      "install_hint": "brew install helm",
+      "option": "foo-helm-path",
+      "platforms": ["macos", "linux"]
+    }
+  ],
   "options": [
     {
       "key": "foo-timeout",
@@ -206,6 +217,21 @@ An optional **`plugin.json`** at the repo root integrates your plugin deeply wit
 ```
 
 Supported option `type` values are `"bool"`, `"int"`, `"float"`, `"string"`, `"enum"` (with `"choices"`), and `"secret"` (links directly to an `authinfo.gpg` entry in **Settings › Secrets**). Dependencies in `depends` are loaded in topological order.
+
+### Declaring local binary dependencies in `plugin.json`
+
+Plugins that shell out to external CLI tools can declare them in `binaries` so **Settings › Plugins** shows whether each executable is available on `PATH` and flags missing required tools with a warning badge (missing binaries never prevent a plugin from loading).
+
+Each entry in `binaries` can be either a bare executable name string (treated as required) or an object:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `name` | yes | Executable name or path to look up on `PATH`. |
+| `optional` | no | Set `true` (or `"required": false`) for optional helpers; defaults to `false` (required). |
+| `description` | no | Short explanation of why the plugin uses this binary. |
+| `install_hint` | no | Install command or guidance shown when the binary is not found. |
+| `option` | no | Plugin option key whose configured string value overrides `name` when probing. |
+| `platforms` | no | Restrict the check to specific OSes (`"macos"`, `"linux"`, `"windows"`). Omit for all platforms. |
 
 ### Declaring options & reacting to changes from Scheme
 
