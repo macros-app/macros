@@ -4,7 +4,7 @@
 //! live only in memory for the current session and are never persisted to
 //! `settings.json`.
 
-use gpui::{AnyElement, ClipboardItem, ColorExt, Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px};
 
 use crate::authinfo::{
     AuthinfoSync, SecretEntrySummary, SecretsVault, UnlockedVault, check_gpg_available,
@@ -480,19 +480,7 @@ impl SettingsWindow {
                                     .text_color(p.fg)
                                     .child("authinfo.gpg"),
                             )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(badge_col.opacity(0.16))
-                                    .border_1()
-                                    .border_color(badge_col.opacity(0.4))
-                                    .text_size(px(9.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(badge_col)
-                                    .child(badge_text),
-                            ),
+                            .child(super::controls::status_pill(p, badge_text, badge_col, true)),
                     )
                     .child(
                         div()
@@ -803,31 +791,81 @@ impl SettingsWindow {
         col.child(add_card).into_any_element()
     }
 
-    fn render_secret_entry_row(
+    fn render_secret_row_shell(
         &self,
         p: &Palette,
         idx: usize,
-        entry: SecretEntrySummary,
+        entry: &SecretEntrySummary,
+        session_only: bool,
+        trailing_buttons: Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = entry.reveal_key(false);
-        let is_revealed = self.revealed_secret.as_ref() == Some(&key);
+        let id_prefix = if session_only {
+            "session-secret"
+        } else {
+            "secret"
+        };
         let secret_text = cx
             .try_global::<SecretsVault>()
-            .and_then(|v| v.vault.as_ref())
-            .and_then(|v| v.lookup_exact(&entry.host, &entry.user, &entry.port))
+            .and_then(|v| {
+                if session_only {
+                    v.lookup_session_exact(&entry.host, &entry.user, &entry.port)
+                } else {
+                    v.vault
+                        .as_ref()
+                        .and_then(|vault| vault.lookup_exact(&entry.host, &entry.user, &entry.port))
+                }
+            })
             .unwrap_or_default();
+        let key = entry.reveal_key(session_only);
+        let is_revealed = self.revealed_secret.as_ref() == Some(&key);
         let display_pw = if is_revealed {
             secret_text.clone()
         } else {
             mask_secret_display(secret_text.chars().count())
         };
-
-        let reveal_key = key.clone();
+        let reveal_key = key;
         let copy_label = entry.label();
         let copy_secret = secret_text;
-        let edit_entry = entry.clone();
-        let del_entry = entry.clone();
+
+        let mut actions = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(action_button(
+                p,
+                format!("{id_prefix}-reveal-{idx}"),
+                if is_revealed { "Hide" } else { "Reveal" },
+                ButtonStyle::Secondary,
+                move |this, cx| {
+                    if this.revealed_secret.as_ref() == Some(&reveal_key) {
+                        this.revealed_secret = None;
+                    } else {
+                        this.revealed_secret = Some(reveal_key.clone());
+                    }
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(action_button(
+                p,
+                format!("{id_prefix}-copy-{idx}"),
+                "Copy",
+                ButtonStyle::Secondary,
+                move |this, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_secret.clone()));
+                    this.status_note = Some(StatusNote::Info(
+                        format!("Copied secret for {copy_label} to clipboard").into(),
+                    ));
+                    cx.notify();
+                },
+                cx,
+            ));
+        for btn in trailing_buttons {
+            actions = actions.child(btn);
+        }
 
         div()
             .w_full()
@@ -878,6 +916,14 @@ impl SettingsWindow {
                                         .text_color(p.fg_dim)
                                         .child(format!(":{}", entry.port)),
                                 )
+                            })
+                            .when(session_only, |d| {
+                                d.child(super::controls::status_pill(
+                                    p,
+                                    "session only",
+                                    p.warning,
+                                    true,
+                                ))
                             }),
                     )
                     .child(
@@ -890,77 +936,55 @@ impl SettingsWindow {
                             .child(display_pw),
                     ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(action_button(
-                        p,
-                        format!("secret-reveal-{idx}"),
-                        if is_revealed { "Hide" } else { "Reveal" },
-                        ButtonStyle::Secondary,
-                        move |this, cx| {
-                            if this.revealed_secret.as_ref() == Some(&reveal_key) {
-                                this.revealed_secret = None;
-                            } else {
-                                this.revealed_secret = Some(reveal_key.clone());
-                            }
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(action_button(
-                        p,
-                        format!("secret-copy-{idx}"),
-                        "Copy",
-                        ButtonStyle::Secondary,
-                        move |this, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_secret.clone()));
-                            this.status_note = Some(StatusNote::Info(
-                                format!("Copied secret for {copy_label} to clipboard").into(),
-                            ));
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(action_button(
-                        p,
-                        format!("secret-edit-{idx}"),
-                        "Edit",
-                        ButtonStyle::Secondary,
-                        move |this, cx| {
-                            this.fields.insert(
-                                FieldId::SecretHost,
-                                TextFieldState::new(edit_entry.host.clone()),
-                            );
-                            this.fields.insert(
-                                FieldId::SecretUser,
-                                TextFieldState::new(edit_entry.user.clone()),
-                            );
-                            this.fields.insert(
-                                FieldId::SecretPort,
-                                TextFieldState::new(edit_entry.port.clone()),
-                            );
-                            this.fields
-                                .insert(FieldId::SecretPassword, TextFieldState::default());
-                            this.active_field = Some(FieldId::SecretPassword);
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(action_button(
-                        p,
-                        format!("secret-delete-{idx}"),
-                        "Delete",
-                        ButtonStyle::Danger,
-                        move |this, cx| this.delete_secret_entry(del_entry.clone(), cx),
-                        cx,
-                    )),
-            )
+            .child(actions)
             .into_any_element()
+    }
+
+    fn render_secret_entry_row(
+        &self,
+        p: &Palette,
+        idx: usize,
+        entry: SecretEntrySummary,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let edit_entry = entry.clone();
+        let del_entry = entry.clone();
+        let trailing = vec![
+            action_button(
+                p,
+                format!("secret-edit-{idx}"),
+                "Edit",
+                ButtonStyle::Secondary,
+                move |this, cx| {
+                    this.fields.insert(
+                        FieldId::SecretHost,
+                        TextFieldState::new(edit_entry.host.clone()),
+                    );
+                    this.fields.insert(
+                        FieldId::SecretUser,
+                        TextFieldState::new(edit_entry.user.clone()),
+                    );
+                    this.fields.insert(
+                        FieldId::SecretPort,
+                        TextFieldState::new(edit_entry.port.clone()),
+                    );
+                    this.fields
+                        .insert(FieldId::SecretPassword, TextFieldState::default());
+                    this.active_field = Some(FieldId::SecretPassword);
+                    cx.notify();
+                },
+                cx,
+            ),
+            action_button(
+                p,
+                format!("secret-delete-{idx}"),
+                "Delete",
+                ButtonStyle::Danger,
+                move |this, cx| this.delete_secret_entry(del_entry.clone(), cx),
+                cx,
+            ),
+        ];
+        self.render_secret_row_shell(p, idx, &entry, false, trailing, cx)
     }
 
     fn render_session_secret_row(
@@ -971,153 +995,27 @@ impl SettingsWindow {
         store_unlocked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = entry.reveal_key(true);
-        let is_revealed = self.revealed_secret.as_ref() == Some(&key);
-        let secret_text = cx
-            .try_global::<SecretsVault>()
-            .and_then(|v| v.lookup_session_exact(&entry.host, &entry.user, &entry.port))
-            .unwrap_or_default();
-        let display_pw = if is_revealed {
-            secret_text.clone()
-        } else {
-            mask_secret_display(secret_text.chars().count())
-        };
-
-        let reveal_key = key.clone();
-        let copy_label = entry.label();
-        let copy_secret = secret_text;
         let save_entry = entry.clone();
         let forget_entry = entry.clone();
-
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .child(entry.host.clone()),
-                            )
-                            .when(!entry.user.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .px(px(5.))
-                                        .py(px(0.5))
-                                        .rounded(px(4.))
-                                        .bg(p.control_bg)
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .text_size(px(10.))
-                                        .text_color(p.fg_muted)
-                                        .child(entry.user.clone()),
-                                )
-                            })
-                            .when(!entry.port.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(p.fg_dim)
-                                        .child(format!(":{}", entry.port)),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(0.5))
-                                    .rounded_full()
-                                    .bg(p.warning.opacity(0.16))
-                                    .border_1()
-                                    .border_color(p.warning.opacity(0.4))
-                                    .text_size(px(9.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(p.warning)
-                                    .child("session only"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(if is_revealed { p.fg } else { p.fg_dim })
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(display_pw),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(action_button(
-                        p,
-                        format!("session-secret-reveal-{idx}"),
-                        if is_revealed { "Hide" } else { "Reveal" },
-                        ButtonStyle::Secondary,
-                        move |this, cx| {
-                            if this.revealed_secret.as_ref() == Some(&reveal_key) {
-                                this.revealed_secret = None;
-                            } else {
-                                this.revealed_secret = Some(reveal_key.clone());
-                            }
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(action_button(
-                        p,
-                        format!("session-secret-copy-{idx}"),
-                        "Copy",
-                        ButtonStyle::Secondary,
-                        move |this, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_secret.clone()));
-                            this.status_note = Some(StatusNote::Info(
-                                format!("Copied secret for {copy_label} to clipboard").into(),
-                            ));
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .when(store_unlocked, |row| {
-                        row.child(action_button(
-                            p,
-                            format!("session-secret-save-{idx}"),
-                            "Save",
-                            ButtonStyle::Primary,
-                            move |this, cx| this.persist_session_secret(save_entry.clone(), cx),
-                            cx,
-                        ))
-                    })
-                    .child(action_button(
-                        p,
-                        format!("session-secret-forget-{idx}"),
-                        "Forget",
-                        ButtonStyle::Danger,
-                        move |this, cx| this.forget_session_secret(forget_entry.clone(), cx),
-                        cx,
-                    )),
-            )
-            .into_any_element()
+        let mut trailing = Vec::new();
+        if store_unlocked {
+            trailing.push(action_button(
+                p,
+                format!("session-secret-save-{idx}"),
+                "Save",
+                ButtonStyle::Primary,
+                move |this, cx| this.persist_session_secret(save_entry.clone(), cx),
+                cx,
+            ));
+        }
+        trailing.push(action_button(
+            p,
+            format!("session-secret-forget-{idx}"),
+            "Forget",
+            ButtonStyle::Danger,
+            move |this, cx| this.forget_session_secret(forget_entry.clone(), cx),
+            cx,
+        ));
+        self.render_secret_row_shell(p, idx, &entry, true, trailing, cx)
     }
 }

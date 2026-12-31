@@ -2400,44 +2400,22 @@ impl Editor {
             }
             MultiplexerSetConfigField { key, value } => {
                 let mut cfg = load_config(&state_dir);
+                if let Err(msg) = cfg.apply_field(&key, &value) {
+                    self.echo(msg, cx);
+                    return Ok(());
+                }
                 match key.as_str() {
-                    "transport" => cfg.transport = TransportMode::parse(&value),
-                    "device-name" => cfg.hostname = value,
-                    "auth-policy" => {
-                        cfg.auth_policy = AuthPolicyKind::parse(&value);
-                        apply_live_policy(self, &cfg);
-                    }
-                    "allowlist" => {
-                        cfg.allowlist = parse_allowlist_csv(&value);
-                        apply_live_policy(self, &cfg);
-                    }
-                    "local-port" => {
-                        if let Ok(p) = value.parse::<u16>() {
-                            cfg.local_https_port = p;
-                        } else {
-                            self.echo(format!("multiplexer: invalid port '{value}'"), cx);
-                            return Ok(());
-                        }
-                    }
-                    "control-url" => cfg.control_url = value,
-                    "ephemeral" => cfg.ephemeral = value == "true" || value == "1",
-                    "auto-start" => cfg.auto_start = value == "true" || value == "1",
-                    "auto-reconnect" => cfg.auto_reconnect = value == "true" || value == "1",
+                    "auth-policy" | "allowlist" => apply_live_policy(self, &cfg),
                     "resize-policy" => {
-                        cfg.resize_policy = crate::multiplexer::TerminalResizePolicy::parse(&value);
                         self.multiplexer_host_set_resize_policy(cfg.resize_policy, cx);
                     }
                     "exclude-patterns" => {
-                        cfg.exclude_patterns = parse_allowlist_csv(&value);
                         if let Some(host) = &self.multiplexer_host {
                             host.sync.lock().unwrap().exclude_patterns =
                                 cfg.exclude_patterns.clone();
                         }
                     }
-                    _ => {
-                        self.echo(format!("multiplexer: unknown config key '{key}'"), cx);
-                        return Ok(());
-                    }
+                    _ => {}
                 }
                 let _ = save_config(&state_dir, &cfg);
                 self.multiplexer_ui_changed(cx);

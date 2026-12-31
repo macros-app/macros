@@ -5121,10 +5121,7 @@ impl Editor {
 
     /// Resolve effective multiplexer config by merging `config.json` with any explicit
     /// `init.scm` (`Settings`) and CLI (`--multiplexer-name`, `--multiplexer-ephemeral`) overrides.
-    pub(crate) fn effective_multiplexer_config(
-        &self,
-        cx: &Context<Self>,
-    ) -> SavedMultiplexerConfig {
+    pub(crate) fn effective_multiplexer_config(&self, cx: &gpui::App) -> SavedMultiplexerConfig {
         let mut cfg = load_config(&multiplexer_state_dir());
         let settings = cx.global::<crate::settings::Settings>();
         let defaults = crate::settings::Settings::default();
@@ -5203,6 +5200,13 @@ impl Editor {
             cfg.auto_reconnect = settings.multiplexer_auto_reconnect();
         }
         cfg
+    }
+
+    pub(crate) fn multiplexer_ui_snapshot_app(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::script::MultiplexerUiSnapshot {
+        self.build_multiplexer_ui_snapshot(Some(self.effective_multiplexer_config(cx)))
     }
 
     /// Run optional `multiplexer-auto-start` and `multiplexer-auto-reconnect` on

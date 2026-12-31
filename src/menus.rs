@@ -127,6 +127,95 @@ fn view_menu() -> Menu {
     }
 }
 
+fn file_menu(desktop: bool) -> Menu {
+    let mut items = vec![
+        MenuItem::action("New Window", NewWindow),
+        MenuItem::separator(),
+        MenuItem::action("Open…", OpenFileDialog),
+        MenuItem::separator(),
+        MenuItem::action("Save", SaveFile),
+        MenuItem::action("Save As…", SaveFileAs),
+        MenuItem::action("Save All", SaveAllFiles),
+        MenuItem::action("Revert Buffer", RevertFile),
+        MenuItem::separator(),
+    ];
+    if desktop {
+        items.push(MenuItem::submenu(Menu {
+            name: "Preferences".into(),
+            items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Languages & LSP…", OpenLanguagesSettings),
+                MenuItem::action("Plugins…", OpenPluginsSettings),
+                MenuItem::action("Secrets…", OpenSecretsSettings),
+                MenuItem::separator(),
+                MenuItem::action("Open init.scm", OpenInitScm),
+                MenuItem::separator(),
+                MenuItem::action("Install 'macros' Command in PATH", InstallCli),
+            ],
+            disabled: false,
+        }));
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action("Close Split", CloseSplit));
+    items.push(MenuItem::action("Close Window", CloseWindow));
+    if desktop {
+        items.push(MenuItem::action("Exit", Quit));
+    }
+    Menu {
+        name: "File".into(),
+        items,
+        disabled: false,
+    }
+}
+
+fn window_menu(zoom_label: &'static str) -> Menu {
+    Menu {
+        name: "Window".into(),
+        items: vec![
+            MenuItem::action("Split Right", SplitRightAction),
+            MenuItem::action("Split Down", SplitDownAction),
+            MenuItem::action("Balance Windows", BalanceWindowsAction),
+            MenuItem::action("Close Other Splits", CloseOtherSplits),
+            MenuItem::separator(),
+            MenuItem::action("Buffer Multiplexer…", OpenMultiplexerSettings),
+            MenuItem::separator(),
+            MenuItem::action("Minimize", MinimizeWindow),
+            MenuItem::action(zoom_label, ZoomWindow),
+        ],
+        disabled: false,
+    }
+}
+
+fn help_menu(desktop: bool) -> Menu {
+    let mut items = vec![
+        MenuItem::action("Macros Tutorial", OpenTutorial),
+        MenuItem::action(
+            if desktop {
+                "Command Palette"
+            } else {
+                "Command Palette (M-x)"
+            },
+            OpenCommandPalette,
+        ),
+        MenuItem::separator(),
+        MenuItem::action("Messages (*Messages*)", OpenMessages),
+        MenuItem::action("LSP Log (*lsp-log*)", OpenLspLog),
+        MenuItem::action("Third-Party Licenses", OpenLicenses),
+        MenuItem::separator(),
+        MenuItem::action("Documentation (macros.dev)", OpenDocs),
+    ];
+    if desktop {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+        items.push(MenuItem::action("About Macros", AboutMacros));
+    }
+    Menu {
+        name: "Help".into(),
+        items,
+        disabled: false,
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn macos_app_menus() -> Vec<Menu> {
     vec![
@@ -147,127 +236,22 @@ fn macos_app_menus() -> Vec<Menu> {
             ],
             disabled: false,
         },
-        Menu {
-            name: "File".into(),
-            items: vec![
-                MenuItem::action("New Window", NewWindow),
-                MenuItem::separator(),
-                MenuItem::action("Open…", OpenFileDialog),
-                MenuItem::separator(),
-                MenuItem::action("Save", SaveFile),
-                MenuItem::action("Save As…", SaveFileAs),
-                MenuItem::action("Save All", SaveAllFiles),
-                MenuItem::action("Revert Buffer", RevertFile),
-                MenuItem::separator(),
-                MenuItem::action("Close Split", CloseSplit),
-                MenuItem::action("Close Window", CloseWindow),
-            ],
-            disabled: false,
-        },
+        file_menu(false),
         edit_menu(),
         view_menu(),
-        Menu {
-            name: "Window".into(),
-            items: vec![
-                MenuItem::action("Split Right", SplitRightAction),
-                MenuItem::action("Split Down", SplitDownAction),
-                MenuItem::action("Balance Windows", BalanceWindowsAction),
-                MenuItem::action("Close Other Splits", CloseOtherSplits),
-                MenuItem::separator(),
-                MenuItem::action("Buffer Multiplexer…", OpenMultiplexerSettings),
-                MenuItem::separator(),
-                MenuItem::action("Minimize", MinimizeWindow),
-                MenuItem::action("Zoom", ZoomWindow),
-            ],
-            disabled: false,
-        },
-        Menu {
-            name: "Help".into(),
-            items: vec![
-                MenuItem::action("Macros Tutorial", OpenTutorial),
-                MenuItem::action("Command Palette (M-x)", OpenCommandPalette),
-                MenuItem::separator(),
-                MenuItem::action("Messages (*Messages*)", OpenMessages),
-                MenuItem::action("LSP Log (*lsp-log*)", OpenLspLog),
-                MenuItem::action("Third-Party Licenses", OpenLicenses),
-                MenuItem::separator(),
-                MenuItem::action("Documentation (macros.dev)", OpenDocs),
-            ],
-            disabled: false,
-        },
+        window_menu("Zoom"),
+        help_menu(false),
     ]
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
 fn desktop_app_menus() -> Vec<Menu> {
     vec![
-        Menu {
-            name: "File".into(),
-            items: vec![
-                MenuItem::action("New Window", NewWindow),
-                MenuItem::separator(),
-                MenuItem::action("Open…", OpenFileDialog),
-                MenuItem::separator(),
-                MenuItem::action("Save", SaveFile),
-                MenuItem::action("Save As…", SaveFileAs),
-                MenuItem::action("Save All", SaveAllFiles),
-                MenuItem::action("Revert Buffer", RevertFile),
-                MenuItem::separator(),
-                MenuItem::submenu(Menu {
-                    name: "Preferences".into(),
-                    items: vec![
-                        MenuItem::action("Settings…", OpenSettings),
-                        MenuItem::action("Languages & LSP…", OpenLanguagesSettings),
-                        MenuItem::action("Plugins…", OpenPluginsSettings),
-                        MenuItem::action("Secrets…", OpenSecretsSettings),
-                        MenuItem::separator(),
-                        MenuItem::action("Open init.scm", OpenInitScm),
-                        MenuItem::separator(),
-                        MenuItem::action("Install 'macros' Command in PATH", InstallCli),
-                    ],
-                    disabled: false,
-                }),
-                MenuItem::separator(),
-                MenuItem::action("Close Split", CloseSplit),
-                MenuItem::action("Close Window", CloseWindow),
-                MenuItem::action("Exit", Quit),
-            ],
-            disabled: false,
-        },
+        file_menu(true),
         edit_menu(),
         view_menu(),
-        Menu {
-            name: "Window".into(),
-            items: vec![
-                MenuItem::action("Split Right", SplitRightAction),
-                MenuItem::action("Split Down", SplitDownAction),
-                MenuItem::action("Balance Windows", BalanceWindowsAction),
-                MenuItem::action("Close Other Splits", CloseOtherSplits),
-                MenuItem::separator(),
-                MenuItem::action("Buffer Multiplexer…", OpenMultiplexerSettings),
-                MenuItem::separator(),
-                MenuItem::action("Minimize", MinimizeWindow),
-                MenuItem::action("Maximize / Restore", ZoomWindow),
-            ],
-            disabled: false,
-        },
-        Menu {
-            name: "Help".into(),
-            items: vec![
-                MenuItem::action("Macros Tutorial", OpenTutorial),
-                MenuItem::action("Command Palette", OpenCommandPalette),
-                MenuItem::separator(),
-                MenuItem::action("Messages (*Messages*)", OpenMessages),
-                MenuItem::action("LSP Log (*lsp-log*)", OpenLspLog),
-                MenuItem::action("Third-Party Licenses", OpenLicenses),
-                MenuItem::separator(),
-                MenuItem::action("Documentation (macros.dev)", OpenDocs),
-                MenuItem::separator(),
-                MenuItem::action("Check for Updates…", CheckForUpdates),
-                MenuItem::action("About Macros", AboutMacros),
-            ],
-            disabled: false,
-        },
+        window_menu("Maximize / Restore"),
+        help_menu(true),
     ]
 }
 
@@ -509,7 +493,7 @@ pub fn bind_app_keys(cx: &mut App) {
 }
 
 /// Find the active [`Workspace`] window, falling back to the first open one.
-fn active_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
+pub(crate) fn active_workspace_window(cx: &App) -> Option<WindowHandle<Workspace>> {
     cx.active_window()
         .and_then(|w| w.downcast::<Workspace>())
         .or_else(|| cx.windows().iter().find_map(|w| w.downcast::<Workspace>()))

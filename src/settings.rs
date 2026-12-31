@@ -1049,17 +1049,8 @@ impl Settings {
     /// - `"new"` / `"empty"`: split and open a new empty buffer
     /// - `"scratch"`: split and switch the new pane to `*scratch*`
     pub fn split_action_for(&self, mode: Option<&str>) -> String {
-        const SPLIT_ACTION: &OptionSpec = spec("split-action");
-        if let Some(m) = mode
-            && let Some(OptionValue::Str(s)) =
-                self.values.get(&format!("{}:{m}", SPLIT_ACTION.name))
-        {
-            return s.clone();
-        }
-        if let Some(OptionValue::Str(s)) = self.values.get(SPLIT_ACTION.name) {
-            return s.clone();
-        }
-        self.str_of(SPLIT_ACTION).to_string()
+        self.str_per_mode(const { spec("split-action") }, mode)
+            .to_string()
     }
 
     /// Where the buffer status/mode bar is displayed: `"top"` (default, inside

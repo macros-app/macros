@@ -1,7 +1,7 @@
 //! MCP tab for the native Settings window: built-in Model Context Protocol
 //! server controls and one-click install/uninstall toggles for AI CLI tools.
 
-use gpui::{AnyElement, ColorExt, Context, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, div, prelude::*, px};
 
 use crate::mcp::clients::{self, McpClient, McpClientInstallStatus, McpClientState, McpEndpoint};
 use crate::settings::{OptionValue, Settings};
@@ -506,23 +506,8 @@ impl SettingsWindow {
     }
 }
 
-fn mcp_pill(p: &Palette, label: &'static str, color: gpui::Hsla, tinted: bool) -> impl IntoElement {
-    let (bg, border, fg) = if tinted {
-        (color.opacity(0.16), color.opacity(0.45), color)
-    } else {
-        (p.control_bg, p.border, color)
-    };
-    div()
-        .px(px(5.))
-        .py(px(0.5))
-        .rounded_full()
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_size(px(9.5))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(label)
+fn mcp_pill(p: &Palette, label: &'static str, color: gpui::Hsla, tinted: bool) -> AnyElement {
+    super::controls::status_pill(p, label, color, tinted)
 }
 
 #[cfg(test)]

@@ -89,6 +89,39 @@ impl Default for SavedMultiplexerConfig {
     }
 }
 
+impl SavedMultiplexerConfig {
+    /// Apply one Scheme/Settings key-value config field update. Returns an
+    /// error message for an invalid port or unknown key.
+    pub fn apply_field(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let parse_csv = |s: &str| -> Vec<String> {
+            s.split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        match key {
+            "transport" => self.transport = TransportMode::parse(value),
+            "device-name" => self.hostname = value.to_string(),
+            "auth-policy" => self.auth_policy = AuthPolicyKind::parse(value),
+            "allowlist" => self.allowlist = parse_csv(value),
+            "local-port" => {
+                self.local_https_port = value
+                    .parse::<u16>()
+                    .map_err(|_| format!("multiplexer: invalid port '{value}'"))?;
+            }
+            "control-url" => self.control_url = value.to_string(),
+            "ephemeral" => self.ephemeral = value == "true" || value == "1",
+            "auto-start" => self.auto_start = value == "true" || value == "1",
+            "auto-reconnect" => self.auto_reconnect = value == "true" || value == "1",
+            "resize-policy" => self.resize_policy = TerminalResizePolicy::parse(value),
+            "exclude-patterns" => self.exclude_patterns = parse_csv(value),
+            _ => return Err(format!("multiplexer: unknown config key '{key}'")),
+        }
+        Ok(())
+    }
+}
+
 /// One saved remote host bookmark persisted to `<state_dir>/multiplexer/hosts.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedHost {

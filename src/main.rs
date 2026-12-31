@@ -616,10 +616,7 @@ fn start_app(
 /// Run `f` against the active Macros window (falling back to the first open
 /// window, or opening a fresh one when macOS has none), then bring it forward.
 fn with_active_workspace(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Context<Workspace>)) {
-    let window = cx
-        .active_window()
-        .and_then(|w| w.downcast::<Workspace>())
-        .or_else(|| cx.windows().iter().find_map(|w| w.downcast::<Workspace>()))
+    let window = crate::menus::active_workspace_window(cx)
         .unwrap_or_else(|| open_workspace_window(cx, false));
     window
         .update(cx, |workspace, window, cx| {
@@ -647,12 +644,7 @@ fn activate_notification_buffer(buffer_name: &str, cx: &mut App) {
         })
         .unwrap_or(false)
     });
-    if !focused
-        && let Some(ws) = cx
-            .active_window()
-            .and_then(|w| w.downcast::<Workspace>())
-            .or_else(|| cx.windows().iter().find_map(|w| w.downcast::<Workspace>()))
-    {
+    if !focused && let Some(ws) = crate::menus::active_workspace_window(cx) {
         ws.update(cx, |_, window, _| window.activate()).ok();
     }
     cx.activate(true);

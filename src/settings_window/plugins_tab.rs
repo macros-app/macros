@@ -16,7 +16,7 @@ use crate::settings::{OptionValue, Settings};
 
 use super::controls::{
     ButtonStyle, DropdownItem, Palette, action_button, dropdown, number_stepper, override_badge,
-    reset_button, section_card, setting_row, text_input, toggle_switch,
+    reset_button, section_card, setting_row, status_pill, text_input, toggle_switch,
 };
 use super::{
     DropdownId, FieldId, PendingPluginInstall, SettingsWindow, StatusNote, TextFieldState,
@@ -512,17 +512,7 @@ impl SettingsWindow {
             PluginStatus::PendingRestart | PluginStatus::NotInstalled => p.warning,
             PluginStatus::Failed(_) => p.danger,
         };
-        let status_pill = div()
-            .px(px(6.))
-            .py(px(1.))
-            .rounded_full()
-            .bg(status_color.opacity(0.16))
-            .border_1()
-            .border_color(status_color.opacity(0.4))
-            .text_size(px(9.5))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(status_color)
-            .child(status.label());
+        let status_badge = status_pill(p, status.label(), status_color, true);
 
         let expanded = self.expanded_plugin.as_deref() == Some(plugin.id.as_str());
         let expand_id = plugin.id.clone();
@@ -542,17 +532,7 @@ impl SettingsWindow {
             } else {
                 format!("{} missing binaries", missing_required.len())
             };
-            div()
-                .px(px(6.))
-                .py(px(1.))
-                .rounded_full()
-                .bg(p.warning.opacity(0.16))
-                .border_1()
-                .border_color(p.warning.opacity(0.4))
-                .text_size(px(9.5))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(p.warning)
-                .child(label)
+            status_pill(p, label, p.warning, true)
         });
 
         let header = div()
@@ -634,7 +614,7 @@ impl SettingsWindow {
                                                 .child(ver),
                                         )
                                     })
-                                    .child(status_pill)
+                                    .child(status_badge)
                                     .when_some(missing_binaries_pill, |d, pill| d.child(pill)),
                             )
                             .child(

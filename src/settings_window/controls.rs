@@ -216,19 +216,36 @@ pub(super) fn setting_row(
         .into_any_element()
 }
 
-/// Subtle pill indicating `init.scm` sets this option.
-pub(super) fn override_badge(p: &Palette) -> impl IntoElement {
+/// Rounded status pill shared across Settings tabs (`tinted` gives a soft
+/// translucent background in `color`, otherwise uses neutral control chrome).
+pub(super) fn status_pill(
+    p: &Palette,
+    label: impl Into<SharedString>,
+    color: Hsla,
+    tinted: bool,
+) -> AnyElement {
+    let (bg, border) = if tinted {
+        (color.opacity(0.16), color.opacity(0.4))
+    } else {
+        (p.control_bg, p.border)
+    };
     div()
-        .px(px(5.))
-        .py(px(0.5))
+        .px(px(6.))
+        .py(px(1.))
         .rounded_full()
-        .bg(p.warning.opacity(0.18))
+        .bg(bg)
         .border_1()
-        .border_color(p.warning.opacity(0.45))
+        .border_color(border)
         .text_size(px(9.5))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(p.warning)
-        .child("init.scm")
+        .text_color(color)
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Subtle pill indicating `init.scm` sets this option.
+pub(super) fn override_badge(p: &Palette) -> impl IntoElement {
+    status_pill(p, "init.scm", p.warning, true)
 }
 
 /// Small "Reset" link shown beside modified GUI settings.

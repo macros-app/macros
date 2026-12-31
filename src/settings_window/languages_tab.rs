@@ -10,7 +10,7 @@ use crate::settings::{OptionValue, Settings};
 
 use super::controls::{
     ButtonStyle, Palette, action_button, override_badge, reset_button, section_card, setting_row,
-    text_input, toggle_switch,
+    status_pill, text_input, toggle_switch,
 };
 use super::{
     FieldId, SettingsWindow, StatusNote, TextFieldState, apply_lsp_all_windows,
@@ -345,17 +345,7 @@ impl SettingsWindow {
                 ("Not found".into(), p.warning)
             };
 
-        let status_pill = div()
-            .px(px(6.))
-            .py(px(1.))
-            .rounded_full()
-            .bg(badge_color.opacity(0.16))
-            .border_1()
-            .border_color(badge_color.opacity(0.4))
-            .text_size(px(9.5))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(badge_color)
-            .child(badge_text);
+        let status_pill = status_pill(p, badge_text, badge_color, true);
 
         let toggle_lang = lang_id.to_string();
         let toggle_cfg = cfg.clone();
