@@ -536,3 +536,49 @@ fn regression_match_patterns_avoid_exponential_ast_blowup() {
     // Engine remains usable afterward.
     assert_eq!(engine.eval_as::<i64>("42").unwrap(), 42);
 }
+
+#[test]
+fn regression_exact_expt_and_bigint_ops_bound_bit_length_and_skip_redundant_gcd() {
+    let mut engine = Engine::new();
+
+    // Trivial exact bases with huge exponents must return in O(1).
+    assert_eq!(engine.eval_as::<i64>("(expt 0 1000000000)").unwrap(), 0);
+    assert_eq!(engine.eval_as::<i64>("(expt 1 1000000000)").unwrap(), 1);
+    assert_eq!(engine.eval_as::<i64>("(expt -1 1000000000)").unwrap(), 1);
+    assert_eq!(engine.eval_as::<i64>("(expt -1 1000000001)").unwrap(), -1);
+    assert_eq!(engine.eval_as::<i64>("(expt 5/31 0)").unwrap(), 1);
+    assert!(engine.eval("(expt 0 -1000000000)").is_err());
+
+    // Valid exact rational exponentiation works and preserves reduced canonical sign.
+    assert_eq!(
+        engine.eval("(expt 5/31 3)").unwrap().to_string(),
+        "125/29791"
+    );
+    assert_eq!(
+        engine.eval("(expt -5/31 -3)").unwrap().to_string(),
+        "-29791/125"
+    );
+
+    // Exact inputs discovered by `eval_jit` fuzzer must fail fast instead of hanging in
+    // O(n^2) BigInt multiplication or redundant Rational GCD.
+    assert!(engine.eval("(expt 5/31 260040)").is_err());
+    assert!(engine.eval("(expt 31/66 166669)").is_err());
+    assert!(engine.eval("(expt 104/31 260040)").is_err());
+    assert!(engine.eval("(expt 5544357680393158423 554438)").is_err());
+
+    // Repeated squaring must hit the exact bit-length cap instead of hanging.
+    let repeated_square = r#"
+        (let loop ((i 0) (x 3))
+          (if (= i 25) x (loop (+ i 1) (* x x))))
+    "#;
+    assert!(engine.eval(repeated_square).is_err());
+
+    // Huge digit strings passed to `string->number` must return `#f` quickly.
+    let huge_digits = engine
+        .eval(r#"(string->number (make-string 100000 #\9))"#)
+        .unwrap();
+    assert_eq!(huge_digits, SchemeValue::Bool(false));
+
+    // Engine remains usable afterward.
+    assert_eq!(engine.eval_as::<i64>("42").unwrap(), 42);
+}

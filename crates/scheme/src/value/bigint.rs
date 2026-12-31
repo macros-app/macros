@@ -13,6 +13,11 @@ pub struct BigInt {
 }
 
 impl BigInt {
+    /// Upper bound on exact integer bit-length produced by VM/stdlib numeric operations
+    /// (65,536 bits ≈ 19,728 decimal digits). Prevents unbounded memory growth and O(n^2)
+    /// schoolbook multiplication/GCD hangs on adversarial exponents or repeated squaring.
+    pub const MAX_EXACT_BITS: usize = 65_536;
+
     pub fn zero() -> Self {
         Self {
             is_negative: false,
@@ -78,6 +83,18 @@ impl BigInt {
 
     pub fn is_zero(&self) -> bool {
         self.limbs.is_empty()
+    }
+
+    pub fn is_one(&self) -> bool {
+        !self.is_negative && self.limbs.as_slice() == [1]
+    }
+
+    pub fn is_neg_one(&self) -> bool {
+        self.is_negative && self.limbs.as_slice() == [1]
+    }
+
+    pub fn magnitude_le_one(&self) -> bool {
+        self.limbs.is_empty() || self.limbs.as_slice() == [1]
     }
 
     pub fn is_negative(&self) -> bool {

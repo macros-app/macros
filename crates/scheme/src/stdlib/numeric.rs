@@ -345,7 +345,20 @@ pub fn install(vm: &mut VM) {
             }
             let mut acc = vm.expect_bigint(args[0], "lcm")?.magnitude();
             for &a in &args[1..] {
-                acc = BigInt::lcm(&acc, &vm.expect_bigint(a, "lcm")?);
+                let next = vm.expect_bigint(a, "lcm")?.magnitude();
+                if acc.is_zero() || next.is_zero() {
+                    acc = BigInt::zero();
+                    continue;
+                }
+                let g = BigInt::gcd(&acc, &next);
+                let q = &acc / &g;
+                if q.bit_length().saturating_add(next.bit_length()) > BigInt::MAX_EXACT_BITS {
+                    return Err(vm.runtime_error(format!(
+                        "lcm: exact integer result exceeds maximum supported bit length ({} bits)",
+                        BigInt::MAX_EXACT_BITS
+                    )));
+                }
+                acc = &q * &next;
             }
             vm.alloc_with_gc(|h| h.make_bigint(acc.clone()))
         },
@@ -611,25 +624,76 @@ pub fn install(vm: &mut VM) {
         ControlPrimitiveKind::None,
         None,
         |vm, args| {
-            if args[0].is_exact()
-                && let Some(exp) = vm.heap.int_value(args[1])
-                && exp.unsigned_abs() <= 1_000_000
-                && let Some(base) = vm.heap.rational_value(args[0])
-            {
-                if exp == 0 {
+            if args[0].is_exact() && args[1].is_exact_integer() {
+                let base = vm.expect_rational(args[0], "expt")?;
+                let exp = vm.expect_bigint(args[1], "expt")?;
+                if exp.is_zero() {
                     return Ok(Value::from_fixnum_unchecked(1));
                 }
-                let abs_exp = exp.unsigned_abs() as usize;
-                let num_pow = base.numerator.power(abs_exp);
-                let den_pow = base.denominator.power(abs_exp);
-                return if exp > 0 {
-                    vm.alloc_with_gc(|h| h.make_rational_parts(num_pow.clone(), den_pow.clone()))
-                } else {
-                    if num_pow.is_zero() {
+                if base.is_zero() {
+                    if exp.is_negative() {
                         return Err(vm.runtime_error("Division by zero in expt"));
                     }
-                    vm.alloc_with_gc(|h| h.make_rational_parts(den_pow.clone(), num_pow.clone()))
+                    return Ok(Value::from_fixnum_unchecked(0));
+                }
+                if base.is_integer() && base.numerator.is_one() {
+                    return Ok(Value::from_fixnum_unchecked(1));
+                }
+                if base.is_integer() && base.numerator.is_neg_one() {
+                    return Ok(Value::from_fixnum_unchecked(if exp.is_even() {
+                        1
+                    } else {
+                        -1
+                    }));
+                }
+
+                let abs_exp = exp
+                    .to_i64()
+                    .and_then(|e| usize::try_from(e.unsigned_abs()).ok())
+                    .filter(|&e| e <= BigInt::MAX_EXACT_BITS)
+                    .ok_or_else(|| {
+                        vm.runtime_error(format!(
+                            "expt: exact result exceeds maximum supported bit length ({} bits)",
+                            BigInt::MAX_EXACT_BITS
+                        ))
+                    })?;
+
+                // Bound worst-case numerator and denominator bit-lengths BEFORE calling
+                // `BigInt::power` so schoolbook O(n^2) multiplication cannot hang or bypass
+                // the sandbox heap memory limit.
+                let num_bits = if base.numerator.magnitude_le_one() {
+                    1
+                } else {
+                    abs_exp.saturating_mul(base.numerator.bit_length())
                 };
+                let den_bits = if base.denominator.is_one() {
+                    1
+                } else {
+                    abs_exp.saturating_mul(base.denominator.bit_length())
+                };
+                if num_bits > BigInt::MAX_EXACT_BITS || den_bits > BigInt::MAX_EXACT_BITS {
+                    return Err(vm.runtime_error(format!(
+                        "expt: exact result exceeds maximum supported bit length ({} bits)",
+                        BigInt::MAX_EXACT_BITS
+                    )));
+                }
+
+                let est_bytes = num_bits
+                    .div_ceil(8)
+                    .saturating_add(den_bits.div_ceil(8))
+                    .saturating_add(128);
+                vm.reserve_memory_budget(est_bytes, args)?;
+
+                // `base` is already canonical (gcd(|num|, den) == 1), so `num^k` and `den^k`
+                // are guaranteed coprime — avoid an expensive redundant Euclidean `gcd`.
+                let num_pow = base.numerator.power(abs_exp);
+                let den_pow = base.denominator.power(abs_exp);
+                let rat = if exp.is_negative() {
+                    Rational::from_reduced(den_pow, num_pow)
+                } else {
+                    Rational::from_reduced(num_pow, den_pow)
+                };
+                return vm.alloc_with_gc(|h| h.make_rational(rat.clone()));
             }
             let a = vm.expect_double(args[0], "expt")?;
             let b = vm.expect_double(args[1], "expt")?;
@@ -768,7 +832,10 @@ pub fn install(vm: &mut VM) {
                 let val = vm.alloc_with_gc(|h| h.make_int(i))?;
                 return finish_exact(vm, val);
             }
-            if let Some(big) = BigInt::from_str_radix(s, radix) {
+            if radix_digits_within_limit(s, radix)
+                && let Some(big) = BigInt::from_str_radix(s, radix)
+                && big.bit_length() <= BigInt::MAX_EXACT_BITS
+            {
                 let val = vm.alloc_with_gc(|h| h.make_bigint(big.clone()))?;
                 return finish_exact(vm, val);
             }
@@ -776,11 +843,15 @@ pub fn install(vm: &mut VM) {
                 && !d_str.is_empty()
                 && !d_str.starts_with('+')
                 && !d_str.starts_with('-')
+                && radix_digits_within_limit(n_str, radix)
+                && radix_digits_within_limit(d_str, radix)
                 && let (Some(n), Some(d)) = (
                     BigInt::from_str_radix(n_str, radix),
                     BigInt::from_str_radix(d_str, radix),
                 )
                 && !d.is_zero()
+                && n.bit_length() <= BigInt::MAX_EXACT_BITS
+                && d.bit_length() <= BigInt::MAX_EXACT_BITS
             {
                 let val = vm.alloc_with_gc(|h| h.make_rational_parts(n.clone(), d.clone()))?;
                 return finish_exact(vm, val);
@@ -788,6 +859,7 @@ pub fn install(vm: &mut VM) {
             if radix == 10
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+                && (exactness == Some(false) || s.contains(['.', 'e', 'E']))
             {
                 if exactness == Some(true) {
                     if let Some((num, den)) = parse_exact_decimal(s) {
@@ -864,9 +936,19 @@ fn parse_exact_decimal(s: &str) -> Option<(BigInt, BigInt)> {
     }
     digits.push_str(int_part);
     digits.push_str(frac_part);
+    if !radix_digits_within_limit(&digits, 10) {
+        return None;
+    }
     let value = BigInt::from_str_radix(&digits, 10)?;
     if value.is_zero() {
         return Some((BigInt::zero(), BigInt::one()));
+    }
+    if value
+        .bit_length()
+        .saturating_add(shift.unsigned_abs() as usize * 4)
+        > BigInt::MAX_EXACT_BITS
+    {
+        return None;
     }
     if shift >= 0 {
         let scale = BigInt::from_i64(10).power(shift as usize);
@@ -875,4 +957,20 @@ fn parse_exact_decimal(s: &str) -> Option<(BigInt, BigInt)> {
         let scale = BigInt::from_i64(10).power((-shift) as usize);
         Some((value, scale))
     }
+}
+
+/// Fast pre-check so `string->number` cannot spend O(n^2) time in `BigInt::from_str_radix`
+/// on an adversarial multi-megabyte digit string before hitting `BigInt::MAX_EXACT_BITS`.
+fn radix_digits_within_limit(s: &str, radix: u32) -> bool {
+    let unsigned = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    let sig = unsigned.trim_start_matches('0');
+    if sig.is_empty() {
+        return true;
+    }
+    // Lower bound on bits per digit: floor(log2(radix)) >= 1 for radix >= 2.
+    let min_bits_per_digit = (31 - radix.leading_zeros()) as usize;
+    sig.len().saturating_mul(min_bits_per_digit) <= BigInt::MAX_EXACT_BITS + 64
 }

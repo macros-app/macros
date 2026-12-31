@@ -9,6 +9,16 @@ use super::vm::VM;
 impl VM {
     // --- Exact Numeric Tower Operations ---
 
+    fn check_exact_bit_limit(&self, bits: usize, op: &str) -> SchemeResult<()> {
+        if bits > BigInt::MAX_EXACT_BITS {
+            return Err(self.runtime_error(format!(
+                "{op}: exact integer result exceeds maximum supported bit length ({} bits)",
+                BigInt::MAX_EXACT_BITS
+            )));
+        }
+        Ok(())
+    }
+
     pub fn numeric_add(&mut self, a: Value, b: Value) -> SchemeResult<Value> {
         if let (Some(ia), Some(ib)) = (a.as_fixnum(), b.as_fixnum())
             && let Some(sum) = ia.checked_add(ib)
@@ -24,10 +34,27 @@ impl VM {
         if a.is_exact_integer() && b.is_exact_integer() {
             let ba = self.expect_bigint(a, "+")?;
             let bb = self.expect_bigint(b, "+")?;
+            let est_bits = ba.bit_length().max(bb.bit_length()).saturating_add(1);
+            self.check_exact_bit_limit(est_bits, "+")?;
             return self.alloc_bigint(&ba + &bb);
         }
         let ra = self.expect_rational(a, "+")?;
         let rb = self.expect_rational(b, "+")?;
+        let num_bits = ra
+            .numerator
+            .bit_length()
+            .saturating_add(rb.denominator.bit_length())
+            .max(
+                rb.numerator
+                    .bit_length()
+                    .saturating_add(ra.denominator.bit_length()),
+            )
+            .saturating_add(1);
+        let den_bits = ra
+            .denominator
+            .bit_length()
+            .saturating_add(rb.denominator.bit_length());
+        self.check_exact_bit_limit(num_bits.max(den_bits), "+")?;
         self.alloc_rational(&ra + &rb)
     }
 
@@ -46,10 +73,27 @@ impl VM {
         if a.is_exact_integer() && b.is_exact_integer() {
             let ba = self.expect_bigint(a, "-")?;
             let bb = self.expect_bigint(b, "-")?;
+            let est_bits = ba.bit_length().max(bb.bit_length()).saturating_add(1);
+            self.check_exact_bit_limit(est_bits, "-")?;
             return self.alloc_bigint(&ba - &bb);
         }
         let ra = self.expect_rational(a, "-")?;
         let rb = self.expect_rational(b, "-")?;
+        let num_bits = ra
+            .numerator
+            .bit_length()
+            .saturating_add(rb.denominator.bit_length())
+            .max(
+                rb.numerator
+                    .bit_length()
+                    .saturating_add(ra.denominator.bit_length()),
+            )
+            .saturating_add(1);
+        let den_bits = ra
+            .denominator
+            .bit_length()
+            .saturating_add(rb.denominator.bit_length());
+        self.check_exact_bit_limit(num_bits.max(den_bits), "-")?;
         self.alloc_rational(&ra - &rb)
     }
 
@@ -68,10 +112,24 @@ impl VM {
         if a.is_exact_integer() && b.is_exact_integer() {
             let ba = self.expect_bigint(a, "*")?;
             let bb = self.expect_bigint(b, "*")?;
+            if !ba.is_zero() && !bb.is_zero() {
+                self.check_exact_bit_limit(ba.bit_length().saturating_add(bb.bit_length()), "*")?;
+            }
             return self.alloc_bigint(&ba * &bb);
         }
         let ra = self.expect_rational(a, "*")?;
         let rb = self.expect_rational(b, "*")?;
+        if !ra.is_zero() && !rb.is_zero() {
+            let num_bits = ra
+                .numerator
+                .bit_length()
+                .saturating_add(rb.numerator.bit_length());
+            let den_bits = ra
+                .denominator
+                .bit_length()
+                .saturating_add(rb.denominator.bit_length());
+            self.check_exact_bit_limit(num_bits.max(den_bits), "*")?;
+        }
         self.alloc_rational(&ra * &rb)
     }
 
@@ -85,6 +143,17 @@ impl VM {
         let rb = self.expect_rational(b, "/")?;
         if rb.is_zero() {
             return Err(self.runtime_error("Division by zero"));
+        }
+        if !ra.is_zero() {
+            let num_bits = ra
+                .numerator
+                .bit_length()
+                .saturating_add(rb.denominator.bit_length());
+            let den_bits = ra
+                .denominator
+                .bit_length()
+                .saturating_add(rb.numerator.bit_length());
+            self.check_exact_bit_limit(num_bits.max(den_bits), "/")?;
         }
         self.alloc_rational(&ra / &rb)
     }

@@ -39,6 +39,29 @@ impl Rational {
         }
     }
 
+    /// Constructs a canonical `Rational` from an already-coprime `(numerator, denominator)` pair
+    /// (`gcd(|numerator|, |denominator|) == 1`), normalizing zero and sign without running `gcd`.
+    pub fn from_reduced(mut numerator: BigInt, mut denominator: BigInt) -> Self {
+        assert!(
+            !denominator.is_zero(),
+            "Rational denominator cannot be zero"
+        );
+        if numerator.is_zero() {
+            return Self {
+                numerator: BigInt::zero(),
+                denominator: BigInt::one(),
+            };
+        }
+        if denominator.is_negative() {
+            numerator = -numerator;
+            denominator = -denominator;
+        }
+        Self {
+            numerator,
+            denominator,
+        }
+    }
+
     pub fn from_bigint(n: BigInt) -> Self {
         Self {
             numerator: n,
