@@ -46,6 +46,7 @@ mod script;
 mod ssh;
 
 pub use path::{Host, RemotePath, canonical, is_remote, parent_of, parse, parse_path};
+#[cfg(any(target_os = "macos", test))]
 pub(crate) use script::sh_quote;
 use script::{EXIT_CHANGED, command_script, kind_script, list_script, read_script, write_script};
 #[cfg(test)]
