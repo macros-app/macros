@@ -99,11 +99,17 @@ impl Line {
         }
     }
 
+    /// Return the secret value of this entry (`password`, or Emacs
+    /// `auth-source`'s `secret` alias).
+    fn password(&self) -> Option<&str> {
+        self.get("password").or_else(|| self.get("secret"))
+    }
+
     /// Does this entry serve `q`? An empty `user` / `port` in the query
     /// matches anything; an entry with no `port` matches any port.
     fn matches(&self, q: Query) -> bool {
         let Line::Entry(_) = self else { return false };
-        if self.get("machine") != Some(q.host) || self.get("password").is_none() {
+        if self.get("machine") != Some(q.host) || self.password().is_none() {
             return false;
         }
         let user_ok = q.user.is_empty() || self.get("login") == Some(q.user);
@@ -164,7 +170,8 @@ fn parse(text: &str) -> Vec<Line> {
             let is_entry = !line.trim_start().starts_with('#')
                 && tokens.len() >= 2
                 && tokens.len().is_multiple_of(2)
-                && tokens[0] == "machine";
+                && tokens[0] != "default"
+                && tokens.chunks(2).any(|kv| kv[0] == "machine");
             if is_entry {
                 Line::Entry(
                     tokens
@@ -283,8 +290,24 @@ fn decrypt(
     String::from_utf8(bytes).map_err(|_| AuthError::NotUtf8)
 }
 
-/// Encrypt `plaintext` to `path` atomically: gpg writes a sibling temp file
-/// (mode 0600), which is then renamed over the target.
+/// File modification metadata used to detect out-of-band updates to
+/// `authinfo.gpg` (from another window, Scheme, or external `gpg` edits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+/// Encrypt `plaintext` to `path` atomically: gpg writes a unique sibling temp
+/// file (mode 0600), which is then renamed over the target.
 fn encrypt(
     gpg: &Path,
     path: &Path,
@@ -292,10 +315,20 @@ fn encrypt(
     plaintext: &str,
     home: Option<&Path>,
 ) -> Result<(), AuthError> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("gpg.tmp");
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("authinfo.gpg"),
+        std::process::id(),
+        seq,
+    );
+    let tmp = path.with_file_name(tmp_name);
     let tmp_str = tmp.to_string_lossy();
     let result = run_gpg(
         gpg,
@@ -324,25 +357,183 @@ fn encrypt(
     result
 }
 
+#[derive(Clone)]
 struct Store {
     path: PathBuf,
     gpg: PathBuf,
+    gpg_command: String,
     passphrase: String,
     lines: Vec<Line>,
     /// GNUPGHOME override, for tests only.
     gnupg_home: Option<PathBuf>,
+    /// Last observed `(mtime, len)` of `path` when decrypted or written.
+    disk_stamp: Option<FileStamp>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Best-effort clear of in-memory passphrase & entries when locking.
+        self.passphrase.clear();
+        self.lines.clear();
+    }
 }
 
 impl Store {
-    fn write(&self) -> Result<(), AuthError> {
+    fn write(&mut self) -> Result<(), AuthError> {
         encrypt(
             &self.gpg,
             &self.path,
             &self.passphrase,
             &serialize(&self.lines),
             self.gnupg_home.as_deref(),
-        )
+        )?;
+        self.disk_stamp = file_stamp(&self.path);
+        Ok(())
     }
+
+    /// Re-decrypt `self.path` if it changed on disk since we last read or wrote
+    /// it, so writes merge into the latest file instead of clobbering entries
+    /// added from another editor window, Scheme, or external `gpg` edits.
+    fn reload_if_changed_on_disk(&mut self) -> Result<bool, AuthError> {
+        let current = file_stamp(&self.path);
+        if current == self.disk_stamp {
+            return Ok(false);
+        }
+        if current.is_some() {
+            let text = decrypt(
+                &self.gpg,
+                &self.path,
+                &self.passphrase,
+                self.gnupg_home.as_deref(),
+            )?;
+            self.lines = parse(&text);
+        }
+        self.disk_stamp = current;
+        Ok(true)
+    }
+}
+
+/// Opaque snapshot of session-only (unsaved) secrets for [`AuthinfoSync`].
+#[derive(Clone)]
+pub struct SessionSnapshot {
+    lines: Vec<Line>,
+}
+
+/// Snapshot of the unlocked store and/or session-only secrets synchronized
+/// between `ScriptEngine` threads and the UI thread's [`SecretsVault`] global.
+/// Its [`std::fmt::Debug`] implementation never prints passphrases or secrets.
+#[derive(Clone)]
+pub enum AuthinfoSync {
+    /// The encrypted store was unlocked, saved, updated, or had its passphrase
+    /// rotated. Carries the full store state alongside current session entries.
+    Unlocked {
+        store: StoreSnapshot,
+        session: SessionSnapshot,
+    },
+    /// Only session-only (unsaved) secrets changed while the encrypted store
+    /// state remained unchanged.
+    SessionOnly(SessionSnapshot),
+    /// The encrypted store and session memory were locked/cleared.
+    Locked,
+}
+
+#[derive(Clone)]
+pub struct StoreSnapshot {
+    store: Store,
+}
+
+impl std::fmt::Debug for StoreSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let entries = summarize_lines(&self.store.lines).len();
+        f.debug_struct("StoreSnapshot")
+            .field("entries", &entries)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let session = summarize_lines(&self.lines).len();
+        f.debug_struct("SessionSnapshot")
+            .field("entries", &session)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AuthinfoSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unlocked { store, session } => f
+                .debug_struct("AuthinfoSync::Unlocked")
+                .field("entries", &summarize_lines(&store.store.lines).len())
+                .field("session", &summarize_lines(&session.lines).len())
+                .finish(),
+            Self::SessionOnly(session) => f
+                .debug_struct("AuthinfoSync::SessionOnly")
+                .field("session", &summarize_lines(&session.lines).len())
+                .finish(),
+            Self::Locked => f.write_str("AuthinfoSync::Locked"),
+        }
+    }
+}
+
+fn summarize_lines(lines: &[Line]) -> Vec<SecretEntrySummary> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let host = line.get("machine")?;
+            line.password()?;
+            Some(SecretEntrySummary {
+                host: host.to_string(),
+                user: line.get("login").unwrap_or("").to_string(),
+                port: line.get("port").unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+fn lookup_exact_in_lines(lines: &[Line], host: &str, user: &str, port: &str) -> Option<String> {
+    lines
+        .iter()
+        .find(|l| {
+            l.get("machine") == Some(host)
+                && l.get("login").unwrap_or("") == user
+                && l.get("port").unwrap_or("") == port
+        })
+        .and_then(Line::password)
+        .map(str::to_string)
+}
+
+/// Apply an [`AuthinfoSync`] snapshot directly into the current `ScriptEngine`
+/// thread's `STORE` and/or `SESSION` without spawning `gpg` or running Scheme.
+pub(crate) fn apply_sync_in_engine(sync: AuthinfoSync) {
+    match sync {
+        AuthinfoSync::Unlocked { store, session } => {
+            STORE.with_borrow_mut(|s| *s = Some(store.store));
+            SESSION.with_borrow_mut(|lines| *lines = session.lines);
+        }
+        AuthinfoSync::SessionOnly(session) => {
+            SESSION.with_borrow_mut(|lines| *lines = session.lines);
+        }
+        AuthinfoSync::Locked => {
+            lock();
+        }
+    }
+}
+
+fn snapshot_engine_state() -> AuthinfoSync {
+    let session = SessionSnapshot {
+        lines: SESSION.with_borrow(Clone::clone),
+    };
+    STORE.with_borrow(|s| match s {
+        Some(store) => AuthinfoSync::Unlocked {
+            store: StoreSnapshot {
+                store: store.clone(),
+            },
+            session,
+        },
+        None => AuthinfoSync::SessionOnly(session),
+    })
 }
 
 thread_local! {
@@ -385,13 +576,13 @@ fn find_password(lines: &[Line], q: Query) -> Option<String> {
     lines
         .iter()
         .find(|l| l.matches(q))
-        .and_then(|l| l.get("password"))
+        .and_then(Line::password)
         .map(str::to_string)
 }
 
 /// Whether `passphrase` is usable: one non-empty line.
 fn check_passphrase(passphrase: &str) -> Result<(), AuthError> {
-    if passphrase.is_empty() || passphrase.contains('\n') {
+    if passphrase.is_empty() || passphrase.contains(['\r', '\n']) {
         return Err(AuthError::BadPassphrase);
     }
     Ok(())
@@ -408,18 +599,21 @@ fn unlock(
     check_passphrase(passphrase)?;
     let path = PathBuf::from(crate::util::expand_tilde(path));
     let gpg = resolve_gpg(gpg_command);
-    let lines = if path.exists() {
-        parse(&decrypt(&gpg, &path, passphrase, gnupg_home.as_deref())?)
+    let (lines, disk_stamp) = if path.exists() {
+        let text = decrypt(&gpg, &path, passphrase, gnupg_home.as_deref())?;
+        (parse(&text), file_stamp(&path))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     STORE.with_borrow_mut(|s| {
         *s = Some(Store {
             path,
             gpg,
+            gpg_command: gpg_command.to_string(),
             passphrase: passphrase.to_string(),
             lines,
             gnupg_home,
+            disk_stamp,
         })
     });
     Ok(())
@@ -447,6 +641,7 @@ fn save(q: Query, password: &str) -> Result<(), AuthError> {
     }
     STORE.with_borrow_mut(|s| {
         let store = s.as_mut().ok_or(AuthError::Locked)?;
+        store.reload_if_changed_on_disk()?;
         let before = store.lines.clone();
         upsert(&mut store.lines, q, password);
         store.write().inspect_err(|_| store.lines = before)
@@ -457,6 +652,7 @@ fn save(q: Query, password: &str) -> Result<(), AuthError> {
 
 /// Remember an unsaved password for the rest of the session (memory only).
 fn remember(q: Query, password: &str) {
+    let password = password.trim_end_matches(['\r', '\n']);
     SESSION.with_borrow_mut(|lines| upsert(lines, q, password));
 }
 
@@ -473,12 +669,16 @@ fn forget(q: Query) -> Result<bool, AuthError> {
         let Some(store) = s.as_mut() else {
             return Ok(false);
         };
-        let before = store.lines.len();
+        store.reload_if_changed_on_disk()?;
+        let before = store.lines.clone();
         store.lines.retain(|l| !l.matches(q));
-        if store.lines.len() == before {
+        if store.lines.len() == before.len() {
             return Ok(false);
         }
-        store.write().map(|()| true)
+        store
+            .write()
+            .inspect_err(|_| store.lines = before)
+            .map(|()| true)
     })?;
     Ok(from_session || from_store)
 }
@@ -492,6 +692,7 @@ fn change_passphrase(new: &str) -> Result<(), AuthError> {
     check_passphrase(new)?;
     STORE.with_borrow_mut(|s| {
         let store = s.as_mut().ok_or(AuthError::Locked)?;
+        store.reload_if_changed_on_disk()?;
         let old = std::mem::replace(&mut store.passphrase, new.to_string());
         store.write().inspect_err(|_| store.passphrase = old)
     })
@@ -593,8 +794,13 @@ impl SecretEntrySummary {
         .label()
     }
 
-    pub fn key(&self) -> (String, String, String) {
-        (self.host.clone(), self.user.clone(), self.port.clone())
+    pub fn reveal_key(&self, is_session: bool) -> (bool, String, String, String) {
+        (
+            is_session,
+            self.host.clone(),
+            self.user.clone(),
+            self.port.clone(),
+        )
     }
 }
 
@@ -628,14 +834,15 @@ pub(crate) fn mask_secret_display(len: usize) -> String {
 }
 
 /// Resolve the active `authinfo.gpg` path from editor options (defaulting to
-/// `<config_dir>/authinfo.gpg`, matching `scheme/secrets.scm`).
+/// `~/.config/macros/authinfo.gpg` via [`crate::runtime::persistence_directory`],
+/// matching `scheme/secrets.scm`).
 pub(crate) fn default_authinfo_path(settings: &crate::settings::Settings) -> PathBuf {
     if let Some(crate::settings::OptionValue::Str(s)) = settings.get_raw("authinfo-file")
         && !s.trim().is_empty()
     {
         return PathBuf::from(crate::util::expand_tilde(s.trim()));
     }
-    crate::runtime::config_directory().join("authinfo.gpg")
+    crate::runtime::persistence_directory().join("authinfo.gpg")
 }
 
 /// Resolve the configured `gpg-command` option (empty = auto-detect).
@@ -668,15 +875,6 @@ pub(crate) fn check_gpg_available(gpg_command: &str) -> Result<PathBuf, String> 
 /// Never persisted to `settings.json`; cleared immediately on Lock or Drop.
 pub(crate) struct UnlockedVault {
     store: Store,
-    gpg_command: String,
-}
-
-impl Drop for UnlockedVault {
-    fn drop(&mut self) {
-        // Best-effort clear of in-memory passphrase & entries when locking.
-        self.store.passphrase.clear();
-        self.store.lines.clear();
-    }
 }
 
 impl UnlockedVault {
@@ -686,24 +884,36 @@ impl UnlockedVault {
         check_passphrase(&passphrase).map_err(|e| e.to_string())?;
         let gpg = resolve_gpg(&gpg_command);
         let gnupg_home = primitive_gnupg_home();
-        let lines = if path.exists() {
-            parse(
-                &decrypt(&gpg, &path, &passphrase, gnupg_home.as_deref())
-                    .map_err(|e| e.to_string())?,
-            )
+        let (lines, disk_stamp) = if path.exists() {
+            let text = decrypt(&gpg, &path, &passphrase, gnupg_home.as_deref())
+                .map_err(|e| e.to_string())?;
+            (parse(&text), file_stamp(&path))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         Ok(Self {
             store: Store {
                 path,
                 gpg,
+                gpg_command,
                 passphrase,
                 lines,
                 gnupg_home,
+                disk_stamp,
             },
-            gpg_command,
         })
+    }
+
+    fn from_snapshot(snapshot: StoreSnapshot) -> Self {
+        Self {
+            store: snapshot.store,
+        }
+    }
+
+    pub fn snapshot(&self) -> StoreSnapshot {
+        StoreSnapshot {
+            store: self.store.clone(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -711,45 +921,33 @@ impl UnlockedVault {
     }
 
     pub fn gpg_command(&self) -> &str {
-        &self.gpg_command
+        &self.store.gpg_command
     }
 
     pub fn passphrase(&self) -> &str {
         &self.store.passphrase
     }
 
+    /// True if `authinfo.gpg` exists on disk and its `(mtime, len)` differs
+    /// from the last version this vault decrypted or wrote.
+    pub fn needs_disk_reload(&self) -> bool {
+        let current = file_stamp(&self.store.path);
+        current.is_some() && current != self.store.disk_stamp
+    }
+
     /// List every credential entry (without passwords) in file order.
     pub fn entries(&self) -> Vec<SecretEntrySummary> {
-        self.store
-            .lines
-            .iter()
-            .filter_map(|line| {
-                let host = line.get("machine")?;
-                line.get("password")?;
-                Some(SecretEntrySummary {
-                    host: host.to_string(),
-                    user: line.get("login").unwrap_or("").to_string(),
-                    port: line.get("port").unwrap_or("").to_string(),
-                })
-            })
-            .collect()
+        summarize_lines(&self.store.lines)
     }
 
     /// Look up the password for an exact `(host, user, port)` entry.
     pub fn lookup_exact(&self, host: &str, user: &str, port: &str) -> Option<String> {
-        self.store
-            .lines
-            .iter()
-            .find(|l| {
-                l.get("machine") == Some(host)
-                    && l.get("login").unwrap_or("") == user
-                    && l.get("port").unwrap_or("") == port
-            })
-            .and_then(|l| l.get("password"))
-            .map(str::to_string)
+        lookup_exact_in_lines(&self.store.lines, host, user, port)
     }
 
     /// Add or replace an entry and atomically re-encrypt `authinfo.gpg`.
+    /// Reloads from disk first if the file changed out-of-band so concurrent
+    /// entries are merged rather than overwritten.
     pub fn upsert_and_save(
         &mut self,
         host: &str,
@@ -758,6 +956,9 @@ impl UnlockedVault {
         password: &str,
     ) -> Result<(), String> {
         validate_secret_fields(host, user, port, password)?;
+        self.store
+            .reload_if_changed_on_disk()
+            .map_err(|e| e.to_string())?;
         let password = password.trim_end_matches(['\r', '\n']);
         let before = self.store.lines.clone();
         upsert(
@@ -772,7 +973,11 @@ impl UnlockedVault {
     }
 
     /// Delete an exact `(host, user, port)` entry and re-encrypt `authinfo.gpg`.
+    /// Reloads from disk first if the file changed out-of-band.
     pub fn delete_and_save(&mut self, host: &str, user: &str, port: &str) -> Result<bool, String> {
+        self.store
+            .reload_if_changed_on_disk()
+            .map_err(|e| e.to_string())?;
         let before = self.store.lines.clone();
         self.store.lines.retain(|l| {
             !(l.get("machine") == Some(host)
@@ -790,8 +995,12 @@ impl UnlockedVault {
     }
 
     /// Re-encrypt `authinfo.gpg` with a new master passphrase.
+    /// Reloads from disk first if the file changed out-of-band.
     pub fn change_passphrase(&mut self, new_passphrase: &str) -> Result<(), String> {
         check_passphrase(new_passphrase).map_err(|e| e.to_string())?;
+        self.store
+            .reload_if_changed_on_disk()
+            .map_err(|e| e.to_string())?;
         let old = std::mem::replace(&mut self.store.passphrase, new_passphrase.to_string());
         self.store
             .write()
@@ -800,11 +1009,20 @@ impl UnlockedVault {
     }
 }
 
-/// Process-wide GPUI global holding the Settings UI's unlocked vault for the
-/// current session only. Locking clears it immediately.
+/// Process-wide GPUI global holding the Settings UI's unlocked vault and
+/// session-only remembered entries for the current session only. Locking
+/// clears both immediately.
 #[derive(Default)]
 pub(crate) struct SecretsVault {
     pub vault: Option<UnlockedVault>,
+    session_lines: Vec<Line>,
+}
+
+impl Drop for SecretsVault {
+    fn drop(&mut self) {
+        self.vault = None;
+        self.session_lines.clear();
+    }
 }
 
 impl gpui::Global for SecretsVault {}
@@ -820,20 +1038,91 @@ impl SecretsVault {
             .map(UnlockedVault::entries)
             .unwrap_or_default()
     }
+
+    /// Session-only (unsaved) secrets remembered via `authinfo-remember`.
+    pub fn session_entries(&self) -> Vec<SecretEntrySummary> {
+        summarize_lines(&self.session_lines)
+    }
+
+    pub fn lookup_session_exact(&self, host: &str, user: &str, port: &str) -> Option<String> {
+        lookup_exact_in_lines(&self.session_lines, host, user, port)
+    }
+
+    /// Remove any session-only entry matching `(host, user, port)` (e.g. once
+    /// persisted into `authinfo.gpg` or explicitly forgotten).
+    pub fn remove_session_exact(&mut self, host: &str, user: &str, port: &str) -> bool {
+        let before = self.session_lines.len();
+        self.session_lines.retain(|l| {
+            !(l.get("machine") == Some(host)
+                && l.get("login").unwrap_or("") == user
+                && l.get("port").unwrap_or("") == port)
+        });
+        self.session_lines.len() != before
+    }
+
+    pub fn clear_all(&mut self) {
+        self.vault = None;
+        self.session_lines.clear();
+    }
+
+    pub fn apply_sync(&mut self, sync: &AuthinfoSync) {
+        match sync {
+            AuthinfoSync::Unlocked { store, session } => {
+                self.vault = Some(UnlockedVault::from_snapshot(store.clone()));
+                self.session_lines = session.lines.clone();
+            }
+            AuthinfoSync::SessionOnly(session) => {
+                self.session_lines = session.lines.clone();
+            }
+            AuthinfoSync::Locked => {
+                self.clear_all();
+            }
+        }
+    }
+
+    /// Build a sync payload representing the current global state (for seeding
+    /// newly opened editor windows or broadcasting after a Settings edit).
+    pub fn sync_snapshot(&self) -> Option<AuthinfoSync> {
+        if let Some(vault) = &self.vault {
+            Some(AuthinfoSync::Unlocked {
+                store: vault.snapshot(),
+                session: SessionSnapshot {
+                    lines: self.session_lines.clone(),
+                },
+            })
+        } else if !self.session_lines.is_empty() {
+            Some(AuthinfoSync::SessionOnly(SessionSnapshot {
+                lines: self.session_lines.clone(),
+            }))
+        } else {
+            None
+        }
+    }
 }
 
 /// Register the `authinfo-*` primitives (the Rust half of scheme/secrets.scm).
 /// Fallible ones return "" on success or an error message — never containing
-/// the passphrase or a password.
-pub(crate) fn register(reg: &mut crate::script::Registrar) {
+/// the passphrase or a password. State mutations enqueue
+/// [`crate::script::EditorCommand::SyncAuthinfo`] so the Settings window and
+/// any other open editor windows stay immediately in sync.
+pub(crate) fn register(reg: &mut crate::script::Registrar, queue: &crate::script::Queue) {
     // `(authinfo-unlock path gpg-command passphrase)` → "" | error. gpg-command
     // "" = auto-detect.
-    reg.register_fn(
-        "authinfo-unlock",
-        |path: String, gpg: String, passphrase: String| -> String {
-            status(unlock(&path, &gpg, &passphrase, primitive_gnupg_home()))
-        },
-    );
+    {
+        let q = queue.clone();
+        reg.register_fn(
+            "authinfo-unlock",
+            move |path: String, gpg: String, passphrase: String| -> String {
+                let res = unlock(&path, &gpg, &passphrase, primitive_gnupg_home());
+                if res.is_ok() {
+                    q.push(crate::script::EditorCommand::SyncAuthinfo(Box::new(
+                        snapshot_engine_state(),
+                    )));
+                }
+                status(res)
+            },
+        );
+    }
     // `(authinfo-secret-ref host user port)` → an opaque reference to that
     // entry (what `secret-get` returns when called without a callback).
     reg.register_fn(
@@ -848,7 +1137,15 @@ pub(crate) fn register(reg: &mut crate::script::Registrar) {
         STORE.with_borrow(|s| s.is_some())
     });
     // Forget everything: the unlocked file and this session's unsaved passwords.
-    reg.register_fn("authinfo-lock", lock);
+    {
+        let q = queue.clone();
+        reg.register_fn("authinfo-lock", move || {
+            lock();
+            q.push(crate::script::EditorCommand::SyncAuthinfo(Box::new(
+                AuthinfoSync::Locked,
+            )));
+        });
+    }
     // `(authinfo-lookup host user port)` → password, or #f. "" user/port = any.
     reg.register_fn(
         "authinfo-lookup",
@@ -856,30 +1153,66 @@ pub(crate) fn register(reg: &mut crate::script::Registrar) {
             lookup(Query::new(&host, &user, &port))
         },
     );
-    reg.register_fn(
-        "authinfo-save",
-        |host: String, user: String, port: String, password: String| -> String {
-            status(save(Query::new(&host, &user, &port), &password))
-        },
-    );
+    {
+        let q = queue.clone();
+        reg.register_fn(
+            "authinfo-save",
+            move |host: String, user: String, port: String, password: String| -> String {
+                let res = save(Query::new(&host, &user, &port), &password);
+                if res.is_ok() {
+                    q.push(crate::script::EditorCommand::SyncAuthinfo(Box::new(
+                        snapshot_engine_state(),
+                    )));
+                }
+                status(res)
+            },
+        );
+    }
     // `(authinfo-remember host user port password)` — keep an unsaved password
     // in memory for the session.
-    reg.register_fn(
-        "authinfo-remember",
-        |host: String, user: String, port: String, password: String| {
-            remember(Query::new(&host, &user, &port), &password)
-        },
-    );
+    {
+        let q = queue.clone();
+        reg.register_fn(
+            "authinfo-remember",
+            move |host: String, user: String, port: String, password: String| {
+                remember(Query::new(&host, &user, &port), &password);
+                let session = SessionSnapshot {
+                    lines: SESSION.with_borrow(Clone::clone),
+                };
+                q.push(crate::script::EditorCommand::SyncAuthinfo(Box::new(
+                    AuthinfoSync::SessionOnly(session),
+                )));
+            },
+        );
+    }
     // `(authinfo-forget host user port)` → "" | error; deletes from the file too.
-    reg.register_fn(
-        "authinfo-forget",
-        |host: String, user: String, port: String| -> String {
-            status(forget(Query::new(&host, &user, &port)))
-        },
-    );
-    reg.register_fn("authinfo-change-passphrase", |new: String| -> String {
-        status(change_passphrase(&new))
-    });
+    {
+        let q = queue.clone();
+        reg.register_fn(
+            "authinfo-forget",
+            move |host: String, user: String, port: String| -> String {
+                let res = forget(Query::new(&host, &user, &port));
+                if matches!(res, Ok(true)) {
+                    q.push(crate::script::EditorCommand::SyncAuthinfo(Box::new(
+                        snapshot_engine_state(),
+                    )));
+                }
+                status(res)
+            },
+        );
+    }
+    {
+        let q = queue.clone();
+        reg.register_fn("authinfo-change-passphrase", move |new: String| -> String {
+            let res = change_passphrase(&new);
+            if res.is_ok() {
+                q.push(crate::script::EditorCommand::SyncAuthinfo(Box::new(
+                    snapshot_engine_state(),
+                )));
+            }
+            status(res)
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1009,6 +1342,173 @@ mod tests {
             .args(["--kill", "gpg-agent"])
             .env("GNUPGHOME", &home)
             .status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_supports_reordered_machine_and_secret_alias() {
+        let text = "# header\n\
+                    login alice machine api.example.com password tok1\n\
+                    machine db.example.com login bob secret tok2\n\
+                    machine hash.example.com password #secret123\n\
+                    default login anon password guest\n";
+        let lines = parse(text);
+        assert_eq!(lines[0], Line::Raw("# header".into()));
+        assert_eq!(
+            lines[4],
+            Line::Raw("default login anon password guest".into())
+        );
+        let entries = summarize_lines(&lines);
+        assert_eq!(
+            entries,
+            vec![
+                SecretEntrySummary {
+                    host: "api.example.com".into(),
+                    user: "alice".into(),
+                    port: "".into(),
+                },
+                SecretEntrySummary {
+                    host: "db.example.com".into(),
+                    user: "bob".into(),
+                    port: "".into(),
+                },
+                SecretEntrySummary {
+                    host: "hash.example.com".into(),
+                    user: "".into(),
+                    port: "".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            lookup_exact_in_lines(&lines, "api.example.com", "alice", ""),
+            Some("tok1".into())
+        );
+        assert_eq!(
+            lookup_exact_in_lines(&lines, "db.example.com", "bob", ""),
+            Some("tok2".into())
+        );
+        assert_eq!(
+            lookup_exact_in_lines(&lines, "hash.example.com", "", ""),
+            Some("#secret123".into())
+        );
+        assert_eq!(parse(&serialize(&lines)), lines);
+    }
+
+    #[test]
+    fn default_authinfo_path_matches_persistence_directory() {
+        let mut settings = crate::settings::Settings::default();
+        assert_eq!(
+            default_authinfo_path(&settings),
+            crate::runtime::persistence_directory().join("authinfo.gpg")
+        );
+        settings.set(
+            "authinfo-file".to_string(),
+            crate::settings::OptionValue::Str("/custom/secrets.gpg".into()),
+        );
+        assert_eq!(
+            default_authinfo_path(&settings),
+            PathBuf::from("/custom/secrets.gpg")
+        );
+    }
+
+    #[test]
+    fn authinfo_sync_debug_redacts_secrets() {
+        let store = Store {
+            path: PathBuf::from("/tmp/authinfo.gpg"),
+            gpg: PathBuf::from("gpg"),
+            gpg_command: String::new(),
+            passphrase: "super-secret-master-pass".into(),
+            lines: parse("machine api.openai.com login kyle password sk-secret-value\n"),
+            gnupg_home: None,
+            disk_stamp: None,
+        };
+        let sync = AuthinfoSync::Unlocked {
+            store: StoreSnapshot { store },
+            session: SessionSnapshot {
+                lines: parse("machine temp.host password temp-secret-val\n"),
+            },
+        };
+        let dbg = format!("{sync:?}");
+        assert!(!dbg.contains("super-secret-master-pass"), "{dbg}");
+        assert!(!dbg.contains("sk-secret-value"), "{dbg}");
+        assert!(!dbg.contains("temp-secret-val"), "{dbg}");
+        assert!(!dbg.contains("api.openai.com"), "{dbg}");
+    }
+
+    #[test]
+    fn unlocked_vault_merges_external_disk_changes_without_clobbering() {
+        let gpg = resolve_gpg("");
+        if Command::new(&gpg).arg("--version").output().is_err() {
+            eprintln!("gpg not installed; skipping");
+            return;
+        }
+        let dir = PathBuf::from(format!("/tmp/mai-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("authinfo.gpg");
+
+        // Vault A initializes and saves secret #1.
+        let mut vault_a =
+            UnlockedVault::unlock(file.clone(), String::new(), "master".into()).unwrap();
+        vault_a
+            .upsert_and_save("api.first.com", "alice", "", "pw-one")
+            .unwrap();
+        assert_eq!(vault_a.entries().len(), 1);
+
+        // Vault B (simulating an editor or external writer) unlocks and adds secret #2.
+        let mut vault_b =
+            UnlockedVault::unlock(file.clone(), String::new(), "master".into()).unwrap();
+        vault_b
+            .upsert_and_save("api.second.com", "bob", "443", "pw-two")
+            .unwrap();
+        assert_eq!(vault_b.entries().len(), 2);
+
+        // Vault A now saves secret #3 WITHOUT manually reloading first: it must
+        // detect the disk update, reload secret #2, and keep all three secrets.
+        vault_a
+            .upsert_and_save("api.third.com", "carol", "", "pw-three")
+            .unwrap();
+        assert_eq!(vault_a.entries().len(), 3);
+        assert_eq!(
+            vault_a
+                .lookup_exact("api.first.com", "alice", "")
+                .as_deref(),
+            Some("pw-one")
+        );
+        assert_eq!(
+            vault_a
+                .lookup_exact("api.second.com", "bob", "443")
+                .as_deref(),
+            Some("pw-two")
+        );
+        assert_eq!(
+            vault_a
+                .lookup_exact("api.third.com", "carol", "")
+                .as_deref(),
+            Some("pw-three")
+        );
+
+        // Re-decrypting from disk confirms all 3 entries are persisted.
+        let vault_check =
+            UnlockedVault::unlock(file.clone(), String::new(), "master".into()).unwrap();
+        assert_eq!(vault_check.entries().len(), 3);
+
+        // If another writer rotates the passphrase externally, Vault A must NOT
+        // silently overwrite the file with its stale passphrase.
+        let mut vault_rot =
+            UnlockedVault::unlock(file.clone(), String::new(), "master".into()).unwrap();
+        vault_rot.change_passphrase("new-master").unwrap();
+        assert!(
+            vault_a
+                .upsert_and_save("api.fourth.com", "", "", "pw-four")
+                .is_err(),
+            "stale passphrase must fail reload instead of clobbering rotated file"
+        );
+        // Verify rotated file is still intact with all 3 secrets under new-master.
+        let vault_after =
+            UnlockedVault::unlock(file.clone(), String::new(), "new-master".into()).unwrap();
+        assert_eq!(vault_after.entries().len(), 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

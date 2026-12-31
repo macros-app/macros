@@ -66,6 +66,38 @@ pub(crate) fn register_editor(editor: &Entity<Editor>, cx: &mut App) {
     {
         list.editors.push(weak);
     }
+    if let Some(sync) = cx
+        .try_global::<crate::authinfo::SecretsVault>()
+        .and_then(crate::authinfo::SecretsVault::sync_snapshot)
+    {
+        editor.read(cx).sync_authinfo(sync);
+    }
+}
+
+/// Apply an `authinfo.gpg` / session-secret state update to the Settings
+/// global vault and broadcast it to every open [`Editor`] except `exclude`,
+/// refreshing all windows (including an open Settings window).
+pub(crate) fn sync_authinfo_all_windows_except(
+    sync: crate::authinfo::AuthinfoSync,
+    exclude: Option<gpui::EntityId>,
+    cx: &mut App,
+) {
+    if cx.has_global::<crate::authinfo::SecretsVault>() {
+        cx.update_global::<crate::authinfo::SecretsVault, _>(|state, _| {
+            state.apply_sync(&sync);
+        });
+    } else {
+        let mut state = crate::authinfo::SecretsVault::default();
+        state.apply_sync(&sync);
+        cx.set_global(state);
+    }
+    for ed in live_editors(cx) {
+        if Some(ed.entity_id()) == exclude {
+            continue;
+        }
+        ed.read(cx).sync_authinfo(sync.clone());
+    }
+    cx.refresh_windows();
 }
 
 /// All currently live [`Editor`] entities across open [`Workspace`] windows.
@@ -139,6 +171,9 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                         view.trigger_mcp_client_scan(cx);
                     } else if tab == SettingsTab::Secrets {
                         view.refresh_gpg_status(cx);
+                        view.refresh_secrets_from_disk(cx);
+                    } else if tab == SettingsTab::Plugins {
+                        view.refresh_secrets_from_disk(cx);
                     }
                 }
                 view.sync_from_disk_and_editors(cx);
@@ -184,6 +219,9 @@ fn open_settings_window_inner(initial_tab: Option<SettingsTab>, cx: &mut App) {
                     view.trigger_mcp_client_scan(cx);
                 } else if tab == SettingsTab::Secrets {
                     view.refresh_gpg_status(cx);
+                    view.refresh_secrets_from_disk(cx);
+                } else if tab == SettingsTab::Plugins {
+                    view.refresh_secrets_from_disk(cx);
                 }
             }
             view
@@ -1463,7 +1501,8 @@ pub struct SettingsWindow {
     pub(super) secrets_gpg_status: Option<Result<PathBuf, String>>,
     pub(super) secrets_busy: bool,
     pub(super) secrets_show_change_pass: bool,
-    pub(super) revealed_secret: Option<(String, String, String)>,
+    /// Currently revealed row: `(is_session_only, host, user, port)`.
+    pub(super) revealed_secret: Option<(bool, String, String, String)>,
     pub(super) scroll_handle: ScrollHandle,
     pub(super) status_note: Option<StatusNote>,
     pub(super) window_appearance: WindowAppearance,
@@ -1546,6 +1585,8 @@ impl SettingsWindow {
         self.load_terminal_field_buffers(cx);
         if self.active_tab == SettingsTab::Mcp {
             self.refresh_mcp_client_statuses(cx);
+        } else if matches!(self.active_tab, SettingsTab::Secrets | SettingsTab::Plugins) {
+            self.refresh_secrets_from_disk(cx);
         }
     }
 
@@ -2523,10 +2564,12 @@ impl Render for SettingsWindow {
                         this.trigger_mcp_client_scan(cx);
                     } else if tab == SettingsTab::Secrets {
                         this.refresh_gpg_status(cx);
-                    } else if tab == SettingsTab::Plugins
-                        && let Some(pid) = this.expanded_plugin.clone()
-                    {
-                        this.sync_plugin_option_fields(&pid, cx);
+                        this.refresh_secrets_from_disk(cx);
+                    } else if tab == SettingsTab::Plugins {
+                        this.refresh_secrets_from_disk(cx);
+                        if let Some(pid) = this.expanded_plugin.clone() {
+                            this.sync_plugin_option_fields(&pid, cx);
+                        }
                     }
                     cx.notify();
                 }))
@@ -3750,6 +3793,201 @@ mod tests {
         })
         .unwrap();
 
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
+
+    #[gpui::test]
+    fn secrets_sync_bidirectionally_between_editors_and_settings_vault(cx: &mut TestAppContext) {
+        if crate::authinfo::check_gpg_available("").is_err() {
+            eprintln!("gpg not installed; skipping");
+            return;
+        }
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+            cx.set_global(crate::authinfo::SecretsVault::default());
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "macros-settings-secrets-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let authinfo_file = dir.join("authinfo.gpg");
+        let authinfo_str = authinfo_file.to_string_lossy().to_string();
+
+        let w1 = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        let w2 = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+
+        for w in [&w1, &w2] {
+            w.update(cx, |w, _, cx| {
+                for src in crate::runtime::script_with_deps("secrets") {
+                    w.eval(src, cx);
+                }
+            })
+            .unwrap();
+        }
+        cx.update(|cx| {
+            apply_option_all_windows("authinfo-file", OptionValue::Str(authinfo_str.clone()), cx);
+            open_settings_window_tab(SettingsTab::Secrets, cx);
+        });
+        cx.run_until_parked();
+
+        // 1. Unlock and save secret #1 from Editor 1 -> Settings SecretsVault and
+        //    Editor 2 immediately see it.
+        let unlock_and_save_1 = format!(
+            r#"(begin
+                 (authinfo-unlock {} "" "master-pass")
+                 (authinfo-save "api.first.com" "alice" "" "tok-1"))"#,
+            crate::script::steel_quote(&authinfo_str),
+        );
+        w1.update(cx, |w, _, cx| w.eval(&unlock_and_save_1, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let vault = cx.global::<crate::authinfo::SecretsVault>();
+            assert!(
+                vault.is_unlocked(),
+                "unlocking in editor must unlock Settings vault"
+            );
+            assert_eq!(vault.entries().len(), 1);
+            assert_eq!(vault.entries()[0].host, "api.first.com");
+        });
+        let w2_got_1 = w2
+            .read_with(cx, |w, cx| {
+                w.editor()
+                    .read(cx)
+                    .script_eval_value(r#"(secret-lookup "api.first.com" "alice")"#)
+            })
+            .unwrap();
+        assert_eq!(w2_got_1.as_deref(), Some(r#""tok-1""#));
+
+        // 2. Save secret #2 from Editor 1 -> Settings vault must show BOTH secrets!
+        w1.update(cx, |w, _, cx| {
+            w.eval(
+                r#"(authinfo-save "api.second.com" "bob" "443" "tok-2")"#,
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let vault = cx.global::<crate::authinfo::SecretsVault>();
+            let hosts: Vec<String> = vault.entries().into_iter().map(|e| e.host).collect();
+            assert_eq!(hosts, vec!["api.first.com", "api.second.com"]);
+        });
+
+        // 3. Save secret #3 from Settings vault and broadcast -> all 3 secrets
+        //    exist in Settings, Editor 1, Editor 2, AND a newly opened Editor 3.
+        cx.update(|cx| {
+            cx.update_global::<crate::authinfo::SecretsVault, _>(|state, _| {
+                state
+                    .vault
+                    .as_mut()
+                    .unwrap()
+                    .upsert_and_save("api.third.com", "carol", "", "tok-3")
+                    .unwrap();
+            });
+            let sync = cx
+                .global::<crate::authinfo::SecretsVault>()
+                .sync_snapshot()
+                .unwrap();
+            sync_authinfo_all_windows_except(sync, None, cx);
+        });
+        cx.run_until_parked();
+
+        let w3 = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        w3.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("secrets") {
+                w.eval(src, cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        for w in [&w1, &w2, &w3] {
+            let got = w
+                .read_with(cx, |w, cx| {
+                    w.editor()
+                        .read(cx)
+                        .script_eval_value(r#"(secret-lookup "api.third.com" "carol")"#)
+                })
+                .unwrap();
+            assert_eq!(got.as_deref(), Some(r#""tok-3""#));
+        }
+        let w3_got_1 = w3
+            .read_with(cx, |w, cx| {
+                w.editor()
+                    .read(cx)
+                    .script_eval_value(r#"(secret-lookup "api.first.com" "alice")"#)
+            })
+            .unwrap();
+        assert_eq!(w3_got_1.as_deref(), Some(r#""tok-1""#));
+
+        // 4. Session-only remembered secret in Editor 1 appears in Settings
+        //    vault's session_entries and syncs to Editor 2.
+        w1.update(cx, |w, _, cx| {
+            w.eval(
+                r#"(authinfo-remember "session.only.com" "temp" "" "ephemeral-pw")"#,
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let vault = cx.global::<crate::authinfo::SecretsVault>();
+            assert_eq!(vault.entries().len(), 3);
+            assert_eq!(vault.session_entries().len(), 1);
+            assert_eq!(vault.session_entries()[0].host, "session.only.com");
+        });
+        let w2_sess = w2
+            .read_with(cx, |w, cx| {
+                w.editor()
+                    .read(cx)
+                    .script_eval_value(r#"(secret-lookup "session.only.com" "temp")"#)
+            })
+            .unwrap();
+        assert_eq!(w2_sess.as_deref(), Some(r#""ephemeral-pw""#));
+
+        // 5. Locking from Editor 1 immediately locks Settings vault AND Editor 2.
+        w1.update(cx, |w, _, cx| w.eval("(authinfo-lock)", cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let vault = cx.global::<crate::authinfo::SecretsVault>();
+            assert!(!vault.is_unlocked());
+            assert!(vault.entries().is_empty());
+            assert!(vault.session_entries().is_empty());
+        });
+        let w2_after_lock = w2
+            .read_with(cx, |w, cx| {
+                w.editor()
+                    .read(cx)
+                    .script_eval_value(r#"(secret-lookup "api.first.com" "alice")"#)
+            })
+            .unwrap();
+        assert_eq!(w2_after_lock.as_deref(), Some("#f"));
+
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(crate::gui_settings::settings_path(
             &crate::runtime::config_directory(),
         ));

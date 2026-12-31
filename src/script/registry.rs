@@ -1132,7 +1132,7 @@ pub(crate) fn build_engine(shared: &EngineShared) -> (Engine, Vec<String>) {
     prims::register_all(&mut reg, shared, &api_cell);
     // The unlocked authinfo.gpg store behind scheme/secrets.scm.
     reg.section(Section::Secrets);
-    crate::authinfo::register(&mut reg);
+    crate::authinfo::register(&mut reg, queue);
     let _ = api_cell.set(api);
     (engine, names)
 }

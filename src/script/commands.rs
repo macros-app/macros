@@ -810,6 +810,10 @@ pub enum EditorCommand {
     /// Set a tunable option globally, persist it to `settings.json`, and sync
     /// every open window (including Settings): `(save-option "show-welcome-screen" #f)`.
     SaveOption(String, crate::settings::OptionValue),
+    /// Synchronize an `authinfo.gpg` unlock, save, forget, remember, passphrase
+    /// change, or lock performed in Scheme across the Settings UI vault and all
+    /// other open editor windows.
+    SyncAuthinfo(Box<crate::authinfo::AuthinfoSync>),
     /// Declare a typed plugin option for the Settings GUI (via `define-option`).
     DefineOption(Box<crate::plugins::DefinedOption>),
     /// Register (or update) a custom plugin/user tab and buffer-header icon

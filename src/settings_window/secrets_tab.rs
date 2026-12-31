@@ -7,32 +7,31 @@
 use gpui::{AnyElement, ClipboardItem, ColorExt, Context, SharedString, div, prelude::*, px};
 
 use crate::authinfo::{
-    SecretEntrySummary, SecretsVault, UnlockedVault, check_gpg_available, default_authinfo_path,
-    default_gpg_command, mask_secret_display, validate_secret_fields,
+    AuthinfoSync, SecretEntrySummary, SecretsVault, UnlockedVault, check_gpg_available,
+    default_authinfo_path, default_gpg_command, mask_secret_display, validate_secret_fields,
 };
 use crate::settings::Settings;
 
 use super::controls::{
     ButtonStyle, Palette, action_button, password_input, section_card, text_input,
 };
-use super::{FieldId, SettingsWindow, StatusNote, TextFieldState, live_editors};
+use super::{
+    FieldId, SettingsWindow, StatusNote, TextFieldState, live_editors,
+    sync_authinfo_all_windows_except,
+};
 
-/// Sync the unlocked vault's credentials into every open editor's ScriptEngine
-/// so Scheme packages (`secret-get`, `option-ensure`) see updates immediately.
-fn sync_unlock_to_editors(vault: &UnlockedVault, cx: &mut gpui::App) {
-    let path = vault.path().to_string_lossy().to_string();
-    let gpg = vault.gpg_command().to_string();
-    let pass = vault.passphrase().to_string();
+/// Broadcast the current [`SecretsVault`] global state to every open editor's
+/// ScriptEngine so Scheme packages (`secret-get`, `option-ensure`) see updates
+/// immediately without re-running `gpg`.
+fn sync_vault_to_editors(cx: &mut gpui::App) {
+    let sync = cx
+        .try_global::<SecretsVault>()
+        .and_then(SecretsVault::sync_snapshot)
+        .unwrap_or(AuthinfoSync::Locked);
     for ed in live_editors(cx) {
-        ed.read(cx).sync_authinfo_unlock(&path, &gpg, &pass);
+        ed.read(cx).sync_authinfo(sync.clone());
     }
-}
-
-/// Lock every open editor's ScriptEngine authinfo store.
-fn sync_lock_to_editors(cx: &mut gpui::App) {
-    for ed in live_editors(cx) {
-        ed.read(cx).sync_authinfo_lock();
-    }
+    cx.refresh_windows();
 }
 
 impl SettingsWindow {
@@ -47,6 +46,66 @@ impl SettingsWindow {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.secrets_gpg_status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// If the unlocked `authinfo.gpg` changed on disk out-of-band (e.g. edited
+    /// externally via `gpg` or another Macros instance), re-decrypt it on a
+    /// background thread and refresh the UI and open editors.
+    pub(super) fn refresh_secrets_from_disk(&mut self, cx: &mut Context<Self>) {
+        if self.secrets_busy {
+            return;
+        }
+        let Some((path, gpg_cmd, passphrase)) = cx
+            .try_global::<SecretsVault>()
+            .and_then(|s| s.vault.as_ref())
+            .filter(|v| v.needs_disk_reload())
+            .map(|v| {
+                (
+                    v.path().to_path_buf(),
+                    v.gpg_command().to_string(),
+                    v.passphrase().to_string(),
+                )
+            })
+        else {
+            return;
+        };
+
+        let expected_path = path.clone();
+        let expected_pass = passphrase.clone();
+        self.secrets_busy = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { UnlockedVault::unlock(path, gpg_cmd, passphrase) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.secrets_busy = false;
+                let still_same_vault = cx
+                    .try_global::<SecretsVault>()
+                    .and_then(|s| s.vault.as_ref())
+                    .is_some_and(|v| v.path() == expected_path && v.passphrase() == expected_pass);
+                if still_same_vault {
+                    match result {
+                        Ok(vault) => {
+                            cx.default_global::<SecretsVault>().vault = Some(vault);
+                            sync_vault_to_editors(cx);
+                        }
+                        Err(err) => {
+                            view.status_note = Some(StatusNote::Info(
+                                format!(
+                                    "authinfo.gpg changed on disk and could not be reloaded: {err}"
+                                )
+                                .into(),
+                            ));
+                        }
+                    }
+                }
                 cx.notify();
             });
         })
@@ -107,8 +166,8 @@ impl SettingsWindow {
                 match result {
                     Ok(vault) => {
                         let count = vault.entries().len();
-                        sync_unlock_to_editors(&vault, cx);
                         cx.default_global::<SecretsVault>().vault = Some(vault);
+                        sync_vault_to_editors(cx);
                         view.status_note = Some(StatusNote::Info(
                             if existed {
                                 format!("Unlocked authinfo.gpg ({count} entries)")
@@ -133,12 +192,7 @@ impl SettingsWindow {
     /// Lock the store, wiping the UI vault and every open editor's store.
     pub(super) fn lock_secrets_store(&mut self, cx: &mut Context<Self>) {
         self.clear_sensitive_secret_fields();
-        if cx.has_global::<SecretsVault>() {
-            cx.update_global::<SecretsVault, _>(|v, _| {
-                v.vault = None;
-            });
-        }
-        sync_lock_to_editors(cx);
+        sync_authinfo_all_windows_except(AuthinfoSync::Locked, None, cx);
         self.status_note = Some(StatusNote::Info(
             "Locked authinfo.gpg and cleared session memory.".into(),
         ));
@@ -187,11 +241,15 @@ impl SettingsWindow {
         }
 
         let save_result = cx.update_global::<SecretsVault, _>(|state, _| {
-            state
+            let res = state
                 .vault
                 .as_mut()
                 .ok_or_else(|| "authinfo is locked".to_string())
-                .and_then(|v| v.upsert_and_save(&host, &user, &port, &password))
+                .and_then(|v| v.upsert_and_save(&host, &user, &port, &password));
+            if res.is_ok() {
+                state.remove_session_exact(&host, &user, &port);
+            }
+            res
         });
 
         // Clear password input regardless of result.
@@ -200,18 +258,7 @@ impl SettingsWindow {
 
         match save_result {
             Ok(()) => {
-                if let Some(vault) = cx
-                    .try_global::<SecretsVault>()
-                    .and_then(|s| s.vault.as_ref())
-                {
-                    // Sync freshly encrypted store to all open editors.
-                    let path = vault.path().to_string_lossy().to_string();
-                    let gpg = vault.gpg_command().to_string();
-                    let pass = vault.passphrase().to_string();
-                    for ed in live_editors(cx) {
-                        ed.read(cx).sync_authinfo_unlock(&path, &gpg, &pass);
-                    }
-                }
+                sync_vault_to_editors(cx);
                 let label = SecretEntrySummary {
                     host: host.clone(),
                     user: user.clone(),
@@ -235,7 +282,8 @@ impl SettingsWindow {
     }
 
     fn delete_secret_entry(&mut self, entry: SecretEntrySummary, cx: &mut Context<Self>) {
-        if self.revealed_secret.as_ref() == Some(&entry.key()) {
+        let key = entry.reveal_key(false);
+        if self.revealed_secret.as_ref() == Some(&key) {
             self.revealed_secret = None;
         }
         let res = cx.update_global::<SecretsVault, _>(|state, _| {
@@ -247,17 +295,7 @@ impl SettingsWindow {
         });
         match res {
             Ok(true) => {
-                if let Some(vault) = cx
-                    .try_global::<SecretsVault>()
-                    .and_then(|s| s.vault.as_ref())
-                {
-                    let path = vault.path().to_string_lossy().to_string();
-                    let gpg = vault.gpg_command().to_string();
-                    let pass = vault.passphrase().to_string();
-                    for ed in live_editors(cx) {
-                        ed.read(cx).sync_authinfo_unlock(&path, &gpg, &pass);
-                    }
-                }
+                sync_vault_to_editors(cx);
                 self.status_note = Some(StatusNote::Info(
                     format!("Deleted secret {}", entry.label()).into(),
                 ));
@@ -266,6 +304,58 @@ impl SettingsWindow {
             Err(err) => {
                 self.status_note = Some(StatusNote::Info(format!("Delete failed: {err}").into()));
             }
+        }
+        cx.notify();
+    }
+
+    /// Persist a session-only (unsaved) secret into the unlocked `authinfo.gpg`
+    /// store and sync all editors.
+    fn persist_session_secret(&mut self, entry: SecretEntrySummary, cx: &mut Context<Self>) {
+        let key = entry.reveal_key(true);
+        if self.revealed_secret.as_ref() == Some(&key) {
+            self.revealed_secret = None;
+        }
+        let res = cx.update_global::<SecretsVault, _>(|state, _| {
+            let pw = state
+                .lookup_session_exact(&entry.host, &entry.user, &entry.port)
+                .ok_or_else(|| "Session secret is no longer present".to_string())?;
+            let vault = state
+                .vault
+                .as_mut()
+                .ok_or_else(|| "Unlock authinfo.gpg first.".to_string())?;
+            vault.upsert_and_save(&entry.host, &entry.user, &entry.port, &pw)?;
+            state.remove_session_exact(&entry.host, &entry.user, &entry.port);
+            Ok::<(), String>(())
+        });
+        match res {
+            Ok(()) => {
+                sync_vault_to_editors(cx);
+                self.status_note = Some(StatusNote::Info(
+                    format!("Saved {} to authinfo.gpg", entry.label()).into(),
+                ));
+            }
+            Err(err) => {
+                self.status_note = Some(StatusNote::Info(format!("Save failed: {err}").into()));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Drop a session-only (unsaved) secret from memory across Settings and all
+    /// open editors.
+    fn forget_session_secret(&mut self, entry: SecretEntrySummary, cx: &mut Context<Self>) {
+        let key = entry.reveal_key(true);
+        if self.revealed_secret.as_ref() == Some(&key) {
+            self.revealed_secret = None;
+        }
+        let removed = cx.update_global::<SecretsVault, _>(|state, _| {
+            state.remove_session_exact(&entry.host, &entry.user, &entry.port)
+        });
+        if removed {
+            sync_vault_to_editors(cx);
+            self.status_note = Some(StatusNote::Info(
+                format!("Forgot session secret {}", entry.label()).into(),
+            ));
         }
         cx.notify();
     }
@@ -307,17 +397,7 @@ impl SettingsWindow {
         });
         match res {
             Ok(()) => {
-                if let Some(vault) = cx
-                    .try_global::<SecretsVault>()
-                    .and_then(|s| s.vault.as_ref())
-                {
-                    let path = vault.path().to_string_lossy().to_string();
-                    let gpg = vault.gpg_command().to_string();
-                    let pass = vault.passphrase().to_string();
-                    for ed in live_editors(cx) {
-                        ed.read(cx).sync_authinfo_unlock(&path, &gpg, &pass);
-                    }
-                }
+                sync_vault_to_editors(cx);
                 self.secrets_show_change_pass = false;
                 self.status_note = Some(StatusNote::Info(
                     "Updated master passphrase and re-encrypted authinfo.gpg.".into(),
@@ -333,12 +413,20 @@ impl SettingsWindow {
     }
 
     pub(super) fn render_secrets_tab(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let authinfo_path = default_authinfo_path(cx.global::<Settings>());
-        let file_exists = authinfo_path.exists();
-        let (is_unlocked, entries) = cx
+        let (is_unlocked, entries, session_entries, unlocked_path) = cx
             .try_global::<SecretsVault>()
-            .map(|v| (v.is_unlocked(), v.entries()))
-            .unwrap_or((false, Vec::new()));
+            .map(|v| {
+                (
+                    v.is_unlocked(),
+                    v.entries(),
+                    v.session_entries(),
+                    v.vault.as_ref().map(|u| u.path().to_path_buf()),
+                )
+            })
+            .unwrap_or((false, Vec::new(), Vec::new(), None));
+        let authinfo_path =
+            unlocked_path.unwrap_or_else(|| default_authinfo_path(cx.global::<Settings>()));
+        let file_exists = authinfo_path.exists();
 
         let gpg_err = match &self.secrets_gpg_status {
             Some(Err(e)) => Some(e.clone()),
@@ -547,6 +635,15 @@ impl SettingsWindow {
 
         let store_card = section_card(p, "Encrypted Store", store_rows);
 
+        let session_card = (!session_entries.is_empty()).then(|| {
+            let rows: Vec<AnyElement> = session_entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, entry)| self.render_session_secret_row(p, idx, entry, is_unlocked, cx))
+                .collect();
+            section_card(p, "Session Only (Unsaved)", rows)
+        });
+
         if !is_unlocked {
             let hint_card = section_card(
                 p,
@@ -559,12 +656,11 @@ impl SettingsWindow {
                         .into_any_element(),
                 ],
             );
-            return div()
-                .flex()
-                .flex_col()
-                .child(store_card)
-                .child(hint_card)
-                .into_any_element();
+            let mut col = div().flex().flex_col().child(store_card);
+            if let Some(card) = session_card {
+                col = col.child(card);
+            }
+            return col.child(hint_card).into_any_element();
         }
 
         // 2. Saved Secrets list card
@@ -588,6 +684,7 @@ impl SettingsWindow {
                 .into_any_element(),
         ];
 
+        let total_entries = entries.len();
         let filtered: Vec<SecretEntrySummary> = entries
             .into_iter()
             .filter(|e| {
@@ -597,6 +694,7 @@ impl SettingsWindow {
                     || e.port.to_ascii_lowercase().contains(&filter_q)
             })
             .collect();
+        let filtered_count = filtered.len();
 
         if filtered.is_empty() {
             list_rows.push(
@@ -617,7 +715,12 @@ impl SettingsWindow {
             }
         }
 
-        let entries_card = section_card(p, "Saved Entries", list_rows);
+        let entries_title = if filter_q.is_empty() {
+            "Saved Entries".to_string()
+        } else {
+            format!("Saved Entries ({filtered_count} of {total_entries})")
+        };
+        let entries_card = section_card(p, entries_title, list_rows);
 
         // 3. Add / Update Secret card
         let add_card = section_card(
@@ -689,13 +792,15 @@ impl SettingsWindow {
             ],
         );
 
-        div()
+        let mut col = div()
             .flex()
             .flex_col()
             .child(store_card)
-            .child(entries_card)
-            .child(add_card)
-            .into_any_element()
+            .child(entries_card);
+        if let Some(card) = session_card {
+            col = col.child(card);
+        }
+        col.child(add_card).into_any_element()
     }
 
     fn render_secret_entry_row(
@@ -705,7 +810,7 @@ impl SettingsWindow {
         entry: SecretEntrySummary,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = entry.key();
+        let key = entry.reveal_key(false);
         let is_revealed = self.revealed_secret.as_ref() == Some(&key);
         let secret_text = cx
             .try_global::<SecretsVault>()
@@ -852,6 +957,164 @@ impl SettingsWindow {
                         "Delete",
                         ButtonStyle::Danger,
                         move |this, cx| this.delete_secret_entry(del_entry.clone(), cx),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_session_secret_row(
+        &self,
+        p: &Palette,
+        idx: usize,
+        entry: SecretEntrySummary,
+        store_unlocked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = entry.reveal_key(true);
+        let is_revealed = self.revealed_secret.as_ref() == Some(&key);
+        let secret_text = cx
+            .try_global::<SecretsVault>()
+            .and_then(|v| v.lookup_session_exact(&entry.host, &entry.user, &entry.port))
+            .unwrap_or_default();
+        let display_pw = if is_revealed {
+            secret_text.clone()
+        } else {
+            mask_secret_display(secret_text.chars().count())
+        };
+
+        let reveal_key = key.clone();
+        let copy_label = entry.label();
+        let copy_secret = secret_text;
+        let save_entry = entry.clone();
+        let forget_entry = entry.clone();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(entry.host.clone()),
+                            )
+                            .when(!entry.user.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(0.5))
+                                        .rounded(px(4.))
+                                        .bg(p.control_bg)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_size(px(10.))
+                                        .text_color(p.fg_muted)
+                                        .child(entry.user.clone()),
+                                )
+                            })
+                            .when(!entry.port.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(p.fg_dim)
+                                        .child(format!(":{}", entry.port)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(0.5))
+                                    .rounded_full()
+                                    .bg(p.warning.opacity(0.16))
+                                    .border_1()
+                                    .border_color(p.warning.opacity(0.4))
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.warning)
+                                    .child("session only"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if is_revealed { p.fg } else { p.fg_dim })
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(display_pw),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(action_button(
+                        p,
+                        format!("session-secret-reveal-{idx}"),
+                        if is_revealed { "Hide" } else { "Reveal" },
+                        ButtonStyle::Secondary,
+                        move |this, cx| {
+                            if this.revealed_secret.as_ref() == Some(&reveal_key) {
+                                this.revealed_secret = None;
+                            } else {
+                                this.revealed_secret = Some(reveal_key.clone());
+                            }
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(action_button(
+                        p,
+                        format!("session-secret-copy-{idx}"),
+                        "Copy",
+                        ButtonStyle::Secondary,
+                        move |this, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_secret.clone()));
+                            this.status_note = Some(StatusNote::Info(
+                                format!("Copied secret for {copy_label} to clipboard").into(),
+                            ));
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .when(store_unlocked, |row| {
+                        row.child(action_button(
+                            p,
+                            format!("session-secret-save-{idx}"),
+                            "Save",
+                            ButtonStyle::Primary,
+                            move |this, cx| this.persist_session_secret(save_entry.clone(), cx),
+                            cx,
+                        ))
+                    })
+                    .child(action_button(
+                        p,
+                        format!("session-secret-forget-{idx}"),
+                        "Forget",
+                        ButtonStyle::Danger,
+                        move |this, cx| this.forget_session_secret(forget_entry.clone(), cx),
                         cx,
                     )),
             )

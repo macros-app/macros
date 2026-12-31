@@ -79,6 +79,9 @@ pub(crate) enum Task {
         start: usize,
         end: usize,
     },
+    /// Synchronize the engine thread's in-memory `authinfo.gpg` store/session
+    /// from the Settings UI or another open editor window without spawning `gpg`.
+    SyncAuthinfo(crate::authinfo::AuthinfoSync),
 }
 
 pub(crate) struct Job {
@@ -516,6 +519,12 @@ impl ScriptEngine {
         self.handle.dispatch_action(name, candidate);
     }
 
+    /// Synchronize the engine thread's `authinfo.gpg` store/session state
+    /// directly in memory (FIFO before any subsequent Scheme job).
+    pub fn sync_authinfo(&self, sync: crate::authinfo::AuthinfoSync) {
+        self.handle.send_async(Task::SyncAuthinfo(sync), false);
+    }
+
     /// Async action call passing an explicit list of string arguments directly
     /// as Scheme strings (no source quoting required).
     pub fn dispatch_action_args(&self, name: &str, args: Vec<String>) {
@@ -789,6 +798,10 @@ fn run_task(
                 end: out_end,
                 items,
             });
+            return None;
+        }
+        Task::SyncAuthinfo(sync) => {
+            crate::authinfo::apply_sync_in_engine(sync);
             return None;
         }
         Task::Eval(source) => match engine.eval_preserving_cancel(&source, "<eval>") {

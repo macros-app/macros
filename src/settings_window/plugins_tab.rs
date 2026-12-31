@@ -945,10 +945,12 @@ impl SettingsWindow {
                     ButtonStyle::Secondary,
                     move |this, cx| {
                         this.active_tab = super::SettingsTab::Secrets;
-                        this.fields
-                            .entry(FieldId::SecretHost)
-                            .or_insert_with(|| TextFieldState::new(hint_host.clone()));
+                        let host_field = this.fields.entry(FieldId::SecretHost).or_default();
+                        if host_field.text.trim().is_empty() {
+                            *host_field = TextFieldState::new(hint_host.clone());
+                        }
                         this.refresh_gpg_status(cx);
+                        this.refresh_secrets_from_disk(cx);
                         cx.notify();
                     },
                     cx,
