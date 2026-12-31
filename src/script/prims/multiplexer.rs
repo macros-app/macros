@@ -53,7 +53,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // shared/excluded buffer counts.
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-host-status", move || -> SchemeValue {
-            let st = shared.lock().unwrap();
+            let st = lock_recover(&shared);
             let clients: Vec<SchemeValue> = st
                 .host_clients
                 .iter()
@@ -108,7 +108,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // for every remote host this session is connected or reconnecting to.
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-connected-hosts", move || -> SchemeValue {
-            let st = shared.lock().unwrap();
+            let st = lock_recover(&shared);
             let rows: Vec<SchemeValue> = st
                 .connected_hosts
                 .iter()
@@ -132,7 +132,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // for every buffer advertised by connected remote hosts (`full-name` is `host:name`).
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-remote-buffers", move || -> SchemeValue {
-            let st = shared.lock().unwrap();
+            let st = lock_recover(&shared);
             let rows: Vec<SchemeValue> = st
                 .remote_buffers
                 .iter()
@@ -157,7 +157,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // read from the editor-published snapshot (no disk I/O on the engine thread).
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-saved-hosts", move || -> SchemeValue {
-            let st = shared.lock().unwrap();
+            let st = lock_recover(&shared);
             let rows: Vec<SchemeValue> = if !st.config.transport.is_empty() {
                 st.saved_hosts
                     .iter()
@@ -193,20 +193,41 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `device-name`, `auth-policy`, `allowlist`, `local-port`, `control-url`, `ephemeral`).
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-config", move || -> SchemeValue {
-            let st = shared.lock().unwrap();
+            let st = lock_recover(&shared);
+            let build_alist = |transport: &str,
+                               device_name: &str,
+                               auth_policy: &str,
+                               allowlist: &[String],
+                               local_port: usize,
+                               control_url: &str,
+                               ephemeral: bool,
+                               auto_start: bool,
+                               auto_reconnect: bool| {
+                SchemeValue::List(vec![
+                    pair("transport", s(transport)),
+                    pair("device-name", s(device_name)),
+                    pair("auth-policy", s(auth_policy)),
+                    pair("allowlist", s(&allowlist.join(","))),
+                    pair("local-port", i(local_port)),
+                    pair("control-url", s(control_url)),
+                    pair("ephemeral", b(ephemeral)),
+                    pair("auto-start", b(auto_start)),
+                    pair("auto-reconnect", b(auto_reconnect)),
+                ])
+            };
             if !st.config.transport.is_empty() {
                 let c = &st.config;
-                return SchemeValue::List(vec![
-                    pair("transport", s(&c.transport)),
-                    pair("device-name", s(&c.device_name)),
-                    pair("auth-policy", s(&c.auth_policy)),
-                    pair("allowlist", s(&c.allowlist.join(","))),
-                    pair("local-port", i(c.local_port as usize)),
-                    pair("control-url", s(&c.control_url)),
-                    pair("ephemeral", b(c.ephemeral)),
-                    pair("auto-start", b(c.auto_start)),
-                    pair("auto-reconnect", b(c.auto_reconnect)),
-                ]);
+                return build_alist(
+                    &c.transport,
+                    &c.device_name,
+                    &c.auth_policy,
+                    &c.allowlist,
+                    c.local_port as usize,
+                    &c.control_url,
+                    c.ephemeral,
+                    c.auto_start,
+                    c.auto_reconnect,
+                );
             }
             drop(st);
             let cfg = load_config(&multiplexer_state_dir());
@@ -219,17 +240,17 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
                 AuthPolicyKind::TailnetAllowlist => "tailnet-allowlist",
                 AuthPolicyKind::Token => "token",
             };
-            SchemeValue::List(vec![
-                pair("transport", s(transport_str)),
-                pair("device-name", s(&cfg.hostname)),
-                pair("auth-policy", s(policy_str)),
-                pair("allowlist", s(&cfg.allowlist.join(","))),
-                pair("local-port", i(cfg.local_https_port as usize)),
-                pair("control-url", s(&cfg.control_url)),
-                pair("ephemeral", b(cfg.ephemeral)),
-                pair("auto-start", b(cfg.auto_start)),
-                pair("auto-reconnect", b(cfg.auto_reconnect)),
-            ])
+            build_alist(
+                transport_str,
+                &cfg.hostname,
+                policy_str,
+                &cfg.allowlist,
+                cfg.local_https_port as usize,
+                &cfg.control_url,
+                cfg.ephemeral,
+                cfg.auto_start,
+                cfg.auto_reconnect,
+            )
         });
     }
 
@@ -238,7 +259,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // advertised `host:name` remote buffer, else `""`.
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-remote-buffer-host", move |name: String| -> String {
-            let st = shared.lock().unwrap();
+            let st = lock_recover(&shared);
             if let Some(found) = st.remote_buffers.iter().find(|r| r.full_name == name) {
                 return found.alias.clone();
             }
@@ -373,7 +394,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-focused-host", move || -> String {
-            shared.lock().unwrap().focused_host.clone()
+            lock_recover(&shared).focused_host.clone()
         });
     }
 
@@ -381,7 +402,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     {
         let shared = multiplexer.clone();
         reg.register_fn("multiplexer-host-cwd", move |alias: String| -> String {
-            let st = shared.lock().unwrap();
+            let st = lock_recover(&shared);
             st.connected_hosts
                 .iter()
                 .find(|h| h.alias == alias)

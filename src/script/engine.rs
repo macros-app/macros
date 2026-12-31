@@ -323,7 +323,7 @@ impl ScriptEngine {
 
     /// Remove marker `id` (snippet field cleanup).
     pub fn remove_marker(&self, id: u64) {
-        self.shared.markers.lock().unwrap().remove(id);
+        super::state::lock_recover(&self.shared.markers).remove(id);
     }
 
     /// Allocate the next monotonic async resource id (shared with Scheme's
@@ -358,37 +358,37 @@ impl ScriptEngine {
 
     /// Update the buffer list Scheme sees via `(buffer-names)`.
     pub fn set_buffer_names(&self, names: Vec<String>) {
-        *self.shared.buffers.lock().unwrap() = names;
+        *super::state::lock_recover(&self.shared.buffers) = names;
     }
 
     /// Publish the buffer name → file path map Scheme reads via
     /// `(buffer-file-name-of name)`. Only file-visiting buffers appear.
     pub fn set_buffer_paths(&self, paths: HashMap<String, String>) {
-        *self.shared.buffer_paths.lock().unwrap() = paths;
+        *super::state::lock_recover(&self.shared.buffer_paths) = paths;
     }
 
     /// Publish workspace tab groups Scheme reads via `(tab-groups)`,
     /// `(current-tab-group)`, and `(buffer-tab-group name)`.
     pub fn set_tab_groups(&self, groups: Vec<TabGroupSnap>) {
-        *self.shared.tab_groups.lock().unwrap() = groups;
+        *super::state::lock_recover(&self.shared.tab_groups) = groups;
     }
 
     /// Publish the current editor options so Scheme can read them via
     /// `(get-option "name")`. Called after any option change.
     pub fn set_options(&self, options: HashMap<String, crate::settings::OptionValue>) {
-        *self.shared.options.lock().unwrap() = options;
+        *super::state::lock_recover(&self.shared.options) = options;
     }
 
     /// Publish the session-persistence state (rings, buffers, layout) that
     /// `(session-ring …)` / `(window-layout)` / `(session-file-buffers)` read.
     pub fn set_session(&self, state: SessionState) {
-        *self.shared.session.lock().unwrap() = state;
+        *super::state::lock_recover(&self.shared.session) = state;
     }
 
     /// Publish live buffer-multiplexer host/client/pairing state for `*multiplexer*`,
     /// `list-buffers`, and `ibuffer`.
     pub fn set_multiplexer_ui_snapshot(&self, snap: MultiplexerUiSnapshot) {
-        *self.shared.multiplexer.lock().unwrap() = snap;
+        *super::state::lock_recover(&self.shared.multiplexer) = snap;
     }
 
     /// Publish the active buffer name and point line for `(current-buffer)` /

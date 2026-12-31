@@ -1943,10 +1943,10 @@ impl Editor {
                     .unwrap_or_default();
                 let expr = format!(
                     "(term-display-last-output {} {} {} {})",
-                    scheme_quote_str(&dir),
-                    scheme_quote_str(&cmd),
-                    scheme_quote_str(&exit_str),
-                    scheme_quote_str(&text),
+                    crate::script::steel_quote(&dir),
+                    crate::script::steel_quote(&cmd),
+                    crate::script::steel_quote(&exit_str),
+                    crate::script::steel_quote(&text),
                 );
                 self.run_script(&expr, cx);
             }
@@ -2117,8 +2117,8 @@ impl Editor {
                 let (b, _, _) = self.resolve_shell_action_path(term_id, &args[1], false);
                 let expr = format!(
                     "(ediff-render {} {})",
-                    scheme_quote_str(&a.to_string_lossy()),
-                    scheme_quote_str(&b.to_string_lossy()),
+                    crate::script::steel_quote(&a.to_string_lossy()),
+                    crate::script::steel_quote(&b.to_string_lossy()),
                 );
                 self.run_script(&expr, cx);
             }
@@ -2127,14 +2127,17 @@ impl Editor {
                 let (dir, _, _) = self.resolve_shell_action_path(term_id, raw, false);
                 let expr = format!(
                     "(magit-status-in {})",
-                    scheme_quote_str(&dir.to_string_lossy())
+                    crate::script::steel_quote(&dir.to_string_lossy())
                 );
                 self.run_script(&expr, cx);
             }
             "dired" => {
                 let raw = args.first().map(String::as_str).unwrap_or(".");
                 let (dir, _, _) = self.resolve_shell_action_path(term_id, raw, false);
-                let expr = format!("(dired-in {})", scheme_quote_str(&dir.to_string_lossy()));
+                let expr = format!(
+                    "(dired-in {})",
+                    crate::script::steel_quote(&dir.to_string_lossy())
+                );
                 self.run_script(&expr, cx);
             }
             "hex" => {
@@ -2567,24 +2570,6 @@ pub(in crate::editor) fn format_terminal_drop_paths(paths: &[String]) -> String 
         .map(|p| shell_escape_terminal_path(p))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Quote `s` as a Scheme string literal (escaping `\`, `"`, `\n`, `\r`, `\t`).
-fn scheme_quote_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

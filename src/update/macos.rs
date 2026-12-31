@@ -341,15 +341,5 @@ fn renamex_swap(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Wrap `s` in AppleScript double quotes, escaping `\` and `"`. AppleScript
 /// string literals recognise only `\\` and `\"` inside `"..."`.
 fn applescript_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    format!("\"{}\"", crate::util::applescript_escape(s))
 }

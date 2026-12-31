@@ -93,23 +93,13 @@ fn normalize_dir_for_path(dir: &Path) -> String {
 /// POSIX single-quote a string for safe embedding in a shell command.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn shell_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+    crate::remote::sh_quote(s)
 }
 
 /// Escape a string for inclusion inside an AppleScript double-quoted string.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn applescript_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    crate::util::applescript_escape(s)
 }
 
 /// Install or update a Unix symlink at `link_path` pointing to `exe`.

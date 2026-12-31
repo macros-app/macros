@@ -165,7 +165,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // "minibuffer", "kill", "search", "command"; anything else is '().
         let shared = session.clone();
         reg.register_fn("session-ring", move |ring: SchemeValue| -> Vec<String> {
-            let state = shared.lock().unwrap();
+            let state = lock_recover(&shared);
             match steel_string(&ring).unwrap_or_default().as_str() {
                 "minibuffer" => state.minibuffer_history.clone(),
                 "kill" => state.kill_ring.clone(),
@@ -192,7 +192,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // active buffer last.
         let shared = session.clone();
         reg.register_fn("session-file-buffers", move || -> SchemeValue {
-            let state = shared.lock().unwrap();
+            let state = lock_recover(&shared);
             SchemeValue::List(
                 state
                     .file_buffers
@@ -209,7 +209,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // order with the active terminal last.
         let shared = session.clone();
         reg.register_fn("session-terminal-buffers", move || -> SchemeValue {
-            let state = shared.lock().unwrap();
+            let state = lock_recover(&shared);
             SchemeValue::List(
                 state
                     .terminal_buffers
@@ -229,7 +229,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (window-layout) → the split tree, or #f if never published.
         let shared = session.clone();
         reg.register_fn("window-layout", move || -> SchemeValue {
-            match &shared.lock().unwrap().layout {
+            match &lock_recover(&shared).layout {
                 Some(spec) => layout_to_steel(spec),
                 None => SchemeValue::Bool(false),
             }
@@ -252,7 +252,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (tab-group-layouts) → ((active? layout) …) for all workspace tab groups.
         let shared = session.clone();
         reg.register_fn("tab-group-layouts", move || -> SchemeValue {
-            let state = shared.lock().unwrap();
+            let state = lock_recover(&shared);
             SchemeValue::List(
                 state
                     .tab_group_layouts

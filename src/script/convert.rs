@@ -213,21 +213,7 @@ pub(crate) fn steel_cell_text(v: &SchemeValue) -> Option<String> {
 /// `TRUE`/`FALSE` (matching [`steel_cell_text`]), strings and symbols as
 /// themselves.
 pub(crate) fn steel_value_text(v: &SchemeValue) -> String {
-    match v {
-        SchemeValue::Int(i) => i.to_string(),
-        SchemeValue::BigInt(b) => b.to_string(),
-        SchemeValue::Float(n) if n.is_finite() => n.to_string(),
-        SchemeValue::Rational(r) => {
-            let f = r.to_f64();
-            if f.is_finite() {
-                f.to_string()
-            } else {
-                String::new()
-            }
-        }
-        SchemeValue::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
-        other => steel_name(other),
-    }
+    steel_cell_text(v).unwrap_or_else(|| steel_name(v))
 }
 
 /// A 0-based row/column index from Scheme (a non-negative integer).

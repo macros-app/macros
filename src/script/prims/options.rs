@@ -34,7 +34,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // gate on `(option-ensure name k)` to prompt for it.
         let opts = options.clone();
         reg.register_fn("get-option", move |key: String| -> SchemeValue {
-            let value = opts.lock().unwrap().get(&key).cloned();
+            let value = lock_recover(&opts).get(&key).cloned();
             match value {
                 None => SchemeValue::Bool(false),
                 Some(crate::settings::OptionValue::Secret(r)) => r
@@ -47,7 +47,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // a secret reference, else #f.
         let opts = options.clone();
         reg.register_fn("option-secret-ref", move |key: String| -> SchemeValue {
-            match opts.lock().unwrap().get(&key) {
+            match lock_recover(&opts).get(&key) {
                 Some(crate::settings::OptionValue::Secret(r)) => SchemeValue::List(vec![
                     SchemeValue::String(r.host.clone()),
                     SchemeValue::String(r.user.clone()),

@@ -2,7 +2,7 @@
 //! configuration helpers for the Settings window's Languages & LSP tab.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::gui_settings::SavedLspConfig;
 use crate::script::steel_quote;
@@ -306,81 +306,20 @@ pub fn detect_binary_on_path(command: &str) -> Option<PathBuf> {
     }
 
     let expanded = crate::util::expand_tilde(bin);
-    let candidate = Path::new(&expanded);
-    if candidate.is_absolute() || expanded.contains('/') || expanded.contains('\\') {
-        return is_executable_file(candidate).then(|| candidate.to_path_buf());
-    }
-
-    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let mut extra_dirs = Vec::new();
 
     // Common developer tool locations that GUI launches occasionally miss.
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home = PathBuf::from(home);
-        for extra in [home.join(".cargo/bin"), home.join("go/bin")] {
-            if !search_dirs.contains(&extra) {
-                search_dirs.push(extra);
-            }
-        }
+    if let Some(home) = crate::runtime::home_dir() {
+        extra_dirs.push(home.join(".cargo/bin"));
+        extra_dirs.push(home.join("go/bin"));
     }
     #[cfg(target_os = "macos")]
-    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        let p = PathBuf::from(extra);
-        if !search_dirs.contains(&p) {
-            search_dirs.push(p);
-        }
+    {
+        extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        extra_dirs.push(PathBuf::from("/usr/local/bin"));
     }
 
-    let names = executable_names(bin);
-    for dir in search_dirs {
-        for name in &names {
-            let full = dir.join(name);
-            if is_executable_file(&full) {
-                return Some(full);
-            }
-        }
-    }
-    None
-}
-
-fn executable_names(bin: &str) -> Vec<String> {
-    #[cfg(windows)]
-    {
-        let mut out = vec![bin.to_string()];
-        let has_ext = Path::new(bin).extension().is_some();
-        if !has_ext {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string());
-            for ext in pathext.split(';').filter(|s| !s.is_empty()) {
-                out.push(format!("{bin}{ext}"));
-                out.push(format!("{bin}{}", ext.to_ascii_lowercase()));
-            }
-        }
-        out
-    }
-    #[cfg(not(windows))]
-    {
-        vec![bin.to_string()]
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    crate::util::executable_find_with_extra_dirs(&expanded, &extra_dirs)
 }
 
 /// Scan PATH for every catalog language (using any overridden commands in

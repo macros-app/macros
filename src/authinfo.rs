@@ -204,22 +204,19 @@ fn serialize(lines: &[Line]) -> String {
     out
 }
 
-/// The gpg binary: `gpg_command` if given, else the first that exists of the
-/// usual install locations (a GUI app doesn't inherit the shell PATH), else
-/// plain `gpg` for PATH lookup.
+/// The gpg binary: `gpg_command` if given, else `gpg` on `PATH` (falling back
+/// to the usual install locations for GUI launches), else plain `gpg`.
 fn resolve_gpg(gpg_command: &str) -> PathBuf {
     if !gpg_command.is_empty() {
         return crate::util::expand_tilde(gpg_command).into();
     }
-    [
-        "/opt/homebrew/bin/gpg",
-        "/usr/local/bin/gpg",
-        "/usr/bin/gpg",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
-    .unwrap_or_else(|| PathBuf::from("gpg"))
+    let extra = [
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ];
+    crate::util::executable_find_with_extra_dirs("gpg", &extra)
+        .unwrap_or_else(|| PathBuf::from("gpg"))
 }
 
 /// Run gpg with the passphrase (then `data`) on stdin → stdout bytes, or an

@@ -173,11 +173,10 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Percent-decode `%XX` escapes in `s` (RFC 3986; `+` stays literal). Malformed
-/// escapes pass through literally; decoded bytes are reassembled as lossy UTF-8.
-pub(crate) fn percent_decode_lossy(s: &str) -> String {
+fn percent_decode_bytes_lenient(s: &str) -> (Vec<u8>, bool) {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
@@ -187,13 +186,35 @@ pub(crate) fn percent_decode_lossy(s: &str) -> String {
             )
         {
             out.push((hi << 4) | lo);
+            changed = true;
             i += 3;
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
+    (out, changed)
+}
+
+/// Percent-decode `%XX` escapes in `s` (RFC 3986; `+` stays literal). Malformed
+/// escapes pass through literally; decoded bytes are reassembled as lossy UTF-8.
+pub(crate) fn percent_decode_lossy(s: &str) -> String {
+    let (out, _) = percent_decode_bytes_lenient(s);
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Lenient percent-decoding that passes malformed `%XX` escapes through
+/// literally, returning `None` only if the decoded byte sequence is not valid UTF-8.
+pub(crate) fn percent_decode_utf8_lenient(s: &str) -> Option<String> {
+    let (out, _) = percent_decode_bytes_lenient(s);
+    String::from_utf8(out).ok()
+}
+
+/// Decode valid `%XX` escapes into UTF-8, returning `None` if `s` contained no
+/// valid percent-escapes or if the decoded bytes are not valid UTF-8.
+pub(crate) fn percent_decode_if_changed(s: &str) -> Option<String> {
+    let (out, changed) = percent_decode_bytes_lenient(s);
+    changed.then(|| String::from_utf8(out).ok()).flatten()
 }
 
 /// Strict percent-decoding: returns `None` on malformed `%XX` escapes or
@@ -216,11 +237,86 @@ pub(crate) fn percent_decode_strict(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Escape `s` for inclusion inside an AppleScript double-quoted string literal
+/// (AppleScript recognizes only `\\` and `\"` inside `"..."`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn applescript_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Whether the file at `p` has an execute bit (always true off Unix, where the
+/// extension decides).
+#[cfg(unix)]
+fn is_executable(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &std::path::Path) -> bool {
+    true
+}
+
+/// The full path of executable `name` on `PATH` (Emacs `executable-find`),
+/// falling back to `extra_dirs` when not found on `PATH`. A name with a path
+/// separator is checked as given. On Windows, `.exe` / `.cmd` / `.bat` are
+/// tried too.
+pub fn executable_find_with_extra_dirs(
+    name: &str,
+    extra_dirs: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    if name.is_empty() {
+        return None;
+    }
+    let candidates = |dir: &Path| -> Vec<PathBuf> {
+        let base = dir.join(name);
+        if cfg!(windows) {
+            // Suffixed forms first (Emacs `exec-suffixes` order): npm installs
+            // an extensionless sh shim next to `foo.cmd`, and every file counts
+            // as "executable" here, so trying the bare name first would return
+            // the shim, which Windows can't run.
+            [".exe", ".cmd", ".bat", ""]
+                .iter()
+                .map(|ext| PathBuf::from(format!("{}{ext}", base.display())))
+                .collect()
+        } else {
+            vec![base]
+        }
+    };
+    let runnable = |p: &Path| p.is_file() && is_executable(p);
+    if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') {
+        let p = PathBuf::from(name);
+        return runnable(&p).then_some(p);
+    }
+    let mut search_dirs: Vec<PathBuf> = crate::process::getenv("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for extra in extra_dirs {
+        if !search_dirs.contains(extra) {
+            search_dirs.push(extra.clone());
+        }
+    }
+    search_dirs
+        .iter()
+        .flat_map(|dir| candidates(dir))
+        .find(|p| runnable(p))
+}
+
+/// The full path of executable `name` on `PATH` (Emacs `executable-find`). A
+/// name with a path separator is checked as given. On Windows, `.exe` / `.cmd`
+/// / `.bat` are tried too.
+pub fn executable_find(name: &str) -> Option<std::path::PathBuf> {
+    executable_find_with_extra_dirs(name, &[])
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         cache_dir, constant_time_eq, content_hash, expand_tilde, hex_decode, hex_encode,
-        percent_decode_lossy, percent_decode_strict, single_line,
+        percent_decode_if_changed, percent_decode_lossy, percent_decode_strict,
+        percent_decode_utf8_lenient, single_line,
     };
 
     #[test]
@@ -231,6 +327,13 @@ mod tests {
         assert_eq!(content_hash(b"hello"), content_hash(b"hello"));
         assert_ne!(content_hash(b"hello"), content_hash(b"world"));
         assert_eq!(percent_decode_lossy("a%20b%2Fc%ZZ"), "a b/c%ZZ");
+        assert_eq!(
+            percent_decode_utf8_lenient("a%20b%ZZ").as_deref(),
+            Some("a b%ZZ")
+        );
+        assert_eq!(percent_decode_utf8_lenient("a%FF"), None);
+        assert_eq!(percent_decode_if_changed("plain"), None);
+        assert_eq!(percent_decode_if_changed("a%20b").as_deref(), Some("a b"));
         assert_eq!(percent_decode_strict("a%20b%2Fc").as_deref(), Some("a b/c"));
         assert_eq!(percent_decode_strict("a%ZZ"), None);
         assert_eq!(hex_encode([0x00, 0xab, 0xff]), "00abff");
@@ -270,67 +373,13 @@ mod tests {
         assert_eq!(expand_tilde("./~/foo"), "./~/foo");
         assert_eq!(expand_tilde("~user/foo"), "~user/foo");
     }
-}
-
-/// Whether the file at `p` has an execute bit (always true off Unix, where the
-/// extension decides).
-#[cfg(unix)]
-fn is_executable(p: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    p.metadata()
-        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable(_: &std::path::Path) -> bool {
-    true
-}
-
-/// The full path of executable `name` on `PATH` (Emacs `executable-find`). A
-/// name with a path separator is checked as given. On Windows, `.exe` / `.cmd`
-/// / `.bat` are tried too.
-pub fn executable_find(name: &str) -> Option<std::path::PathBuf> {
-    use std::path::{Path, PathBuf};
-    if name.is_empty() {
-        return None;
-    }
-    let candidates = |dir: &Path| -> Vec<PathBuf> {
-        let base = dir.join(name);
-        if cfg!(windows) {
-            // Suffixed forms first (Emacs `exec-suffixes` order): npm installs
-            // an extensionless sh shim next to `foo.cmd`, and every file counts
-            // as "executable" here, so trying the bare name first would return
-            // the shim, which Windows can't run.
-            [".exe", ".cmd", ".bat", ""]
-                .iter()
-                .map(|ext| PathBuf::from(format!("{}{ext}", base.display())))
-                .collect()
-        } else {
-            vec![base]
-        }
-    };
-    let runnable = |p: &Path| p.is_file() && is_executable(p);
-    if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') {
-        let p = PathBuf::from(name);
-        return runnable(&p).then_some(p);
-    }
-    let path = crate::process::getenv("PATH")?;
-    std::env::split_paths(&path)
-        .flat_map(|dir| candidates(&dir))
-        .find(|p| runnable(p))
-}
-
-#[cfg(test)]
-mod executable_find_tests {
-    #[cfg(unix)]
-    use crate::util::executable_find;
 
     #[test]
     #[cfg(unix)]
     fn finds_programs_on_path() {
-        assert!(executable_find("sh").is_some_and(|p| p.ends_with("sh")));
-        assert!(executable_find("surely-not-a-real-program-xyz").is_none());
-        assert!(executable_find("/bin/sh").is_some());
-        assert!(executable_find("").is_none());
+        assert!(super::executable_find("sh").is_some_and(|p| p.ends_with("sh")));
+        assert!(super::executable_find("surely-not-a-real-program-xyz").is_none());
+        assert!(super::executable_find("/bin/sh").is_some());
+        assert!(super::executable_find("").is_none());
     }
 }

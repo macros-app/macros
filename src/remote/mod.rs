@@ -46,9 +46,10 @@ mod script;
 mod ssh;
 
 pub use path::{Host, RemotePath, canonical, is_remote, parent_of, parse, parse_path};
+pub(crate) use script::sh_quote;
 use script::{EXIT_CHANGED, command_script, kind_script, list_script, read_script, write_script};
 #[cfg(test)]
-pub use script::{login_command, sh_path, sh_quote};
+pub use script::{login_command, sh_path};
 #[cfg(all(test, unix))]
 use ssh::NEXT_OP;
 #[cfg(all(test, unix))]

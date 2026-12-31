@@ -5,6 +5,20 @@ use macros_scheme::SchemeValue;
 
 use super::*;
 
+fn tab_group_to_steel(g: &TabGroupSnap) -> SchemeValue {
+    let bufs: Vec<SchemeValue> = g
+        .buffers
+        .iter()
+        .map(|b| SchemeValue::String(b.clone()))
+        .collect();
+    SchemeValue::List(vec![
+        SchemeValue::Int(g.id as i64),
+        SchemeValue::String(g.label.clone()),
+        SchemeValue::Bool(g.active),
+        SchemeValue::List(bufs),
+    ])
+}
+
 pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     let EngineShared {
         queue,
@@ -20,7 +34,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // Read-side bridge: Scheme can query the open buffers (for pickers).
         let shared = buffers.clone();
         reg.register_fn("buffer-names", move || -> Vec<String> {
-            shared.lock().unwrap().clone()
+            lock_recover(&shared).clone()
         });
     }
     {
@@ -29,12 +43,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (active buffer only), this resolves any open buffer by name.
         let shared = buffer_paths.clone();
         reg.register_fn("buffer-file-name-of", move |name: String| -> String {
-            shared
-                .lock()
-                .unwrap()
-                .get(&name)
-                .cloned()
-                .unwrap_or_default()
+            lock_recover(&shared).get(&name).cloned().unwrap_or_default()
         });
     }
     // `(switch-to-buffer name)` — switch the active pane to an existing buffer
@@ -49,22 +58,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // `(tab-groups)` → ordered list of workspace tab groups:
         // `((id label active? (buf1 buf2 …)) …)`.
         let shared = tab_groups.clone();
-        let to_steel = |g: &TabGroupSnap| -> SchemeValue {
-            let bufs: Vec<SchemeValue> = g
-                .buffers
-                .iter()
-                .map(|b| SchemeValue::String(b.clone()))
-                .collect();
-            SchemeValue::List(vec![
-                SchemeValue::Int(g.id as i64),
-                SchemeValue::String(g.label.clone()),
-                SchemeValue::Bool(g.active),
-                SchemeValue::List(bufs),
-            ])
-        };
         reg.register_fn("tab-groups", move || -> SchemeValue {
-            let groups = shared.lock().unwrap();
-            let list: Vec<SchemeValue> = groups.iter().map(to_steel).collect();
+            let groups = lock_recover(&shared);
+            let list: Vec<SchemeValue> = groups.iter().map(tab_group_to_steel).collect();
             SchemeValue::List(list)
         });
     }
@@ -73,21 +69,9 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // currently focused tab group, or `#f` when none is published.
         let shared = tab_groups.clone();
         reg.register_fn("current-tab-group", move || -> SchemeValue {
-            let groups = shared.lock().unwrap();
+            let groups = lock_recover(&shared);
             match groups.iter().find(|g| g.active).or_else(|| groups.first()) {
-                Some(g) => {
-                    let bufs: Vec<SchemeValue> = g
-                        .buffers
-                        .iter()
-                        .map(|b| SchemeValue::String(b.clone()))
-                        .collect();
-                    SchemeValue::List(vec![
-                        SchemeValue::Int(g.id as i64),
-                        SchemeValue::String(g.label.clone()),
-                        SchemeValue::Bool(g.active),
-                        SchemeValue::List(bufs),
-                    ])
-                }
+                Some(g) => tab_group_to_steel(g),
                 None => SchemeValue::Bool(false),
             }
         });
@@ -97,7 +81,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
         // (preferring the active tab group when shown in multiple), or `#f`.
         let shared = tab_groups.clone();
         reg.register_fn("buffer-tab-group", move |name: String| -> SchemeValue {
-            let groups = shared.lock().unwrap();
+            let groups = lock_recover(&shared);
             let hit = groups
                 .iter()
                 .find(|g| g.active && g.buffers.iter().any(|b| b == &name))
@@ -194,7 +178,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             "register-mode",
             move |name: String, parent: String, language| {
                 let edge = (!parent.is_empty() && parent != "fundamental").then(|| parent.clone());
-                parents.lock().unwrap().insert(name.clone(), edge);
+                lock_recover(&parents).insert(name.clone(), edge);
                 EditorCommand::RegisterMode {
                     name,
                     parent,
@@ -213,7 +197,7 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             if name == "fundamental" {
                 return SchemeValue::Bool(false);
             }
-            match parents.lock().unwrap().get(&name) {
+            match lock_recover(&parents).get(&name) {
                 None => SchemeValue::Bool(false),
                 Some(parent) => {
                     SchemeValue::String(parent.as_deref().unwrap_or("fundamental").to_string())

@@ -1191,51 +1191,33 @@ impl Terminal {
 
     /// Scroll to the previous OSC 133 prompt above the current viewport.
     pub fn jump_prev_prompt(&self) -> bool {
-        let abs_top = self.session.with_terminal(|t, _| {
-            t.active_screen()
-                .scrollback
-                .len()
-                .saturating_sub(t.display_offset())
-        });
-        let prompts = self.session.prompt_line_indices();
-        // If we are at live bottom (`display_offset == 0`), pick the prompt before
-        // the current bottom prompt; otherwise pick the prompt strictly above `abs_top`.
-        let target = if self.session.display_offset() == 0 {
-            let cur_row = self.session.with_terminal(|t, _| {
-                let s = t.active_screen();
-                s.scrollback.len() + s.cursor.row
-            });
-            prompts.into_iter().rfind(|&line| line < cur_row)
-        } else {
-            prompts.into_iter().rfind(|&line| line < abs_top)
-        };
-        if let Some(line) = target {
-            self.session.scroll_to_absolute_line(line);
-            true
-        } else {
-            false
+        let off = self.session.display_offset();
+        match find_prompt_nav_target(&self.session, -1, off) {
+            PromptNavTarget::Line { line, .. } => {
+                self.session.scroll_to_absolute_line(line);
+                true
+            }
+            PromptNavTarget::Bottom => {
+                self.session.scroll_to_bottom();
+                true
+            }
+            PromptNavTarget::None => false,
         }
     }
 
     /// Scroll to the next OSC 133 prompt below the current viewport (or live bottom).
     pub fn jump_next_prompt(&self) -> bool {
-        let (abs_top, rows) = self.session.with_terminal(|t, _| {
-            let top = t
-                .active_screen()
-                .scrollback
-                .len()
-                .saturating_sub(t.display_offset());
-            (top, t.rows())
-        });
-        let anchor = abs_top + rows / 2;
-        if let Some(line) = self.session.next_prompt_line(anchor) {
-            self.session.scroll_to_absolute_line(line);
-            true
-        } else if self.session.display_offset() > 0 {
-            self.session.scroll_to_bottom();
-            true
-        } else {
-            false
+        let off = self.session.display_offset();
+        match find_prompt_nav_target(&self.session, 1, off) {
+            PromptNavTarget::Line { line, .. } => {
+                self.session.scroll_to_absolute_line(line);
+                true
+            }
+            PromptNavTarget::Bottom => {
+                self.session.scroll_to_bottom();
+                true
+            }
+            PromptNavTarget::None => false,
         }
     }
 
@@ -1748,6 +1730,20 @@ fn resolve_viewport_row(
     }
 }
 
+fn viewport_abs_line(
+    session: &TerminalSession,
+    row: usize,
+    display_offset: usize,
+) -> Option<usize> {
+    session.with_terminal(|t, _| {
+        let scr = t.active_screen();
+        let off = display_offset.min(scr.scrollback.len());
+        let top = scr.scrollback.len().saturating_sub(off);
+        let line = top + row;
+        (line < scr.total_lines()).then_some(line)
+    })
+}
+
 /// Resolve an OSC 8 hyperlink, plain-text URL, or existing `file[:line[:col]]`
 /// path on `session` at viewport coordinates `(row, col)` and an explicit
 /// `display_offset`, without mutating the session's scroll position.
@@ -1759,13 +1755,7 @@ pub fn resolve_link_for_session(
     display_offset: usize,
     fallback_cwd: &Path,
 ) -> Option<(TermLinkTarget, usize, usize)> {
-    let abs_line = session.with_terminal(|t, _| {
-        let scr = t.active_screen();
-        let off = display_offset.min(scr.scrollback.len());
-        let top = scr.scrollback.len().saturating_sub(off);
-        let line = top + row;
-        (line < scr.total_lines()).then_some(line)
-    })?;
+    let abs_line = viewport_abs_line(session, row, display_offset)?;
     if let Some((url, start, end)) = session.url_at(GridPoint::new(abs_line, col)) {
         if let Some(path) = parse_file_url(&url) {
             return Some((
@@ -1783,6 +1773,53 @@ pub fn resolve_link_for_session(
     let (text, char_cols) = session.row_plain_text_with_cols(abs_line)?;
     let base_dir = cwd.unwrap_or(fallback_cwd);
     detect_file_ref_at(&text, &char_cols, col, base_dir)
+}
+
+enum PromptNavTarget {
+    Line { line: usize, new_offset: usize },
+    Bottom,
+    None,
+}
+
+fn find_prompt_nav_target(
+    session: &TerminalSession,
+    direction: i8,
+    current_display_offset: usize,
+) -> PromptNavTarget {
+    let (sb_len, rows, cursor_row) = session.with_terminal(|t, _| {
+        let s = t.active_screen();
+        (s.scrollback.len(), t.rows(), s.cursor.row)
+    });
+    let off = current_display_offset.min(sb_len);
+    let abs_top = sb_len.saturating_sub(off);
+    let prompts = session.prompt_line_indices();
+    if direction < 0 {
+        let target = if off == 0 {
+            let cur_row = sb_len + cursor_row;
+            prompts.into_iter().rfind(|&line| line < cur_row)
+        } else {
+            prompts.into_iter().rfind(|&line| line < abs_top)
+        };
+        match target {
+            Some(line) => PromptNavTarget::Line {
+                line,
+                new_offset: sb_len.saturating_sub(line).min(sb_len),
+            },
+            None => PromptNavTarget::None,
+        }
+    } else {
+        let anchor = abs_top + rows / 2;
+        if let Some(line) = prompts.into_iter().find(|&l| l > anchor) {
+            PromptNavTarget::Line {
+                line,
+                new_offset: sb_len.saturating_sub(line).min(sb_len),
+            }
+        } else if off > 0 {
+            PromptNavTarget::Bottom
+        } else {
+            PromptNavTarget::None
+        }
+    }
 }
 
 /// Compute a read-only OSC 133 prompt navigation result (`direction < 0` for
@@ -1805,99 +1842,18 @@ pub fn prompt_nav_for_session(
             ),
         };
     }
-    let (sb_len, rows, cursor_row) = session.with_terminal(|t, _| {
-        let s = t.active_screen();
-        (s.scrollback.len(), t.rows(), s.cursor.row)
-    });
-    let off = current_display_offset.min(sb_len);
-    let abs_top = sb_len.saturating_sub(off);
-    let prompts = session.prompt_line_indices();
-    if direction < 0 {
-        let target = if off == 0 {
-            let cur_row = sb_len + cursor_row;
-            prompts.into_iter().rfind(|&line| line < cur_row)
-        } else {
-            prompts.into_iter().rfind(|&line| line < abs_top)
-        };
-        if let Some(line) = target {
-            let new_off = sb_len.saturating_sub(line).min(sb_len);
-            (Some(new_off), None, None)
-        } else {
-            (None, None, Some("No earlier prompt".into()))
-        }
-    } else {
-        let anchor = abs_top + rows / 2;
-        if let Some(line) = prompts.into_iter().find(|&l| l > anchor) {
-            let new_off = sb_len.saturating_sub(line).min(sb_len);
-            (Some(new_off), None, None)
-        } else if off > 0 {
-            (Some(0), None, None)
-        } else {
-            (None, None, Some("No later prompt".into()))
-        }
+    match find_prompt_nav_target(session, direction, current_display_offset) {
+        PromptNavTarget::Line { new_offset, .. } => (Some(new_offset), None, None),
+        PromptNavTarget::Bottom => (Some(0), None, None),
+        PromptNavTarget::None if direction < 0 => (None, None, Some("No earlier prompt".into())),
+        PromptNavTarget::None => (None, None, Some("No later prompt".into())),
     }
 }
 
-/// Encode a [`KittyImage`] (`Png`, `Rgba32`, or `Rgb24`) as PNG bytes suitable
-/// for serving over `/v1/blobs/{sha256}`. Returns `(png_bytes, width, height)`.
-pub fn encode_kitty_image_png(img: &KittyImage) -> Option<(Vec<u8>, u32, u32)> {
+fn kitty_image_to_dynamic(img: &KittyImage) -> Option<image::DynamicImage> {
     let (format, pixel_width, pixel_height, data) = img.active_frame_data();
     match format {
-        KittyImageFormat::Png => {
-            let (w, h) = if pixel_width > 0 && pixel_height > 0 {
-                (pixel_width as u32, pixel_height as u32)
-            } else {
-                let decoded = image::load_from_memory(data).ok()?;
-                (decoded.width(), decoded.height())
-            };
-            Some((data.to_vec(), w, h))
-        }
-        KittyImageFormat::Encoded => {
-            let decoded = image::load_from_memory(data).ok()?;
-            let (w, h) = (decoded.width(), decoded.height());
-            let mut out = std::io::Cursor::new(Vec::new());
-            decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
-            Some((out.into_inner(), w, h))
-        }
-        KittyImageFormat::Rgba32 => {
-            let w = u32::try_from(pixel_width).ok()?;
-            let h = u32::try_from(pixel_height).ok()?;
-            if w == 0 || h == 0 || data.len() < (w as usize) * (h as usize) * 4 {
-                return None;
-            }
-            let buf =
-                image::RgbaImage::from_raw(w, h, data[..(w as usize) * (h as usize) * 4].to_vec())?;
-            let mut out = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgba8(buf)
-                .write_to(&mut out, image::ImageFormat::Png)
-                .ok()?;
-            Some((out.into_inner(), w, h))
-        }
-        KittyImageFormat::Rgb24 => {
-            let w = u32::try_from(pixel_width).ok()?;
-            let h = u32::try_from(pixel_height).ok()?;
-            if w == 0 || h == 0 || data.len() < (w as usize) * (h as usize) * 3 {
-                return None;
-            }
-            let buf =
-                image::RgbImage::from_raw(w, h, data[..(w as usize) * (h as usize) * 3].to_vec())?;
-            let mut out = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(buf)
-                .write_to(&mut out, image::ImageFormat::Png)
-                .ok()?;
-            Some((out.into_inner(), w, h))
-        }
-    }
-}
-
-/// Decode a [`KittyImage`] (`Png`, `Encoded`, `Rgba32`, or `Rgb24`) into a BGRA8 GPUI [`RenderImage`],
-/// applying an optional `(src_x, src_y, src_w, src_h)` pixel crop rectangle.
-fn decode_kitty_image(img: &KittyImage, crop: (u32, u32, u32, u32)) -> Option<CachedKittyImage> {
-    let (format, pixel_width, pixel_height, data) = img.active_frame_data();
-    let mut rgba: image::RgbaImage = match format {
-        KittyImageFormat::Png | KittyImageFormat::Encoded => {
-            image::load_from_memory(data).ok()?.into_rgba8()
-        }
+        KittyImageFormat::Png | KittyImageFormat::Encoded => image::load_from_memory(data).ok(),
         KittyImageFormat::Rgba32 => {
             let w = u32::try_from(pixel_width).ok()?;
             let h = u32::try_from(pixel_height).ok()?;
@@ -1905,7 +1861,8 @@ fn decode_kitty_image(img: &KittyImage, crop: (u32, u32, u32, u32)) -> Option<Ca
             if w == 0 || h == 0 || data.len() < needed {
                 return None;
             }
-            image::RgbaImage::from_raw(w, h, data[..needed].to_vec())?
+            image::RgbaImage::from_raw(w, h, data[..needed].to_vec())
+                .map(image::DynamicImage::ImageRgba8)
         }
         KittyImageFormat::Rgb24 => {
             let w = u32::try_from(pixel_width).ok()?;
@@ -1914,13 +1871,36 @@ fn decode_kitty_image(img: &KittyImage, crop: (u32, u32, u32, u32)) -> Option<Ca
             if w == 0 || h == 0 || data.len() < needed {
                 return None;
             }
-            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for chunk in data[..needed].as_chunks::<3>().0 {
-                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
-            image::RgbaImage::from_raw(w, h, out)?
+            image::RgbImage::from_raw(w, h, data[..needed].to_vec())
+                .map(image::DynamicImage::ImageRgb8)
         }
-    };
+    }
+}
+
+/// Encode a [`KittyImage`] (`Png`, `Rgba32`, or `Rgb24`) as PNG bytes suitable
+/// for serving over `/v1/blobs/{sha256}`. Returns `(png_bytes, width, height)`.
+pub fn encode_kitty_image_png(img: &KittyImage) -> Option<(Vec<u8>, u32, u32)> {
+    let (format, pixel_width, pixel_height, data) = img.active_frame_data();
+    if format == KittyImageFormat::Png {
+        let (w, h) = if pixel_width > 0 && pixel_height > 0 {
+            (pixel_width as u32, pixel_height as u32)
+        } else {
+            let decoded = image::load_from_memory(data).ok()?;
+            (decoded.width(), decoded.height())
+        };
+        return Some((data.to_vec(), w, h));
+    }
+    let decoded = kitty_image_to_dynamic(img)?;
+    let (w, h) = (decoded.width(), decoded.height());
+    let mut out = std::io::Cursor::new(Vec::new());
+    decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some((out.into_inner(), w, h))
+}
+
+/// Decode a [`KittyImage`] (`Png`, `Encoded`, `Rgba32`, or `Rgb24`) into a BGRA8 GPUI [`RenderImage`],
+/// applying an optional `(src_x, src_y, src_w, src_h)` pixel crop rectangle.
+fn decode_kitty_image(img: &KittyImage, crop: (u32, u32, u32, u32)) -> Option<CachedKittyImage> {
+    let mut rgba = kitty_image_to_dynamic(img)?.into_rgba8();
     let (src_x, src_y, src_w, src_h) = crop;
     if src_x > 0 || src_y > 0 || src_w > 0 || src_h > 0 {
         let (img_w, img_h) = rgba.dimensions();
@@ -1966,34 +1946,15 @@ fn parse_file_url(url: &str) -> Option<PathBuf> {
         let idx = rest.find('/')?;
         &rest[idx..]
     };
-    let mut out = Vec::with_capacity(path_str.len());
-    let bytes = path_str.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(v) = u8::from_str_radix(s, 16)
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(out).ok()?;
+    let decoded = crate::util::percent_decode_utf8_lenient(path_str)?;
     let p = PathBuf::from(decoded);
     p.exists().then_some(p)
 }
 
-/// Detect an existing `file[:line[:col]]` reference under grid column `col` in a row.
-pub(crate) fn detect_file_ref_at(
-    text: &str,
-    char_cols: &[usize],
-    col: usize,
-    base_dir: &Path,
-) -> Option<(TermLinkTarget, usize, usize)> {
+/// Extract the whitespace-delimited token (with surrounding diagnostic
+/// punctuation stripped) covering grid column `col`, returning
+/// `(token, start_col, end_col)`.
+fn token_at_col(text: &str, char_cols: &[usize], col: usize) -> Option<(String, usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() || char_cols.len() != chars.len() {
         return None;
@@ -2039,6 +2000,17 @@ pub(crate) fn detect_file_ref_at(
         return None;
     }
     let token: String = chars[start..=end].iter().collect();
+    Some((token, char_cols[start], char_cols[end]))
+}
+
+/// Detect an existing `file[:line[:col]]` reference under grid column `col` in a row.
+pub(crate) fn detect_file_ref_at(
+    text: &str,
+    char_cols: &[usize],
+    col: usize,
+    base_dir: &Path,
+) -> Option<(TermLinkTarget, usize, usize)> {
+    let (token, start_col, end_col) = token_at_col(text, char_cols, col)?;
     let (raw_path, line, col_num) = split_path_line_col(&token);
     if raw_path.is_empty() || (!raw_path.contains('/') && !raw_path.contains('.')) {
         return None;
@@ -2062,8 +2034,8 @@ pub(crate) fn detect_file_ref_at(
             line,
             col: col_num,
         },
-        char_cols[start],
-        char_cols[end],
+        start_col,
+        end_col,
     ))
 }
 
@@ -2078,13 +2050,7 @@ pub fn resolve_ssh_link_for_session(
     col: usize,
     display_offset: usize,
 ) -> Option<(TermLinkTarget, usize, usize)> {
-    let abs_line = session.with_terminal(|t, _| {
-        let scr = t.active_screen();
-        let off = display_offset.min(scr.scrollback.len());
-        let top = scr.scrollback.len().saturating_sub(off);
-        let line = top + row;
-        (line < scr.total_lines()).then_some(line)
-    })?;
+    let abs_line = viewport_abs_line(session, row, display_offset)?;
     if let Some((url, start, end)) = session.url_at(GridPoint::new(abs_line, col)) {
         if let Some(rest) = url.strip_prefix("file://")
             && let Some(slash) = rest.find('/')
@@ -2116,49 +2082,7 @@ pub(crate) fn detect_ssh_file_ref_at(
     ssh_host: &str,
     remote_cwd: &str,
 ) -> Option<(TermLinkTarget, usize, usize)> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() || char_cols.len() != chars.len() {
-        return None;
-    }
-    let center = char_cols.iter().position(|&c| c == col).or_else(|| {
-        char_cols.iter().enumerate().position(|(idx, &c)| {
-            c + 1 == col && char_cols.get(idx + 1).is_none_or(|&next| next > c + 1)
-        })
-    })?;
-    if chars[center].is_whitespace() {
-        return None;
-    }
-    let mut start = center;
-    while start > 0 && !chars[start - 1].is_whitespace() {
-        start -= 1;
-    }
-    let mut end = center;
-    while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
-        end += 1;
-    }
-    while start <= end
-        && matches!(
-            chars[start],
-            '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';'
-        )
-    {
-        start += 1;
-    }
-    while end >= start
-        && matches!(
-            chars[end],
-            '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '.'
-        )
-    {
-        if end == 0 {
-            return None;
-        }
-        end -= 1;
-    }
-    if start > end {
-        return None;
-    }
-    let token: String = chars[start..=end].iter().collect();
+    let (token, start_col, end_col) = token_at_col(text, char_cols, col)?;
     let (raw_path, line, col_num) = split_path_line_col(&token);
     if raw_path.is_empty()
         || raw_path.starts_with('-')
@@ -2174,8 +2098,8 @@ pub(crate) fn detect_ssh_file_ref_at(
             line,
             col: col_num,
         },
-        char_cols[start],
-        char_cols[end],
+        start_col,
+        end_col,
     ))
 }
 
