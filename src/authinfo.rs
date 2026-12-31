@@ -391,7 +391,7 @@ fn find_password(lines: &[Line], q: Query) -> Option<String> {
 
 /// Whether `passphrase` is usable: one non-empty line.
 fn check_passphrase(passphrase: &str) -> Result<(), AuthError> {
-    if passphrase.is_empty() || passphrase.contains('\n') {
+    if passphrase.is_empty() || passphrase.contains(['\r', '\n']) {
         return Err(AuthError::BadPassphrase);
     }
     Ok(())
@@ -457,6 +457,7 @@ fn save(q: Query, password: &str) -> Result<(), AuthError> {
 
 /// Remember an unsaved password for the rest of the session (memory only).
 fn remember(q: Query, password: &str) {
+    let password = password.trim_end_matches(['\r', '\n']);
     SESSION.with_borrow_mut(|lines| upsert(lines, q, password));
 }
 
@@ -935,6 +936,18 @@ mod tests {
 
         // Trailing newline (common when pasting) is accepted cleanly.
         assert!(validate_secret_fields("api.example.com", "", "", "tok_123\n").is_ok());
+
+        // `remember` strips trailing newlines consistently with `save`, and
+        // `check_passphrase` rejects CR as well as LF.
+        assert!(check_passphrase("ok").is_ok());
+        assert!(check_passphrase("bad\npass").is_err());
+        assert!(check_passphrase("bad\rpass").is_err());
+        remember(Query::new("mem-host", "u", ""), "tok_mem\r\n");
+        assert_eq!(
+            lookup(Query::new("mem-host", "u", "")).as_deref(),
+            Some("tok_mem")
+        );
+        lock();
 
         // Mask length clamps to [8, 24] bullets and never leaks characters.
         assert_eq!(mask_secret_display(3).chars().count(), 8);

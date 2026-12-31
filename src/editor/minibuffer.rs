@@ -288,8 +288,15 @@ impl Editor {
     }
 
     pub(super) fn mb_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let (line, more) = single_line(text);
+        if line.is_empty() {
+            return;
+        }
         if let Some(mb) = self.minibuffer.as_mut() {
-            mb.insert(text);
+            mb.insert(line);
+            if more {
+                mb.message = "[Pasted the first line only]".into();
+            }
             cx.notify();
         }
         if self.is_isearch() {
@@ -585,12 +592,14 @@ impl Editor {
         cx.notify();
         // A secret is passed through verbatim (leading/trailing spaces can be
         // part of a password), kept out of history, and dispatched so a
-        // failing callback can't echo it. `mb` (and its Secure Input guard)
-        // drops on return.
+        // failing callback can't echo it. Line breaks are still stripped: a
+        // minibuffer read is single-line and must never capture a newline.
+        // `mb` (and its Secure Input guard) drops on return.
         if mb.secret.is_some() {
             if let MinibufferPurpose::SchemeCallback(callback) = &mb.purpose {
                 self.publish_point();
-                self.script.dispatch_secret_action(callback, &mb.input);
+                let secret = strip_line_breaks(&mb.input);
+                self.script.dispatch_secret_action(callback, &secret);
             }
             self.resume_grammar_prompt(cx);
             return;
@@ -837,11 +846,26 @@ impl Editor {
     // --- kill-buffer / quit ----------------------------------------------
 }
 
-/// The first line of `text` minus its line ending, and whether non-empty text
-/// followed it (a trailing newline alone doesn't count).
+/// Whether `c` is a line-break character that a single-line minibuffer must
+/// never capture (LF, CR, or Unicode line/paragraph separator).
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}')
+}
+
+/// Remove any line-break characters from `text`, preserving spaces verbatim.
+fn strip_line_breaks(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(is_line_break) {
+        std::borrow::Cow::Owned(text.chars().filter(|&c| !is_line_break(c)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// The first line of `text` minus leading/trailing line endings, and whether
+/// non-empty text followed it (a lone leading/trailing newline doesn't count).
 fn single_line(text: &str) -> (&str, bool) {
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    match trimmed.find(['\r', '\n']) {
+    let trimmed = text.trim_matches(is_line_break);
+    match trimmed.find(is_line_break) {
         Some(i) => (&trimmed[..i], true),
         None => (trimmed, false),
     }
@@ -849,13 +873,25 @@ fn single_line(text: &str) -> (&str, bool) {
 
 #[cfg(test)]
 mod paste_tests {
-    use super::single_line;
+    use super::{single_line, strip_line_breaks};
 
     #[test]
     fn single_line_shapes() {
         assert_eq!(single_line("s3cret\n"), ("s3cret", false));
         assert_eq!(single_line("s3cret\r\n\n"), ("s3cret", false));
+        assert_eq!(single_line("\ns3cret\n"), ("s3cret", false));
+        assert_eq!(single_line("s3cret\u{2028}"), ("s3cret", false));
+        assert_eq!(single_line("\n"), ("", false));
+        assert_eq!(single_line("\r\n"), ("", false));
         assert_eq!(single_line(" sp ace "), (" sp ace ", false));
+        assert_eq!(single_line(" sp ace \n"), (" sp ace ", false));
         assert_eq!(single_line("one\ntwo\n"), ("one", true));
+    }
+
+    #[test]
+    fn strip_line_breaks_preserves_spaces() {
+        assert_eq!(strip_line_breaks(" pä ss "), " pä ss ");
+        assert_eq!(strip_line_breaks(" pä ss \r\n"), " pä ss ");
+        assert_eq!(strip_line_breaks("\ns3\u{2028}cret\n"), "s3cret");
     }
 }

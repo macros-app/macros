@@ -347,6 +347,16 @@ impl Editor {
         if (ks.modifiers.control && ks.key == "g") || evil_escape {
             self.mb_abort(cx);
             cx.stop_propagation();
+        } else if ks.key == "enter" || ks.key == "return" {
+            // Plain `enter` normally triggers the `Newline` action before
+            // `on_key_down`, but `shift-enter` (e.g. Shift still held after a
+            // shifted password character) and `fn-enter` (keypad Enter) don't
+            // match that bare binding and would otherwise fall through to the
+            // OS IME and insert a literal newline into the prompt.
+            if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                self.mb_submit(cx);
+            }
+            cx.stop_propagation();
         } else if self.is_isearch() && ks.modifiers.control && ks.key == "s" {
             // C-s within isearch: repeat forward (Emacs).
             self.isearch_repeat(Direction::Forward, cx);

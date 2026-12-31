@@ -1114,6 +1114,71 @@ fn minibuffer_paste_and_yank(cx: &mut TestAppContext) {
     });
 }
 
+/// Adding a secret via the echo bar (`read-passwd`) must never capture a
+/// newline — whether from IME/text insertion (`\n` / `\r` / `\u{2028}`),
+/// `shift-enter` (e.g. Shift still held after a shifted char), `Edit -> Paste`
+/// (`ClipboardPaste`, even over a read-only special buffer), or a clipboard
+/// entry with leading/trailing newlines — while still preserving spaces.
+#[gpui::test]
+fn read_passwd_never_captures_newline(cx: &mut TestAppContext) {
+    let ed = setup(cx, "\n");
+    ed.update(cx, |e, cx| {
+        e.script
+            .eval("(define got-pw #f) (define (take-pw pw) (set! got-pw pw))")
+            .unwrap();
+        e.apply_command(
+            EditorCommand::ReadPasswd {
+                prompt: "Password: ".into(),
+                callback: "take-pw".into(),
+                on_cancel: None,
+            },
+            cx,
+        );
+        // IME / text insertion containing trailing or lone line breaks must not
+        // add a newline character (or extra mask bullet) to the secret.
+        e.type_text(None, "s3cret!\n", cx);
+        e.type_text(None, "\n", cx);
+        e.type_text(None, "\r\n", cx);
+        e.type_text(None, "\u{2028}", cx);
+        assert_eq!(e.minibuffer.as_ref().unwrap().input, "s3cret!");
+        assert_eq!(e.minibuffer_view().unwrap().before, "•••••••");
+    });
+    // `shift-enter` submits cleanly instead of falling through to the IME.
+    keys(&ed, cx, "shift-enter");
+    ed.update(cx, |e, _| {
+        assert!(e.minibuffer.is_none());
+        assert_eq!(
+            e.script.eval("got-pw").unwrap().value.as_deref(),
+            Some("\"s3cret!\"")
+        );
+    });
+
+    // `Edit -> Paste` (`ClipboardPaste`) while a secret prompt is open over a
+    // read-only special buffer routes to the minibuffer, strips leading and
+    // trailing newlines, and keeps the secret out of the kill ring.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("\n tok_abc \r\n".into()));
+    ed.update(cx, |e, cx| {
+        e.active.special = Some("help-mode".into());
+        e.apply_command(
+            EditorCommand::ReadPasswd {
+                prompt: "Password: ".into(),
+                callback: "take-pw".into(),
+                on_cancel: None,
+            },
+            cx,
+        );
+        e.apply_command(EditorCommand::ClipboardPaste, cx);
+        assert_eq!(e.minibuffer.as_ref().unwrap().input, " tok_abc ");
+        assert!(e.kill_ring.is_empty(), "secret must never enter kill ring");
+        e.mb_submit(cx);
+        assert_eq!(
+            e.script.eval("got-pw").unwrap().value.as_deref(),
+            Some("\" tok_abc \""),
+            "newlines stripped, intentional spaces preserved"
+        );
+    });
+}
+
 #[gpui::test]
 fn ex_q_bang_and_wq_bang_kill_only_current_buffer_in_evil_and_helix(cx: &mut TestAppContext) {
     let quit_count = |cx: &mut TestAppContext| cx.read(crate::workspace::test_app_quit_count);

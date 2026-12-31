@@ -164,6 +164,10 @@ impl Editor {
     /// Paste the system clipboard at point (replacing the region), also pushing
     /// it onto the kill ring so `C-y` / `yank-pop` see it.
     pub(super) fn clipboard_paste(&mut self, cx: &mut Context<Self>) {
+        if self.minibuffer.is_some() {
+            self.mb_paste(false, cx);
+            return;
+        }
         if self.terminal_paste(cx) {
             return;
         }

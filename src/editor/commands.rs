@@ -226,6 +226,13 @@ impl Editor {
         // A *running* terminal buffer is special too, but there the clipboard
         // commands delegate to the PTY (cmd-v types into the shell) before ever
         // touching the rope, so they must not be refused here.
+        // When a minibuffer read is open, Edit -> Paste / `clipboard-paste`
+        // must paste into the prompt (single-line, keeping secrets off the kill
+        // ring), even if the buffer behind the echo bar is read-only.
+        if self.minibuffer.is_some() && matches!(command, ClipboardPaste) {
+            self.mb_paste(false, cx);
+            return Ok(());
+        }
         if self.active.special.is_some()
             && self.active_running_terminal_id().is_none()
             && command.is_interactive_edit()
