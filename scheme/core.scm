@@ -236,9 +236,10 @@
 (define *comment-strings*
   (list (cons "python" "# ") (cons "ruby" "# ") (cons "bash" "# ") (cons "yaml" "# ")
         (cons "toml" "# ") (cons "r" "# ") (cons "elixir" "# ") (cons "makefile" "# ")
-        (cons "powershell" "# ")
+        (cons "powershell" "# ") (cons "org" "# ")
         (cons "lua" "-- ") (cons "sql" "-- ") (cons "haskell" "-- ")
-        (cons "scheme" ";; ") (cons "racket" ";; ") (cons "clojure" ";; ") (cons "steel" ";; ")
+        (cons "scheme" ";; ") (cons "racket" ";; ") (cons "clojure" ";; ")
+        (cons "steel" ";; ") (cons "macros-steel" ";; ")
         (cons "latex" "% ") (cons "erlang" "% ") (cons "typst" "// ")
         (cons "ocaml" "(* ") (cons "html" "<!-- ") (cons "css" "/* ")
         (cons "markdown" "<!-- ")))
@@ -246,8 +247,13 @@
   (let ((local (buffer-local-get "comment-string")))
     (if (not (equal? local ""))
         local
-        (let ((by-lang (or (alist-ref *comment-strings* (buffer-language))
-                           (alist-ref *comment-strings* (major-mode)))))
+        (let* ((mm (major-mode))
+               (base (if (ends-with? mm "-mode")
+                         (substring mm 0 (- (string-length mm) 5))
+                         mm))
+               (by-lang (or (alist-ref *comment-strings* (buffer-language))
+                            (alist-ref *comment-strings* mm)
+                            (alist-ref *comment-strings* base))))
           (if by-lang by-lang "// ")))))
 ;; Block-style leaders close the line too.
 (define (comment-closer cs)

@@ -2545,6 +2545,105 @@ fn comment_dwim_uses_language_leader() {
     });
     let c = engine.eval("(comment-dwim)").unwrap().commands;
     assert_eq!(replaced(&c), (0, 1, "; x".to_string()));
+    // Major-mode names ending in "-mode" resolve even when buffer-language is empty.
+    for (mode, expected) in [
+        ("steel-mode", "\";; \""),
+        ("macros-steel-mode", "\";; \""),
+        ("python-mode", "\"# \""),
+        ("sql-mode", "\"-- \""),
+        ("org-mode", "\"# \""),
+        ("markdown-mode", "\"<!-- \""),
+    ] {
+        engine.set_snapshot(EditorSnapshot {
+            text: Rope::from_str("x"),
+            language: String::new(),
+            major_mode: mode.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.eval("(comment-string)").unwrap().value.as_deref(),
+            Some(expected),
+            "comment-string for major-mode {mode}"
+        );
+    }
+}
+
+#[test]
+fn string_width_align_text_and_read_only_editing_guards() {
+    use EditorCommand as C;
+    let (engine, _rx) = ScriptEngine::new();
+    engine
+        .eval(include_str!("../../../scheme/core.scm"))
+        .unwrap();
+    engine
+        .eval(include_str!("../../../scheme/editing.scm"))
+        .unwrap();
+    engine
+        .eval(include_str!("../../../scheme/expand-region.scm"))
+        .unwrap();
+    engine
+        .eval(include_str!("../../../scheme/help.scm"))
+        .unwrap();
+    engine
+        .eval(include_str!("../../../scheme/editing-extras.scm"))
+        .unwrap();
+
+    // string-width counts wide emoji/CJK as 2 columns, ASCII as 1.
+    assert_eq!(
+        engine
+            .eval(r#"(string-width "🚀")"#)
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        engine
+            .eval(r#"(string-width "中文")"#)
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("4")
+    );
+    // align-text uses display width so wide chars line up visually.
+    assert_eq!(
+        engine
+            .eval(r#"(align-text "🚀 = 1\nabcd = 2" "=")"#)
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("\"🚀   = 1\\nabcd = 2\"")
+    );
+
+    // Editing commands refuse read-only buffers without echoing false success.
+    engine.set_snapshot(EditorSnapshot {
+        text: Rope::from_str("b\na\nb\n"),
+        read_only: true,
+        region: Some((0, 6)),
+        ..Default::default()
+    });
+    assert_eq!(
+        engine.eval("(buffer-read-only?)").unwrap().value.as_deref(),
+        Some("#t")
+    );
+    for expr in [
+        "(sort-lines)",
+        "(delete-duplicate-lines)",
+        r#"(flush-lines-finish "a")"#,
+        r#"(align-regexp-finish "=")"#,
+        "(upcase-region)",
+    ] {
+        let cmds = engine.eval(expr).unwrap().commands;
+        assert!(
+            !cmds.iter().any(|c| matches!(c, C::ReplaceRegion { .. })),
+            "{expr} must not queue ReplaceRegion on a read-only buffer: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, C::Message(m) if m == "Buffer is read-only")),
+            "{expr} should echo 'Buffer is read-only': {cmds:?}"
+        );
+    }
 }
 
 /// M-; (comment-dwim) comments/uncomments every line in an active region and

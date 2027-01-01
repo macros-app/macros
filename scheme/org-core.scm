@@ -130,11 +130,11 @@
 ;; The generic byte/string helpers (char-bytes, byte-drop, byte-take,
 ;; string-trim, string-concat, string-repeat) live in core.scm.
 
-;; Pad `s` with spaces to `w` display columns. Width is CHARS, not bytes
-;; (string-length, not utf8-length): a multibyte cell like "café" occupies 4
-;; columns on screen but 5 bytes, and byte-width padding left every column
-;; containing non-ASCII text visibly short of its pipe.
-(define (org--pad s w) (pad-right s w))
+;; Pad `s` with spaces to `w` display columns (`string-width`, so wide CJK /
+;; emoji characters count as 2 columns and combining marks as 0).
+(define (org--pad s w)
+  (let ((gap (- w (string-width s))))
+    (if (> gap 0) (string-append s (string-repeat " " gap)) s)))
 
 ;; Inclusive sublist `lines[a..b]`, clamped; '() when the range is empty.
 (define (org--slice lines a b)
@@ -1026,10 +1026,10 @@
                             (if (>= (string-match "^[A-C]$" p) 0) p "")
                             (nth h 3) (nth h 4)))))
 
-;; Toggle the checkbox on a `- [ ]` list item at point; #t if it did.
+;; Toggle the checkbox on a `- [ ]` or `1. [ ]` list item at point; #t if it did.
 (define (org-toggle-checkbox)
   (let* ((L (buffer-line)) (line (org--line-text L))
-         (caps (regexp-captures "^([ \t]*[-+*][ \t]+)\\[([ xX-])\\]" line)))
+         (caps (regexp-captures "^([ \t]*(?:[-+*]|[0-9]+[.)])[ \t]+)\\[([ xX-])\\]" line)))
     (if (null? caps)
         #f
         (let* ((prefix (nth caps 1)) (state (nth caps 2))

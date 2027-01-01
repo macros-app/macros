@@ -53,6 +53,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     register_snapshot_read(reg, snapshot, "buffer-size", |s| s.text.len_bytes());
     // Whether the buffer is narrowed (Emacs `buffer-narrowed-p`).
     register_snapshot_read(reg, snapshot, "buffer-narrowed?", |s| s.narrow.is_some());
+    // Whether the active buffer is read-only (`C-x C-q` or a special buffer).
+    register_snapshot_read(reg, snapshot, "buffer-read-only?", |s| s.read_only);
     {
         // `(position->byte line character)` → byte offset of an LSP position
         // (0-based line, UTF-16 column) in the active buffer. Lets Scheme LSP
