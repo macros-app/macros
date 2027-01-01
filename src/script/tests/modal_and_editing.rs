@@ -1774,6 +1774,35 @@ fn modal_audit_operator_ranges_and_counts() {
         "3J joins three lines: {c:?}"
     );
 
+    // `join-line` pulls the next line up, but is a no-op on the last line
+    // before a trailing EOF newline (must not turn `\n` into `" "`).
+    let c = run("first\n  second\n", 0, 0, "(join-line)");
+    assert!(
+        has(
+            &c,
+            &|c| matches!(c, C::ReplaceRegion { start: 5, end: 8, text } if text == " ")
+        ),
+        "{c:?}"
+    );
+    let c = run("only line\n", 0, 0, "(join-line)");
+    assert!(
+        c.is_empty(),
+        "join-line at EOF trailing newline must be a no-op: {c:?}"
+    );
+
+    // `transpose-lines` must not pull a line outside a narrowed region.
+    engine.set_snapshot(EditorSnapshot {
+        text: Rope::from_str("outside\ninside\nsecond\n"),
+        point: 8,
+        narrow: Some((8, 22)),
+        ..Default::default()
+    });
+    let c = engine.eval("(transpose-lines)").unwrap().commands;
+    assert!(
+        c.is_empty(),
+        "transpose-lines at start of narrowed region must be a no-op: {c:?}"
+    );
+
     // viw selects the word, cursor ON its last char (Visual is inclusive).
     let c = run("foo bar", 1, 0, r#"(evil-object-cmd "select" "i" "word")"#);
     assert!(

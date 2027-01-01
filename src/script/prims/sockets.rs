@@ -299,12 +299,6 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
     //     on-close called with the id (as a string) when the peer/we close
     //   (socket-async-send id hex)  → #t once queued; payload is HEX
     //   (socket-async-close id)     → #t once queued
-    //
-    //   (ws-connect url on-message on-close) → id  (url is ws:// or wss://)
-    //     on-message called with each inbound TEXT message (binary decoded lossy)
-    //     on-close   called with the id when the socket closes
-    //   (ws-send id text)  → #t once queued
-    //   (ws-close id)      → #t once queued
     {
         let q = queue.clone();
         let ids = async_ids.clone();
@@ -351,6 +345,10 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
     }
+    // `(ws-connect url on-message on-close)` → id (`url` is `ws://` or `wss://`).
+    //   on-message: 1-arg callback called with each inbound TEXT message
+    //   on-close:   1-arg callback called with the id (as a string) on close
+    // Use `(ws-send id text)` and `(ws-close id)` to send or disconnect.
     register_id_cmd!(
         reg,
         queue,

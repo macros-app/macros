@@ -42,6 +42,19 @@ fn mcp_buffer_text_shows_a_grid(cx: &mut TestAppContext) {
         tail.contains("\n4\ttotal\t3\n") && !tail.contains("item"),
         "{tail}"
     );
+
+    // Cell-level and column-level number formats render in displayed cells.
+    scheme(
+        &ed,
+        cx,
+        "(begin (grid-set-cell-number-format 1 1 \"currency\")
+                (grid-set-cell-number-format 2 1 \"percent\"))",
+    );
+    let formatted = ed.read_with(cx, |e, _| {
+        e.mcp_buffer_text(None, None, None, true).unwrap()
+    });
+    assert!(formatted.contains("\n2\tx\\ty\t$1.00\n"), "{formatted}");
+    assert!(formatted.contains("\n3\tb\t200.00%\n"), "{formatted}");
 }
 #[gpui::test]
 fn write_during_background_load_is_refused(cx: &mut TestAppContext) {

@@ -46,7 +46,9 @@
 ;; --- join-line (M-^): pull the next line up, collapsing indentation to a space.
 (define (join-line)
   (let* ((b (line-bounds)) (e (cadr b)) (mx (point-max)))
-    (when (< e mx)
+    ;; Require a next line after `e`: a trailing newline at EOF (`(+ e 1) == mx`)
+    ;; has nothing below it and must not turn into a trailing space.
+    (when (< (+ e 1) mx)
       (let loop ((i (+ e 1)))
         (if (and (< i mx)
                  (let ((c (buffer-substring i (+ i 1)))) (or (equal? c " ") (equal? c "\t"))))
@@ -65,7 +67,7 @@
 ;; --- transpose-lines (C-x C-t): swap this line with the previous -------------
 (define (transpose-lines)
   (let* ((b (line-bounds)) (cur-s (car b)) (cur-e (cadr b)))
-    (when (> cur-s 0)
+    (when (> cur-s (point-min))
       (let* ((prev-e (- cur-s 1))                 ; the newline before this line
              (prev-s (line-start-before prev-e)))
         (replace-region prev-s cur-e

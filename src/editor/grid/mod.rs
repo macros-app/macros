@@ -813,6 +813,38 @@ impl GridDoc {
         }
     }
 
+    /// What a cell displays on screen after applying any hand-set cell number
+    /// format or column-level display format (header rows stay unformatted).
+    pub(in crate::editor) fn displayed_cell(
+        &self,
+        r: usize,
+        c: usize,
+    ) -> std::borrow::Cow<'_, str> {
+        let value = self.cell(r, c);
+        if value.is_empty() {
+            return std::borrow::Cow::Borrowed(value);
+        }
+        let header_row = r == 0 && self.wb.header(SHEET);
+        let by_cell = if self.formats.touches_col(c) {
+            self.formats
+                .get(r, c)
+                .num
+                .and_then(|code| self.number_formatted(r, c, code))
+        } else {
+            None
+        };
+        if let Some((text, _)) = by_cell {
+            return std::borrow::Cow::Owned(text);
+        }
+        if !header_row
+            && self.style.touches(c)
+            && let Some(text) = self.style.display(c, value)
+        {
+            return std::borrow::Cow::Owned(text);
+        }
+        std::borrow::Cow::Borrowed(value)
+    }
+
     pub fn selection(&self) -> CellRange {
         self.view.selection(self.used())
     }

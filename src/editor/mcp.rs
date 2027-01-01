@@ -2276,7 +2276,7 @@ fn grid_text(
         }
         for c in 0..cols {
             out.push('\t');
-            out.push_str(&clean(g.cell(r, c)));
+            out.push_str(&clean(&g.displayed_cell(r, c)));
             if g.is_formula_at(r, c) {
                 formulas.push((r, c));
             }
