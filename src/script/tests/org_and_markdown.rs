@@ -1069,6 +1069,81 @@ mod scheme_audit_fixes {
         assert!(html.contains("<em>i</em>"), "{html}");
         let ascii = v(&e, r#"(org--inline->ascii "[[https://a.com/x/y][d]] /i/")"#);
         assert_eq!(ascii, r#""d (https://a.com/x/y) i""#);
+
+        // Bare URLs, code/verbatim spans, and intra-word markers stay intact
+        // across all 4 export backends (HTML, Markdown, LaTeX, ASCII).
+        let src = r#"See https://example.com/bare?a=1&b=2. Path ~/usr/local/bin~ and =a_b_c= and foo_bar_baz and a/b/c and *one* *two*."#;
+        let html2 = v(&e, &format!(r#"(org--inline->html {src:?})"#));
+        assert!(
+            html2.contains("https://example.com/bare?a=1&amp;b=2."),
+            "HTML mangled bare URL: {html2}"
+        );
+        assert!(
+            html2.contains("<code>/usr/local/bin</code>"),
+            "HTML mangled code span: {html2}"
+        );
+        assert!(
+            html2.contains("<code>a_b_c</code>"),
+            "HTML mangled verbatim span: {html2}"
+        );
+        assert!(
+            html2.contains("foo_bar_baz") && html2.contains("a/b/c"),
+            "HTML falsely emphasized intra-word chars: {html2}"
+        );
+        assert!(
+            html2.contains("<strong>one</strong> <strong>two</strong>."),
+            "HTML missed adjacent bold spans: {html2}"
+        );
+
+        let md2 = v(&e, &format!(r#"(org--inline->md {src:?})"#));
+        assert!(
+            md2.contains("https://example.com/bare?a=1&b=2."),
+            "MD mangled bare URL: {md2}"
+        );
+        assert!(
+            md2.contains("`/usr/local/bin`") && md2.contains("`a_b_c`"),
+            "MD mangled code spans: {md2}"
+        );
+        assert!(
+            md2.contains("foo_bar_baz") && md2.contains("a/b/c"),
+            "MD falsely emphasized intra-word chars: {md2}"
+        );
+        assert!(
+            md2.contains("**one** **two**."),
+            "MD missed adjacent bold spans: {md2}"
+        );
+
+        let tex2 = v(&e, &format!(r#"(org--inline->latex {src:?})"#));
+        assert!(
+            tex2.contains(r#"\\url{https://example.com/bare?a=1&b=2}."#),
+            "LaTeX mangled bare URL: {tex2}"
+        );
+        assert!(
+            tex2.contains(r#"\\texttt{/usr/local/bin}"#),
+            "LaTeX mangled code span: {tex2}"
+        );
+        assert!(
+            tex2.contains(r#"\\textbf{one} \\textbf{two}."#),
+            "LaTeX missed adjacent bold spans: {tex2}"
+        );
+
+        let asc2 = v(&e, &format!(r#"(org--inline->ascii {src:?})"#));
+        assert!(
+            asc2.contains("https://example.com/bare?a=1&b=2."),
+            "ASCII mangled bare URL: {asc2}"
+        );
+        assert!(
+            asc2.contains("/usr/local/bin") && asc2.contains("a/b/c"),
+            "ASCII dropped slashes: {asc2}"
+        );
+
+        // ASCII heading underline uses display width for wide emoji/CJK.
+        let asc_h = v(&e, r#"(org--ast->ascii (org-parse "* 🚀 Hi\n"))"#);
+        // "🚀 Hi" has display width 2 + 1 + 2 = 5 -> "=====".
+        assert!(
+            asc_h.contains("🚀 Hi\\n=====\\n"),
+            "ASCII heading underline used char count instead of display width: {asc_h}"
+        );
     }
 
     #[test]

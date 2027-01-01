@@ -393,28 +393,42 @@
 ;; --- * / # — search the word under the cursor -----------------------------------
 ;; Builds a whole-word regex from the word at (or after) point, stores it as
 ;; the active search via `set-search-query` (so n/N repeat it), and jumps.
-(define (evil-word-char-pos? i)   ; byte at i is a word char [A-Za-z0-9_]
-  ;; Plain codepoint ranges, not a regex: this runs per BYTE in the word scans
-  ;; (`*`, iw/aw), and a regex match per byte is measurably slow on long lines.
-  (let ((c (buffer-substring i (+ i 1))))
+(define (evil-word-char? ch)
+  (or (char=? ch #\_) (char-alphabetic? ch) (char-numeric? ch)))
+(define (evil-blank-char? ch)
+  (or (char=? ch #\space) (char=? ch #\tab)))
+(define (evil-char-class ch)
+  (cond ((evil-blank-char? ch) 'blank)
+        ((evil-word-char? ch) 'word)
+        (else 'punct)))
+
+;; Partition `text` (starting at byte `ls`) into contiguous `(start end class)`
+;; byte runs, walking full Unicode chars via `char-bytes` so multibyte words
+;; (café, naïve, αβγ) stay intact and UTF-8 bytes are never split.
+(define (evil--line-runs ls text)
+  (let loop ((cs (string->list text)) (i ls) (cur-start #f) (cur-cls #f) (acc '()))
+    (if (null? cs)
+        (reverse (if cur-start (cons (list cur-start i cur-cls) acc) acc))
+        (let* ((ch (car cs))
+               (w (char-bytes ch))
+               (cls (evil-char-class ch)))
+          (cond ((not cur-start) (loop (cdr cs) (+ i w) i cls acc))
+                ((eq? cls cur-cls) (loop (cdr cs) (+ i w) cur-start cur-cls acc))
+                (else (loop (cdr cs) (+ i w) i cls
+                            (cons (list cur-start i cur-cls) acc))))))))
+
+(define (evil-word-char-pos? i)   ; char starting at byte i is a word char
+  (let ((c (buffer-substring i (grapheme-forward i))))
     (and (> (string-length c) 0)
-         (let ((n (char->integer (car (string->list c)))))
-           (or (and (>= n 97) (<= n 122))   ; a-z
-               (and (>= n 65) (<= n 90))    ; A-Z
-               (and (>= n 48) (<= n 57))    ; 0-9
-               (= n 95))))))                ; _
+         (evil-word-char? (car (string->list c))))))
 (define (evil-word-at-point)      ; (start . end) of the word at/after point, or #f
-  (let* ((b (line-bounds)) (ls (car b)) (le (cadr b))
-         (start (let loop ((i (point)))   ; scan right to the next word char
-                  (cond ((>= i le) #f)
-                        ((evil-word-char-pos? i) i)
-                        (else (loop (+ i 1)))))))
-    (and start
-         (let ((s (let loop ((i start))
-                    (if (and (> i ls) (evil-word-char-pos? (- i 1))) (loop (- i 1)) i)))
-               (e (let loop ((i start))
-                    (if (and (< i le) (evil-word-char-pos? i)) (loop (+ i 1)) i))))
-           (cons s e)))))
+  (let* ((b (line-bounds)) (ls (car b)) (le (cadr b)) (p (point))
+         (runs (evil--line-runs ls (buffer-substring ls le))))
+    (let loop ((rs runs))
+      (cond ((null? rs) #f)
+            ((and (eq? (caddr (car rs)) 'word) (> (cadr (car rs)) p))
+             (cons (car (car rs)) (cadr (car rs))))
+            (else (loop (cdr rs)))))))
 (define (evil-search-word forward)
   (let ((w (evil-word-at-point)))
     (when w
@@ -464,7 +478,7 @@
                                     (else (loop (cdr chars) (+ i w) d))))))
                       ;; backward to the matching open (reversed walk, offsets
                       ;; descending: each char occupies [i-w, i))
-                      (let loop ((chars (reverse (string->list (buffer-substring 0 start))))
+                      (let loop ((chars (reverse (string->list (buffer-substring (point-min) start))))
                                  (i start) (d 1))
                         (if (null? chars)
                             #f
@@ -505,19 +519,16 @@
 (define (evil-object-word inner)
   (let* ((b (line-bounds)) (ls (car b)) (le (cadr b)) (p (point)))
     (and (< p le)
-         (let* ((pred (cond ((evil-blank-pos? p) evil-blank-pos?)
-                            ((evil-word-char-pos? p) evil-word-char-pos?)
-                            (else (lambda (i) (and (not (evil-blank-pos? i))
-                                                   (not (evil-word-char-pos? i)))))))
-                (s (let loop ((i p)) (if (and (> i ls) (pred (- i 1))) (loop (- i 1)) i)))
-                (e (let loop ((i p)) (if (and (< i le) (pred i)) (loop (+ i 1)) i))))
-           (if inner
-               (cons s e)
-               (let ((e2 (let loop ((i e))
-                           (if (and (< i le) (evil-blank-pos? i)) (loop (+ i 1)) i))))
-                 (if (> e2 e)
-                     (cons s e2)
-                     (cons (let loop ((i s))
-                             (if (and (> i ls) (evil-blank-pos? (- i 1))) (loop (- i 1)) i))
-                           e))))))))
+         (let ((runs (evil--line-runs ls (buffer-substring ls le))))
+           (let loop ((rs runs) (prev #f))
+             (cond
+               ((null? rs) #f)
+               ((and (<= (car (car rs)) p) (< p (cadr (car rs))))
+                (let* ((cur (car rs)) (s (car cur)) (e (cadr cur))
+                       (nxt (if (pair? (cdr rs)) (cadr rs) #f)))
+                  (cond (inner (cons s e))
+                        ((and nxt (eq? (caddr nxt) 'blank)) (cons s (cadr nxt)))
+                        ((and prev (eq? (caddr prev) 'blank)) (cons (car prev) e))
+                        (else (cons s e)))))
+               (else (loop (cdr rs) (car rs)))))))))
 

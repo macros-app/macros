@@ -120,40 +120,130 @@
 
 
 ;; ===========================================================================
-;; Layer 3b — HTML export (walks the AST)
+;; Layer 3b — inline splitter & emphasis helpers (shared across all backends)
 ;; ===========================================================================
 (define (org--escape-html s) (html-escape s))
 
-;; Split `s` around Org links ([[url]] / [[url][desc]]): link segments go
-;; through `link-fn`, the text between them through `text-fn`, and the results
-;; are concatenated. Emphasis regexes must never see a converted link — the
-;; `/.../` italic rule would otherwise mangle every URL path.
-(define org--link-split-re "(?s)^(.*?)(\\[\\[[^]]+\\](?:\\[[^]]+\\])?\\])(.*)$")
-(define (org--inline-split s link-fn text-fn)
-  (let loop ((s s) (acc '()))
-    (let ((c (regexp-captures org--link-split-re s)))
-      (if (null? c)
-          (string-concat (reverse (cons (text-fn s) acc)))
-          (loop (nth c 3)
-                (cons (link-fn (nth c 2)) (cons (text-fn (nth c 1)) acc)))))))
+;; Boundary-checked Org emphasis replacement: `marker` (`*`, `/`, `+`, `_`)
+;; must be preceded by start-of-string or a valid Org pre-char and followed by
+;; end-of-string or a valid Org post-char, with non-whitespace at both ends of
+;; the body. Single-pass linear walk so `$` in `body` is never expanded, `open`/
+;; `close` never re-trigger the marker, and adjacent spans (`*a* *b*`) share
+;; the separating space.
+(define (org--replace-emph s marker open close)
+  (let* ((m (regexp-quote marker))
+         (pat (string-append "(^|[ \t\n({'\";-])" m
+                             "([^ \t\n" m "](?:[^" m "\n]*[^ \t\n" m "])?)"
+                             m "($|[ \t\n.,;:!?'\"()&}\\-])")))
+    (let loop ((rest s) (acc '()))
+      (let ((idx (string-match pat rest)))
+        (if (< idx 0)
+            (string-concat (reverse (cons rest acc)))
+            (let* ((c (regexp-captures pat rest))
+                   (whole (car c)) (pre (nth c 1)) (body (nth c 2)) (post (nth c 3))
+                   (before (byte-take rest idx))
+                   (consumed (- (utf8-length whole) (utf8-length post)))
+                   (after (byte-drop rest (+ idx consumed))))
+              (loop after
+                    (cons close (cons body (cons open (cons pre (cons before acc))))))))))))
 
-;; Inline markup → HTML. Escape first, then split around links so emphasis only
-;; touches the plain text between them.
+;; Strip trailing sentence punctuation from a bare URL match so
+;; "See https://example.com." keeps the period as ordinary text.
+(define (org--trim-bare-url url)
+  (let ((c (regexp-captures "^(.*?)([.,;:!?]+)$" url)))
+    (if (null? c) url (nth c 1))))
+
+(define org--link-token-re "\\[\\[[^]]+\\](?:\\[[^]]+\\])?\\]")
+(define org--url-token-re "(^|[ \t\n({'\"-])(https?://[^ \t\n<>\\)\\]]+)")
+(define org--tilde-code-re "(^|[ \t\n({'\"-])~([^ \t\n~](?:[^~\n]*[^ \t\n~])?)~($|[ \t\n.,;:!?'\"()}\\-])")
+(define org--eq-code-re "(^|[ \t\n({'\"-])=([^ \t\n=](?:[^=\n]*[^ \t\n=])?)=($|[ \t\n.,;:!?'\"()}\\-])")
+
+;; Find the earliest protected inline token in `s`:
+;;   - Org link (`[[url]]` / `[[url][desc]]`)
+;;   - Bare URL (`https://…` / `http://…`)
+;;   - Boundary-checked inline code/verbatim (`~…~` / `=…=`)
+;; Returns `(kind token-start token-end payload)` or #f.
+(define (org--next-protected s)
+  (let* ((pick (lambda (best cand)
+                 (cond ((not cand) best)
+                       ((not best) cand)
+                       ((< (nth cand 1) (nth best 1)) cand)
+                       (else best))))
+         (l-idx (string-match org--link-token-re s))
+         (l-cand (and (>= l-idx 0)
+                      (let* ((c (regexp-captures org--link-token-re s))
+                             (whole (car c)))
+                        (list 'link l-idx (+ l-idx (utf8-length whole)) whole))))
+         (u-idx (string-match org--url-token-re s))
+         (u-cand (and (>= u-idx 0)
+                      (let* ((c (regexp-captures org--url-token-re s))
+                             (pre (nth c 1))
+                             (url (org--trim-bare-url (nth c 2)))
+                             (start (+ u-idx (utf8-length pre))))
+                        (list 'url start (+ start (utf8-length url)) url))))
+         (t-idx (string-match org--tilde-code-re s))
+         (t-cand (and (>= t-idx 0)
+                      (let* ((c (regexp-captures org--tilde-code-re s))
+                             (whole (car c)) (pre (nth c 1))
+                             (body (nth c 2)) (post (nth c 3))
+                             (start (+ t-idx (utf8-length pre)))
+                             (end (+ t-idx (- (utf8-length whole) (utf8-length post)))))
+                        (list 'code start end body))))
+         (e-idx (string-match org--eq-code-re s))
+         (e-cand (and (>= e-idx 0)
+                      (let* ((c (regexp-captures org--eq-code-re s))
+                             (whole (car c)) (pre (nth c 1))
+                             (body (nth c 2)) (post (nth c 3))
+                             (start (+ e-idx (utf8-length pre)))
+                             (end (+ e-idx (- (utf8-length whole) (utf8-length post)))))
+                        (list 'code start end body)))))
+    (pick (pick (pick l-cand u-cand) t-cand) e-cand)))
+
+;; Split `s` around protected inline tokens (links, bare URLs, code/verbatim
+;; spans) so emphasis rules only touch plain text between them and never mangle
+;; URL paths, query strings, or code bodies.
+(define (org--inline-split s link-fn url-fn code-fn text-fn)
+  (let loop ((rest s) (acc '()))
+    (let ((tok (org--next-protected rest)))
+      (if (not tok)
+          (string-concat (reverse (cons (text-fn rest) acc)))
+          (let* ((kind (nth tok 0))
+                 (start (nth tok 1))
+                 (end (nth tok 2))
+                 (payload (nth tok 3))
+                 (before (byte-take rest start))
+                 (after (byte-drop rest end))
+                 (rendered (cond ((eq? kind 'link) (link-fn payload))
+                                 ((eq? kind 'url)  (url-fn payload))
+                                 (else             (code-fn payload)))))
+            (loop after (cons rendered (cons (text-fn before) acc))))))))
+
+;; ===========================================================================
+;; Layer 3c — HTML export (walks the AST)
+;; ===========================================================================
 (define (org--inline->html s)
-  (org--inline-split (org--escape-html s) org--link->html org--emphasis->html))
+  (org--inline-split s
+                     org--link->html
+                     org--escape-html
+                     (lambda (code) (string-append "<code>" (org--escape-html code) "</code>"))
+                     (lambda (t) (org--emphasis->html (org--escape-html t)))))
 (define (org--link->html s)
-  (let* ((s (replace-regexp-in-string "\\[\\[([^]]+)\\]\\[([^]]+)\\]\\]" "<a href=\"$1\">$2</a>" s))
-         (s (replace-regexp-in-string "\\[\\[([^]]+)\\]\\]" "<a href=\"$1\">$1</a>" s)))
-    s))
+  (let ((c (regexp-captures "^\\[\\[([^]]+)\\]\\[([^]]+)\\]\\]$" s)))
+    (if (not (null? c))
+        (string-append "<a href=\"" (org--escape-html (nth c 1)) "\">"
+                       (org--escape-html (nth c 2)) "</a>")
+        (let ((u (regexp-captures "^\\[\\[([^]]+)\\]\\]$" s)))
+          (if (not (null? u))
+              (let ((eu (org--escape-html (nth u 1))))
+                (string-append "<a href=\"" eu "\">" eu "</a>"))
+              (org--escape-html s))))))
 ;; Italic runs FIRST: every tag the other rules emit has a `/` in its closing
 ;; half (`</strong>`), which the `/.../` rule would otherwise pair up.
 (define (org--emphasis->html s)
-  (let* ((s (replace-regexp-in-string "/([^/\n]+)/" "<em>$1</em>" s))
-         (s (replace-regexp-in-string "\\*([^*\n]+)\\*" "<strong>$1</strong>" s))
-         (s (replace-regexp-in-string "=([^=\n]+)=" "<code>$1</code>" s))
-         (s (replace-regexp-in-string "~([^~\n]+)~" "<code>$1</code>" s))
-         (s (replace-regexp-in-string "\\+([^+\n]+)\\+" "<del>$1</del>" s))
-         (s (replace-regexp-in-string "_([^_\n]+)_" "<u>$1</u>" s))
+  (let* ((s (org--replace-emph s "/" "<em>" "</em>"))
+         (s (org--replace-emph s "*" "<strong>" "</strong>"))
+         (s (org--replace-emph s "+" "<del>" "</del>"))
+         (s (org--replace-emph s "_" "<u>" "</u>"))
          (s (replace-regexp-in-string "\\[fn:([^]\n]*)\\]" "<sup>$1</sup>" s)))
     s))
 
@@ -237,17 +327,19 @@
 
 ;; --- Markdown (GitHub-flavored) ---------------------------------------------
 (define (org--inline->md s)
-  (org--inline-split s org--link->md org--emphasis->md))
+  (org--inline-split s
+                     org--link->md
+                     (lambda (u) u)
+                     (lambda (code) (string-append "`" code "`"))
+                     org--emphasis->md))
 (define (org--link->md s)
   (let* ((s (replace-regexp-in-string "\\[\\[([^]]+)\\]\\[([^]]+)\\]\\]" "[$2]($1)" s))
          (s (replace-regexp-in-string "\\[\\[([^]]+)\\]\\]" "[$1]($1)" s)))
     s))
 (define (org--emphasis->md s)
-  (let* ((s (replace-regexp-in-string "\\*([^*\n]+)\\*" "**$1**" s))
-         (s (replace-regexp-in-string "/([^/\n]+)/" "_${1}_" s))
-         (s (replace-regexp-in-string "=([^=\n]+)=" "`$1`" s))
-         (s (replace-regexp-in-string "~([^~\n]+)~" "`$1`" s))
-         (s (replace-regexp-in-string "\\+([^+\n]+)\\+" "~~$1~~" s))
+  (let* ((s (org--replace-emph s "*" "**" "**"))
+         (s (org--replace-emph s "/" "_" "_"))
+         (s (org--replace-emph s "+" "~~" "~~"))
          (s (replace-regexp-in-string "\\[fn:([^]\n]*)\\]" "[^$1]" s)))
     s))
 (define (org--list->md e ordered)
@@ -308,10 +400,14 @@
                 (else (string ch))))
         (string->list s))))
 (define (org--escape-latex s) (org--escape-latex-core s #t))
-;; Escape only the text between links: a URL keeps its `_` (hyperref reads
-;; `\_` literally, breaking the link) — only `%` and `#` need escaping there.
+;; Escape only the text between links/URLs/code: a URL keeps its `_` (hyperref
+;; reads `\_` literally, breaking the link) — only `%` and `#` need escaping there.
 (define (org--inline->latex s)
-  (org--inline-split s org--link->latex (lambda (t) (org--emphasis->latex (org--escape-latex-core t #f)))))
+  (org--inline-split s
+                     org--link->latex
+                     (lambda (u) (string-append "\\url{" (org--latex-url u) "}"))
+                     (lambda (code) (string-append "\\texttt{" (org--escape-latex code) "}"))
+                     (lambda (t) (org--emphasis->latex (org--escape-latex t)))))
 (define (org--latex-url u)
   (replace-regexp-in-string "#" "\\#" (replace-regexp-in-string "%" "\\%" u)))
 (define (org--link->latex s)
@@ -321,13 +417,10 @@
           (if (null? u) (org--escape-latex s)
               (string-append "\\url{" (org--latex-url (nth u 1)) "}")))
         (string-append "\\href{" (org--latex-url (nth c 1)) "}{"
-                       (org--emphasis->latex (org--escape-latex-core (nth c 2) #f)) "}"))))
+                       (org--emphasis->latex (org--escape-latex (nth c 2))) "}"))))
 (define (org--emphasis->latex s)
-  (let* ((s (replace-regexp-in-string "\\*([^*\n]+)\\*" "\\textbf{$1}" s))
-         (s (replace-regexp-in-string "/([^/\n]+)/" "\\emph{$1}" s))
-         (s (replace-regexp-in-string "=([^=\n]+)=" "\\texttt{$1}" s))
-         (s (replace-regexp-in-string "~([^~\n]+)~" "\\texttt{$1}" s))
-         (s (replace-regexp-in-string "~" "\\textasciitilde{}" s)))
+  (let* ((s (org--replace-emph s "*" "\\textbf{" "}"))
+         (s (org--replace-emph s "/" "\\emph{" "}")))
     s))
 (define (org--latex-section-cmd lvl)
   (cond ((= lvl 1) "\\section") ((= lvl 2) "\\subsection") ((= lvl 3) "\\subsubsection")
@@ -368,17 +461,19 @@
 
 ;; --- ASCII ------------------------------------------------------------------
 (define (org--inline->ascii s)
-  (org--inline-split s org--link->ascii org--emphasis->ascii))
+  (org--inline-split s
+                     org--link->ascii
+                     (lambda (u) u)
+                     (lambda (code) code)
+                     org--emphasis->ascii))
 (define (org--link->ascii s)
   (let* ((s (replace-regexp-in-string "\\[\\[([^]]+)\\]\\[([^]]+)\\]\\]" "$2 ($1)" s))
          (s (replace-regexp-in-string "\\[\\[([^]]+)\\]\\]" "$1" s)))
     s))
 (define (org--emphasis->ascii s)
-  (let* ((s (replace-regexp-in-string "\\*([^*\n]+)\\*" "$1" s))
-         (s (replace-regexp-in-string "/([^/\n]+)/" "$1" s))
-         (s (replace-regexp-in-string "=([^=\n]+)=" "$1" s))
-         (s (replace-regexp-in-string "~([^~\n]+)~" "$1" s))
-         (s (replace-regexp-in-string "\\+([^+\n]+)\\+" "$1" s)))
+  (let* ((s (org--replace-emph s "*" "" ""))
+         (s (org--replace-emph s "/" "" ""))
+         (s (org--replace-emph s "+" "" "")))
     s))
 (define (org--list->ascii e ordered)
   (let loop ((its (nth e 1)) (i 1) (acc ""))
@@ -395,7 +490,7 @@
        (let* ((title (string-append (if (equal? (nth e 2) "") "" (string-append (nth e 2) " "))
                                     (org--inline->ascii (nth e 4))))
               (ch (cond ((= (nth e 1) 1) "=") ((= (nth e 1) 2) "-") (else "~"))))
-         (string-append title "\n" (string-repeat ch (string-length title)) "\n\n")))
+         (string-append title "\n" (string-repeat ch (string-width title)) "\n\n")))
       ((equal? type "para") (string-append (org--inline->ascii (nth e 1)) "\n\n"))
       ((equal? type "src") (string-append (org--indent-lines (nth e 2) "    ") "\n\n"))
       ((equal? type "example") (string-append (org--indent-lines (nth e 1) "    ") "\n\n"))

@@ -799,17 +799,44 @@ impl Editor {
     /// The state `press_keys` reports (see [`KeyState`]).
     pub(super) fn key_state(&self) -> KeyState {
         use std::hash::{Hash, Hasher};
-        let buffer = &self.active.buffer;
-        let point = self.point();
-        let (line, column) = buffer.byte_to_position(point);
-        let text = buffer.full_text();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hasher);
-        let current_line = text
-            .get(buffer.line_range(line.min(buffer.line_count().saturating_sub(1))))
-            .unwrap_or("")
-            .trim_end_matches('\n')
-            .to_string();
+        let (point, line, column, current_line) = if let Some(hex) = &self.active.hex {
+            hex.data.bytes().hash(&mut hasher);
+            let offset = hex.view.cursor;
+            let row_w = hex.view.row_width().max(1);
+            (
+                offset,
+                offset / row_w,
+                offset % row_w,
+                format!("offset 0x{offset:08x} ({} byte(s))", hex.data.len()),
+            )
+        } else if let Some(grid) = &self.active.grid {
+            grid.xlsx.sheet.hash(&mut hasher);
+            let (rows, cols) = grid.used();
+            (rows, cols).hash(&mut hasher);
+            for r in 0..rows {
+                for c in 0..cols {
+                    grid.cell(r, c).hash(&mut hasher);
+                }
+            }
+            if let Some(edit) = &grid.view.edit {
+                edit.text.hash(&mut hasher);
+            }
+            let (r, c) = grid.view.cursor;
+            (r, r, c, grid.displayed_cell(r, c).into_owned())
+        } else {
+            let buffer = &self.active.buffer;
+            let point = self.point();
+            let (line, column) = buffer.byte_to_position(point);
+            let text = buffer.full_text();
+            text.hash(&mut hasher);
+            let current_line = text
+                .get(buffer.line_range(line.min(buffer.line_count().saturating_sub(1))))
+                .unwrap_or("")
+                .trim_end_matches('\n')
+                .to_string();
+            (point, line, column, current_line)
+        };
         let state = match self.evil {
             EvilState::Disabled => "emacs",
             EvilState::Normal => "normal",
@@ -2644,6 +2671,52 @@ mod tests {
             assert_eq!(e.key_state().state(), "evil visual");
             e.modal_helix = true;
             assert_eq!(e.key_state().state(), "helix visual");
+        });
+    }
+
+    #[gpui::test]
+    fn key_state_tracks_hex_and_grid_cursor_and_edits(cx: &mut TestAppContext) {
+        let ed = setup(cx);
+        ed.update(cx, |e, cx| {
+            // Hex buffer: key_state tracks byte offset and detects byte edits.
+            e.open_hex(
+                "h.bin".into(),
+                PathBuf::from("/tmp/h.bin"),
+                vec![0x01, 0x02],
+                cx,
+            );
+            let before = e.key_state();
+            assert_eq!(before.position(), (0, 0, 0));
+            assert!(before.current_line().contains("0x00000000"), "{before:?}");
+            e.active
+                .hex
+                .as_mut()
+                .unwrap()
+                .data
+                .type_byte(0, 0xFF, false, 0);
+            e.active.hex.as_mut().unwrap().view.cursor = 1;
+            let after = e.key_state();
+            assert_eq!(after.position(), (1, 0, 1));
+            assert_ne!(after.text_hash, before.text_hash);
+
+            // Grid buffer: key_state tracks cursor cell and detects cell edits.
+            e.open_grid(
+                "g.csv".into(),
+                PathBuf::from("/tmp/g.csv"),
+                b"A,B\n1,2\n".to_vec(),
+                cx,
+            );
+            let g_before = e.key_state();
+            assert_eq!(g_before.position(), (0, 0, 0));
+            assert_eq!(g_before.current_line(), "A");
+            let grid = e.active.grid.as_mut().unwrap();
+            grid.wb
+                .set_cells(super::grid::SHEET, &[(1, 1, "42".into())]);
+            grid.view.cursor = (1, 1);
+            let g_after = e.key_state();
+            assert_eq!(g_after.position(), (1, 1, 1));
+            assert_eq!(g_after.current_line(), "42");
+            assert_ne!(g_after.text_hash, g_before.text_hash);
         });
     }
 

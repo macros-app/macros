@@ -25,9 +25,9 @@
 ;; nesting-aware, scanning the whole buffer once (byte offsets tracked through
 ;; multibyte chars via char-bytes).
 (define (evil-object-pair open close inner)
-  (let ((p (point)))
-    (let loop ((chars (string->list (buffer-substring 0 (point-max))))
-               (i 0) (stack '()) (best #f))
+  (let ((p (point)) (mn (point-min)))
+    (let loop ((chars (string->list (buffer-substring mn (point-max))))
+               (i mn) (stack '()) (best #f))
       (if (null? chars)
           (and best
                (if inner (cons (+ (car best) 1) (cdr best))
