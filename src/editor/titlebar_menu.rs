@@ -1122,7 +1122,7 @@ impl Editor {
             .map_or(doc.name.as_str(), |r| r.remote_name.as_str());
         let path_str = doc.path.as_ref().map(|p| p.to_string_lossy());
         let is_prose = doc.prose.is_some()
-            || super::multiplexer_client::is_prose_major_mode(doc.modes.major());
+            || crate::multiplexer::prose_wire::is_prose_major_mode(doc.modes.major());
         let is_grid = doc.grid.is_some()
             || doc
                 .remote
@@ -1155,7 +1155,7 @@ impl Editor {
         let is_terminal = summary.kind == crate::multiplexer::BufferKind::Terminal
             || summary.special_mode.as_deref() == Some("term")
             || matches!(summary.major_mode.as_str(), "term" | "term-mode");
-        let is_prose = super::multiplexer_client::is_prose_major_mode(&summary.major_mode);
+        let is_prose = crate::multiplexer::prose_wire::is_prose_major_mode(&summary.major_mode);
         let is_grid = summary.kind == crate::multiplexer::BufferKind::Grid;
         let is_hex = summary.kind == crate::multiplexer::BufferKind::Hex;
         resolve_tab_icon(TabIconInput {

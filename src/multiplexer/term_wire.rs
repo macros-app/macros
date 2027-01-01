@@ -19,8 +19,9 @@ use sha2::Digest as _;
 use crate::terminal::{TermLinkTarget, encode_kitty_image_png};
 
 use super::protocol::{
-    ClientId, HOST_CLIENT_ID, TerminalResizePolicy, WireTermImagePlacement, WireTermLinkTarget,
-    WireTermModes, WireTermPromptMark, WireTermRow, WireTermRun, WireTermSnapshot,
+    ClientId, HOST_CLIENT_ID, TerminalResizePolicy, WireTermDelta, WireTermImagePlacement,
+    WireTermLinkTarget, WireTermModes, WireTermPromptMark, WireTermRow, WireTermRun,
+    WireTermSnapshot,
 };
 
 pub fn wire_modes_from_rustty(modes: TerminalModes, kitty: KittyKeyboardFlags) -> WireTermModes {
@@ -399,6 +400,53 @@ pub fn diff_term_rows(prev: Option<&[WireTermRow]>, next: &[WireTermRow]) -> Vec
         .filter(|(i, row)| prev.get(*i) != Some(*row))
         .map(|(_, row)| row.clone())
         .collect()
+}
+
+/// Incremental terminal frame differ shared by the GUI multiplexer host and
+/// headless daemon. Tracks the last broadcast rows, prompt marks, and Kitty
+/// image placements and converts a fresh [`WireTermSnapshot`] into a compact
+/// [`WireTermDelta`].
+#[derive(Debug, Default, Clone)]
+pub struct TermDeltaTracker {
+    last_rows: Option<Vec<WireTermRow>>,
+    last_prompt_marks: Vec<(usize, WireTermPromptMark)>,
+    last_images: Vec<WireTermImagePlacement>,
+}
+
+impl TermDeltaTracker {
+    /// Seed the tracker from an initial full snapshot (e.g. on subscribe) so
+    /// the next delta only sends rows/marks/images that actually changed.
+    pub fn seed(&mut self, snap: &WireTermSnapshot) {
+        self.last_rows = Some(snap.lines.clone());
+        self.last_prompt_marks = snap.prompt_marks.clone();
+        self.last_images = snap.images.clone();
+    }
+
+    /// Diff `snap` against the previously recorded state, update the tracker,
+    /// and return the resulting [`WireTermDelta`].
+    pub fn diff_snapshot(&mut self, snap: WireTermSnapshot) -> WireTermDelta {
+        let dirty_rows = diff_term_rows(self.last_rows.as_deref(), &snap.lines);
+        let prompt_marks =
+            (snap.prompt_marks != self.last_prompt_marks).then(|| snap.prompt_marks.clone());
+        let images = (snap.images != self.last_images).then(|| snap.images.clone());
+        self.last_rows = Some(snap.lines);
+        self.last_prompt_marks = snap.prompt_marks;
+        self.last_images = snap.images;
+        WireTermDelta {
+            cols: snap.cols,
+            rows: snap.rows,
+            cursor_col: snap.cursor_col,
+            cursor_row: snap.cursor_row,
+            cursor_visible: snap.cursor_visible,
+            cursor_shape: snap.cursor_shape,
+            dirty_rows,
+            modes: snap.modes,
+            cwd: snap.cwd,
+            scrollback_count: snap.scrollback_count,
+            prompt_marks,
+            images,
+        }
+    }
 }
 
 /// Shared terminal resize ownership & handoff state machine for both the GUI
