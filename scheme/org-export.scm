@@ -228,7 +228,7 @@
 ;; ===========================================================================
 ;; Layer 7j — export backends: Markdown, LaTeX, ASCII (walk the org-parse AST)
 ;; ===========================================================================
-(define (org--range n) (let loop ((i 0) (acc '())) (if (>= i n) (reverse acc) (loop (+ i 1) (cons i acc)))))
+(define (org--range n) (range n))
 (define (org--indent-lines text prefix)
   (join-lines (map (lambda (l) (string-append prefix l)) (split-many text "\n"))))
 (define (org--ast-table->rows e)

@@ -56,13 +56,7 @@
 ;; already up (a recompile), just refresh it in place — `render-buffer` follows
 ;; the buffer to whichever window shows it, so focus never jumps to it.
 (define (compile-display initial)
-  (if (>= (get-buffer-window "*compilation*") 0)
-      (render-buffer "*compilation*" "compile-mode" initial '())
-      (let ((orig (selected-window)))
-        (split-window-below)   ; the current pane stays selected (the top half)
-        (other-window)         ; descend into the fresh bottom pane
-        (render-buffer "*compilation*" "compile-mode" initial '())
-        (select-window orig)))); hand focus back to the original buffer
+  (display-buffer-below "*compilation*" "compile-mode" initial '()))
 
 (define (compile-run cmd)
   ;; Run in the SELECTED project (title-bar perspective) — like projectile's

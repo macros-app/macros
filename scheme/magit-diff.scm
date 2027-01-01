@@ -217,16 +217,8 @@
 (define (magit-rebasing?) (equal? (gix-state *magit-dir*) "rebase"))
 
 ;; --- confirmation for destructive operations --------------------------------
-;; A one-shot thunk gated behind `y-or-n-p`; the answer arrives asynchronously
-;; (minibuffer), so the action is captured as a closure and run only on "yes".
-(define *magit-confirm-thunk* #f)
-(define (magit-confirm prompt thunk)
-  (set! *magit-confirm-thunk* thunk)
-  (y-or-n-p prompt 'magit-confirm-yes))
-(define (magit-confirm-yes ans)
-  (let ((a *magit-confirm-thunk*))
-    (set! *magit-confirm-thunk* #f)
-    (when (and a (equal? ans "yes")) (a))))
+;; A one-shot thunk gated behind `y-or-n-p`; delegates to `confirm-yes` in core.
+(define (magit-confirm prompt thunk) (confirm-yes prompt thunk))
 
 ;; --- async git (push / pull / fetch) ----------------------------------------
 ;; Network ops would freeze the UI synchronously, so stream them through a

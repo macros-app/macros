@@ -37,6 +37,185 @@
 
 ;; --- *multiplexer* dashboard renderer -----------------------------------------------
 
+(define (multiplexer--render-header add-line active listening focused-host)
+  (add-line "Macros Buffer Multiplexer" "magit-section-heading")
+  (add-line
+    (cond
+      (listening
+       "  [p] pair (QR)   [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit")
+      (active
+       "  [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit")
+      (else
+       "  [s] start hosting   [t] switch transport   [a] attach   [f] focus   [c] menu   [g] refresh   [q] quit"))
+    "comment")
+  (when (not (equal? focused-host ""))
+    (add-line (string-append "  Remote-Focused Mode: " focused-host
+                             "  (C-x b / C-x C-f / ibuffer scoped to " focused-host
+                             " — press [f] to exit to hybrid)")
+              "magit-label-new"))
+  (add-line "" #f))
+
+(define (multiplexer--render-host add-line active state transport is-tailscale
+                                  host-name url auth-url tailnet-ip fqdn fp)
+  (add-line "This Session (Host)" "magit-section-heading")
+  (cond
+    ((not active)
+     (add-line (string-append "  Status:      Stopped") "comment")
+     (add-line (string-append "  Transport:   "
+                              (if is-tailscale
+                                  "tailscale  (browser login + automatic HTTPS)"
+                                  "local-https  (self-signed TLS + pairing code)"))
+               #f)
+     (when (not (equal? host-name ""))
+       (add-line (string-append "  Device:      " host-name) #f))
+     (add-line "  Actions:     [s] start hosting   [t] switch transport" "comment"))
+    ((equal? state "connecting")
+     (add-line "  Status:      Connecting to Tailscale… (waiting for control plane)" "diagnostic-warning")
+     (add-line "  Actions:     [x] cancel" "comment"))
+    ((equal? state "needs-auth")
+     (add-line "  Status:      Waiting for Tailscale browser approval…" "diagnostic-warning")
+     (add-line (string-append "  Approve:     " auth-url) "magit-branch")
+     (add-line "  Note:        Approve in your browser; *multiplexer* is waiting and will continue automatically." "comment")
+     (add-line "  Actions:     [o] open approval URL   [x] cancel" "comment"))
+    ((equal? state "needs-https")
+     (add-line "  Status:      Enable HTTPS Certificates in Tailscale Admin Console" "diagnostic-warning")
+     (add-line (string-append "  Admin URL:   " auth-url) "magit-branch")
+     (add-line "  Actions:     [o] open Admin DNS settings   [x] stop" "comment"))
+    ((or (equal? state "provisioning") (equal? state "starting"))
+     (add-line "  Status:      Provisioning HTTPS certificate (waiting for Let's Encrypt DNS-01…)" "diagnostic-warning")
+     (when (not (equal? fqdn ""))
+       (add-line (string-append "  FQDN:        " fqdn) #f))
+     (add-line "  Note:        First-time cert setup takes ~30–60s; *multiplexer* is waiting and will go live automatically." "comment")
+     (add-line "  Actions:     [x] cancel" "comment"))
+    ((equal? state "error")
+     (add-line (string-append "  Status:      Error: " url) "diagnostic-error")
+     (add-line "  Actions:     [s] retry   [t] switch transport   [x] stop" "comment"))
+    (else
+     (add-line (string-append "  Status:      Listening  (" transport ")") "magit-label-new")
+     (when (not (equal? host-name ""))
+       (add-line (string-append "  Device:      " host-name) #f))
+     (when (and is-tailscale (not (equal? fqdn "")))
+       (add-line (string-append "  FQDN:        " fqdn) #f))
+     (when (and is-tailscale (not (equal? tailnet-ip "")))
+       (add-line (string-append "  Tailnet IP:  " tailnet-ip) #f))
+     (add-line (string-append "  Endpoint:    " url) "magit-branch")
+     (when (and (not is-tailscale) (not (equal? fp "")))
+       (add-line (string-append "  Fingerprint: " (multiplexer--short-fp fp)) "comment"))
+     (add-line "  Actions:     [p] pair (QR)   [x] stop hosting" "comment")))
+  (add-line "" #f))
+
+;; Render the Pairing section and return the line index for the inline QR image, or #f.
+(define (multiplexer--render-pairing add-line pair-code pair-uri pair-ttl)
+  (add-line "Pairing" "magit-section-heading")
+  (let ((qr-line
+         (if (not (equal? pair-code ""))
+             (begin
+               (add-line (string-append "  Code:        " pair-code
+                                        "  (single-use, expires in " (int->string pair-ttl) "s)")
+                         "magit-label-new")
+               (add-line (string-append "  URI:         " pair-uri) "magit-branch")
+               (add-line "  QR Code:     [y] copy URI   [r] revoke" "comment"))
+             (begin
+               (add-line "  Press [p] to generate a 5-min pairing code + QR (auto-copies URI)." "comment")
+               #f))))
+    (add-line "" #f)
+    qr-line))
+
+(define (multiplexer--render-access add-line is-tailscale auth-policy owner-login allowlist shared-n excl-n)
+  (add-line "Access & Sharing" "magit-section-heading")
+  (if is-tailscale
+      (begin
+        (add-line (string-append "  Policy:      " auth-policy
+                                 (cond
+                                   ((and (equal? auth-policy "owner-only")
+                                         (not (equal? owner-login "")))
+                                    (string-append "  (only " owner-login " — other tailnet users blocked)"))
+                                   ((equal? auth-policy "owner-only")
+                                    "  (only your Tailscale user — other tailnet users blocked)")
+                                   (else "")))
+                  #f)
+        (when (not (equal? allowlist ""))
+          (add-line (string-append "  Allowlist:   " allowlist) #f)))
+      (add-line "  Auth:        Bearer token (granted via single-use pairing code)" #f))
+  (add-line (string-append "  Buffers:     " (int->string shared-n) " shared, "
+                           (int->string excl-n) " private/excluded")
+            #f)
+  (add-line
+    (if is-tailscale
+        "  Actions:     [A] cycle policy   [L] allowlist   [S] share buffer   [H] hide buffer"
+        "  Actions:     [S] share buffer   [H] hide buffer")
+    "comment")
+  (add-line "" #f))
+
+(define (multiplexer--render-clients add-line clients)
+  (add-line (string-append "Connected Clients (" (int->string (length clients)) ")")
+            "magit-section-heading")
+  (if (null? clients)
+      (add-line "  (none)" "comment")
+      (for-each
+        (lambda (cl)
+          (let* ((cid (nth cl 0))
+                 (who (nth cl 1))
+                 (dev (nth cl 2))
+                 (acc (nth cl 3))
+                 (row (add-line (string-append "  #" (int->string cid) "  " who
+                                               "  (" dev ")  [" acc "]   [K] kick")
+                                #f)))
+            (multiplexer--record-action! row 'client cid)))
+        clients))
+  (add-line "" #f))
+
+(define (multiplexer--render-paired-devices add-line paired-devices)
+  (add-line (string-append "Paired Devices (" (int->string (length paired-devices)) ")")
+            "magit-section-heading")
+  (if (null? paired-devices)
+      (add-line "  (none)" "comment")
+      (for-each
+        (lambda (dev)
+          (let* ((did (nth dev 0))
+                 (dname (nth dev 1))
+                 (dacc (nth dev 2))
+                 (short-id (if (> (string-length did) 8) (substring did 0 8) did))
+                 (row (add-line (string-append "  " dname "  [" dacc "]  id:" short-id "   [R] revoke")
+                                #f)))
+            (multiplexer--record-action! row 'paired-token did)))
+        paired-devices))
+  (add-line "" #f))
+
+(define (multiplexer--render-remote-hosts add-line connected saved focused-host)
+  (add-line (string-append "Remote Hosts (" (int->string (length connected)) " connected, "
+                           (int->string (length saved)) " saved)")
+            "magit-section-heading")
+  (for-each
+    (lambda (h)
+      (let* ((alias (nth h 0))
+             (hurl (nth h 1))
+             (is-up (nth h 2))
+             (nbuf (nth h 4))
+             (err (nth h 5))
+             (is-focused (equal? alias focused-host))
+             (focus-hint (if is-focused "[f] unfocus" "[f] focus"))
+             (badge (if is-focused " [FOCUSED]" ""))
+             (status (cond (is-up (string-append "connected, " (int->string nbuf) " buffers — [RET] buffers  " focus-hint "  [d] disconnect  [D] forget"))
+                           ((equal? err "") "connecting…")
+                           (else (string-append "reconnecting: " err))))
+             (row (add-line (string-append "  * " alias badge "  " hurl "  (" status ")")
+                            (if is-up "magit-label-new" "diagnostic-warning"))))
+        (multiplexer--record-action! row 'connected alias)))
+    connected)
+  (for-each
+    (lambda (h)
+      (let* ((alias (nth h 0))
+             (hurl (nth h 1))
+             (already (any? (lambda (c) (equal? (nth c 0) alias)) connected)))
+        (when (not already)
+          (let ((row (add-line (string-append "    " alias "  " hurl "  (saved — [RET] connect, [D] forget)")
+                               "comment")))
+            (multiplexer--record-action! row 'saved h)))))
+    saved)
+  (when (and (null? connected) (null? saved))
+    (add-line "  No remote hosts yet. Press [a] to paste a macros+pair:// URI or host URL." "comment")))
+
 (define (multiplexer--render quiet?)
   (let* ((st (multiplexer-host-status))
          (cfg (multiplexer-config))
@@ -52,23 +231,9 @@
                         (multiplexer--get cfg "transport" "tailscale")))
          (is-tailscale (equal? transport "tailscale"))
          (state (multiplexer--get st "state" "stopped"))
-         (url (multiplexer--get st "url" ""))
-         (auth-url (multiplexer--get st "auth-url" ""))
-         (tailnet-ip (multiplexer--get st "tailnet-ip" ""))
-         (fqdn (multiplexer--get st "fqdn" ""))
-         (fp (multiplexer--get st "fingerprint" ""))
-         (owner-login (multiplexer--get st "owner-login" ""))
          (listening (and active (equal? state "listening")))
-         (clients (multiplexer--get st "clients" '()))
          (paired-devices (multiplexer--get st "paired-devices" '()))
-         (pair-code (multiplexer--get st "pairing-code" ""))
-         (pair-uri (multiplexer--get st "pairing-uri" ""))
          (pair-qr (multiplexer--get st "pairing-qr-path" ""))
-         (pair-ttl (multiplexer--get st "pairing-ttl" 0))
-         (shared-n (multiplexer--get st "shared-count" 0))
-         (excl-n (multiplexer--get st "excluded-count" 0))
-         (auth-policy (multiplexer--get cfg "auth-policy" "owner-only"))
-         (allowlist (multiplexer--get cfg "allowlist" ""))
          (lines '())
          (line-count 0)
          (faces '())
@@ -84,184 +249,37 @@
           (set! faces (cons (list idx face) faces)))
         idx))
 
-    ;; Header
-    (add-line "Macros Buffer Multiplexer" "magit-section-heading")
-    (add-line
-      (cond
-        (listening
-         "  [p] pair (QR)   [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit")
-        (active
-         "  [a] attach   [f] focus   [x] stop   [c] menu   [g] refresh   [q] quit")
-        (else
-         "  [s] start hosting   [t] switch transport   [a] attach   [f] focus   [c] menu   [q] quit"))
-      "comment")
-    (when (not (equal? focused-host ""))
-      (add-line (string-append "  Remote-Focused Mode: " focused-host
-                               "  (C-x b / C-x C-f / ibuffer scoped to " focused-host
-                               " — press [f] to exit to hybrid)")
-                "magit-label-new"))
-    (add-line "" #f)
+    (multiplexer--render-header add-line active listening focused-host)
+    (multiplexer--render-host
+      add-line active state transport is-tailscale host-name
+      (multiplexer--get st "url" "")
+      (multiplexer--get st "auth-url" "")
+      (multiplexer--get st "tailnet-ip" "")
+      (multiplexer--get st "fqdn" "")
+      (multiplexer--get st "fingerprint" ""))
 
-    ;; Section 1: This Session (Host)
-    (add-line "This Session (Host)" "magit-section-heading")
-    (cond
-      ((not active)
-       (add-line (string-append "  Status:      Stopped") "comment")
-       (add-line (string-append "  Transport:   "
-                                (if is-tailscale
-                                    "tailscale  (browser login + automatic HTTPS)"
-                                    "local-https  (self-signed TLS + pairing code)"))
-                 #f)
-       (when (not (equal? host-name ""))
-         (add-line (string-append "  Device:      " host-name) #f))
-       (add-line "  Actions:     [s] start hosting   [t] switch transport" "comment"))
-      ((equal? state "connecting")
-       (add-line "  Status:      Connecting to Tailscale… (waiting for control plane)" "diagnostic-warning")
-       (add-line "  Actions:     [x] cancel" "comment"))
-      ((equal? state "needs-auth")
-       (add-line "  Status:      Waiting for Tailscale browser approval…" "diagnostic-warning")
-       (add-line (string-append "  Approve:     " auth-url) "magit-branch")
-       (add-line "  Note:        Approve in your browser; *multiplexer* is waiting and will continue automatically." "comment")
-       (add-line "  Actions:     [o] open approval URL   [x] cancel" "comment"))
-      ((equal? state "needs-https")
-       (add-line "  Status:      Enable HTTPS Certificates in Tailscale Admin Console" "diagnostic-warning")
-       (add-line (string-append "  Admin URL:   " auth-url) "magit-branch")
-       (add-line "  Actions:     [o] open Admin DNS settings   [x] stop" "comment"))
-      ((or (equal? state "provisioning") (equal? state "starting"))
-       (add-line "  Status:      Provisioning HTTPS certificate (waiting for Let's Encrypt DNS-01…)" "diagnostic-warning")
-       (when (not (equal? fqdn ""))
-         (add-line (string-append "  FQDN:        " fqdn) #f))
-       (add-line "  Note:        First-time cert setup takes ~30–60s; *multiplexer* is waiting and will go live automatically." "comment")
-       (add-line "  Actions:     [x] cancel" "comment"))
-      ((equal? state "error")
-       (add-line (string-append "  Status:      Error: " url) "diagnostic-error")
-       (add-line "  Actions:     [s] retry   [t] switch transport   [x] stop" "comment"))
-      (else
-       (add-line (string-append "  Status:      Listening  (" transport ")") "magit-label-new")
-       (when (not (equal? host-name ""))
-         (add-line (string-append "  Device:      " host-name) #f))
-       (when (and is-tailscale (not (equal? fqdn "")))
-         (add-line (string-append "  FQDN:        " fqdn) #f))
-       (when (and is-tailscale (not (equal? tailnet-ip "")))
-         (add-line (string-append "  Tailnet IP:  " tailnet-ip) #f))
-       (add-line (string-append "  Endpoint:    " url) "magit-branch")
-       (when (and (not is-tailscale) (not (equal? fp "")))
-         (add-line (string-append "  Fingerprint: " (multiplexer--short-fp fp)) "comment"))
-       (add-line "  Actions:     [p] pair (QR)   [x] stop hosting" "comment")))
-    (add-line "" #f)
-
-    ;; Host-only sections (Pairing & Connected Clients while listening; Access &
-    ;; Sharing whenever hosting is active) so idle/waiting screens stay clean.
     (when active
       (when listening
-        ;; Section 2: Pairing (5-min single-use code + crisp inline PNG QR)
-        (add-line "Pairing" "magit-section-heading")
-        (if (not (equal? pair-code ""))
-            (begin
-              (add-line (string-append "  Code:        " pair-code
-                                       "  (single-use, expires in " (int->string pair-ttl) "s)")
-                        "magit-label-new")
-              (add-line (string-append "  URI:         " pair-uri) "magit-branch")
-              (set! qr-line (add-line "  QR Code:     [y] copy URI   [r] revoke" "comment")))
-            (add-line "  Press [p] to generate a 5-min pairing code + QR (auto-copies URI)." "comment"))
-        (add-line "" #f))
-
-      ;; Section 3: Access & Sharing
-      (add-line "Access & Sharing" "magit-section-heading")
-      (if is-tailscale
-          (begin
-            (add-line (string-append "  Policy:      " auth-policy
-                                     (cond
-                                       ((and (equal? auth-policy "owner-only")
-                                             (not (equal? owner-login "")))
-                                        (string-append "  (only " owner-login " — other tailnet users blocked)"))
-                                       ((equal? auth-policy "owner-only")
-                                        "  (only your Tailscale user — other tailnet users blocked)")
-                                       (else "")))
-                      #f)
-            (when (not (equal? allowlist ""))
-              (add-line (string-append "  Allowlist:   " allowlist) #f)))
-          (add-line "  Auth:        Bearer token (granted via single-use pairing code)" #f))
-      (add-line (string-append "  Buffers:     " (int->string shared-n) " shared, "
-                               (int->string excl-n) " private/excluded")
-                #f)
-      (add-line
-        (if is-tailscale
-            "  Actions:     [A] cycle policy   [L] allowlist   [S] share buffer   [H] hide buffer"
-            "  Actions:     [S] share buffer   [H] hide buffer")
-        "comment")
-      (add-line "" #f)
-
+        (set! qr-line
+              (multiplexer--render-pairing
+                add-line
+                (multiplexer--get st "pairing-code" "")
+                (multiplexer--get st "pairing-uri" "")
+                (multiplexer--get st "pairing-ttl" 0))))
+      (multiplexer--render-access
+        add-line is-tailscale
+        (multiplexer--get cfg "auth-policy" "owner-only")
+        (multiplexer--get st "owner-login" "")
+        (multiplexer--get cfg "allowlist" "")
+        (multiplexer--get st "shared-count" 0)
+        (multiplexer--get st "excluded-count" 0))
       (when listening
-        ;; Section 4: Connected Clients
-        (add-line (string-append "Connected Clients (" (int->string (length clients)) ")")
-                  "magit-section-heading")
-        (if (null? clients)
-            (add-line "  (none)" "comment")
-            (for-each
-              (lambda (cl)
-                (let* ((cid (nth cl 0))
-                       (who (nth cl 1))
-                       (dev (nth cl 2))
-                       (acc (nth cl 3))
-                       (row (add-line (string-append "  #" (int->string cid) "  " who
-                                                     "  (" dev ")  [" acc "]   [K] kick")
-                                      #f)))
-                  (multiplexer--record-action! row 'client cid)))
-              clients))
-        (add-line "" #f)))
+        (multiplexer--render-clients add-line (multiplexer--get st "clients" '()))))
 
-    ;; Section 4b: Persistent Paired Devices (survive restarts)
     (when (or active (not (null? paired-devices)))
-      (add-line (string-append "Paired Devices (" (int->string (length paired-devices)) ")")
-                "magit-section-heading")
-      (if (null? paired-devices)
-          (add-line "  (none)" "comment")
-          (for-each
-            (lambda (dev)
-              (let* ((did (nth dev 0))
-                     (dname (nth dev 1))
-                     (dacc (nth dev 2))
-                     (short-id (if (> (string-length did) 8) (substring did 0 8) did))
-                     (row (add-line (string-append "  " dname "  [" dacc "]  id:" short-id "   [R] revoke")
-                                    #f)))
-                (multiplexer--record-action! row 'paired-token did)))
-            paired-devices))
-      (add-line "" #f))
+      (multiplexer--render-paired-devices add-line paired-devices))
 
-    ;; Section 5: Connected & Saved Remote Hosts
-    (add-line (string-append "Remote Hosts (" (int->string (length connected)) " connected, "
-                             (int->string (length saved)) " saved)")
-              "magit-section-heading")
-    (for-each
-      (lambda (h)
-        (let* ((alias (nth h 0))
-               (hurl (nth h 1))
-               (is-up (nth h 2))
-               (nbuf (nth h 4))
-               (err (nth h 5))
-               (is-focused (equal? alias focused-host))
-               (focus-hint (if is-focused "[f] unfocus" "[f] focus"))
-               (badge (if is-focused " [FOCUSED]" ""))
-               (status (cond (is-up (string-append "connected, " (int->string nbuf) " buffers — [RET] buffers  " focus-hint "  [d] disconnect  [D] forget"))
-                             ((equal? err "") "connecting…")
-                             (else (string-append "reconnecting: " err))))
-               (row (add-line (string-append "  * " alias badge "  " hurl "  (" status ")")
-                              (if is-up "magit-label-new" "diagnostic-warning"))))
-          (multiplexer--record-action! row 'connected alias)))
-      connected)
-    (for-each
-      (lambda (h)
-        (let* ((alias (nth h 0))
-               (hurl (nth h 1))
-               (already (any? (lambda (c) (equal? (nth c 0) alias)) connected)))
-          (when (not already)
-            (let ((row (add-line (string-append "    " alias "  " hurl "  (saved — [RET] connect, [D] forget)")
-                                 "comment")))
-              (multiplexer--record-action! row 'saved h)))))
-      saved)
-    (when (and (null? connected) (null? saved))
-      (add-line "  No remote hosts yet. Press [a] to paste a macros+pair:// URI or host URL." "comment"))
+    (multiplexer--render-remote-hosts add-line connected saved focused-host)
 
     ;; Render into *multiplexer* (clears stale inline images) and attach crisp PNG QR if active.
     (let ((text (string-join (reverse lines) "\n"))

@@ -339,27 +339,20 @@
                      (ef--st 'view))))
     (if (null? ids)
         (message "feeds: nothing unread in this view")
-        (begin
-          (ef--st! 'confirm
-                   (lambda ()
-                     (for-each
-                      (lambda (id)
-                        (let ((e (hash-try-get (ef--st 'db) id)))
-                          (ef--st! 'db (hash-insert (ef--st 'db) id
-                                                    (hash-insert e 'tags
-                                                                 (filter (lambda (t) (not (equal? t "unread")))
-                                                                         (hash-try-get e 'tags)))))))
-                      ids)
-                     (ef--db-save)
-                     (ef--search-render #f 'keep)
-                     (message (string-append "feeds: marked " (number->string (length ids)) " read"))))
-          (y-or-n-p (string-append "Mark " (number->string (length ids)) " entries read? ")
-                    'feeds--confirm-yes)))))
-
-(define (feeds--confirm-yes ans)
-  (let ((t (ef--st 'confirm)))
-    (ef--st! 'confirm #f)
-    (when (and t (equal? ans "yes")) (t))))
+        (confirm-yes
+          (string-append "Mark " (number->string (length ids)) " entries read? ")
+          (lambda ()
+            (for-each
+             (lambda (id)
+               (let ((e (hash-try-get (ef--st 'db) id)))
+                 (ef--st! 'db (hash-insert (ef--st 'db) id
+                                           (hash-insert e 'tags
+                                                        (filter (lambda (t) (not (equal? t "unread")))
+                                                                (hash-try-get e 'tags)))))))
+             ids)
+            (ef--db-save)
+            (ef--search-render #f 'keep)
+            (message (string-append "feeds: marked " (number->string (length ids)) " read")))))))
 
 (define (feeds-search-refresh) (ef--search-render #t 'keep))
 

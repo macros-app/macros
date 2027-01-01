@@ -82,9 +82,22 @@
 ;; Call THUNK, first asking before it would overwrite an existing DEST.
 (define (dired-confirm-overwrite dest thunk)
   (if (file-exists? dest)
-      (y-or-n-p (string-append (basename dest) " already exists; overwrite?")
-                (callback->name (lambda (ans) (when (equal? ans "yes") (thunk)))))
+      (confirm-yes (string-append (basename dest) " already exists; overwrite?") thunk)
       (thunk)))
+
+;; Prompt to delete `marks`, running `rm -rf` on `(normalize-path p)` for each
+;; entry and calling `(on-done failed-marks)` with any entries that failed.
+(define (dired-delete-marked marks normalize-path on-done)
+  (if (null? marks)
+      (message "No files marked (mark with d)")
+      (confirm-yes
+        (string-append "Delete " (int->string (length marks)) " marked file(s)?")
+        (lambda ()
+          ;; dired-run echoes each failure; only a clean run says "Deleted".
+          (let ((failed (filter (lambda (p) (not (dired-run "rm" (list "-rf" (normalize-path p)))))
+                                marks)))
+            (on-done failed)
+            (when (null? failed) (message "Deleted")))))))
 
 ;; PATH with a moved OLD prefix (the file itself, or anything under it when it's
 ;; a directory) replaced by NEW; PATH unchanged otherwise. A trailing "/" is kept.
@@ -172,18 +185,11 @@
       (next-line))))
 
 (define (dired-do-delete)
-  (if (null? *dired-marks*)
-      (message "No files marked (mark with d)")
-      (y-or-n-p (string-append "Delete " (int->string (length *dired-marks*)) " marked file(s)?")
-                'dired-delete-confirmed)))
-(define (dired-delete-confirmed ans)
-  (when (equal? ans "yes")
-    ;; dired-run echoes each failure; only a clean run says "Deleted".
-    (let ((failed (filter (lambda (p) (not (dired-run "rm" (list "-rf" p))))
-                          *dired-marks*)))
+  (dired-delete-marked *dired-marks*
+    (lambda (p) p)
+    (lambda (failed)
       (set! *dired-marks* failed)
-      (dired-render)
-      (when (null? failed) (message "Deleted")))))
+      (dired-render))))
 
 ;; P was renamed to DEST: a mark on it (or on anything under it) follows it.
 (define (dired-moved p dest)

@@ -21,13 +21,7 @@
 ;; Show `name` (rendered from `text`) in a window below the current one,
 ;; leaving focus where it was; a window already showing it is refreshed in place.
 (define (shell-command--display name mode text)
-  (if (>= (get-buffer-window name) 0)
-      (render-buffer name mode text '())
-      (let ((orig (selected-window)))
-        (split-window-below)
-        (other-window)
-        (render-buffer name mode text '())
-        (select-window orig))))
+  (display-buffer-below name mode text '()))
 
 ;; `out` without its final newline (echo-area display).
 (define (shell-command--chomp out)

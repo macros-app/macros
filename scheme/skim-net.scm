@@ -159,15 +159,10 @@
          (c (regexp-captures "filename\\*?=(?:UTF-8'')?\"?([^\";]+)" cd))
          (name (url-decode (if (null? c) (skim--url-last-segment (skim--strip-query url)) (nth c 1))))
          (path (skim--download-path name)))
-    (skim--st! 'confirm (lambda () (write-file-hex path hex) (message (string-append "skim: saved " path))))
-    (y-or-n-p (string-append "skim: " (or (skim--header headers "content-type") "file")
-                             " — save to " path "? ")
-              'skim--confirm-yes)))
-
-(define (skim--confirm-yes ans)
-  (let ((t (skim--st 'confirm)))
-    (skim--st! 'confirm #f)
-    (when (and t (equal? ans "yes")) (t))))
+    (confirm-yes
+      (string-append "skim: " (or (skim--header headers "content-type") "file")
+                     " — save to " path "? ")
+      (lambda () (write-file-hex path hex) (message (string-append "skim: saved " path))))))
 
 (define (skim--on-download payload)
   (let* ((r (skim--parse-full payload)))

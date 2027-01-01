@@ -68,8 +68,7 @@
           (org--slice grid (- first 1) (- (length grid) 1)))))
 
 ;; Integers 0..n-1.
-(define (org-plot--range n)
-  (let loop ((i (- n 1)) (acc '())) (if (< i 0) acc (loop (- i 1) (cons i acc)))))
+(define (org-plot--range n) (range n))
 
 ;; Default deps: every column but `ind` that has a number in it.
 (define (org-plot--default-deps rows ncols ind)

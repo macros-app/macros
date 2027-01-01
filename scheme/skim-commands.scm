@@ -198,9 +198,9 @@
       ((not u) #t)
       ((not (null? (regexp-captures "(?i)^(https?|mailto):" u))) (skim--open-external u))
       (else
-       (skim--st! 'confirm (lambda () (skim--open-external u)))
-       (y-or-n-p (string-append "skim: open " (skim--display-url u) " with another application? ")
-                 'skim--confirm-yes)))))
+       (confirm-yes
+         (string-append "skim: open " (skim--display-url u) " with another application? ")
+         (lambda () (skim--open-external u)))))))
 
 (define (skim--open-external u)
   (open-url u)

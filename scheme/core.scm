@@ -114,8 +114,7 @@
           (loop (cdr xs) (if v (cons v acc) acc))))))
 
 ;; Drop the first `n` elements of `lst` (empty list if `n >= (length lst)`).
-(define (list-drop lst n)
-  (if (or (<= n 0) (null? lst)) lst (list-drop (cdr lst) (- n 1))))
+(define (list-drop lst n) (drop lst n))
 
 ;; Sublist of `lst` covering indices `[start, end)` (clamped safely).
 (define (list-slice lst start end)
@@ -1224,6 +1223,25 @@
 (define (find-file-goto-line path line0)
   (open-file path)
   (goto-when-visiting "" path line0 0))
+
+;; Ask `prompt` via `y-or-n-p` and invoke zero-arg `thunk` only if answered
+;; `"yes"`, releasing the one-shot callback registration immediately.
+(define (confirm-yes prompt thunk)
+  (y-or-n-p prompt
+            (callback->name-once
+              (lambda (ans) (when (equal? ans "yes") (thunk))))))
+
+;; Show `name` (rendered in `mode` with `text` and `faces`) in a bottom split
+;; without stealing focus from the current window; if already visible in a
+;; window, refresh it in place.
+(define (display-buffer-below name mode text faces)
+  (if (>= (get-buffer-window name) 0)
+      (render-buffer name mode text faces)
+      (let ((orig (selected-window)))
+        (split-window-below)
+        (other-window)
+        (render-buffer name mode text faces)
+        (select-window orig))))
 
 ;; ~/.config/macros, resolved in Rust (a per-engine temp dir under `cargo test`).
 (define (persistence-dir) (persistence-directory))

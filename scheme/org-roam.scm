@@ -404,7 +404,7 @@
 
 (define (org-roam-backlinks-visit)
   (let ((t (alist-ref *org-roam-backlink-targets* (buffer-line))))
-    (when t (open-file (car t)) (goto-when-visiting "" (car t) (cdr t) 0))))
+    (when t (find-file-goto-line (car t) (cdr t)))))
 
 ;; ===========================================================================
 ;; Graph view (graphviz → inline image)
@@ -720,4 +720,4 @@
 ;; *org-roam-unlinked* reuses the backlinks keymap; map RET to its visitor.
 (define-command (org-roam-unlinked-visit)
   (let ((t (alist-ref *org-roam-unlinked-targets* (buffer-line))))
-    (when t (open-file (car t)) (goto-when-visiting "" (car t) (cdr t) 0))))
+    (when t (find-file-goto-line (car t) (cdr t)))))

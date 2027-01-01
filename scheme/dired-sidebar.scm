@@ -435,19 +435,11 @@
       (next-line))))
 
 (define (dired-sidebar-do-delete)
-  (if (null? *dired-sidebar-marks*)
-      (message "No files marked (mark with d)")
-      (y-or-n-p (string-append "Delete " (int->string (length *dired-sidebar-marks*)) " marked file(s)?")
-                'dired-sidebar-delete-confirmed)))
-(define (dired-sidebar-delete-confirmed ans)
-  (when (equal? ans "yes")
-    ;; dired-run echoes each failure; only a clean run says "Deleted".
-    (let ((failed (filter (lambda (p)
-                            (not (dired-run "rm" (list "-rf" (strip-trailing-slash p)))))
-                          *dired-sidebar-marks*)))
+  (dired-delete-marked *dired-sidebar-marks*
+    strip-trailing-slash
+    (lambda (failed)
       (set! *dired-sidebar-marks* failed)
-      (dired-sidebar-render)
-      (when (null? failed) (message "Deleted")))))
+      (dired-sidebar-render))))
 
 ;; --- rename / copy / mkdir --------------------------------------------------
 ;; SRC was renamed to DEST: marks and open subdirectories follow it.

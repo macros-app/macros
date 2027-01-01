@@ -546,7 +546,7 @@
 (define (org-agenda-visit)
   (let ((t (alist-ref *org-agenda-targets* (buffer-line))))
     ;; open-file is async: jump once the file's buffer is current.
-    (when t (open-file (car t)) (goto-when-visiting "" (car t) (cdr t) 0))))
+    (when t (find-file-goto-line (car t) (cdr t)))))
 
 ;; C-c c — capture a TODO headline, appended to the capture file on disk.
 (define *org-capture-target* #f)
