@@ -227,7 +227,9 @@
          ;; each join, top-down: (eol first-non-blank-of-next-line separator)
          (spots (let loop ((pos (point)) (k joins) (acc '()))
                   (let ((e (line-end-pos pos)))
-                    (if (or (<= k 0) (>= e mx))
+                    ;; Require a next line after `e`: a trailing newline at EOF
+                    ;; (`(+ e 1) == mx`) has nothing below it to join.
+                    (if (or (<= k 0) (>= (+ e 1) mx))
                         (reverse acc)
                         (let ((i (let skip ((i (+ e 1)))
                                    (if (and (< i mx) (evil-blank-pos? i)) (skip (+ i 1)) i))))
@@ -285,7 +287,7 @@
 ;; newline, keeping the next line's indentation.
 (define (evil-join-line-no-space)
   (let* ((b (line-bounds)) (e (cadr b)))
-    (when (< e (point-max)) (delete-region e (+ e 1)))))
+    (when (< (+ e 1) (point-max)) (delete-region e (+ e 1)))))
 
 ;; --- visual p — paste over the selection ---------------------------------------
 ;; Replace the selection with the register: delete WITHOUT touching the kill

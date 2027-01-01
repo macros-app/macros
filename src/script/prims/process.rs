@@ -188,22 +188,27 @@ pub(in crate::script) fn register(reg: &mut Registrar, ctx: &EngineShared) {
             },
         );
         let q = queue.clone();
+        // `(terminal-prev-prompt)` — jump to the previous OSC 133 shell prompt in the active terminal.
         reg.register_fn("terminal-prev-prompt", move || {
             q.push(EditorCommand::TerminalPrevPrompt);
         });
         let q = queue.clone();
+        // `(terminal-next-prompt)` — jump to the next OSC 133 shell prompt in the active terminal.
         reg.register_fn("terminal-next-prompt", move || {
             q.push(EditorCommand::TerminalNextPrompt);
         });
         let q = queue.clone();
+        // `(terminal-copy-last-output)` — copy the last OSC 133 command's output to the clipboard.
         reg.register_fn("terminal-copy-last-output", move || {
             q.push(EditorCommand::TerminalCopyLastOutput);
         });
         let q = queue.clone();
+        // `(terminal-open-last-output)` — open the last OSC 133 command's output in a `*Term Output*` buffer.
         reg.register_fn("terminal-open-last-output", move || {
             q.push(EditorCommand::TerminalOpenLastOutput);
         });
         let q = queue.clone();
+        // `(terminal-search)` — start interactive search over the active terminal's scrollback.
         reg.register_fn("terminal-search", move || {
             q.push(EditorCommand::TerminalSearch);
         });
