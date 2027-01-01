@@ -2598,4 +2598,68 @@ mod search_replace_tests {
         let e_target = value(&e, r#"(avy--targets "é" 0 10)"#);
         assert_eq!(e_target, format!("({})", text.find('é').unwrap()));
     }
+
+    #[test]
+    fn evil_word_objects_and_search_handle_utf8_and_narrowing() {
+        let (e, _rx) = ScriptEngine::new();
+        e.eval(include_str!("../../../scheme/core.scm")).unwrap();
+        e.eval(include_str!("../../../scheme/evil-motions.scm"))
+            .unwrap();
+        e.eval(include_str!("../../../scheme/evil-operators.scm"))
+            .unwrap();
+
+        let text = "café naïve 🚀 αβγ\n";
+        let cafe_len = "café".len(); // 5 bytes (é is 2 bytes)
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(text),
+            point: 0,
+            ..Default::default()
+        });
+        assert_eq!(
+            value(&e, "(evil-object-word #t)"),
+            format!("(0 . {cafe_len})")
+        );
+        assert_eq!(
+            value(&e, "(evil-object-word #f)"),
+            format!("(0 . {})", cafe_len + 1)
+        );
+        assert_eq!(
+            value(&e, "(evil-word-at-point)"),
+            format!("(0 . {cafe_len})")
+        );
+
+        // Point on the rocket emoji selects the 4-byte emoji as a single punct run,
+        // and `*` skips past the emoji to find the Greek word αβγ.
+        let rocket = text.find('🚀').unwrap();
+        let greek = text.find("αβγ").unwrap();
+        let greek_end = greek + "αβγ".len();
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(text),
+            point: rocket,
+            ..Default::default()
+        });
+        assert_eq!(
+            value(&e, "(evil-object-word #t)"),
+            format!("({rocket} . {})", rocket + '🚀'.len_utf8())
+        );
+        assert_eq!(
+            value(&e, "(evil-word-at-point)"),
+            format!("({greek} . {greek_end})")
+        );
+
+        // `evil-object-pair` respects buffer narrowing (ignores parens before point-min).
+        let nar_text = "(outer (inner))";
+        let inner_start = nar_text.find("(inner)").unwrap();
+        let inner_end = inner_start + "(inner)".len();
+        e.set_snapshot(EditorSnapshot {
+            text: Rope::from_str(nar_text),
+            point: inner_start + 1,
+            narrow: Some((inner_start, inner_end)),
+            ..Default::default()
+        });
+        assert_eq!(
+            value(&e, r#"(evil-object-pair "(" ")" #f)"#),
+            format!("({inner_start} . {inner_end})")
+        );
+    }
 }
