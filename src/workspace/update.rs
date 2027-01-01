@@ -16,6 +16,22 @@ pub(super) enum UpdatePhase {
     Ready,
 }
 
+impl UpdatePhase {
+    /// Leading icon path, pill copy, and whether clicking the pill triggers an
+    /// action in this phase.
+    fn pill_presentation(&self) -> (&'static str, SharedString, bool) {
+        match self {
+            UpdatePhase::Available => ("icons/download.svg", "Update available".into(), true),
+            UpdatePhase::Downloading { percent } => (
+                "icons/download.svg",
+                format!("Downloading {percent}%").into(),
+                false,
+            ),
+            UpdatePhase::Ready => ("icons/rotate-cw.svg", "Restart to update".into(), true),
+        }
+    }
+}
+
 /// The state behind the title-bar update pill: the resolved release plus the
 /// phase its click cycles through.
 #[derive(Clone)]
@@ -349,12 +365,12 @@ impl Workspace {
     }
 
     /// The update pill that sits on the right of the title bar. `None` when no
-    /// update has been found. Its label and interactivity track the phase:
-    /// available (click to download), downloading (a live percent ticker, inert),
-    /// and ready (click to restart). The download/restart click is wired to
-    /// [`on_update_pill_click`]; a trailing `✕` dismisses the pill for this run
-    /// (the launch check resurfaces it on the next start while the update is
-    /// still pending).
+    /// update has been found. Its icon, label, and interactivity track the
+    /// phase: available (click to download), downloading (a live percent
+    /// ticker, inert), and ready (click to restart). The download/restart click
+    /// is wired to [`on_update_pill_click`]; a trailing `icons/x.svg` button
+    /// dismisses the pill for this run (the launch check resurfaces it on the
+    /// next start while the update is still pending).
     pub(super) fn render_update_pill(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let status = self.update_status.clone()?;
         let theme = cx.global::<Theme>();
@@ -364,26 +380,35 @@ impl Workspace {
         let panel_bg = theme.title_bar_pill_bg();
         let pill_border = theme.title_bar_pill_border();
 
-        // The label, plus whether a click does anything in this phase.
-        let (label, interactive): (SharedString, bool) = match &status.phase {
-            UpdatePhase::Available => ("Update available — click to download".into(), true),
-            UpdatePhase::Downloading { percent } => {
-                (format!("Downloading… {percent}%").into(), false)
-            }
-            UpdatePhase::Ready => ("Restart to update".into(), true),
-        };
-        // Ready stands out (accent border); downloading is muted.
-        let border = if matches!(status.phase, UpdatePhase::Ready) {
+        let (icon_path, label, interactive) = status.phase.pill_presentation();
+        // Ready stands out (accent border + icon); downloading is muted.
+        let is_ready = matches!(status.phase, UpdatePhase::Ready);
+        let border = if is_ready { accent } else { pill_border };
+        let icon_color = if is_ready {
             accent
+        } else if interactive {
+            foreground.opacity(0.75)
         } else {
-            pill_border
+            dim
         };
 
-        // The label is its own click target (download / restart) so the trailing
-        // ✕ can dismiss independently of it.
-        let mut label_el = div().child(label);
+        // The icon + label share one click target (download / restart) so the
+        // trailing close button can dismiss independently of it.
+        let mut action_el = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                gpui::svg()
+                    .path(icon_path)
+                    .size(px(13.))
+                    .flex_none()
+                    .text_color(icon_color),
+            )
+            .child(label);
         if interactive {
-            label_el = label_el
+            action_el = action_el
                 .cursor(gpui::CursorStyle::PointingHand)
                 .on_mouse_down(
                     gpui::MouseButton::Left,
@@ -394,13 +419,31 @@ impl Workspace {
                 );
         }
 
-        // The dismiss ✕: hides the pill for this run. The launch check resurfaces
-        // it next time the app starts and finds the update still pending.
+        // The dismiss button: hides the pill for this run. The launch check
+        // resurfaces it next time the app starts and finds the update still
+        // pending. Uses the bundled SVG instead of a Unicode glyph so Parley's
+        // font fallback can't substitute a broken glyph.
+        let close_group: SharedString = "titlebar-update-pill-close".into();
+        let close_hover_bg = foreground.opacity(0.10);
         let close = div()
-            .pl_1()
+            .id("titlebar-update-pill-close")
+            .group(close_group.clone())
+            .size(px(16.))
+            .rounded(px(4.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
             .cursor(gpui::CursorStyle::PointingHand)
-            .text_color(dim)
-            .child(SharedString::from("✕"))
+            .hover(move |style| style.bg(close_hover_bg))
+            .child(
+                gpui::svg()
+                    .path("icons/x.svg")
+                    .size(px(10.))
+                    .flex_none()
+                    .text_color(dim)
+                    .group_hover(close_group, move |style| style.text_color(foreground)),
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
@@ -452,9 +495,10 @@ impl Workspace {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .h(px(28.))
-            .px(px(10.))
+            .pl(px(9.))
+            .pr(px(6.))
             .bg(pill_fill)
             .border_1()
             .border_color(border)
@@ -464,7 +508,7 @@ impl Workspace {
             .text_size(px(12.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(if interactive { foreground } else { dim })
-            .child(label_el)
+            .child(action_el)
             .child(close);
 
         // Sits at the right end of the title bar's flex row, vertically
@@ -480,5 +524,29 @@ impl Workspace {
                 .child(pill)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpdatePhase;
+
+    #[test]
+    fn pill_presentation_matches_phase() {
+        let (icon, label, interactive) = UpdatePhase::Available.pill_presentation();
+        assert_eq!(icon, "icons/download.svg");
+        assert_eq!(label.as_ref(), "Update available");
+        assert!(interactive);
+
+        let (icon, label, interactive) =
+            (UpdatePhase::Downloading { percent: 42 }).pill_presentation();
+        assert_eq!(icon, "icons/download.svg");
+        assert_eq!(label.as_ref(), "Downloading 42%");
+        assert!(!interactive);
+
+        let (icon, label, interactive) = UpdatePhase::Ready.pill_presentation();
+        assert_eq!(icon, "icons/rotate-cw.svg");
+        assert_eq!(label.as_ref(), "Restart to update");
+        assert!(interactive);
     }
 }
