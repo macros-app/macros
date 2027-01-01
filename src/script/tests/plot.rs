@@ -50,6 +50,21 @@ mod plot_tests {
             value(&e, "(plot-sparkline-string (list 0 1 2 3 4 5 6 7))"),
             r#""▁▂▃▄▅▆▇█""#
         );
+        // Primitive auto-ranges when lo/hi are #f, and supports partial bounds.
+        assert_eq!(
+            value(&e, "(textplot-sparkline '(1 3 2 5 4 8) #f #f)"),
+            r#""▁▃▂▅▄█""#
+        );
+        assert_eq!(
+            value(&e, "(textplot-sparkline '(1 3 2 5 4 8) 0 #f)"),
+            r#""▂▄▃▅▅█""#
+        );
+        assert_eq!(
+            value(&e, "(textplot-sparkline '(1 3 2 5 4 8) #f 16)"),
+            r#""▁▂▁▃▂▄""#
+        );
+        assert_eq!(value(&e, "(textplot-sparkline '() #f #f)"), r#""""#);
+        assert_eq!(value(&e, "(textplot-sparkline '(5 5 5) #f #f)"), r#""▄▄▄""#);
         assert_eq!(
             value(&e, "(plot-sparkline (list 1 2) 'face \"x\")"),
             r#"(("▁█" ((0 6 "x"))))"#

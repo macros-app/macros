@@ -227,7 +227,8 @@ const TOOLS: &[Tool] = &[
             json!({
                 "type": "object",
                 "properties": {
-                    "buffer": {"type": "string", "description": "Buffer name; omit for the current buffer."},
+                    "buffer": {"type": "string", "description": "Buffer name; omit for the current buffer (cannot be combined with terminal_id)."},
+                    "terminal_id": {"type": "integer", "minimum": 0, "description": "Embedded terminal ID (from workspace_layout or $MACROS_TERM_ID) to read its live scrollback even when its title/buffer name changes."},
                     "start_line": {"type": "integer", "minimum": 0, "description": "First line, 0-based."},
                     "end_line": {"type": "integer", "minimum": 0, "description": "End line, exclusive."},
                     "tail_lines": {"type": "integer", "minimum": 1, "description": "Return only the last N lines/rows (cannot be combined with start_line or end_line)."},
@@ -629,6 +630,8 @@ struct BufferTextArgs {
     #[serde(default, deserialize_with = "lenient")]
     buffer: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    terminal_id: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
     start_line: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
     end_line: Option<u64>,
@@ -640,6 +643,9 @@ struct BufferTextArgs {
 
 fn buffer_text_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     let args: BufferTextArgs = parse_args(args);
+    if args.buffer.is_some() && args.terminal_id.is_some() {
+        return ("`buffer` and `terminal_id` cannot be combined".into(), true);
+    }
     if args.tail_lines.is_some() && (args.start_line.is_some() || args.end_line.is_some()) {
         return (
             "`tail_lines` cannot be combined with `start_line` or `end_line`".into(),
@@ -660,6 +666,7 @@ fn buffer_text_tool(args: &Value, backend: &dyn Backend) -> (String, bool) {
     };
     reply(backend.buffer_text(
         args.buffer.as_deref(),
+        args.terminal_id,
         lines,
         tail_lines,
         args.faces.unwrap_or(false),

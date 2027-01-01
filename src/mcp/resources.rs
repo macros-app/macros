@@ -103,7 +103,7 @@ pub(super) fn read_resource(
                     return Err((RESOURCE_NOT_FOUND_CODE, format!("unknown resource: {uri}")));
                 }
                 backend
-                    .buffer_text(Some(&name), None, None, false)
+                    .buffer_text(Some(&name), None, None, None, false)
                     .map(|text| ("text/plain", text))
                     .map_err(|e| (RESOURCE_NOT_FOUND_CODE, e))
             } else {

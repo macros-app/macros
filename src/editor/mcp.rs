@@ -23,6 +23,7 @@ pub(crate) enum McpRequest {
     Apply(Vec<EditorCommand>, Sender<Vec<String>>),
     BufferText {
         name: Option<String>,
+        terminal_id: Option<u64>,
         lines: Option<(usize, usize)>,
         tail_lines: Option<usize>,
         faces: bool,
@@ -159,12 +160,14 @@ impl Backend for EditorBackend {
     fn buffer_text(
         &self,
         name: Option<&str>,
+        terminal_id: Option<u64>,
         lines: Option<(usize, usize)>,
         tail_lines: Option<usize>,
         faces: bool,
     ) -> Result<String, String> {
         self.ask(|reply| McpRequest::BufferText {
             name: name.map(str::to_string),
+            terminal_id,
             lines,
             tail_lines,
             faces,
@@ -734,14 +737,25 @@ impl Editor {
             }
             McpRequest::BufferText {
                 name,
+                terminal_id,
                 lines,
                 tail_lines,
                 faces,
                 reply,
             } => {
                 let theme = cx.global::<crate::theme::Theme>();
+                let resolved_name = match terminal_id {
+                    Some(tid) => match self.terminals.get(&tid) {
+                        Some(t) => Some(t.buffer_name.clone()),
+                        None => {
+                            let _ = reply.send(Err(format!("no terminal #{tid}")));
+                            return;
+                        }
+                    },
+                    None => name,
+                };
                 let _ = reply.send(self.mcp_buffer_text_with_theme(
-                    name.as_deref(),
+                    resolved_name.as_deref(),
                     lines,
                     tail_lines,
                     faces,
@@ -1820,7 +1834,16 @@ impl Editor {
         let buffer = &doc.buffer;
         let term = self.terminals.values().find(|t| t.buffer_name == doc.name);
         let term_full = term.map(|t| t.full_text());
-        let total = if let Some(ref full) = term_full {
+        let total = if let Some(h) = doc.hex.as_deref() {
+            let len = h.data.len();
+            if len == 0 {
+                0
+            } else {
+                len.div_ceil(h.view.row_width())
+            }
+        } else if let Some(g) = doc.grid.as_deref() {
+            g.used().0
+        } else if let Some(ref full) = term_full {
             full.split('\n').count()
         } else {
             buffer.line_count()
@@ -2462,12 +2485,24 @@ mod tests {
             // The request carries the same answer back.
             let reply = ask(e, cx, |reply| McpRequest::BufferText {
                 name: Some("second.txt".into()),
+                terminal_id: None,
                 lines: None,
                 tail_lines: None,
                 faces: false,
                 reply,
             });
             assert!(reply.unwrap().ends_with("---\nsecond\n"));
+
+            // Unknown terminal_id reports a clean error.
+            let missing_term = ask(e, cx, |reply| McpRequest::BufferText {
+                name: None,
+                terminal_id: Some(999),
+                lines: None,
+                tail_lines: None,
+                faces: false,
+                reply,
+            });
+            assert_eq!(missing_term, Err("no terminal #999".into()));
         });
     }
 
@@ -2672,7 +2707,7 @@ mod tests {
             e.active.hex = Some(Box::new(super::super::hexbuf::HexDoc::new(bytes)));
 
             let full = e.mcp_buffer_text(None, None, None, false).unwrap();
-            assert!(full.contains("bytes: 42"), "{full}");
+            assert!(full.contains("lines: 3  bytes: 42"), "{full}");
             assert!(full.contains("hex: 42 bytes  row_width: 16"), "{full}");
             assert!(
                 full.contains(

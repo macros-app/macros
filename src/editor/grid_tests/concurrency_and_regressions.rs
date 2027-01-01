@@ -15,6 +15,7 @@ fn mcp_buffer_text_shows_a_grid(cx: &mut TestAppContext) {
         e.mcp_buffer_text(None, None, None, true).unwrap()
     });
     for want in [
+        "lines: 4  bytes: 0",
         "grid: 4 rows x 2 columns, header row: yes",
         "cursor: B2 (row 1, column 1, 0-based)  selection: A2:B2",
         "---\n\tA\tB\n1\titem\tn\n2\tx\\ty\t1\n3\tb\t2\n4\ttotal\t3\n",

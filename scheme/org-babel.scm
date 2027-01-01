@@ -55,12 +55,13 @@
 ;; ===========================================================================
 
 (define (org--run-src lang body)
-  (let ((cmd (cond ((or (equal? lang "sh") (equal? lang "bash") (equal? lang "shell")) (list "bash"))
-                   ((or (equal? lang "python") (equal? lang "python3")) (list "python3"))
-                   ((equal? lang "ruby") (list "ruby"))
-                   ((or (equal? lang "js") (equal? lang "javascript") (equal? lang "node")) (list "node"))
-                   (else #f))))
-    (cond ((or (equal? lang "scheme") (equal? lang "steel")) (org--run-scheme body))
+  (let* ((key (string-downcase lang))
+         (cmd (cond ((or (equal? key "sh") (equal? key "bash") (equal? key "shell")) (list "bash"))
+                    ((or (equal? key "python") (equal? key "python3")) (list "python3"))
+                    ((equal? key "ruby") (list "ruby"))
+                    ((or (equal? key "js") (equal? key "javascript") (equal? key "node")) (list "node"))
+                    (else #f))))
+    (cond ((or (equal? key "scheme") (equal? key "steel")) (org--run-scheme body))
           ((not cmd) (string-append "Unsupported src language: " lang))
           (else
            (let* ((res (call-process-full (car cmd) (cdr cmd) (string-append body "\n")))

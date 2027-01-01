@@ -222,6 +222,39 @@ fn heading_navigation_and_scheme_primitives_work(cx: &mut TestAppContext) {
         assert_eq!(p.parsed.headings.len(), 2);
         assert!(p.stats.words > 15);
     });
+
+    // Invalid focus / lens names leave the active setting unchanged and echo a helpful message.
+    ed.update(cx, |e, cx| {
+        e.run_script("(prose-set-focus \"bogus\")", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.active.prose.as_ref().unwrap().view.focus,
+            FocusMode::Paragraph
+        );
+        assert!(
+            e.messages.iter().any(|m| m.contains("Unknown focus mode")),
+            "expected unknown focus mode message, got {:?}",
+            e.messages.iter().collect::<Vec<_>>()
+        );
+    });
+
+    ed.update(cx, |e, cx| {
+        e.run_script("(prose-set-lens \"adverbs\")", cx);
+    });
+    settle(&ed, cx);
+    ed.read_with(cx, |e, _| {
+        assert_eq!(
+            e.active.prose.as_ref().unwrap().view.lens,
+            ProseLens::Rhythm
+        );
+        assert!(
+            e.messages.iter().any(|m| m.contains("Unknown prose lens")),
+            "expected unknown prose lens message, got {:?}",
+            e.messages.iter().collect::<Vec<_>>()
+        );
+    });
 }
 
 #[gpui::test]

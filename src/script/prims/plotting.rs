@@ -61,6 +61,8 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
             },
         );
         // `(textplot-sparkline values lo hi)` → one `▁…█` glyph per value.
+        // Passing `#f` for `lo` or `hi` auto-ranges that bound from the finite
+        // values in `values`.
         reg.register_fn(
             "textplot-sparkline",
             |values: SchemeValue, OptNum(lo): OptNum, OptNum(hi): OptNum| -> String {
@@ -69,7 +71,26 @@ pub(in crate::script) fn register(reg: &mut Registrar, _ctx: &EngineShared) {
                     .iter()
                     .map(|v| steel_f64(v).unwrap_or(f64::NAN))
                     .collect();
-                crate::textplot::sparkline(&values, lo.unwrap_or(0.0), hi.unwrap_or(0.0))
+                let lo = lo.unwrap_or_else(|| {
+                    values
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .fold(f64::INFINITY, f64::min)
+                });
+                let hi = hi.unwrap_or_else(|| {
+                    values
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .fold(f64::NEG_INFINITY, f64::max)
+                });
+                let (lo, hi) = if lo.is_finite() && hi.is_finite() {
+                    (lo, hi)
+                } else {
+                    (0.0, 0.0)
+                };
+                crate::textplot::sparkline(&values, lo, hi)
             },
         );
         // `(textplot-hbar value max width)` → bar glyphs at ⅛-cell resolution.

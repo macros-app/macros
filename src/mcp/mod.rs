@@ -237,12 +237,14 @@ pub trait Backend: Send + Sync + 'static {
     /// Evaluate Steel source in the live editor, applying any editor commands
     /// it queues.
     fn eval(&self, code: &str) -> EvalReport;
-    /// A buffer's text and state (the current buffer when `name` is None),
-    /// optionally just lines `start..end` (0-based, end-exclusive) or the last
-    /// `tail_lines`, and with overlay face spans.
+    /// A buffer's text and state (the current buffer when `name` and
+    /// `terminal_id` are both None), optionally just lines `start..end`
+    /// (0-based, end-exclusive) or the last `tail_lines`, and with overlay face
+    /// spans.
     fn buffer_text(
         &self,
         name: Option<&str>,
+        terminal_id: Option<u64>,
         lines: Option<(usize, usize)>,
         tail_lines: Option<usize>,
         faces: bool,
@@ -512,12 +514,18 @@ mod tests {
         fn buffer_text(
             &self,
             name: Option<&str>,
+            terminal_id: Option<u64>,
             lines: Option<(usize, usize)>,
             tail_lines: Option<usize>,
             faces: bool,
         ) -> Result<String, String> {
             if name == Some("missing") {
                 return Err("no buffer named \"missing\"".into());
+            }
+            if let Some(tid) = terminal_id {
+                return Ok(format!(
+                    "term#{tid} {name:?} {lines:?} {tail_lines:?} {faces}"
+                ));
             }
             Ok(format!("{name:?} {lines:?} {tail_lines:?} {faces}"))
         }
@@ -721,6 +729,21 @@ mod tests {
         );
         assert_eq!(text(&r), "Some(\"a\") None Some(20) false");
         assert_eq!(r["result"]["isError"], false);
+
+        // terminal_id routes directly and cannot be combined with buffer.
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "buffer_text", "arguments": {"terminal_id": 7, "tail_lines": 10}}),
+        );
+        assert_eq!(text(&r), "term#7 None None Some(10) false");
+        assert_eq!(r["result"]["isError"], false);
+        let r = call(
+            &fake,
+            "tools/call",
+            json!({"name": "buffer_text", "arguments": {"buffer": "a", "terminal_id": 7}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
 
         // tail_lines cannot be combined with start_line or end_line.
         let r = call(

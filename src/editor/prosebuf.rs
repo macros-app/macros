@@ -1176,12 +1176,28 @@ impl Editor {
                 if let Some(mode) = FocusMode::parse(&name) {
                     p.view.focus = mode;
                     self.echo(format!("Focus mode: {}", mode.as_str()), cx);
+                } else {
+                    self.echo(
+                        format!(
+                            "Unknown focus mode {:?} (expected off, sentence, or paragraph)",
+                            name.trim()
+                        ),
+                        cx,
+                    );
                 }
             }
             ProseOp::SetLens(name) => {
                 if let Some(lens) = ProseLens::parse(&name) {
                     p.view.lens = lens;
                     self.echo(format!("Prose lens: {}", lens.as_str()), cx);
+                } else {
+                    self.echo(
+                        format!(
+                            "Unknown prose lens {:?} (expected off, dialogue, rhythm, or echo)",
+                            name.trim()
+                        ),
+                        cx,
+                    );
                 }
             }
             ProseOp::SetWordGoal(goal) => {

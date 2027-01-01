@@ -1249,6 +1249,29 @@ mod scheme_audit_fixes {
     }
 
     #[test]
+    fn org_babel_accepts_uppercase_language_names() {
+        let text = "#+BEGIN_SRC SCHEME\n(+ 3 4)\n#+END_SRC\n";
+        let e = engine_at("a.org", "/tmp/a.org", text, 19, 1);
+        let cmds = e.eval("(org-babel-execute)").unwrap().commands;
+        assert!(
+            cmds.iter().any(|c| matches!(c,
+                EditorCommand::ReplaceRegion { text, .. }
+                    if text.contains("#+RESULTS:\n: 7"))),
+            "{cmds:?}"
+        );
+
+        let inline = "src_SCHEME{(+ 10 5)}\n";
+        let e2 = engine_at("a.org", "/tmp/a.org", inline, 0, 0);
+        let cmds2 = e2.eval("(org-babel-execute-inline)").unwrap().commands;
+        assert!(
+            cmds2.iter().any(|c| matches!(c,
+                EditorCommand::ReplaceRegion { text, .. }
+                    if text == " {{{results(15)}}}")),
+            "{cmds2:?}"
+        );
+    }
+
+    #[test]
     fn org_agenda_scan_and_tag_match() {
         let text =
             "* Notes :ref:\n* TODO t\n  DEADLINE: <2026-01-02 Fri> SCHEDULED: <2026-01-01 Thu>\n";
