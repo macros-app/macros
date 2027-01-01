@@ -285,6 +285,16 @@ fn normalize_code_lang(lang: &str) -> &str {
         "lua" => "lua",
         "rb" | "ruby" => "ruby",
         "java" => "java",
+        "swift" => "swift",
+        "cs" | "c#" | "csharp" => "csharp",
+        "kt" | "kts" | "kotlin" => "kotlin",
+        "php" => "php",
+        "docker" | "dockerfile" | "containerfile" => "dockerfile",
+        "make" | "mk" | "makefile" => "makefile",
+        "xml" | "svg" => "xml",
+        "proto" | "protobuf" => "protobuf",
+        "tf" | "terraform" | "hcl" => "hcl",
+        "fish" => "fish",
         other => other,
     }
 }

@@ -1430,13 +1430,15 @@ fn icon_from_filename_or_ext(path_or_name: &str) -> Option<TabIcon> {
             Some(TabIcon::Shell)
         }
         "dockerfile" | "containerfile" => Some(TabIcon::Docker),
-        "html" | "htm" | "xhtml" | "xml" | "plist" | "wxs" | "wxi" => Some(TabIcon::Html),
+        "html" | "htm" | "xhtml" | "xml" | "plist" | "csproj" | "xaml" | "wxs" | "wxi" => {
+            Some(TabIcon::Html)
+        }
         "css" | "scss" | "sass" | "less" => Some(TabIcon::Css),
         "json" | "jsonc" | "json5" => Some(TabIcon::Json),
         "yaml" | "yml" => Some(TabIcon::Yaml),
         "toml" => Some(TabIcon::Toml),
         "ini" | "cfg" | "conf" | "env" | "lock" | "properties" | "desktop" | "tf" | "tfvars"
-        | "hcl" | "nomad" => Some(TabIcon::Config),
+        | "hcl" | "nomad" | "mk" | "mak" => Some(TabIcon::Config),
         "sql" | "sqlite" | "db" => Some(TabIcon::Sql),
         "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdx" => Some(TabIcon::Markdown),
         "org" => Some(TabIcon::Org),

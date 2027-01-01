@@ -267,6 +267,8 @@ pub(super) fn face_for_capture(name: &str) -> Option<Face> {
             "text.literal" => Face::String,                // code fences / spans
             "text.uri" => Face::Constant,                  // link / image targets
             "text.reference" => Face::Variable,            // link labels
+            "text.danger" | "text.warning" => Face::Keyword, // diagnostics ($(error)/$(warning))
+            "text.note" => Face::Comment,                  // informational ($(info))
             _ => return None,
         },
         // The `@markup.*` family (nvim-treesitter's modern markup naming, used by

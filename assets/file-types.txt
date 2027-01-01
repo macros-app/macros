@@ -56,20 +56,26 @@ hxx
 rs
 go
 zig
+swift
 
 # JVM, .NET-adjacent, scripting
 java
+kt
+kts
+cs
 scala
 sc
 sbt
 py
 pyi
 rb
+php
 lua
 r
 sh
 bash
 zsh
+fish
 ps1
 psm1
 psd1
@@ -83,6 +89,13 @@ ts
 tsx
 html
 htm
+xml
+svg
+plist
+csproj
+xaml
+wxs
+wxi
 css
 json
 
@@ -97,6 +110,15 @@ exs
 yaml
 yml
 toml
+nix
+dockerfile
+containerfile
+mk
+mak
+proto
+hcl
+tf
+tfvars
 sql
 tex
 sty
