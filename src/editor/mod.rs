@@ -686,6 +686,7 @@ pub struct Editor {
     /// leak across a switch.
     active: Document,
     pub focus_handle: FocusHandle,
+    remote_scope: crate::remote::RemoteScope,
     pub script: ScriptEngine,
     /// Drains async script outcomes from the engine thread onto the foreground.
     script_task: Option<Task<()>>,
@@ -1861,7 +1862,8 @@ impl Editor {
                        # Movement: C-f/C-b/C-n/C-p, C-a/C-e, M-f/M-b\n\
                        # Kill/yank: C-k, C-w, M-w, C-y; mark: C-Space; undo: C-/\n\n";
 
-        let (script, mut script_outcomes) = ScriptEngine::new();
+        let remote_scope = crate::remote::RemoteScope::new();
+        let (script, mut script_outcomes) = ScriptEngine::new_with_remote_scope(remote_scope);
         let (anvil, mut anvil_outcomes) = AnvilEngine::new();
         let (term_events_tx, mut term_events_rx) =
             futures::channel::mpsc::unbounded::<(u64, TermEvent)>();
@@ -1882,6 +1884,7 @@ impl Editor {
                 ..blank_document("*scratch*".to_string(), None, welcome, modes)
             },
             focus_handle: cx.focus_handle(),
+            remote_scope,
             script,
             script_task: None,
             anvil,
@@ -2165,7 +2168,7 @@ impl Editor {
         .detach();
         // Remote-file status ("Connecting to host…", a failed background
         // listing) from whichever thread runs the ssh, into the echo area.
-        let mut remote_status = crate::remote::subscribe();
+        let mut remote_status = crate::remote::subscribe(remote_scope);
         cx.spawn(async move |this, cx| {
             while let Some(line) = remote_status.next().await {
                 if this.update(cx, |editor, cx| editor.echo(line, cx)).is_err() {
@@ -2420,7 +2423,7 @@ impl Editor {
 
     fn keyboard_quit(&mut self, cx: &mut Context<Self>) {
         // C-g also abandons a remote-file operation stuck on the network.
-        if crate::remote::cancel_all() > 0 {
+        if crate::remote::cancel(self.remote_scope) > 0 {
             self.echo("Quit (cancelled the remote operation)", cx);
         }
         if self.minibuffer.is_some() {

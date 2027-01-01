@@ -688,7 +688,9 @@ impl Editor {
         if let Some(remote) = crate::remote::parse_path(&path) {
             // Off the UI thread, like a remote visit; the buffer that asked
             // is found again by its file when the bytes arrive.
-            let read = crate::remote::spawn(move || crate::remote::read_for_buffer(&remote));
+            let read = crate::remote::spawn(self.remote_scope, move || {
+                crate::remote::read_for_buffer(&remote)
+            });
             cx.spawn(async move |this, cx| {
                 let result = read
                     .await

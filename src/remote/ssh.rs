@@ -1,5 +1,6 @@
 //! SSH process execution, multiplexing, cancellation, and status reporting.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -97,9 +98,37 @@ pub struct Output {
 }
 
 pub(super) static NEXT_OP: AtomicU64 = AtomicU64::new(0);
+static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies an editor window's remote operations so `C-g` and status lines
+/// stay scoped to that editor instead of cancelling or broadcasting into other
+/// editors (or parallel tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RemoteScope(u64);
+
+impl RemoteScope {
+    pub fn new() -> Self {
+        Self(NEXT_SCOPE.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+thread_local! {
+    static CURRENT_SCOPE: Cell<RemoteScope> = const { Cell::new(RemoteScope(0)) };
+}
+
+/// Tag the current thread so remote operations and status reports it initiates
+/// belong to `scope`.
+pub fn set_thread_scope(scope: RemoteScope) {
+    CURRENT_SCOPE.with(|s| s.set(scope));
+}
+
+fn current_scope() -> RemoteScope {
+    CURRENT_SCOPE.with(Cell::get)
+}
 
 /// A running ssh, killable by `C-g`.
 struct Running {
+    scope: RemoteScope,
     child: Arc<Mutex<Child>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -109,14 +138,19 @@ fn running() -> &'static Mutex<HashMap<u64, Running>> {
     RUNNING.get_or_init(Default::default)
 }
 
-/// Kill every remote operation in flight (`C-g`). Returns how many there were.
-pub fn cancel_all() -> usize {
+/// Kill every remote operation in flight belonging to `scope` (`C-g`).
+/// Returns how many there were.
+pub fn cancel(scope: RemoteScope) -> usize {
     let running = running().lock().unwrap_or_else(|e| e.into_inner());
+    let mut count = 0;
     for op in running.values() {
-        op.cancelled.store(true, Ordering::SeqCst);
-        let _ = op.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        if op.scope == scope {
+            op.cancelled.store(true, Ordering::SeqCst);
+            let _ = op.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            count += 1;
+        }
     }
-    running.len()
+    count
 }
 
 /// A "host" whose commands run through a local `/bin/sh -c` (standing in for
@@ -166,6 +200,7 @@ pub fn exec(host: &Host, script: &str, data: &[u8]) -> io::Result<Output> {
     running().lock().unwrap_or_else(|e| e.into_inner()).insert(
         id,
         Running {
+            scope: current_scope(),
             child: child.clone(),
             cancelled: cancelled.clone(),
         },
@@ -264,7 +299,7 @@ pub(super) fn script_error(out: &Output, what: &str) -> io::Error {
 
 // --- Status --------------------------------------------------------------------
 
-type Subscribers = Vec<futures::channel::mpsc::UnboundedSender<String>>;
+type Subscribers = Vec<(RemoteScope, futures::channel::mpsc::UnboundedSender<String>)>;
 
 fn subscribers() -> &'static Mutex<Subscribers> {
     static SUBS: OnceLock<Mutex<Subscribers>> = OnceLock::new();
@@ -272,41 +307,51 @@ fn subscribers() -> &'static Mutex<Subscribers> {
 }
 
 /// Status lines for the echo area ("Connecting to host…", failures of
-/// background listings). Each editor window subscribes once.
-pub fn subscribe() -> futures::channel::mpsc::UnboundedReceiver<String> {
+/// background listings) scoped to `scope`. Each editor window subscribes once.
+pub fn subscribe(scope: RemoteScope) -> futures::channel::mpsc::UnboundedReceiver<String> {
     let (tx, rx) = futures::channel::mpsc::unbounded();
     subscribers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(tx);
+        .push((scope, tx));
     rx
 }
 
-/// Publish `message` to every subscribed window.
+/// Publish `message` to the subscribed window(s) for the current thread's
+/// scope (or every window when unscoped).
 pub fn report(message: impl Into<String>) {
     let message = message.into();
+    let scope = current_scope();
     subscribers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|tx| tx.unbounded_send(message.clone()).is_ok());
+        .retain(|(sub_scope, tx)| {
+            if scope.0 != 0 && sub_scope.0 != 0 && *sub_scope != scope {
+                return !tx.is_closed();
+            }
+            tx.unbounded_send(message.clone()).is_ok()
+        });
 }
 
-/// Hosts a "Connecting…" was shown for: when, and whether the attempt has
-/// since finished.
-fn connecting() -> &'static Mutex<HashMap<Host, (Instant, bool)>> {
-    static CONNECTING: OnceLock<Mutex<HashMap<Host, (Instant, bool)>>> = OnceLock::new();
+type ConnectingMap = HashMap<(RemoteScope, Host), (Instant, bool)>;
+
+/// Hosts a "Connecting…" was shown for (per scope): when, and whether the
+/// attempt has since finished.
+fn connecting() -> &'static Mutex<ConnectingMap> {
+    static CONNECTING: OnceLock<Mutex<ConnectingMap>> = OnceLock::new();
     CONNECTING.get_or_init(Default::default)
 }
 
 fn announce(host: &Host) {
+    let key = (current_scope(), host.clone());
     let mut connecting = connecting().lock().unwrap_or_else(|e| e.into_inner());
     // Without a control socket (Windows) every operation reconnects; say so
     // once a minute, not on every keystroke of a completion.
     let fresh = connecting
-        .get(host)
+        .get(&key)
         .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(60));
     if fresh {
-        connecting.insert(host.clone(), (Instant::now(), false));
+        connecting.insert(key, (Instant::now(), false));
         report(format!("Connecting to {}… (C-g to cancel)", host.spec()));
     }
 }
@@ -314,8 +359,9 @@ fn announce(host: &Host) {
 /// An operation on `host` finished (`ok`: the connection worked). Follows up
 /// a "Connecting…" once; a failure forgets it, so a retry announces again.
 pub(super) fn settle(host: &Host, ok: bool) {
+    let key = (current_scope(), host.clone());
     let mut connecting = connecting().lock().unwrap_or_else(|e| e.into_inner());
-    let Some((_, done)) = connecting.get_mut(host) else {
+    let Some((_, done)) = connecting.get_mut(&key) else {
         return;
     };
     if !*done && ok {
@@ -323,17 +369,19 @@ pub(super) fn settle(host: &Host, ok: bool) {
     }
     *done = true;
     if !ok || connected(host) {
-        connecting.remove(host);
+        connecting.remove(&key);
     }
 }
 
 /// Run `work` on a fresh thread (network waits must not tie up a shared
-/// executor's workers) and await its result.
+/// executor's workers) tagged with `scope`, and await its result.
 pub fn spawn<T: Send + 'static>(
+    scope: RemoteScope,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> impl std::future::Future<Output = Option<T>> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
+        set_thread_scope(scope);
         let _ = tx.send(work());
     });
     async move { rx.await.ok() }

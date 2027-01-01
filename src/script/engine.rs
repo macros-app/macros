@@ -243,7 +243,16 @@ pub struct ScriptEngine {
 impl ScriptEngine {
     /// Spawn the engine thread; returns the handle and the receiver of async
     /// outcomes (the editor drains it on a foreground task).
+    #[cfg(test)]
     pub fn new() -> (Self, UnboundedReceiver<ScriptOutcome>) {
+        Self::new_with_remote_scope(crate::remote::RemoteScope::default())
+    }
+
+    /// Like [`Self::new`], tagging the engine thread with `remote_scope` so
+    /// remote-file operations initiated from Scheme belong to the owning editor.
+    pub fn new_with_remote_scope(
+        remote_scope: crate::remote::RemoteScope,
+    ) -> (Self, UnboundedReceiver<ScriptOutcome>) {
         let nullary = nullary_commands();
         let command_names: Vec<String> = nullary
             .iter()
@@ -263,6 +272,7 @@ impl ScriptEngine {
         let watchdog = Watchdog::default();
         let thread_watchdog = watchdog.clone();
         std::thread::spawn(move || {
+            crate::remote::set_thread_scope(remote_scope);
             engine_thread(jobs_rx, outcomes, names_tx, thread_shared, thread_watchdog)
         });
 

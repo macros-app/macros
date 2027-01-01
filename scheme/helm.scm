@@ -208,7 +208,7 @@
 (define *recentf-max* 50)
 (define (recentf-track)
   (let ((f (buffer-file-name)))
-    (when (and (not (equal? f "")) (file-exists? f))
+    (when (and (not (equal? f "")) (or (file-remote? f) (file-exists? f)))
       (set! *recentf* (mru-push f *recentf* *recentf-max*)))))
 (add-hook "find-file-hook" "recentf-track")
 (define (helm-recentf)

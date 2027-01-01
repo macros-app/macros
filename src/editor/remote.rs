@@ -19,7 +19,9 @@ impl Editor {
         async_target: Option<(u64, usize)>,
         cx: &mut Context<Self>,
     ) {
-        let read = crate::remote::spawn(move || crate::remote::read_for_buffer(&remote));
+        let read = crate::remote::spawn(self.remote_scope, move || {
+            crate::remote::read_for_buffer(&remote)
+        });
         cx.spawn(async move |this, cx| {
             let result = read
                 .await
@@ -85,7 +87,7 @@ impl Editor {
         remote: crate::remote::RemotePath,
         cx: &mut Context<Self>,
     ) {
-        let read = crate::remote::spawn(move || {
+        let read = crate::remote::spawn(self.remote_scope, move || {
             crate::remote::read_for_buffer(&remote).and_then(|bytes| {
                 String::from_utf8(bytes)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
@@ -143,7 +145,7 @@ impl Editor {
         // Until the result is handled, a quit waits for this save.
         let pending = crate::save::begin_pending();
         let write_path = path.clone();
-        let write = crate::remote::spawn(move || {
+        let write = crate::remote::spawn(self.remote_scope, move || {
             let outcome = crate::save::write_sequenced(&ticket, &write_path, &bytes);
             (ticket, outcome)
         });

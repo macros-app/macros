@@ -263,9 +263,15 @@ mod tests {
     }
 
     fn temp_path(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         // Short: macOS caps socket paths near 104 bytes.
         std::env::temp_dir()
-            .join(format!("mcs-{tag}-{}", std::process::id()))
+            .join(format!(
+                "mcs-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
             .join("s")
     }
 
@@ -353,8 +359,14 @@ mod tests {
         let path = temp_path("perm");
         let (dispatch, _opened) = fake_editor();
         // A stale socket (its server exited without cleanup) is taken over.
+        // Bind a datagram socket rather than a listening stream socket: on
+        // macOS (no atomic SOCK_CLOEXEC), a concurrent sibling test calling
+        // fork() before `drop` can inherit a listening UnixListener fd and keep
+        // `UnixStream::connect` succeeding after drop. A datagram socket still
+        // creates an `S_IFSOCK` file that causes `UnixListener::bind` to return
+        // `AddrInUse` while `UnixStream::connect` always fails.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        drop(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
         assert!(path.exists());
         let server = Server::start(&path, Transport::Unix, dispatch).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;

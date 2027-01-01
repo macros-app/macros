@@ -63,10 +63,14 @@ fn remote_files_visit_save_refuse_clobbering_and_revert(cx: &mut TestAppContext)
 
     // Save: lands on the "host", off the UI thread.
     append(&ed, cx, "two\n");
+    let before = ed.read_with(cx, |e, _| e.messages.iter().count());
     ed.update(cx, |e, cx| e.apply_command(EditorCommand::SaveBuffer, cx));
     // (Until it reports, the save is still recording what it wrote.)
     wait_for(&ed, cx, "the save", |e| {
-        e.messages.last().is_some_and(|m| m.starts_with("Wrote"))
+        e.messages
+            .iter()
+            .skip(before)
+            .any(|m| m.starts_with("Wrote"))
     });
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\n");
     ed.read_with(cx, |e, _| assert!(!e.active.modified));
@@ -154,6 +158,45 @@ fn remote_directories_list_and_dired_operates_on_the_host(cx: &mut TestAppContex
     wait_for(&ed, cx, "dired", |e| e.has_buffer("*dired*"));
     ed.read_with(cx, |e, _| {
         assert_eq!(eval(e, "*dired-dir*"), format!("\"{root}/sub/\""));
+        // Remote paths must not walk ancestor directories over ssh looking for
+        // project markers (which would stall find-file-hook).
+        assert_eq!(eval(e, &format!(r#"(project-root "{root}/sub")"#)), "#f");
     });
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn remote_cancel_is_scoped_per_editor() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let scope_a = crate::remote::RemoteScope::new();
+    let scope_b = crate::remote::RemoteScope::new();
+    let host = crate::remote::Host {
+        user: None,
+        host: crate::remote::TEST_HOST.into(),
+        port: None,
+    };
+    let (started_tx, started_rx) = mpsc::channel();
+    let host_a = host.clone();
+    let handle = std::thread::spawn(move || {
+        crate::remote::set_thread_scope(scope_a);
+        let _ = started_tx.send(());
+        crate::remote::exec(&host_a, "exec sleep 5", &[])
+    });
+    started_rx.recv().unwrap();
+    // Wait until scope_a's child process is registered, then verify cancelling
+    // scope_b leaves scope_a untouched while cancelling scope_a interrupts it.
+    let mut cancelled = 0;
+    for _ in 0..500 {
+        assert_eq!(crate::remote::cancel(scope_b), 0);
+        cancelled = crate::remote::cancel(scope_a);
+        if cancelled > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(cancelled, 1);
+    let err = handle.join().unwrap().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
 }
