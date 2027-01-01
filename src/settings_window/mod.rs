@@ -1076,10 +1076,14 @@ impl SettingsWindow {
             }
             FieldId::LspCommand => {
                 if let Some(lang) = self.expanded_lsp.clone() {
-                    let mut next = self.effective_lsp_config(&lang, None, cx);
-                    next.command = (!value.is_empty()).then_some(value);
-                    apply_lsp_all_windows(&lang, next, cx);
-                    self.trigger_lsp_path_scan(cx);
+                    let runtime = self.merged_lsp_runtime(cx);
+                    let mut next = self.effective_lsp_config(&lang, runtime.get(&lang), cx);
+                    let current_cmd = crate::lsp_catalog::effective_command(&lang, Some(&next));
+                    if value != current_cmd {
+                        next.command = (!value.is_empty()).then_some(value);
+                        apply_lsp_all_windows(&lang, next, cx);
+                        self.trigger_lsp_path_scan(cx);
+                    }
                 }
             }
             FieldId::PluginOption(key) => {
@@ -1136,10 +1140,12 @@ impl SettingsWindow {
                 dispatch_multiplexer_command(
                     EditorCommand::Multiplexer(crate::script::MultiplexerCmd::SetConfigField {
                         key: "control-url".into(),
-                        value: url,
+                        value: url.clone(),
                     }),
                     cx,
                 );
+                self.fields
+                    .insert(FieldId::MultiplexerControlUrl, TextFieldState::new(url));
             }
             FieldId::MultiplexerExcludePatterns => {
                 dispatch_multiplexer_command(
@@ -1579,7 +1585,7 @@ impl Render for SettingsWindow {
 
         let has_gui_changes = cx
             .try_global::<GuiSettingsState>()
-            .is_some_and(|s| !s.saved.is_empty());
+            .is_some_and(|s| s.saved.has_resettable_settings());
 
         let footer = div()
             .flex()
@@ -1634,6 +1640,19 @@ impl Render for SettingsWindow {
                             reset_all_gui_settings(cx);
                             this.load_multiplexer_field_buffers(cx);
                             this.load_terminal_field_buffers(cx);
+                            if let Some(lang) = this.expanded_lsp.clone() {
+                                let def_cmd = crate::lsp_catalog::effective_command(&lang, None);
+                                this.fields
+                                    .insert(FieldId::LspCommand, TextFieldState::new(def_cmd));
+                            }
+                            if let Some(pid) = this.expanded_plugin.clone() {
+                                this.sync_plugin_option_fields(&pid, cx);
+                            }
+                            if this.active_tab == SettingsTab::Languages {
+                                this.trigger_lsp_path_scan(cx);
+                            } else if this.active_tab == SettingsTab::Plugins {
+                                this.trigger_plugin_binary_scan(cx);
+                            }
                             if !this.mcp_client_states.is_empty() {
                                 this.refresh_mcp_client_statuses(cx);
                             }
@@ -2899,6 +2918,239 @@ mod tests {
         assert_eq!(w2_after_lock.as_deref(), Some("#f"));
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
+
+    #[gpui::test]
+    fn reset_all_gui_settings_preserves_plugins_and_resets_plugin_opts_and_lsp(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+
+        let installed = crate::plugins::SavedPlugin {
+            id: "my-plugin".into(),
+            source: PluginSource::Local {
+                path: "/tmp/my-plugin".into(),
+            },
+            enabled: true,
+            entry: None,
+        };
+
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            let mut gs = GuiSettingsState::default();
+            gs.saved.plugins.push(installed.clone());
+            cx.set_global(gs);
+            let mut reg = crate::plugins::PluginRegistry::default();
+            reg.option_defaults
+                .insert("my-plugin-mode".into(), OptionValue::Str("fast".into()));
+            cx.set_global(reg);
+        });
+
+        let ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        ws.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("init") {
+                w.eval(src, cx);
+            }
+            for src in crate::runtime::script_with_deps("lsp") {
+                w.eval(src, cx);
+            }
+        })
+        .unwrap();
+
+        cx.update(|cx| {
+            // Only plugins installed -> nothing resettable yet.
+            assert!(
+                !cx.global::<GuiSettingsState>()
+                    .saved
+                    .has_resettable_settings()
+            );
+
+            // Customize a plugin option and an LSP server.
+            apply_option_all_windows("my-plugin-mode", OptionValue::Str("slow".into()), cx);
+            apply_lsp_all_windows(
+                "rust",
+                crate::gui_settings::SavedLspConfig {
+                    enabled: true,
+                    command: Some("rust-analyzer --custom".into()),
+                    format_on_save: true,
+                    inlay_hints: true,
+                    code_lens: false,
+                    semantic_tokens: false,
+                },
+                cx,
+            );
+            assert!(
+                cx.global::<GuiSettingsState>()
+                    .saved
+                    .has_resettable_settings()
+            );
+            assert!(matches!(
+                cx.global::<Settings>().get_raw("my-plugin-mode"),
+                Some(OptionValue::Str(s)) if s == "slow"
+            ));
+        });
+        cx.run_until_parked();
+
+        // Reset GUI defaults: plugin option returns to registry default, LSP
+        // resets in live editor, and installed plugins remain intact.
+        cx.update(reset_all_gui_settings);
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let gs = cx.global::<GuiSettingsState>();
+            assert!(!gs.saved.has_resettable_settings());
+            assert_eq!(gs.saved.plugins, vec![installed]);
+            assert!(gs.saved.lsp_languages.is_empty());
+            assert!(gs.saved.options.is_empty());
+            assert!(matches!(
+                cx.global::<Settings>().get_raw("my-plugin-mode"),
+                Some(OptionValue::Str(s)) if s == "fast"
+            ));
+        });
+
+        let rust_cmd = ws
+            .read_with(cx, |w, cx| {
+                w.editor()
+                    .read(cx)
+                    .lsp_status_snapshot()
+                    .get("rust")
+                    .map(|s| s.command.clone())
+                    .unwrap_or_default()
+            })
+            .unwrap();
+        assert!(
+            rust_cmd.is_empty(),
+            "expected rust LSP command to be cleared on reset, got {rust_cmd:?}"
+        );
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
+
+    #[gpui::test]
+    fn lsp_command_blur_preserves_runtime_enabled_and_skips_noop_save(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let ws = cx.add_window(|_, cx| {
+            let editor = cx.new(Editor::new);
+            Workspace::new(editor, cx)
+        });
+        ws.update(cx, |w, _, cx| {
+            for src in crate::runtime::script_with_deps("init") {
+                w.eval(src, cx);
+            }
+            for src in crate::runtime::script_with_deps("lsp") {
+                w.eval(src, cx);
+            }
+            w.eval_user_config(
+                r#"(lsp-language "rust" 'extensions '("rs") 'command "rust-analyzer" 'format-on-save 'lsp)"#,
+                Duration::from_secs(5),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let win = cx.add_window(|window, cx| {
+            let mut view = SettingsWindow::new(window, cx);
+            view.active_tab = SettingsTab::Languages;
+            view.expanded_lsp = Some("rust".into());
+            view.fields
+                .insert(FieldId::LspCommand, TextFieldState::new("rust-analyzer"));
+            view
+        });
+
+        // Unchanged blur should NOT write a settings.json override or disable LSP.
+        win.update(cx, |view, _, cx| {
+            view.commit_field(FieldId::LspCommand, cx);
+            assert!(
+                !cx.global::<GuiSettingsState>()
+                    .saved
+                    .lsp_languages
+                    .contains_key("rust")
+            );
+        })
+        .unwrap();
+
+        // Editing the command preserves runtime enabled=true and format_on_save=true.
+        win.update(cx, |view, _, cx| {
+            view.fields.insert(
+                FieldId::LspCommand,
+                TextFieldState::new("rust-analyzer --verbose"),
+            );
+            view.commit_field(FieldId::LspCommand, cx);
+            let saved = cx
+                .global::<GuiSettingsState>()
+                .saved
+                .lsp_languages
+                .get("rust")
+                .expect("edited LSP command should persist");
+            assert!(saved.enabled, "runtime-enabled LSP must stay enabled");
+            assert!(
+                saved.format_on_save,
+                "runtime format_on_save must be preserved"
+            );
+            assert_eq!(saved.command.as_deref(), Some("rust-analyzer --verbose"));
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_file(crate::gui_settings::settings_path(
+            &crate::runtime::config_directory(),
+        ));
+    }
+
+    #[gpui::test]
+    fn settings_window_renders_every_tab_and_restores_default_control_url(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        crate::editor::set_fs_watcher_suppressed(true);
+
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.set_global(GuiSettingsState::default());
+        });
+
+        let win = cx.add_window(SettingsWindow::new);
+        for &tab in SettingsTab::ALL {
+            win.update(cx, |view, _, cx| {
+                view.active_tab = tab;
+                if tab == SettingsTab::Languages {
+                    view.expanded_lsp = Some("scheme".into());
+                }
+                cx.notify();
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        // Clearing Control Plane URL restores the default value in the field buffer.
+        win.update(cx, |view, _, cx| {
+            view.fields
+                .insert(FieldId::MultiplexerControlUrl, TextFieldState::new("   "));
+            view.commit_field(FieldId::MultiplexerControlUrl, cx);
+            assert_eq!(
+                view.fields[&FieldId::MultiplexerControlUrl].text,
+                "https://controlplane.tailscale.com"
+            );
+        })
+        .unwrap();
+
         let _ = std::fs::remove_file(crate::gui_settings::settings_path(
             &crate::runtime::config_directory(),
         ));

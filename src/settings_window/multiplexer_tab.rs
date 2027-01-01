@@ -735,7 +735,9 @@ impl SettingsWindow {
         ));
 
         // Connected hosts first
+        let mut shown_hosts = 0usize;
         for (idx, conn) in snap.connected_hosts.iter().enumerate() {
+            shown_hosts += 1;
             let alias = conn.alias.clone();
             let is_focused = snap.focused_host == alias;
             let dot = if conn.connected { p.success } else { p.warning };
@@ -895,6 +897,7 @@ impl SettingsWindow {
             if snap.connected_hosts.iter().any(|c| c.alias == host.alias) {
                 continue;
             }
+            shown_hosts += 1;
             let alias = host.alias.clone();
             let url = host.url.clone();
             let token = host.token.clone();
@@ -1004,7 +1007,7 @@ impl SettingsWindow {
             host_rows.push(row);
         }
 
-        if host_rows.is_empty() {
+        if shown_hosts == 0 {
             host_rows.push(
                 div()
                     .text_size(px(11.))

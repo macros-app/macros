@@ -621,7 +621,7 @@ impl SettingsWindow {
             );
         }
 
-        let store_card = section_card(p, "Encrypted Store", store_rows);
+        let store_card = section_card(p, "ENCRYPTED STORE", store_rows);
 
         let session_card = (!session_entries.is_empty()).then(|| {
             let rows: Vec<AnyElement> = session_entries
@@ -629,13 +629,13 @@ impl SettingsWindow {
                 .enumerate()
                 .map(|(idx, entry)| self.render_session_secret_row(p, idx, entry, is_unlocked, cx))
                 .collect();
-            section_card(p, "Session Only (Unsaved)", rows)
+            section_card(p, "SESSION ONLY (UNSAVED)", rows)
         });
 
         if !is_unlocked {
             let hint_card = section_card(
                 p,
-                "How Secrets Work in Macros",
+                "HOW SECRETS WORK IN MACROS",
                 vec![
                     div()
                         .text_size(px(11.))
@@ -704,16 +704,16 @@ impl SettingsWindow {
         }
 
         let entries_title = if filter_q.is_empty() {
-            "Saved Entries".to_string()
+            "SAVED ENTRIES".to_string()
         } else {
-            format!("Saved Entries ({filtered_count} of {total_entries})")
+            format!("SAVED ENTRIES ({filtered_count} OF {total_entries})")
         };
         let entries_card = section_card(p, entries_title, list_rows);
 
         // 3. Add / Update Secret card
         let add_card = section_card(
             p,
-            "Add or Update Secret",
+            "ADD OR UPDATE SECRET",
             vec![
                 div()
                     .w_full()

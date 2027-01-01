@@ -360,18 +360,32 @@ pub(crate) fn reset_editing_mode_all_windows(cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Clear every saved GUI setting (`settings.json`) and restore built-in
-/// defaults across all open windows.
+/// Clear saved GUI preferences (`settings.json` options, theme, editing mode,
+/// and LSP overrides) and restore built-in / plugin defaults across all open
+/// windows while preserving the user's installed plugins list.
 pub(crate) fn reset_all_gui_settings(cx: &mut App) {
-    let (builtin_options, builtin_theme) = cx
+    let (builtin_options, builtin_theme, saved_option_keys, saved_lsp_langs) = cx
         .try_global::<GuiSettingsState>()
         .map(|s| {
             (
                 s.builtin_options.clone(),
                 s.builtin_theme_name().to_string(),
+                s.saved.options.keys().cloned().collect::<Vec<_>>(),
+                s.saved.lsp_languages.keys().cloned().collect::<Vec<_>>(),
             )
         })
-        .unwrap_or_else(|| (HashMap::new(), "macros-dark".to_string()));
+        .unwrap_or_else(|| {
+            (
+                HashMap::new(),
+                "macros-dark".to_string(),
+                Vec::new(),
+                Vec::new(),
+            )
+        });
+    let plugin_defaults = cx
+        .try_global::<PluginRegistry>()
+        .map(|r| r.option_defaults.clone())
+        .unwrap_or_default();
 
     cx.update_global::<Settings, _>(|settings, _| {
         for key in crate::settings::KNOWN_OPTIONS {
@@ -381,10 +395,27 @@ pub(crate) fn reset_all_gui_settings(cx: &mut App) {
                 settings.remove(key);
             }
         }
+        for key in &saved_option_keys {
+            if crate::settings::KNOWN_OPTIONS.contains(&key.as_str()) {
+                continue;
+            }
+            if let Some(val) = builtin_options
+                .get(key)
+                .or_else(|| plugin_defaults.get(key))
+            {
+                settings.set(key.clone(), val.clone());
+            } else {
+                settings.remove(key);
+            }
+        }
     });
 
     update_and_save_gui_settings(cx, |state| {
-        state.saved = GuiSettings::default();
+        let preserved_plugins = std::mem::take(&mut state.saved.plugins);
+        state.saved = GuiSettings {
+            plugins: preserved_plugins,
+            ..GuiSettings::default()
+        };
     });
 
     let editors = live_editors(cx);
@@ -397,6 +428,10 @@ pub(crate) fn reset_all_gui_settings(cx: &mut App) {
         ed.update(cx, |ed, cx| {
             ed.set_editing_mode(EditingMode::Emacs, true, cx);
             ed.sync_settings_from_global(None, cx);
+            for lang in &saved_lsp_langs {
+                let default_cfg = crate::lsp_catalog::default_config_for(lang);
+                ed.apply_lsp_config(lang, &default_cfg, cx);
+            }
         });
     }
     cx.refresh_windows();

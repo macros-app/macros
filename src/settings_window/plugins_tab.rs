@@ -427,7 +427,7 @@ impl SettingsWindow {
             );
         }
 
-        let install_card = section_card(p, "Install Plugin", install_rows);
+        let install_card = section_card(p, "INSTALL PLUGIN", install_rows);
 
         // 2. Installed Plugins section
         let installed_rows: Vec<AnyElement> = if saved_plugins.is_empty() {
@@ -445,7 +445,7 @@ impl SettingsWindow {
                 .map(|plugin| self.render_installed_plugin_row(p, plugin, cx))
                 .collect()
         };
-        let installed_card = section_card(p, "Installed Plugins", installed_rows);
+        let installed_card = section_card(p, "INSTALLED PLUGINS", installed_rows);
 
         // 3. Optional section for plugins loaded via init.scm that called (define-option …)
         let extra_card = if extra_ids.is_empty() {
@@ -455,7 +455,7 @@ impl SettingsWindow {
                 .iter()
                 .map(|pid| self.render_init_scm_plugin_row(p, pid, cx))
                 .collect();
-            Some(section_card(p, "Plugin Options from init.scm", rows))
+            Some(section_card(p, "PLUGIN OPTIONS FROM INIT.SCM", rows))
         };
 
         let mut col = div()

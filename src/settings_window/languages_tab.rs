@@ -44,7 +44,10 @@ impl SettingsWindow {
     }
 
     /// Merge live LSP runtime status across all open editor windows.
-    fn merged_lsp_runtime(&self, cx: &Context<Self>) -> HashMap<String, LspRuntimeStatus> {
+    pub(super) fn merged_lsp_runtime(
+        &self,
+        cx: &Context<Self>,
+    ) -> HashMap<String, LspRuntimeStatus> {
         let mut merged: HashMap<String, LspRuntimeStatus> = HashMap::new();
         for ed in live_editors(cx) {
             for (lang, st) in ed.read(cx).lsp_status_snapshot() {
@@ -107,8 +110,8 @@ impl SettingsWindow {
         let running_count = runtime.values().filter(|s| s.running).count();
         let detected_count = self
             .lsp_detected_paths
-            .values()
-            .filter(|p| p.is_some())
+            .iter()
+            .filter(|(id, p)| p.is_some() && lsp_catalog::find_spec(id).is_none_or(|s| !s.builtin))
             .count();
 
         let scan_label = if self.lsp_scanning {
@@ -137,7 +140,12 @@ impl SettingsWindow {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(p.fg)
                             .child(format!(
-                                "{running_count} running · {detected_count} server binaries found on PATH"
+                                "{running_count} running · {detected_count} {} found on PATH",
+                                if detected_count == 1 {
+                                    "server binary"
+                                } else {
+                                    "server binaries"
+                                }
                             )),
                     )
                     .child(
@@ -221,7 +229,7 @@ impl SettingsWindow {
 
         let overview_card = section_card(
             p,
-            "LSP Overview",
+            "LSP OVERVIEW",
             vec![summary_row, lsp_log_row, filter_row],
         );
 
@@ -288,7 +296,7 @@ impl SettingsWindow {
             );
         }
 
-        let servers_card = section_card(p, "Language Servers", rows);
+        let servers_card = section_card(p, "LANGUAGE SERVERS", rows);
 
         div()
             .flex()
@@ -474,12 +482,10 @@ impl SettingsWindow {
                 .gap(px(8.));
 
             // Detected path or install hint
-            let info_text = if let Some(path) = detected {
-                if is_builtin {
-                    "Built-in in-process Steel language server.".to_string()
-                } else {
-                    format!("Binary detected: {}", path.display())
-                }
+            let info_text = if is_builtin {
+                "Built-in in-process Steel language server.".to_string()
+            } else if let Some(path) = detected {
+                format!("Binary detected: {}", path.display())
             } else if let Some(s) = spec {
                 format!("Not found on PATH — install with: {}", s.install_hint)
             } else {
@@ -488,7 +494,7 @@ impl SettingsWindow {
             details = details.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(if detected.is_some() {
+                    .text_color(if is_builtin || detected.is_some() {
                         p.fg_muted
                     } else {
                         p.warning

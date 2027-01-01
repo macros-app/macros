@@ -303,6 +303,15 @@ impl GuiSettings {
             && self.plugins.is_empty()
     }
 
+    /// Whether any preference reset by "Reset GUI defaults" (everything except
+    /// the installed plugin list) has been customized in `settings.json`.
+    pub fn has_resettable_settings(&self) -> bool {
+        self.editing_mode.is_some()
+            || self.has_theme_settings()
+            || !self.options.is_empty()
+            || !self.lsp_languages.is_empty()
+    }
+
     /// Iterate over saved options converted to [`OptionValue`].
     pub fn option_entries(&self) -> Vec<(String, OptionValue)> {
         self.options
